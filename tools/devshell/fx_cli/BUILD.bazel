@@ -77,6 +77,7 @@ host_py_test(
     main = "builder_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
+    deps = ["//build/scripts:lock_utils"],
 )
 
 host_py_test(
@@ -119,6 +120,7 @@ host_py_test(
     main = "fx_builtins_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
+    deps = ["//build/scripts:lock_utils"],
 )
 
 host_py_test(
@@ -145,4 +147,5 @@ host_py_test(
     main = "main_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
+    deps = ["//build/scripts:lock_utils"],
 )

@@ -40,6 +40,7 @@ import output_leak_scanner
 import remotetool
 import textpb
 from build.rbe import casfs, rbe_profile
+from build.scripts import lock_utils
 
 DownloaderCallback: TypeAlias = Callable[[], remotetool.RemoteTool]
 
@@ -1246,8 +1247,7 @@ def download_from_stub_path(
     # directories in the build workspace during a build, which happened
     # in b/394155554.
     lock_file = Path(".dl-locks") / stub_path
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with cl_utils.BlockingFileLock(lock_file) as lock:
+    with lock_utils.BlockingFileLock(lock_file):
         if not stub_path.exists():
             msg(f"Ignoring request to download nonexistent stub: {stub_path}")
             return ok_result

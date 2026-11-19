@@ -10,6 +10,7 @@ if (is_host) {
     sources = [ "main_build.py" ]
     library_deps = [
       ":build_timeout",
+      ":lock_utils_lib",
       ":properties_lib",
       ":pstree_lib",
       ":python_subprocess_lib",
@@ -25,6 +26,11 @@ if (is_host) {
       "//build/resultstore:rs_profile",
       "//build/scripts/python_forkserver:setting",
     ]
+  }
+
+  python_library("lock_utils_lib") {
+    sources = [ "lock_utils.py" ]
+    library_deps = [ "//build/profile:procfs" ]
   }
 
   python_library("python_subprocess_lib") {
@@ -85,6 +91,14 @@ if (is_host) {
 
   python_library("service_profile_lib") {
     sources = [ "service_profile.py" ]
+  }
+
+  python_build_time_tests("lock_utils_test") {
+    tests = [ "lock_utils_test.py" ]
+    deps = [
+      ":lock_utils_lib",
+      "//build/profile:procfs_test_utils",
+    ]
   }
 
   python_build_time_tests("main_build_test") {
@@ -169,6 +183,7 @@ group("tests") {
   deps = [
     ":build_timeout_test($host_toolchain)",
     ":graceful_timeout_test($host_toolchain)",
+    ":lock_utils_test($host_toolchain)",
     ":main_build_test($host_toolchain)",
     ":managed_process_test($host_toolchain)",
     ":ninjatrace2json_test($host_toolchain)",

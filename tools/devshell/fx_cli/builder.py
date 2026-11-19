@@ -8,9 +8,7 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import os
 import re
@@ -20,17 +18,57 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+_LOCK_UTILS_REL_PATH = Path("build/scripts/lock_utils.py")
+
+
+def _find_import_root(start: Path) -> Path | None:
+    """Walk ancestor directories from `start` to find the `build.scripts` root.
+
+    Locates the nearest ancestor containing `build/scripts/lock_utils.py`
+    rather than requiring checkout-root sentinels (`.fx-root` /
+    `.jiri_manifest`), which are absent in Bazel runfiles and Swarming test
+    isolates.
+
+    Args:
+        start: File or directory path inside a Fuchsia checkout, Bazel
+            runfiles tree, or Swarming test isolate.
+
+    Returns:
+        The nearest ancestor directory containing `build/scripts/lock_utils.py`,
+        or None if no matching ancestor exists.
+    """
+    abs_start = start.absolute()
+    search_dirs = (
+        (abs_start, *abs_start.parents)
+        if abs_start.is_dir()
+        else abs_start.parents
+    )
+    for parent in search_dirs:
+        if (parent / _LOCK_UTILS_REL_PATH).is_file():
+            return parent
+    return None
+
+
 _MODULE_PATH = Path(__file__).absolute()
-for _candidate_path in (_MODULE_PATH, _MODULE_PATH.resolve()):
+_CANDIDATE_PATHS = (_MODULE_PATH, _MODULE_PATH.resolve())
+for _candidate_path in _CANDIDATE_PATHS:
     _script_dir = _candidate_path.parent
     if _script_dir.is_dir() and str(_script_dir) not in sys.path:
         sys.path.insert(0, str(_script_dir))
+for _candidate_path in _CANDIDATE_PATHS:
+    _import_root = _find_import_root(_candidate_path)
+    if _import_root is not None:
+        _import_root_str = str(_import_root)
+        if _import_root_str not in sys.path:
+            sys.path.append(_import_root_str)
+        break
 
 import registry
+from build.scripts import lock_utils
 
 _RUNTIME_DIR_SUFFIX = ".runtime_dir"
 _RUNTIME_DIR_SUFFIX_BYTES = _RUNTIME_DIR_SUFFIX.encode("ascii")
@@ -41,12 +79,8 @@ _HOST_BAZEL_ARGS_REL_PATH = Path("bazel_args/host.json")
 _FX_REENTRY_REL_PATH = Path("scripts/fx-reentry")
 _DEFAULT_BAZEL_TOP_DIR_REL = Path("gen/build/bazel")
 _BAZEL_TOP_DIR_CFG_REL = Path("build/bazel/config/bazel_top_dir")
-_PROC_ROOT = Path("/proc")
 _STAGED_HOST_TOOLS_DIR_NAME = "_fx_host_tools"
 _STAGED_HOST_TOOLS_REL_DIR = f"out/{_STAGED_HOST_TOOLS_DIR_NAME}"
-# LINT.IfChange(build_lock)
-_BUILD_LOCK_SUFFIX = ".build_lock"
-# LINT.ThenChange(//build/scripts/main_build.py:build_lock, //tools/devshell/lib/vars.sh:build_lock)
 
 _RUNTIME_DIR_ALT_RE = re.compile(
     rb"/([A-Za-z0-9_.+-]+)" + re.escape(_RUNTIME_DIR_SUFFIX_BYTES)
@@ -459,71 +493,6 @@ def _emit_registry_action(
         print(f"[fx-registry] {msg}", file=stderr)
 
 
-def _is_ancestor_pid(want_pid: str, *, proc_root: Path = _PROC_ROOT) -> bool:
-    if not (want_pid and want_pid.isdigit()):
-        return False
-    target = int(want_pid)
-    if target <= 0:
-        return False
-    cur = os.getpid()
-    hops = 0
-    while cur > 0 and hops < 64:
-        # Check cur == target before stopping at PID 1 so processes running as
-        # (or descended from) PID 1 inside a PID namespace / container match.
-        if cur == target:
-            return True
-        if cur == 1:
-            break
-        stat_path = proc_root / str(cur) / "stat"
-        if not stat_path.is_file():
-            break
-        try:
-            content = stat_path.read_text(encoding="utf-8")
-            # /proc/[pid]/stat format: pid (comm) state ppid ...
-            rparen = content.rfind(")")
-            if rparen == -1:
-                break
-            fields = content[rparen + 2 :].split()
-            next_pid = int(fields[1])  # ppid is field index 1 after state
-            if next_pid <= 0 or next_pid == cur:
-                break
-            cur = next_pid
-            hops += 1
-        except (OSError, IndexError, ValueError):
-            break
-    return False
-
-
-def _read_build_lock_pid(build_dir: Path | None) -> str | None:
-    if build_dir is None:
-        return None
-    lock_file = build_dir.parent / f"{build_dir.name}{_BUILD_LOCK_SUFFIX}"
-    if not lock_file.is_file():
-        lock_file = build_dir / _BUILD_LOCK_SUFFIX
-    if not lock_file.is_file():
-        return None
-    try:
-        line = lock_file.read_text(encoding="utf-8").strip().split()
-    except OSError:
-        return None
-    if not line or not line[0].isdigit():
-        return None
-    pid_str = line[0]
-    try:
-        os.kill(int(pid_str), 0)
-    except OSError:
-        return None
-    return pid_str
-
-
-def _find_ancestor_build_pid(build_dir: Path | None) -> str | None:
-    if (pid_str := _read_build_lock_pid(build_dir)) is not None and (
-        _is_ancestor_pid(pid_str)
-    ):
-        return pid_str
-    return None
-
-
 def _find_active_build_pid(
     build_dir: Path | None,
     env: Mapping[str, str],
@@ -534,12 +503,7 @@ def _find_active_build_pid(
     )
     if sim:
         return sim
-
-    if (pid_str := _read_build_lock_pid(build_dir)) is not None and not (
-        _is_ancestor_pid(pid_str)
-    ):
-        return pid_str
-    return None
+    return lock_utils.find_active_build_pid(build_dir)
 
 
 def _prune_and_get_log_path(log_dir: Path, cmd_name: str) -> Path:
@@ -1139,7 +1103,9 @@ def _run_bazel_build_and_stage(
 ) -> None:
     _check_not_recursive_build(context, cmd_name, target)
     build_dir = context.build_dir
-    if (ancestor_pid := _find_ancestor_build_pid(build_dir)) is not None:
+    if (
+        ancestor_pid := lock_utils.find_ancestor_build_pid(build_dir)
+    ) is not None:
         _raise_ancestor_build_lock_error(
             context, cmd_name, target, ancestor_pid
         )
@@ -1213,44 +1179,6 @@ class _ToolStagingPaths:
             stamp_file=stamp_dir / f"{cmd_name}.stamp",
             lock_file=stamp_dir / f"{cmd_name}.lock",
         )
-
-
-@contextlib.contextmanager
-def _acquire_tool_staging_lock(
-    lock_file: Path,
-    cmd_name: str,
-    stderr: TextIO,
-) -> Iterator[bool]:
-    """Acquire the per-tool flock synchronizing staging of a single host tool.
-
-    This per-tool lock coordinates concurrent staging of `cmd_name` in the
-    shared host tools directory, whereas the global `.build_lock` check
-    coordinates with the main `fx build` pipeline and prevents deadlocks on
-    recursive invocations.
-
-    Yields:
-        True if this caller waited for another invocation holding the lock,
-        False if the lock was acquired immediately.
-    """
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o644)
-    waited_for_lock = False
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            waited_for_lock = True
-            print(
-                f"Waiting for concurrent build of host tool '{cmd_name}'...",
-                file=stderr,
-            )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        yield waited_for_lock
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
 
 
 def _compute_rebuild_reason(
@@ -1483,7 +1411,7 @@ def ensure_registered_host_tool(
     _check_not_recursive_build(context, cmd_name, target)
     resolved_build_dir = context.resolve_build_dir()
     if (
-        ancestor_pid := _find_ancestor_build_pid(resolved_build_dir)
+        ancestor_pid := lock_utils.find_ancestor_build_pid(resolved_build_dir)
     ) is not None:
         if (
             not force_build
@@ -1517,14 +1445,21 @@ def ensure_registered_host_tool(
             raise HostToolBuildError("No build directory found.")
         context = context.with_build_dir(resolved_build_dir)
 
-    with _acquire_tool_staging_lock(
-        paths.lock_file, cmd_name, err_stream
-    ) as waited_for_lock:
+    # Per-tool lock coordinates concurrent staging of `cmd_name`, whereas the
+    # global `.build_lock` check coordinates with `fx build` and avoids
+    # deadlocks on recursive invocations.
+    with lock_utils.BlockingFileLock(
+        paths.lock_file,
+        waiting_message=(
+            f"Waiting for concurrent build of host tool '{cmd_name}'..."
+        ),
+        message_stream=err_stream,
+    ) as staging_lock:
         rebuild_reason = _compute_rebuild_reason(
             context, cmd_name, target, paths, force_build=force_build
         )
         if rebuild_reason is None:
-            if waited_for_lock:
+            if staging_lock.waited:
                 context.emit_registry_action(
                     f"skip build '{cmd_name}' ({target}): updated by concurrent invocation while waiting for lock, using {_relative(paths.tool_bin, fuchsia_dir)}",
                 )

@@ -25,6 +25,7 @@ import remote_action
 import remotetool
 import textpb
 from build.rbe import casfs, rbe_profile
+from build.scripts import lock_utils
 
 _temp_dir = None
 _orig_cwd = None
@@ -311,7 +312,7 @@ class DownloadFromStubPathTests(unittest.TestCase):
             tdp = Path(td)
             normal_file = tdp / "normal.txt"
             normal_file.write_text("not a stub\n")
-            with mock.patch.object(cl_utils, "BlockingFileLock") as mock_lock:
+            with mock.patch.object(lock_utils, "BlockingFileLock") as mock_lock:
                 subprocess_result = remote_action.download_from_stub_path(
                     normal_file,
                     downloader=_FAKE_DOWNLOADER,

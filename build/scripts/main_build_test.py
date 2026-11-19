@@ -15,15 +15,14 @@ if str(_FUCHSIA_DIR) not in sys.path:
 import argparse
 import builtins
 import contextlib
+import fcntl
 import getpass
 import io
 import json
 import os
-import shutil
 import signal
 import subprocess
 import tempfile
-import time
 import unittest
 from collections.abc import Generator
 from typing import Any
@@ -39,6 +38,7 @@ from build.bazel.scripts import bazel_invocation as bazel_inv
 from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
 from build.resultstore import rs_profile
 from build.scripts import (
+    lock_utils,
     main_build,
     python_subprocess,
     signal_utils,
@@ -2026,50 +2026,80 @@ class BuildCommandExecutionTest(MainBuildTestBase):
 
 
 class BuildLockTest(unittest.TestCase):
-    @mock.patch.object(main_build, "check_shell_command", return_value=True)
-    @mock.patch.object(subprocess, "call")
-    @mock.patch.object(builtins, "print")
-    def test_acquire_lock_success(
-        self,
-        mock_print: mock.Mock,
-        mock_call: mock.Mock,
-        mock_check: mock.Mock,
-    ) -> None:
-        mock_call.return_value = 0
-        build_dir = pathlib.Path("/tmp/build")
-        with main_build.BuildLock(build_dir, print_message=True):
-            pass
-        mock_call.assert_called_with(
-            [
-                "shlock",
-                "-f",
-                str(build_dir.with_suffix(".build_lock")),
-                "-p",
-                mock.ANY,
-            ]
-        )
-        mock_print.assert_any_call("Lock acquired, proceeding with build.")
-        mock_print.assert_any_call("Build completed.")
+    @mock.patch.object(os, "getpid", return_value=1234, autospec=True)
+    def test_acquire_lock_success(self, _mock_getpid: mock.MagicMock) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = pathlib.Path(td) / "out" / "default.x64"
+            lock_path = pathlib.Path(td) / "out" / "default.x64.build_lock"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with main_build.BuildLock(
+                    build_dir, print_message=True
+                ) as lock:
+                    self.assertEqual(lock.build_lock_file, lock_path)
+                    self.assertEqual(
+                        lock_path.read_text(encoding="utf-8"),
+                        "1234\n",
+                    )
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), "")
+            self.assertSequenceEqual(
+                out.getvalue().splitlines(),
+                (
+                    "Lock acquired, proceeding with build.",
+                    "Build completed.",
+                ),
+            )
 
-    @mock.patch.object(main_build, "check_shell_command", return_value=True)
-    @mock.patch.object(subprocess, "call")
-    @mock.patch.object(time, "sleep")
-    @mock.patch.object(builtins, "print")
-    def test_acquire_lock_retries(
+    def test_acquire_lock_quiet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = pathlib.Path(td) / "out" / "default"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with main_build.BuildLock(build_dir, print_message=False):
+                    pass
+            self.assertEqual(out.getvalue(), "")
+
+    @mock.patch.object(lock_utils, "fcntl", autospec=True, spec_set=True)
+    def test_acquire_lock_contended_emits_waiting_message(
         self,
-        mock_print: mock.Mock,
-        mock_sleep: mock.Mock,
-        mock_call: mock.Mock,
-        mock_check: mock.Mock,
+        mock_fcntl: mock.MagicMock,
     ) -> None:
-        mock_call.side_effect = [1, 0]
-        build_dir = pathlib.Path("/tmp/build")
-        with main_build.BuildLock(build_dir, print_message=True):
-            pass
-        self.assertEqual(mock_call.call_count, 2)
-        mock_sleep.assert_called_once()
-        mock_print.assert_any_call("Lock acquired, proceeding with build.")
-        mock_print.assert_any_call("Build completed.")
+        mock_fcntl.LOCK_EX = fcntl.LOCK_EX
+        mock_fcntl.LOCK_NB = fcntl.LOCK_NB
+        mock_fcntl.LOCK_UN = fcntl.LOCK_UN
+        flock_ops: list[int] = []
+
+        def fake_flock(_fd: int, op: int) -> None:
+            flock_ops.append(op)
+            if op == (fcntl.LOCK_EX | fcntl.LOCK_NB):
+                raise BlockingIOError("locked")
+
+        mock_fcntl.flock.side_effect = fake_flock
+
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = pathlib.Path(td) / "out" / "default"
+            lock_path = pathlib.Path(td) / "out" / "default.build_lock"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with main_build.BuildLock(build_dir, print_message=True):
+                    pass
+
+        self.assertSequenceEqual(
+            flock_ops,
+            (
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+                fcntl.LOCK_EX,
+                fcntl.LOCK_UN,
+            ),
+        )
+        self.assertSequenceEqual(
+            out.getvalue().splitlines(),
+            (
+                f"Locked by {lock_path}...",
+                "Lock acquired, proceeding with build.",
+                "Build completed.",
+            ),
+        )
 
 
 class FindFuchsiaDirTest(unittest.TestCase):
@@ -2727,17 +2757,6 @@ class NinjaPersistentServerTest(unittest.TestCase):
             )
 
             mock_kill.assert_called_once_with(101, signal.SIGKILL)
-
-
-class CheckShellCommandTest(unittest.TestCase):
-    @mock.patch.object(shutil, "which", return_value="/usr/bin/ls")
-    def test_success(self, mock_which: mock.Mock) -> None:
-        self.assertTrue(main_build.check_shell_command("ls"))
-        mock_which.assert_called_once_with("ls")
-
-    @mock.patch.object(shutil, "which", return_value=None)
-    def test_failure(self, mock_which: mock.Mock) -> None:
-        self.assertFalse(main_build.check_shell_command("nonexistent"))
 
 
 class MainFunctionTest(MainBuildTestBase):

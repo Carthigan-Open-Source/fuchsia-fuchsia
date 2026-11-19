@@ -4,7 +4,6 @@
 
 """Unit tests for fx_cli.builder."""
 
-import fcntl
 import hashlib
 import inspect
 import io
@@ -21,6 +20,7 @@ from typing import Self, TextIO
 from unittest import mock
 
 import builder
+from build.scripts import lock_utils
 
 
 def _git_blob_sha1(data: bytes) -> str:
@@ -1176,17 +1176,62 @@ done
             builder._staged_host_tool_is_intact("my-tool", tool_bin)
         )
 
-    def test_find_active_build_pid_checks_inside_build_dir(self) -> None:
-        build_dir = self.fuchsia_dir / "out/default"
-        build_dir.mkdir(parents=True, exist_ok=True)
-        inside_lock = build_dir / ".build_lock"
-        inside_lock.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    def test_find_import_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            checkout_tree = root / "checkout"
+            lock_utils_file = checkout_tree / "build/scripts/lock_utils.py"
+            lock_utils_file.parent.mkdir(parents=True)
+            lock_utils_file.write_text("", encoding="utf-8")
+            nested_file = checkout_tree / "tools/devshell/fx_cli/builder.py"
+            nested_file.parent.mkdir(parents=True)
 
-        with mock.patch.object(builder, "_is_ancestor_pid", return_value=False):
+            self.assertEqual(
+                builder._find_import_root(nested_file), checkout_tree
+            )
+            self.assertEqual(
+                builder._find_import_root(checkout_tree), checkout_tree
+            )
+
+            # Nearest enclosing root containing build/scripts/lock_utils.py wins.
+            inner_tree = checkout_tree / "runfiles/_main"
+            inner_lock_utils = inner_tree / "build/scripts/lock_utils.py"
+            inner_lock_utils.parent.mkdir(parents=True)
+            inner_lock_utils.write_text("", encoding="utf-8")
+            inner_file = inner_tree / "tools/devshell/fx_cli/builder.py"
+            inner_file.parent.mkdir(parents=True)
+            self.assertEqual(builder._find_import_root(inner_file), inner_tree)
+
+        # Returns None when no ancestor contains build/scripts/lock_utils.py.
+        self.assertIsNone(
+            builder._find_import_root(Path("/nonexistent_no_lock_utils/a/b.py"))
+        )
+
+    def test_find_active_build_pid_delegates_to_lock_utils(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        with mock.patch.object(
+            lock_utils,
+            "find_active_build_pid",
+            side_effect=[None, "4321"],
+            autospec=True,
+        ) as mock_find_active:
+            self.assertIsNone(builder._find_active_build_pid(build_dir, env={}))
             self.assertEqual(
                 builder._find_active_build_pid(build_dir, env={}),
-                str(os.getpid()),
+                "4321",
             )
+            self.assertEqual(
+                mock_find_active.call_args_list,
+                [mock.call(build_dir), mock.call(build_dir)],
+            )
+            # FX_SIMULATE_ACTIVE_BUILD short-circuits before inspecting lock_utils.
+            self.assertEqual(
+                builder._find_active_build_pid(
+                    build_dir, env={"FX_SIMULATE_ACTIVE_BUILD": "9999"}
+                ),
+                "9999",
+            )
+            self.assertEqual(mock_find_active.call_count, 2)
 
     def test_persistent_checkout_and_chained_or_broken_symlinks(self) -> None:
         # 1. Regular file in checkout must NOT be treated as persistent (must be materialized)
@@ -1567,13 +1612,13 @@ class RecursiveBuildGuardTest(_BuilderTestBase):
         self.install_dir = self.context.install_dir()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_self_recursion_fails_before_flock(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired on recursive build"
         )
         with self.assertRaises(builder.HostToolBuildError) as exc:
@@ -1585,17 +1630,17 @@ class RecursiveBuildGuardTest(_BuilderTestBase):
         self.assertIn("Recursive host tool build detected", str(exc.exception))
         self.assertIn("tool-a", self.stderr_buf.getvalue())
         self.assertIn("[fx-registry]", self.stderr_buf.getvalue())
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_transitive_recursion_fails_before_flock(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired on recursive build"
         )
         with self.assertRaises(builder.HostToolBuildError):
@@ -1609,14 +1654,14 @@ class RecursiveBuildGuardTest(_BuilderTestBase):
         )
         self.assertIn("tool-b", self.stderr_buf.getvalue())
         self.assertIn("tool-a", self.stderr_buf.getvalue())
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_allows_up_to_date_fast_path(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
         target_b = "//tools/b:tool-b"
@@ -1627,7 +1672,7 @@ class RecursiveBuildGuardTest(_BuilderTestBase):
             builder.compute_stamp_hash(self.fuchsia_dir, target_b) + "\n",
             encoding="utf-8",
         )
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired on fast path"
         )
         resolved = builder.ensure_registered_host_tool(
@@ -1636,7 +1681,7 @@ class RecursiveBuildGuardTest(_BuilderTestBase):
             entry={"target": target_b},
         )
         self.assertEqual(resolved, tool_b)
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     def test_allows_script_mode_tools(self) -> None:
@@ -1691,15 +1736,15 @@ class AncestorBuildLockTest(_BuilderTestBase):
         self.install_dir = self.context.install_dir()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_reuses_existing_intact_binary_before_flock(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
         # Staged binary exists without a stamp so it misses the fast path.
         tool_bin = self._stage_tool("tool-a", install_dir=self.install_dir)
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired when ancestor holds .build_lock"
         )
         resolved = builder.ensure_registered_host_tool(
@@ -1713,17 +1758,17 @@ class AncestorBuildLockTest(_BuilderTestBase):
         )
         self.assertIn("WARNING:", self.stderr_buf.getvalue())
         self.assertIn(str(os.getpid()), self.stderr_buf.getvalue())
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_fails_before_flock_when_unbuilt(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired when ancestor holds .build_lock"
         )
         with self.assertRaises(builder.HostToolBuildError) as exc:
@@ -1738,23 +1783,18 @@ class AncestorBuildLockTest(_BuilderTestBase):
         self.assertIn("ERROR:", self.stderr_buf.getvalue())
         self.assertIn(str(os.getpid()), self.stderr_buf.getvalue())
         self.assertIn("ancestor", str(exc.exception))
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_fails_before_flock_when_force_build(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
-        # Exercise the inside-build_dir .build_lock fallback location as well.
-        self.lock_file.unlink()
-        (self.build_dir / ".build_lock").write_text(
-            f"{os.getpid()}\n", encoding="utf-8"
-        )
         self._stage_tool("tool-a", install_dir=self.install_dir)
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired when ancestor holds .build_lock"
         )
         with self.assertRaises(builder.HostToolBuildError):
@@ -1768,14 +1808,14 @@ class AncestorBuildLockTest(_BuilderTestBase):
             "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
         )
         self.assertIn("ERROR:", self.stderr_buf.getvalue())
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
-    @mock.patch.object(builder, "fcntl", autospec=True, spec_set=True)
+    @mock.patch.object(lock_utils, "BlockingFileLock", autospec=True)
     def test_fails_before_flock_when_staged_binary_broken(
         self,
-        mock_fcntl: mock.MagicMock,
+        mock_lock: mock.MagicMock,
         mock_build: mock.MagicMock,
     ) -> None:
         self._stage_tool("tool-a", install_dir=self.install_dir)
@@ -1783,7 +1823,7 @@ class AncestorBuildLockTest(_BuilderTestBase):
         rt_dir.mkdir(parents=True, exist_ok=True)
         (rt_dir / "dangling.so").symlink_to(self.fuchsia_dir / "missing.so")
 
-        mock_fcntl.flock.side_effect = AssertionError(
+        mock_lock.side_effect = AssertionError(
             "flock must not be acquired when ancestor holds .build_lock"
         )
         with self.assertRaises(builder.HostToolBuildError):
@@ -1796,7 +1836,7 @@ class AncestorBuildLockTest(_BuilderTestBase):
             "[fx-registry] error 'tool-a'", self.stderr_buf.getvalue()
         )
         self.assertIn("ERROR:", self.stderr_buf.getvalue())
-        mock_fcntl.flock.assert_not_called()
+        mock_lock.assert_not_called()
         mock_build.assert_not_called()
 
     @mock.patch.object(builder, "subprocess", autospec=True, spec_set=True)
@@ -1825,14 +1865,22 @@ class AncestorBuildLockTest(_BuilderTestBase):
         self.assertIn("ancestor", str(exc.exception))
         mock_subprocess.Popen.assert_not_called()
 
-    @mock.patch.object(builder, "_is_ancestor_pid", autospec=True)
+    @mock.patch.object(
+        lock_utils, "find_active_build_pid", return_value="9999", autospec=True
+    )
+    @mock.patch.object(
+        lock_utils,
+        "find_ancestor_build_pid",
+        return_value=None,
+        autospec=True,
+    )
     @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
     def test_non_ancestor_build_lock_reuses_existing_binary_under_flock(
         self,
         mock_build: mock.MagicMock,
-        mock_is_ancestor: mock.MagicMock,
+        mock_find_ancestor: mock.MagicMock,
+        mock_find_active: mock.MagicMock,
     ) -> None:
-        mock_is_ancestor.return_value = False
         tool_bin = self._stage_tool("tool-a", install_dir=self.install_dir)
         resolved = builder.ensure_registered_host_tool(
             self.context.with_build_dir(self.build_dir),
@@ -1842,50 +1890,13 @@ class AncestorBuildLockTest(_BuilderTestBase):
         self.assertEqual(resolved, tool_bin)
         self.assertIn("active fx build", self.stderr_buf.getvalue())
         self.assertIn("WARNING:", self.stderr_buf.getvalue())
+        mock_find_ancestor.assert_called_once_with(self.build_dir)
+        mock_find_active.assert_called_once_with(self.build_dir)
         mock_build.assert_not_called()
-
-    def test_is_ancestor_pid_matches_pid_1_self(self) -> None:
-        # Inside PID namespaces (e.g. nsjail on Swarming), the test process
-        # itself can execute as PID 1.
-        with mock.patch.object(os, "getpid", return_value=1):
-            self.assertTrue(builder._is_ancestor_pid("1"))
-            self.assertFalse(builder._is_ancestor_pid("42"))
-            self.assertFalse(builder._is_ancestor_pid("0"))
-            self.assertFalse(builder._is_ancestor_pid(""))
-            self.assertFalse(builder._is_ancestor_pid("not-a-pid"))
-
-    def test_is_ancestor_pid_walks_proc_chain_through_pid_1(self) -> None:
-        fake_proc = self.fuchsia_dir / "fake_proc"
-        (fake_proc / "42").mkdir(parents=True)
-        (fake_proc / "42/stat").write_text(
-            "42 (python3 (test)) S 10 1 1 0 -1\n", encoding="utf-8"
-        )
-        (fake_proc / "10").mkdir(parents=True)
-        (fake_proc / "10/stat").write_text(
-            "10 (fx-build) S 1 1 1 0 -1\n", encoding="utf-8"
-        )
-        # Process injected into a PID namespace (ppid == 0) is not a descendant
-        # of PID 1.
-        (fake_proc / "43").mkdir(parents=True)
-        (fake_proc / "43/stat").write_text(
-            "43 (exec-tool) S 0 0 0 0 -1\n", encoding="utf-8"
-        )
-
-        with mock.patch.object(os, "getpid", return_value=42):
-            self.assertTrue(builder._is_ancestor_pid("42", proc_root=fake_proc))
-            self.assertTrue(builder._is_ancestor_pid("10", proc_root=fake_proc))
-            self.assertTrue(builder._is_ancestor_pid("1", proc_root=fake_proc))
-            self.assertFalse(
-                builder._is_ancestor_pid("99", proc_root=fake_proc)
-            )
-
-        with mock.patch.object(os, "getpid", return_value=43):
-            self.assertTrue(builder._is_ancestor_pid("43", proc_root=fake_proc))
-            self.assertFalse(builder._is_ancestor_pid("1", proc_root=fake_proc))
 
 
 class BuilderHelpersTest(_BuilderTestBase):
-    def test_module_path_and_lock_constants(self) -> None:
+    def test_module_path_constants(self) -> None:
         self.assertEqual(
             builder._DEFAULT_BAZEL_TOP_DIR_REL, Path("gen/build/bazel")
         )
@@ -1893,7 +1904,6 @@ class BuilderHelpersTest(_BuilderTestBase):
             builder._BAZEL_TOP_DIR_CFG_REL,
             Path("build/bazel/config/bazel_top_dir"),
         )
-        self.assertEqual(builder._BUILD_LOCK_SUFFIX, ".build_lock")
 
     def test_env_helpers_require_explicit_env_mapping(self) -> None:
         for fn in (
@@ -1946,51 +1956,55 @@ class BuilderHelpersTest(_BuilderTestBase):
             build_dir / "custom/bazel_top",
         )
 
-    def test_acquire_tool_staging_lock_uncontended_contended_and_cleanup(
+    @mock.patch.object(builder, "_run_bazel_build_and_stage", autospec=True)
+    @mock.patch.object(
+        lock_utils, "BlockingFileLock", autospec=True, spec_set=True
+    )
+    def test_skips_rebuild_when_updated_while_waiting_for_staging_lock(
         self,
+        mock_lock_cls: mock.MagicMock,
+        mock_build: mock.MagicMock,
     ) -> None:
-        lock_file = self.fuchsia_dir / "out/_fx_host_tools/.stamps/my-tool.lock"
+        target = "//tools/demo:my-tool"
         stderr_buf = io.StringIO()
+        ctx = self._make_context(
+            build_dir=self.fuchsia_dir / "out/default",
+            env={"FX_OUTPUT_REGISTRY_ACTIONS": "1"},
+            stderr=stderr_buf,
+        )
+        paths = builder._ToolStagingPaths.for_tool(ctx.install_dir(), "my-tool")
+        tool_bin = paths.tool_bin
 
-        with builder._acquire_tool_staging_lock(
-            lock_file, "my-tool", stderr_buf
-        ) as waited:
-            self.assertFalse(waited)
-        self.assertEqual(stderr_buf.getvalue(), "")
+        # Simulate a concurrent invocation staging the tool and stamp while this
+        # caller waits to acquire BlockingFileLock.
+        def fake_enter() -> mock.MagicMock:
+            self._stage_tool("my-tool", install_dir=paths.install_dir)
+            paths.stamp_file.parent.mkdir(parents=True, exist_ok=True)
+            stamp_hash = builder.compute_stamp_hash(self.fuchsia_dir, target)
+            paths.stamp_file.write_text(f"{stamp_hash}\n", encoding="utf-8")
+            return mock_lock_instance
 
-        flock_calls: list[int] = []
+        mock_lock_instance = mock_lock_cls.return_value
+        mock_lock_instance.waited = True
+        mock_lock_instance.__enter__.side_effect = fake_enter
 
-        def fake_flock(_fd: int, op: int) -> None:
-            flock_calls.append(op)
-            if op == (fcntl.LOCK_EX | fcntl.LOCK_NB):
-                raise BlockingIOError("busy")
+        resolved = builder.ensure_registered_host_tool(
+            ctx, "my-tool", entry={"target": target}
+        )
 
-        with mock.patch.object(
-            builder, "fcntl", autospec=True, spec_set=True
-        ) as mock_fcntl:
-            mock_fcntl.LOCK_EX = fcntl.LOCK_EX
-            mock_fcntl.LOCK_NB = fcntl.LOCK_NB
-            mock_fcntl.LOCK_UN = fcntl.LOCK_UN
-            mock_fcntl.flock.side_effect = fake_flock
-            with self.assertRaises(RuntimeError):
-                with builder._acquire_tool_staging_lock(
-                    lock_file, "my-tool", stderr_buf
-                ) as waited:
-                    self.assertTrue(waited)
-                    raise RuntimeError("boom")
-
+        self.assertEqual(resolved, tool_bin)
+        mock_lock_cls.assert_called_once_with(
+            paths.lock_file,
+            waiting_message=(
+                "Waiting for concurrent build of host tool 'my-tool'..."
+            ),
+            message_stream=stderr_buf,
+        )
         self.assertIn(
-            "Waiting for concurrent build of host tool 'my-tool'...",
+            "updated by concurrent invocation while waiting for lock",
             stderr_buf.getvalue(),
         )
-        self.assertSequenceEqual(
-            flock_calls,
-            (
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-                fcntl.LOCK_EX,
-                fcntl.LOCK_UN,
-            ),
-        )
+        mock_build.assert_not_called()
 
     def test_find_binary_in_bep_precedence_and_validation(self) -> None:
         bazel_top_dir = self.fuchsia_dir / "out/default/gen/build/bazel"
@@ -2117,6 +2131,35 @@ class BuilderHelpersTest(_BuilderTestBase):
                 script_to_run = extract_dir / "builder.py"
             completed = subprocess.run(
                 [sys.executable, "-S", str(script_to_run), "--help"],
+                env={"PYTHONSAFEPATH": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertIn("usage:", completed.stdout.lower())
+
+    def test_cli_help_without_checkout_sentinels_under_safepath(self) -> None:
+        # Reproduce Swarming CAS / Bazel runfiles layouts where neither
+        # `.fx-root` nor `.jiri_manifest` (nor `__init__.py`) is present.
+        staged_modules = (
+            ("tools/devshell/fx_cli/builder.py", builder),
+            ("tools/devshell/fx_cli/registry.py", builder.registry),
+            ("build/scripts/lock_utils.py", lock_utils),
+            ("build/profile/procfs.py", lock_utils.procfs),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            isolate_root = Path(tmp) / "isolate"
+            for rel_path, mod in staged_modules:
+                dest = isolate_root / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(inspect.getsource(mod), encoding="utf-8")
+
+            staged_builder_py = (
+                isolate_root / "tools/devshell/fx_cli/builder.py"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-S", str(staged_builder_py), "--help"],
                 env={"PYTHONSAFEPATH": "1"},
                 capture_output=True,
                 text=True,

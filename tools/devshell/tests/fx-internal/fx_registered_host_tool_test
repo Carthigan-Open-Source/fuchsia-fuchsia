@@ -7,6 +7,8 @@
 
 BT_FILE_DEPS=(
   "build/bazel/config/bazel_top_dir"
+  "build/profile/procfs.py"
+  "build/scripts/lock_utils.py"
   "scripts/fx"
   "scripts/fx-env.sh"
   "scripts/fx-help.awk"
@@ -910,7 +912,7 @@ EOF
 TEST_supports_spaces_in_fuchsia_dir() {
   local spaced_dir="${BT_TEMP_DIR}/dir with spaces"
   mkdir -p "${spaced_dir}"
-  cp -a "${BT_TEMP_DIR}/scripts" "${BT_TEMP_DIR}/tools" "${BT_TEMP_DIR}/.fx-root" "${spaced_dir}/"
+  cp -a "${BT_TEMP_DIR}/build" "${BT_TEMP_DIR}/scripts" "${BT_TEMP_DIR}/tools" "${BT_TEMP_DIR}/.fx-root" "${spaced_dir}/"
   mkdir -p "$(dirname "${spaced_dir}/${_TEST_PY3#"${BT_TEMP_DIR}/"}")"
   ln -sf "$(command -v python3)" "${spaced_dir}/${_TEST_PY3#"${BT_TEMP_DIR}/"}"
 

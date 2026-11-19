@@ -31,7 +31,10 @@ if (is_host) {
   # can't translate yet. These run the same tests at build time.
   python_build_time_tests("procfs_test") {
     tests = [ "procfs_test.py" ]
-    deps = [ ":procfs" ]
+    deps = [
+      ":procfs",
+      ":procfs_test_utils",
+    ]
   }
 
   python_build_time_tests("system_profiler_test") {
@@ -92,6 +95,16 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   python_library("procfs") {
     sources = [ "procfs.py" ]
+    visibility = [
+      ":*",
+      "//build/scripts:*",
+    ]
+    enable_mypy = false
+  }
+}
+if (is_host) {
+  python_library("procfs_test_utils") {
+    sources = [ "procfs_test_utils.py" ]
     visibility = [
       ":*",
       "//build/scripts:*",

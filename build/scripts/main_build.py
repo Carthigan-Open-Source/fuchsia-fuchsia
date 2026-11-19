@@ -27,7 +27,6 @@ import json
 import os
 import pathlib
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -45,6 +44,7 @@ from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
 from build.resultstore import rs_profile
 from build.scripts import (
     build_timeout,
+    lock_utils,
     properties,
     pstree,
     python_subprocess,
@@ -287,10 +287,6 @@ class FuchsiaBuildConfig(object):
             timeout_grace_period=args.timeout_grace_period,
             summarize_failures=summarize_failures_val,
         )
-
-
-def check_shell_command(cmd: str) -> bool:
-    return shutil.which(cmd) is not None
 
 
 def _collect_rbe_metadata(reproxy_log_dir: pathlib.Path) -> JSONObject:
@@ -612,39 +608,32 @@ class BuildLock:
     def __init__(
         self, build_dir: pathlib.Path, print_message: bool = False
     ) -> None:
-        # LINT.IfChange(build_lock)
-        self.build_lock_file = pathlib.Path(f"{build_dir}.build_lock")
-        # LINT.ThenChange(//tools/devshell/lib/vars.sh:build_lock, //tools/devshell/fx_cli/builder.py:build_lock)
-        self._has_shlock = check_shell_command("shlock")
+        self.build_lock_file = lock_utils.build_lock_path(build_dir)
         self.print_message = print_message
+        self._lock = lock_utils.BlockingFileLock(
+            self.build_lock_file,
+            write_pid=True,
+            waiting_message=(
+                f"Locked by {self.build_lock_file}..."
+                if print_message
+                else None
+            ),
+            acquired_message=(
+                # This message is critical for AI agents to understand when a
+                # build is proceeding after acquiring a lock. Do not remove.
+                "Lock acquired, proceeding with build."
+                if print_message
+                else None
+            ),
+            released_message="Build completed." if print_message else None,
+        )
 
     def __enter__(self) -> Self:
-        if self._has_shlock:
-            while (
-                subprocess.call(
-                    [
-                        "shlock",
-                        "-f",
-                        str(self.build_lock_file),
-                        "-p",
-                        str(os.getpid()),
-                    ]
-                )
-                != 0
-            ):
-                time.sleep(0.1)
-
-            if self.print_message:
-                # This message is critical for AI agents to understand when a build
-                # is proceeding after acquiring a lock. Do not remove.
-                print("Lock acquired, proceeding with build.")
+        self._lock.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._has_shlock:
-            self.build_lock_file.unlink(missing_ok=True)
-        if self.print_message:
-            print("Build completed.")
+        self._lock.__exit__(exc_type, exc_val, exc_tb)
 
 
 def resolve_source_dir(environ: dict[str, str]) -> pathlib.Path:

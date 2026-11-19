@@ -622,7 +622,7 @@ function fx-config-read {
 
   # LINT.IfChange(build_lock)
   _FX_LOCK_FILE="${FUCHSIA_BUILD_DIR}.build_lock"
-  # LINT.ThenChange(//build/scripts/main_build.py:build_lock, //tools/devshell/fx_cli/builder.py:build_lock)
+  # LINT.ThenChange(//build/scripts/lock_utils.py:build_lock)
 }
 
 # Evaluates $@ if $FUCHSIA_NODENAME or $FUCHSIA_DEVICE_ADDR have been set by the
@@ -1359,6 +1359,9 @@ function fx-cpu-count {
 }
 
 
+# Deprecated (unused in-tree): `fx build` now acquires `_FX_LOCK_FILE` via
+# `fcntl.flock` in `//build/scripts/lock_utils.py` (`main_build.py`), which is
+# not mutually exclusive with `shlock`.
 # Use a lock file around a command if possible.
 # Print a message if the lock isn't immediately entered,
 # and block until it is.

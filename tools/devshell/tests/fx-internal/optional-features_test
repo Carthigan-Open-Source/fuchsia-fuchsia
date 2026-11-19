@@ -6,6 +6,8 @@
 ### Test expected behavior of optional features library
 
 BT_FILE_DEPS=(
+  "build/profile/procfs.py"
+  "build/scripts/lock_utils.py"
   "scripts/fx"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"

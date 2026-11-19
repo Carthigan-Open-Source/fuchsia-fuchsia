@@ -228,6 +228,7 @@ if (is_host) {
       ":remotetool",
       ":reproxy_wrap",
       ":textpb",
+      "//build/scripts:lock_utils_lib",
     ]
   }
 

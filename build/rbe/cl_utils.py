@@ -10,7 +10,6 @@ import collections
 import contextlib
 import dataclasses
 import datetime
-import fcntl
 import filecmp
 import os
 import re
@@ -31,7 +30,6 @@ from pathlib import Path
 from typing import (
     IO,
     Any,
-    Self,
     TextIO,
 )
 
@@ -753,37 +751,6 @@ def exec_relaunch(
     # Workaround: fork a subprocess
     sys.exit(subprocess.call(command, env=env))
     assert False, "exec_relaunch() should never return"
-
-
-#####################################################################
-class BlockingFileLock(object):
-    """A minimal mutual exclusion lock (blocking)."""
-
-    def __init__(self, lockfile: Path):
-        self._lockfile: Path = lockfile
-        self._lockfile_fd: int | None = None
-
-    def _acquire(self) -> None:
-        lockfile_fd = os.open(self._lockfile, os.O_RDWR | os.O_CREAT, 0o644)
-        fcntl.flock(lockfile_fd, fcntl.LOCK_EX)  # Blocking
-        self._lockfile_fd = lockfile_fd
-
-    def _release(self) -> None:
-        lockfile_fd = self._lockfile_fd
-        if not lockfile_fd:
-            return
-        self._lockfile_fd = None
-        fcntl.flock(lockfile_fd, fcntl.LOCK_UN)
-        os.close(lockfile_fd)
-        # Do not remove the lock file:
-        # https://stackoverflow.com/questions/17708885/flock-removing-locked-file-without-race-condition
-
-    def __enter__(self) -> Self:
-        self._acquire()
-        return self
-
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        self._release()
 
 
 #####################################################################

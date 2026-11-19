@@ -209,6 +209,7 @@ host_script_test_data("fx_bash_tests") {
         "//build/rbe/rbe_settings.py",
         "//build/resultstore/rs_profile.py",
         "//build/scripts/build_timeout.py",
+        "//build/scripts/lock_utils.py",
         "//build/scripts/properties.py",
         "//build/scripts/pstree.py",
         "//build/scripts/python_forkserver/setting.py",

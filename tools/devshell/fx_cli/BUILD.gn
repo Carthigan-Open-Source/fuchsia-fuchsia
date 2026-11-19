@@ -3,9 +3,25 @@
 # found in the LICENSE file.
 
 import("//build/python/python_host_test.gni")
+import("//build/python/python_library.gni")
 import("//build/testing/host_test_data.gni")
 
 if (is_host) {
+  python_library("build_profile_procfs_pyz_lib") {
+    library_name = "build/profile"
+    source_root = "//build/profile"
+    sources = [ "procfs.py" ]
+    enable_mypy = false
+  }
+
+  python_library("build_scripts_lock_utils_pyz_lib") {
+    library_name = "build/scripts"
+    source_root = "//build/scripts"
+    sources = [ "lock_utils.py" ]
+    library_deps = [ ":build_profile_procfs_pyz_lib" ]
+    enable_mypy = false
+  }
+
   python_host_test("builder_test") {
     main_source = "builder_test.py"
     sources = [
@@ -13,6 +29,7 @@ if (is_host) {
       "builder.py",
       "registry.py",
     ]
+    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
   }
 
   python_host_test("fx_builtins_test") {
@@ -25,6 +42,7 @@ if (is_host) {
       "metadata.py",
       "registry.py",
     ]
+    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",
@@ -60,6 +78,7 @@ if (is_host) {
       "metrics.py",
       "registry.py",
     ]
+    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
     data_package_name = "data"
     data_sources = [
       "//tools/devshell/lib/agent_session_ids.txt",

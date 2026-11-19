@@ -23,6 +23,7 @@ test_suite(
         "//build/bazel/scripts:fetch_cipd_prebuilt_test",
         "//build/bazel/scripts:generate_fx_host_tool_test",
         "//build/go:verify_golden_go_proto_file_test",
+        "//build/scripts:host_tests",
         "//build/sdk/generate_version_history:generate_version_history_unittest",
         "//build/testing/formal_verification:host_tests",
         "//build/tracer:action_tracer_test",
