@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_ATTACHMENTS_PREVIOUS_BOOT_LOG_H_
-#define SRC_DEVELOPER_FORENSICS_FEEDBACK_ATTACHMENTS_PREVIOUS_BOOT_LOG_H_
+#ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_PREVIOUS_BOOT_LOGS_SINGLE_PREVIOUS_BOOT_LOGS_H_
+#define SRC_DEVELOPER_FORENSICS_FEEDBACK_PREVIOUS_BOOT_LOGS_SINGLE_PREVIOUS_BOOT_LOGS_H_
 
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
@@ -23,10 +23,10 @@ namespace forensics::feedback {
 // |delete_previous_boot_log_at| of device runtime. When the previous boot log is collected, the
 // previous boot log will also be lazily deleted if more than |delete_previous_boot_log_at| of
 // device uptime has passed.
-class PreviousBootLog : public FileBackedProvider {
+class SinglePreviousBootLogs : public FileBackedProvider {
  public:
-  PreviousBootLog(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-                  std::optional<zx::duration> delete_previous_boot_log_at, std::string path);
+  SinglePreviousBootLogs(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
+                         std::optional<zx::duration> delete_previous_boot_log_at, std::string path);
 
   // Returns a promise, that is immediately available, to the previous boot log.
   ::fpromise::promise<AttachmentData> Get(uint64_t ticket) override;
@@ -38,9 +38,9 @@ class PreviousBootLog : public FileBackedProvider {
   bool is_file_deleted_;
   std::string path_;
   std::optional<zx::time_boot> delete_previous_boot_log_at_;
-  fxl::WeakPtrFactory<PreviousBootLog> weak_factory_{this};
+  fxl::WeakPtrFactory<SinglePreviousBootLogs> weak_factory_{this};
 };
 
 }  // namespace forensics::feedback
 
-#endif  // SRC_DEVELOPER_FORENSICS_FEEDBACK_ATTACHMENTS_PREVIOUS_BOOT_LOG_H_
+#endif  // SRC_DEVELOPER_FORENSICS_FEEDBACK_PREVIOUS_BOOT_LOGS_SINGLE_PREVIOUS_BOOT_LOGS_H_

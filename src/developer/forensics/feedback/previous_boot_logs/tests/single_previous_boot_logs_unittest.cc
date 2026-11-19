@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/developer/forensics/feedback/attachments/previous_boot_log.h"
+#include "src/developer/forensics/feedback/previous_boot_logs/single_previous_boot_logs.h"
 
 #include <lib/async/cpp/executor.h>
 
@@ -18,9 +18,9 @@
 
 namespace forensics::feedback {
 
-class PreviousBootLogTest : public UnitTestFixture {
+class SinglePreviousBootLogsTest : public UnitTestFixture {
  public:
-  PreviousBootLogTest() : executor_(dispatcher()), clock_(dispatcher()) {}
+  SinglePreviousBootLogsTest() : executor_(dispatcher()), clock_(dispatcher()) {}
 
  protected:
   async::Executor& GetExecutor() { return executor_; }
@@ -46,14 +46,14 @@ class PreviousBootLogTest : public UnitTestFixture {
   files::ScopedTempDir dir_;
 };
 
-TEST_F(PreviousBootLogTest, PreviousBootLogDeletedAfterDeviceUptimeThresholdReached) {
+TEST_F(SinglePreviousBootLogsTest, PreviousBootLogDeletedAfterDeviceUptimeThresholdReached) {
   const uint64_t kTicket = 21;
   const std::string path = NewFile();
 
   // Check that the file exists
   EXPECT_TRUE(files::IsFile(path));
 
-  PreviousBootLog previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
   EXPECT_TRUE(files::IsFile(path));
 
   RunLoopFor(zx::sec(5));
@@ -69,11 +69,11 @@ TEST_F(PreviousBootLogTest, PreviousBootLogDeletedAfterDeviceUptimeThresholdReac
   EXPECT_FALSE(files::IsFile(path));
 }
 
-TEST_F(PreviousBootLogTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
+TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
   const std::string path = NewFile();
   const uint64_t kTicket = 21;
 
-  PreviousBootLog previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
 
   AttachmentData attachment(Error::kNotSet);
   GetExecutor().schedule_task(
@@ -86,16 +86,17 @@ TEST_F(PreviousBootLogTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
   EXPECT_TRUE(files::IsFile(path));
 }
 
-TEST_F(PreviousBootLogTest, NoPreviousBootLog) {
-  // Create a file even though we're testing what happens when PreviousBootLog thinks there's no
-  // file. This will let us ensure PreviousBootLog doesn't attempt to delete the file.
+TEST_F(SinglePreviousBootLogsTest, NoPreviousBootLog) {
+  // Create a file even though we're testing what happens when SinglePreviousBootLogs thinks
+  // there's no file. This will let us ensure SinglePreviousBootLogs doesn't attempt to delete the
+  // file.
   const std::string path = NewFile();
   const uint64_t kTicket = 21;
 
   EXPECT_TRUE(files::IsFile(path));
 
-  PreviousBootLog previous_boot_log_(dispatcher(), Clock(),
-                                     /*delete_previous_boot_log_at=*/std::nullopt, path);
+  SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(),
+                                            /*delete_previous_boot_log_at=*/std::nullopt, path);
   GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
                                   .and_then([](const AttachmentData& result) {
                                     ASSERT_TRUE(result.HasError());
@@ -109,13 +110,13 @@ TEST_F(PreviousBootLogTest, NoPreviousBootLog) {
   EXPECT_TRUE(files::IsFile(path));
 }
 
-TEST_F(PreviousBootLogTest, LazilyDeleted) {
+TEST_F(SinglePreviousBootLogsTest, LazilyDeleted) {
   const uint64_t kTicket = 21;
   const std::string path = NewFile();
   files::WriteFile(path, "test data");
 
   timekeeper::TestClock clock;
-  PreviousBootLog previous_boot_log_(dispatcher(), &clock, zx::sec(5), path);
+  SinglePreviousBootLogs previous_boot_log_(dispatcher(), &clock, zx::sec(5), path);
   EXPECT_TRUE(files::IsFile(path));
 
   std::optional<AttachmentData> result = std::nullopt;

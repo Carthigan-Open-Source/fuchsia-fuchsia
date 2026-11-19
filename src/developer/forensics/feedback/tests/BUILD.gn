@@ -343,27 +343,6 @@ cc_test_executable("previous_boot_inspect_unittest_exe") {
   ]
 }
 
-cc_test_executable("previous_boot_log_unittest_exe") {
-  testonly = true
-
-  sources = [ "previous_boot_log_unittest.cc" ]
-
-  deps = [
-    "//sdk/lib/sys/cpp/testing:cpp",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/feedback/attachments:previous_boot_log",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/testing:gmatchers",
-    "//src/developer/forensics/testing:gpretty_printers",
-    "//src/developer/forensics/testing:gtest_with_syslog_main",
-    "//src/developer/forensics/testing:unit_test_fixture",
-    "//src/developer/forensics/utils:errors",
-    "//src/lib/timekeeper:testing",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-  ]
-}
-
 cc_test_executable("kernel_log_integration_test_exe") {
   testonly = true
 
@@ -715,14 +694,6 @@ fuchsia_unittest_component("previous_boot_inspect_unittest") {
   ]
 }
 
-fuchsia_unittest_component("previous_boot_log_unittest") {
-  deps = [
-    ":previous_boot_log_unittest_exe",
-    "//src/sys/test_runners:tmp_storage",
-    "//src/sys/test_runners/gtest:death_test",
-  ]
-}
-
 fuchsia_test_component("kernel_log_integration_test") {
   manifest = "meta/kernel_log_integration_test.cml"
 
@@ -815,7 +786,6 @@ fuchsia_test_package("feedback-tests") {
     ":inspect_unittest",
     ":intl_provider_unittest",
     ":previous_boot_inspect_unittest",
-    ":previous_boot_log_unittest",
     ":main_service_unittest",
     ":namespace_init_unittest",
     ":network_watcher_unittest",

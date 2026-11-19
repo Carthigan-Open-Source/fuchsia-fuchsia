@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/developer/forensics/feedback/attachments/previous_boot_log.h"
+#include "src/developer/forensics/feedback/previous_boot_logs/single_previous_boot_logs.h"
 
 #include <lib/async/cpp/task.h>
 #include <lib/fpromise/promise.h>
@@ -13,9 +13,9 @@
 
 namespace forensics::feedback {
 
-PreviousBootLog::PreviousBootLog(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-                                 const std::optional<zx::duration> delete_previous_boot_log_at,
-                                 std::string path)
+SinglePreviousBootLogs::SinglePreviousBootLogs(
+    async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
+    const std::optional<zx::duration> delete_previous_boot_log_at, std::string path)
     : FileBackedProvider(path),
       dispatcher_(dispatcher),
       clock_(clock),
@@ -29,7 +29,7 @@ PreviousBootLog::PreviousBootLog(async_dispatcher_t* dispatcher, timekeeper::Clo
 
   // The previous boot logs will eventually be lazily deleted, but we should still try to
   // proactively delete them to save space.
-  fxl::WeakPtr<PreviousBootLog> self = weak_factory_.GetWeakPtr();
+  fxl::WeakPtr<SinglePreviousBootLogs> self = weak_factory_.GetWeakPtr();
   async::PostDelayedTask(
       dispatcher_,
       [self] {
@@ -44,7 +44,7 @@ PreviousBootLog::PreviousBootLog(async_dispatcher_t* dispatcher, timekeeper::Clo
       zx::time_monotonic(0) + *delete_previous_boot_log_at - clock_->MonotonicNow());
 }
 
-::fpromise::promise<AttachmentData> PreviousBootLog::Get(const uint64_t ticket) {
+::fpromise::promise<AttachmentData> SinglePreviousBootLogs::Get(const uint64_t ticket) {
   // Lazily check if the previous boot log should be deleted because we have no easy way to schedule
   // async work based on the boot clock.
   if (!is_file_deleted_ && delete_previous_boot_log_at_.has_value() &&

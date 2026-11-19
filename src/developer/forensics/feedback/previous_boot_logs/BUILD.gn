@@ -17,3 +17,25 @@ source_set("boot_info") {
 
   deps = [ "//third_party/rapidjson" ]
 }
+
+source_set("previous_boot_logs") {
+  sources = [
+    "single_previous_boot_logs.cc",
+    "single_previous_boot_logs.h",
+  ]
+
+  public_deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit-promise",
+    "//src/developer/forensics/feedback/attachments",
+    "//src/developer/forensics/feedback/attachments:file_backed_provider",
+    "//src/lib/fxl",
+    "//src/lib/timekeeper",
+    "//zircon/system/ulib/zx",
+  ]
+
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/files",
+  ]
+}

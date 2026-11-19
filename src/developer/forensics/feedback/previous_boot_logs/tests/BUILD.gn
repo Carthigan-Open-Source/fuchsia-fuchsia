@@ -22,6 +22,25 @@ cc_test_executable("boot_info_unittest_exe") {
   ]
 }
 
+cc_test_executable("single_previous_boot_logs_unittest_exe") {
+  testonly = true
+
+  sources = [ "single_previous_boot_logs_unittest.cc" ]
+
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//src/developer/forensics/feedback/attachments",
+    "//src/developer/forensics/feedback/previous_boot_logs",
+    "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/utils:errors",
+    "//src/lib/files",
+    "//src/lib/timekeeper:testing",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 ###############################################################################
 # COMPONENTS
 ###############################################################################
@@ -29,11 +48,26 @@ fuchsia_unittest_component("boot_info_unittest") {
   deps = [ ":boot_info_unittest_exe" ]
 }
 
+fuchsia_unittest_component("single_previous_boot_logs_unittest") {
+  deps = [
+    ":single_previous_boot_logs_unittest_exe",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+}
+
 ###############################################################################
 # PACKAGES
 ###############################################################################
 fuchsia_test_package("previous-boot-logs-tests") {
-  test_components = [ ":boot_info_unittest" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+  test_components = [
+    ":boot_info_unittest",
+    ":single_previous_boot_logs_unittest",
+  ]
 }
 
 ###############################################################################

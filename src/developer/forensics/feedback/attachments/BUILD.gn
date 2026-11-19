@@ -112,24 +112,6 @@ source_set("kernel_log") {
   ]
 }
 
-source_set("previous_boot_log") {
-  sources = [
-    "previous_boot_log.cc",
-    "previous_boot_log.h",
-  ]
-
-  public_deps = [
-    ":attachments",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/sys/cpp",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback/attachments:file_backed_provider",
-  ]
-}
-
 source_set("previous_boot_inspect") {
   sources = [
     "previous_boot_inspect.cc",
