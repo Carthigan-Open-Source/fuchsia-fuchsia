@@ -1621,6 +1621,10 @@ TEST(SignalHandling, FaultingAddress) {
       if (reinterpret_cast<uintptr_t>(siginfo->si_addr) != faulting_address) {
         abort();
       }
+      // Nothing can be mapped at this address.
+      if (siginfo->si_code != SEGV_MAPERR) {
+        abort();
+      }
       // Yay, all good. Exit our child process cleanly.
       _exit(0);
     };
