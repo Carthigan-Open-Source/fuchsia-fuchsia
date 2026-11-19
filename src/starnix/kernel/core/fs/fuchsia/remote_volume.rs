@@ -321,8 +321,12 @@ pub fn new_remote_vol(
 
     let open_flags =
         fio::PERM_READABLE | fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_DIRECTORY;
-    let (root, subdir) =
-        kernel.open_ns_dir(key_location, open_flags, NamespaceNodePurpose::VolumeKeys)?;
+    let (root, subdir) = kernel.open_ns_dir(
+        current_task,
+        key_location,
+        open_flags,
+        NamespaceNodePurpose::VolumeKeys,
+    )?;
 
     let open_rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
     let subdir = if subdir.is_empty() { ".".to_string() } else { subdir };

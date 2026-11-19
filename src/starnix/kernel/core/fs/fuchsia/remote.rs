@@ -100,6 +100,7 @@ pub fn new_remote_fs(
         create_flags |= fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE;
     }
     let (root_proxy, subdir) = kernel.open_ns_dir(
+        current_task,
         requested_path,
         create_flags,
         NamespaceNodePurpose::DirectoryMount { read_only },

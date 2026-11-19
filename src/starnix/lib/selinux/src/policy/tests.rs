@@ -1226,6 +1226,10 @@ fn policy_genfscon_root_path() {
     let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
     let policy = parse_and_validate(policy_bytes);
 
+    assert!(policy.has_genfscon_for_fs("fs_with_path_rules".into()));
+    assert!(policy.has_genfscon_for_fs("fs_2_with_path_rules".into()));
+    assert!(!policy.has_genfscon_for_fs("unknown_fs".into()));
+
     {
         let context = policy.genfscon_label_for_fs_and_path(
             "fs_with_path_rules".into(),

@@ -548,6 +548,14 @@ impl SecurityServer {
         Ok(label)
     }
 
+    /// Returns whether a policy is loaded and defines any `genfscon` statements for `fs_type`.
+    pub fn has_genfscon_for_fs(&self, fs_type: NullessByteStr<'_>) -> bool {
+        let scope = RcuReadScope::new();
+        self.active_policy
+            .as_ref(&scope)
+            .is_some_and(|policy| policy.parsed.has_genfscon_for_fs(fs_type))
+    }
+
     /// Returns the [`SecurityId`] with which to label an [`FsNode`] in a filesystem of `fs_type`,
     /// at the specified filesystem-relative `node_path`. Callers are responsible for ensuring that
     /// this API is never called prior to a policy first being loaded, or for a filesystem that is

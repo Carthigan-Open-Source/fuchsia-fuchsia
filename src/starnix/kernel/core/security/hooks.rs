@@ -44,6 +44,7 @@ use super::{
 use crate::mm::{Mapping, MappingOptions, ProtectionFlags};
 use crate::perf::PerfEventFile;
 use crate::security::selinux_hooks::current_task_state;
+use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::loader::ResolvedProgram;
 use crate::task::{CurrentTask, Kernel, Task};
 use crate::vfs::fs_args::MountParams;
@@ -2062,6 +2063,23 @@ pub fn sb_mount(
     })
 }
 
+/// Checks if `current_task` has permission to open `path` in the container namespace for `purpose`.
+pub fn check_container_namespace_access(
+    current_task: &CurrentTask,
+    path: &str,
+    purpose: NamespaceNodePurpose,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.check_container_namespace_access");
+    if_selinux_else_default_ok(current_task, |security_server| {
+        selinux_hooks::superblock::check_container_namespace_access(
+            &selinux_hooks::build_permission_check(current_task, security_server),
+            current_task,
+            path,
+            purpose,
+        )
+    })
+}
+
 /// Checks permission before remounting `mount` with `new_mount_params`.
 /// Corresponds to the `sb_remount()` LSM hook.
 pub fn sb_remount(
@@ -4007,6 +4025,192 @@ mod tests {
                 Ok(())
             );
             assert_eq!(socket_accept(current_task, socket_downcasted, socket_downcasted), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn container_namespace_access_allowed_before_policy_load() {
+        spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/data",
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/data",
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/fbe_keys",
+                    NamespaceNodePurpose::VolumeKeys,
+                ),
+                Ok(())
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn container_namespace_access_allowed_without_fuchsia_ns_policy_rules() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_without_fuchsia_ns = include_bytes!(
+                "../../../lib/selinux/testdata/composite_policies/compiled/bounded_transition_policy"
+            )
+            .to_vec();
+            security_server.set_enforcing(true);
+            selinux_hooks::selinuxfs::selinuxfs_load_policy(current_task, policy_without_fuchsia_ns)
+                .expect("load policy without fuchsia_ns rules");
+            assert!(!security_server.has_genfscon_for_fs("fuchsia_ns".into()));
+
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(check_container_namespace_access(current_task, "/data", purpose), Ok(()));
+            }
+
+            // Reloading a policy that defines `genfscon fuchsia_ns` rules activates enforcement.
+            selinux_hooks::selinuxfs::selinuxfs_load_policy(
+                current_task,
+                testing::HOOKS_TESTS_BINARY_POLICY.to_vec(),
+            )
+            .expect("load policy with fuchsia_ns rules");
+            assert!(security_server.has_genfscon_for_fs("fuchsia_ns".into()));
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/data",
+                    NamespaceNodePurpose::VolumeKeys,
+                ),
+                error!(EACCES)
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn container_namespace_access_checked_after_policy_load() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let task_sid = security_server
+                .security_context_to_sid(b"u:object_r:test_fuchsia_ns_t:s0".into())
+                .expect("invalid security context");
+            testing::mutate_attrs_for_test(current_task, |attrs| attrs.current_sid = task_sid);
+
+            // `/pkg/data/system/` is labeled `fuchsia_ns_ro_dir_t`: read-only directory mounts
+            // are allowed on both the directory and subdirectories, while read-write mounts and
+            // volume-key opens are denied.
+            for path in ["/pkg/data/system", "/pkg/data/system/subdir"] {
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::DirectoryMount { read_only: true },
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::DirectoryMount { read_only: false },
+                    ),
+                    error!(EACCES)
+                );
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::VolumeKeys,
+                    ),
+                    error!(EACCES)
+                );
+            }
+
+            // `/userdata/metadata/` is labeled `fuchsia_ns_rw_dir_t`: both read-only and
+            // read-write directory mounts are allowed on the directory and subdirectories, while
+            // volume-key opens are denied.
+            for path in ["/userdata/metadata", "/userdata/metadata/subdir"] {
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::DirectoryMount { read_only: true },
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::DirectoryMount { read_only: false },
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        path,
+                        NamespaceNodePurpose::VolumeKeys,
+                    ),
+                    error!(EACCES)
+                );
+            }
+
+            // Sibling paths that merely share a non-directory string prefix with
+            // `/userdata/metadata/` fall back to `/` (`fuchsia_ns_unlabeled_t`) and are denied.
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/metadata_evil",
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                error!(EACCES)
+            );
+
+            // `/userdata/fbe_keys/` is labeled `fuchsia_ns_vol_keys_t`: volume-key opens
+            // (`blk_file` `{ open read write }`) are allowed, while directory mounts are denied.
+            assert_eq!(
+                check_container_namespace_access(
+                    current_task,
+                    "/userdata/fbe_keys",
+                    NamespaceNodePurpose::VolumeKeys,
+                ),
+                Ok(())
+            );
+            for read_only in [true, false] {
+                assert_eq!(
+                    check_container_namespace_access(
+                        current_task,
+                        "/userdata/fbe_keys",
+                        NamespaceNodePurpose::DirectoryMount { read_only },
+                    ),
+                    error!(EACCES)
+                );
+            }
+
+            // Unlisted paths fall back to `/` (`fuchsia_ns_unlabeled_t`) and are denied for all
+            // purposes.
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(
+                    check_container_namespace_access(current_task, "/data", purpose),
+                    error!(EACCES)
+                );
+            }
         })
         .await;
     }

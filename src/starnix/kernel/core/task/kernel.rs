@@ -1213,6 +1213,7 @@ impl Kernel {
     /// path (/bar). The caller of this method can expect /bar to be initialized.
     pub fn open_ns_dir(
         &self,
+        current_task: &CurrentTask,
         path: &str,
         open_flags: fio::Flags,
         purpose: NamespaceNodePurpose,
@@ -1221,6 +1222,8 @@ impl Kernel {
 
         match self.container_namespace.find_closest_channel(path) {
             Ok((root_channel, remaining_subdir)) => {
+                security::check_container_namespace_access(current_task, path, purpose)?;
+
                 let root_proxy = fio::DirectorySynchronousProxy::new(root_channel);
                 if !remaining_subdir.is_empty() {
                     syncio::directory_open_directory_sync(

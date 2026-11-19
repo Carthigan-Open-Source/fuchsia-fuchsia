@@ -227,6 +227,11 @@ impl PolicyIndex {
         }
     }
 
+    /// Returns whether the policy defines any `genfscon` statements for `fs_type`.
+    pub fn has_genfscon_for_fs(&self, fs_type: NullessByteStr<'_>) -> bool {
+        self.policy.has_genfscon_for_fs(fs_type)
+    }
+
     /// If there is a `genfscon` statement for the given filesystem type, returns the associated
     /// [`SecurityContext`], taking the `node_path` and optional `class` into account.
     pub fn genfscon_label_for_fs_and_path(

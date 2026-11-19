@@ -191,6 +191,11 @@ impl Policy {
             .flat_map(|entry| entry.paths().iter())
     }
 
+    /// Returns whether the policy defines any `genfscon` statements for `fs_type`.
+    pub fn has_genfscon_for_fs(&self, fs_type: NullessByteStr<'_>) -> bool {
+        self.genfscon_find_all(fs_type.as_bytes()).next().is_some()
+    }
+
     /// If there is a `genfscon` statement for the given filesystem type, returns the associated
     /// [`SecurityContext`], taking the `node_path` into account. `class` defines the type of
     /// the file in the given `node_path`. It can only be omitted when looking up the filesystem

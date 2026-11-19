@@ -60,6 +60,7 @@ impl RemoteBundle {
         let requested_path = std::str::from_utf8(&options.source)
             .map_err(|_| errno!(EINVAL, "source path is not utf8"))?;
         let (root_proxy, subdir) = kernel.open_ns_dir(
+            current_task,
             requested_path,
             fio::Flags::PROTOCOL_DIRECTORY,
             NamespaceNodePurpose::DirectoryMount { read_only: true },
