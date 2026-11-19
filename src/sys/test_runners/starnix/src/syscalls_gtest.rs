@@ -6,13 +6,11 @@ use crate::debian_guest::DebianGuest;
 use crate::{gtest, helpers, results_parser};
 
 use anyhow::{self, Context};
-use cm_types::NamespacePath;
 use fidl::endpoints;
 use fidl_fuchsia_component_runner as frunner;
 use fidl_fuchsia_test::{self as ftest, CaseListenerProxy, Result_ as TestResult, Status};
 use gtest_runner_lib::parser::TestSuiteOutput;
 use helpers::TestType;
-use namespace::Namespace;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -84,25 +82,10 @@ async fn run_on_debian_guest(
     run_listener_proxy: &ftest::RunListenerProxy,
     debian_guest: Arc<DebianGuest>,
 ) -> Result<(), anyhow::Error> {
-    // We need to take() the namespace from the start_info, but will immediately clone it back.
-    let mut test_component_ns = Namespace::try_from(test_start_info.ns.take().unwrap())?;
-    test_start_info.ns = Some(test_component_ns.clone().try_into()?);
-    let test_pkg_dir = test_component_ns
-        .remove(&NamespacePath::new("/pkg")?)
-        .ok_or_else(|| anyhow::anyhow!("Could not find /pkg in namespace!"))?
-        .into_proxy();
-
-    // Initialize the environment.
+    let guest_binary_location =
+        helpers::prepare_guest_syscall_test(test_start_info, &debian_guest).await?;
     let test_runner_report =
         initialize_test_runner_reporting(tests, run_listener_proxy, test_start_info)?;
-
-    let data_mount = helpers::get_syscall_data_mount(&test_pkg_dir).await?;
-    debian_guest.configure_data_mount(data_mount);
-
-    let guest_binary_location = helpers::get_guest_syscall_test_binary_path(test_start_info)?;
-    let test_binary_file =
-        helpers::open_guest_syscall_test_binary(&test_pkg_dir, test_start_info).await?;
-    debian_guest.push_data_to_guest(test_binary_file, &guest_binary_location).await?;
     let (exec_command, guest_output_filename) = format_exec_command(tests, &guest_binary_location);
 
     // Execute the tests and retrieve the results. The command's overall return code is ignored, as
