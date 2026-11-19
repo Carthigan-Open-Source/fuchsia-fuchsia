@@ -36,6 +36,7 @@ class MemReadResponse(BaseModel):
 class MemReadRequest(BaseRequest[MemReadResponse]):
     """Read memory from a target process or stack frame."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["mem-read"] = COMMAND_NAME
     address: str
     size: int = 64

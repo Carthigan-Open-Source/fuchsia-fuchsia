@@ -23,6 +23,7 @@ class AsyncBacktraceResponse(BaseModel):
 class AsyncBacktraceRequest(BaseRequest[AsyncBacktraceResponse]):
     """Request asynchronous backtrace (async task tree) for a process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["async-backtrace"] = COMMAND_NAME
     pid: int | None = None
     response_type: ClassVar[Any] = AsyncBacktraceResponse

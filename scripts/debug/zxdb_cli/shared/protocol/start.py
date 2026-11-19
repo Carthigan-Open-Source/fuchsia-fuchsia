@@ -12,6 +12,7 @@ COMMAND_NAME: Final = "start"
 class StartRequest(BaseRequest[dict[str, Any]]):
     """Request to start the debugging session."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["start"] = COMMAND_NAME
     port: int | None = None
     connect: bool = False

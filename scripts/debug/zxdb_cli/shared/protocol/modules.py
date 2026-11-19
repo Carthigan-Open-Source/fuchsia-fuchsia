@@ -36,6 +36,7 @@ class ModulesResponse(BaseModel):
 class ModulesRequest(BaseRequest[ModulesResponse]):
     """Request loaded modules and symbol status for a target process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["modules"] = COMMAND_NAME
     pid: int | None = None
     filter: str | None = None

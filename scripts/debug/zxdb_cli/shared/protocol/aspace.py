@@ -42,6 +42,7 @@ class AspaceResponse(BaseModel):
 class AspaceRequest(BaseRequest[AspaceResponse]):
     """Request the virtual address space map for a target process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["aspace"] = COMMAND_NAME
     pid: int | None = None
     address: str | None = None

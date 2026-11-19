@@ -14,6 +14,7 @@ COMMAND_NAME: Final = "next"
 class NextRequest(BaseRequest[dict[str, Any]]):
     """Request to step over to the next line of code."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["next"] = COMMAND_NAME
     thread_id: int = Field(validation_alias=THREAD_ID_ALIAS)
     single_thread: bool | None = None

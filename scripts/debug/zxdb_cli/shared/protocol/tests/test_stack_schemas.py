@@ -106,6 +106,8 @@ class TestStackTraceRequestSchema(ProtocolTestCase):
 
     def test_malformed_request_invalid_unwinder(self) -> None:
         with self.assertRaises(ValidationError):
+            # Deliberately invalid, to test validation.
+            # pyrefly: ignore[bad-argument-type]
             StackTraceRequest(thread_id=1, unwinder="invalid")
 
     def test_malformed_request_both(self) -> None:

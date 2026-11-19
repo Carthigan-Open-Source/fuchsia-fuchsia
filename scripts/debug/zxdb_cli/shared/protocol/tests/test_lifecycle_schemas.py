@@ -21,6 +21,8 @@ class TestHelloRequestSchema(ProtocolTestCase):
 
     def test_missing_version(self) -> None:
         with self.assertRaises(ValidationError):
+            # Deliberately invalid, to test validation.
+            # pyrefly: ignore[missing-argument]
             HelloRequest()
 
     def test_type_coercion(self) -> None:

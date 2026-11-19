@@ -12,5 +12,6 @@ COMMAND_NAME: Final = "stop"
 class StopRequest(BaseRequest[None]):
     """Request to stop the daemon and session."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["stop"] = COMMAND_NAME
     response_type: ClassVar[Any] = None

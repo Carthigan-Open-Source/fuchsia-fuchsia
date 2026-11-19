@@ -13,13 +13,14 @@ COMMAND_NAME: Final = "detach"
 class DetachRequest(BaseRequest[dict[str, Any]]):
     """Request to detach from a process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["detach"] = COMMAND_NAME
     pid: int | None = None
     all: bool = False
     response_type: ClassVar[Any] = dict[str, Any]
 
     @model_validator(mode="after")
-    def validate(self) -> DetachRequest:
+    def check_pid_or_all(self) -> DetachRequest:
         if self.all and self.pid is not None:
             raise ValueError("Cannot specify both PID and all")
         if not self.all and self.pid is None:

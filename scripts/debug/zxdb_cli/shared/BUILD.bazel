@@ -30,10 +30,9 @@ test_suite(
     visibility = ["//scripts:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
-# Enable mypy for the dual-built GN target so protocol_lib remains type-checked
-# and GN consumers (cli_lib, daemon_lib, daemon_manager, and GN host tests)
-# still receive type information while pyrefly is disabled.
+# Enable mypy for the dual-built GN target so GN consumers (cli_lib,
+# daemon_lib, daemon_manager, and GN host tests) that run mypy still receive
+# type information.
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "protocol_lib",
@@ -70,7 +69,6 @@ py_library(
         "protocol/watch_request.py",
     ],
     imports = [".."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//scripts/debug/zxdb_cli/cli:__pkg__",
@@ -146,13 +144,11 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_event_and_state_schemas",
     testonly = True,
     srcs = ["protocol/tests/test_event_and_state_schemas.py"],
     main = "protocol/tests/test_event_and_state_schemas.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":protocol_lib",
         ":test_helpers",
@@ -170,13 +166,11 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_lifecycle_schemas",
     testonly = True,
     srcs = ["protocol/tests/test_lifecycle_schemas.py"],
     main = "protocol/tests/test_lifecycle_schemas.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":protocol_lib",
         ":test_helpers",
@@ -194,13 +188,11 @@ host_py_test(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_stack_schemas",
     testonly = True,
     srcs = ["protocol/tests/test_stack_schemas.py"],
     main = "protocol/tests/test_stack_schemas.py",
-    tags = ["no-pyrefly"],
     deps = [
         ":protocol_lib",
         ":test_helpers",

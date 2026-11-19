@@ -45,9 +45,13 @@ def _normalize_event_thread_ids(
 
 
 class BaseRequest(BaseModel, Generic[T_Resp]):
-    """Base class for all requests, enforcing keyword-only instantiation."""
+    """Base class for all requests.
 
-    model_config = ConfigDict(kw_only=True, populate_by_name=True)
+    Pydantic models only accept keyword arguments, so instantiation is already
+    keyword-only.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
 
     command: str
     last_seen_seq: int | None = None

@@ -56,5 +56,6 @@ class GetStateResponse(BaseModel):
 class GetStateRequest(BaseRequest[GetStateResponse]):
     """Request current state of threads."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["get-state"] = COMMAND_NAME
     response_type: ClassVar[Any] = GetStateResponse

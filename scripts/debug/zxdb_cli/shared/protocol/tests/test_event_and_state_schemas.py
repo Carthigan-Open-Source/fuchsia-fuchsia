@@ -25,6 +25,8 @@ class TestWaitForEventRequestSchema(ProtocolTestCase):
 
     def test_missing_last_seen_seq(self) -> None:
         with self.assertRaises(ValidationError):
+            # Deliberately invalid, to test validation.
+            # pyrefly: ignore[missing-argument]
             WaitForEventRequest(timeout=5)
 
 

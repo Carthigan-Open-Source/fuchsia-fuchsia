@@ -13,6 +13,7 @@ COMMAND_NAME: Final = "pause"
 class PauseRequest(BaseRequest[dict[str, Any]]):
     """Request to pause execution of a thread or process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["pause"] = COMMAND_NAME
     thread_id: int | None = Field(
         default=None, validation_alias=THREAD_ID_ALIAS

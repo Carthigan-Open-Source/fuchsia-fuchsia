@@ -153,6 +153,7 @@ class TracepointRequest(BaseRequest[TracepointResponse]):
     tracepoint event into the event stream without stopping the target thread.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["tracepoint"] = COMMAND_NAME
     id: int | None = None
     file: str | None = None

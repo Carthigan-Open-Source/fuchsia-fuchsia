@@ -18,6 +18,7 @@ class BreakRequest(BaseRequest[dict[str, Any]]):
     2. Function breakpoint: `function` is set.
     """
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["break"] = COMMAND_NAME
     file: str | None = None
     line: int | None = None

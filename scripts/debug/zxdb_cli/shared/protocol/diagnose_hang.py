@@ -122,6 +122,7 @@ class DiagnoseHangResponse(BaseModel):
 class DiagnoseHangRequest(BaseRequest[DiagnoseHangResponse]):
     """Capture a hang/concurrency diagnostic snapshot of a process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["diagnose-hang"] = COMMAND_NAME
     pid: int | None = Field(
         default=None,

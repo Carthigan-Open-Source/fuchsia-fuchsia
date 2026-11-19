@@ -45,6 +45,7 @@ class StackTraceRequest(
 ):
     """Request stack trace for a thread or all threads in a process."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["stack-trace"] = COMMAND_NAME
     thread_id: int | None = Field(
         default=None, validation_alias=THREAD_ID_ALIAS

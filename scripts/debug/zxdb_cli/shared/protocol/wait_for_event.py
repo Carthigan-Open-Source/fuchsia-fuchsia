@@ -12,7 +12,9 @@ COMMAND_NAME: Final = "wait-for-event"
 class WaitForEventRequest(BaseRequest[None]):
     """Request to wait for a debug adapter event."""
 
+    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["wait-for-event"] = COMMAND_NAME
+    # pyrefly: ignore[bad-override-mutable-attribute]
     last_seen_seq: int  # Overridden to be required
     timeout: int | None = None
     response_type: ClassVar[Any] = None
