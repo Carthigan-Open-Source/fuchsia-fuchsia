@@ -17,6 +17,12 @@ load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_compo
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":fxfs-crypt-tests"],
+    visibility = ["//src/storage/crypt:__pkg__"],
+)
+
 rustc_library(
     name = "lib",
     srcs = [
@@ -43,6 +49,7 @@ rustc_test(
     name = "fxfs_crypt_lib_test",
     crate = ":lib",
     edition = "2024",
+    tags = ["manual"],
     deps = ["//src/lib/fuchsia"],
 )
 

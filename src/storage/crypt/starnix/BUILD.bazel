@@ -16,7 +16,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":starnix-crypt-tests"],
-    visibility = ["//src/storage:__pkg__"],
+    visibility = ["//src/storage/crypt:__pkg__"],
 )
 
 rustc_library(

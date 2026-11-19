@@ -14,8 +14,7 @@ test_suite(
     tests = [
         "//src/storage/benchmarks:storage-benchmarks-framework-tests",
         "//src/storage/conformance:tests",
-        "//src/storage/crypt/starnix:tests",
-        "//src/storage/crypt/zxcrypt:tests",
+        "//src/storage/crypt:tests",
         "//src/storage/erofs:tests",
         "//src/storage/erofs/component:tests",
         "//src/storage/erofs/serializer:tests",
