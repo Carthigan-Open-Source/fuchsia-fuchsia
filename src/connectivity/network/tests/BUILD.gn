@@ -9,7 +9,6 @@ group("tests") {
     "delegated-provisioning:tests",
     "external_network:tests",
     "fidl:tests",
-    "getifaddrs:tests",
     "integration:tests",
     "multi_nic:tests",
     "socket:tests",

@@ -6,6 +6,12 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = ["//src/connectivity/network/tests/getifaddrs:tests"],
+    visibility = ["//src/connectivity/network:__pkg__"],
+)
+
 fx_cc_library(
     name = "os",
     hdrs = ["os.h"],

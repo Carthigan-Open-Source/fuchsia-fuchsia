@@ -9,5 +9,8 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "default.shard",
     shard = "default.shard.cml",
-    visibility = ["//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__"],
+    visibility = [
+        "//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__",
+        "//src/connectivity/network/tests/getifaddrs:__pkg__",
+    ],
 )
