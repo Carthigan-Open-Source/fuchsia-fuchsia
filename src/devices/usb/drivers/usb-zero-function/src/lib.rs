@@ -989,7 +989,7 @@ async fn register_vmos(
         .map(|id| fusb_endpoint::VmoInfo { id: Some(id), size: Some(size), ..Default::default() })
         .collect();
 
-    let mut response = ep.register_vmos(&vmo_infos).await.map_err(|e| {
+    let mut response = ep.register_vmos(vmo_infos).await.map_err(|e| {
         warn!("FIDL error: {:?}", e);
         Status::INTERNAL
     })?;

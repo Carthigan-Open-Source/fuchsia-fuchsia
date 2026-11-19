@@ -790,7 +790,7 @@ TEST_F(UsbEndpointServerTest, UnbindWhileRequestInFlightDefersUnpinTest) {
 TEST_F(UsbEndpointServerTest, GetMappedRegisteredVmoAndCacheFlushTest) {
   std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
   vmo_info.emplace_back(
-      fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size()));
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size())));
 
   sync_completion_t wait;
   zx::vmo client_vmo;
@@ -835,7 +835,7 @@ TEST_F(UsbEndpointServerTest, GetMappedRegisteredVmoAndCacheFlushTest) {
 TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterUnregisterVmosTest) {
   std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
   vmo_info.emplace_back(
-      fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size()));
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size())));
 
   sync_completion_t wait;
   zx::vmo client_vmo;
@@ -895,7 +895,7 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterUnregister
 TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbindTest) {
   std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
   vmo_info.emplace_back(
-      fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size()));
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size())));
 
   sync_completion_t wait;
   zx::vmo client_vmo;

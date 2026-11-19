@@ -374,7 +374,7 @@ TEST_F(EndpointHarness, QueueControlOutAndNoDataRequests) {
   Init(0);
 
   std::vector<fendpoint::VmoInfo> vmo_info;
-  vmo_info.emplace_back(fendpoint::VmoInfo().id(8).size(zx_system_get_page_size()));
+  vmo_info.emplace_back(std::move(fendpoint::VmoInfo().id(8).size(zx_system_get_page_size())));
   {
     fidl::Result<fendpoint::Endpoint::RegisterVmos> result =
         client_->RegisterVmos({std::move(vmo_info)});

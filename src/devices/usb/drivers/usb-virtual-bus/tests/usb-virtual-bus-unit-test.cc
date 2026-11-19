@@ -329,8 +329,9 @@ class UsbVirtualBusTest : public testing::Test {
   // Registers one VMO
   std::pair<uint8_t*, zx::vmo> RegisterVmo(fidl::SyncClient<fendpoint::Endpoint>& client,
                                            size_t data_size, size_t id = 1) {
-    auto result = client->RegisterVmos(
-        std::vector<fendpoint::VmoInfo>{{fendpoint::VmoInfo().id(id).size(data_size)}});
+    std::vector<fendpoint::VmoInfo> vmo_infos;
+    vmo_infos.emplace_back(std::move(fendpoint::VmoInfo().id(id).size(data_size)));
+    auto result = client->RegisterVmos({std::move(vmo_infos)});
     EXPECT_TRUE(result.is_ok());
     EXPECT_EQ(result->vmos().size(), 1UL);
     EXPECT_EQ(result->vmos()[0].id(), id);

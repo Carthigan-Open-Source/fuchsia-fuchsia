@@ -93,6 +93,9 @@ impl MockEndpoint {
                     fusb_endpoint::EndpointRequest::GetInfo { responder } => {
                         let _ = responder.send(Err(Status::NOT_SUPPORTED.into_raw()));
                     }
+                    fusb_endpoint::EndpointRequest::GetAlignmentInfo { responder } => {
+                        let _ = responder.send(Err(Status::NOT_SUPPORTED.into_raw()));
+                    }
                     fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
                         let mut vmos = Vec::new();
                         let mut state_lock = state.lock();

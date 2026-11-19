@@ -876,13 +876,13 @@ impl UsbEndpointClient {
         proxy: &fusb_endpoint::EndpointSynchronousProxy,
         vmo_id: u64,
     ) -> Result<zx::Vmo, Errno> {
-        let vmo_infos = [fusb_endpoint::VmoInfo {
+        let vmo_infos = vec![fusb_endpoint::VmoInfo {
             id: Some(vmo_id),
             size: Some(ENDPOINT_VMO_SIZE),
             ..Default::default()
         }];
         let mut vmos = proxy
-            .register_vmos(&vmo_infos, zx::MonotonicInstant::INFINITE)
+            .register_vmos(vmo_infos, zx::MonotonicInstant::INFINITE)
             .map_err(|e| fidl_error_to_errno(&e))?;
         vmos.pop().and_then(|h| h.vmo).ok_or_else(|| errno!(EIO))
     }

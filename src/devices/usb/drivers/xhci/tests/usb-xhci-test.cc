@@ -1310,7 +1310,7 @@ TEST_F(XhciMmioHarness, DeviceOfflineWithBoundFidlEndpointAndPendingRequest) {
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
     std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
     vmo_info.emplace_back(
-        fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(zx_system_get_page_size()));
+        std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(zx_system_get_page_size())));
     auto reg_res = ep_client->RegisterVmos({std::move(vmo_info)});
     ASSERT_TRUE(reg_res.is_ok());
 
@@ -1801,8 +1801,8 @@ TEST_F(XhciMmioHarness, UsbBusAndUsbDeviceMultiCycleHotplugWithInFlightFidlEndpo
     // 4. Register VMOs and queue an in-flight FIDL bulk request on 0x81 (pins BTI PMT in xhci).
     EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
       std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
-      vmo_info.emplace_back(
-          fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(zx_system_get_page_size()));
+      vmo_info.emplace_back(std::move(
+          fuchsia_hardware_usb_endpoint::VmoInfo().id(1).size(zx_system_get_page_size())));
       auto reg_res = ep_client->RegisterVmos({std::move(vmo_info)});
       ASSERT_TRUE(reg_res.is_ok());
 

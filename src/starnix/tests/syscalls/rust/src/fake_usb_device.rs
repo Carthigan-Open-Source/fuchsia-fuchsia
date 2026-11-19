@@ -462,6 +462,9 @@ async fn handle_endpoint_stream(
             fusb_endpoint::EndpointRequest::GetInfo { responder } => {
                 let _ = responder.send(Err(zx::sys::ZX_ERR_NOT_SUPPORTED));
             }
+            fusb_endpoint::EndpointRequest::GetAlignmentInfo { responder } => {
+                let _ = responder.send(Err(zx::sys::ZX_ERR_NOT_SUPPORTED));
+            }
             fusb_endpoint::EndpointRequest::RegisterVmos { vmo_ids, responder } => {
                 let mut registered = Vec::new();
                 let mut eps = state.endpoints.lock();
