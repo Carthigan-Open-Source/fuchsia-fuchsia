@@ -434,6 +434,7 @@ if (is_host) {
       "//build/api:*",
       "//build/beads/scripts:*",
       "//build/ninja_implicit_inputs:*",
+      "//build/tui:*",
     ]
     enable_mypy = false
   }

@@ -52,6 +52,7 @@ py_library(
         "//build/api:__pkg__",
         "//build/beads/scripts:__pkg__",
         "//build/ninja_implicit_inputs:__pkg__",
+        "//build/tui:__pkg__",
     ],
 )
 

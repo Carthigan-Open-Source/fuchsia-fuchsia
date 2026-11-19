@@ -29,6 +29,7 @@ test_suite(
         "//build/tracer:action_tracer_test",
         "//build/tracer:output_cacher_test",
         "//build/tracer:restat_cacher_test",
+        "//build/tui:host_tests",
     ],
 )
 
