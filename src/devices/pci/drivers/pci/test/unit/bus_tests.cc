@@ -505,11 +505,11 @@ TEST_F(PciBusTests, OutgoingServices) {
     EXPECT_EQ(device_info->info().device_id(), static_cast<uint16_t>(1));
 
     fidl::SyncClient debug_client(std::move(*debug_client_end));
-    auto bridge_info = debug_client->GetHostBridgeInfo();
-    ASSERT_TRUE(bridge_info.is_ok());
-    EXPECT_EQ(bridge_info->info().name(), "fakeroot");
-    EXPECT_EQ(bridge_info->info().start_bus_number(), static_cast<uint8_t>(0));
-    EXPECT_EQ(bridge_info->info().end_bus_number(), static_cast<uint8_t>(2));
+    auto root_info = debug_client->GetRootInfo();
+    ASSERT_TRUE(root_info.is_ok());
+    EXPECT_EQ(root_info->info().name(), "fakeroot");
+    EXPECT_EQ(root_info->info().start_bus_number(), static_cast<uint8_t>(0));
+    EXPECT_EQ(root_info->info().end_bus_number(), static_cast<uint8_t>(2));
   });
   ASSERT_OK(run_result);
 }
@@ -1440,8 +1440,7 @@ TEST_F(PciBusTests, ReadBar) {
   async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
   ASSERT_OK(loop.StartThread());
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_hardware_pci::Debug>::Create();
-  fidl::BindServer(loop.dispatcher(), std::move(server_end),
-                   static_cast<fidl::WireServer<fuchsia_hardware_pci::Debug>*>(bus));
+  fidl::BindServer(loop.dispatcher(), std::move(server_end), bus);
   fidl::WireSyncClient client(std::move(client_end));
 
   {
@@ -1457,7 +1456,7 @@ TEST_F(PciBusTests, ReadBar) {
     EXPECT_EQ(res->value()->buffer.size(), fuchsia_hardware_pci::wire::kReadbarMaxSize);
   }
 
-  EXPECT_STATUS(*client->ReadBar({.bus = 1}, /*bar_id=*/0, /*offset=*/0, /*size=*/16),
+  EXPECT_STATUS(*client->ReadBar({.bus_id = 1}, /*bar_id=*/0, /*offset=*/0, /*size=*/16),
                 ZX_ERR_NOT_FOUND);
   EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/pci::kMaxBarCount, /*offset=*/0, /*size=*/16),
                 ZX_ERR_INVALID_ARGS);

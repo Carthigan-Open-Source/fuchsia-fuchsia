@@ -5,7 +5,7 @@
 // All PCI layouts and information are documented in the PCI Local Bus Specification
 // https://pcisig.com/specification-overview/pci-conventional
 use anyhow::{Context, Error, anyhow};
-use fidl_fuchsia_hardware_pci::{Address, DebugProxy, HeaderType};
+use fidl_fuchsia_hardware_pci::{Bdf, DebugProxy, HeaderType};
 use fuchsia_component::client::Service;
 use lspci::bridge::Bridge;
 use lspci::device::Device;
@@ -37,7 +37,7 @@ async fn handle_subcommands<'a>(proxies: &'a Vec<DebugProxy>, args: Args) -> Res
     match args.command {
         Some(SubCommand::Buses(..)) => {
             for proxy in proxies {
-                let info = proxy.get_host_bridge_info().await?;
+                let info = proxy.get_root_info().await?;
                 println!(
                     "{}: segment {:04x}, bus start {:#04x}, bus end {:#04x}",
                     info.name, info.segment_group, info.start_bus_number, info.end_bus_number,
@@ -53,10 +53,10 @@ async fn handle_subcommands<'a>(proxies: &'a Vec<DebugProxy>, args: Args) -> Res
                 ));
             }
 
-            let bdf = Address {
-                bus: options.device.bus,
-                device: options.device.dev.unwrap(),
-                function: options.device.func.unwrap(),
+            let bdf = Bdf {
+                bus_id: options.device.bus,
+                device_id: options.device.dev.unwrap(),
+                function_id: options.device.func.unwrap(),
             };
 
             let bytes = bus
@@ -116,7 +116,7 @@ async fn find_bus_containing_bdf<'a>(
     proxies: &'a Vec<DebugProxy>,
 ) -> Result<&'a DebugProxy, Error> {
     for proxy in proxies {
-        let info = proxy.get_host_bridge_info().await?;
+        let info = proxy.get_root_info().await?;
         if info.start_bus_number <= filter.bus && info.end_bus_number >= filter.bus {
             return Ok(proxy);
         }

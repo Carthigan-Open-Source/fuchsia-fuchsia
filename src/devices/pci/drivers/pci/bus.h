@@ -107,8 +107,8 @@ class Bus : public fdf::DriverBase2,
   async_dispatcher_t* binding_dispatcher() override { return dispatcher_; }
 
   // fidl::WireServer<fuchsia_hardware_pci::Debug> implementation
+  void GetRootInfo(GetRootInfoCompleter::Sync& completer) final;
   void GetDevices(GetDevicesCompleter::Sync& completer) final;
-  void GetHostBridgeInfo(GetHostBridgeInfoCompleter::Sync& completer) final;
   void ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer) final;
 
  protected:

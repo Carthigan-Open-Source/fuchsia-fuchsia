@@ -113,8 +113,8 @@ void Bus::GetDevices(GetDevicesCompleter::Sync& completer) {
   completer.Reply(std::move(devices));
 }
 
-void Bus::GetHostBridgeInfo(GetHostBridgeInfoCompleter::Sync& completer) {
-  PciFidl::wire::HostBridgeInfo info = {
+void Bus::GetRootInfo(GetRootInfoCompleter::Sync& completer) {
+  PciFidl::wire::RootInfo info = {
       .name = fidl::StringView::FromExternal(info_.name()),
       .start_bus_number = info_.start_bus_num(),
       .end_bus_number = info_.end_bus_num(),
@@ -124,11 +124,7 @@ void Bus::GetHostBridgeInfo(GetHostBridgeInfoCompleter::Sync& completer) {
 }
 
 void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer) {
-  fuchsia_hardware_pci::wire::Bdf bdf = {
-      .bus_id = request->device.bus,
-      .device_id = request->device.device,
-      .function_id = request->device.function,
-  };
+  const fuchsia_hardware_pci::wire::Bdf bdf = request->device;
   uint8_t bar_id = request->bar_id;
 
   // Hold a reference so devices_lock_ isn't held across the BAR mapping and read.
