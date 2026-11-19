@@ -197,7 +197,7 @@ use std::sync::{Arc, OnceLock};
 // multiplier should be here.  2x was too low, as it didn't cover any space for metadata.  4x might
 // be too much.
 pub const fn reserved_space_from_journal_usage(journal_usage: u64) -> u64 {
-    journal_usage * 4
+    journal_usage.saturating_mul(4)
 }
 
 /// Tracks the metadata reservation state during journal replay before `init_metadata_reservation`
@@ -370,14 +370,14 @@ impl Inner {
     // Returns the headroom attributed to a child store's own borrowing budget to cover growth of
     // its own layer files between major compactions.
     fn child_headroom_store_share(layer_size: u64) -> u64 {
-        layer_size * 3 / 8
+        (layer_size / 8) * 3
     }
 
     // Returns the total headroom for `object_id` given its `layer_size`.
     fn tree_headroom(&self, object_id: u64, layer_size: u64) -> u64 {
         if self.is_child_store(object_id) {
             Self::child_headroom_system_share(layer_size)
-                + Self::child_headroom_store_share(layer_size)
+                .saturating_add(Self::child_headroom_store_share(layer_size))
         } else {
             Self::system_tree_headroom(layer_size)
         }
@@ -385,7 +385,7 @@ impl Inner {
 
     // Returns the total reservation for `object_id` given its `layer_size`.
     fn tree_reservation(&self, object_id: u64, layer_size: u64) -> u64 {
-        Self::tree_scratch(layer_size) + self.tree_headroom(object_id, layer_size)
+        Self::tree_scratch(layer_size).saturating_add(self.tree_headroom(object_id, layer_size))
     }
 
     fn is_system_store(&self, store_id: u64) -> bool {
@@ -411,9 +411,9 @@ impl Inner {
         let mut headroom = journal::reserved_space(self.journal_reclaim_size);
         for (&object_id, &layer_size) in &self.layer_sizes {
             if self.is_child_store(object_id) {
-                headroom += Self::child_headroom_system_share(layer_size);
+                headroom = headroom.saturating_add(Self::child_headroom_system_share(layer_size));
             } else {
-                headroom += Self::system_tree_headroom(layer_size);
+                headroom = headroom.saturating_add(Self::system_tree_headroom(layer_size));
             }
         }
         headroom
@@ -430,7 +430,7 @@ impl Inner {
         let layer_size = self.layer_sizes.get(&store_id).copied().unwrap_or(0);
         let journal_usage = self.journal_checkpoints.get(&store_id).map_or(0, |c| c.usage());
         Self::child_headroom_store_share(layer_size)
-            + reserved_space_from_journal_usage(journal_usage)
+            .saturating_add(reserved_space_from_journal_usage(journal_usage))
     }
 
     // Returns the total metadata space (`B_S`) currently borrowed by child store `store_id` across
@@ -462,16 +462,17 @@ impl Inner {
     // Returns the total required size of the metadata reservation assuming that no space has been
     // borrowed.
     fn required_reservation(&self) -> u64 {
-        let mut child_headroom = 0;
+        let mut child_headroom: u64 = 0;
         for (&object_id, &layer_size) in &self.layer_sizes {
             if self.is_child_store(object_id) {
-                child_headroom += Self::child_headroom_store_share(layer_size);
+                child_headroom =
+                    child_headroom.saturating_add(Self::child_headroom_store_share(layer_size));
             }
         }
         self.max_tree_scratch()
-            + self.system_headroom()
-            + child_headroom
-            + reserved_space_from_journal_usage(self.total_journal_usage())
+            .saturating_add(self.system_headroom())
+            .saturating_add(child_headroom)
+            .saturating_add(reserved_space_from_journal_usage(self.total_journal_usage()))
     }
 
     // Returns the total borrowed metadata space, using the live reservation if initialized or
@@ -792,12 +793,13 @@ impl ObjectManager {
                 let max_scratch = inner.max_tree_scratch();
                 let total_journal_space =
                     reserved_space_from_journal_usage(inner.total_journal_usage());
-                let flushed_headroom = required.saturating_sub(max_scratch + total_journal_space);
+                let flushed_headroom =
+                    required.saturating_sub(max_scratch.saturating_add(total_journal_space));
                 let total_unflushed_borrowed: u64 = inner
                     .journal_checkpoints
                     .values()
                     .map(|c| reserved_space_from_journal_usage(c.borrowed_usage()))
-                    .sum();
+                    .fold(0u64, u64::saturating_add);
                 let flushed_borrowed = borrowed.saturating_sub(total_unflushed_borrowed);
                 inner.store_borrowed.clear();
                 let store_ids: Vec<u64> = inner.stores.keys().copied().collect();
@@ -1249,7 +1251,9 @@ impl ObjectManager {
             max_tree_reservation = std::cmp::max(max_tree_reservation, total_layer_size * 3 / 2);
         }
 
-        Ok(max_tree_reservation + total_journal_usage * 4 + LEGACY_RESERVED_SPACE)
+        Ok(max_tree_reservation
+            .saturating_add(reserved_space_from_journal_usage(total_journal_usage))
+            .saturating_add(LEGACY_RESERVED_SPACE))
     }
 
     /// Reserves the live `metadata_reservation` from the allocator when formatting, or when
@@ -2585,6 +2589,40 @@ mod tests {
             "pre_commit should borrow to absorb > BLOCK_SIZE discard gap ({borrowed_after} vs {borrowed_before})"
         );
 
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_reservation_saturation() {
+        assert_eq!(super::reserved_space_from_journal_usage(u64::MAX), u64::MAX);
+        assert_eq!(super::Inner::child_headroom_store_share(u64::MAX), (u64::MAX / 8) * 3,);
+
+        let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let child_id = {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            let child = root_vol
+                .new_volume("child", NewChildStoreOptions::default())
+                .await
+                .expect("new_volume failed");
+            child.store_object_id()
+        };
+        fs.journal().force_compact().await.expect("force_compact failed");
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystemBuilder::new()
+            .journal_options(JournalOptions { reclaim_size: u64::MAX, ..Default::default() })
+            .open(device)
+            .await
+            .expect("open with saturated reclaim_size failed");
+        let om = fs.object_manager();
+        let root_id = om.root_store_object_id();
+        assert_eq!(om.required_reservation(), u64::MAX);
+        assert_eq!(om.tree_reservation(root_id, u64::MAX), u64::MAX);
+        assert_eq!(om.tree_reservation(child_id, u64::MAX), u64::MAX);
+        fs.journal().force_compact().await.expect("force_compact failed");
         fs.close().await.expect("close failed");
     }
 }
