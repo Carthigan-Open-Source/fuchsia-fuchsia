@@ -23,6 +23,7 @@ import fuchsia_inspect
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 from honeydew import affordances_capable, errors
 from honeydew.affordances.connectivity.bluetooth.gap import gap
+from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.drivers.fake_battery import fake_battery
@@ -1057,6 +1058,31 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.fd_fc_obj.__dict__.pop("usb", None)
             self.fd_fc_obj._device_info = orig_device_info
+
+    @mock.patch.object(
+        thread.Thread,
+        "__init__",
+        autospec=True,
+        return_value=None,
+    )
+    def test_thread(
+        self,
+        thread_fc_init: mock.Mock,
+    ) -> None:
+        """Test case to make sure fuchsia_device supports Fuchsia-Controller based thread
+        affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.thread,
+            thread.Thread,
+        )
+        thread_fc_init.assert_called_once_with(
+            self.fd_fc_obj.thread,
+            device_name=self.fd_fc_obj._device_info.name,
+            ffx=self.fd_fc_obj.ffx,
+            fuchsia_controller=self.fd_fc_obj.fuchsia_controller,
+            reboot_affordance=self.fd_fc_obj,
+            fuchsia_device_close=self.fd_fc_obj,
+        )
 
     # List all the tests related to static properties
     @mock.patch.object(

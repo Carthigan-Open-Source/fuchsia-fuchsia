@@ -27,6 +27,7 @@ from honeydew import affordances_capable, errors
 from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.bluetooth.le import le
 from honeydew.affordances.connectivity.netstack import netstack
+from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.connectivity.wlan.wlan_policy_ap import wlan_policy_ap
@@ -700,6 +701,21 @@ class FuchsiaDevice(
             fuchsia_controller=self.fuchsia_controller,
             reboot_affordance=self,
             suspend_resume_affordance=self,
+        )
+
+    @properties.Affordance
+    def thread(self) -> thread.Thread:
+        """Returns a thread affordance object.
+
+        Returns:
+            thread.Thread object
+        """
+        return thread.Thread(
+            device_name=self.device_name,
+            ffx=self.ffx,
+            fuchsia_controller=self.fuchsia_controller,
+            reboot_affordance=self,
+            fuchsia_device_close=self,
         )
 
     @properties.Affordance
