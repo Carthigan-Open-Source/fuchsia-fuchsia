@@ -73,6 +73,11 @@ impl MaybeContiguousBuffer for RxBuffer {
             Some(BufferSlice::Linearized(slice))
         }
     }
+
+    fn as_contiguous(&self) -> Option<&[u8]> {
+        let Self(buf) = self;
+        buf.as_slice()
+    }
 }
 
 /// Like [`WeakDeviceId`], but restricted to netdevice devices.
