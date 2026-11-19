@@ -9,7 +9,6 @@ group("tests") {
 
   deps = [
     ":bazel_tests",
-    "async:tests",
     "async-loop-testing:tests",
     "async/rust:tests",
     "c:tests",

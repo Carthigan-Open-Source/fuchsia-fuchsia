@@ -28,6 +28,7 @@ test_suite(
         "//sdk/lib/async-testing/test:tests",
         "//sdk/lib/async/rust:tests",
         "//sdk/lib/async/rust/scope_dispatcher:libasync_scope_dispatcher_tests",
+        "//sdk/lib/async/test:tests",
         "//sdk/lib/async_patterns/cpp/tests",
         "//sdk/lib/async_patterns/testing/cpp/tests",
         "//sdk/lib/async_patterns/testing/next/cpp/tests",

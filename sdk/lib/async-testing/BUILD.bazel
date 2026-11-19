@@ -33,6 +33,7 @@ idk_cc_source_library_zx(
     # visibility is limited to actual Bazel dependents.
     visibility = [
         "//sdk/lib/async-testing/test:__pkg__",
+        "//sdk/lib/async/test:__pkg__",
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//sdk/lib/sys/service/cpp:__pkg__",
         "//src/connectivity/location/gnss:__pkg__",
