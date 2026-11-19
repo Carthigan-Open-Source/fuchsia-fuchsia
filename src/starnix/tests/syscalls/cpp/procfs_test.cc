@@ -1422,6 +1422,28 @@ TEST_F(ProcTaskDirTest, KthreadStatusSensibleOutput) {
   EXPECT_THAT(contents, Not(testing::HasSubstr("\nVmExe:")));
   EXPECT_THAT(contents, Not(testing::HasSubstr("\nVmSwap:")));
   EXPECT_THAT(contents, testing::HasSubstr("\nThreads:"));
+
+  // An idle kernel thread may briefly wake up; poll briefly so both `/proc/2/status` and
+  // `/proc/2/stat` observe it sleeping.
+  std::string stat;
+  bool status_sleeping = contents.find("\nState:\tS (sleeping)") != std::string::npos;
+  bool stat_sleeping = false;
+  for (int i = 0; i < 200; ++i) {
+    if (!status_sleeping && files::ReadFileToString("/proc/2/status", &contents) &&
+        contents.find("\nState:\tS (sleeping)") != std::string::npos) {
+      status_sleeping = true;
+    }
+    if (!stat_sleeping && files::ReadFileToString("/proc/2/stat", &stat) &&
+        stat.find(") S ") != std::string::npos) {
+      stat_sleeping = true;
+    }
+    if (status_sleeping && stat_sleeping) {
+      break;
+    }
+    usleep(10000);
+  }
+  EXPECT_TRUE(status_sleeping) << contents;
+  EXPECT_TRUE(stat_sleeping) << stat;
 }
 
 constexpr char kProcSelfFdPath[] = "/proc/self/fd/%d";

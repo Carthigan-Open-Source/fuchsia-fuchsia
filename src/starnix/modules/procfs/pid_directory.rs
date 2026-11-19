@@ -9,9 +9,7 @@ use starnix_core::mm::{
     ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, SelfStatsCacheMode,
 };
 use starnix_core::security;
-use starnix_core::task::{
-    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, TaskStateCode, path_from_root,
-};
+use starnix_core::task::{CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_file::{
@@ -1411,7 +1409,7 @@ impl PtraceCheckedNode {
         SimpleFileNode::new(move |current_task: &CurrentTask| {
             let task = target.get_task()?;
             // proc-pid nodes for kthreads do not require ptrace access checks.
-            if task.mm().is_ok() || task.state_code() == TaskStateCode::Zombie {
+            if task.mm().is_ok() || !task.is_running() {
                 current_task.check_ptrace_access_mode(mode, &task).map_err(|_| errno!(EACCES))?;
             }
             create_ops(current_task, task)
@@ -1966,12 +1964,13 @@ impl DynamicFileSource for StatusFile {
                 task_state.signal_mask().0,
                 task_state.task_specific_pending_signals().0,
                 task_state.no_new_privs() as u8,
-                task_state.state_code(),
+                task_state.unrefined_state_code(),
                 task_state.ptrace.as_ref().and_then(|p| p.core_state.thread_group.upgrade()),
             )
         };
         // The tracer's `Arc<ThreadGroup>` is dropped here, outside of the task lock.
         let tracer_pid = tracer_tg.map_or(0, |tg| tg.leader.id);
+        let state_code = task.refine_state_code(state_code);
 
         let thread_group = task.thread_group();
         let shdpnd = thread_group.pending_signals.lock().pending().0;
@@ -2230,7 +2229,8 @@ mod tests {
     };
     use assert_matches::assert_matches;
     use starnix_core::mm::DumpPolicy;
-    use starnix_core::task::{ExitStatus, KernelFeatures};
+    use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use starnix_core::task::{ExitStatus, KernelFeatures, TaskStateCode};
     use starnix_core::testing::{
         anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run,
@@ -3692,6 +3692,56 @@ mod tests {
                 target_task.write().set_exiting(ExitStatus::Exit(0));
             },
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_kthread_stat_and_status_report_sleeping() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (task_sender, task_receiver) = std::sync::mpsc::channel();
+            let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+            let req = SpawnRequestBuilder::new()
+                .with_sync_closure(move |kthread| {
+                    task_sender.send(kthread.weak_task()).unwrap();
+                    let _ = release_receiver.recv();
+                })
+                .build();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+
+            let task = task_receiver.recv().unwrap().upgrade().expect("kthread is alive");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while task.state_code() != TaskStateCode::Sleeping
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            let target = TaskContainer::from_task(&task);
+            let stat_file = anon_test_file(
+                current_task,
+                Box::new(DynamicFile::new(StatFile { target: target.clone() })),
+                OpenFlags::RDONLY,
+            );
+            let status_file = anon_test_file(
+                current_task,
+                Box::new(DynamicFile::new(StatusFile { target })),
+                OpenFlags::RDONLY,
+            );
+
+            let mut stat_buf = VecOutputBuffer::new(512);
+            let stat_n = stat_file.read_at(current_task, 0, &mut stat_buf).expect("read stat");
+            let stat_text = std::str::from_utf8(&stat_buf.data()[..stat_n]).unwrap().to_string();
+
+            let mut status_buf = VecOutputBuffer::new(2048);
+            let status_n =
+                status_file.read_at(current_task, 0, &mut status_buf).expect("read status");
+            let status_text =
+                std::str::from_utf8(&status_buf.data()[..status_n]).unwrap().to_string();
+
+            let _ = release_sender.send(());
+            assert!(stat_text.contains(") S "), "{stat_text:?}");
+            assert!(status_text.lines().any(|l| l == "State:\tS (sleeping)"), "{status_text:?}");
+        })
         .await;
     }
 }

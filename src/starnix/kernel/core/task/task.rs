@@ -424,11 +424,12 @@ impl TaskMutableState {
 
 #[apply(state_implementation!)]
 impl TaskMutableState<Base = Task> {
-    pub fn state_code(&self) -> TaskStateCode {
-        if !self.base.is_running() {
-            return TaskStateCode::Zombie;
-        }
-        self.run_state.state_code()
+    pub fn unrefined_state_code(&self) -> UnrefinedTaskStateCode {
+        UnrefinedTaskStateCode(if !self.base.is_running() {
+            TaskStateCode::Zombie
+        } else {
+            self.run_state.state_code()
+        })
     }
 
     /// Transitions the task to [`TaskLifecycleState::Exiting`], initiating the exit process.
@@ -844,6 +845,11 @@ pub enum TaskLifecycleState {
     Exited(ZombieState),
     Reaped(ZombieState),
 }
+
+/// A task's run state read under the task mutable state lock, before refining blocked kernel
+/// threads via Zircon. Pass to [`Task::refine_state_code`] after releasing the lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnrefinedTaskStateCode(TaskStateCode);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStateCode {
@@ -1295,6 +1301,8 @@ impl Task {
         seccomp_filters: SeccompFilterContainer,
         robust_list_head: RobustListHeadPtr,
         timerslack_ns: u64,
+        // The Zircon thread that runs this task when it is a kernel thread, `None` otherwise.
+        kernel_thread: Option<zx::Thread>,
     ) -> Arc<Self> {
         let pid = thread_group.leader.clone();
         Arc::new_cyclic(|weak_self| {
@@ -1306,6 +1314,7 @@ impl Task {
                 thread_group,
                 running_state: LockGuarded::new(RcuArc::new(Some(Arc::new(TaskRunningState {
                     thread: Default::default(),
+                    kernel_thread,
                     files: Some(files).into(),
                     mm: RcuArc::new(mm),
                     fs: SharedFsContext::new(fs),
@@ -1725,7 +1734,36 @@ impl Task {
             return TaskStateCode::Zombie;
         }
 
-        self.read().state_code()
+        let state_code = self.read().unrefined_state_code();
+        self.refine_state_code(state_code)
+    }
+
+    /// Refines a state code read from the task's mutable state with the scheduling state of the
+    /// Zircon thread that runs a kernel thread. Must not be called with the task's state lock held.
+    ///
+    /// Kernel threads wait on Zircon objects and Rust synchronization primitives instead of Starnix
+    /// waiters, so their run state is `Running` even while they are blocked. Report them as
+    /// sleeping when Zircon says the thread is blocked or suspended, as Linux does for idle kernel
+    /// threads.
+    pub fn refine_state_code(&self, unrefined: UnrefinedTaskStateCode) -> TaskStateCode {
+        let state_code = unrefined.0;
+        if state_code != TaskStateCode::Running {
+            return state_code;
+        }
+        let Ok(running_state) = self.running_state() else {
+            return TaskStateCode::Zombie;
+        };
+        let Some(thread) = running_state.kernel_thread.as_ref() else {
+            return state_code;
+        };
+        match thread.info().map(|info| info.state) {
+            Ok(zx::ThreadState::Blocked(_)) | Ok(zx::ThreadState::Suspended) => {
+                TaskStateCode::Sleeping
+            }
+            // The thread exited after `running_state()` was read above.
+            Ok(zx::ThreadState::Dying) | Ok(zx::ThreadState::Dead) => TaskStateCode::Zombie,
+            _ => state_code,
+        }
     }
 
     pub fn time_stats(&self) -> TaskTimeStats {
@@ -1963,6 +2001,11 @@ mod test {
             assert!(!child_task.is_exitted());
             assert_eq!(child_task.exit_status(), None);
             assert!(child_task.zombie_state().is_none());
+            let unrefined_while_running = child_task.read().unrefined_state_code();
+            assert_eq!(
+                child_task.refine_state_code(unrefined_while_running),
+                TaskStateCode::Running
+            );
 
             // Transition to Exiting.
             child_task.write().set_exiting(ExitStatus::Exit(42));
@@ -1986,6 +2029,11 @@ mod test {
             assert!(child_task.is_exitted());
             assert_eq!(child_task.exit_status(), Some(ExitStatus::Exit(42)));
             assert!(child_task.zombie_state().is_some());
+            // A state code snapshotted as Running before the task exited is refined to Zombie.
+            assert_eq!(
+                child_task.refine_state_code(unrefined_while_running),
+                TaskStateCode::Zombie
+            );
 
             // Transition to Reaped.
             child_task.write().set_reaped();
