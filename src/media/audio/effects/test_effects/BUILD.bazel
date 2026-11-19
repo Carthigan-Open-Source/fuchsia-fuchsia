@@ -2,10 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules:stamp_group.bzl", "stamp_group")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+stamp_group(
+    name = "test_effects",
+    stamp = "test_effects.stamp",
+    visibility = ["//src/media/audio/effects:__pkg__"],
+    deps = [
+        ":test_effects_v1",
+        ":test_effects_v2",
+    ],
+)
 
 fx_cc_library(
     name = "test_effects_v1_headers",
@@ -42,7 +53,6 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/media/audio/audio_core:__subpackages__",
-        "//src/media/audio/effects:__pkg__",
         "//src/media/audio/lib/effects_loader:__pkg__",
     ],
     deps = [

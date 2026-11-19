@@ -2,13 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("test_effects") {
-  deps = [
-    ":test_effects_v1",
-    ":test_effects_v2",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -34,6 +27,16 @@ group("test_effects") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+group("test_effects") {
+  visibility = [
+    ":*",
+    "//src/media/audio/effects:*",
+  ]
+  deps = [
+    ":test_effects_v1",
+    ":test_effects_v2",
+  ]
+}
 if (is_fuchsia) {
   static_library("test_effects_v1_headers") {
     public = [ "test_effects_v1.h" ]
@@ -65,7 +68,6 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/media/audio/audio_core/*",
-      "//src/media/audio/effects:*",
       "//src/media/audio/lib/effects_loader:*",
     ]
     public_deps = [
