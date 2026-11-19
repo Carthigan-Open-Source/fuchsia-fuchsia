@@ -65,6 +65,9 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
             functional on the DUT. Defaults to True.
         verify_no_irq_storm (bool, optional): Whether to verify no DWC3
             unhandled IRQ or driver dispatcher storm occurred. Defaults to True.
+        max_dispatcher_request_rate_hz (float, optional): Maximum allowed
+            driver dispatcher request rate in Hz for the IRQ storm check.
+            Defaults to 20000.0.
 
         GN targets only need to specify parameters that override these
         defaults (e.g. calibration for smoke vs. multi-hour soak profiles).
@@ -358,6 +361,12 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         verify_no_irq_storm = bool(
             self.user_params.get("verify_no_irq_storm", True)
         )
+        # Active CDC/ADB/FFX soak traffic reaches ~5.3k-7.7k req/s (vs ~5k
+        # idle disconnect baseline), while real spin-loops hit 50k-300k+ req/s
+        # (see b/585317021).
+        max_dispatcher_request_rate_hz = float(
+            self.user_params.get("max_dispatcher_request_rate_hz", 20000.0)
+        )
 
         _FATAL_ERRORS = (errors.FuchsiaDeviceError,)
         _TRANSIENT_ERRORS = (
@@ -420,7 +429,10 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                     post_irq = await take_irq_storm_snapshot(self.dut)
                     post_dwc3 = collect_dwc3_irq_metrics(self.dut)
                     assert_no_irq_storm(
-                        pre_irq, post_irq, phase=f"epoch {epoch}"
+                        pre_irq,
+                        post_irq,
+                        phase=f"epoch {epoch}",
+                        max_dispatcher_request_rate_hz=max_dispatcher_request_rate_hz,
                     )
                     assert_no_dwc3_unhandled_irq_storm(
                         pre_dwc3,
