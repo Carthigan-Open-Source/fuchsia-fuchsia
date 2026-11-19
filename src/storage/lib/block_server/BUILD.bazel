@@ -83,6 +83,7 @@ rustc_staticlib(
         "src/testing.rs",
         "src/verifier.rs",
     ],
+    crate_features = ["c_interface"],
     edition = "2024",
     # Before this migration, GN listed //third_party/zstd in `deps` because:
     # `rustc_staticlib` does not forward `link_deps`.

@@ -99,6 +99,7 @@ rustc_staticlib("block_server_c") {
     "src/testing.rs",
     "src/verifier.rs",
   ]
+  features = [ "c_interface" ]
   edition = "2024"
   link_deps = [ "//third_party/zstd" ]
   deps = [
