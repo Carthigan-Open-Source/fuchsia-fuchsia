@@ -1228,7 +1228,7 @@ func (f *FFXInstance) TargetWait(ctx context.Context, args ...string) error {
 // EmuStart returns an invoker to start the emulator with the specified
 // commands.
 func (f *FFXInstance) EmuStart(args ...string) *ffxInvoker {
-	return f.invoker(append([]string{"emu", "start"}, args...))
+	return f.invoker(append([]string{"emu", "start"}, args...)).setCaptureOutput()
 }
 
 func (f *FFXInstance) EmuStop(ctx context.Context, args ...string) error {

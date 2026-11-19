@@ -724,9 +724,22 @@ failure_mode_checks:
   skip_passed_task: true
 
 - kind: "string_in_log"
+  string: "Failed to boot: Failed to validate zbi/vbmeta"
+  log_types: ["swarmingOutputType"]
+  skip_passed_task: true
+
+- kind: "string_in_log"
   string: "When running in strict mode, this tool does not support Targets in Product mode."
   log_types: ["swarmingOutputType"]
   skip_passed_task: true
+
+# Emulators sometimes fail to start with this error message.
+# LINT.IfChange(tuntap_in_use)
+- kind: "string_in_log"
+  string: "The Tun/Tap interface 'qemu' exists, but it's in use by another process"
+  log_types: ["swarmingOutputType"]
+  skip_passed_task: true
+# LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
 
 # For https://fxbug.dev/42130478.
 - kind: "string_in_log"
@@ -906,14 +919,6 @@ failure_mode_checks:
   string: "failed to stop ffx monitor"
   log_types: ["swarmingOutputType"]
   skip_all_passed_tests: true
-
-# Emulators sometimes fail to start with this error message.
-# LINT.IfChange(tuntap_in_use)
-- kind: "string_in_log"
-  string: "The Tun/Tap interface 'qemu' exists, but it's in use by another process"
-  log_types: ["swarmingOutputType"]
-  skip_passed_task: true
-# LINT.ThenChange(/src/developer/ffx/plugins/emulator/common/src/tuntap.rs:tuntap_in_use)
 
 # For https://fxbug.dev/491197177
 - kind: "string_in_log"
