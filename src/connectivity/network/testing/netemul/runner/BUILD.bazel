@@ -11,6 +11,7 @@ cml_shard(
     shard = "default.shard.cml",
     visibility = [
         "//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__",
+        "//src/connectivity/network/testing/netemul/runner/tests/test-data:__subpackages__",
         "//src/connectivity/network/tests/getifaddrs:__pkg__",
     ],
 )
