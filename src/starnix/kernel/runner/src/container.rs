@@ -59,7 +59,7 @@ use starnix_modules::{
 };
 
 use starnix_task_command::TaskCommand;
-use starnix_uapi::errors::{ENOENT, SourceContext};
+use starnix_uapi::errors::{ENOENT, Errno, SourceContext};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::{errno, tid_t};
@@ -1234,10 +1234,24 @@ fn init_remote_block_devices(kernel: &Kernel) -> Result<(), Error> {
         }
         let name = entry.file_name();
         let name_str = name.to_str().unwrap();
-        kernel
+        match kernel
             .remote_block_device_registry
             .create_remote_block_device(kernel, &name_str, client_end)
-            .with_source_context(|| format!("creating remote block device: {name_str}"))?;
+        {
+            Ok(()) => (),
+            Err(err) if err.downcast_ref::<Errno>().is_some_and(|e| *e == ENOENT) => {
+                // `fshost` may publish grouping subdirectories (such as `/block/ota` or
+                // `/block/bootmanager`) alongside top-level block service directories under
+                // `/block`. Because `fdio::service_connect` is pipelined, non-block
+                // subdirectories surface `ENOENT` when `RemoteBlockClient` connects.
+                log_debug!("Skipping non-block directory entry at {}", path);
+                continue;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_source_context(|| format!("creating remote block device: {name_str}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1328,10 +1342,18 @@ async fn serve_task_provider(mut job_requests: TaskProviderRequestStream) -> Res
 #[cfg(test)]
 mod test {
     use super::{
-        ContainerProgram, TaskSchedulerMapping, UclampRange, parse_rlimits, wait_for_init_file,
+        ContainerProgram, TaskSchedulerMapping, UclampRange, init_remote_block_devices,
+        parse_rlimits, wait_for_init_file,
     };
+    use fidl::endpoints::{DiscoverableProtocolMarker as _, RequestStream as _, ServerEnd};
     use fidl_fuchsia_data::{Dictionary, DictionaryEntry, DictionaryValue};
-    use futures::{SinkExt, StreamExt};
+    use fidl_fuchsia_io as fio;
+    use fidl_fuchsia_storage_block::{
+        BlockInfo, BlockMarker, BlockRequest, BlockRequestStream, DeviceFlag, SessionRequest, VmoId,
+    };
+    use futures::channel::oneshot;
+    use futures::{SinkExt, StreamExt, TryStreamExt as _};
+    use starnix_core::fs::sysfs::BlockDeviceInfo as _;
     use starnix_core::task::{DEFAULT_SYSTEM_MODE, SchedulerManager, SchedulerState};
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::FdNumber;
@@ -1341,6 +1363,7 @@ mod test {
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::vfs::ResolveFlags;
+    use std::sync::Arc;
 
     #[fuchsia::test]
     fn test_parse_rlimits() {
@@ -1706,5 +1729,191 @@ mod test {
         let err = runner::serde::deserialize_program::<TaskSchedulerMapping>(&unknown_field_dict)
             .expect_err("unknown field in TaskSchedulerMapping must fail");
         assert!(format!("{err:#}").contains("unknown field `threads`"), "{err:#}");
+    }
+
+    async fn serve_fake_block(
+        mut requests: BlockRequestStream,
+        block_count: u64,
+        block_size: u32,
+        scope: vfs::ExecutionScope,
+    ) {
+        const BLOCK_FIFO_ELEM_BYTES: usize = 64;
+        const BLOCK_FIFO_DEPTH: usize = 16;
+
+        while let Ok(Some(request)) = requests.try_next().await {
+            match request {
+                BlockRequest::GetInfo { responder } => {
+                    let info = BlockInfo {
+                        block_count,
+                        block_size,
+                        max_transfer_size: u32::MAX,
+                        flags: DeviceFlag::empty(),
+                    };
+                    let _ = responder.send(Ok(&info));
+                }
+                BlockRequest::OpenSession { session, .. } => {
+                    scope.spawn(async move {
+                        let (_server_fifo, client_fifo) = zx::Fifo::<
+                            [u8; BLOCK_FIFO_ELEM_BYTES],
+                            [u8; BLOCK_FIFO_ELEM_BYTES],
+                        >::create(
+                            BLOCK_FIFO_DEPTH
+                        )
+                        .expect("create block fifo");
+                        let mut client_fifo =
+                            Some(zx::Fifo::from(zx::NullableHandle::from(client_fifo)));
+                        let mut next_vmo_id: u16 = 1;
+                        let mut session_stream = session.into_stream();
+                        while let Ok(Some(session_req)) = session_stream.try_next().await {
+                            match session_req {
+                                SessionRequest::GetFifo { responder } => match client_fifo.take() {
+                                    Some(fifo) => {
+                                        let _ = responder.send(Ok(fifo));
+                                    }
+                                    None => {
+                                        let _ =
+                                            responder.send(Err(zx::Status::BAD_STATE.into_raw()));
+                                    }
+                                },
+                                SessionRequest::AttachVmo { responder, .. } => {
+                                    let vmo_id = VmoId { id: next_vmo_id };
+                                    next_vmo_id += 1;
+                                    let _ = responder.send(Ok(&vmo_id));
+                                }
+                                SessionRequest::Close { responder } => {
+                                    let _ = responder.send(Ok(()));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn block_service_dir(
+        block_count: u64,
+        block_size: u32,
+    ) -> Arc<vfs::directory::immutable::Simple> {
+        vfs::pseudo_directory! {
+            BlockMarker::PROTOCOL_NAME => vfs::service::endpoint(move |scope, channel| {
+                let inner_scope = scope.clone();
+                scope.spawn(async move {
+                    let stream = BlockRequestStream::from_channel(channel);
+                    serve_fake_block(stream, block_count, block_size, inner_scope).await;
+                });
+            }),
+        }
+    }
+
+    struct ScopedBlockNamespace {
+        shutdown_tx: Option<oneshot::Sender<()>>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScopedBlockNamespace {
+        fn bind(dir: Arc<vfs::directory::immutable::Simple>) -> Self {
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let server_thread = std::thread::spawn(move || {
+                let mut executor = fuchsia_async::LocalExecutor::default();
+                executor.run_singlethreaded(async move {
+                    let scope = vfs::ExecutionScope::new();
+                    vfs::directory::serve_on(dir, fio::PERM_READABLE, scope.clone(), server_end);
+                    let _ = shutdown_rx.await;
+                    scope.shutdown();
+                    scope.wait().await;
+                });
+            });
+            let ns = fdio::Namespace::installed().expect("installed namespace");
+            ns.bind("/block", client_end).expect("bind /block in test namespace");
+            Self { shutdown_tx: Some(shutdown_tx), server_thread: Some(server_thread) }
+        }
+    }
+
+    impl Drop for ScopedBlockNamespace {
+        fn drop(&mut self) {
+            if let Ok(ns) = fdio::Namespace::installed() {
+                let _ = ns.unbind("/block");
+            }
+            drop(self.shutdown_tx.take());
+            if let Some(handle) = self.server_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_init_remote_block_devices() {
+        // Subcase 1: grouping subdirectories (`bootmanager`, `ota`) are skipped while top-level
+        // block service directories (`misc`, `tee_persist`) are registered.
+        {
+            const BLOCK_SIZE: u32 = 512;
+            const MISC_BLOCKS: u64 = 2;
+            const PERSIST_BLOCKS: u64 = 4;
+            const NESTED_BLOCKS: u64 = 8;
+
+            let _bound_block = ScopedBlockNamespace::bind(vfs::pseudo_directory! {
+                "bootmanager" => vfs::pseudo_directory! {
+                    "devinfo" => block_service_dir(NESTED_BLOCKS, BLOCK_SIZE),
+                },
+                "misc" => block_service_dir(MISC_BLOCKS, BLOCK_SIZE),
+                "ota" => vfs::pseudo_directory! {
+                    "zircon_a" => block_service_dir(NESTED_BLOCKS, BLOCK_SIZE),
+                    "zircon_b" => vfs::pseudo_directory! {},
+                },
+                "tee_persist" => block_service_dir(PERSIST_BLOCKS, BLOCK_SIZE),
+            });
+
+            spawn_kernel_and_run(async move |current_task| {
+                let kernel = current_task.kernel();
+                init_remote_block_devices(kernel)
+                    .expect("init_remote_block_devices should skip grouping subdirectories");
+
+                let registry = &kernel.remote_block_device_registry;
+                let mut registered_sizes: Vec<usize> = (0..8)
+                    .filter_map(|minor| registry.open(minor).ok())
+                    .map(|dev| dev.size().expect("device size"))
+                    .collect();
+                registered_sizes.sort_unstable();
+                assert_eq!(
+                    registered_sizes,
+                    vec![
+                        (MISC_BLOCKS as usize) * (BLOCK_SIZE as usize),
+                        (PERSIST_BLOCKS as usize) * (BLOCK_SIZE as usize),
+                    ],
+                    "only top-level block service entries should be registered"
+                );
+            })
+            .await;
+        }
+
+        // Subcase 2: non-ENOENT failures on real block entries still fail initialization.
+        {
+            let _bound_block = ScopedBlockNamespace::bind(vfs::pseudo_directory! {
+                "broken_disk" => vfs::pseudo_directory! {
+                    BlockMarker::PROTOCOL_NAME => vfs::service::endpoint(move |_scope, channel| {
+                        let server_end: ServerEnd<BlockMarker> =
+                            channel.into_zx_channel().into();
+                        let _ = server_end.close_with_epitaph(zx::Status::IO);
+                    }),
+                },
+            });
+
+            spawn_kernel_and_run(async move |current_task| {
+                let err = init_remote_block_devices(current_task.kernel())
+                    .expect_err("non-ENOENT block failure must fail initialization");
+                let err_msg = format!("{err:#}");
+                assert!(
+                    err_msg.contains("creating remote block device: broken_disk"),
+                    "unexpected error chain: {err_msg}"
+                );
+            })
+            .await;
+        }
     }
 }
