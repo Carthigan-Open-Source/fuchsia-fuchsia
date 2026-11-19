@@ -2931,7 +2931,7 @@ rustc_library("addr-v0_15_6") {
 
   deps = []
   deps += [ ":psl-types-v2_0_11" ]
-  deps += [ ":psl-v2_1_246" ]
+  deps += [ ":psl-v2_1_247" ]
 
   rustenv = []
 
@@ -17347,15 +17347,15 @@ rustc_library("prost-types-v0_14_4") {
   applicable_licenses = [ ":prost-types-v0_14_4.license" ]
 }
 
-license("psl-v2_1_246.license") {
+license("psl-v2_1_247.license") {
   public_package_name = "psl"
-  license_files = [ "//third_party/rust_crates/vendor/psl-2.1.246/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/psl-2.1.247/LICENSE" ]
 }
 
-rustc_library("psl-v2_1_246") {
+rustc_library("psl-v2_1_247") {
   crate_name = "psl"
-  source_root = "//third_party/rust_crates/vendor/psl-2.1.246/src/lib.rs"
-  output_name = "psl-3547386c1936fe3c"
+  source_root = "//third_party/rust_crates/vendor/psl-2.1.247/src/lib.rs"
+  output_name = "psl-3a80768d379bf99"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -17368,15 +17368,15 @@ rustc_library("psl-v2_1_246") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=3547386c1936fe3c",
-    "-Cextra-filename=-3547386c1936fe3c",
+    "-Cmetadata=3a80768d379bf99",
+    "-Cextra-filename=-3a80768d379bf99",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"helpers\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":psl-v2_1_246.license" ]
+  applicable_licenses = [ ":psl-v2_1_247.license" ]
 }
 
 license("psl-types-v2_0_11.license") {
