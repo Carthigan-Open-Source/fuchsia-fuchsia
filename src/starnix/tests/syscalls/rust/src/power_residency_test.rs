@@ -68,6 +68,14 @@ fn devices_are_on_platform_bus() {
         let linked =
             std::fs::canonicalize(bus_device_link(device)).expect("failed to resolve bus link");
         assert_eq!(linked, dir);
+        let subsystem_link = dir.join("subsystem");
+        assert_eq!(
+            std::fs::read_link(&subsystem_link).expect("failed to read subsystem link"),
+            Path::new("../../../bus/platform")
+        );
+        let subsystem =
+            std::fs::canonicalize(&subsystem_link).expect("failed to resolve subsystem link");
+        assert_eq!(subsystem, Path::new("/sys/bus/platform"));
     }
 }
 
@@ -166,16 +174,23 @@ fn dvfs_stats_are_reported() {
 
 #[test]
 fn dsu_available_frequencies_are_reported() {
-    let path = device_dir(DSU_DEVFREQ_DEVICE)
-        .join("devfreq")
-        .join(DSU_DEVFREQ_DEVICE)
-        .join("available_frequencies");
+    let devfreq_dir = device_dir(DSU_DEVFREQ_DEVICE).join("devfreq").join(DSU_DEVFREQ_DEVICE);
+    let path = devfreq_dir.join("available_frequencies");
     // The devfreq device is added right after its platform device, so wait for it as well.
     let deadline = Instant::now() + DEVICE_TIMEOUT;
     while !path.exists() {
         assert!(Instant::now() < deadline, "{} was not added", path.display());
         std::thread::sleep(Duration::from_millis(10));
     }
+    let subsystem_link = devfreq_dir.join("subsystem");
+    assert_eq!(
+        std::fs::read_link(&subsystem_link).expect("failed to read devfreq subsystem link"),
+        Path::new("../../../../../class/devfreq")
+    );
+    assert_eq!(
+        std::fs::canonicalize(&subsystem_link).expect("failed to resolve devfreq subsystem link"),
+        Path::new("/sys/class/devfreq")
+    );
     assert_eq!(
         std::fs::read_to_string(&path).expect("failed to read available_frequencies"),
         "115000000 268000000 400000000 537000000 691000000 768000000 844000000 960000000 \
@@ -194,7 +209,7 @@ fn only_residency_entities_are_served() {
         let mut files: Vec<_> = std::fs::read_dir(device_dir(device))
             .expect("failed to read device directory")
             .map(|entry| entry.expect("failed to read entry").file_name().into_string().unwrap())
-            .filter(|name| name != "uevent")
+            .filter(|name| name != "uevent" && name != "subsystem")
             .collect();
         files.sort();
         assert_eq!(files, expected_files, "{device}");

@@ -321,6 +321,12 @@ impl KObjectStore {
                 }
                 self.remove_device_dir(&device);
             });
+        dir.edit(self.fs(), |mutator| {
+            if let Some(target) = device.subsystem_symlink_target() {
+                mutator.symlink("subsystem".into(), target.as_ref());
+            }
+            build_directory(&device, mutator);
+        });
         for (link_dir, link_name, target) in
             self.device_symlinks(&device, /* create_dirs = */ true)
         {
@@ -328,9 +334,6 @@ impl KObjectStore {
             rollback.push((link_dir, link_name));
         }
         scopeguard::ScopeGuard::into_inner(rollback);
-        dir.edit(self.fs(), |mutator| {
-            build_directory(&device, mutator);
-        });
         Ok(device)
     }
 
@@ -436,7 +439,7 @@ fn add_stub_attributes(dir: &SimpleDirectoryMutator, names: &[&str]) {
 mod tests {
     use super::*;
     use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::{LookupContext, NamespaceNode};
+    use crate::vfs::{LookupContext, NamespaceNode, ResolveBase, SymlinkTarget};
     use starnix_uapi::device_id::DeviceId;
 
     fn create_test_device(
@@ -701,6 +704,96 @@ mod tests {
             );
             assert!(root.lookup("class/test_class/orphan_class".into()).is_none());
             assert!(root.lookup("class/test_class/orphan_under_class".into()).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_device_populates_subsystem_symlinks() {
+        spawn_kernel_and_run(async |current_task| {
+            let store = &current_task.kernel().device_registry.objects;
+            let root = &store.root;
+            let bus = store.get_or_create_bus("test_bus".into());
+            let class = store.get_or_create_class("test_class".into());
+
+            let root_dev =
+                create_test_device(store, "root_dev", None, None, None).expect("create root_dev");
+            assert!(root.lookup("devices/root_dev/subsystem".into()).is_none());
+
+            create_test_device(store, "root_bus_dev", None, Some(bus.clone().into()), None)
+                .expect("create root_bus_dev");
+            let nested_bus_dev =
+                create_test_device(store, "nested_bus_dev", Some(root_dev), Some(bus.into()), None)
+                    .expect("create nested_bus_dev");
+            create_test_device(store, "virt_class_dev", None, Some(class.clone().into()), None)
+                .expect("create virt_class_dev");
+            let nested_class_dev = create_test_device(
+                store,
+                "nested_class_dev",
+                Some(nested_bus_dev),
+                Some(class.clone().into()),
+                None,
+            )
+            .expect("create nested_class_dev");
+            create_test_device(
+                store,
+                "class_child_dev",
+                Some(nested_class_dev),
+                Some(class.into()),
+                None,
+            )
+            .expect("create class_child_dev");
+
+            let sysfs_root = NamespaceNode::new_anonymous(store.fs().root().clone());
+            let lookup = |path: &str| {
+                let mut context = LookupContext {
+                    resolve_base: ResolveBase::Beneath(sysfs_root.clone()),
+                    ..LookupContext::default()
+                };
+                current_task
+                    .lookup_path(&mut context, sysfs_root.clone(), path.into())
+                    .unwrap_or_else(|e| panic!("failed to lookup {path}: {e:?}"))
+            };
+            let bus_dir = lookup("bus/test_bus");
+            let class_dir = lookup("class/test_class");
+
+            for (symlink_path, expected_readlink, expected_target) in [
+                ("devices/root_bus_dev/subsystem", "../../bus/test_bus", &bus_dir),
+                ("devices/root_dev/nested_bus_dev/subsystem", "../../../bus/test_bus", &bus_dir),
+                (
+                    "devices/virtual/test_class/virt_class_dev/subsystem",
+                    "../../../../class/test_class",
+                    &class_dir,
+                ),
+                (
+                    "devices/root_dev/nested_bus_dev/test_class/nested_class_dev/subsystem",
+                    "../../../../../class/test_class",
+                    &class_dir,
+                ),
+                (
+                    "devices/root_dev/nested_bus_dev/test_class/nested_class_dev/class_child_dev/subsystem",
+                    "../../../../../../class/test_class",
+                    &class_dir,
+                ),
+            ] {
+                let link_node = root
+                    .lookup(symlink_path.into())
+                    .unwrap_or_else(|| panic!("missing symlink {symlink_path}"));
+                match link_node.readlink(current_task).expect("readlink") {
+                    SymlinkTarget::Path(target) => {
+                        assert_eq!(
+                            target, expected_readlink,
+                            "unexpected readlink target for {symlink_path}"
+                        );
+                    }
+                    other => panic!("expected SymlinkTarget::Path for {symlink_path}, got {other:?}"),
+                }
+                let resolved = lookup(symlink_path);
+                assert!(
+                    Arc::ptr_eq(&resolved.entry, &expected_target.entry),
+                    "unexpected target for {symlink_path}"
+                );
+            }
         })
         .await;
     }

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <limits.h>
 #include <sys/mount.h>
 #include <unistd.h>
 
@@ -61,6 +62,26 @@ TEST_F(SysfsKernelTest, WakeupReasonsDirectoryContainDefaultsLastSuspendTime) {
   EXPECT_TRUE(files::ReadFileToString("/sys/kernel/wakeup_reasons/last_suspend_time",
                                       &last_suspend_time_str));
   EXPECT_THAT(last_suspend_time_str, ContainsRegex("^[0-9]+ [0-9]+\n"));
+}
+
+namespace {
+
+std::optional<std::string> ReadSymlink(const std::string& path) {
+  char buf[PATH_MAX];
+  ssize_t len = readlink(path.c_str(), buf, sizeof(buf));
+  if (len < 0) {
+    return std::nullopt;
+  }
+  return std::string(buf, static_cast<size_t>(len));
+}
+
+}  // namespace
+
+TEST(SysfsHierarchyTest, DeviceSubsystemSymlinks) {
+  EXPECT_EQ(ReadSymlink("/sys/devices/system/cpu/cpu0/subsystem"), "../../../../bus/cpu");
+  EXPECT_EQ(ReadSymlink("/sys/devices/virtual/mem/null/subsystem"), "../../../../class/mem");
+  EXPECT_THAT(access("/sys/devices/system/cpu/subsystem", F_OK), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(access("/sys/devices/virtual/subsystem", F_OK), SyscallFailsWithErrno(ENOENT));
 }
 
 class TracefsTest : public ::testing::Test {

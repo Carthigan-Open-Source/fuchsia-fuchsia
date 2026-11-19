@@ -177,20 +177,41 @@ impl Device {
         Self::glue_dir_name_for(self.parent(), self.subsystem())
     }
 
+    /// Path components from this device up to (and including) `"devices"` under the sysfs root,
+    /// ordered from leaf to root.
+    fn path_components(&self) -> impl Iterator<Item = &FsStr> {
+        std::iter::successors(Some(self), |dev| dev.parent())
+            .flat_map(|dev| std::iter::once(dev.name()).chain(dev.glue_dir_name()))
+            .chain(std::iter::once(FsStr::new(b"devices")))
+    }
+
     /// Relative path to the device from a directory `depth` levels below the sysfs root.
     pub fn path_from_depth(&self, depth: usize) -> FsString {
         let mut builder = PathBuilder::new();
-        for current in std::iter::successors(Some(self), |dev| dev.parent()) {
-            builder.prepend_element(current.name());
-            if let Some(glue_dir) = current.glue_dir_name() {
-                builder.prepend_element(glue_dir);
-            }
+        for component in self.path_components() {
+            builder.prepend_element(component);
         }
-        builder.prepend_element(b"devices".into());
         for _ in 0..depth {
             builder.prepend_element(b"..".into());
         }
         builder.build_relative()
+    }
+
+    /// Relative target path for this device's `subsystem` symlink
+    /// (`/sys/devices/.../<dev>/subsystem`), or `None` if the device is not associated with a bus
+    /// or class subsystem.
+    pub(super) fn subsystem_symlink_target(&self) -> Option<FsString> {
+        let subsystem = self.subsystem()?;
+        let mut builder = PathBuilder::new();
+        builder.prepend_element(subsystem.name());
+        match subsystem {
+            Subsystem::Bus(_) => builder.prepend_element(b"bus".into()),
+            Subsystem::Class(_) => builder.prepend_element(b"class".into()),
+        }
+        for _ in self.path_components() {
+            builder.prepend_element(b"..".into());
+        }
+        Some(builder.build_relative())
     }
 
     // Linux uses the name "uevent" for two distinct interfaces:
@@ -513,6 +534,7 @@ mod tests {
             dir.clone(),
         );
         assert_eq!(root_device.path_from_depth(0), b"devices/platform");
+        assert_eq!(root_device.subsystem_symlink_target(), None);
         assert_eq!(
             flatten_uevent_properties(root_device.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/platform\n"
@@ -532,6 +554,7 @@ mod tests {
         );
         assert_eq!(soc_device.path_from_depth(0), b"devices/platform/soc");
         assert_eq!(soc_device.path_from_depth(3), b"../../../devices/platform/soc");
+        assert_eq!(soc_device.subsystem_symlink_target(), Some("../../../bus/platform".into()));
         assert_eq!(
             flatten_uevent_properties(soc_device.get_netlink_uevent_properties_list(), '\n'),
             b"DEVPATH=/devices/platform/soc\n\
@@ -551,6 +574,7 @@ mod tests {
             dir.clone(),
         );
         assert_eq!(card0.path_from_depth(0), b"devices/platform/soc/drm/card0");
+        assert_eq!(card0.subsystem_symlink_target(), Some("../../../../../class/drm".into()));
 
         let connector = Device::new(
             "sde-conn-0-DSI-1".into(),
@@ -562,6 +586,10 @@ mod tests {
         assert_eq!(
             connector.path_from_depth(0),
             b"devices/platform/soc/drm/card0/sde-conn-0-DSI-1"
+        );
+        assert_eq!(
+            connector.subsystem_symlink_target(),
+            Some("../../../../../../class/drm".into())
         );
         assert_eq!(
             flatten_uevent_properties(connector.get_netlink_uevent_properties_list(), '\n'),
@@ -583,6 +611,10 @@ mod tests {
             dir.clone(),
         );
         assert_eq!(child_bus_dev.path_from_depth(0), b"devices/platform/soc/drm/card0/aux_dev");
+        assert_eq!(
+            child_bus_dev.subsystem_symlink_target(),
+            Some("../../../../../../bus/platform".into())
+        );
 
         let wakeup_class = Class::new("wakeup".into(), SimpleDirectory::new());
         let grandchild_class_dev = Device::new(
@@ -595,6 +627,10 @@ mod tests {
         assert_eq!(
             grandchild_class_dev.path_from_depth(0),
             b"devices/platform/soc/drm/card0/aux_dev/wakeup/wakeup0"
+        );
+        assert_eq!(
+            grandchild_class_dev.subsystem_symlink_target(),
+            Some("../../../../../../../../class/wakeup".into())
         );
     }
 
