@@ -6,11 +6,6 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-test_suite(
-    name = "tests",
-    tests = ["//third_party/volk/tests"],
-)
-
 fx_cc_library(
     name = "volk_headers_only",
     hdrs = ["src/volk.h"],

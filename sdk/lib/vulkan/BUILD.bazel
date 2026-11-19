@@ -17,6 +17,5 @@ cml_shard(
         "//src/chromium/web_engine/meta/shards:__pkg__",
         "//src/lib/ui/fuchsia-vulkan:__pkg__",
         "//src/sys/runners/dso:__pkg__",
-        "//third_party/volk/tests:__pkg__",
     ],
 )
