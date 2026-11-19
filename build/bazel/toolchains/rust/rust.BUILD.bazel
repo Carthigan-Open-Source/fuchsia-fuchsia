@@ -55,9 +55,13 @@ exports_files([
 exports_files(
     [
         "bin/cargo",
+        "bin/clippy-driver",
         "bin/rustc",
     ],
-    visibility = ["@//tools/cargo-gnaw/tests:__pkg__"],
+    visibility = [
+        "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/shush:__pkg__",
+    ],
 )
 
 # The debug info level follows //build/config:default_debuginfo (added through
@@ -152,7 +156,10 @@ filegroup(
         ["lib/*.so"],
         allow_empty = True,  # This is empty on Mac builders.
     ),
-    visibility = ["@//tools/cargo-gnaw/tests:__pkg__"],
+    visibility = [
+        "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/shush:__pkg__",
+    ],
 )
 
 # Define the linux_x64 Rust toolchain.

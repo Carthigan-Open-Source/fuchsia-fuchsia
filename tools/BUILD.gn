@@ -109,7 +109,6 @@ group("tests_no_e2e") {
     "//tools/net/sshutil:tests($host_toolchain)",
     "//tools/power_config:tests",
     "//tools/qemu:tests($host_toolchain)",
-    "//tools/shush:tests($host_toolchain)",
     "//tools/symbolizer:tests",
     "//tools/testgen:tests",
     "//tools/testing/runtests:tests($host_toolchain)",

@@ -45,6 +45,7 @@ package_group(
         "//src/starnix/modules/ext4",
         "//src/starnix/modules/overlayfs",
         "//src/storage/ext4",
+        "//tools/shush",
 
         # Not enforced, matching visibility.gni.
         "//third_party/...",
@@ -141,6 +142,7 @@ package_group(
         "//tools/gn_desc/bin",
         "//tools/gtest_test_parser",
         "//tools/pretty_serial",
+        "//tools/shush",
         "//tools/zedmon/client",
 
         # Matches visibility.gni, which allows all of vendor/ without exposing

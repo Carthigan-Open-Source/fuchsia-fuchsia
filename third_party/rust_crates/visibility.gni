@@ -79,7 +79,6 @@ once_cell_visibility = [
   "//src/starnix/modules/overlayfs:*",
   "//src/storage/ext4:*",
   "//src/testing/sl4f:*",
-  "//tools/shush:*",
 
   # At this time we are not enforcing restrictions on the below.
   "//third_party/*",
@@ -267,7 +266,6 @@ regex_visibility = [
   "//tools/fidl/example-tester:*",
   "//tools/fidl/fidldoc:*",
   "//tools/pretty_serial:*",
-  "//tools/shush:*",
 
   # Allow generic usage within vendor directories without exposing internal
   # paths
