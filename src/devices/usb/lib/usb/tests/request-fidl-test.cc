@@ -120,7 +120,8 @@ TEST(RequestFidlTest, UnpinTest) {
   EXPECT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, zx::vmo(info[0].vmo),
                                        0, info[0].size, reinterpret_cast<uintptr_t*>(&mapped)));
   auto iter3 = fidl_request.phys_iter(1, zx_system_get_page_size());
-  EXPECT_EQ((*iter3.begin()).second, 4);
+  ASSERT_OK(iter3);
+  EXPECT_EQ((*iter3->begin()).second, 4);
   uint8_t expected_vals[] = {0xA, 0xB, 0xC, 0xC};
   memcpy(mapped, expected_vals, sizeof(expected_vals));
   EXPECT_OK(zx::vmar::root_self()->unmap(reinterpret_cast<uintptr_t>(mapped), info[0].size));
@@ -250,15 +251,17 @@ TEST(RequestFidlTest, DataTest) {
   EXPECT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, zx::vmo(info[0].vmo),
                                        0, info[0].size, reinterpret_cast<uintptr_t*>(&mapped)));
   auto iter1 = fidl_request.phys_iter(0, zx_system_get_page_size());
+  ASSERT_OK(iter1);
   EXPECT_BYTES_EQ(mapped, expected1, sizeof(expected1));
-  EXPECT_EQ((*iter1.begin()).second, 16);
+  EXPECT_EQ((*iter1->begin()).second, 16);
   EXPECT_OK(zx::vmar::root_self()->unmap(reinterpret_cast<uintptr_t>(mapped), info[0].size));
 
   EXPECT_OK(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, zx::vmo(info[1].vmo),
                                        0, info[1].size, reinterpret_cast<uintptr_t*>(&mapped)));
   auto iter2 = fidl_request.phys_iter(1, zx_system_get_page_size());
+  ASSERT_OK(iter2);
   EXPECT_BYTES_EQ(mapped, expected2, sizeof(expected2));
-  EXPECT_EQ((*iter2.begin()).second, 32);
+  EXPECT_EQ((*iter2->begin()).second, 32);
   EXPECT_OK(zx::vmar::root_self()->unmap(reinterpret_cast<uintptr_t>(mapped), info[1].size));
 }
 
@@ -381,7 +384,8 @@ TEST(RequestFidlTest, MixedTest) {
   EXPECT_EQ(actual, 1);
 
   auto iter = fidl_request.phys_iter(2, zx_system_get_page_size());
-  EXPECT_EQ((*iter.begin()).second, 32);
+  ASSERT_OK(iter);
+  EXPECT_EQ((*iter->begin()).second, 32);
 }
 
 // Verifies FidlRequestPool allocation, recycling, and lifecycle management.
@@ -904,8 +908,9 @@ TEST(RequestFidlTest, PhysIterNonZeroOffsetAddressTest) {
   ASSERT_OK(fidl_request.PhysMap(fake_bti));
 
   auto iter = fidl_request.phys_iter(0, zx_system_get_page_size());
-  auto it = iter.begin();
-  ASSERT_NE(it, iter.end());
+  ASSERT_OK(iter);
+  auto it = iter->begin();
+  ASSERT_NE(it, iter->end());
   auto [paddr, len] = *it;
   EXPECT_GT(paddr, 0u);
   EXPECT_EQ(len, 128u);
@@ -1424,8 +1429,12 @@ TEST(RequestFidlTest, PhysMapKeepPhysListPageAlignedAndApplyDynamicVmoOffset) {
 
   auto collect_segments = [&](size_t max_len) {
     std::vector<std::pair<zx_paddr_t, size_t>> segments;
-    for (auto [paddr, len] : fidl_request.phys_iter(0, max_len)) {
-      segments.emplace_back(paddr, len);
+    auto iter = fidl_request.phys_iter(0, max_len);
+    EXPECT_OK(iter);
+    if (iter.is_ok()) {
+      for (auto [paddr, len] : *iter) {
+        segments.emplace_back(paddr, len);
+      }
     }
     return segments;
   };
@@ -1455,18 +1464,57 @@ TEST(RequestFidlTest, PhysMapKeepPhysListPageAlignedAndApplyDynamicVmoOffset) {
   EXPECT_EQ(aligned_segments[0].first, FAKE_BTI_PHYS_ADDR);
   EXPECT_EQ(aligned_segments[0].second, kInitialOffset + kInitialSize);
 
-  // 4. Out-of-bounds offset or length exceeding the pinned VMO size asserts rather than wrapping.
-  // Note: zxtest's ASSERT_DEATH constructs zxtest::internal::DeathStatement(callable) and invokes
-  // callable() on a monitored thread (unlike GoogleTest's statement-based ASSERT_DEATH).
-  const auto call_phys_iter = [&]() { (void)fidl_request.phys_iter(0, kPageSize); };
+  // 4. Out-of-bounds offset or length exceeding the pinned VMO size returns ZX_ERR_OUT_OF_RANGE.
   fidl_request->data()->at(0).offset(kPageSize).size(64);
-  ASSERT_DEATH(call_phys_iter);
+  EXPECT_STATUS(fidl_request.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
 
   fidl_request->data()->at(0).offset(kUpdatedOffset).size(kInitialSize);
-  ASSERT_DEATH(call_phys_iter);
+  EXPECT_STATUS(fidl_request.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
 
   fidl_request->data()->at(0).offset(0).size(kInitialOffset + kInitialSize);
   EXPECT_OK(fidl_request.Unpin());
+}
+
+// Verifies that FidlRequest::phys_iter returns structured zx::result error codes for out-of-range
+// buffer indices, unpinned buffers, missing or zero region sizes, and out-of-range offsets.
+TEST(RequestFidlTest, PhysIterValidationErrorsTest) {
+  const size_t kPageSize = zx_system_get_page_size();
+
+  // 1. Empty request (data() not present) returns ZX_ERR_OUT_OF_RANGE.
+  usb::FidlRequest empty_req;
+  EXPECT_STATUS(empty_req.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  // 2. Unpinned buffer or out-of-range buffer index.
+  usb::FidlRequest req;
+  req.add_data(std::vector<uint8_t>(64, 0xAA), 64, 0);
+  EXPECT_STATUS(req.phys_iter(1, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_NOT_FOUND);
+
+  // 3. Missing or zero size returns ZX_ERR_INVALID_ARGS.
+  zx::bti fake_bti;
+  ASSERT_OK(fake_bti_create(fake_bti.reset_and_get_address()));
+  ASSERT_OK(req.PhysMap(fake_bti));
+
+  req->data()->at(0).size(0);
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_INVALID_ARGS);
+
+  req->data()->at(0).size().reset();
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // 4. Offset >= kPageSize, offset > pinned.mapped.size, or length > pinned.mapped.size - offset
+  // returns ZX_ERR_OUT_OF_RANGE.
+  req->data()->at(0).offset(kPageSize).size(16);
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  req->data()->at(0).offset(128).size(16);
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  req->data()->at(0).offset(32).size(64);
+  EXPECT_STATUS(req.phys_iter(0, kPageSize).status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  req->data()->at(0).offset(0).size(64);
+  EXPECT_OK(req.phys_iter(0, kPageSize));
+  EXPECT_OK(req.Unpin());
 }
 
 }  // namespace

@@ -947,4 +947,21 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbi
                 ZX_ERR_NOT_FOUND);
 }
 
+TEST_F(UsbEndpointServerTest, GetIterUnpinnedDataBufferReturnsNotFoundTest) {
+  const size_t page_size = zx_system_get_page_size();
+  usb::FidlRequest req;
+  req.add_data(std::vector<uint8_t>(64, 0xAB), 64, 0);
+
+  auto req_var = usb::RequestVariant(std::move(req));
+  auto iters = ep_->get_iter(req_var, page_size);
+  ASSERT_TRUE(iters.is_error());
+  EXPECT_STATUS(iters.status_value(), ZX_ERR_NOT_FOUND);
+
+  ASSERT_OK(std::get<usb::FidlRequest>(req_var).PhysMap(fake_bti_));
+  iters = ep_->get_iter(req_var, page_size);
+  ASSERT_OK(iters);
+  ASSERT_EQ(iters->size(), 1u);
+  EXPECT_EQ((*iters->at(0).begin()).second, 64u);
+}
+
 }  // namespace

@@ -817,7 +817,7 @@ class FidlRequest {
   // Gets a PhysIterType for the buffer at request.data()->at(idx). PhysIterTypes return a
   // std::pair<zx_paddr_t, size_t> on iteration. For template specialization, see the public
   // headers outside the internal namespace.
-  PhysIterType phys_iter(size_t idx, size_t max_length) const;
+  zx::result<PhysIterType> phys_iter(size_t idx, size_t max_length) const;
 
   fuchsia_hardware_usb_request::Request* operator->() {
     _length.reset();

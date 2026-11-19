@@ -19,29 +19,38 @@ using FidlRequest = internal::FidlRequest<io_buffer::PhysIter>;
 using FidlRequestPool = internal::FidlRequestPool<FidlRequest>;
 
 // Template specialization for internal::FidlRequest<io_buffer::PhysIter>.
-// TODO(https://fxbug.dev/583939366): Return zx::result<io_buffer::PhysIter> instead of asserting.
 template <>
-inline io_buffer::PhysIter FidlRequest::phys_iter(size_t idx, size_t max_length) const {
+inline zx::result<io_buffer::PhysIter> FidlRequest::phys_iter(size_t idx, size_t max_length) const {
+  if (!request_.data().has_value() || idx >= request_.data()->size()) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   const auto& region = request_.data()->at(idx);
-  ZX_ASSERT(region.size().has_value());
+  if (!region.size().has_value() || *region.size() == 0) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
   const auto pinned_it = pinned_vmos_.find(idx);
-  ZX_ASSERT(pinned_it != pinned_vmos_.end());
+  if (pinned_it == pinned_vmos_.end()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
   const auto& pinned = pinned_it->second;
-  const uint64_t length = region.size().value();
+  if (pinned.page_list == nullptr || pinned.phys_count == 0) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  const uint64_t length = *region.size();
   const uint64_t offset = region.offset().value_or(0);
   // phys_iter is only called for Buffer::Tag::kData via PhysMap pinned_vmos_.
   // PhysMap pins page-aligned physical pages for [0, pinned.mapped.size) within a single page
   // (kMaxTransferSize < kPageSize); enforce bounds before applying the sub-page vmo_offset.
-  ZX_ASSERT(offset < kPageSize);
-  ZX_ASSERT(offset <= pinned.mapped.size);
-  ZX_ASSERT(length <= pinned.mapped.size - offset);
+  if (offset >= kPageSize || offset > pinned.mapped.size || length > pinned.mapped.size - offset) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   phys_iter_buffer_t buf = {.phys = pinned.page_list,
                             .phys_count = pinned.phys_count,
                             .length = static_cast<size_t>(length),
                             .vmo_offset = offset,
                             .sg_list = nullptr,
                             .sg_count = 0};
-  return io_buffer::PhysIter(buf, max_length);
+  return zx::ok(io_buffer::PhysIter(buf, max_length));
 }
 
 }  // namespace usb
