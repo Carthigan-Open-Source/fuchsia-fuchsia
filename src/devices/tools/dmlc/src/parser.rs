@@ -237,6 +237,8 @@ pub struct DriverDml {
     #[serde(default)]
     pub config: Option<Value>,
     #[serde(default)]
+    pub facets: Option<Value>,
+    #[serde(default)]
     pub driver_configs: Vec<DriverConfigDef>,
     #[serde(default)]
     pub service_constraints: Vec<ServiceConstraintDef>,
