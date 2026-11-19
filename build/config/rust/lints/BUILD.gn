@@ -165,6 +165,9 @@ config("toolchain_roll_exceptions") {
 
     # TODO(https://fxbug.dev/552992008) Avoid rustdoc ICE on local macro doclinks.
     "-Arustdoc::redundant_explicit_links",
+
+    # TODO(https://fxbug.dev/587504351) Remove once zerocopy is updated for Unicode 18.
+    "-Auncommon_codepoints",
   ]
 }
 

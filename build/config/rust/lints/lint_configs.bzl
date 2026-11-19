@@ -62,5 +62,6 @@ RUSTC_LINT_CONFIGS = {
     "non_local_definitions": "allow",
     "renamed_and_removed_lints": "allow",
     "rustdoc::redundant_explicit_links": "allow",
+    "uncommon_codepoints": "allow",
     # LINT.ThenChange(BUILD.gn:toolchain_roll_exceptions)
 }

@@ -78,6 +78,7 @@ build_flags(
         "-Anon_local_definitions",
         "-Amismatched_lifetime_syntaxes",
         "-Arustdoc::redundant_explicit_links",
+        "-Auncommon_codepoints",
     ],
     # Used in-tree and by @fuchsia_build_info//default_build_flags.
     visibility = [
