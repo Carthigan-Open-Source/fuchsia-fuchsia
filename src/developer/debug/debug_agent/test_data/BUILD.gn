@@ -132,15 +132,15 @@ executable("backtrace_request") {
   ]
 }
 
-cc_test_executable("debug_test_true") {
+executable("debug_test_true") {
   sources = [ "true.c" ]
 }
 
-cc_test_executable("debug_test_false") {
+executable("debug_test_false") {
   sources = [ "false.c" ]
 }
 
-cc_test_executable("test_suite") {
+executable("test_suite") {
   output_name = "test_suite"
 
   sources = [
@@ -156,8 +156,11 @@ cc_test_executable("test_suite") {
   ]
 
   deps = [
+    "//sdk/lib/fdio",
     "//sdk/lib/fit",
+    "//sdk/lib/syslog/cpp",
     "//src/developer/debug/shared",
+    "//src/lib/files",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]
@@ -169,6 +172,7 @@ executable("hw_watchpointer") {
   sources = [ "hw_watchpointer.cc" ]
 
   deps = [
+    "//sdk/lib/syslog/cpp",
     "//src/developer/debug/shared",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
@@ -178,7 +182,11 @@ executable("hw_watchpointer") {
 executable("multi_threaded") {
   sources = [ "multi_threaded.cc" ]
 
+  # Enables thrd_create_with_name in <threads.h>.
+  defines = [ "_ALL_SOURCE" ]
+
   deps = [
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]
@@ -195,6 +203,7 @@ executable("thread_signals") {
 
   deps = [
     "//sdk/lib/fdio",
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]
@@ -207,9 +216,12 @@ executable("limbo_caller") {
 
   deps = [
     "//sdk/fidl/fuchsia.exception:fuchsia.exception_hlcpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/fdio",
     "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fsl",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
