@@ -29,7 +29,6 @@ group("tests") {
     ":build_id_conv_test($host_toolchain)",
     "debug:tests($host_toolchain)",
     "ffx_complete:tests",
-    "fortunes:tests",
     "fxtest:tests",
     "lib:tests",
     "shac/tests($host_toolchain)",

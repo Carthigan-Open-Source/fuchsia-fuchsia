@@ -43,6 +43,7 @@ test_suite(
         "//scripts/debug/zxdb_cli/daemon_manager:host_tests",
         "//scripts/debug/zxdb_cli/shared:host_tests",
         "//scripts/disable_ctf_tests:host_tests",
+        "//scripts/fortunes:host_tests",
         "//scripts/fxtest/python/dataparse:host_tests",
         "//scripts/shac/tests:host_tests",
         "//scripts/skill_linter:host_tests",
