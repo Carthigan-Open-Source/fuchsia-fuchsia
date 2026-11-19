@@ -113,8 +113,10 @@ All LSM hook benchmarks run inside an in-process Starnix kernel instance with
 
 | Metric(s) | What It Measures | Frequency | Role |
 | :--- | :--- | :--- | :--- |
+| `file_permission_tmpfs` | `security::file_permission` on an opened `tmpfs` file after `file_open()`, exercising the steady-state open-state fast path. | Opened-file reads and writes | **Hot-path regression signal** |
 | `fs_node_permission_tmpfs` | `security::fs_node_permission` on a policy-labeled `tmpfs` file, hitting `PerThreadCache`. | Path resolution and inode access checks | **Hot-path regression signal** |
 | `file_open_tmpfs` | `security::file_open` on a newly opened `tmpfs` file, hitting `PerThreadCache` and initializing cached open state. | File opens | **Hot-path regression signal** |
+| `check_file_ioctl_access_tmpfs` | `security::check_file_ioctl_access` on an opened `tmpfs` file, exercising extended-permission (`allowxperm`) checks via `PerThreadCache`. | Ioctls on labeled files and devices | **Hot-path regression signal** |
 | `binder_transaction` | `security::binder_transaction` for a single peer domain pair, hitting `PerThreadCache`. | Binder transactions (single-pair best case) | **Hot-path regression signal** |
 | `file_permission`, `fs_node_permission`, `check_file_ioctl_access` | Hook dispatch on a kernel-private anonymous file owned by `current_task`, returning before `FsNode`, extended-permission, or cache lookups. | Kernel-private anonymous fds | **Hot-path regression signal** (hook-entry baseline) |
 
