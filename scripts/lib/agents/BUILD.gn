@@ -66,6 +66,8 @@ if (is_host) {
     imports = [ ".." ]
     visibility = [
       ":*",
+      "//scripts/debug/zxdb_cli/cli:*",
+      "//scripts/debug/zxdb_cli/tests:*",
       "//scripts/fxtest/python:*",
     ]
     enable_mypy = false
