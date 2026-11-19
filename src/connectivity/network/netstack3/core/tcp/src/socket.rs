@@ -5952,7 +5952,7 @@ mod tests {
     use netstack3_ip::testutil::DualStackSendIpPacketMeta;
     use netstack3_ip::{
         BaseTransportIpContext, HopLimits, IpTransportContext, LocalDeliveryPacketInfo,
-        MaybeSegmentableTransportSerializer,
+        MaybeSegmentableTransportSerializer, PmtuDstAddr, PmtuHandler, PmtuSrcAddr,
     };
     use packet::{Buf, BufferMut, NestablePacketBuilder as _, ParseBuffer as _, Serializer as _};
     use packet_formats::icmp::{
@@ -6457,6 +6457,32 @@ mod tests {
             O: RouteResolutionOptions<I>,
         {
             self.ip_socket_ctx.confirm_reachable(bindings_ctx, socket, options)
+        }
+    }
+
+    impl<I: Ip, D: FakeStrongDeviceId, BC: TcpBindingsTypes> PmtuHandler<I, BC> for TcpCoreCtx<D, BC> {
+        fn update_pmtu_if_less(
+            &mut self,
+            bindings_ctx: &mut BC,
+            src_ip: PmtuSrcAddr<I::Addr>,
+            dst_ip: PmtuDstAddr<I::Addr>,
+            new_mtu: I::Mtu,
+        ) -> I::Mtu {
+            PmtuHandler::<I, BC>::update_pmtu_if_less(
+                &mut self.ip_socket_ctx,
+                bindings_ctx,
+                src_ip,
+                dst_ip,
+                new_mtu,
+            )
+        }
+
+        fn get_pmtu(
+            &mut self,
+            src_ip: PmtuSrcAddr<I::Addr>,
+            dst_ip: PmtuDstAddr<I::Addr>,
+        ) -> Option<I::Mtu> {
+            PmtuHandler::<I, BC>::get_pmtu(&mut self.ip_socket_ctx, src_ip, dst_ip)
         }
     }
 

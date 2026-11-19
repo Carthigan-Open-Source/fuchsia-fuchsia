@@ -70,11 +70,11 @@ impl<BC> PmtuBindingsContext for BC where BC: PmtuBindingsTypes + TimerContext {
 
 /// A handler for incoming PMTU events.
 ///
-/// `PmtuHandler` is intended to serve as the interface between ICMP the IP
+/// `PmtuHandler` serves as the interface between the transport layer and the IP
 /// layer, which holds the PMTU cache. In production, method calls are delegated
 /// to a real [`PmtuCache`], while in testing, method calls may be delegated to
 /// a fake implementation.
-pub(crate) trait PmtuHandler<I: Ip, BC> {
+pub trait PmtuHandler<I: Ip, BC> {
     /// Updates the PMTU between `src_ip` and `dst_ip` if `new_mtu` is less than
     /// the current PMTU.
     ///
@@ -121,7 +121,15 @@ fn maybe_schedule_timer<BC: PmtuBindingsContext>(
     }
 }
 
-impl<I: Ip, BC: PmtuBindingsContext, CC: PmtuContext<I, BC>> PmtuHandler<I, BC> for CC {
+/// Enables a blanket implementation of [`PmtuHandler`].
+///
+/// Implementing this marker trait for a type enables a blanket implementation
+/// of `PmtuHandler` given the other requirements are met.
+pub trait UsePmtuHandlerBlanket {}
+
+impl<I: Ip, BC: PmtuBindingsContext, CC: PmtuContext<I, BC> + UsePmtuHandlerBlanket>
+    PmtuHandler<I, BC> for CC
+{
     fn update_pmtu_if_less(
         &mut self,
         bindings_ctx: &mut BC,
@@ -402,7 +410,7 @@ mod tests {
     use net_types::ip::IpMtu as _;
     use net_types::{SpecifiedAddr, Witness as _};
     use netstack3_base::testutil::{
-        FakeBindingsCtx, FakeCoreCtx, FakeInstant, FakeTimerCtxExt, TestIpExt, assert_empty,
+        FakeBindingsCtx, FakeInstant, FakeTimerCtxExt, TestIpExt, assert_empty,
     };
     use netstack3_base::{CtxPair, InstantContext, IntoCoreTimerCtx};
     use test_case::test_case;
@@ -411,24 +419,23 @@ mod tests {
         cache: PmtuCache<I, FakeBindingsCtxImpl<I>>,
     }
 
-    type FakeCtxImpl<I> = CtxPair<FakeCoreCtxImpl<I>, FakeBindingsCtxImpl<I>>;
-    type FakeCoreCtxImpl<I> = FakeCoreCtx<FakePmtuContext<I>, (), ()>;
+    type FakeCtxImpl<I> = CtxPair<FakePmtuContext<I>, FakeBindingsCtxImpl<I>>;
     type FakeBindingsCtxImpl<I> = FakeBindingsCtx<PmtuTimerId<I>, (), (), ()>;
 
-    impl<I: Ip> PmtuContext<I, FakeBindingsCtxImpl<I>> for FakeCoreCtxImpl<I> {
+    impl<I: Ip> PmtuContext<I, FakeBindingsCtxImpl<I>> for FakePmtuContext<I> {
         fn with_state_mut<O, F: FnOnce(&mut PmtuCache<I, FakeBindingsCtxImpl<I>>) -> O>(
             &mut self,
             cb: F,
         ) -> O {
-            cb(&mut self.state.cache)
+            cb(&mut self.cache)
         }
     }
 
+    impl<I: Ip> UsePmtuHandlerBlanket for FakePmtuContext<I> {}
+
     fn new_context<I: Ip>() -> FakeCtxImpl<I> {
-        FakeCtxImpl::with_default_bindings_ctx(|bindings_ctx| {
-            FakeCoreCtxImpl::with_state(FakePmtuContext {
-                cache: PmtuCache::new::<IntoCoreTimerCtx>(bindings_ctx),
-            })
+        FakeCtxImpl::with_default_bindings_ctx(|bindings_ctx| FakePmtuContext {
+            cache: PmtuCache::new::<IntoCoreTimerCtx>(bindings_ctx),
         })
     }
 
@@ -495,19 +502,19 @@ mod tests {
     }
 
     fn get_pmtu<I: Ip>(
-        core_ctx: &mut FakeCoreCtxImpl<I>,
+        core_ctx: &mut FakePmtuContext<I>,
         src_ip: PmtuSrcAddr<I::Addr>,
         dst_ip: PmtuDstAddr<I::Addr>,
     ) -> Option<I::Mtu> {
-        core_ctx.state.cache.get_pmtu(src_ip, dst_ip)
+        core_ctx.cache.get_pmtu(src_ip, dst_ip)
     }
 
     fn get_last_updated<I: Ip>(
-        core_ctx: &mut FakeCoreCtxImpl<I>,
+        core_ctx: &mut FakePmtuContext<I>,
         src_ip: PmtuSrcAddr<I::Addr>,
         dst_ip: PmtuDstAddr<I::Addr>,
     ) -> Option<FakeInstant> {
-        core_ctx.state.cache.get_last_updated(src_ip, dst_ip)
+        core_ctx.cache.get_last_updated(src_ip, dst_ip)
     }
 
     #[ip_test(I)]
@@ -840,7 +847,7 @@ mod tests {
                 max_mtu
             );
         }
-        assert_eq!(core_ctx.state.cache.cache.len(), MAX_ENTRIES.get());
+        assert_eq!(core_ctx.cache.cache.len(), MAX_ENTRIES.get());
 
         // The next insertion should cause the LRU entry to be discarded.
         assert_eq!(
@@ -853,8 +860,8 @@ mod tests {
             ),
             max_mtu
         );
-        assert_eq!(core_ctx.state.cache.cache.len(), MAX_ENTRIES.get());
-        assert_eq!(core_ctx.state.cache.get_pmtu(local_ip, other_ip(0)), None);
-        assert_eq!(core_ctx.state.cache.get_pmtu(remote_ip, local_ip.into()), Some(max_mtu));
+        assert_eq!(core_ctx.cache.cache.len(), MAX_ENTRIES.get());
+        assert_eq!(core_ctx.cache.get_pmtu(local_ip, other_ip(0)), None);
+        assert_eq!(core_ctx.cache.get_pmtu(remote_ip, local_ip.into()), Some(max_mtu));
     }
 }

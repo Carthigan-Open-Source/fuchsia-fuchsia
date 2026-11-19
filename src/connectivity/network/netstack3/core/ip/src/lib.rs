@@ -151,6 +151,7 @@ pub mod icmp {
 /// Marker traits controlling IP context behavior.
 pub mod marker {
     pub use crate::internal::base::{UseIpSocketContextBlanket, UseTransportIpContextBlanket};
+    pub use crate::internal::path_mtu::UsePmtuHandlerBlanket;
     pub use crate::internal::socket::{
         OptionDelegationMarker, UseDeviceIpSocketHandlerBlanket, UseIpSocketHandlerBlanket,
     };
@@ -261,7 +262,7 @@ pub use internal::gso::{
 pub use internal::local_delivery::{
     IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta, TransparentLocalDelivery,
 };
-pub use internal::path_mtu::{PmtuCache, PmtuContext, PmtuDstAddr, PmtuSrcAddr};
+pub use internal::path_mtu::{PmtuCache, PmtuContext, PmtuDstAddr, PmtuHandler, PmtuSrcAddr};
 pub use internal::reassembly::{FragmentContext, FragmentTimerId, IpPacketFragmentCache};
 pub use internal::routing::rules::{
     Rule, RuleAction, RuleMatcher, RulesTable, TrafficOriginMatcher,
