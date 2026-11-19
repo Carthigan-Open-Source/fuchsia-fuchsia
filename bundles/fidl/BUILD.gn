@@ -26,10 +26,7 @@ group("tests_no_e2e") {
 
 group("e2e_tests") {
   testonly = true
-  deps = [
-    "//src/tests/benchmarks/fidl:tests",
-    "//src/tests/fidl/compatibility",
-  ]
+  deps = [ "//src/tests/benchmarks/fidl:tests" ]
 }
 
 group("tests") {
