@@ -423,7 +423,6 @@ fn format_dvfs_stats(stats: &fpowerstats::Stats) -> String {
 mod tests {
     use super::*;
     use fidl::endpoints::{ServerEnd, create_sync_proxy};
-    use fuchsia_async as fasync;
     use futures::StreamExt;
     use starnix_core::testing::spawn_kernel_and_run_sync;
     use starnix_uapi::error;
@@ -445,26 +444,29 @@ mod tests {
         fpowerstats::Stats { entity: entity.to_string(), state_residency_data }
     }
 
-    /// Serves a fake provider that reports `reports` on `stream`.
-    async fn serve_provider(
-        stream: fpowerstats::DeviceRequestStream,
+    /// Spawns a fake provider serving `reports` on `kernel.kthreads`, returning a synchronous proxy
+    /// to it.
+    fn spawn_provider_server(
+        kernel: &Kernel,
         reports: Vec<fpowerstats::Stats>,
-    ) {
-        let _ = stream
-            .for_each(|request| {
-                let reports = &reports;
-                async move {
+    ) -> fpowerstats::DeviceSynchronousProxy {
+        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+        kernel.kthreads.spawn_future(
+            move || async move {
+                // Convert `server` into a stream inside the future so its channel binds to the
+                // `kthreads` executor (`into_stream` panics on a synchronous thread with no
+                // executor, and would bind to the caller's thread-local executor on an async
+                // thread).
+                let mut stream = server.into_stream();
+                while let Some(request) = stream.next().await {
                     if let Ok(fpowerstats::DeviceRequest::GetStats { responder }) = request {
-                        let _ = responder.send(reports);
+                        let _ = responder.send(&reports);
                     }
                 }
-            })
-            .await;
-    }
-
-    /// Runs `serve` on its own thread, as residency files call providers synchronously.
-    fn spawn_server<F: Future<Output = ()> + 'static>(serve: impl FnOnce() -> F + Send + 'static) {
-        std::thread::spawn(move || fasync::LocalExecutor::default().run_singlethreaded(serve()));
+            },
+            "fake_power_stats_provider",
+        );
+        proxy
     }
 
     /// Returns a [`PowerStatsProvider`] reporting `entity_names` for tests that only exercise
@@ -473,17 +475,7 @@ mod tests {
         instance_name: &str,
         entity_names: impl IntoIterator<Item = impl Into<String>>,
     ) -> PowerStatsProvider {
-        fake_provider(
-            instance_name,
-            entity_names.into_iter().map(|name| stats(&name.into(), vec![])).collect(),
-        )
-    }
-
-    /// Returns a fake [`PowerStatsProvider`] named `instance_name` that serves `reports`.
-    fn fake_provider(instance_name: &str, reports: Vec<fpowerstats::Stats>) -> PowerStatsProvider {
-        let entity_names: Vec<_> = reports.iter().map(|stats| stats.entity.clone()).collect();
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-        spawn_server(move || serve_provider(server.into_stream(), reports));
+        let (proxy, _) = create_sync_proxy::<fpowerstats::DeviceMarker>();
         PowerStatsProvider::new(instance_name, entity_names, proxy)
     }
 
@@ -648,7 +640,12 @@ mod tests {
                     )],
                 ),
             ];
-            let provider = Arc::new(fake_provider("test", entities.to_vec()));
+            let proxy = spawn_provider_server(current_task.kernel(), entities.to_vec());
+            let provider = Arc::new(PowerStatsProvider::new(
+                "test",
+                entities.iter().map(|stats| stats.entity.as_str()),
+                proxy,
+            ));
 
             for entity in &entities {
                 let spec = residency_file_spec(&entity.entity).expect("entity is served");
@@ -671,13 +668,11 @@ mod tests {
     #[::fuchsia::test]
     async fn read_fails_when_entity_is_no_longer_reported() {
         spawn_kernel_and_run_sync(|current_task| {
-            let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-            let reports = vec![stats("b", vec![])];
-            spawn_server(move || serve_provider(server.into_stream(), reports));
+            let proxy = spawn_provider_server(current_task.kernel(), vec![stats("b", vec![])]);
             let provider = Arc::new(PowerStatsProvider::new("test", ["a", "b"], proxy));
-            let file = perf_file("a", provider);
 
-            assert_eq!(file.read(current_task).map(|_| ()), error!(EIO));
+            assert!(perf_file("b", provider.clone()).read(current_task).is_ok());
+            assert_eq!(perf_file("a", provider).read(current_task).map(|_| ()), error!(EIO));
         })
         .await;
     }
