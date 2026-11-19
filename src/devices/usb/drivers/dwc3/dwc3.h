@@ -160,6 +160,8 @@ class Dwc3 : public fdf::DriverBase2,
   static inline constexpr uint8_t kEp0In = 1;
   static inline constexpr uint8_t kUserEndpointStartNum = 2;
   static inline constexpr size_t kEp0MaxPacketSize = 512;
+  // Largest base wMaxPacketSize permitted by USB 2.0 and USB 3.x (§9.6.6).
+  static inline constexpr uint16_t kMaxPacketSizeLimit = 1024;
 
   static inline constexpr zx::duration kHwResetTimeout{zx::msec(50)};
   static inline constexpr zx::duration kEndpointDeadline{zx::sec(10)};

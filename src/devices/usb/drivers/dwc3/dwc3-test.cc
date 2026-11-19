@@ -23,6 +23,7 @@
 #include <lib/sync/cpp/completion.h>
 
 #include <atomic>
+#include <initializer_list>
 #include <optional>
 #include <set>
 
@@ -920,6 +921,63 @@ TEST_F(ManagedTestFixture, ConfigureEndpoint_RxFifoSufficient) {
   ASSERT_TRUE(result.ok()) << "ConfigureEndpoint transport failed: " << result.status_string();
   ASSERT_TRUE(result.value().is_ok())
       << "ConfigureEndpoint failed: " << zx_status_get_string(result.value().error_value());
+}
+
+TEST_F(ManagedTestFixture, ConfigureEndpoint_InvalidMaxPacketSize) {
+  namespace fdescriptor = fuchsia_hardware_usb_descriptor;
+
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    // Mock GHWPARAMS0 to return MDWIDTH = 2 (128-bit = 16 bytes)
+    auto& ghwparams0 = env.reg_region()[GHWPARAMS0::Get().addr()];
+    ghwparams0.SetReadCallback([]() -> uint32_t {
+      return GHWPARAMS0::Get().FromValue(0).set_DWC_USB31_MDWIDTH(2).reg_value();
+    });
+
+    // Mock GRXFIFOSIZ for FIFO 0 to have depth 256 (4096 bytes), so that only the max packet size
+    // validation can reject the descriptors below.
+    auto& grxfifosiz0 = env.reg_region()[GRXFIFOSIZ::Get(0).addr()];
+    grxfifosiz0.SetReadCallback(
+        []() -> uint32_t { return GRXFIFOSIZ::Get(0).FromValue(0).set_RXFDEP(256).reg_value(); });
+  });
+  TriggerConnectionPlugIn(fdescriptor::UsbSpeed::kSuper);
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_service.is_ok())
+      << "Failed to connect to UsbDciService: " << dci_service.status_string();
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto configure = [&](uint16_t w_max_packet_size) {
+    fdescriptor::wire::UsbEndpointDescriptor ep_desc;
+    ep_desc.b_endpoint_address = 0x01;
+    ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+    ep_desc.w_max_packet_size = w_max_packet_size;
+    ep_desc.b_interval = 0;
+    return dci->ConfigureEndpoint(ep_desc, {});
+  };
+
+  // EP1 OUT (0x01) with a max packet size of 0 (including 0 with only the high-bandwidth mult
+  // bits set), or above the USB limit of 1024, must be rejected before the endpoint is enabled.
+  for (uint16_t w_max_packet_size : std::initializer_list<uint16_t>{0x0000, 0x0800, 0x0401}) {
+    SCOPED_TRACE(w_max_packet_size);
+    auto result = configure(w_max_packet_size);
+    ASSERT_TRUE(result.ok()) << "ConfigureEndpoint transport failed: " << result.status_string();
+    ASSERT_TRUE(result.value().is_error());
+    EXPECT_EQ(result.value().error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // An invalid descriptor is rejected even if the endpoint is already configured.
+  {
+    auto result = configure(512);
+    ASSERT_TRUE(result.ok()) << "ConfigureEndpoint transport failed: " << result.status_string();
+    ASSERT_TRUE(result.value().is_ok())
+        << "ConfigureEndpoint failed: " << zx_status_get_string(result.value().error_value());
+  }
+  {
+    auto result = configure(0);
+    ASSERT_TRUE(result.ok()) << "ConfigureEndpoint transport failed: " << result.status_string();
+    ASSERT_TRUE(result.value().is_error());
+    EXPECT_EQ(result.value().error_value(), ZX_ERR_INVALID_ARGS);
+  }
 }
 
 TEST_F(UnmanagedTestFixture, GetHardwareInfo) {

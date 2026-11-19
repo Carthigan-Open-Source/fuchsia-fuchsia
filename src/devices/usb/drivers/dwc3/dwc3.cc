@@ -1554,14 +1554,23 @@ void Dwc3::ConfigureEndpoint(ConfigureEndpointRequest& request,
     return;
   }
 
+  // EpServer::QueueRequests() and QueueNextRequest() compute request lengths modulo the max packet
+  // size, so it must not be 0. USB 2.0 and 3.x cap the base wMaxPacketSize at 1024, even though the
+  // 11-bit DEPCFG field would accept up to 2047. Validate before the already-configured check so an
+  // invalid descriptor is never acknowledged with ZX_OK.
+  const uint16_t max_packet_size = usb_ep_max_packet(request.ep_descriptor());
+  if (max_packet_size == 0 || max_packet_size > kMaxPacketSizeLimit) {
+    fdf::error("dwc3: endpoint {} has invalid max packet size {}", ep_num, max_packet_size);
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
   if (uep->ep.enabled) {
     // Endpoint already configured, nothing to do.
     fdf::error("Endpoint({}) already configured!", uep->ep.ep_num);
     completer.Reply(zx::ok());
     return;
   }
-
-  uint16_t max_packet_size = usb_ep_max_packet(request.ep_descriptor());
 
   auto* const mmio = get_mmio();
   const uint32_t mdwidth = GHWPARAMS0::Get().ReadFrom(mmio).DWC_USB31_MDWIDTH();

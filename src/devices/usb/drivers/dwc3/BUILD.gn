@@ -134,6 +134,7 @@ test("dwc3-test-bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/fake-clock/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/fake-reset/cpp",

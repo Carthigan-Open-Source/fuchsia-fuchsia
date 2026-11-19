@@ -4,7 +4,10 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/sync/cpp/completion.h>
+
+#include <algorithm>
 
 #include <gtest/gtest.h>
 
@@ -205,6 +208,31 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
       return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
         return GetUserEndpoint(drv, ep_num).server->active_reqs.size() == count;
       });
+    });
+  }
+
+  // Waits for EpServer::OnUnbound() to have moved the endpoint into `expected_state` and released
+  // the endpoint server's registered VMO table.
+  void WaitForUnbound(uint8_t ep_num, TransferState expected_state) {
+    dut_.runtime().RunUntil([&]() {
+      return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+        auto& uep = GetUserEndpoint(drv, ep_num);
+        return uep.ep.transfer_state == expected_state &&
+               uep.server->GetRegisteredVmosInfo().empty();
+      });
+    });
+  }
+
+  // A VMO size that no driver-owned DMA buffer uses (those are one page, or 64 KiB for EP0), so a
+  // registered VMO of this size can be identified among the fake BTI's pinned VMOs.
+  static uint64_t UniqueVmoSize() { return 3ul * zx_system_get_page_size(); }
+
+  bool IsVmoSizePinned(uint64_t size) {
+    return dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+      zx::result pinned = fake_bti::GetPinnedVmo(GetBti(drv).borrow());
+      ZX_ASSERT(pinned.is_ok());
+      return std::ranges::any_of(
+          *pinned, [&](const fake_bti::FakeBtiPinnedVmoInfo& info) { return info.size == size; });
     });
   }
 
@@ -1872,6 +1900,88 @@ TEST_P(Dwc3EndpointsTest, CancelAllTransferEndedBeforeUnbound) {
     EXPECT_EQ(uep.server->cancel_completers.size(), 0u);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
   });
+}
+
+// Verifies that closing the Endpoint channel while the controller still owns a request's TRBs does
+// not unpin the request's registered VMO: the transfer is ended with DEPENDXFER (CMDIOC=1) and the
+// controller may access the buffer until DEPEVT_CMD_CMPLT arrives.
+TEST_P(Dwc3EndpointsTest, UnbindDuringActiveTransferKeepsVmoPinnedUntilTransferEnded) {
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, UniqueVmoSize());
+  ASSERT_TRUE(IsVmoSizePinned(UniqueVmoSize()));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, GetParam() ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  // Close the client endpoint channel and wait for OnUnbound to begin ending the transfer and
+  // release the endpoint server's registered VMO table.
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kCanceling);
+
+  // The request is still owned by the controller, so its buffer must remain pinned.
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_EQ(GetUserEndpoint(drv, ep_num).server->active_reqs.size(), 1u); });
+  EXPECT_TRUE(IsVmoSizePinned(UniqueVmoSize()));
+
+  // Once DEPEVT_CMD_CMPLT confirms the transfer has ended, the request is retired and the buffer is
+  // unpinned.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).server->active_reqs.empty()); });
+  EXPECT_FALSE(IsVmoSizePinned(UniqueVmoSize()));
+}
+
+// Same as above, but the channel closes while DEPSTRTXFER is still in flight (kPendingCancel). The
+// buffer must stay pinned across the DEPSTRTXFER completion and the DEPENDXFER it triggers, until
+// DEPEVT_CMD_CMPLT for the DEPENDXFER arrives.
+TEST_P(Dwc3EndpointsTest, UnbindDuringTransferStartKeepsVmoPinnedUntilTransferEnded) {
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, UniqueVmoSize());
+  ASSERT_TRUE(IsVmoSizePinned(UniqueVmoSize()));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  WaitForState(ep_num,
+               GetParam() ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
+
+  // Close the client endpoint channel before DEPSTRTXFER completes.
+  ep_client_ = {};
+  WaitForUnbound(ep_num, TransferState::kPendingCancel);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_EQ(GetUserEndpoint(drv, ep_num).server->active_reqs.size(), 1u); });
+  EXPECT_TRUE(IsVmoSizePinned(UniqueVmoSize()));
+
+  // The DEPSTRTXFER completion makes the driver issue DEPENDXFER; the buffer is still in use.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_EQ(GetUserEndpoint(drv, ep_num).server->active_reqs.size(), 1u); });
+  EXPECT_TRUE(IsVmoSizePinned(UniqueVmoSize()));
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).server->active_reqs.empty()); });
+  EXPECT_FALSE(IsVmoSizePinned(UniqueVmoSize()));
 }
 
 // Tests that completing a single-transfer request via TransferComplete correctly
