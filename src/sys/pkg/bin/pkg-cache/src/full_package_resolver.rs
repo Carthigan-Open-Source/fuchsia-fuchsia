@@ -576,7 +576,7 @@ pub(crate) enum Error {
     InvalidBlobDirUri(#[source] http::uri::InvalidUri),
 
     #[error("forwarding to package fetcher")]
-    PackageFetcher(#[source] Arc<crate::package_fetcher::Error>),
+    PackageFetcher(#[source] crate::package_fetcher::Error),
 
     #[error("creating root dir")]
     CreatingRootDir {
@@ -630,7 +630,7 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
             Authority(e) => authority_to_component_resolve_err(e),
             InvalidBlobDirUri(_) => Err::Internal,
             CreatingRootDir { .. } => Err::Io,
-            PackageFetcher(source) => source.as_ref().into(),
+            PackageFetcher(source) => source.into(),
             ContextAuthenticator(_) => Err::InvalidArgs,
             SuperpackageNotOpen { .. } => Err::Internal,
             ReadingSubpackages(_) => Err::Io,
@@ -670,7 +670,7 @@ impl From<&Error> for fpkg::ResolveError {
             Authority(e) => fpkg_ext::errors::authority_to_resolve_err(e),
             InvalidBlobDirUri(_) => Err::Internal,
             CreatingRootDir { .. } => Err::Io,
-            PackageFetcher(source) => source.as_ref().into(),
+            PackageFetcher(source) => source.into(),
             ContextAuthenticator(_) => Err::InvalidContext,
             SuperpackageNotOpen { .. } => Err::Internal,
             ReadingSubpackages(_) => Err::Io,
@@ -777,8 +777,8 @@ mod tests {
             Arc::new(PackageIndex::new(blobfs.clone(), Some(Arc::clone(&cache_index))));
 
         let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-        let (_root_dir_factory, open_packages) =
-            crate::root_dir::new(bootfs, blobfs).await.unwrap();
+        let (root_dir_factory, open_packages) =
+            crate::root_dir::new(bootfs, blobfs.clone()).await.unwrap();
 
         let authenticator = context_authenticator::ContextAuthenticator::new();
         let scope = vfs::execution_scope::ExecutionScope::new();
@@ -789,6 +789,14 @@ mod tests {
             scope.clone(),
         );
         let inspector = finspect::Inspector::default();
+        let package_fetcher = crate::package_fetcher::PackageFetcher::new(
+            Arc::clone(&package_index),
+            blobfs,
+            crate::blob_fetcher::BlobFetcher::new_closed(),
+            root_dir_factory,
+            open_packages.clone(),
+            inspector.root().create_child("package_fetcher"),
+        );
         let executability_decider = crate::executability::Decider::new(
             system_image::ExecutabilityRestrictions::Enforce,
             Arc::clone(&base_index),
@@ -798,7 +806,7 @@ mod tests {
             Arc::clone(&package_index),
             fidl_connector::ServiceReconnector::<fpkg::AuthorityMarker>::new(),
             cache_index,
-            crate::package_fetcher::PackageFetcher::new_closed(),
+            package_fetcher,
             authenticator,
             open_packages.clone(),
             executability_decider,

@@ -35,6 +35,7 @@ use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use futures::join;
 use futures::prelude::*;
 use log::{error, info};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use vfs::directory::helper::DirectlyMutable as _;
@@ -63,7 +64,6 @@ use root_dir::{CachedRootDir, RootDir, RootDirCache, RootDirFactory};
 mod test_utils;
 
 const COBALT_CONNECTOR_BUFFER_SIZE: usize = 1000;
-const MAX_CONCURRENT_PACKAGE_FETCHES: usize = 5;
 
 struct CobaltConnectedService;
 impl ConnectedProtocol for CobaltConnectedService {
@@ -178,6 +178,8 @@ async fn main_inner() -> Result<(), Error> {
         startup_profiling_seconds,
         post_commit_gc_earliest_boot_seconds,
     } = config;
+    let blob_fetch_concurrency_limit = NonZeroUsize::new(blob_fetch_concurrency_limit.into())
+        .context("blob_fetch_concurrency_limit must be nonzero")?;
     let mut blobfs_builder = blobfs::Client::builder().readable().writable().executable();
     let blob_verifier = if use_driver_blob_paging {
         let mapping_provider = connect_to_protocol::<fstorage_mapping::MappingProviderMarker>()
@@ -465,8 +467,8 @@ async fn main_inner() -> Result<(), Error> {
             )
             .context("adding fuchsia.component.resolution/Resolver-base to /svc")?;
     }
-    let (blob_fetcher_fut, blob_fetcher) = blob_fetcher::BlobFetcher::new(
-        blob_fetch_concurrency_limit.into(),
+    let blob_fetcher = blob_fetcher::BlobFetcher::new(
+        blob_fetch_concurrency_limit,
         blob_fetcher::Params::builder()
             .header_network_timeout(zx::BootDuration::from_seconds(
                 blob_network_header_timeout_seconds.into(),
@@ -480,7 +482,6 @@ async fn main_inner() -> Result<(), Error> {
         fidl_connector::ServiceReconnector::<fpkg_http::ClientMarker>::new(),
         inspector.root().create_child("blob_fetcher"),
     );
-    let blob_fetcher_fut = Task::spawn(blob_fetcher_fut);
     {
         let blob_fetcher = blob_fetcher.clone();
         let () = svc_dir
@@ -495,16 +496,14 @@ async fn main_inner() -> Result<(), Error> {
             )
             .context("adding fuchsia.pkg.internal/OtaDownloader to /svc")?;
     }
-    let (package_fetcher_fut, package_fetcher) = package_fetcher::PackageFetcher::new(
-        MAX_CONCURRENT_PACKAGE_FETCHES,
-        package_index.clone(),
+    let package_fetcher = package_fetcher::PackageFetcher::new(
+        Arc::clone(&package_index),
         blobfs.clone(),
         blob_fetcher,
         root_dir_factory.clone(),
         open_packages.clone(),
         inspector.root().create_child("package_fetcher"),
     );
-    let package_fetcher_fut = Task::spawn(package_fetcher_fut);
     let tuf_authority = fidl_connector::ServiceReconnector::<fpkg::AuthorityMarker>::new();
     {
         let resolver = ota_resolver::Resolver::new(
@@ -630,8 +629,6 @@ async fn main_inner() -> Result<(), Error> {
     let () = scope.wait().await;
     drop(post_commit_gc_task);
     drop(post_commit_gc_inspect);
-    let () = blob_fetcher_fut.await;
-    let () = package_fetcher_fut.await;
     let () = cobalt_fut.await;
 
     Ok(())

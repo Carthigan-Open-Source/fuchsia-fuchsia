@@ -44,6 +44,7 @@ rustc_binary(
     srcs = [
         "src/base_package_resolver.rs",
         "src/blob_fetcher.rs",
+        "src/blob_fetcher/queue.rs",
         "src/blob_fetcher/retry.rs",
         "src/cache_service.rs",
         "src/cache_service/missing_blobs.rs",
@@ -121,7 +122,6 @@ rustc_binary(
         "//src/sys/pkg/lib/metrics:cobalt_sw_delivery_registry_rustlib",
         "//src/sys/pkg/lib/package-directory",
         "//src/sys/pkg/lib/system-image",
-        "//src/sys/pkg/lib/work-queue",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:async-lock",
         "//third_party/rust_crates/vendor:futures",
