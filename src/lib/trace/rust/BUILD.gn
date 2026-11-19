@@ -207,6 +207,7 @@ rustc_library("trace-observer") {
     "//src/memory/attribution/monitor:*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/modules/perfetto_consumer:*",
+    "//src/sysmem/server/*",
     "//vendor/google/*",
   ]
   deps = [

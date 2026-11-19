@@ -92,6 +92,7 @@ rustc_library(
         "//src/memory/attribution/monitor:__pkg__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/perfetto_consumer:__pkg__",
+        "//src/sysmem/server:__subpackages__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
