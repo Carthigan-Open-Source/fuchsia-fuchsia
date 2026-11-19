@@ -3361,8 +3361,8 @@ TEST(MmapTest, MmapMinAddr) {
 
   constexpr char kMmapMinAddr[] = "/proc/sys/vm/mmap_min_addr";
   // Write 10MB to mmap_min_addr and restore the original value after the test.
-  test_helper::ScopedSysctl mmap_min_addr(kMmapMinAddr, "10485760\n");
-  ASSERT_TRUE(mmap_min_addr.is_valid());
+  auto mmap_min_addr = test_helper::ScopedSysctl::Create(kMmapMinAddr, "10485760\n");
+  ASSERT_THAT(mmap_min_addr, SyscallResultIsOk());
 
   // Tries to mmap at `target_addr` as an unprivileged process.
   // Returns 0 on success, and the error number on failure.

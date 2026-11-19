@@ -1826,8 +1826,8 @@ TEST_F(DumpableTest, SuidDumpableRejectsInvalidValues) {
 }
 
 TEST_F(DumpableTest, DumpableResetsToSuidDumpableUser) {
-  test_helper::ScopedSysctl suid_dumpable(kSuidDumpablePath, "1");
-  ASSERT_TRUE(suid_dumpable.is_valid());
+  auto suid_dumpable = test_helper::ScopedSysctl::Create(kSuidDumpablePath, "1");
+  ASSERT_THAT(suid_dumpable, SyscallResultIsOk());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
@@ -1839,8 +1839,8 @@ TEST_F(DumpableTest, DumpableResetsToSuidDumpableUser) {
 }
 
 TEST_F(DumpableTest, DumpableResetsToSuidDumpableDisable) {
-  test_helper::ScopedSysctl suid_dumpable(kSuidDumpablePath, "0");
-  ASSERT_TRUE(suid_dumpable.is_valid());
+  auto suid_dumpable = test_helper::ScopedSysctl::Create(kSuidDumpablePath, "0");
+  ASSERT_THAT(suid_dumpable, SyscallResultIsOk());
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {

@@ -483,28 +483,6 @@ fit::result<int, ScopedSysctl> ScopedSysctl::Create(std::string path, std::strin
   return sysctl;
 }
 
-ScopedSysctl::ScopedSysctl(std::string path) {
-  auto res = Create(path);
-  if (res.is_error()) {
-    int err = res.error_value();
-    ADD_FAILURE() << path << ": " << strerror(err);
-    errno = err;
-    return;
-  }
-  *this = std::move(res.value());
-}
-
-ScopedSysctl::ScopedSysctl(std::string path, std::string_view value) {
-  auto res = Create(path, value);
-  if (res.is_error()) {
-    int err = res.error_value();
-    ADD_FAILURE() << path << ": " << strerror(err);
-    errno = err;
-    return;
-  }
-  *this = std::move(res.value());
-}
-
 ScopedSysctl::ScopedSysctl(ScopedSysctl &&other) noexcept
     : path_(std::move(other.path_)),
       previous_value_(std::move(other.previous_value_)),
@@ -534,8 +512,8 @@ void ScopedSysctl::Restore() {
   }
 }
 
-ScopedSysctl ScopedSysctl::PerfEventParanoid(int value) {
-  return ScopedSysctl(kPerfEventParanoidPath, std::to_string(value));
+fit::result<int, ScopedSysctl> ScopedSysctl::PerfEventParanoid(int value) {
+  return Create(kPerfEventParanoidPath, std::to_string(value));
 }
 
 ScopedSigAction::ScopedSigAction(int signum, const struct sigaction &act) : signum_(signum) {

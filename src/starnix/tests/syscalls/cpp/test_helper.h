@@ -245,7 +245,7 @@ class ScopedSysctl {
  public:
   // Sets `/proc/sys/kernel/perf_event_paranoid` to `value` while in scope, then restores the
   // previous value.
-  static ScopedSysctl PerfEventParanoid(int value);
+  static fit::result<int, ScopedSysctl> PerfEventParanoid(int value);
 
   // Reads and saves the current contents of `path` without modifying it.
   static fit::result<int, ScopedSysctl> Create(std::string path);
@@ -254,8 +254,6 @@ class ScopedSysctl {
   static fit::result<int, ScopedSysctl> Create(std::string path, std::string_view value);
 
   ScopedSysctl() = default;
-  explicit ScopedSysctl(std::string path);
-  ScopedSysctl(std::string path, std::string_view value);
   ~ScopedSysctl();
 
   ScopedSysctl(const ScopedSysctl &) = delete;
@@ -266,9 +264,10 @@ class ScopedSysctl {
   bool is_valid() const { return restore_; }
   explicit operator bool() const { return is_valid(); }
 
- private:
+  // Restores the saved contents of `path` immediately if still active.
   void Restore();
 
+ private:
   std::string path_;
   std::string previous_value_;
   bool restore_ = false;

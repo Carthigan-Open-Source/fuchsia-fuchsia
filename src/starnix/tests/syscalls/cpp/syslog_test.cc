@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <string>
+#include <utility>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -353,8 +354,10 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
         GetParam();
 
     EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
-    dmesg_restrict_sysctl_.emplace("/proc/sys/kernel/dmesg_restrict", dmesg_restrict_ ? "1" : "0");
-    ASSERT_TRUE(dmesg_restrict_sysctl_->is_valid());
+    auto sysctl = test_helper::ScopedSysctl::Create("/proc/sys/kernel/dmesg_restrict",
+                                                    dmesg_restrict_ ? "1" : "0");
+    ASSERT_THAT(sysctl, SyscallResultIsOk());
+    dmesg_restrict_sysctl_ = std::move(sysctl.value());
     if (!is_root_) {
       EXPECT_THAT(seteuid(1), SyscallSucceeds());
     }
@@ -387,7 +390,7 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
     test_helper::SetCapabilityEffective(CAP_SYS_ADMIN);
     test_helper::SetCapabilityEffective(CAP_DAC_OVERRIDE);
     test_helper::SetCapabilityEffective(CAP_DAC_READ_SEARCH);
-    dmesg_restrict_sysctl_.reset();
+    dmesg_restrict_sysctl_.Restore();
     EXPECT_THAT(prctl(PR_SET_SECUREBITS, 0), SyscallSucceeds());
   }
 
@@ -400,7 +403,7 @@ class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, 
 
  private:
   bool skipped_ = false;
-  std::optional<test_helper::ScopedSysctl> dmesg_restrict_sysctl_;
+  test_helper::ScopedSysctl dmesg_restrict_sysctl_;
 };
 
 TEST_P(SyslogAccessTest, ProcKmsgRead) {

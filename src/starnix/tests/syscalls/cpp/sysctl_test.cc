@@ -17,8 +17,8 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
-#include <optional>
 #include <thread>
+#include <utility>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -165,14 +165,14 @@ TEST_F(SysctlTest, AcceptRaRtTable) {
   }
 
   // Write then read back value for interface lo.
-  test_helper::ScopedSysctl scoped_lo(kLo, kVal1);
-  ASSERT_TRUE(scoped_lo.is_valid());
+  auto scoped_lo = test_helper::ScopedSysctl::Create(kLo, kVal1);
+  ASSERT_THAT(scoped_lo, SyscallResultIsOk());
   EXPECT_TRUE(files::ReadFileToString(kLo, &accept_ra_rt_table_str));
   EXPECT_STREQ(accept_ra_rt_table_str.c_str(), kVal1);
 
   // Write then read back value for special file `default`.
-  test_helper::ScopedSysctl scoped_default(kDefault, kVal2);
-  ASSERT_TRUE(scoped_default.is_valid());
+  auto scoped_default = test_helper::ScopedSysctl::Create(kDefault, kVal2);
+  ASSERT_THAT(scoped_default, SyscallResultIsOk());
   EXPECT_TRUE(files::ReadFileToString(kDefault, &accept_ra_rt_table_str));
   EXPECT_STREQ(accept_ra_rt_table_str.c_str(), kVal2);
 
@@ -198,8 +198,8 @@ TEST_F(SysctlTest, DisableIpv6) {
   ASSERT_TRUE(HasLoopbackAddress(AF_INET6, "::1"));
 
   const char kDisableIpv6[] = "/proc/sys/net/ipv6/conf/lo/disable_ipv6";
-  test_helper::ScopedSysctl scoped_disable(kDisableIpv6, "1");
-  ASSERT_TRUE(scoped_disable.is_valid());
+  auto scoped_disable = test_helper::ScopedSysctl::Create(kDisableIpv6, "1");
+  ASSERT_THAT(scoped_disable, SyscallResultIsOk());
 
   // IP configurations are applied synchronously at netstack, but netlink
   // watches for changes and updates addresses asynchronously. So we add some
@@ -238,8 +238,9 @@ TEST_F(SysctlTest, DisableIpv6Default) {
     GTEST_SKIP() << "Need CAP_NET_ADMIN to run SysctlTest";
   }
 
-  test_helper::ScopedSysctl scoped_default("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
-  ASSERT_TRUE(scoped_default.is_valid());
+  auto scoped_default =
+      test_helper::ScopedSysctl::Create("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+  ASSERT_THAT(scoped_default, SyscallResultIsOk());
   auto tun = NewTunDevice("tun1");
   std::string disable_ipv6_str;
   int trial = 0;
@@ -306,8 +307,8 @@ TEST_F(SysctlTest, Swappiness) {
     GTEST_SKIP() << "Need CAP_SYS_ADMIN to run Swappiness";
   }
   const char kSwappiness[] = "/proc/sys/vm/swappiness";
-  test_helper::ScopedSysctl restore_swappiness(kSwappiness);
-  ASSERT_TRUE(restore_swappiness.is_valid());
+  auto restore_swappiness = test_helper::ScopedSysctl::Create(kSwappiness);
+  ASSERT_THAT(restore_swappiness, SyscallResultIsOk());
 
   for (const char *value : {"0", "21", "200"}) {
     const std::string to_write = std::format("{}\n", value);
@@ -332,14 +333,14 @@ TEST_F(SysctlTest, NetCoreMemMaxRejectsInvalidAndOutOfRange) {
   constexpr const char *kTcpRmem = "/proc/sys/net/ipv4/tcp_rmem";
   constexpr const char *kTcpWmem = "/proc/sys/net/ipv4/tcp_wmem";
 
-  test_helper::ScopedSysctl restore_tcp_rmem(kTcpRmem);
-  ASSERT_TRUE(restore_tcp_rmem.is_valid());
-  test_helper::ScopedSysctl restore_tcp_wmem(kTcpWmem);
-  ASSERT_TRUE(restore_tcp_wmem.is_valid());
-  test_helper::ScopedSysctl restore_rmem(kRmemMax);
-  ASSERT_TRUE(restore_rmem.is_valid());
-  test_helper::ScopedSysctl restore_wmem(kWmemMax);
-  ASSERT_TRUE(restore_wmem.is_valid());
+  auto restore_tcp_rmem = test_helper::ScopedSysctl::Create(kTcpRmem);
+  ASSERT_THAT(restore_tcp_rmem, SyscallResultIsOk());
+  auto restore_tcp_wmem = test_helper::ScopedSysctl::Create(kTcpWmem);
+  ASSERT_THAT(restore_tcp_wmem, SyscallResultIsOk());
+  auto restore_rmem = test_helper::ScopedSysctl::Create(kRmemMax);
+  ASSERT_THAT(restore_rmem, SyscallResultIsOk());
+  auto restore_wmem = test_helper::ScopedSysctl::Create(kWmemMax);
+  ASSERT_THAT(restore_wmem, SyscallResultIsOk());
 
   // Explicitly set TCP buffer ranges so TCP's send `min` is 2048 (below 3000) and `default` is
   // 264096 regardless of prior test execution order.
@@ -393,15 +394,17 @@ TEST_P(SysctlTestReadBack, ReadBack) {
   constexpr const char *kTcpWmem = "/proc/sys/net/ipv4/tcp_wmem";
   const auto &[path, value] = GetParam();
 
-  std::optional<test_helper::ScopedSysctl> scoped_tcp_rmem;
-  std::optional<test_helper::ScopedSysctl> scoped_tcp_wmem;
-  test_helper::ScopedSysctl restore_path(path);
-  ASSERT_TRUE(restore_path.is_valid());
+  test_helper::ScopedSysctl scoped_tcp_rmem;
+  test_helper::ScopedSysctl scoped_tcp_wmem;
+  auto restore_path = test_helper::ScopedSysctl::Create(path);
+  ASSERT_THAT(restore_path, SyscallResultIsOk()) << path;
   if (path == "/proc/sys/net/core/rmem_max" || path == "/proc/sys/net/core/wmem_max") {
-    scoped_tcp_rmem.emplace(kTcpRmem, "256\t264096\t4194304\n");
-    ASSERT_TRUE(scoped_tcp_rmem->is_valid());
-    scoped_tcp_wmem.emplace(kTcpWmem, "2048\t264096\t4194304\n");
-    ASSERT_TRUE(scoped_tcp_wmem->is_valid());
+    auto tcp_rmem = test_helper::ScopedSysctl::Create(kTcpRmem, "256\t264096\t4194304\n");
+    ASSERT_THAT(tcp_rmem, SyscallResultIsOk());
+    scoped_tcp_rmem = std::move(tcp_rmem.value());
+    auto tcp_wmem = test_helper::ScopedSysctl::Create(kTcpWmem, "2048\t264096\t4194304\n");
+    ASSERT_THAT(tcp_wmem, SyscallResultIsOk());
+    scoped_tcp_wmem = std::move(tcp_wmem.value());
   }
 
   std::string to_write = std::format("{}\n", value);

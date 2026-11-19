@@ -1230,6 +1230,7 @@ TEST_F(PerfEventParanoidTest, DefaultIsTwo) {
 
 TEST_F(PerfEventParanoidTest, WriteAndReadBack) {
   auto restore = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(restore, SyscallResultIsOk());
   for (int value : {-1, 0, 1, 3, 2}) {
     ASSERT_TRUE(files::WriteFile(test_helper::kPerfEventParanoidPath, std::to_string(value)))
         << strerror(errno);
@@ -1244,6 +1245,7 @@ TEST_F(PerfEventParanoidTest, WriteAndReadBack) {
 
 TEST_F(PerfEventParanoidTest, MinusOneAllowsEventsWithoutCapabilities) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
   RunWithoutCapabilities([] {
     for (bool all_tasks : {false, true}) {
       for (bool exclude_kernel : {false, true}) {
@@ -1260,6 +1262,7 @@ TEST_F(PerfEventParanoidTest, MinusOneAllowsEventsWithoutCapabilities) {
 
 TEST_F(PerfEventParanoidTest, ZeroRequiresCapabilityForTracepoints) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(0);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
   RunWithoutCapabilities([] {
     for (bool all_tasks : {false, true}) {
       for (bool exclude_kernel : {false, true}) {
@@ -1282,6 +1285,7 @@ TEST_F(PerfEventParanoidTest, ZeroRequiresCapabilityForTracepoints) {
 
 TEST_F(PerfEventParanoidTest, OneRequiresCapabilityForCpuWideEvents) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(1);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
   RunWithoutCapabilities([] {
     for (bool exclude_kernel : {false, true}) {
       EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/true, exclude_kernel),
@@ -1300,6 +1304,7 @@ TEST_F(PerfEventParanoidTest, OneRequiresCapabilityForCpuWideEvents) {
 
 TEST_F(PerfEventParanoidTest, TwoRequiresCapability) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
   RunWithoutCapabilities([] {
     EXPECT_THAT(TrySoftwareEvent(/*all_tasks=*/true, /*exclude_kernel=*/false),
                 SyscallFailsWithErrno(EACCES));
@@ -1326,6 +1331,7 @@ TEST_F(PerfEventParanoidTest, TwoRequiresCapability) {
 
 TEST_F(PerfEventParanoidTest, PerfmonOrSysAdminAllowsEvents) {
   auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
   for (int dropped_cap : {CAP_PERFMON, CAP_SYS_ADMIN}) {
     test_helper::ForkHelper helper;
     helper.RunInForkedProcess([&] {

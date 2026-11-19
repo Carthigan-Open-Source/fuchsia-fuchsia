@@ -12,11 +12,13 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <thread>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest-spi.h>
@@ -475,69 +477,13 @@ TEST(TestHelperTest, GetTaskState) {
   EXPECT_EQ(test_helper::GetTaskState("invalid stat"), std::nullopt);
 }
 
-TEST(TestHelperTest, ScopedSysctlRestoresValueAndPreservesErrno) {
-  test_helper::ScopedTempFD temp_file;
-  ASSERT_TRUE(temp_file.is_valid());
-  ASSERT_TRUE(files::WriteFile(temp_file.name(), "initial"));
-
-  {
-    test_helper::ScopedSysctl sysctl(temp_file.name(), "updated");
-    ASSERT_TRUE(sysctl.is_valid());
-    std::string content;
-    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
-    EXPECT_EQ(content, "updated");
-  }
-
-  std::string restored;
-  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
-  EXPECT_EQ(restored, "initial");
-
-  {
-    test_helper::ScopedSysctl save_only(temp_file.name());
-    ASSERT_TRUE(save_only.is_valid());
-    ASSERT_TRUE(files::WriteFile(temp_file.name(), "modified_later"));
-  }
-
-  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
-  EXPECT_EQ(restored, "initial");
-
-  test_helper::ScopedTempFD second_file;
-  ASSERT_TRUE(second_file.is_valid());
-  ASSERT_TRUE(files::WriteFile(second_file.name(), "second_initial"));
-  {
-    test_helper::ScopedSysctl first(temp_file.name(), "first_updated");
-    ASSERT_TRUE(first.is_valid());
-    test_helper::ScopedSysctl moved(std::move(first));
-    EXPECT_FALSE(first.is_valid());
-    EXPECT_TRUE(moved.is_valid());
-    ASSERT_TRUE(files::WriteFile(temp_file.name(), "clobbered_before_restore"));
-
-    test_helper::ScopedSysctl second(second_file.name(), "second_updated");
-    ASSERT_TRUE(second.is_valid());
-    moved = std::move(second);
-    EXPECT_FALSE(second.is_valid());
-    EXPECT_TRUE(moved.is_valid());
-
-    // Move-assigning over `moved` must have restored `temp_file` to "initial".
-    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
-    EXPECT_EQ(restored, "initial");
-    ASSERT_TRUE(files::WriteFile(temp_file.name(), "stays_after_moved_from_destroyed"));
-  }
-
-  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
-  EXPECT_EQ(restored, "stays_after_moved_from_destroyed");
-  ASSERT_TRUE(files::ReadFileToString(second_file.name(), &restored));
-  EXPECT_EQ(restored, "second_initial");
-
-  EXPECT_NONFATAL_FAILURE(
-      {
-        test_helper::ScopedSysctl missing("/proc/sys/nonexistent_test_helper_sysctl", "1");
-        EXPECT_EQ(errno, ENOENT);
-      },
-      "No such file or directory");
-}
-
 TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
+  test_helper::ScopedSysctl empty;
+  EXPECT_FALSE(empty.is_valid());
+  EXPECT_FALSE(static_cast<bool>(empty));
+  empty.Restore();
+  EXPECT_FALSE(empty.is_valid());
+
   test_helper::ScopedTempFD temp_file;
   ASSERT_TRUE(temp_file.is_valid());
   ASSERT_TRUE(files::WriteFile(temp_file.name(), "initial"));
@@ -546,6 +492,7 @@ TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
     auto sysctl = test_helper::ScopedSysctl::Create(temp_file.name(), "updated");
     ASSERT_THAT(sysctl, SyscallResultIsOk());
     EXPECT_TRUE(sysctl.value().is_valid());
+    EXPECT_TRUE(static_cast<bool>(sysctl.value()));
     std::string content;
     ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &content));
     EXPECT_EQ(content, "updated");
@@ -558,14 +505,88 @@ TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
   {
     auto save_only = test_helper::ScopedSysctl::Create(temp_file.name());
     ASSERT_THAT(save_only, SyscallResultIsOk());
+    EXPECT_TRUE(save_only.value().is_valid());
     ASSERT_TRUE(files::WriteFile(temp_file.name(), "modified_later"));
   }
 
   ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
   EXPECT_EQ(restored, "initial");
 
+  test_helper::ScopedTempFD second_file;
+  ASSERT_TRUE(second_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(second_file.name(), "second_initial"));
+  {
+    auto first = test_helper::ScopedSysctl::Create(temp_file.name(), "first_updated");
+    ASSERT_THAT(first, SyscallResultIsOk());
+    test_helper::ScopedSysctl moved(std::move(first.value()));
+    EXPECT_FALSE(first.value().is_valid());
+    EXPECT_TRUE(moved.is_valid());
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "clobbered_before_restore"));
+
+    auto second = test_helper::ScopedSysctl::Create(second_file.name(), "second_updated");
+    ASSERT_THAT(second, SyscallResultIsOk());
+    moved = std::move(second.value());
+    EXPECT_FALSE(second.value().is_valid());
+    EXPECT_TRUE(moved.is_valid());
+
+    // Move-assigning over `moved` must have restored `temp_file` to "initial".
+    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+    EXPECT_EQ(restored, "initial");
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "stays_after_moved_from_destroyed"));
+
+    // Self-move-assignment must remain valid without prematurely restoring `second_file`.
+    test_helper::ScopedSysctl* self = &moved;
+    moved = std::move(*self);
+    EXPECT_TRUE(moved.is_valid());
+    ASSERT_TRUE(files::ReadFileToString(second_file.name(), &restored));
+    EXPECT_EQ(restored, "second_updated");
+
+    // Explicit `Restore()` restores immediately and is idempotent.
+    moved.Restore();
+    EXPECT_FALSE(moved.is_valid());
+    ASSERT_TRUE(files::ReadFileToString(second_file.name(), &restored));
+    EXPECT_EQ(restored, "second_initial");
+    ASSERT_TRUE(files::WriteFile(second_file.name(), "stays_after_explicit_restore"));
+    moved.Restore();
+  }
+
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "stays_after_moved_from_destroyed");
+  ASSERT_TRUE(files::ReadFileToString(second_file.name(), &restored));
+  EXPECT_EQ(restored, "stays_after_explicit_restore");
+
+  {
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "before_assign_empty"));
+    auto early_result = test_helper::ScopedSysctl::Create(temp_file.name(), "during_assign_empty");
+    ASSERT_THAT(early_result, SyscallResultIsOk());
+    test_helper::ScopedSysctl early = std::move(early_result.value());
+    early = {};
+    EXPECT_FALSE(early.is_valid());
+    ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+    EXPECT_EQ(restored, "before_assign_empty");
+    ASSERT_TRUE(files::WriteFile(temp_file.name(), "stays_after_assign_empty"));
+  }
+
+  ASSERT_TRUE(files::ReadFileToString(temp_file.name(), &restored));
+  EXPECT_EQ(restored, "stays_after_assign_empty");
+
   auto missing = test_helper::ScopedSysctl::Create("/proc/sys/nonexistent_test_helper_sysctl", "1");
   EXPECT_THAT(missing, SyscallResultIsErrno(ENOENT));
+
+  test_helper::ScopedTempFD read_only_file;
+  ASSERT_TRUE(read_only_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(read_only_file.name(), "read_only_initial"));
+  ASSERT_THAT(fchmod(read_only_file.fd(), 0444), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&read_only_file] {
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(test_helper::ScopedSysctl::Create(read_only_file.name(), "updated"),
+                SyscallResultIsErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+  ASSERT_TRUE(files::ReadFileToString(read_only_file.name(), &restored));
+  EXPECT_EQ(restored, "read_only_initial");
 }
 
 void DummySignalHandler(int) {}

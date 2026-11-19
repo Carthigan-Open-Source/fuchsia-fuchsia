@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -331,15 +332,16 @@ class ProcSysNetTest : public ProcTestBase,
     char buf[100] = {};
     sprintf(buf, path_fmt, dev);
     std::string path = proc_path() + "/sys/net" + buf;
-    scoped_sysctl_ = test_helper::ScopedSysctl(path);
-    ASSERT_TRUE(scoped_sysctl_.is_valid());
+    auto sysctl = test_helper::ScopedSysctl::Create(path);
+    ASSERT_THAT(sysctl, SyscallResultIsOk()) << "path: " << path;
+    scoped_sysctl_ = std::move(sysctl.value());
     fd_.reset(open(path.c_str(), O_RDWR));
     ASSERT_TRUE(fd_.is_valid()) << "path: " + path + "; " + strerror(errno);
   }
 
   void TearDown() override {
     fd_.reset();
-    scoped_sysctl_ = {};
+    scoped_sysctl_.Restore();
     ProcTestBase::TearDown();
   }
 
@@ -3177,10 +3179,10 @@ TEST(ProcKallsymsTest, KptrRestrictControlsKernelSymbolAddresses) {
   }
 
   constexpr const char* kKptrRestrictPath = "/proc/sys/kernel/kptr_restrict";
-  test_helper::ScopedSysctl scoped_kptr_restrict(kKptrRestrictPath);
-  ASSERT_TRUE(scoped_kptr_restrict.is_valid());
+  auto scoped_kptr_restrict = test_helper::ScopedSysctl::Create(kKptrRestrictPath);
+  ASSERT_THAT(scoped_kptr_restrict, SyscallResultIsOk());
   auto scoped_perf_paranoid = test_helper::ScopedSysctl::PerfEventParanoid(1);
-  ASSERT_TRUE(scoped_perf_paranoid.is_valid());
+  ASSERT_THAT(scoped_perf_paranoid, SyscallResultIsOk());
 
   // Reject out-of-range, signed-positive, whitespace-only, non-UTF8, or malformed values with
   // EINVAL.
