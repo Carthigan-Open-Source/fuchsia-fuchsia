@@ -82,6 +82,7 @@ test_suite(
         "//sdk/lib/stdcompat/test:tests",
         "//sdk/lib/sys/cpp/tests",
         "//sdk/lib/sys/service/cpp:tests",
+        "//sdk/lib/ui/scenic/cpp/tests",
         "//sdk/lib/zircon-assert/test:tests",
     ],
 )
