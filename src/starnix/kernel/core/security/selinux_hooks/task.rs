@@ -29,7 +29,6 @@ use starnix_uapi::syslog::SyslogAction;
 use starnix_uapi::{
     ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, errno, error, itimerval, rlimit, timeval,
 };
-use std::sync::Arc;
 
 /// If the task SID is changing during `exec`, enforces permissions that relate to inheritance of
 /// the calling task's file descriptor access and resource limits by the callee:
@@ -39,7 +38,7 @@ use std::sync::Arc;
 ///
 /// Corresponds to the `bprm_committing_creds()` LSM hook.
 pub(in crate::security) fn bprm_committing_creds(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     resolved_program: &ResolvedProgram,
 ) {
@@ -59,7 +58,7 @@ pub(in crate::security) fn bprm_committing_creds(
 ///
 /// Corresponds to the `bprm_committed_creds()` LSM hook.
 pub(in crate::security) fn bprm_committed_creds(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
 ) {
     let (previous_sid, new_sid) = {
@@ -76,7 +75,7 @@ pub(in crate::security) fn bprm_committed_creds(
 /// "Closes" file descriptors that `current_task` does not have permission to access by remapping
 /// those file descriptors to the null file in selinuxfs.
 fn close_inaccessible_file_descriptors(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     new_sid: SecurityId,
 ) {
@@ -113,7 +112,7 @@ fn close_inaccessible_file_descriptors(
 /// Checks the `rlimitinh` permission for the current task. If the permission is denied, resets
 /// the current task's resource limits.
 fn maybe_reset_rlimits(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     previous_sid: SecurityId,
     new_sid: SecurityId,
@@ -156,7 +155,7 @@ fn maybe_reset_rlimits(
 /// Checks the `siginh` permission for the current task. If the permission is denied, resets
 /// the current task's signal state.
 fn maybe_reset_signal_state(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     previous_sid: SecurityId,
     new_sid: SecurityId,
@@ -315,7 +314,7 @@ fn check_nnp_nosuid_transition(
 ///
 /// Corresponds to the `bprm_creds_for_exec()` LSM hook.
 pub(in crate::security) fn bprm_creds_for_exec(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     resolved_program: &mut ResolvedProgram,
 ) -> Result<(), Errno> {
@@ -926,7 +925,7 @@ pub(in crate::security) fn get_procattr(
 
 /// Sets the Security Context associated with the `attr` entry in the task security state.
 pub(in crate::security) fn set_procattr(
-    security_server: &Arc<SecurityServer>,
+    security_server: &SecurityServer,
     current_task: &CurrentTask,
     attr: ProcAttr,
     context: &[u8],

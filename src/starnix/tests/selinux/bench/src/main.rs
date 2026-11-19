@@ -94,7 +94,7 @@ fn pin_thread_to_big_cores() {
 /// Runs `callback` in an in-process Starnix kernel with SELinux enforcing `aosp_sepolicy`.
 async fn spawn_test_kernel<F>(callback: F)
 where
-    F: AsyncFnOnce(&mut CurrentTask, &Arc<SecurityServer>) + Send + Sync + 'static,
+    F: AsyncFnOnce(&mut CurrentTask, &SecurityServer) + Send + Sync + 'static,
 {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
         pin_thread_to_big_cores();

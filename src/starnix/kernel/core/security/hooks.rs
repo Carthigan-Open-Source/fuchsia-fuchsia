@@ -245,7 +245,7 @@ pub enum PerfEventOpenType {
 /// and its result returned.
 fn if_selinux_else<F, R, D>(task: &Task, hook: F, default: D) -> R
 where
-    F: FnOnce(&Arc<SecurityServer>) -> R,
+    F: FnOnce(&SecurityServer) -> R,
     D: Fn() -> R,
 {
     if let Some(state) = task.kernel().security_state.state.as_ref() {
@@ -260,7 +260,7 @@ where
 /// configured with a policy.
 fn if_selinux_else_default_ok<R, F>(task: &Task, hook: F) -> Result<R, Errno>
 where
-    F: FnOnce(&Arc<SecurityServer>) -> Result<R, Errno>,
+    F: FnOnce(&SecurityServer) -> Result<R, Errno>,
     R: Default,
 {
     if_selinux_else(task, hook, || Ok(R::default()))
