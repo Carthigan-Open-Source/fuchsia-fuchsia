@@ -12,7 +12,7 @@ test_suite(
     tests = [
         "//src/developer/ffx/plugins/inspect:host_tests",
         "//src/developer/ffx/tools/triage:ffx_triage_lib_test",
-        "//src/diagnostics/lib/sampler-config:sampler-config_host_test",
+        "//src/diagnostics/lib:host_tests",
         "//src/diagnostics/tools/inspect-hierarchy-analyzer:inspect_hierarchy_analyzer_bin_test",
         "//src/diagnostics/triage:triage_lib_test",
         "//src/diagnostics/triage/build/triage_config_test_runner:triage_config_test_runner_test",
@@ -25,9 +25,8 @@ test_suite(
 test_suite(
     name = "target_tests",
     tests = [
-        "//src/diagnostics/lib/log-command:log-command-test",
+        "//src/diagnostics/lib:tests",
         "//src/diagnostics/lib/ring-buffer:ring-buffer-tests",
-        "//src/diagnostics/lib/sampler-config:sampler-config-tests",
         "//src/diagnostics/log_listener:tests",
         "//src/diagnostics/tests/inspect-system:tests",
     ],

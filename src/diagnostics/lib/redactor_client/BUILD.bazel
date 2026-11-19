@@ -8,6 +8,12 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":redactor-client-tests"],
+    visibility = ["//src/diagnostics/lib:__pkg__"],
+)
+
 # Any component that formats sensitive network identifiers may call
 # `redactor_client::enable` at startup.
 rustc_library(
