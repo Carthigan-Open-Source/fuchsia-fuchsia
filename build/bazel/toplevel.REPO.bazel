@@ -38,7 +38,6 @@ ignore_directories([
     "third_party/abseil-cpp",
     "third_party/github.com/google/emboss/src",
     "third_party/protobuf",
-    "third_party/re2/src",
 
     # Upstream packages in trees that Fuchsia otherwise uses, which need
     # repositories or files that don't exist in this workspace.
@@ -50,6 +49,8 @@ ignore_directories([
     "third_party/icu/default/source/tools/gennorm2",
     "third_party/icu/latest/source/tools/gennorm2",
     "third_party/perfetto/python",
+    "third_party/re2/src/app",
+    "third_party/re2/src/python",
 
     # Separate Bazel modules.
     "build/bazel/update-rustc-third-party",

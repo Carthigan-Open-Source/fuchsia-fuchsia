@@ -20,7 +20,7 @@ fx_cc_library(
     ],
     implementation_deps = [
         "//sdk/lib/stdcompat",
-        "@re2",
+        "//third_party/re2",
     ],
     visibility = ["//src/sys/fuzzing/common:__pkg__"],
     deps = ["//src/lib/fxl"],

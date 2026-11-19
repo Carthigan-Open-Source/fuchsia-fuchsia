@@ -31,9 +31,9 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/performance/lib/trace_converters:chromium",
         "//third_party/rapidjson",
+        "//third_party/re2",
         "//third_party/zlib:zfstream",
         "//zircon/system/ulib/trace-reader",
-        "@re2",
     ],
     alwayslink = True,
 )
@@ -94,7 +94,7 @@ host_cc_test(
         ":lib",
         "//src/lib/files",
         "//src/lib/fxl/test:gtest_main",
+        "//third_party/re2",
         "@com_google_googletest//:gtest",
-        "@re2",
     ],
 )

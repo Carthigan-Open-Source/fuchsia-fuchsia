@@ -48,8 +48,8 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
         "//src/memory/lib/scudo",
+        "//third_party/re2",
         "//zircon/system/ulib/ffl",
-        "@re2",
     ],
     alwayslink = True,
 )

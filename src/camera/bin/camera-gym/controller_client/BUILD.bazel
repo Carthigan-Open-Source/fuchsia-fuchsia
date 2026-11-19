@@ -19,7 +19,7 @@ fx_cc_library(
         "//src/camera/bin/camera-gym/controller_error:lib",
         "//src/camera/bin/camera-gym/fidl:controller_hlcpp",
         "//src/lib/fxl:fxl_cli",
-        "@re2",
+        "//third_party/re2",
     ],
     alwayslink = True,
 )

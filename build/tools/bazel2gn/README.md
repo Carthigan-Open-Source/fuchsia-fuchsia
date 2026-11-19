@@ -988,10 +988,9 @@ The currently supported transformers are:
 
 `bazel2gn` automatically translates Bazel external repository target labels
 (e.g., `@com_google_googletest//:gtest`, `@com_googletest_gtest//:gtest`,
-`@re2//:re2`, `@zlib//:zlib`) and root-package third-party target labels (e.g.,
-`//:glm`) to their equivalent GN labels (e.g.,
-`//third_party/googletest:gtest`, `//third_party/re2`, `//third_party/zlib`,
-`//third_party/glm`).
+`@zlib//:zlib`) and root-package third-party target labels (e.g., `//:glm`) to
+their equivalent GN labels (e.g., `//third_party/googletest:gtest`,
+`//third_party/zlib`, `//third_party/glm`).
 
 The mapping between Bazel target labels and GN labels is defined in
 [third_party_target_map.json](./third_party_target_map.json).

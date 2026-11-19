@@ -141,7 +141,7 @@ cc_library(
         "//src/developer/debug/shared/logging",
         "//src/lib/containers/cpp",
         "//src/lib/fxl",
-        "@re2",
+        "//third_party/re2",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/lib/async:async-cpp",

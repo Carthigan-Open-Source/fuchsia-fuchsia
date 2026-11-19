@@ -133,8 +133,8 @@ cc_library(
         "//sdk/lib/fit",
         "//src/lib/cmdline",
         "//src/lib/fxl",
+        "//third_party/re2",
         "//zircon/system/public",
-        "@re2",
     ],
     alwayslink = True,
 )

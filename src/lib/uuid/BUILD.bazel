@@ -47,8 +47,8 @@ fx_cc_test_binary(
     deps = [
         ":uuid",
         "//src/lib/fxl/test:gtest_main",
+        "//third_party/re2",
         "@com_google_googletest//:gtest",
-        "@re2",
     ],
 )
 

@@ -72,7 +72,7 @@ fx_cc_test_binary(
         "//sdk/lib/sys/cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
-        "@re2",
+        "//third_party/re2",
     ],
 )
 

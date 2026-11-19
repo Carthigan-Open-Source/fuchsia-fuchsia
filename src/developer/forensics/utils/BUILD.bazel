@@ -165,7 +165,7 @@ fx_cc_library(
         "//src/developer/forensics/feedback_data/system_log_recorder/tests:__pkg__",
         "//src/developer/forensics/utils/redact:__pkg__",
     ],
-    deps = ["@re2"],
+    deps = ["//third_party/re2"],
 )
 
 fx_cc_library(

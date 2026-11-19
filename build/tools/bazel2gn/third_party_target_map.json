@@ -31,8 +31,6 @@
     "@googletest//:gmock_main": "//third_party/googletest:gmock_main",
     "@double-conversion": "//third_party/double-conversion",
     "@double-conversion//:double-conversion": "//third_party/double-conversion",
-    "@re2": "//third_party/re2",
-    "@re2//:re2": "//third_party/re2",
     "@zlib": "//third_party/zlib",
     "@spirv_tools//:spirv_tools": "//third_party/spirv-tools/src:spvtools",
     "@spirv_tools//:spirv_tools_opt": "//third_party/spirv-tools/src:spvtools_opt",
