@@ -250,6 +250,7 @@ rustc_test(
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:test-case",
     ],
 )
 
@@ -404,6 +405,7 @@ rustc_test(
         "//src/lib/http-uri-ext",
         "//src/sys/lib/fidl-fuchsia-pkg-rewrite-ext",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
+        "//third_party/rust_crates/vendor:test-case",
     ],
 )
 

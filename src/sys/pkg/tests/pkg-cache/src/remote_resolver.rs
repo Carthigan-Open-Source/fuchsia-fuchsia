@@ -10,6 +10,7 @@
 //! protection, unlike the -full resolver which has additional logic for base package short
 //! circuiting and cache fallback, etc.
 
+use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::{assert_data_tree, tree_assertion};
 use fidl_fuchsia_pkg as fpkg;
 use fuchsia_async as fasync;
@@ -22,9 +23,13 @@ use std::sync::Arc;
 
 // Creates a repo that contains `pkg`, resolves `pkg`, and verifies the resolved package directory
 // against `pkg`.
-async fn verify_resolution(pkg: &fuchsia_pkg_testing::Package) {
+async fn verify_resolution(
+    pkg: &fuchsia_pkg_testing::Package,
+    delivery_blob_type: DeliveryBlobType,
+) {
     let repo = Arc::new(
         fuchsia_pkg_testing::RepositoryBuilder::from_template_dir(crate::EMPTY_REPO_PATH)
+            .delivery_blob_type(delivery_blob_type)
             .add_package(pkg)
             .build()
             .await
@@ -35,7 +40,11 @@ async fn verify_resolution(pkg: &fuchsia_pkg_testing::Package) {
         served_repository.make_repo_config("fuchsia-pkg://example.org".parse().unwrap());
 
     let env = crate::TestEnv::builder()
-        .pkg_authority(crate::MockPkgAuthority::from_repo_config_and_packages(&repo_config, &[pkg]))
+        .pkg_authority(crate::MockPkgAuthority::from_repo_config_and_packages_with_type(
+            &repo_config,
+            &[pkg],
+            delivery_blob_type,
+        ))
         .build()
         .await;
 
@@ -43,37 +52,46 @@ async fn verify_resolution(pkg: &fuchsia_pkg_testing::Package) {
         env.resolve_ota("fuchsia-pkg://example.org/test-package").await.unwrap();
 
     let () = pkg.verify_contents(&package).await.unwrap();
+    let () = env.stop().await;
 }
 
+#[test_case::test_case(DeliveryBlobType::Type1)]
+#[test_case::test_case(DeliveryBlobType::Type2)]
 #[fuchsia::test]
-async fn metafar_only() {
+async fn metafar_only(delivery_blob_type: DeliveryBlobType) {
     let pkg = fuchsia_pkg_testing::PackageBuilder::new("test-package").build().await.unwrap();
-    let () = verify_resolution(&pkg).await;
+    let () = verify_resolution(&pkg, delivery_blob_type).await;
 }
 
+#[test_case::test_case(DeliveryBlobType::Type1)]
+#[test_case::test_case(DeliveryBlobType::Type2)]
 #[fuchsia::test]
-async fn empty_blob() {
+async fn empty_blob(delivery_blob_type: DeliveryBlobType) {
     let pkg = fuchsia_pkg_testing::PackageBuilder::new("test-package")
         .add_resource_at("empty-blob", "".as_bytes())
         .build()
         .await
         .unwrap();
-    let () = verify_resolution(&pkg).await;
+    let () = verify_resolution(&pkg, delivery_blob_type).await;
 }
 
+#[test_case::test_case(DeliveryBlobType::Type1)]
+#[test_case::test_case(DeliveryBlobType::Type2)]
 #[fuchsia::test]
-async fn duplicate_blob() {
+async fn duplicate_blob(delivery_blob_type: DeliveryBlobType) {
     let pkg = fuchsia_pkg_testing::PackageBuilder::new("test-package")
         .add_resource_at("small-blob", "blob-contents".as_bytes())
         .add_resource_at("duplicate-blob", "blob-contents".as_bytes())
         .build()
         .await
         .unwrap();
-    let () = verify_resolution(&pkg).await;
+    let () = verify_resolution(&pkg, delivery_blob_type).await;
 }
 
+#[test_case::test_case(DeliveryBlobType::Type1)]
+#[test_case::test_case(DeliveryBlobType::Type2)]
 #[fuchsia::test]
-async fn large_blob() {
+async fn large_blob(delivery_blob_type: DeliveryBlobType) {
     let pkg = fuchsia_pkg_testing::PackageBuilder::new("test-package")
         .add_resource_at(
             "large-blob",
@@ -82,18 +100,20 @@ async fn large_blob() {
         .build()
         .await
         .unwrap();
-    let () = verify_resolution(&pkg).await;
+    let () = verify_resolution(&pkg, delivery_blob_type).await;
 }
 
+#[test_case::test_case(DeliveryBlobType::Type1)]
+#[test_case::test_case(DeliveryBlobType::Type2)]
 #[fuchsia::test]
-async fn many_blobs() {
+async fn many_blobs(delivery_blob_type: DeliveryBlobType) {
     let mut pkg = fuchsia_pkg_testing::PackageBuilder::new("test-package");
     let mut rng = rand::rngs::StdRng::from_seed([0u8; 32]);
     for i in 0..200 {
         pkg = pkg.add_resource_at(format!("blob-{i}"), RngReader(&mut rng).take(10));
     }
     let pkg = pkg.build().await.unwrap();
-    let () = verify_resolution(&pkg).await;
+    let () = verify_resolution(&pkg, delivery_blob_type).await;
 }
 
 #[fuchsia::test]

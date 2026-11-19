@@ -9,6 +9,7 @@
 use anyhow::anyhow;
 use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
+use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::TreeAssertion;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
@@ -115,11 +116,17 @@ async fn compress_and_write_blob(
     contents: &[u8],
     blob: ffxfs::BlobWriterProxy,
 ) -> Result<(), blob_writer::WriteError> {
-    write_blob(
-        &delivery_blob::Type1Blob::generate(contents, delivery_blob::CompressionMode::Attempt),
-        blob,
-    )
-    .await
+    compress_and_write_blob_with_type(DeliveryBlobType::Type1, contents, blob).await
+}
+
+/// Compresses `contents` using `delivery_type` then writes the compressed bytes to `blob`. `blob`
+/// should have been opened as a `Delivery` blob.
+async fn compress_and_write_blob_with_type(
+    delivery_type: DeliveryBlobType,
+    contents: &[u8],
+    blob: ffxfs::BlobWriterProxy,
+) -> Result<(), blob_writer::WriteError> {
+    write_blob(&delivery_blob::generate(delivery_type, contents), blob).await
 }
 
 // Calls fuchsia.pkg/NeededBlobs.GetMissingBlobs and reads from the iterator until it ends.
@@ -1417,12 +1424,27 @@ impl MockPkgAuthority {
         config: &fpkg_ext::RepositoryConfig,
         pkgs: &[&fuchsia_pkg_testing::Package],
     ) -> Self {
+        Self::from_repo_config_and_packages_with_type(config, pkgs, DeliveryBlobType::Type1)
+    }
+
+    fn from_repo_config_and_packages_with_type(
+        config: &fpkg_ext::RepositoryConfig,
+        pkgs: &[&fuchsia_pkg_testing::Package],
+        delivery_blob_type: DeliveryBlobType,
+    ) -> Self {
         let index = pkgs
             .iter()
             .map(|p| {
                 (
                     format!("{}/{}", config.repo_url(), p.name()),
-                    Ok((*p.hash(), format!("{}/1", config.mirrors()[0].blob_mirror_url()))),
+                    Ok((
+                        *p.hash(),
+                        format!(
+                            "{}/{}",
+                            config.mirrors()[0].blob_mirror_url(),
+                            u32::from(delivery_blob_type)
+                        ),
+                    )),
                 )
             })
             .collect();

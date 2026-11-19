@@ -9,7 +9,7 @@
 
 use anyhow::{Context as _, Error, anyhow};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
-use delivery_blob::{CompressionMode, Type1Blob};
+use delivery_blob::DeliveryBlobType;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker};
 use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions};
 use fidl_fuchsia_fxfs as ffxfs;
@@ -445,16 +445,17 @@ impl BlobfsRamdisk {
         self.write_blob(merkle, &bytes).await
     }
 
-    /// Writes a blob with hash `merkle` and blob contents `bytes` to blobfs. `bytes` should be
-    /// uncompressed. Ignores AlreadyExists errors. Overwrites already existing blobs if `overwrite`
-    /// is true.
-    pub async fn write_blob_with_overwrite(
+    /// Writes a blob with hash `merkle` and blob contents `bytes` to blobfs using `delivery_type`.
+    /// `bytes` should be uncompressed. Ignores AlreadyExists errors. Overwrites already existing
+    /// blobs if `overwrite` is true.
+    pub async fn write_blob_with_delivery_type_and_overwrite(
         &self,
         merkle: Hash,
         bytes: &[u8],
+        delivery_type: DeliveryBlobType,
         overwrite: bool,
     ) -> Result<(), Error> {
-        let compressed_data = Type1Blob::generate(bytes, CompressionMode::Attempt);
+        let compressed_data = delivery_blob::generate(delivery_type, bytes);
         let blob_creator = self.blob_creator_proxy()?;
         let writer_client_end = match blob_creator.create(&merkle.into(), overwrite).await? {
             Ok(writer_client_end) => writer_client_end,
@@ -471,6 +472,35 @@ impl BlobfsRamdisk {
             .context("failed to create BlobWriter")?;
         blob_writer.write(&compressed_data).await?;
         Ok(())
+    }
+
+    /// Writes a blob with hash `merkle` and blob contents `bytes` to blobfs. `bytes` should be
+    /// uncompressed. Ignores AlreadyExists errors. Overwrites already existing blobs if `overwrite`
+    /// is true.
+    pub async fn write_blob_with_overwrite(
+        &self,
+        merkle: Hash,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<(), Error> {
+        self.write_blob_with_delivery_type_and_overwrite(
+            merkle,
+            bytes,
+            DeliveryBlobType::Type1,
+            overwrite,
+        )
+        .await
+    }
+
+    /// Writes a blob with hash `merkle` and blob contents `bytes` to blobfs using `delivery_type`.
+    /// `bytes` should be uncompressed. Ignores AlreadyExists errors.
+    pub async fn write_blob_with_delivery_type(
+        &self,
+        merkle: Hash,
+        bytes: &[u8],
+        delivery_type: DeliveryBlobType,
+    ) -> Result<(), Error> {
+        self.write_blob_with_delivery_type_and_overwrite(merkle, bytes, delivery_type, false).await
     }
 
     /// Writes a blob with hash `merkle` and blob contents `bytes` to blobfs. `bytes` should be
@@ -724,16 +754,18 @@ mod tests {
         blobfs.stop().await.unwrap();
     }
 
-    #[test_case(Implementation::CppBlobfs; "blobfs")]
-    #[test_case(Implementation::Fxblob; "fxblob")]
+    #[test_case(Implementation::CppBlobfs, DeliveryBlobType::Type1; "blobfs_type1")]
+    #[test_case(Implementation::CppBlobfs, DeliveryBlobType::Type2; "blobfs_type2")]
+    #[test_case(Implementation::Fxblob, DeliveryBlobType::Type1; "fxblob_type1")]
+    #[test_case(Implementation::Fxblob, DeliveryBlobType::Type2; "fxblob_type2")]
     #[fuchsia::test]
-    async fn blob_creator_api(implementation: Implementation) {
+    async fn blob_creator_api(implementation: Implementation, delivery_type: DeliveryBlobType) {
         let blobfs = BlobfsRamdisk::builder().implementation(implementation).start().await.unwrap();
         assert_eq!(blobfs.list_blobs().unwrap(), BTreeSet::from([]));
 
         let bytes = &[1u8; 40];
         let hash = fuchsia_merkle::root_from_slice(bytes);
-        let compressed_data = Type1Blob::generate(bytes, CompressionMode::Always);
+        let compressed_data = delivery_blob::generate(delivery_type, bytes);
 
         let blob_creator = blobfs.blob_creator_proxy().unwrap();
         let blob_writer = blob_creator.create(&hash, false).await.unwrap().unwrap();

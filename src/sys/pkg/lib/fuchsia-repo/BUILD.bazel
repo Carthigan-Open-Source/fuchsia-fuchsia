@@ -129,6 +129,7 @@ rustc_test(
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:proptest",
+        "//third_party/rust_crates/vendor:test-case",
     ] + select({
         "//build/bazel/platforms:is_host_os": [
             "//src/lib/fuchsia-hyper",

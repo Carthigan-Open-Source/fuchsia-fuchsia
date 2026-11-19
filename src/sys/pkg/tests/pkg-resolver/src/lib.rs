@@ -318,6 +318,7 @@ pub struct TestEnvBuilder<BlobfsAndSystemImageFut, MountsFn> {
     blob_download_resumption_attempts_limit: Option<u32>,
     blob_implementation: Option<blobfs_ramdisk::Implementation>,
     blob_download_concurrency_limit: Option<u16>,
+    delivery_blob_type: Option<fuchsia_pkg_testing::DeliveryBlobType>,
 }
 
 impl TestEnvBuilder<future::BoxFuture<'static, (BlobfsRamdisk, Option<Hash>)>, fn() -> Mounts> {
@@ -355,6 +356,7 @@ impl TestEnvBuilder<future::BoxFuture<'static, (BlobfsRamdisk, Option<Hash>)>, f
             blob_download_resumption_attempts_limit: None,
             blob_implementation: None,
             blob_download_concurrency_limit: None,
+            delivery_blob_type: None,
         }
     }
 }
@@ -384,6 +386,7 @@ where
             blob_download_resumption_attempts_limit: self.blob_download_resumption_attempts_limit,
             blob_implementation: self.blob_implementation,
             blob_download_concurrency_limit: self.blob_download_concurrency_limit,
+            delivery_blob_type: self.delivery_blob_type,
         }
     }
 
@@ -415,6 +418,7 @@ where
             blob_download_resumption_attempts_limit: self.blob_download_resumption_attempts_limit,
             blob_implementation: Some(blobfs_ramdisk::Implementation::CppBlobfs),
             blob_download_concurrency_limit: self.blob_download_concurrency_limit,
+            delivery_blob_type: self.delivery_blob_type,
         }
     }
 
@@ -432,6 +436,7 @@ where
             blob_download_resumption_attempts_limit: self.blob_download_resumption_attempts_limit,
             blob_implementation: self.blob_implementation,
             blob_download_concurrency_limit: self.blob_download_concurrency_limit,
+            delivery_blob_type: self.delivery_blob_type,
         }
     }
 
@@ -479,6 +484,15 @@ where
     pub fn cpp_blobfs(self) -> Self {
         assert_eq!(self.blob_implementation, None);
         Self { blob_implementation: Some(blobfs_ramdisk::Implementation::CppBlobfs), ..self }
+    }
+
+    pub fn delivery_blob_type(
+        mut self,
+        delivery_blob_type: fuchsia_pkg_testing::DeliveryBlobType,
+    ) -> Self {
+        assert_eq!(self.delivery_blob_type, None);
+        self.delivery_blob_type = Some(delivery_blob_type);
+        self
     }
 
     pub async fn build(self) -> TestEnv<ConcreteBlobfs> {
@@ -601,7 +615,12 @@ where
                 "fuchsia.pkgresolver.BlobNetworkHeaderTimeoutSeconds",
                 self.blob_network_header_timeout_seconds.map(cm_rust::ConfigValue::from),
             ),
-            ("fuchsia.pkgresolver.DeliveryBlobType", None),
+            (
+                "fuchsia.pkgresolver.DeliveryBlobType",
+                Some(cm_rust::ConfigValue::from(u32::from(
+                    self.delivery_blob_type.unwrap_or(fuchsia_pkg_testing::DeliveryBlobType::Type1),
+                ))),
+            ),
             (
                 "fuchsia.pkgresolver.TufMetadataTimeoutSeconds",
                 self.tuf_metadata_timeout_seconds.map(cm_rust::ConfigValue::from),

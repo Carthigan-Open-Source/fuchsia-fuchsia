@@ -512,6 +512,7 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use blobfs_ramdisk::BlobfsRamdisk;
+    use delivery_blob::DeliveryBlobType;
     use fuchsia_async as fasync;
     use futures::stream::TryStreamExt as _;
     use std::sync::Arc;
@@ -620,19 +621,21 @@ mod tests {
         blobfs.stop().await.unwrap();
     }
 
-    #[test_case(blobfs_ramdisk::Implementation::CppBlobfs; "cpp_blobfs")]
-    #[test_case(blobfs_ramdisk::Implementation::Fxblob; "fxblob")]
+    #[test_case(blobfs_ramdisk::Implementation::CppBlobfs, DeliveryBlobType::Type1; "cpp_blobfs_type1")]
+    #[test_case(blobfs_ramdisk::Implementation::CppBlobfs, DeliveryBlobType::Type2; "cpp_blobfs_type2")]
+    #[test_case(blobfs_ramdisk::Implementation::Fxblob, DeliveryBlobType::Type1; "fxblob_type1")]
+    #[test_case(blobfs_ramdisk::Implementation::Fxblob, DeliveryBlobType::Type2; "fxblob_type2")]
     #[fuchsia::test]
     async fn has_blob_return_false_if_blob_is_partially_written(
         blob_impl: blobfs_ramdisk::Implementation,
+        delivery_type: DeliveryBlobType,
     ) {
         let blobfs = BlobfsRamdisk::builder().implementation(blob_impl).start().await.unwrap();
         let client = Client::for_ramdisk(&blobfs);
 
         let content = &[3; 1024];
         let hash = fuchsia_merkle::root_from_slice(content);
-        let delivery_content =
-            delivery_blob::Type1Blob::generate(content, delivery_blob::CompressionMode::Always);
+        let delivery_content = delivery_blob::generate(delivery_type, content);
 
         let writer = client.open_blob_for_write(&hash, false).await.unwrap().into_proxy();
         assert!(!client.blob_present_and_up_to_date(&hash).await);
