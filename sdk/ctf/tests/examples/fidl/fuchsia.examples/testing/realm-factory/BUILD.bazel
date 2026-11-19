@@ -22,8 +22,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "ctf_example_realm_factory",
     edition = "2024",
-    # Built on Fuchsia via :bin_packaged; uses Fuchsia-only ServiceFs/RealmBuilder.
-    tags = ["manual"],
     deps = [
         "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
         "//sdk/ctf/tests/examples/fidl/fuchsia.examples/testing/fidl:test.example_rust",

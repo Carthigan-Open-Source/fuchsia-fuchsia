@@ -2,17 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 # TODO(https://fxbug.dev/570694755): Kept in GN while
 # //sdk/ctf/tests/examples/fidl/fuchsia.examples/{cc,rust} subpackage it in GN.
-fuchsia_package("echo-realm-factory") {
+bazel_fuchsia_package("echo-realm-factory") {
+  bazel_config = "fuchsia_platform"
   package_name = "echo-realm-factory"
   testonly = true
-  deps = [
-    ":echo-realm-factory-component",
-    "//examples/fidl/cpp/server:echo-server",
-  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
