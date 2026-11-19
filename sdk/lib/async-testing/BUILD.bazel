@@ -45,6 +45,7 @@ idk_cc_source_library_zx(
         "//src/media/audio/services/common/testing:__pkg__",
         "//src/media/audio/services/mixer/fidl:__pkg__",
         "//src/memory/thrasher:__pkg__",
+        "//src/storage/lib/vfs/cpp:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [

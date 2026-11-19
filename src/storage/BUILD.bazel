@@ -39,6 +39,7 @@ test_suite(
         "//src/storage/lib/super_parser:super_parser_tests",
         "//src/storage/lib/trace:tests",
         "//src/storage/lib/units:storage-units-tests",
+        "//src/storage/lib/vfs/cpp:tests",
         "//src/storage/lib/vfs/rust/name:tests",
         "//src/storage/lib/watchdog:tests",
     ],

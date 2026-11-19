@@ -255,7 +255,7 @@ test("driver_manager_devfs_test") {
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/fdio",
     "//src/devices/bin/driver_manager/devfs",
-    "//src/storage/lib/vfs/cpp:test_support",
+    "//src/storage/lib/vfs/cpp",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zxtest",
