@@ -562,7 +562,7 @@ mod tests {
         let vmo = zx::Vmo::create(512 * 1024).unwrap();
         let mut sender = SyncSender::<RawDeliveryCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .unwrap();

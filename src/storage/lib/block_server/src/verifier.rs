@@ -42,7 +42,7 @@ impl Verifier {
         // the alignment of payload offsets to be page aligned.
         let sender = Arc::new(SyncSender::<RawDeliveryCommand>::new(
             delivery_queue,
-            page_size().get() as usize,
+            page_size().into(),
             PENDING_DELIVERY_COMMANDS_CAPACITY,
         )?);
         let headroom = if sender.payload_capacity() >= MIN_CAPACITY_FOR_HEADROOM_BYTES {
@@ -1061,7 +1061,7 @@ mod tests {
         let mapping_vmo = zx::Vmo::create(65536).unwrap();
         let mut mapping_sender = vmo_fifo::SyncSender::<RawMappingCommand>::new(
             mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             32,
         )
         .unwrap();

@@ -21,8 +21,11 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
-use storage_units::page_size;
+use storage_units::{BlockSize, page_size};
 use zerocopy::{FromBytes, IntoBytes, KnownLayout};
+
+/// Byte alignment (and minimum buddy block size) for payload allocations.
+pub type Alignment = BlockSize;
 
 struct MappedVmo {
     vmo: zx::Vmo,
@@ -333,8 +336,8 @@ struct SenderState {
 }
 
 impl SenderState {
-    fn new(payload_size: usize, capacity: usize, alignment: usize) -> Result<Self, zx::Status> {
-        if alignment == 0 || !alignment.is_power_of_two() || payload_size < alignment {
+    fn new(payload_size: usize, capacity: usize, alignment: Alignment) -> Result<Self, zx::Status> {
+        if (payload_size.min(NO_ALLOCATION as usize) as u64) < alignment {
             return Err(zx::Status::INVALID_ARGS);
         }
         Ok(Self {
@@ -456,7 +459,7 @@ struct SyncSenderState {
 /// commits.
 pub struct SyncSender<T> {
     inner: SharedQueue<T>,
-    alignment: usize,
+    alignment: Alignment,
     payload_capacity: usize,
     max_allocation_size: usize,
     port: zx::Port,
@@ -478,10 +481,13 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
     /// Creates a new `SyncSender`.
     ///
     /// * `vmo` - The shared VMO used for queue messages and payload buffers.
-    /// * `alignment` - Power-of-two byte alignment (and minimum buddy block size) for payload
-    ///                 allocations.
+    /// * `alignment` - Byte alignment (and minimum buddy block size) for payload allocations.
     /// * `queue_capacity` - Power-of-two maximum number of queue slots.
-    pub fn new(vmo: zx::Vmo, alignment: usize, queue_capacity: u32) -> Result<Self, zx::Status> {
+    pub fn new(
+        vmo: zx::Vmo,
+        alignment: Alignment,
+        queue_capacity: u32,
+    ) -> Result<Self, zx::Status> {
         let inner = SharedQueue::new(vmo, queue_capacity)?;
         let raw_payload_size = inner.vmo_size().saturating_sub(inner.payload_region_offset());
         let inner_state = SenderState::new(raw_payload_size, inner.capacity() as usize, alignment)?;
@@ -550,7 +556,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         size: usize,
     ) -> Result<PayloadBuffer<T, &mut Self>, zx::Status> {
         let aligned_len =
-            size.checked_next_multiple_of(self.alignment).ok_or(zx::Status::NO_MEMORY)?;
+            self.alignment.align_up(size as u64).ok_or(zx::Status::NO_MEMORY)? as usize;
         let (base_offset, current_offset, slice) = self.allocate_payload(aligned_len, size, 0)?;
         Ok(PayloadBuffer {
             sender: self,
@@ -575,7 +581,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> SyncSender<T> {
         headroom_bytes: usize,
     ) -> Result<OwnedPayloadBuffer<T>, zx::Status> {
         let aligned_len =
-            size.checked_next_multiple_of(self.alignment).ok_or(zx::Status::NO_MEMORY)?;
+            self.alignment.align_up(size as u64).ok_or(zx::Status::NO_MEMORY)? as usize;
         let (base_offset, current_offset, slice) =
             self.allocate_payload(aligned_len, aligned_len, headroom_bytes)?;
         Ok(PayloadBuffer {
@@ -864,10 +870,13 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy> AsyncSender<T> {
     /// Creates a new `AsyncSender`.
     ///
     /// * `vmo` - The shared VMO used for queue messages and payload buffers.
-    /// * `alignment` - Power-of-two byte alignment (and minimum buddy block size) for payload
-    ///                 allocations.
+    /// * `alignment` - Byte alignment (and minimum buddy block size) for payload allocations.
     /// * `queue_capacity` - The maximum number of queue slots.
-    pub fn new(vmo: zx::Vmo, alignment: usize, queue_capacity: u32) -> Result<Self, zx::Status> {
+    pub fn new(
+        vmo: zx::Vmo,
+        alignment: Alignment,
+        queue_capacity: u32,
+    ) -> Result<Self, zx::Status> {
         let queue = SharedQueue::new(vmo, queue_capacity)?;
         let payload_size = queue.vmo_size().saturating_sub(queue.payload_region_offset());
         let state = SenderState::new(payload_size, queue.capacity() as usize, alignment)?;
@@ -1118,7 +1127,7 @@ impl<T: FromBytes + IntoBytes + KnownLayout + Copy, S: Deref<Target = SyncSender
         );
         let is_final = aligned_len == self.remaining_len;
         assert!(
-            is_final || aligned_len & (self.sender.alignment - 1) == 0,
+            is_final || self.sender.alignment.is_aligned(aligned_len as u64),
             "commit_prefix length must be a multiple of alignment"
         );
         // Because a buddy block cannot be freed in fragments, we attach `self.base_offset` only to
@@ -1801,7 +1810,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 1, 4).expect("Sender new failed");
+        let sender =
+            SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_1B, 4).expect("Sender new failed");
         let mut receiver = Receiver::<TestMessage>::new(vmo_dup, 4).expect("Receiver new failed");
 
         assert!(receiver.is_empty());
@@ -1826,8 +1836,8 @@ mod tests {
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
         let mut receiver = Receiver::<TestMessage>::new(vmo, 2).expect("receiver creation failed");
-        let sender =
-            SyncSender::<TestMessage>::new(vmo_writer, 8, 2).expect("sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo_writer, Alignment::SIZE_8B, 2)
+            .expect("sender creation failed");
 
         let handle = std::thread::spawn(move || {
             let msg1 = TestMessage { val: 1 };
@@ -1874,7 +1884,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 4).expect("Sender new failed");
+        let sender =
+            SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4).expect("Sender new failed");
         let mut receiver = Receiver::<TestMessage>::new_from_populated_vmo(vmo_dup, 4)
             .expect("Receiver new_from_populated_vmo failed");
 
@@ -1917,7 +1928,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 2).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("Sender creation failed");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 2).expect("Receiver creation failed");
 
@@ -1941,7 +1953,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 2).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("Sender creation failed");
         let receiver = Receiver::<TestMessage>::new(vmo_dup, 2).expect("Receiver creation failed");
 
         // Fill up the queue so the next push blocks
@@ -2009,8 +2022,8 @@ mod tests {
         let page_size = zx::system_get_page_size() as u64;
         let vmo = zx::Vmo::create(page_size * 2).expect("VMO creation failed");
 
-        let mut sender =
-            SyncSender::<WireTestCommand>::new(vmo, 8, 4).expect("Sender creation failed");
+        let mut sender = SyncSender::<WireTestCommand>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("Sender creation failed");
 
         let buffer = sender.reserve_payload(10).expect("reserve failed");
         assert_eq!(buffer.offset(), 0);
@@ -2028,8 +2041,8 @@ mod tests {
         let page_size = zx::system_get_page_size() as u64;
         let vmo = zx::Vmo::create(page_size * 2).expect("VMO creation failed");
 
-        let mut sender =
-            SyncSender::<WireTestCommand>::new(vmo, 8, 4).expect("Sender creation failed");
+        let mut sender = SyncSender::<WireTestCommand>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("Sender creation failed");
 
         // Simulate a function that reserves a payload but returns early (e.g., from encountering
         // an error).
@@ -2054,8 +2067,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let mut sender =
-            SyncSender::<WireTestCommand>::new(vmo, 8, 4).expect("Sender creation failed");
+        let mut sender = SyncSender::<WireTestCommand>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("Sender creation failed");
         let mut receiver =
             Receiver::<WireTestCommand>::new(vmo_dup, 4).expect("Receiver creation failed");
 
@@ -2109,7 +2122,7 @@ mod tests {
                 .expect("VMO creation failed")
         };
         assert!(Receiver::<u32>::new(new_vmo(), 4).is_err());
-        assert!(SyncSender::<u32>::new(new_vmo(), 8, 4).is_err());
+        assert!(SyncSender::<u32>::new(new_vmo(), Alignment::SIZE_8B, 4).is_err());
     }
 
     #[fuchsia::test]
@@ -2118,7 +2131,7 @@ mod tests {
         for _ in 0..10000 {
             let vmo = zx::Vmo::create(8192).unwrap();
             let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-            let sender = SyncSender::<u32>::new(vmo, 4, 1).unwrap();
+            let sender = SyncSender::<u32>::new(vmo, Alignment::SIZE_4B, 1).unwrap();
             let mut receiver = Receiver::<u32>::new(vmo_dup, 1).unwrap();
 
             let handle = std::thread::spawn(move || {
@@ -2161,7 +2174,7 @@ mod tests {
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
         let queue_capacity = 4;
-        let mut sender = AsyncSender::<TestMessage>::new(vmo, 4, queue_capacity)
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_4B, queue_capacity)
             .expect("failed to create AsyncSender");
         let mut receiver = Receiver::<TestMessage>::new(vmo_dup, queue_capacity)
             .expect("failed to create Receiver");
@@ -2201,8 +2214,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 4, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_4B, 4)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -2249,8 +2262,9 @@ mod tests {
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
         let queue_capacity = 4;
-        let mut sender = AsyncSender::<WireTestCommand>::new(vmo, 4, queue_capacity)
-            .expect("failed to create AsyncSender");
+        let mut sender =
+            AsyncSender::<WireTestCommand>::new(vmo, Alignment::SIZE_4B, queue_capacity)
+                .expect("failed to create AsyncSender");
         let mut receiver = Receiver::<WireTestCommand>::new(vmo_dup, queue_capacity)
             .expect("failed to create Receiver");
 
@@ -2300,7 +2314,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 4).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("Sender creation failed");
         let receiver = Receiver::<TestMessage>::new(vmo_dup, 4).expect("Receiver creation failed");
 
         // The receiver goes away unexpectedly before the queue is full.
@@ -2324,8 +2339,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("Sender creation failed");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("Sender creation failed");
         let receiver = Receiver::<TestMessage>::new(vmo_dup, 4).expect("Receiver creation failed");
 
         // The receiver goes away unexpectedly before the queue is full.
@@ -2350,8 +2365,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            SyncSender::<TestMessage>::new(vmo, 4, 4).expect("failed to create Sender");
+        let mut sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_4B, 4)
+            .expect("failed to create Sender");
         let _receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -2368,8 +2383,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 4, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_4B, 4)
+            .expect("failed to create AsyncSender");
         let _receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -2385,7 +2400,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 8).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 8)
+            .expect("Sender creation failed");
         let receiver =
             Arc::new(Receiver::<TestMessage>::new(vmo_dup, 8).expect("Receiver creation failed"));
 
@@ -2450,7 +2466,9 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = Arc::new(SyncSender::<PayloadRefMessage>::new(vmo, page, 8).expect("sender"));
+        let sender = Arc::new(
+            SyncSender::<PayloadRefMessage>::new(vmo, page_size().into(), 8).expect("sender"),
+        );
         let mut receiver =
             Receiver::<PayloadRefMessage>::new(vmo_dup, 8).expect("receiver creation failed");
         assert_eq!(sender.payload_capacity(), 4 * page);
@@ -2532,7 +2550,9 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = Arc::new(SyncSender::<PayloadRefMessage>::new(vmo, page, 8).expect("sender"));
+        let sender = Arc::new(
+            SyncSender::<PayloadRefMessage>::new(vmo, page_size().into(), 8).expect("sender"),
+        );
         let mut receiver =
             Receiver::<PayloadRefMessage>::new(vmo_dup, 8).expect("receiver creation failed");
         assert_eq!(sender.payload_capacity(), 2 * page);
@@ -2596,7 +2616,9 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = Arc::new(SyncSender::<PayloadRefMessage>::new(vmo, page, 8).expect("sender"));
+        let sender = Arc::new(
+            SyncSender::<PayloadRefMessage>::new(vmo, page_size().into(), 8).expect("sender"),
+        );
         let mut receiver =
             Receiver::<PayloadRefMessage>::new(vmo_dup, 8).expect("receiver creation failed");
 
@@ -2641,7 +2663,9 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = Arc::new(SyncSender::<PayloadRefMessage>::new(vmo, page, 8).expect("sender"));
+        let sender = Arc::new(
+            SyncSender::<PayloadRefMessage>::new(vmo, page_size().into(), 8).expect("sender"),
+        );
         let mut receiver =
             Receiver::<PayloadRefMessage>::new(vmo_dup, 8).expect("receiver creation failed");
 
@@ -2702,7 +2726,9 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = Arc::new(SyncSender::<PayloadRefMessage>::new(vmo, page, 2).expect("sender"));
+        let sender = Arc::new(
+            SyncSender::<PayloadRefMessage>::new(vmo, page_size().into(), 2).expect("sender"),
+        );
         let receiver =
             Receiver::<PayloadRefMessage>::new(vmo_dup, 2).expect("receiver creation failed");
 
@@ -2735,7 +2761,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 16).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 16)
+            .expect("Sender creation failed");
         let receiver =
             Arc::new(Receiver::<TestMessage>::new(vmo_dup, 16).expect("Receiver creation failed"));
 
@@ -2816,7 +2843,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let sender = SyncSender::<TestMessage>::new(vmo, 8, 16).expect("Sender creation failed");
+        let sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 16)
+            .expect("Sender creation failed");
         let receiver =
             Arc::new(Receiver::<TestMessage>::new(vmo_dup, 16).expect("Receiver creation failed"));
 
@@ -2886,7 +2914,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("VMO duplicate_handle failed");
 
-        let mut sender = SyncSender::<TestMessage>::new(vmo, 8, 8).expect("Sender creation failed");
+        let mut sender = SyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 8)
+            .expect("Sender creation failed");
         let receiver = Receiver::<TestMessage>::new(vmo_dup, 8).expect("Receiver creation failed");
 
         // Reserve a single 96-byte payload and split it across 3 prefixes (32 bytes each),
@@ -2954,8 +2983,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -2993,8 +3022,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 2).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 2).expect("failed to create Receiver");
 
@@ -3052,8 +3081,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -3078,8 +3107,8 @@ mod tests {
         let vmo2 = zx::Vmo::create(page_size * 2).expect("failed to create VMO");
         let vmo2_dup =
             vmo2.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
-        let mut sender2 =
-            AsyncSender::<TestMessage>::new(vmo2, 8, 4).expect("failed to create AsyncSender");
+        let mut sender2 = AsyncSender::<TestMessage>::new(vmo2, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let mut receiver2 =
             Receiver::<TestMessage>::new(vmo2_dup, 4).expect("failed to create Receiver");
         let slot_sim = sender2.push(TestMessage { val: 9 }).await.expect("push slot_sim failed");
@@ -3098,8 +3127,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 2).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 2).expect("failed to create Receiver");
 
@@ -3138,8 +3167,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 8).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 8)
+            .expect("failed to create AsyncSender");
         let receiver =
             Arc::new(Receiver::<TestMessage>::new(vmo_dup, 8).expect("failed to create Receiver"));
 
@@ -3183,8 +3212,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let mut receiver =
             Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver");
 
@@ -3233,8 +3262,8 @@ mod tests {
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
 
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let receiver =
             Arc::new(Receiver::<TestMessage>::new(vmo_dup, 4).expect("failed to create Receiver"));
 
@@ -3285,8 +3314,8 @@ mod tests {
 
         let vmo_dup =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("failed to duplicate VMO handle");
-        let mut sender =
-            AsyncSender::<TestMessage>::new(vmo, 8, 4).expect("failed to create AsyncSender");
+        let mut sender = AsyncSender::<TestMessage>::new(vmo, Alignment::SIZE_8B, 4)
+            .expect("failed to create AsyncSender");
         let receiver = Arc::new(
             Receiver::<TestMessage>::new_from_populated_vmo(vmo_dup, 4)
                 .expect("failed to create Receiver"),

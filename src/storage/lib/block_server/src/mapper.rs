@@ -628,7 +628,7 @@ mod tests {
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::fake_device::FakeDevice;
     use storage_profile::{FileMessage, Message as _};
-    use vmo_fifo::SyncSender;
+    use vmo_fifo::{Alignment, SyncSender};
 
     struct FakeHandler;
     impl MapperHandler for FakeHandler {
@@ -798,7 +798,8 @@ mod tests {
 
         let extents = vec![Extent::try_new(0..8192, Some(0)).unwrap()];
         let encoded_extents = Extents::try_new(&extents, 0).unwrap();
-        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, 8, 256).unwrap();
+        let mut sender =
+            SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256).unwrap();
         let mut payload = sender.reserve_payload(8).unwrap();
         for (mut chunk, val) in
             payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
@@ -852,7 +853,7 @@ mod tests {
             let _ = fut.await;
         });
 
-        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, 8, 256)
+        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
         let mut map_key = |key: u64| {
             let extents =
@@ -1007,7 +1008,7 @@ mod tests {
 
         let extents = vec![Extent::try_new(0..8192, Some(4096)).expect("Extent::try_new failed")];
         let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
-        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, 8, 256)
+        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
         let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
         for (mut chunk, val) in
@@ -1075,7 +1076,7 @@ mod tests {
 
         let extents = vec![Extent::try_new(0..8192, Some(4096)).expect("Extent::try_new failed")];
         let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
-        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, 8, 256)
+        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
         let mappings = |offset| MappingCommand::Mappings {
             key,

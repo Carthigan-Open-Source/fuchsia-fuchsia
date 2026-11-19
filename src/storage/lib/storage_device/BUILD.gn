@@ -20,6 +20,7 @@ lib_deps = [
   "//src/storage/lib/block_protocol",
   "//src/storage/lib/buddy_allocator",
   "//src/storage/lib/ptr_slice",
+  "//src/storage/lib/units",
   "//third_party/rust_crates:anyhow",
   "//third_party/rust_crates:async-trait",
   "//third_party/rust_crates:event-listener",
@@ -39,7 +40,6 @@ if (is_fuchsia) {
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-runtime",
     "//src/storage/lib/block_client/rust",
-    "//src/storage/lib/units",
   ]
 }
 
@@ -143,6 +143,7 @@ rustc_library("storage_device") {
     "//src/storage/lib/block_protocol",
     "//src/storage/lib/buddy_allocator",
     "//src/storage/lib/ptr_slice",
+    "//src/storage/lib/units",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:event-listener",
     "//third_party/rust_crates:futures",
@@ -156,7 +157,6 @@ rustc_library("storage_device") {
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia-runtime",
       "//src/storage/lib/block_client/rust",
-      "//src/storage/lib/units",
     ]
   }
 }

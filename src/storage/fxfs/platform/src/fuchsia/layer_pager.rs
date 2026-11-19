@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use storage_device::buffer::{BufferFuture, MutableBufferRef};
 use storage_units::{BlockSize, page_size};
-use vmo_fifo::AsyncSender;
+use vmo_fifo::{Alignment, AsyncSender};
 use zx;
 
 struct MappedVmo {
@@ -254,7 +254,7 @@ impl LayerPagerImpl {
         let mapping_vmo = zx::Vmo::create(MAPPING_VMO_SIZE)?;
         let sender = AsyncSender::<RawMappingCommand>::new(
             mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?,
-            8,
+            Alignment::SIZE_8B,
             PENDING_COMMANDS_CAPACITY,
         )?;
 

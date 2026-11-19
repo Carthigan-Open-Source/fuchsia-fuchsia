@@ -2370,7 +2370,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -2469,7 +2469,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -2592,7 +2592,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -2630,7 +2630,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_pager_concurrent_request_during_metadata_read() {
-        use vmo_fifo::SyncSender;
+        use vmo_fifo::{Alignment, SyncSender};
         use zx::{Pager, PagerOptions, Port, Rights, Vmo, VmoOptions};
 
         let metadata =
@@ -2676,7 +2676,7 @@ mod tests {
         let vmo = Vmo::create(65536).unwrap();
         let mut sender = SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -2738,7 +2738,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_pager_request_arrives_before_mapping_command() {
-        use vmo_fifo::SyncSender;
+        use vmo_fifo::{Alignment, SyncSender};
         use zx::{Pager, PagerOptions, Port, Rights, Vmo, VmoOptions};
 
         let metadata =
@@ -2784,7 +2784,7 @@ mod tests {
         let vmo = Vmo::create(65536).unwrap();
         let mut sender = SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -2848,7 +2848,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -3151,7 +3151,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -3227,7 +3227,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -4313,7 +4313,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -4534,7 +4534,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -4676,7 +4676,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -4855,7 +4855,7 @@ mod tests {
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            1024,
+            vmo_fifo::Alignment::SIZE_1KIB,
             16,
         )
         .unwrap();
@@ -5049,7 +5049,7 @@ mod tests {
             let vmo = zx::Vmo::create(65536).expect("create VMO failed");
             let sender = vmo_fifo::AsyncSender::<crate::RawMappingCommand>::new(
                 vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed"),
-                1024,
+                vmo_fifo::Alignment::SIZE_1KIB,
                 16,
             )
             .expect("create AsyncSender failed");

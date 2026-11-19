@@ -1493,7 +1493,7 @@ mod tests {
     use futures::channel::oneshot;
     use mapping::{DeliveryCommand, RawDeliveryCommand};
     use test_case::test_case;
-    use vmo_fifo::SyncSender;
+    use vmo_fifo::{Alignment, SyncSender};
     use zx::sys::zx_page_request_command_t::ZX_PAGER_VMO_READ;
 
     const TARGET_READ_AHEAD_SIZE: usize = mapping::TARGET_READ_AHEAD_SIZE as usize;
@@ -2202,7 +2202,7 @@ mod tests {
             delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2272,7 +2272,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize, // alignment of payload
+            page_size().into(), // alignment of payload
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2336,7 +2336,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            std::mem::align_of::<RawDeliveryCommand>(),
+            Alignment::new(std::mem::align_of::<RawDeliveryCommand>() as u64).unwrap(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2400,7 +2400,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize, // alignment of payload
+            page_size().into(), // alignment of payload
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2460,7 +2460,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2546,7 +2546,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2650,7 +2650,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2782,7 +2782,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2823,7 +2823,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -2891,7 +2891,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize, // alignment of payload
+            page_size().into(), // alignment of payload
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -3076,7 +3076,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -3155,7 +3155,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -3507,7 +3507,7 @@ mod tests {
 
         let mut sender = SyncSender::<RawDeliveryCommand>::new(
             delivery_vmo,
-            zx::system_get_page_size() as usize,
+            page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -3696,7 +3696,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            page_size,
+            storage_units::page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");
@@ -3846,7 +3846,7 @@ mod tests {
         let delivery_vmo = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
         let mut sender = SyncSender::<RawDeliveryCommand>::new(
             delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            page_size,
+            storage_units::page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .unwrap();
@@ -4064,7 +4064,7 @@ mod tests {
         let fifo_vmo = zx::Vmo::create(512 * 1024).unwrap();
         let mut sender = SyncSender::<RawDeliveryCommand>::new(
             fifo_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-            page_size,
+            storage_units::page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .unwrap();
@@ -4158,7 +4158,7 @@ mod tests {
             env.delivery_vmo
                 .duplicate_handle(zx::Rights::SAME_RIGHTS)
                 .expect("duplicate_handle failed"),
-            zx::system_get_page_size() as usize,
+            storage_units::page_size().into(),
             mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
         )
         .expect("SyncSender::new failed");

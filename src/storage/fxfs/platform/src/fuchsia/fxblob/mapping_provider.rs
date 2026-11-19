@@ -20,7 +20,7 @@ use mapping::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use vmo_fifo::AsyncSender;
+use vmo_fifo::{Alignment, AsyncSender};
 
 /// `BlobMappingProvider` services requests to open mapping sessions over a `BlobDirectory` and
 /// tracks active sessions so they can be notified on blob overwrite.
@@ -68,7 +68,7 @@ impl BlobMappingProvider {
                     };
                     let sender = match AsyncSender::<RawMappingCommand>::new(
                         vmo,
-                        8,
+                        Alignment::SIZE_8B,
                         PENDING_COMMANDS_CAPACITY,
                     ) {
                         Ok(s) => s,
@@ -405,8 +405,12 @@ mod tests {
 
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
         let client_mapping = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-        let sender =
-            AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
 
         let session = BlobMappingSession::new(blob_dir, sender);
 
@@ -490,8 +494,12 @@ mod tests {
             .expect("Failed to downcast");
 
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
-        let sender =
-            AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
         let session = BlobMappingSession::new(blob_dir, sender);
         let hash = Hash::from([1u8; 32]);
         session
@@ -516,8 +524,12 @@ mod tests {
             .expect("Failed to downcast");
 
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
-        let sender =
-            AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
         let session = BlobMappingSession::new(blob_dir, sender);
         session.close_blob(42).await.expect("close_blob should return Ok with invalid key");
         std::mem::drop(session);
@@ -546,8 +558,12 @@ mod tests {
             .expect("Failed to downcast root directory to BlobDirectory");
 
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
-        let sender =
-            AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
         let session = BlobMappingSession::new(blob_dir, sender);
 
         let key = 1;
@@ -624,8 +640,12 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
         let client_vmo =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
-        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY)
-            .expect("create sender failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .expect("create sender failed");
         let mut receiver =
             Receiver::<RawMappingCommand>::new(client_vmo, PENDING_COMMANDS_CAPACITY)
                 .expect("create receiver failed");
@@ -776,7 +796,8 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
         let client_vmo =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
-        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, 2).expect("sender new failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("sender new failed");
         let mut receiver =
             Receiver::<RawMappingCommand>::new(client_vmo, 2).expect("receiver new failed");
         let session = BlobMappingSession::new(blob_dir, sender);
@@ -938,7 +959,8 @@ mod tests {
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).expect("create vmo failed");
         let client_vmo =
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
-        let sender = AsyncSender::<RawMappingCommand>::new(vmo, 8, 2).expect("sender new failed");
+        let sender = AsyncSender::<RawMappingCommand>::new(vmo, Alignment::SIZE_8B, 2)
+            .expect("sender new failed");
         let mut receiver =
             Receiver::<RawMappingCommand>::new(client_vmo, 2).expect("receiver new failed");
         let session = BlobMappingSession::new(blob_dir, sender);
@@ -1479,8 +1501,12 @@ mod tests {
 
         let vmo = zx::Vmo::create(MAPPING_VMO_SIZE).unwrap();
         let client_mapping = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-        let sender =
-            AsyncSender::<RawMappingCommand>::new(vmo, 8, PENDING_COMMANDS_CAPACITY).unwrap();
+        let sender = AsyncSender::<RawMappingCommand>::new(
+            vmo,
+            Alignment::SIZE_8B,
+            PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
         let session = BlobMappingSession::new(blob_dir, sender);
 
         let merkle_extents = original_info.merkle;

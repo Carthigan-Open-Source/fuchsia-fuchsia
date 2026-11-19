@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use storage_units::BlockSize;
 
 #[cfg(target_os = "fuchsia")]
 mod buffer_source {
@@ -321,7 +322,10 @@ impl<'a, A: TryAllocateBuffer<'a> + ?Sized> Future for BufferFuture<'a, A> {
 impl BufferAllocator {
     pub fn new(block_size: usize, source: BufferSource) -> Self {
         assert!(block_size <= source.size());
-        let allocator = BuddyAllocator::new(source.size(), block_size);
+        let allocator = BuddyAllocator::new(
+            source.size(),
+            BlockSize::new(block_size as u64).expect("block_size must be a non-zero power of two"),
+        );
         Self { block_size, source, inner: Mutex::new(allocator), event: Event::new() }
     }
 
@@ -506,6 +510,7 @@ mod tests {
     use rand::{RngExt as _, rng};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use storage_units::BlockSize;
 
     #[fuchsia::test]
     async fn test_odd_sized_buffer_source() {
@@ -612,8 +617,8 @@ mod tests {
     #[fuchsia::test(threads = 10)]
     async fn test_random_allocs_deallocs() {
         let source = BufferSource::new(16 * 1024 * 1024);
-        let bs = 512;
-        let allocator = Arc::new(BufferAllocator::new(bs, source));
+        let bs = BlockSize::SIZE_512B;
+        let allocator = Arc::new(BufferAllocator::new(bs.get() as usize, source));
 
         join_all((0..10).map(|_| {
             let allocator = allocator.clone();
@@ -634,7 +639,8 @@ mod tests {
                             // This way we don't bias towards larger allocations too much.
                             let order: usize = rng.random_range(order(1, bs)..order(65536 + 1, bs));
                             let size: usize = rng.random_range(
-                                bs * 2_usize.pow(order as u32)..bs * 2_usize.pow(order as u32 + 1),
+                                (bs * 2_u64.pow(order as u32)) as usize
+                                    ..(bs * 2_u64.pow(order as u32 + 1)) as usize,
                             );
                             if let Ok(mut buf) = allocator.try_allocate_buffer(size) {
                                 let val = rng.random::<u8>();

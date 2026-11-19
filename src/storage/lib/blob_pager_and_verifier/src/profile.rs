@@ -433,7 +433,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut sender = SyncSender::<RawDeliveryCommand>::new(
                         delivery_vmo,
-                        zx::system_get_page_size() as usize,
+                        page_size().into(),
                         mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
                     )
                     .expect("SyncSender::new failed");
