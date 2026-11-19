@@ -4,10 +4,11 @@
 """Shared AST checks enforcing WLAN Python test skip and setup_class rules."""
 
 import ast
+import collections
 import json
 import pathlib
 import unittest
-from collections.abc import Collection, Sequence, Set
+from collections.abc import Collection, Mapping, Sequence, Set
 from importlib.resources import files
 
 _ABORT_FUNCS = frozenset(
@@ -27,10 +28,14 @@ def _is_phy_compliance_file(filepath: str) -> bool:
     return "PhyCompliance" in filename and filename.endswith(".py")
 
 
-def find_violations(
+def _scan_file(
     filepath: str, source: str
-) -> tuple[Sequence[tuple[int, str]], Sequence[tuple[int, str]]]:
-    """Returns `(setup_class_aborts, runtime_skips)` as `(lineno, qualname)` pairs."""
+) -> tuple[
+    Set[str],
+    Mapping[str, Set[str]],
+    Sequence[tuple[int, str]],
+    Sequence[tuple[int, str]],
+]:
     tree = ast.parse(source, filename=filepath)
     is_phy_compliance = _is_phy_compliance_file(filepath)
 
@@ -51,55 +56,141 @@ def find_violations(
         if alias.name in (_SKIP_FUNCS | _SKIP_SIGNALS)
     }
 
-    aborts: list[tuple[int, str]] = []
+    defs: set[str] = set()
+    calls: dict[str, set[str]] = collections.defaultdict(set)
+    raw_aborts: list[tuple[int, str]] = []
     skips: list[tuple[int, str]] = []
 
     def walk(
-        node: ast.AST, scope: tuple[str, ...], in_setup_class: bool
+        node: ast.AST, scope: tuple[str, ...], *, check_signals: bool = True
     ) -> None:
         qualname = ".".join(scope) if scope else "<module>"
         if isinstance(node, ast.ClassDef):
             for child in (*node.decorator_list, *node.bases, *node.keywords):
-                walk(child, scope, in_setup_class)
+                walk(child, scope, check_signals=check_signals)
             for stmt in node.body:
-                walk(stmt, (*scope, node.name), False)
+                walk(stmt, (*scope, node.name), check_signals=check_signals)
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_scope = (*scope, node.name)
+            fn_qual = ".".join(fn_scope)
+            defs.add(fn_qual)
+            if scope:
+                calls[qualname].add(node.name)
             for decorator in node.decorator_list:
-                walk(decorator, scope, in_setup_class)
-            walk(node.args, scope, in_setup_class)
+                walk(decorator, scope, check_signals=check_signals)
+            walk(node.args, scope, check_signals=check_signals)
             if node.returns is not None:
-                walk(node.returns, scope, in_setup_class)
-            is_setup = in_setup_class or node.name == "setup_class"
+                walk(node.returns, scope, check_signals=check_signals)
             for stmt in node.body:
-                walk(stmt, (*scope, node.name), is_setup)
+                walk(stmt, fn_scope, check_signals=check_signals)
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is not None:
+                walk(node.type, scope, check_signals=False)
+            for stmt in node.body:
+                walk(stmt, scope, check_signals=check_signals)
             return
 
         if isinstance(node, ast.Attribute):
+            if not node.attr.startswith("test_"):
+                calls[qualname].add(node.attr)
             is_asserts = (
                 isinstance(node.value, ast.Name) and node.value.id == "asserts"
             )
-            if in_setup_class and (
-                node.attr in _ABORT_SIGNALS
-                or (is_asserts and node.attr in _ABORT_FUNCS)
-            ):
-                aborts.append((node.lineno, qualname))
-            if not is_phy_compliance and (
-                node.attr in _SKIP_SIGNALS
-                or (is_asserts and node.attr in _SKIP_FUNCS)
-            ):
-                skips.append((node.lineno, qualname))
+            if check_signals:
+                if node.attr in _ABORT_SIGNALS or (
+                    is_asserts and node.attr in _ABORT_FUNCS
+                ):
+                    raw_aborts.append((node.lineno, qualname))
+                if not is_phy_compliance and (
+                    node.attr in _SKIP_SIGNALS
+                    or (is_asserts and node.attr in _SKIP_FUNCS)
+                ):
+                    skips.append((node.lineno, qualname))
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if in_setup_class and node.id in imported_aborts:
-                aborts.append((node.lineno, qualname))
-            if not is_phy_compliance and node.id in imported_skips:
-                skips.append((node.lineno, qualname))
+            if not node.id.startswith("test_"):
+                calls[qualname].add(node.id)
+            if check_signals:
+                if node.id in imported_aborts:
+                    raw_aborts.append((node.lineno, qualname))
+                if not is_phy_compliance and node.id in imported_skips:
+                    skips.append((node.lineno, qualname))
 
         for child in ast.iter_child_nodes(node):
-            walk(child, scope, in_setup_class)
+            walk(child, scope, check_signals=check_signals)
 
-    walk(tree, (), False)
-    return tuple(sorted(aborts)), tuple(sorted(skips))
+    walk(tree, ())
+    return defs, calls, tuple(raw_aborts), tuple(sorted(skips))
+
+
+def find_violations_in_sources(
+    sources: Mapping[str, str],
+) -> Mapping[str, tuple[Sequence[tuple[int, str]], Sequence[tuple[int, str]]]]:
+    """Returns per-file `(setup_class_aborts, runtime_skips)` across `sources`."""
+    scanned = {
+        filepath: _scan_file(filepath, source)
+        for filepath, source in sources.items()
+    }
+
+    public_defs_by_name: dict[
+        str, set[tuple[str, str]]
+    ] = collections.defaultdict(set)
+    reachable: set[tuple[str, str]] = set()
+    for filepath, (defs, _, _, _) in scanned.items():
+        for qualname in defs:
+            parts = qualname.split(".")
+            callable_name = (
+                parts[-2]
+                if parts[-1] == "__init__" and len(parts) >= 2
+                else parts[-1]
+            )
+            if not callable_name.startswith("_"):
+                public_defs_by_name[callable_name].add((filepath, qualname))
+            if parts[-1] == "setup_class":
+                reachable.add((filepath, qualname))
+
+    queue = collections.deque(reachable)
+    while queue:
+        filepath, qualname = queue.popleft()
+        defs, calls, _, _ = scanned[filepath]
+        cls_prefix = qualname.split(".", 1)[0] if "." in qualname else ""
+        for name in calls.get(qualname, ()):
+            local_candidates = (
+                f"{qualname}.{name}",
+                f"{cls_prefix}.{name}" if cls_prefix else name,
+                f"{name}.__init__",
+                name,
+            )
+            targets = {
+                (filepath, cand) for cand in local_candidates if cand in defs
+            }
+            if not name.startswith("_"):
+                targets |= public_defs_by_name.get(name, set())
+            for target in targets - reachable:
+                reachable.add(target)
+                queue.append(target)
+
+    return {
+        filepath: (
+            tuple(
+                sorted(
+                    (lineno, qualname)
+                    for lineno, qualname in raw_aborts
+                    if (filepath, qualname) in reachable
+                )
+            ),
+            skips,
+        )
+        for filepath, (_, _, raw_aborts, skips) in scanned.items()
+    }
+
+
+def find_violations(
+    filepath: str, source: str
+) -> tuple[Sequence[tuple[int, str]], Sequence[tuple[int, str]]]:
+    """Returns `(setup_class_aborts, runtime_skips)` as `(lineno, qualname)` pairs."""
+    return find_violations_in_sources({filepath: source})[filepath]
 
 
 def _load_manifest() -> tuple[pathlib.Path, Set[str]]:
@@ -161,13 +252,18 @@ def verify_no_banned_skips_or_aborts(
 ) -> None:
     """Verifies tracked Python files have no banned skips or setup_class aborts."""
     source_root, python_files = _load_manifest()
+    sources = {
+        rel_path: (source_root / rel_path).read_text(encoding="utf-8")
+        for rel_path in sorted(python_files)
+    }
+    violations_by_file = find_violations_in_sources(sources)
+
     abort_violations = []
     skip_violations = []
     seen_allowlisted_skips = set()
 
     for rel_path in sorted(python_files):
-        source = (source_root / rel_path).read_text(encoding="utf-8")
-        aborts, skips = find_violations(rel_path, source)
+        aborts, skips = violations_by_file[rel_path]
         for lineno, qualname in aborts:
             abort_violations.append(f"{rel_path}:{lineno} ({qualname})")
         for lineno, qualname in skips:
@@ -184,8 +280,8 @@ def verify_no_banned_skips_or_aborts(
         abort_violations,
         (),
         "Do not use TestAbortClass, TestAbortAll, or asserts.abort_* in "
-        "setup_class(); raise signals.TestError instead to ensure proper "
-        f"result reporting (b/543061752): {abort_violations}",
+        "setup_class() or helpers called from it; raise signals.TestError "
+        f"instead to ensure proper result reporting (b/543061752): {abort_violations}",
     )
     test_case.assertSequenceEqual(
         skip_violations,
