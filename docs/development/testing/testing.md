@@ -58,7 +58,7 @@ the `debuglog` virtual terminal.
 Many parts of the kernel have unit tests, which report success/failure
 automatically. These unit tests are built using the primitives provided by [the
 kernel unit-test library](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/lib/unittest/).
-You can find these statically by searching for `UNITTEST_START_TESTCASE`.
+You can find these statically by searching for `unittest::suite`.
 
 These tests can be run from the shell with `k ut`. `k ut all` will run all tests
 or you can use `k ut $TEST_NAME` to run a specific test.
