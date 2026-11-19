@@ -360,3 +360,31 @@ func TestDeviceResolveFastbootTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceAccessorsPreferConfig(t *testing.T) {
+	dev := &Device{genericFuchsiaTarget: &genericFuchsiaTarget{}}
+	dev.SetNodename("fuchsia-discovered")
+	dev.SetSerialNumber("SER-DISCOVERED")
+	if got := dev.Nodename(); got != "fuchsia-discovered" {
+		t.Errorf("Nodename() = %q, want %q", got, "fuchsia-discovered")
+	}
+	if got := dev.SerialNumber(); got != "SER-DISCOVERED" {
+		t.Errorf("SerialNumber() = %q, want %q", got, "SER-DISCOVERED")
+	}
+
+	configured := &Device{
+		genericFuchsiaTarget: &genericFuchsiaTarget{},
+		config: DeviceConfig{
+			SerialNumber: "SER-CONFIGURED",
+			Network:      NetworkProperties{Nodename: "fuchsia-configured"},
+		},
+	}
+	configured.SetNodename("fuchsia-discovered")
+	configured.SetSerialNumber("SER-DISCOVERED")
+	if got := configured.Nodename(); got != "fuchsia-configured" {
+		t.Errorf("Nodename() = %q, want %q", got, "fuchsia-configured")
+	}
+	if got := configured.SerialNumber(); got != "SER-CONFIGURED" {
+		t.Errorf("SerialNumber() = %q, want %q", got, "SER-CONFIGURED")
+	}
+}

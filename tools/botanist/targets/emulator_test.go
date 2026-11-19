@@ -71,17 +71,17 @@ func newTestEmulator(t *testing.T, emuType, ffxScript string) *Emulator {
 	tmpDir := t.TempDir()
 	ffxPath := filepath.Join(tmpDir, "ffx")
 	if err := os.WriteFile(ffxPath, []byte(ffxScript), 0o755); err != nil {
-		t.Fatalf("os.WriteFile(%q) failed: %v", ffxPath, err)
+		t.Fatalf("os.WriteFile(%q) failed: %s", ffxPath, err)
 	}
 	emu, err := NewEmulator(t.Context(), EmulatorConfig{
 		Path:   tmpDir,
 		Target: TargetX64,
 	}, Options{}, emuType)
 	if err != nil {
-		t.Fatalf("NewEmulator() failed: %v", err)
+		t.Fatalf("NewEmulator() failed: %s", err)
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, emu.binary), []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
-		t.Fatalf("os.WriteFile(emu binary) failed: %v", err)
+		t.Fatalf("os.WriteFile(emu binary) failed: %s", err)
 	}
 	sshKeys := ffxutil.SSHInfo{
 		SshPriv: filepath.Join(tmpDir, "privKey"),
@@ -89,7 +89,7 @@ func newTestEmulator(t *testing.T, emuType, ffxScript string) *Emulator {
 	}
 	ffx, err := ffxutil.NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, DefaultEmulatorNodename, &sshKeys, filepath.Join(tmpDir, "out"), ffxutil.UseFFXLegacy)
 	if err != nil {
-		t.Fatalf("NewFFXInstance() failed: %v", err)
+		t.Fatalf("NewFFXInstance() failed: %s", err)
 	}
 	emu.SetFFX(&FFXInstance{FFXInstance: ffx}, nil)
 	return emu
@@ -240,7 +240,7 @@ func TestEmulatorStartClearsSerialNumber(t *testing.T) {
 	emu.SetSerialNumber("EM-CAFEBABE")
 
 	if err := emu.Start(t.Context(), []string{"-dry-run"}, "pb_path", false); err != nil {
-		t.Fatalf("emu.Start(-dry-run) failed: %v", err)
+		t.Fatalf("emu.Start(-dry-run) failed: %s", err)
 	}
 	if got := emu.SerialNumber(); got != "" {
 		t.Errorf("SerialNumber() after Start() = %q, want empty", got)

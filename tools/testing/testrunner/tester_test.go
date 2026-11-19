@@ -1497,7 +1497,7 @@ func newReconnectHarness(t *testing.T) (*ffxutil.FFXInstance, *reconnectTestTarg
 	}
 	realFFX, err := ffxutil.NewFFXInstance(t.Context(), ffxPath, tmpDir, nil, "", &sshKeys, filepath.Join(tmpDir, "out"), ffxutil.UseFFXStrict)
 	if err != nil {
-		t.Fatalf("NewFFXInstance failed: %v", err)
+		t.Fatalf("NewFFXInstance failed: %s", err)
 	}
 	realFFX.SetTarget("fe80::1%qemu")
 
@@ -1609,14 +1609,14 @@ func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
 			}
 
 			if err := tester.Reconnect(t.Context()); err != nil {
-				t.Fatalf("Reconnect() unexpected error: %v", err)
+				t.Fatalf("Reconnect() unexpected error: %s", err)
 			}
 			if got := target.GetFFX().GetTarget(); got != tc.wantTarget {
 				t.Errorf("Reconnect() target.GetFFX().GetTarget() = %q, want %q", got, tc.wantTarget)
 			}
 			got, err := realFFX.LoadRegisteredTargets()
 			if err != nil {
-				t.Fatalf("LoadRegisteredTargets() failed: %v", err)
+				t.Fatalf("LoadRegisteredTargets() failed: %s", err)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LoadRegisteredTargets() mismatch (-want +got):\n%s", diff)

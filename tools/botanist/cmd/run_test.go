@@ -1339,7 +1339,7 @@ exit 1
 		addr := net.IPAddr{IP: net.ParseIP(tc.ip)}
 		forceUSB, cleanup, err := cmd.configureAndRegisterTarget(t.Context(), target, addr, experiments)
 		if err != nil {
-			t.Fatalf("configureAndRegisterTarget(%s) failed: %v", tc.ip, err)
+			t.Fatalf("configureAndRegisterTarget(%s) failed: %s", tc.ip, err)
 		}
 		t.Cleanup(cleanup)
 		if forceUSB {
