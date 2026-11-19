@@ -22,6 +22,7 @@ test_suite(
 rustc_library(
     name = "paver-core",
     srcs = [
+        "src/abr.rs",
         "src/block.rs",
         "src/boot_manager.rs",
         "src/data_sink.rs",
@@ -57,6 +58,7 @@ rustc_library(
         "//src/lib/mapped-vmo",
         "//src/storage/lib/block_client/rust:block-client",
         "//src/storage/lib/storage_device",
+        "//third_party/android/platform/bootable/libbootloader:libabr",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
