@@ -78,7 +78,7 @@
 //!    `allocator` records of the child stores' layer files themselves; if extreme layer file
 //!    fragmentation ever exceeded this share, `R_total` is unaffected and `root_store` would simply
 //!    major-compact slightly earlier), unflushed system journal usage (`4 * J_sys`), and
-//!    `journal::RESERVED_SPACE`.
+//!    `journal::reserved_space`.
 //! 2. **Per-Child-Store Requirement (`req_S`)**: For each child volume `S`, covers that volume's
 //!    borrowing headroom (`3/8 * L_S`) and its unflushed journal mutations (`4 * J_S`).
 //! 3. **Total Required Reservation (`R_total`)**: `req_sys + sum(req_S)`.
@@ -111,14 +111,14 @@
 //!   and the store can be compacted (`needs_flush(S)` or `layers.len() > 1`). `root_store` forces
 //!   a major compaction when system borrowed space (`(R_total - M_total).saturating_sub(sum(B_S))`)
 //!   exceeds half of the system's non-scratch layer and journal headroom
-//!   (`0.5 * (L_alloc + L_root) + 1/8 * sum(L_child) + RESERVED_SPACE`). Because a full compaction
-//!   of `S` unconditionally resets `store_borrowed[S] = 0` and drops `Checkpoints::Old` even when
-//!   `M_total < R_total`, a single subsequent transaction on `S` will not trigger another major
-//!   compaction.
+//!   (`0.5 * (L_alloc + L_root) + 1/8 * sum(L_child) + journal::reserved_space(reclaim_size)`).
+//!   Because a full compaction of `S` unconditionally resets `store_borrowed[S] = 0` and drops
+//!   `Checkpoints::Old` even when `M_total < R_total`, a single subsequent transaction on `S` will
+//!   not trigger another major compaction.
 //!
 //! ## Journal Replay and Software Upgrades
 //!
-//! The target reservation formulas (such as `journal::RESERVED_SPACE` or the layer/journal
+//! The target reservation formulas (such as `journal::reserved_space` or the layer/journal
 //! multipliers) can change between software versions, and during journal replay the full set of
 //! child volumes and their layer sizes are not yet known. If the super-block only recorded global
 //! borrowed space `B` and computed the mount-time reservation as `R_total - B`, any software update
@@ -343,8 +343,8 @@ struct Inner {
     // The maximum transaction size that has been encountered so far.
     max_transaction_size: (u64, UintProperty),
 
-    // Extra temporary space that might be tied up in the journal that hasn't yet been deallocated.
-    reserved_space: u64,
+    // See the comment for reclaim_size in JournalOptions.
+    journal_reclaim_size: u64,
 }
 
 impl Inner {
@@ -408,7 +408,7 @@ impl Inner {
 
     // Returns the system bucket's non-scratch borrowing headroom.
     fn system_headroom(&self) -> u64 {
-        let mut headroom = self.reserved_space;
+        let mut headroom = journal::reserved_space(self.journal_reclaim_size);
         for (&object_id, &layer_size) in &self.layer_sizes {
             if self.is_child_store(object_id) {
                 headroom += Self::child_headroom_system_share(layer_size);
@@ -638,7 +638,10 @@ impl Inner {
 }
 
 impl ObjectManager {
-    pub fn new(on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>) -> ObjectManager {
+    pub fn new(
+        on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
+        journal_reclaim_size: u64,
+    ) -> ObjectManager {
         ObjectManager {
             inner: RwLock::new(Inner {
                 stores: HashMap::default(),
@@ -652,7 +655,7 @@ impl ObjectManager {
                 last_end_offset: 0,
                 replay_metadata_reservation: ReplayMetadataReservation::Reserved(u64::MAX),
                 max_transaction_size: (0, metrics::detail().create_uint("max_transaction_size", 0)),
-                reserved_space: journal::RESERVED_SPACE,
+                journal_reclaim_size,
             }),
             metadata_reservation: OnceLock::new(),
             volume_directory: OnceLock::new(),
@@ -1370,8 +1373,8 @@ impl ObjectManager {
             .unwrap_or(0)
     }
 
-    pub fn set_reserved_space(&self, amount: u64) {
-        self.inner.write().reserved_space = amount;
+    pub fn journal_reclaim_size(&self) -> u64 {
+        self.inner.read().journal_reclaim_size
     }
 
     pub fn last_end_offset(&self) -> u64 {
@@ -1695,7 +1698,7 @@ mod tests {
                 );
             }
 
-            let reclaim_size = if rng.random_bool(0.5) { 32768 } else { 65536 };
+            let reclaim_size = if rng.random_bool(0.5) { 16384 } else { 32768 };
             let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
             let mut fs = FxFilesystemBuilder::new()
                 .journal_options(JournalOptions { reclaim_size, ..Default::default() })
@@ -1728,8 +1731,9 @@ mod tests {
                     let root_dir_id = store.root_directory_object_id();
 
                     // Pre-populate `vol_0` (encrypted) and `vol_2` (unencrypted) with > 512 KiB
-                    // (`DEFAULT_RECLAIM_SIZE`) of base-layer metadata so minor compactions keep
-                    // their base layer instead of collapsing into full compactions.
+                    // (`tree::MINOR_COMPACTION_MERGE_THRESHOLD`) of base-layer metadata so minor
+                    // compactions keep their base layer instead of collapsing into full
+                    // compactions.
                     let base_count = if i == 0 || i == 2 { 1400 } else { 0 };
                     for batch in 0..(base_count / 50) {
                         let mut txn = store

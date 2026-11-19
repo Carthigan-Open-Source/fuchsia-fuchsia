@@ -856,7 +856,7 @@ mod tests {
     // the check space callback), rather than borrowing unbounded metadata space.
     #[fuchsia::test]
     async fn test_graveyard_borrowed_metadata_space_fails_compaction() {
-        let reclaim_size = 65536;
+        let reclaim_size = 32768;
         // 200,000 blocks of 512 bytes = 100 MiB device.
         let device = DeviceHolder::new(FakeDevice::new(200000, TEST_DEVICE_BLOCK_SIZE));
         let (mut hooks, fs_hooks) = Hooks::new();

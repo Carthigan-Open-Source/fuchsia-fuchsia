@@ -3783,7 +3783,7 @@ mod tests {
     #[fuchsia::test(threads = 10)]
     async fn test_volume_installation() {
         let fixture = TestFixture::open(
-            DeviceHolder::new(FakeDevice::new(1024, 4096)),
+            DeviceHolder::new(FakeDevice::new(2048, 4096)),
             TestFixtureOptions { format: true, encrypted: false, ..Default::default() },
         )
         .await;

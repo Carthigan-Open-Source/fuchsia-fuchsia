@@ -4989,10 +4989,14 @@ mod tests {
     #[fuchsia::test]
     async fn test_max_transaction_size_fragmented_cow_overwrite() {
         let fixture = TestFixture::open(
-            DeviceHolder::new(FakeDevice::new(32768, 512)),
+            DeviceHolder::new(FakeDevice::new(49152, 512)),
             TestFixtureOptions::default(),
         )
         .await;
+        // Pause background compactions during setup so neither premature device flushes nor
+        // `force_compact` zeroing the contiguous initial journal chunk release multi-block
+        // extents back into the allocator before step 4.
+        fixture.fs().journal().pause_compactions().await;
         let root = fixture.root();
         let page_size = page_size().get();
         let pages_per_batch = FLUSH_BATCH_SIZE / page_size;
@@ -5013,16 +5017,18 @@ mod tests {
             target.sync().await.unwrap().expect("sync failed");
         }
 
-        // 2. Write 5 MiB to `donor`, then overwrite every other page. This frees 640 scattered
-        //    4 KiB blocks. They cannot be reused until the next device flush, so for now the
-        //    allocator only has the contiguous free space at the end of the disk.
+        // 2. Write 8 MiB to `donor`, then overwrite every other page. This frees 1024 scattered
+        //    4 KiB blocks (more than `metadata_reservation` plus the 1 MiB left for step 4, so
+        //    step 3 must exhaust all contiguous tail space). They cannot be reused until the next
+        //    device flush, so for now the allocator only has the contiguous free space at the end
+        //    of the disk.
         let (donor, _) = open_rw_file_and_id(&root, "donor").await;
         let donor_stream = donor.describe().await.unwrap().stream.unwrap();
-        for i in 0..10 {
+        for i in 0..16 {
             write_stream_at_offsets(&donor_stream, [i * FLUSH_BATCH_SIZE], &batch_buf).await;
             donor.sync().await.unwrap().expect("sync failed");
         }
-        for batch in 0..5 {
+        for batch in 0..8 {
             let offsets =
                 (0..pages_per_batch).map(|i| (batch * pages_per_batch + i) * 2 * page_size);
             write_stream_at_offsets(&donor_stream, offsets, &[0xbb]).await;

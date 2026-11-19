@@ -2802,14 +2802,12 @@ mod tests {
 
         // Expected extents:
         let expected = vec![
-            0..4096,        // Superblock A (4k)
-            4096..139264,   // root_store layer files, StoreInfo.. (33x4k blocks)
-            139264..204800, // Superblock A extension (64k)
-            204800..335872, // Initial Journal (128k)
-            335872..401408, // Superblock B extension (64k)
+            0..135168,      // Superblock A (4k) + Superblock A & B extensions (64k each)
+            135168..401408, // Initial Journal (128k), StoreInfo (4k), and Journal extension (128k)
             524288..528384, // Superblock B (4k)
         ];
         assert_eq!(device_ranges, expected);
+        let first_new = device_ranges.len();
         device_ranges.push(
             allocator
                 .allocate(&mut transaction, STORE_OBJECT_ID, fs.block_size().get())
@@ -2837,9 +2835,9 @@ mod tests {
                 .await
                 .expect("allocate failed"),
         );
-        assert_eq!(device_ranges[7].length().expect("Invalid range"), fs.block_size());
-        assert_eq!(overlap(&device_ranges[5], &device_ranges[7]), 0);
-        assert_eq!(overlap(&device_ranges[6], &device_ranges[7]), 0);
+        assert_eq!(device_ranges[first_new + 2].length().expect("Invalid range"), fs.block_size());
+        assert_eq!(overlap(&device_ranges[first_new], &device_ranges[first_new + 2]), 0);
+        assert_eq!(overlap(&device_ranges[first_new + 1], &device_ranges[first_new + 2]), 0);
         transaction.commit().await.expect("commit failed");
 
         check_allocations(&allocator, &device_ranges).await;

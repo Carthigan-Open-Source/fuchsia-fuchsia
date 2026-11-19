@@ -1083,8 +1083,8 @@ mod tests {
     async fn test_install_volume_large_layer_and_compaction() {
         use crate::object_store::journal::JournalOptions;
 
-        // Create an image with 15,000 files so its object tree layer exceeds the 1 MiB initial
-        // metadata reservation size (RESERVED_SPACE).
+        // Create an image with 15,000 files so its object tree layer exceeds the initial metadata
+        // reservation size (`journal::reserved_space`).
         let image = {
             let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
             let fs = FxFilesystem::new_empty(device).await.unwrap();
@@ -1141,8 +1141,9 @@ mod tests {
             }
         }
 
-        // Installing a volume whose layer exceeds RESERVED_SPACE should allocate from general free
-        // space and properly fund the store reservation instead of exhausting metadata_reservation.
+        // Installing a volume whose layer exceeds `journal::reserved_space` should allocate from
+        // general free space and properly fund the store reservation instead of exhausting
+        // metadata_reservation.
         ObjectStore::install_volume(&root, SRC_NAME, INSTALL_FILE, DST_NAME).await.unwrap();
 
         // Trigger a compaction and verify `other` flushes cleanly without running out of metadata

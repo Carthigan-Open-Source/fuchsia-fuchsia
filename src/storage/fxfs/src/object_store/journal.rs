@@ -25,7 +25,8 @@ mod writer;
 use crate::checksum::{Checksum, Checksums};
 use crate::errors::FxfsError;
 use crate::filesystem::{
-    ApplyContext, ApplyMode, FlushReason, ForceMajor, FxFilesystem, SyncOptions,
+    ApplyContext, ApplyMode, FlushReason, ForceMajor, FxFilesystem, MAX_IN_FLIGHT_TRANSACTIONS,
+    SyncOptions,
 };
 use crate::hooks::HooksHandle;
 use crate::log::*;
@@ -39,7 +40,8 @@ use crate::object_store::journal::bootstrap_handle::BootstrapObjectHandle;
 use crate::object_store::journal::checksum_list::ChecksumList;
 use crate::object_store::journal::reader::{JournalReader, ReadResult};
 use crate::object_store::journal::super_block::{
-    SuperBlockHeader, SuperBlockInstance, SuperBlockManager,
+    MIN_SUPER_BLOCK_SIZE, SUPER_BLOCK_CHUNK_SIZE, SuperBlockHeader, SuperBlockInstance,
+    SuperBlockManager,
 };
 use crate::object_store::journal::writer::JournalWriter;
 use crate::object_store::object_manager::ObjectManager;
@@ -85,12 +87,66 @@ pub const BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
 const CHUNK_SIZE: u64 = 131_072;
 const_assert!(CHUNK_SIZE > TRANSACTION_MAX_JOURNAL_USAGE);
 
-// See the comment for the `reclaim_size` member of Inner.
-pub const DEFAULT_RECLAIM_SIZE: u64 = 524_288;
+// Minimum allowed `reclaim_size`. Compaction itself leaves one `root_store` flush, up to a
+// block of `pad_to_block` padding, and a superblock `finalize` truncation past the new
+// superblock's `journal_checkpoint` (> `BLOCK_SIZE`), so `reclaim_size` must be at least
+// `2 * BLOCK_SIZE` to avoid immediately re-triggering compaction while idle.
+pub const MIN_RECLAIM_SIZE: u64 = 2 * BLOCK_SIZE.get();
 
-// Temporary space that should be reserved for the journal.  For example: space that is currently
-// used in the journal file but cannot be deallocated yet because we are flushing.
-pub const RESERVED_SPACE: u64 = 1_048_576;
+// See the comment for `reclaim_size` in `JournalOptions`.
+pub const DEFAULT_RECLAIM_SIZE: u64 = 262_144;
+
+// Fixed system journal overhead across two compaction windows for operations that write to the
+// journal without calling `check_journal_space()` (`pad_to_block`, `Journal::pre_commit`
+// chunk/zero/reset records, `Allocator::flush`, `root_store` flush, superblock `finalize`, and
+// the sub-block prefix before the zeroed journal offset). Layer-size-proportional checksum
+// records written by `DirectWriter` during large tree compactions are covered by
+// `ObjectManager`'s per-tree system headroom.
+const COMPACTION_JOURNAL_OVERHEAD: u64 = 65_536;
+
+// Temporary space that should be reserved for the journal:
+//  - `4 * reclaim_size`: `check_journal_space()` allows transactions to advance up to
+//    `2 * reclaim_size` ahead of the super-block's journal checkpoint. One compaction can thus
+//    leave up to `2 * reclaim_size` in the previous window (which cannot be zeroed until a
+//    subsequent compaction and device flush), while a second window grows another
+//    `2 * reclaim_size` before reclamation catches up.
+//  - `2 * MAX_IN_FLIGHT_TRANSACTIONS * TRANSACTION_MAX_JOURNAL_USAGE`: up to
+//    `MAX_IN_FLIGHT_TRANSACTIONS` concurrent transactions may pass `check_journal_space()` just
+//    below `2 * reclaim_size` and overshoot that threshold across each of the two windows.
+//  - `CHUNK_SIZE`: the journal is preallocated in `CHUNK_SIZE` increments whenever less than
+//    `CHUNK_SIZE` of preallocated space remains; since the initial `CHUNK_SIZE` chunk is
+//    preallocated outside `metadata_reservation` at format/image-build time, net borrowed
+//    lookahead is `1 * CHUNK_SIZE`.
+//  - `COMPACTION_JOURNAL_OVERHEAD`: internal `skip_journal_checks` and block-padding journal
+//    writes across the two compaction windows.
+//  - `2 * per_super_block_growth + SUPER_BLOCK_CHUNK_SIZE`: both superblocks' initial
+//    `MIN_SUPER_BLOCK_SIZE + SUPER_BLOCK_CHUNK_SIZE` allocation is made outside
+//    `metadata_reservation` at format/image-build time. Since `root_parent_store` is not tracked
+//    in `ObjectManager::layer_sizes`, each `SuperBlockInstance` needs headroom for its serialized
+//    `root_parent_store` extent records beyond `MIN_SUPER_BLOCK_SIZE` (retained until the next
+//    compaction truncates to `data_len + SUPER_BLOCK_CHUNK_SIZE`), plus one
+//    `SUPER_BLOCK_CHUNK_SIZE` for the active superblock's preallocation lookahead before
+//    `SuperBlockWriter::finalize` truncates back. Under worst-case 4 KiB journal fragmentation,
+//    each 4 KiB journal block adds one `SuperBlockRecord::ObjectItem` (~36 bytes, bounded by
+//    < 64 bytes = 1/64 of total journal size, i.e., `journal_bytes + CHUNK_SIZE`), plus up to
+//    `BLOCK_SIZE` for other `root_parent_store` items and end padding, rounded up to a block.
+pub const fn reserved_space(reclaim_size: u64) -> u64 {
+    let journal_bytes = reclaim_size
+        .saturating_mul(4)
+        .saturating_add(2 * MAX_IN_FLIGHT_TRANSACTIONS * TRANSACTION_MAX_JOURNAL_USAGE)
+        .saturating_add(CHUNK_SIZE)
+        .saturating_add(COMPACTION_JOURNAL_OVERHEAD);
+    let total_journal_bytes = journal_bytes.saturating_add(CHUNK_SIZE);
+    let per_super_block_growth = BLOCK_SIZE.get().saturating_add(
+        total_journal_bytes
+            .div_ceil(64)
+            .div_ceil(BLOCK_SIZE.get())
+            .saturating_mul(BLOCK_SIZE.get()),
+    );
+    journal_bytes
+        .saturating_add(per_super_block_growth.saturating_mul(2))
+        .saturating_add(SUPER_BLOCK_CHUNK_SIZE)
+}
 
 // Whenever the journal is replayed (i.e. the system is unmounted and remounted), we reset the
 // journal stream, at which point any half-complete transactions are discarded.  We indicate a
@@ -362,11 +418,6 @@ struct Inner {
     // we ignore those mutations and continue with new good mutations.
     discard_offset: Option<u64>,
 
-    // In the steady state, the journal should fluctuate between being approximately half of this
-    // number and this number.  New super-blocks will be written every time about half of this
-    // amount is written to the journal.
-    reclaim_size: u64,
-
     image_builder_mode: Option<SuperBlockInstance>,
 
     // If true and `needs_barrier`, issue a pre-barrier on the first device write of each journal
@@ -403,9 +454,9 @@ impl Inner {
 }
 
 pub struct JournalOptions {
-    /// In the steady state, the journal should fluctuate between being approximately half of this
-    /// number and this number.  New super-blocks will be written every time about half of this
-    /// amount is written to the journal.
+    /// In the steady state, the journal should fluctuate between being approximately this number
+    /// and twice this number.  New super-blocks will be written every time about this amount is
+    /// written to the journal.
     pub reclaim_size: u64,
 
     // If true, issue a pre-barrier on the first device write of each journal write (which happens
@@ -517,6 +568,12 @@ impl Journal {
         options: JournalOptions,
         hooks: Arc<HooksHandle>,
     ) -> Journal {
+        assert!(
+            options.reclaim_size >= MIN_RECLAIM_SIZE,
+            "Journal reclaim_size ({}) must be at least {}",
+            options.reclaim_size,
+            MIN_RECLAIM_SIZE,
+        );
         let starting_checksum = rand::random_range(1..u64::MAX);
         Journal {
             objects: objects,
@@ -540,7 +597,6 @@ impl Journal {
                 flushed_offset: 0,
                 valid_to: 0,
                 discard_offset: None,
-                reclaim_size: options.reclaim_size,
                 image_builder_mode: None,
                 barriers_enabled: options.barriers_enabled,
                 needs_barrier: false,
@@ -1447,6 +1503,17 @@ impl Journal {
         .await
         .context("create journal")?;
         if self.inner.lock().image_builder_mode.is_none() {
+            for super_block in [&super_block_a_handle, &super_block_b_handle] {
+                let mut file_range =
+                    MIN_SUPER_BLOCK_SIZE..MIN_SUPER_BLOCK_SIZE + SUPER_BLOCK_CHUNK_SIZE;
+                super_block
+                    .preallocate_range(&mut transaction, &mut file_range)
+                    .await
+                    .context("preallocate super block")?;
+                if file_range.start < file_range.end {
+                    bail!("preallocate_range returned too little space");
+                }
+            }
             let mut file_range = 0..self.chunk_size();
             journal_handle
                 .preallocate_range(&mut transaction, &mut file_range)
@@ -1487,14 +1554,46 @@ impl Journal {
     /// all in-memory object store mutations to layer files, funding the metadata reservation for
     /// those layers, and writing the super-block.
     pub async fn finalize_image_builder(&self) -> Result<(), Error> {
+        let root_store = self.objects.root_store();
+        let super_block_a = ObjectStore::open_object(
+            &root_store,
+            SuperBlockInstance::A.object_id(),
+            HandleOptions { skip_journal_checks: true, ..Default::default() },
+            None,
+        )
+        .await
+        .context("open super block A")?;
+        let super_block_b = ObjectStore::open_object(
+            &root_store,
+            SuperBlockInstance::B.object_id(),
+            HandleOptions { skip_journal_checks: true, ..Default::default() },
+            None,
+        )
+        .await
+        .context("open super block B")?;
         let handle = self.handle.get().unwrap();
         let mut transaction = handle
             .store()
             .new_transaction(
-                lock_keys![LockKey::object(handle.store().store_object_id(), handle.object_id())],
+                lock_keys![
+                    LockKey::object(root_store.store_object_id(), super_block_a.object_id()),
+                    LockKey::object(root_store.store_object_id(), super_block_b.object_id()),
+                    LockKey::object(handle.store().store_object_id(), handle.object_id()),
+                ],
                 Options { skip_journal_checks: true, ..Default::default() },
             )
             .await?;
+        for super_block in [&super_block_a, &super_block_b] {
+            let mut file_range =
+                MIN_SUPER_BLOCK_SIZE..MIN_SUPER_BLOCK_SIZE + SUPER_BLOCK_CHUNK_SIZE;
+            super_block
+                .preallocate_range(&mut transaction, &mut file_range)
+                .await
+                .context("preallocate super block")?;
+            if file_range.start < file_range.end {
+                bail!("preallocate_range returned too little space");
+            }
+        }
         let mut file_range = 0..self.chunk_size();
         handle
             .preallocate_range(&mut transaction, &mut file_range)
@@ -1883,7 +1982,7 @@ impl Journal {
                 }
                 if self.objects.last_end_offset()
                     - inner.super_block_header.journal_checkpoint.file_offset
-                    < inner.reclaim_size
+                    < self.objects.journal_reclaim_size().saturating_mul(2)
                 {
                     return Ok(());
                 }
@@ -2022,16 +2121,15 @@ impl Journal {
                     let journal_bytes = self.objects.last_end_offset()
                         - inner.super_block_header.journal_checkpoint.file_offset;
                     fxfs_trace::counter!("journal-bytes", 0, "total" => journal_bytes);
-                    // The / 2 is here because after compacting, we cannot reclaim the space until
-                    // the _next_ time we flush the device since the super-block is not guaranteed
-                    // to persist until then.
+                    // After compacting, we cannot reclaim the space until the _next_ time we flush
+                    // the device since the super-block is not guaranteed to persist until then.
                     if compact_fut.is_none()
                         && !inner.compaction_state.is_running()
                         && !inner.terminate
                         && !inner.disable_compactions
                         && !inner.compactions_paused
                         && inner.image_builder_mode.is_none()
-                        && journal_bytes > inner.reclaim_size / 2
+                        && journal_bytes > self.objects.journal_reclaim_size()
                     {
                         compact_fut = Some(Box::pin(self.compact()));
                         inner.compaction_state = CompactionState::Running;
@@ -2221,7 +2319,7 @@ impl Journal {
                                 inner.super_block_header.journal_checkpoint.file_offset,
                             ),
                             inner.flushed_offset,
-                            inner.reclaim_size,
+                            this.objects.journal_reclaim_size(),
                         )
                     };
                     let root = inspector.root();
@@ -2307,12 +2405,9 @@ mod yielder {
                 }
                 let outstanding = self.journal.objects.last_end_offset()
                     - inner.super_block_header.journal_checkpoint.file_offset;
-                let half_reclaim_size = inner.reclaim_size / 2;
-                if outstanding
-                    .checked_sub(half_reclaim_size)
-                    .is_some_and(|x| x >= half_reclaim_size / 2)
-                {
-                    // If we have got to the point where we have used up 3/4 of reclaim size in the
+                let reclaim_size = self.journal.objects.journal_reclaim_size();
+                if outstanding.checked_sub(reclaim_size).is_some_and(|x| x >= reclaim_size / 2) {
+                    // If we have got to the point where we have used up 1.5x of reclaim size in the
                     // journal, do not delay any further.  If we continue to yield we will get to
                     // the point where we block new transactions.
                     self.low_priority_task = None;
@@ -2824,7 +2919,7 @@ mod tests {
             let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystemBuilder::new()
                 .journal_options(super::JournalOptions {
-                    reclaim_size: 65536,
+                    reclaim_size: 32768,
                     ..Default::default()
                 })
                 .format(device)
@@ -2873,7 +2968,7 @@ mod tests {
             });
 
             // Trigger journal compaction.
-            // We can do this by writing more data until outstanding > reclaim_size / 2.
+            // We can do this by writing more data until outstanding > reclaim_size.
             {
                 let root_store = fs.root_store();
                 let root_directory =
@@ -2966,7 +3061,7 @@ mod tests {
             let device = DeviceHolder::new(FakeDevice::new(216384, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystemBuilder::new()
                 .journal_options(super::JournalOptions {
-                    reclaim_size: 65536,
+                    reclaim_size: 32768,
                     ..Default::default()
                 })
                 .format(device)
@@ -3084,7 +3179,7 @@ mod tests {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
 
-            let reclaim_size = 65536;
+            let reclaim_size = 32768;
             let device = DeviceHolder::new(FakeDevice::new(216384, TEST_DEVICE_BLOCK_SIZE));
             let fs = FxFilesystemBuilder::new()
                 .journal_options(super::JournalOptions { reclaim_size, ..Default::default() })
@@ -3133,7 +3228,7 @@ mod tests {
                 }
             });
 
-            // Trigger journal compaction, but this time we fill it up to 3/4 full.
+            // Trigger journal compaction, but this time we fill it up to 1.5x reclaim_size.
             {
                 let root_store = fs.root_store();
                 let root_directory =
@@ -3164,10 +3259,10 @@ mod tests {
                         fs.journal().objects.last_end_offset()
                             - inner.super_block_header.journal_checkpoint.file_offset
                     };
-                    if outstanding >= reclaim_size * 7 / 8 {
+                    if outstanding >= reclaim_size * 7 / 4 {
                         break;
                     }
-                    // We don't advance time here to try and reach 3/4 before compaction can yield.
+                    // We don't advance time here to try and reach 1.5x before compaction can yield.
                     i += 1;
                 }
             }
@@ -3532,14 +3627,13 @@ mod tests {
         // increases expected reservation): actual metadata_reservation must remain unchanged rather
         // than reserving more from the allocator at mount time, and fsck must succeed.
         {
-            let extra = 65536;
+            let extra_reclaim = 65536;
+            let extra = super::reserved_space(super::DEFAULT_RECLAIM_SIZE + extra_reclaim)
+                - super::reserved_space(super::DEFAULT_RECLAIM_SIZE);
             let fs2 = FxFilesystemBuilder::new()
-                .on_new_store(move |store| {
-                    store
-                        .filesystem()
-                        .ensure_local()
-                        .object_manager()
-                        .set_reserved_space(super::RESERVED_SPACE + extra);
+                .journal_options(super::JournalOptions {
+                    reclaim_size: super::DEFAULT_RECLAIM_SIZE + extra_reclaim,
+                    ..Default::default()
                 })
                 .open(snapshot2)
                 .await
@@ -3555,8 +3649,9 @@ mod tests {
         // metadata_reservation is capped at `required_reservation()`.
         {
             let fs2 = FxFilesystemBuilder::new()
-                .on_new_store(move |store| {
-                    store.filesystem().ensure_local().object_manager().set_reserved_space(0);
+                .journal_options(super::JournalOptions {
+                    reclaim_size: super::DEFAULT_RECLAIM_SIZE / 4,
+                    ..Default::default()
                 })
                 .open(snapshot3)
                 .await
@@ -3781,8 +3876,9 @@ mod tests {
         let store_id = store.store_object_id();
         let dir_id = store.root_directory_object_id();
 
-        // Populate `store` with > 512 KiB (`DEFAULT_RECLAIM_SIZE`) of inline extended attributes
-        // so minor compactions keep their base layer.
+        // Populate `store` with > 512 KiB
+        // (`crate::object_store::tree::MINOR_COMPACTION_MERGE_THRESHOLD`) of inline extended
+        // attributes so minor compactions keep their base layer.
         for batch in 0..28 {
             let mut transaction = store
                 .new_transaction(lock_keys![LockKey::object(store_id, dir_id)], Options::default())
@@ -5033,7 +5129,7 @@ mod tests {
         // synchronous test hook or `writer_mutex` never stalls the executor.
         let _executor_tasks = crate::testing::force_executor_threads_to_run(4).await;
 
-        let reclaim_size = 65_536;
+        let reclaim_size = 32_768;
         let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
         let (mut hooks, fs_hooks) = Hooks::new();
         let fs = FxFilesystemBuilder::new()
@@ -5141,7 +5237,7 @@ mod tests {
 
         // Phase 2: resume automatic `reclaim_size` compactions and exercise unhooked multi-threaded
         // contention across exposed `set_extended_attribute`, `fs.sync`, and background compaction.
-        // Writing > `reclaim_size` bytes across the two tasks guarantees `check_journal_space`
+        // Writing > `2 * reclaim_size` bytes across the two tasks guarantees `check_journal_space`
         // requires at least one automatic background compaction to complete before they finish.
         fs.journal().resume_compactions();
         let generation_before = fs.journal().super_block_header().generation;
@@ -5195,9 +5291,356 @@ mod tests {
         // Verify persisted super-block reservation state matches live state across replay.
         let device = fs.take_device().await;
         device.reopen(false);
-        let fs = FxFilesystem::open(device).await.expect("open failed");
+        let fs = FxFilesystemBuilder::new()
+            .journal_options(JournalOptions { reclaim_size, ..Default::default() })
+            .open(device)
+            .await
+            .expect("open failed");
         assert_eq!(fs.object_manager().metadata_reservation().amount(), expected_reservation);
         assert_eq!(fs.object_manager().borrowed_metadata_space(), expected_borrowed);
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_journal_reserved_space_validation() {
+        assert_eq!(super::reserved_space(super::DEFAULT_RECLAIM_SIZE), 1_564_672);
+        assert_eq!(super::reserved_space(u64::MAX), u64::MAX);
+
+        for bad_reclaim_size in [0, super::MIN_RECLAIM_SIZE - 1] {
+            let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+            let err = FxFilesystemBuilder::new()
+                .journal_options(super::JournalOptions {
+                    reclaim_size: bad_reclaim_size,
+                    ..Default::default()
+                })
+                .format(device)
+                .await
+                .err()
+                .expect("format with small reclaim_size should fail");
+            assert!(FxfsError::InvalidArgs.matches(&err), "unexpected error: {err:?}");
+        }
+
+        // Physical device block sizes exceeding `journal::BLOCK_SIZE` (4 KiB) must be rejected.
+        let oversize_block_device =
+            DeviceHolder::new(FakeDevice::new(1024, (super::BLOCK_SIZE.get() * 2) as u32));
+        let err = FxFilesystemBuilder::new()
+            .format(oversize_block_device)
+            .await
+            .err()
+            .expect("format with >4KiB device block size should fail");
+        assert!(FxfsError::NotSupported.matches(&err), "unexpected error: {err:?}");
+
+        // `MIN_RECLAIM_SIZE` succeeds, both superblocks have their lookahead chunk preallocated
+        // outside `metadata_reservation`, and initial `create_child_dir("volumes")` borrows at
+        // most one `CHUNK_SIZE` lookahead plus one journal block of sub-block padding.
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystemBuilder::new()
+            .journal_options(super::JournalOptions {
+                reclaim_size: super::MIN_RECLAIM_SIZE,
+                ..Default::default()
+            })
+            .format(device)
+            .await
+            .expect("format at MIN_RECLAIM_SIZE failed");
+        assert!(
+            fs.object_manager().borrowed_metadata_space()
+                <= super::CHUNK_SIZE
+                    + crate::object_store::object_manager::reserved_space_from_journal_usage(
+                        super::BLOCK_SIZE.get(),
+                    ),
+            "unexpectedly large borrowed_metadata_space: {}",
+            fs.object_manager().borrowed_metadata_space(),
+        );
+        for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+            let sb = ObjectStore::open_object(
+                &fs.root_store(),
+                instance.object_id(),
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("open superblock failed");
+            assert_eq!(sb.get_size(), super::MIN_SUPER_BLOCK_SIZE + super::SUPER_BLOCK_CHUNK_SIZE);
+        }
+        // Exercise multiple journal transactions and a remount at `MIN_RECLAIM_SIZE`.
+        for _ in 0..30 {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            ObjectStore::create_object(
+                &fs.root_store(),
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystemBuilder::new()
+            .journal_options(super::JournalOptions {
+                reclaim_size: super::MIN_RECLAIM_SIZE,
+                ..Default::default()
+            })
+            .open(device)
+            .await
+            .expect("open at MIN_RECLAIM_SIZE failed");
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_fragmented_journal_super_block_reservation() {
+        let block_size = super::BLOCK_SIZE.get();
+        let device = DeviceHolder::new(FakeDevice::new(4096, block_size as u32));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume("test", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+
+        // Pre-create 4 child files and populate the extended attributes using regular reservations
+        // so later `Borrowed` overwrites are space-neutral and reference valid objects for `fsck`.
+        let mut inflight_ids = Vec::new();
+        {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            for slot in 0..super::MAX_IN_FLIGHT_TRANSACTIONS {
+                let file = root_dir
+                    .create_child_file(&mut txn, &format!("inflight_{slot}"))
+                    .await
+                    .expect("create inflight file failed");
+                inflight_ids.push(file.object_id());
+            }
+            for i in 0..16 {
+                txn.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(
+                            root_dir.object_id(),
+                            format!("frag_attr_{i:02}").into_bytes(),
+                        ),
+                        ObjectValue::inline_extended_attribute(vec![0u8; 1024]),
+                    ),
+                );
+            }
+            txn.commit().await.expect("commit failed");
+        }
+        for &obj_id in &inflight_ids {
+            let mut txn = store
+                .new_transaction(lock_keys![LockKey::object(store_id, obj_id)], Options::default())
+                .await
+                .expect("new_transaction failed");
+            for i in 0..16 {
+                txn.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(
+                            obj_id,
+                            format!("frag_inflight_{i:02}").into_bytes(),
+                        ),
+                        ObjectValue::inline_extended_attribute(vec![0u8; 1024]),
+                    ),
+                );
+            }
+            txn.commit().await.expect("commit failed");
+        }
+
+        // Allocate `frag_file` and punch 1024 alternating 4 KiB holes so fragmented 4 KiB blocks
+        // exist across `[frag_file]` before consuming contiguous tail space with `plug_file`.
+        let frag_file = {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let file =
+                root_dir.create_child_file(&mut txn, "frag_file").await.expect("create failed");
+            txn.commit().await.expect("commit failed");
+            file
+        };
+        let frag_blocks = 2048u64;
+        let prealloc_chunk = 256 * block_size;
+        for chunk_start in (0..frag_blocks * block_size).step_by(prealloc_chunk as usize) {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, frag_file.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let mut range = chunk_start..chunk_start + prealloc_chunk;
+            frag_file.preallocate_range(&mut txn, &mut range).await.expect("preallocate failed");
+            txn.commit().await.expect("commit failed");
+        }
+        let hole_count = 1024u64;
+        for batch_start in (0..hole_count).step_by(64) {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, frag_file.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            for i in batch_start..std::cmp::min(batch_start + 64, hole_count) {
+                let offset = i * 2 * block_size;
+                frag_file.zero(&mut txn, offset..offset + block_size).await.expect("zero failed");
+            }
+            txn.commit().await.expect("commit failed");
+        }
+        drop(frag_file);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        // Allocate `plug_file` in 64 KiB chunks so `BestFit` consumes all contiguous free regions
+        // larger than 4 KiB first, leaving single-block 4 KiB holes for metadata allocations.
+        let free_user_bytes = fs.allocator().reserve_with(None, |limit| limit).amount();
+        let plug_bytes =
+            block_size * (free_user_bytes.saturating_sub(64 * block_size) / block_size);
+        let plug_file = {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let file =
+                root_dir.create_child_file(&mut txn, "plug_file").await.expect("create failed");
+            txn.commit().await.expect("commit failed");
+            file
+        };
+        let plug_chunk = 16 * block_size;
+        let mut allocated = 0u64;
+        while allocated < plug_bytes {
+            let next_end = std::cmp::min(allocated + plug_chunk, plug_bytes);
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, plug_file.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let mut range = allocated..next_end;
+            plug_file.preallocate_range(&mut txn, &mut range).await.expect("preallocate failed");
+            txn.commit().await.expect("commit failed");
+            allocated = next_end;
+        }
+        drop(plug_file);
+
+        fs.journal().force_compact().await.expect("force_compact failed");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+        fs.journal().force_compact().await.expect("force_compact failed");
+        assert!(
+            fs.object_manager().borrowed_metadata_space()
+                <= super::reserved_space(super::DEFAULT_RECLAIM_SIZE)
+        );
+
+        fs.journal().pause_compactions().await;
+        let reservation = fs.allocator().reserve_with(None, |limit| limit);
+
+        // Run three compaction windows with fragmented 4 KiB journal allocations and 4 concurrent
+        // in-flight `Borrowed` transactions per window so both superblocks grow beyond one block.
+        for window in 0..3u64 {
+            for step in 0..30u64 {
+                let mut txn = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                        Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                for i in 0..16 {
+                    txn.add(
+                        store_id,
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::extended_attribute(
+                                root_dir.object_id(),
+                                format!("frag_attr_{i:02}").into_bytes(),
+                            ),
+                            ObjectValue::inline_extended_attribute(vec![
+                                (window * 31 + step) as u8;
+                                1024
+                            ]),
+                        ),
+                    );
+                }
+                txn.commit().await.expect("commit failed");
+            }
+
+            let mut in_flight = Vec::new();
+            for &obj_id in &inflight_ids {
+                let mut txn = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, obj_id)],
+                        Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                for i in 0..16 {
+                    txn.add(
+                        store_id,
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::extended_attribute(
+                                obj_id,
+                                format!("frag_inflight_{i:02}").into_bytes(),
+                            ),
+                            ObjectValue::inline_extended_attribute(vec![
+                                (window * 31 + 30) as u8;
+                                1024
+                            ]),
+                        ),
+                    );
+                }
+                in_flight.push(txn);
+            }
+            for txn in in_flight {
+                txn.commit().await.expect("in-flight commit failed");
+            }
+
+            fs.journal().force_compact().await.expect("force_compact failed");
+        }
+
+        for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+            let sb = ObjectStore::open_object(
+                &fs.root_store(),
+                instance.object_id(),
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("open superblock failed");
+            assert!(
+                sb.get_size() > super::MIN_SUPER_BLOCK_SIZE + super::SUPER_BLOCK_CHUNK_SIZE,
+                "expected superblock {:?} to exceed 1 data block under fragmentation, got size {}",
+                instance,
+                sb.get_size()
+            );
+        }
+
+        drop(reservation);
+        fs.journal().resume_compactions();
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }

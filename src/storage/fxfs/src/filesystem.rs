@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::errors::FxfsError;
 use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
 use crate::hooks::HooksHandle;
 use crate::log::*;
@@ -23,7 +24,7 @@ use crate::object_store::{
 };
 use crate::range::RangeExt;
 use crate::serialized_types::{LATEST_VERSION, Version};
-use anyhow::{Context, Error, anyhow, bail};
+use anyhow::{Context, Error, anyhow, bail, ensure};
 use async_trait::async_trait;
 use fuchsia_async as fasync;
 use fuchsia_async::condition::Condition;
@@ -494,7 +495,30 @@ impl FxFilesystemBuilder {
             bail!("A filesystem using inline encryption requires barriers");
         }
 
-        let objects = Arc::new(ObjectManager::new(self.on_new_store));
+        ensure!(
+            self.journal_options.reclaim_size >= journal::MIN_RECLAIM_SIZE,
+            anyhow!(FxfsError::InvalidArgs).context(format!(
+                "Journal reclaim_size ({}) must be at least {}",
+                self.journal_options.reclaim_size,
+                journal::MIN_RECLAIM_SIZE,
+            ))
+        );
+
+        let device_block_size = BlockSize::new(device.block_size() as u64)
+            .expect("Device block size is not a power of 2");
+        // Journal and superblock I/O currently operate in fixed `journal::BLOCK_SIZE` (4 KiB)
+        // blocks.
+        ensure!(
+            device_block_size <= journal::BLOCK_SIZE,
+            anyhow!(FxfsError::NotSupported).context(format!(
+                "Device block size ({}) must not exceed journal block size ({})",
+                device_block_size.get(),
+                journal::BLOCK_SIZE.get(),
+            ))
+        );
+
+        let objects =
+            Arc::new(ObjectManager::new(self.on_new_store, self.journal_options.reclaim_size));
         let journal = Arc::new(Journal::new(
             objects.clone(),
             self.journal_options,
@@ -503,8 +527,6 @@ impl FxFilesystemBuilder {
 
         let image_builder_mode = self.options.image_builder_mode;
 
-        let device_block_size = BlockSize::new(device.block_size() as u64)
-            .expect("Device block size is not a power of 2");
         let block_size = std::cmp::max(device_block_size, MIN_BLOCK_SIZE);
         assert!(block_size <= MAX_BLOCK_SIZE, "Max supported block size is 64KiB");
 
@@ -1599,8 +1621,8 @@ mod tests {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
 
-        // Reopen the store, but set reclaim size to a very large value which will effectively
-        // stop the journal from flushing and allows us to track all the mutations to the store.
+        // Reopen the store, but stop compactions so the journal does not flush and we can track all
+        // the mutations to the store.
         fs.close().await.expect("close failed");
         let device = fs.take_device().await;
         device.reopen(false);
@@ -1620,8 +1642,7 @@ mod tests {
         let open_fs = |device,
                        object_mutations: Arc<Mutex<HashMap<_, _>>>,
                        allocator_mutations: Arc<Mutations<_, _>>| async {
-            FxFilesystemBuilder::new()
-                .journal_options(JournalOptions { reclaim_size: u64::MAX, ..Default::default() })
+            let fs = FxFilesystemBuilder::new()
                 .on_new_allocator(move |allocator| {
                     let allocator_mutations = allocator_mutations.clone();
                     allocator.tree().set_mutation_callback(Some(Box::new(move |op, item| {
@@ -1637,7 +1658,9 @@ mod tests {
                 })
                 .open(device)
                 .await
-                .expect("open failed")
+                .expect("open failed");
+            fs.journal().stop_compactions().await;
+            fs
         };
 
         let allocator_mutations = Arc::new(Mutations::new());
@@ -2531,8 +2554,8 @@ mod tests {
                     handle
                 };
 
-                // Populate enough metadata (> 1 MiB of layer file data) so that `vol`'s store
-                // reservation exceeds the initial `journal::RESERVED_SPACE`.
+                // Populate enough metadata so that `vol`'s store reservation exceeds the initial
+                // `journal::reserved_space`.
                 for batch in 0..64 {
                     let mut transaction = store
                         .new_transaction(
@@ -3152,7 +3175,7 @@ mod tests {
         if LATEST_VERSION == EARLIEST_SUPPORTED_VERSION {
             return;
         }
-        const RECLAIM_SIZE: u64 = 65536;
+        const RECLAIM_SIZE: u64 = 32768;
         let device_flush = PausePoint::default();
         let super_block_written = PausePoint::default();
         let mut device = FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE);
@@ -3195,13 +3218,13 @@ mod tests {
         });
         let (compaction_held, resume_compaction) = filler_flushed.arm();
 
-        // Write files to `filler` just until journal usage crosses `RECLAIM_SIZE / 2` (32 KiB), so
-        // background compaction starts with ~32 KiB of headroom below `RECLAIM_SIZE` (64 KiB).
+        // Write files to `filler` just until journal usage crosses `RECLAIM_SIZE` (32 KiB), so
+        // background compaction starts with ~32 KiB of headroom below `2 * RECLAIM_SIZE` (64 KiB).
         // `target` has no journal checkpoint, so compaction skips it and pauses after flushing
         // `filler`.
         let sb_offset = fs.super_block_header().journal_checkpoint.file_offset;
         let mut i = 0;
-        while fs.object_manager().last_end_offset() - sb_offset <= RECLAIM_SIZE / 2 {
+        while fs.object_manager().last_end_offset() - sb_offset <= RECLAIM_SIZE {
             create_file(&filler, &format!("file {i}")).await;
             i += 1;
         }

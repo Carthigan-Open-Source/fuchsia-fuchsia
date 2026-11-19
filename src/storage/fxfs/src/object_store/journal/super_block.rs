@@ -1112,7 +1112,7 @@ mod tests {
         device.reopen(false);
 
         let manager = SuperBlockManager::new();
-        let (mut header, _) =
+        let (mut header, root_parent) =
             manager.load((*device).clone(), BLOCK_SIZE).await.expect("load failed");
 
         {
@@ -1123,12 +1123,12 @@ mod tests {
             // Then the next write will be to A, and should be 0.
             header.generation = u64::MAX - 1;
             manager
-                .save(header.clone(), (*fs).clone(), fs.root_parent_store().tree().layer_set())
+                .save(header.clone(), (*fs).clone(), root_parent.tree().layer_set())
                 .await
                 .expect("save 1 failed");
             header.generation = u64::MAX;
             manager
-                .save(header, (*fs).clone(), fs.root_parent_store().tree().layer_set())
+                .save(header, (*fs).clone(), root_parent.tree().layer_set())
                 .await
                 .expect("save 2 failed");
             fs.close().await.expect("close failed");

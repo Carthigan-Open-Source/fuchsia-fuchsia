@@ -224,7 +224,7 @@ pub const MAX_STORE_INFO_SERIALIZED_SIZE: usize = 131072;
 // This needs to be large enough to accommodate the maximum amount of unflushed data (data that is
 // in the journal but hasn't yet been written to layer files) for a store.  We set a limit because
 // we want to limit the amount of memory use in the case the filesystem is corrupt or under attack.
-pub const MAX_ENCRYPTED_MUTATIONS_SIZE: usize = 8 * journal::DEFAULT_RECLAIM_SIZE as usize;
+pub const MAX_ENCRYPTED_MUTATIONS_SIZE: usize = 16 * journal::DEFAULT_RECLAIM_SIZE as usize;
 
 #[derive(Default)]
 pub struct HandleOptions {
@@ -4535,7 +4535,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_object_id_cipher_roll_checks_journal_space() {
-        let reclaim_size = 65536;
+        let reclaim_size = 32768;
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let (mut hooks, fs_hooks) = Hooks::new();
         let fs = FxFilesystemBuilder::new()
@@ -4605,8 +4605,8 @@ mod tests {
                 .await
                 .expect("new_transaction failed");
 
-            // Fill the journal past `reclaim_size` while compactions are paused so that space is
-            // tied up in the metadata reservation for uncompacted journal mutations.
+            // Fill the journal past `2 * reclaim_size` while compactions are paused so that space
+            // is tied up in the metadata reservation for uncompacted journal mutations.
             write_xattrs().await;
 
             let journal_clone = fs.journal().clone();
@@ -5817,7 +5817,7 @@ mod tests {
     async fn test_writes_to_other_store_not_blocked_by_stall() {
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystemBuilder::new()
-            .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
+            .journal_options(JournalOptions { reclaim_size: 16_384, ..Default::default() })
             .format(device)
             .await
             .expect("format failed");
@@ -6117,7 +6117,7 @@ mod tests {
     async fn test_unlock_pre_cache_stall_does_not_block_other_stores() {
         let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystemBuilder::new()
-            .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
+            .journal_options(JournalOptions { reclaim_size: 16_384, ..Default::default() })
             .format(device)
             .await
             .expect("format failed");
@@ -6235,7 +6235,7 @@ mod tests {
         let crypt2 = Arc::new(new_insecure_crypt());
         let (store1_id, device) = {
             let fs = FxFilesystemBuilder::new()
-                .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
+                .journal_options(JournalOptions { reclaim_size: 16_384, ..Default::default() })
                 .format(device)
                 .await
                 .expect("format failed");
@@ -6327,7 +6327,7 @@ mod tests {
 
         log::info!("Opening filesystem");
         let fs = FxFilesystemBuilder::new()
-            .journal_options(JournalOptions { reclaim_size: 32_768, ..Default::default() })
+            .journal_options(JournalOptions { reclaim_size: 16_384, ..Default::default() })
             .open(device)
             .await
             .expect("open failed");

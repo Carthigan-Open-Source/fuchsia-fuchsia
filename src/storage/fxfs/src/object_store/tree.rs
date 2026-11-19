@@ -7,9 +7,14 @@ use crate::lsm_tree::{
     BloomFilterOptions, LSMTree, LockedLayer, Query, Yielder, compact_with_iterator,
 };
 use crate::object_handle::WriteBytes;
-use crate::object_store::journal;
 use anyhow::{Context, Error};
 use std::future::{Future, ready};
+
+/// If a tree has only one immutable layer larger than this threshold, minor compactions leave it
+/// in place rather than merging into it so small flushes don't repeatedly rewrite a large base
+/// layer. Kept decoupled from `journal::DEFAULT_RECLAIM_SIZE` so tuning journal reclaim does not
+/// silently change compaction base-layer retention.
+pub const MINOR_COMPACTION_MERGE_THRESHOLD: u64 = 524_288;
 
 pub trait MajorCompactable<K: 'static, V: 'static> {
     /// Returns an iterator that wraps another iterator that is appropriate for major compactions.
@@ -75,12 +80,9 @@ where
 
     // If there's only one immutable layer to merge with and it's big, don't merge with it.
     // Instead, we'll create a new layer and eventually that will grow to be big enough to merge
-    // with the existing layers.  The threshold here cannot be so big such that merging with a
-    // layer that big ends up using so much journal space that we have to immediately flush
-    // again as that has the potential to end up in an infinite loop, and so the number chosen
-    // here is related to the journal's RECLAIM_SIZE.
+    // with the existing layers.
     if layer_count == 1
-        && total_size > journal::DEFAULT_RECLAIM_SIZE
+        && total_size > MINOR_COMPACTION_MERGE_THRESHOLD
         && layer_set.layers[split_index - 1].handle().is_some()
     {
         split_index -= 1;

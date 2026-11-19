@@ -2857,7 +2857,7 @@ mod tests {
         use storage_device::DeviceHolder;
         use storage_device::fake_device::FakeDevice;
 
-        let reclaim_size = 65536;
+        let reclaim_size = 32768;
         let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
         let (mut hooks, fs_hooks) = Hooks::new();
         let fs = FxFilesystemBuilder::new()
@@ -2876,8 +2876,11 @@ mod tests {
         fs.journal().force_compact().await.expect("force_compact failed");
         fs.journal().pause_compactions().await;
 
+        let waited_for_journal_space = Arc::new(AtomicBool::new(false));
+        let waited_clone = waited_for_journal_space.clone();
         let journal_clone = fs.journal().clone();
         hooks.set_waiting_for_journal_space(move || {
+            waited_clone.store(true, Ordering::SeqCst);
             journal_clone.resume_compactions();
         });
 
@@ -2915,6 +2918,7 @@ mod tests {
                 .expect("continue_transaction failed");
         }
         transaction.commit().await.expect("commit failed");
+        assert!(waited_for_journal_space.load(Ordering::SeqCst));
 
         fs.close().await.expect("close failed");
     }
