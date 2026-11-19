@@ -1477,5 +1477,141 @@ TEST_F(PciBusTests, ReadBar) {
   EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/0, /*offset=*/0, /*size=*/16), ZX_ERR_BAD_STATE);
 }
 
+uint16_t ReadLe16(const std::vector<uint8_t>& bytes, size_t offset) {
+  return static_cast<uint16_t>(bytes[offset]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(bytes[offset + 1]) << 8u);
+}
+
+TEST_F(PciBusTests, DebugGetDevicesPaginationAndConfig) {
+  // Fifteen 4096-byte PCIe snapshots fit in a 64 KiB channel message (32-byte header +
+  // 15 * 4168 = 62552 bytes), so 17 PCIe devices plus one 256-byte conventional PCI device
+  // split across two non-empty batches (15 + 3) followed by an empty batch.
+  constexpr uint8_t kPcieDeviceCount = 17;
+  constexpr fuchsia_hardware_pci::wire::Bdf kConventionalBdf = {
+      .bus_id = 0,
+      .device_id = kPcieDeviceCount,
+      .function_id = 0,
+  };
+  auto& ecam = this->ecam();
+  for (uint8_t i = 0; i < kPcieDeviceCount; i++) {
+    const fuchsia_hardware_pci::wire::Bdf bdf = {.bus_id = 0, .device_id = i, .function_id = 0};
+    ecam.get_device(bdf)->set_vendor_id(0x1af4).set_device_id(i);
+    // A minimal PCIe capability list: the status register advertises a capability list at
+    // 0x40, which holds a version 2 PCI Express capability for an endpoint.
+    auto view = ecam.get_config_view(bdf);
+    view.Write16(view.Read16(kConfigStatus) | kStatusNewCaps, kConfigStatus);
+    view.Write8(0x40, kConfigCapabilities);
+    view.Write16(0x0010, 0x40);
+    view.Write16(0x0002, 0x42);
+    // Mark the end of extended config space so each PCIe snapshot is verifiable to byte 4095.
+    view.Write32(0xdeadbe00u | i, 0xffc);
+  }
+  ecam.get_device(kConventionalBdf)->set_vendor_id(0x8086).set_device_id(0x1234);
+  ecam.get_config_view(kConventionalBdf).Write32(0xcafebabe, 0x100);
+
+  ASSERT_OK(StartDriver());
+  auto* bus = this->bus();
+  ASSERT_EQ(bus->GetDeviceCount(), kPcieDeviceCount + 1u);
+
+  // The Debug server and its iterators run on the driver's foreground dispatcher, so the
+  // synchronous client calls run on a separate thread while the dispatcher is pumped.
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_hardware_pci::Debug>::Create();
+  fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server_end),
+                   static_cast<fidl::WireServer<fuchsia_hardware_pci::Debug>*>(bus));
+
+  std::vector<fuchsia_hardware_pci::DeviceSnapshot> devices;
+  driver_test().runtime().PerformBlockingWork([&, client_end = std::move(client_end)]() mutable {
+    fidl::WireSyncClient client(std::move(client_end));
+    {
+      auto info = client->GetRootInfo();
+      ASSERT_OK(info.status());
+      EXPECT_EQ(info->info.start_bus_number, 0u);
+      EXPECT_EQ(info->info.end_bus_number, 2u);
+      EXPECT_EQ(info->info.segment_group, 0u);
+    }
+
+    auto open_iterator = [&] {
+      auto [iter_client, iter_server] =
+          fidl::Endpoints<fuchsia_hardware_pci::DeviceIterator>::Create();
+      EXPECT_OK(client->GetDevices(std::move(iter_server)).status());
+      return fidl::WireSyncClient(std::move(iter_client));
+    };
+
+    // Start a second iterator partway through the first to show they don't share state.
+    auto first = open_iterator();
+    auto first_batch = first->GetNext();
+    ASSERT_OK(first_batch.status());
+    EXPECT_EQ(first_batch->devices.size(), 15u);
+    auto first_devices = fidl::ToNatural(first_batch->devices);
+    ASSERT_TRUE(first_devices.has_value());
+    devices = std::move(*first_devices);
+
+    auto second = open_iterator();
+    size_t second_count = 0;
+    while (true) {
+      auto next = second->GetNext();
+      ASSERT_OK(next.status());
+      if (next->devices.empty()) {
+        break;
+      }
+      second_count += next->devices.size();
+    }
+    EXPECT_EQ(second_count, kPcieDeviceCount + 1u);
+
+    auto second_batch = first->GetNext();
+    ASSERT_OK(second_batch.status());
+    EXPECT_EQ(second_batch->devices.size(), 3u);
+    auto tail = fidl::ToNatural(second_batch->devices);
+    ASSERT_TRUE(tail.has_value());
+    devices.insert(devices.end(), tail->begin(), tail->end());
+
+    auto empty_batch = first->GetNext();
+    ASSERT_OK(empty_batch.status());
+    EXPECT_TRUE(empty_batch->devices.empty());
+
+    // The server closes the iterator channel cleanly after the terminal empty batch.
+    EXPECT_TRUE(first->GetNext().is_peer_closed());
+  });
+
+  ASSERT_EQ(devices.size(), kPcieDeviceCount + 1u);
+  for (uint8_t i = 0; i < kPcieDeviceCount; i++) {
+    const auto& device = devices[i];
+    EXPECT_EQ(device.bdf().bus_id(), 0u);
+    EXPECT_EQ(device.bdf().device_id(), i);
+    EXPECT_EQ(device.bdf().function_id(), 0u);
+    ASSERT_EQ(device.config().size(), kExtendedConfigSize);
+    EXPECT_EQ(ReadLe16(device.config(), 0), 0x1af4);
+    EXPECT_EQ(ReadLe16(device.config(), 2), i);
+    EXPECT_EQ(device.config()[0x40], 0x10);
+    EXPECT_EQ(device.config()[0xffc], i);
+    EXPECT_EQ(device.config()[0xffd], 0xbe);
+    EXPECT_EQ(device.config()[0xffe], 0xad);
+    EXPECT_EQ(device.config()[0xfff], 0xde);
+    // BAR sizes match what the bus driver probed.
+    pci::Device* bus_device = bus->GetDevice({.bus_id = 0, .device_id = i, .function_id = 0});
+    ASSERT_NE(bus_device, nullptr);
+    fbl::AutoLock _(bus_device->dev_lock());
+    EXPECT_GT(device.bar_sizes()[0], 0u);
+    for (size_t bar = 0; bar < device.bar_sizes().size(); bar++) {
+      const auto& probed = bus_device->bars()[bar];
+      EXPECT_EQ(device.bar_sizes()[bar], probed.has_value() ? probed->size : 0u);
+    }
+  }
+  const auto& conventional = devices.back();
+  EXPECT_EQ(conventional.bdf().bus_id(), kConventionalBdf.bus_id);
+  EXPECT_EQ(conventional.bdf().device_id(), kConventionalBdf.device_id);
+  EXPECT_EQ(conventional.bdf().function_id(), kConventionalBdf.function_id);
+  ASSERT_EQ(conventional.config().size(), kBaseConfigSize);
+  EXPECT_EQ(ReadLe16(conventional.config(), 0), 0x8086);
+  EXPECT_EQ(ReadLe16(conventional.config(), 2), 0x1234);
+  pci::Device* bus_device = bus->GetDevice(kConventionalBdf);
+  ASSERT_NE(bus_device, nullptr);
+  fbl::AutoLock _(bus_device->dev_lock());
+  for (size_t bar = 0; bar < conventional.bar_sizes().size(); bar++) {
+    const auto& probed = bus_device->bars()[bar];
+    EXPECT_EQ(conventional.bar_sizes()[bar], probed.has_value() ? probed->size : 0u);
+  }
+}
+
 }  // namespace
 }  // namespace pci

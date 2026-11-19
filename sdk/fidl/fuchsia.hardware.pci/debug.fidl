@@ -4,10 +4,7 @@
 library fuchsia.hardware.pci;
 using zx;
 
-/// At the time of writing, a Device is 571 bytes.
-const MAX_DEVICES uint32 = 64;
 const READBAR_MAX_SIZE uint32 = 1024;
-
 const MAX_NAME_LEN uint32 = 32;
 
 type RootInfo = struct {
@@ -17,33 +14,13 @@ type RootInfo = struct {
     segment_group uint16;
 };
 
-type BaseAddress = struct {
-    address uint64;
-    size uint64;
-    is_memory bool;
-    is_prefetchable bool;
-    is_64bit bool;
-    id uint8;
-};
-
-type Capability = struct {
-    id uint8;
-    offset uint8;
-};
-
-type ExtendedCapability = struct {
-    id uint16;
-    offset uint16;
-};
-
-type PciDevice = struct {
-    base_addresses vector<BaseAddress>:MAX_BAR_COUNT;
-    capabilities vector<Capability>:MAX_CAPABILITIES;
-    ext_capabilities vector<ExtendedCapability>:MAX_EXT_CAPABILITIES;
-    config vector<uint8>:BASE_CONFIG_SIZE;
-    bus_id uint8;
-    device_id uint8;
-    function_id uint8;
+type DeviceSnapshot = struct {
+    bdf Bdf;
+    /// The size of each BAR, or 0 if the BAR is unused.
+    bar_sizes array<uint64, MAX_BAR_COUNT>;
+    /// The device's configuration space. This is 4096 bytes for PCIe devices
+    /// on an extended ECAM and 256 bytes otherwise.
+    config vector<uint8>:EXTENDED_CONFIG_SIZE;
 };
 
 /// The Debug protocol provides information about devices on a particular bus.
@@ -54,9 +31,10 @@ closed protocol Debug {
     strict GetRootInfo() -> (struct {
         info RootInfo;
     });
-    /// Retrieve all Devices on the Bus.
-    strict GetDevices() -> (struct {
-        devices vector<PciDevice>:MAX_DEVICES;
+    /// Starts an enumeration of all devices on the bus. Devices are read
+    /// from |iterator|.
+    strict GetDevices(resource struct {
+        iterator server_end:DeviceIterator;
     });
     /// Read from a Device's base address register (BAR). The BAR must be an MMIO type.
     ///
@@ -82,6 +60,16 @@ closed protocol Debug {
     }) -> (struct {
         buffer vector<uint8>:READBAR_MAX_SIZE;
     }) error zx.Status;
+};
+
+/// Iterates over the devices on a bus. The server closes the channel after
+/// replying with an empty vector.
+closed protocol DeviceIterator {
+    /// Returns the next batch of devices, or an empty vector when all
+    /// devices have been returned.
+    strict GetNext() -> (struct {
+        devices vector<DeviceSnapshot>:MAX;
+    });
 };
 
 @available(added=HEAD)

@@ -5,7 +5,7 @@
 // All PCI layouts and information are documented in the PCI Local Bus Specification
 // https://pcisig.com/specification-overview/pci-conventional
 use anyhow::{Context, Error, anyhow};
-use fidl_fuchsia_hardware_pci::{Bdf, DebugProxy, HeaderType};
+use fidl_fuchsia_hardware_pci::{Bdf, DebugProxy, DeviceIteratorMarker, HeaderType};
 use fuchsia_component::client::Service;
 use lspci::bridge::Bridge;
 use lspci::device::Device;
@@ -82,18 +82,34 @@ async fn handle_subcommands<'a>(proxies: &'a Vec<DebugProxy>, args: Args) -> Res
         }
         None => {
             for proxy in proxies {
-                for fidl_device in &proxy.get_devices().await? {
-                    let device = Device::new(fidl_device, &db, &args);
-                    if let Some(filter) = &args.filter {
-                        if !filter.matches(&device) {
-                            continue;
-                        }
+                let (iterator, server) = fidl::endpoints::create_proxy::<DeviceIteratorMarker>();
+                proxy.get_devices(server)?;
+                loop {
+                    let fidl_devices = iterator.get_next().await?;
+                    if fidl_devices.is_empty() {
+                        break;
                     }
+                    for fidl_device in &fidl_devices {
+                        let Some(device) = Device::new(fidl_device, &db, &args) else {
+                            eprintln!(
+                                "Skipping {:02x}:{:02x}.{:1x}: config space is too short",
+                                fidl_device.bdf.bus_id,
+                                fidl_device.bdf.device_id,
+                                fidl_device.bdf.function_id
+                            );
+                            continue;
+                        };
+                        if let Some(filter) = &args.filter {
+                            if !filter.matches(&device) {
+                                continue;
+                            }
+                        }
 
-                    if device.cfg.header_type & HeaderType::Bridge.into_primitive() > 0 {
-                        print!("{}", Bridge::new(&device));
-                    } else {
-                        print!("{}", device);
+                        if (device.cfg.header_type & 0x7f) == HeaderType::Bridge.into_primitive() {
+                            print!("{}", Bridge::new(&device));
+                        } else {
+                            print!("{}", device);
+                        }
                     }
                 }
             }
