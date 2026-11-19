@@ -52,6 +52,7 @@ test_suite(
         "//src/devices/testing/driver-unit-test/test:tests",
         "//src/devices/testing/fake-bti/test:fake-bti-test",
         "//src/devices/testing/fake-dma-buffer/test:tests",
+        "//src/devices/testing/fake-mmio-reg/test:tests",
         "//src/devices/testing/fake-msi/test:tests",
         "//src/devices/testing/fake-object/test:fake-object-test",
         "//src/devices/testing/fake-resource/test:fake-resource-test",

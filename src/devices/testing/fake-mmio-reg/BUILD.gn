@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/zircon/zx_library.gni")
+import("//build/cpp/sdk_source_set.gni")
 
 group("tests") {
   testonly = true
@@ -13,6 +13,13 @@ config("headers.config") {
   include_dirs = [ "include" ]
 }
 
+# Kept hand-written because it is an internal-category SDK atom, which the
+# Bazel `idk_cc_source_library()` cannot express. Keep in sync with the
+# `fake-mmio-reg` target in BUILD.bazel.
+# TODO(https://fxbug.dev/333907192): Migrate remaining `@internal_sdk`
+# consumers to `//src/devices/testing/fake-mmio-reg` and generate this target
+# via `bazel2gn`.
+# LINT.IfChange(fake-mmio-reg)
 sdk_source_set("fake-mmio-reg") {
   category = "internal"
   sdk_name = "fake-mmio-reg"
@@ -27,3 +34,4 @@ sdk_source_set("fake-mmio-reg") {
   sources = []
   public_configs = [ ":headers.config" ]
 }
+# LINT.ThenChange(//src/devices/testing/fake-mmio-reg/BUILD.bazel:fake-mmio-reg)

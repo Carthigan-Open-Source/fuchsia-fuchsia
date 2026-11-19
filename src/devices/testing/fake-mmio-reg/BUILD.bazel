@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The GN counterpart of this library is a hand-written internal-category
+# `sdk_source_set()` in BUILD.gn, because it is still published to the internal
+# IDK (`@internal_sdk//pkg/fake-mmio-reg`) for existing consumers and
+# `idk_cc_source_library()` only supports the "partner" category.
+# TODO(https://fxbug.dev/333907192): Migrate remaining `@internal_sdk`
+# consumers to `//src/devices/testing/fake-mmio-reg` and sync `BUILD.gn` via
+# `bazel2gn`.
+# LINT.IfChange(fake-mmio-reg)
+fx_cc_library(
+    name = "fake-mmio-reg",
+    hdrs = ["include/fake-mmio-reg/fake-mmio-reg.h"],
+    includes = ["include"],
+    public_configs = [":headers.config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/mmio-ptr",
+    ],
+)
+
+# LINT.ThenChange(//src/devices/testing/fake-mmio-reg/BUILD.gn:fake-mmio-reg)
