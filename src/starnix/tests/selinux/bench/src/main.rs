@@ -2,6 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Latency microbenchmarks for SEStarnix (`selinux` primitives and `starnix_core::security` hooks).
+//!
+//! Most benchmarks in this binary bypass production fast-paths and caches to isolate individual
+//! operations as regression signals rather than standalone optimization targets. See
+//! `//src/starnix/tests/selinux/bench/README.md` for details.
+
 #![recursion_limit = "1024"]
 
 mod contention;
@@ -84,6 +90,7 @@ fn pin_thread_to_big_cores() {
     }
 }
 
+/// Runs `callback` in an in-process Starnix kernel with SELinux enforcing `aosp_sepolicy`.
 async fn spawn_test_kernel<F>(callback: F)
 where
     F: AsyncFnOnce(&mut CurrentTask, &Arc<SecurityServer>) + Send + Sync + 'static,
@@ -102,6 +109,8 @@ where
     .await;
 }
 
+/// Registers a hook benchmark operating on a kernel-private anonymous [`PanickingFile`], skipping
+/// `FsNode` and cache lookups.
 fn create_file_bench(
     group: &mut criterion::BenchmarkGroup<'_, WallTime>,
     name: &'static str,
@@ -133,6 +142,7 @@ fn security_context_to_sid_bench(
     context_bytes: &'static [u8],
 ) {
     let server = new_populated_security_server();
+    // Pre-resolve the context so measurement covers `SidTable` lookup rather than SID allocation.
     let _ = server.security_context_to_sid(context_bytes.into()).unwrap();
 
     let _ = group.bench_function(format!("security_context_to_sid_{name_suffix}"), move |bench| {

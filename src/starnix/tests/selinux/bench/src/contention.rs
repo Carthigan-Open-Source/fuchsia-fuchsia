@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 //! Multi-threaded contention benchmarks for [`SecurityServer`] and [`ConcurrentAccessCache`].
+//!
+//! See `//src/starnix/tests/selinux/bench/README.md` for how to interpret these metrics.
 
 use crate::{
     POPULATED_SID_TABLE_SIZE, context_with_category_id, new_populated_security_server,
