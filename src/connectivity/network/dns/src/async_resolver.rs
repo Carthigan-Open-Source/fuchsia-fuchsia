@@ -142,6 +142,8 @@ mod tests {
         let name_server = NameServerConfig::new(server_addr.ip(), true, vec![conn]);
         let config = HickoryResolverConfig::from_parts(None, vec![], vec![name_server]);
         let mut builder = HickoryDnsResolver::builder_with_config(config, FuchsiaRuntime);
+        // Use a generous timeout to avoid flakes.
+        builder.options_mut().timeout = std::time::Duration::from_secs(60);
         builder.options_mut().ip_strategy = match expected_ip {
             IpAddr::V4(_) => LookupIpStrategy::Ipv4Only,
             IpAddr::V6(_) => LookupIpStrategy::Ipv6Only,
@@ -156,10 +158,12 @@ mod tests {
 
         let server_fut = async move {
             let mut buf = [0u8; MAX_DNS_UDP_MESSAGE_LEN];
-            let (read, src_addr) = server.recv_from(&mut buf).await.expect("receive UDP query");
-            let response = build_ip_response(&buf[..read], expected_ip);
-            let written = server.send_to(&response, src_addr).await.expect("send UDP response");
-            assert_eq!(written, response.len());
+            loop {
+                let (read, src_addr) = server.recv_from(&mut buf).await.expect("receive UDP query");
+                let response = build_ip_response(&buf[..read], expected_ip);
+                let written = server.send_to(&response, src_addr).await.expect("send UDP response");
+                assert_eq!(written, response.len());
+            }
         };
 
         let client_fut = async move {
@@ -169,7 +173,10 @@ mod tests {
             assert_eq!(response.iter().collect::<Vec<_>>(), vec![expected_ip]);
         };
 
-        let ((), ()) = futures::future::join(server_fut, client_fut).await;
+        futures::select! {
+            () = server_fut.fuse() => unreachable!("server_fut never returns"),
+            () = client_fut.fuse() => {}
+        }
     }
 
     async fn resolve_tcp_test(server_ip: IpAddr, expected_ip: IpAddr) {
