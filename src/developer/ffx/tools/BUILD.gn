@@ -82,6 +82,7 @@ group("tests") {
     "driver",
     "echo",
     "efi",
+    "gce",
     "monitor",
     "storage",
     "triage",

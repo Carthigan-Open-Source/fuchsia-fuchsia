@@ -260,6 +260,7 @@ test_suite(
         "//src/developer/ffx/tools/driver:host_tests",
         "//src/developer/ffx/tools/echo:host_tests",
         "//src/developer/ffx/tools/efi:ffx-efi_test",
+        "//src/developer/ffx/tools/gce:host_tests",
         "//src/developer/ffx/tools/monitor:host_tests",
         "//src/developer/ffx/tools/playground:host_tests",
         "//src/developer/ffx/tools/speedtest/common:speedtest_fdomain_test",
