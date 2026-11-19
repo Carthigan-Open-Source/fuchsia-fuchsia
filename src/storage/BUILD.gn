@@ -16,7 +16,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "benchmarks:tests",
-    "bin:tests",
     "blackout:tests",
     "blobfs:tests",
     "conformance:tests",

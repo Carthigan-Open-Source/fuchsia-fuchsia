@@ -1640,7 +1640,7 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/devices/bin/driver_debug",
         # The fs_realm component should be available in every engineering-mode product.
         "//bundles/assembly/bazel_inputs/src/storage/fs_realm",
-        "//bundles/assembly/bazel_inputs/src/storage/bin:fs_realm_tools",
+        "//src/storage/bin:fs_realm_tools",
     ] + [
         "//bundles/assembly/bazel_inputs/third_party/sbase:%s_pkg" % bin
         for bin in _sbase_bins_in_base
