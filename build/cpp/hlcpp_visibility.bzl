@@ -63,6 +63,7 @@ hlcpp_visibility = [
     "//src/camera/bin/benchmark:__pkg__",
     "//src/camera/bin/camera-gym:__subpackages__",
     "//src/camera/bin/device:__subpackages__",
+    # Bazel-only target (GN twin removed in https://fxrev.dev/1988774).
     "//src/camera/bin/device_watcher:__pkg__",
     "//src/camera/bin/factory_cli:__pkg__",
     "//src/camera/bin/sensor_cli:__pkg__",
@@ -89,7 +90,9 @@ hlcpp_visibility = [
     "//src/cobalt/bin/testapp:__pkg__",
     "//src/cobalt/bin/testing:__pkg__",
     "//src/cobalt/bin/utils:__pkg__",
+    # Bazel-only target (GN twin removed in https://fxrev.dev/1988774).
     "//src/connectivity/bluetooth/examples/bt-beacon-reader:__pkg__",
+    # Bazel-only target (GN twin removed in https://fxrev.dev/1988774).
     "//src/connectivity/bluetooth/examples/bt-le-heart-rate-peripheral:__pkg__",
     "//src/connectivity/network/lib/net_interfaces/cpp:__pkg__",
     "//src/connectivity/network/mdns/service:__pkg__",

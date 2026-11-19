@@ -176,7 +176,7 @@ def _is_exempt_from_linting(package, excluded_checks):
         "//sdk/lib/fidl/cpp/tests/integration",
         "//sdk/testing/fidl",
         "//sdk/testing/fidl/protocols_tests",
-        "//sdk/testing/fidl/types_tests",
+        "//sdk/testing/fidl/types_tests",  # Bazel-only.
         "//src/devices/tools/fidlgen_banjo/tests/fidl",
         "//src/lib/fidl/c/coding_tables_tests",  # Bazel-only.
         "//src/lib/fidl/c/walker_tests",

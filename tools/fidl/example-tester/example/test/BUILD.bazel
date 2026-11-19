@@ -6,13 +6,11 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 exports_files(
     ["meta/runner.cml"],
     visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
 )
 
-# @bazel2gn:raw_attribute:output_dir = target_out_dir + "/test"
 rustc_test(
     name = "runner_bin",
     srcs = ["src/main.rs"],

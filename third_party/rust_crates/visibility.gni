@@ -263,7 +263,6 @@ regex_visibility = [
   "//src/sys/test_runners/rust:*",
   "//src/ui/lib/input_pipeline:*",
   "//third_party/tcpdump/tests:*",
-  "//tools/fidl/example-tester:*",
   "//tools/fidl/fidldoc:*",
   "//tools/pretty_serial:*",
 

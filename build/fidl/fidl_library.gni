@@ -429,7 +429,6 @@ template("fidl_library") {
             [
               "//sdk/testing/fidl:*",
               "//sdk/testing/fidl/protocols_tests:*",
-              "//sdk/testing/fidl/types_tests:*",
               "//src/devices/tools/fidlgen_banjo/tests/fidl:*",
               "//src/tests/benchmarks/fidl/benchmark_suite:*",
               "//src/tests/fidl/*",

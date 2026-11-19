@@ -34,9 +34,6 @@ test_suite(
     visibility = ["//src/camera:__pkg__"],
 )
 
-# Only fuchsia.camera.test has external GN dependents (//src/camera/bin/virtual_camera);
-# lib, the binary/component targets, and the unit tests are Bazel-only.
-# @bazel2gn:skip
 fx_cc_library(
     name = "lib",
     srcs = [
@@ -69,7 +66,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# @bazel2gn:skip
 fx_cc_binary(
     name = "camera_device_watcher_bin",
     srcs = ["main.cc"],
@@ -82,11 +78,9 @@ fidl_library(
     enable_hlcpp = True,
     # TODO(https://fxbug.dev/570694755): Disable unused Rust bindings in Bazel until
     # //sdk/fidl/fuchsia.camera2 declares its transitive //sdk/fidl/fuchsia.sysmem2 Rust dep.
-    # @bazel2gn:skip
     enable_rust = False,
     # TODO(https://fxbug.dev/570694755): Disable unused Rust next bindings in Bazel until
     # //sdk/fidl/fuchsia.camera2 declares its transitive //sdk/fidl/fuchsia.sysmem2 Rust dep.
-    # @bazel2gn:skip
     enable_rust_next = False,
     excluded_checks = ["string-bounds-not-specified"],
     visibility = ["//src/camera/bin/virtual_camera:__pkg__"],
@@ -99,7 +93,6 @@ fx_packaged_binary(
     binary_name = "camera_device_watcher_bin",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "camera_device_watcher_manifest",
     component_name = "camera_device_watcher",
@@ -111,7 +104,6 @@ fx_component_manifest(
     manifest = "meta/camera_device_watcher.cml",
 )
 
-# @bazel2gn:skip
 fx_component(
     name = "camera_device_watcher_cmp",
     compiled_manifest = ":camera_device_watcher_manifest",
@@ -125,7 +117,6 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# @bazel2gn:skip
 fx_cc_test_binary(
     name = "camera_device_watcher_unittest_bin",
     testonly = True,
@@ -147,7 +138,6 @@ fx_packaged_binary(
     binary_name = "camera_device_watcher_unittest_bin",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "camera_device_watcher_unittest_manifest",
     testonly = True,
@@ -166,7 +156,6 @@ fx_test_component(
     deps = [":camera_device_watcher_unittest_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "camera_device_watcher_unittest",
     components = [":camera_device_watcher_cmp"],
@@ -179,7 +168,6 @@ fx_test(
     package = ":camera_device_watcher_unittest",
 )
 
-# @bazel2gn:skip
 fx_cc_test_binary(
     name = "camera_device_watcher_impl_unittest_bin",
     testonly = True,
@@ -195,7 +183,6 @@ fx_cc_test_binary(
 
 # StopsRelaunchingAfterRepeatedFailures makes CreateChild fail, which logs an
 # error.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "camera_device_watcher_impl_unittest",
     max_log_severity = "ERROR",
