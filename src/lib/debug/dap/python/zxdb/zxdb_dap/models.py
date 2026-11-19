@@ -30,14 +30,12 @@ class ZxdbStackFrame(StackFrame):
 class ZxdbStackTraceResponseBody(StackTraceResponseBody):
     """Body of response to `stackTrace` request containing zxdb stack frames."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     stack_frames: list[ZxdbStackFrame]
 
 
 class ZxdbStackTraceResponse(StackTraceResponse):
     """Response to `stackTrace` request with zxdb-specific frame info."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbStackTraceResponseBody
 
 
@@ -72,11 +70,8 @@ class ZxdbProcessStoppedEventBody(DapBaseModel):
 class ZxdbProcessStoppedEvent(Event):
     """Zxdb-specific processStopped event."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     type: Literal["event"] = "event"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     event: Literal["processStopped"] = "processStopped"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbProcessStoppedEventBody
 
 
@@ -89,14 +84,12 @@ class ZxdbThread(Thread):
 class ZxdbThreadsResponseBody(ThreadsResponseBody):
     """Body of response to `threads` request containing zxdb threads."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     threads: list[ZxdbThread]
 
 
 class ZxdbThreadsResponse(ThreadsResponse):
     """Response to `threads` request with zxdb specific thread info."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbThreadsResponseBody
 
 
@@ -110,7 +103,6 @@ class ZxdbThreadEventBody(ThreadEventBody):
 class ZxdbThreadEvent(ThreadEvent):
     """Zxdb-specific thread event with processId in body."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbThreadEventBody
 
 
@@ -143,11 +135,8 @@ class AsyncBacktraceUpdateBody(DapBaseModel):
 class AsyncBacktraceUpdate(Event):
     """Custom event for asynchronous backtrace updates."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     type: Literal["event"] = "event"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     event: Literal["zxdb.updateAsyncBacktrace"] = "zxdb.updateAsyncBacktrace"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: AsyncBacktraceUpdateBody
 
 
@@ -174,7 +163,6 @@ class ZxdbAsyncBacktraceResponseBody(DapBaseModel):
 class ZxdbAsyncBacktraceResponse(Response):
     """Response to `zxdb.AsyncBacktrace` request."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbAsyncBacktraceResponseBody = Field(
         default_factory=ZxdbAsyncBacktraceResponseBody
     )
@@ -205,7 +193,6 @@ class ZxdbConsoleCommandResponseBody(DapBaseModel):
 class ZxdbConsoleCommandResponse(Response):
     """Response to `zxdb.ConsoleCommand` request."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbConsoleCommandResponseBody = Field(
         default_factory=ZxdbConsoleCommandResponseBody
     )
@@ -271,7 +258,6 @@ class ZxdbSetTracepointsResponseBody(DapBaseModel):
 class ZxdbSetTracepointsResponse(Response):
     """Response to zxdb.SetTracepoints request."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbSetTracepointsResponseBody = Field(
         default_factory=ZxdbSetTracepointsResponseBody
     )
@@ -346,11 +332,8 @@ class ZxdbTracepointEventBody(DapBaseModel):
 class ZxdbTracepointEvent(Event):
     """DAP event emitted when a tracepoint triggers."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     type: Literal["event"] = "event"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     event: Literal["zxdb.Tracepoint"] = "zxdb.Tracepoint"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ZxdbTracepointEventBody
 
 

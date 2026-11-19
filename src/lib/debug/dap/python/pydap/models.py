@@ -4,10 +4,11 @@
 
 """Request, response, and event message models for the Debug Adapter Protocol."""
 
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import Field, model_serializer
+from pydantic import ConfigDict, Field, SerializeAsAny, model_serializer
 
 from .dap_types import (
     Breakpoint,
@@ -74,13 +75,19 @@ class Response(DapBaseModel):
         body: The body of the response. The detail depends on the command.
     """
 
+    # Frozen (read-only) so that subclasses can narrow `type`, `event` and
+    # `body` to more specific types in a type-safe way.
+    model_config = ConfigDict(frozen=True)
+
     seq: int
     type: str
     request_seq: int = Field(alias="request_seq")
     success: bool
     command: str | None = None
     message: str | None = None
-    body: dict[str, Any] | None = None
+    # SerializeAsAny: serialize a body model with its own (subclass) fields,
+    # not the empty field set of DapBaseModel.
+    body: dict[str, Any] | SerializeAsAny[DapBaseModel] | None = None
 
 
 class Event(DapBaseModel):
@@ -93,10 +100,16 @@ class Event(DapBaseModel):
         body: Event-specific information.
     """
 
+    # Frozen (read-only) so that subclasses can narrow `type`, `event` and
+    # `body` to more specific types in a type-safe way.
+    model_config = ConfigDict(frozen=True)
+
     seq: int
     type: str
     event: str
-    body: dict[str, Any] | None = None
+    # SerializeAsAny: serialize a body model with its own (subclass) fields,
+    # not the empty field set of DapBaseModel.
+    body: dict[str, Any] | SerializeAsAny[DapBaseModel] | None = None
 
 
 class ThreadEventBody(DapBaseModel):
@@ -120,11 +133,8 @@ class ThreadEvent(Event):
         body: Thread event payload.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     type: Literal["event"] = "event"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     event: Literal["thread"] = "thread"
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ThreadEventBody
 
 
@@ -163,7 +173,11 @@ class StackTraceResponseBody(DapBaseModel):
         total_frames: The total number of frames available in the stack.
     """
 
-    stack_frames: list[StackFrame]
+    # Frozen, and a covariant `Sequence`, so that zxdb_dap can narrow the
+    # element type in a subclass.
+    model_config = ConfigDict(frozen=True)
+
+    stack_frames: Sequence[StackFrame]
     total_frames: int | None = None
 
 
@@ -174,7 +188,6 @@ class StackTraceResponse(Response):
         body: The stack trace response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: StackTraceResponseBody
 
 
@@ -200,7 +213,6 @@ class ContinueResponse(Response):
         body: The continue response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ContinueResponseBody = Field(default_factory=ContinueResponseBody)
 
 
@@ -211,7 +223,11 @@ class ThreadsResponseBody(DapBaseModel):
         threads: All threads.
     """
 
-    threads: list[Thread]
+    # Frozen, and a covariant `Sequence`, so that zxdb_dap can narrow the
+    # element type in a subclass.
+    model_config = ConfigDict(frozen=True)
+
+    threads: Sequence[Thread]
 
 
 class ThreadsResponse(Response):
@@ -221,7 +237,6 @@ class ThreadsResponse(Response):
         body: The threads response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ThreadsResponseBody
 
 
@@ -364,7 +379,6 @@ class EvaluateResponse(Response):
         body: The evaluate response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: EvaluateResponseBody
 
 
@@ -418,7 +432,6 @@ class ScopesResponse(Response):
         body: The scopes response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: ScopesResponseBody
 
 
@@ -453,7 +466,6 @@ class VariablesResponse(Response):
         body: The variables response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: VariablesResponseBody
 
 
@@ -488,7 +500,6 @@ class SetBreakpointsResponse(Response):
         body: The setBreakpoints response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetBreakpointsResponseBody
 
 
@@ -546,7 +557,6 @@ class DataBreakpointInfoResponse(Response):
         body: The dataBreakpointInfo response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: DataBreakpointInfoResponseBody
 
 
@@ -578,7 +588,6 @@ class SetDataBreakpointsResponse(Response):
         body: The setDataBreakpoints response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetDataBreakpointsResponseBody
 
 
@@ -609,5 +618,4 @@ class SetFunctionBreakpointsResponse(Response):
         body: The setFunctionBreakpoints response body.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     body: SetFunctionBreakpointsResponseBody
