@@ -11,6 +11,7 @@
 #include <fidl/fuchsia.hardware.pin/cpp/wire.h>
 #include <fidl/fuchsia.hardware.powerdomain/cpp/wire.h>
 #include <fidl/fuchsia.hardware.reset/cpp/wire.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/health_alert_latch.h>
@@ -91,16 +92,30 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
 
  protected:
   static constexpr zx::duration kTransferTimeout = zx::sec(1);
+  // How long the controller stays powered after the last transaction before it is runtime
+  // suspended.
+  static constexpr zx::duration kAutosuspendDelay = zx::msec(200);
 
   zx::duration transfer_timeout() const { return transfer_timeout_; }
   void set_transfer_timeout(zx::duration timeout) { transfer_timeout_ = timeout; }
   fdf::HealthAlertLatch& health_latch() { return health_latch_; }
+
+  // Changes the runtime PM autosuspend delay. `zx::duration::infinite()` disables autosuspend. If
+  // the controller is currently powered and idle, the autosuspend timer is re-armed with the new
+  // delay.
+  void set_autosuspend_delay(zx::duration delay);
+
+  // Whether the controller is currently runtime powered (power domain, clocks and the interrupt
+  // controller vote are held).
+  bool powered() const { return powered_; }
 
  private:
   bool HasLatchedCondition(std::string_view reason_code) const;
   std::vector<fuchsia_driver_framework::HealthDiagnosticItem> BuildCommonDiagnostics() const;
   void RecordTimeout(std::string_view reason);
   void RaiseSclStuckLow(uint32_t raw_intr_stat);
+  // Latches I2C_RESUME_FAILED for a failed power-up.
+  void RecordPowerUpFailure(std::string_view reason);
 
   struct ReadOp {
     std::span<uint8_t> data;
@@ -194,6 +209,50 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   // Runs the prepared ops on the bus. On success returns whether the controller disabled cleanly
   // afterwards (false means EnableAndWait(false) timed out and I2C_DISABLE_TIMEOUT is latched).
   zx::result<bool> ExecuteTransact();
+  // Waits for the bus, then runs the transaction prepared by `PrepareOps()` on the powered
+  // controller. Returns the result of ExecuteTransact().
+  zx::result<bool> RunTransaction(uint16_t address);
+
+  // Runtime power management.
+  //
+  // The controller is powered on demand by `Transact()` and powered off `autosuspend_delay_` after
+  // the last transaction. While powered off, the controller registers must not be accessed.
+  //
+  // Power-up order: power domain -> interrupt controller vote -> registers clock (pclk) -> bus
+  // clock (ic_clk) -> reset deassert -> default pin state -> `HostInit()`. Rolls back on failure.
+  // Power-down order: quiesce the controller -> bus clock -> registers clock -> sleep pin state (if
+  // the board provides one) -> reset assert -> interrupt controller vote -> power domain. Once
+  // quiesced, every resource is released without retries (except that the power domain is not
+  // disabled if a clock Disable failed) and the controller is considered unpowered even if a
+  // release fails.
+
+  // The resources acquired so far by a power-up, in power-up order.
+  enum class PowerStage {
+    kOff,
+    kPowerDomain,
+    kIrqController,
+    kRegistersClock,
+    kBusClock,
+    kReset,
+  };
+
+  // Cancels any pending autosuspend and, unless the controller is already powered, powers it up.
+  zx::result<> PowerUp();
+  zx::result<> PowerDown();
+  zx::result<> AcquireResources(PowerStage& stage);
+  // Releases the resources acquired up to `stage` in reverse order and selects the sleep pin state,
+  // continuing past failures except that the power domain is not disabled if disabling a clock
+  // failed. Returns the first error.
+  zx::result<> ReleaseResources(PowerStage stage);
+  // (Re-)arms the autosuspend timer if the controller is powered.
+  void ScheduleAutosuspend();
+  void OnAutosuspendTimeout();
+  void QuiesceController();
+  static constexpr std::string_view kDefaultPinState = "default";
+  static constexpr std::string_view kSleepPinState = "sleep";
+  // Selects the given pin state if the board provides pin states. A missing "sleep" state is
+  // expected and only requested once.
+  zx::result<> SelectPinState(std::string_view state);
 
   virtual zx::result<fdf::MmioBuffer> MapMmio(fdf::PDev& pdev);
 
@@ -222,7 +281,28 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   std::optional<fdf::StopCompleter> completer_;
   fdf_metadata::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata> metadata_server_;
   bool send_restart_ = false;
-  bool resources_enabled_ = false;
+  // Runtime PM state below is only accessed on the driver's default (synchronized) dispatcher:
+  // Transact(), the autosuspend task, SystemSuspend()/SystemResume() and Stop() all run there.
+  // True while this driver holds its power domain, clock and interrupt controller votes. The
+  // provider keeps a single reference count per resource, so votes are only ever taken or released
+  // when this changes.
+  bool powered_ = false;
+  zx::duration autosuspend_delay_ = kAutosuspendDelay;
+  async::TaskClosureMethod<DwI2c, &DwI2c::OnAutosuspendTimeout> autosuspend_task_{this};
+  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> clock_bus_;
+  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> clock_regs_;
+  fidl::WireSyncClient<fuchsia_hardware_reset::Reset> reset_;
+  fidl::WireSyncClient<fuchsia_hardware_powerdomain::Domain> powerdomain_;
+  // Vote on the power domain of the interrupt controller (interrupt aggregator) that aggregates our
+  // interrupt, which loses its mask state when its domain collapses. Optional: not valid when the
+  // interrupt is not routed through such a controller or the controller does not offer the vote.
+  fidl::WireSyncClient<fuchsia_hardware_powerdomain::Domain> irq_controller_domain_;
+  // Valid when the board provides pin states for this controller. The pin configuration (e.g. the
+  // IP type selection of a shared I/O block) can be lost when the power domain is turned off, so
+  // the default state is selected again on every power-up.
+  fidl::WireSyncClient<fuchsia_hardware_pin::PinStates> pin_states_;
+  // Cleared once the pin controller reports that it has no "sleep" state.
+  bool has_sleep_pin_state_ = true;
 
   uint64_t timeout_count_ = 0;
   uint64_t tx_abort_count_ = 0;
@@ -230,15 +310,6 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   uint64_t resume_failure_count_ = 0;
   uint64_t unclocked_read_count_ = 0;
   fdf::HealthAlertLatch health_latch_{*this};
-
-  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> clock_bus_;
-  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> clock_regs_;
-  fidl::WireSyncClient<fuchsia_hardware_reset::Reset> reset_;
-  fidl::WireSyncClient<fuchsia_hardware_powerdomain::Domain> powerdomain_;
-  // Present when the board provides pin states for this controller. The pin configuration (e.g.
-  // the IP type selection of a shared I/O block) can be lost when the power domain is turned off,
-  // so the default state is selected again on resume.
-  std::optional<fidl::WireSyncClient<fuchsia_hardware_pin::PinStates>> pin_states_;
 };
 
 }  // namespace dw_i2c
