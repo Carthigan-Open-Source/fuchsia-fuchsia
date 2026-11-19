@@ -62,7 +62,7 @@ fx_component(
 
 fx_package(
     name = "hlcpp",
-    package_name = "server",
+    package_name = "fidl_server_suite_hlcpp_server",
     testonly = True,
     components = [
         ":server",

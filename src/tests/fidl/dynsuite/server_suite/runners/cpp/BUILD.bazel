@@ -62,7 +62,7 @@ fx_component(
 
 fx_package(
     name = "cpp",
-    package_name = "server",
+    package_name = "fidl_server_suite_cpp_server",
     testonly = True,
     components = [
         ":server",

@@ -14,8 +14,6 @@ test_suite(
         # Emulator network isolation tests, for emulators with and without opt-in
         # internet access.
         "//src/tests/emulator_internet:tests",
-        "//src/tests/fidl/dynsuite/client_suite:tests",
-        "//src/tests/fidl/dynsuite/server_suite:tests",
     ],
 )
 

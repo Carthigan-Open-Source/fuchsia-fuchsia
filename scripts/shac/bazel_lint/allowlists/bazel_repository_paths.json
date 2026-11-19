@@ -417,6 +417,20 @@
             ]
         },
         {
+            "path": "src/tests/fidl/dynsuite/client_suite/harness/BUILD.bazel",
+            "bug": "https://fxbug.dev/570203009",
+            "targets": [
+                "harness"
+            ]
+        },
+        {
+            "path": "src/tests/fidl/dynsuite/server_suite/harness/BUILD.bazel",
+            "bug": "https://fxbug.dev/570203009",
+            "targets": [
+                "harness"
+            ]
+        },
+        {
             "path": "src/ui/bin/terminal/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

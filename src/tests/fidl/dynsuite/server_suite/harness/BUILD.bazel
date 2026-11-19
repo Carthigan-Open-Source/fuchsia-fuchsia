@@ -2,13 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
 )
-load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -74,14 +74,11 @@ fx_component(
     ],
 )
 
-fx_package(
+# `fuchsia_prebuilt_package` wraps the GN-built package for Bazel product
+# assembly while `fuchsia_package("harness")` remains in `BUILD.gn`.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
     name = "harness",
-    package_name = "fidl_server_suite_test_harness",
-    testonly = True,
-    components = [
-        ":component",
-    ],
-    visibility = [
-        "//src/tests/fidl/dynsuite/server_suite:__pkg__",
-    ],
+    archive = "@gn_targets//src/tests/fidl/dynsuite/server_suite/harness",
+    visibility = ["//products/terminal:__pkg__"],
 )

@@ -61,7 +61,7 @@ fx_component(
 
 fx_package(
     name = "hlcpp_sync",
-    package_name = "client",
+    package_name = "fidl_client_suite_hlcpp_sync_client",
     testonly = True,
     components = [
         ":client",

@@ -102,6 +102,11 @@ _PRODUCT_CACHE_PACKAGES = [
     # TODO(https://fxbug.dev/42077782): Remove once we support packages in the
     # SDK.
     "//src/diagnostics/validator/inspect:validator",
+    # Add test validation packages for use in tests.
+    # TODO(https://fxbug.dev/42077782): Remove once we support packages in the
+    # SDK and we want to put this in the SDK.
+    "//src/tests/fidl/dynsuite/client_suite/harness",
+    "//src/tests/fidl/dynsuite/server_suite/harness",
     # Fake services needed by Chromium tests until subpackages are supported OOT
     # and fakes are provided with the SDK. See crbug.com/1326674.
     # TODO(crbug.com/1408597): Remove once the Chromium tests package the fakes.

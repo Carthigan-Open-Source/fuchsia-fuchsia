@@ -63,7 +63,7 @@ fx_component(
 
 fx_package(
     name = "rust",
-    package_name = "server",
+    package_name = "fidl_server_suite_rust_server",
     testonly = True,
     components = [
         ":server",
