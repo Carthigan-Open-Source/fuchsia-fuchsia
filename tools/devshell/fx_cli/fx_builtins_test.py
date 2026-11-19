@@ -264,6 +264,34 @@ class BuiltinsTest(unittest.TestCase):
         )
         self.assertEqual(err_unk.getvalue(), "")
 
+    @mock.patch.object(fx_builtins, "subprocess", autospec=True, spec_set=True)
+    def test_help_bare_and_short_flags_print_usage_directly(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        out_bare = io.StringIO()
+        err_bare = io.StringIO()
+        rc_bare = fx_builtins.run_help(
+            self.fuchsia_dir,
+            [],
+            stdout=out_bare,
+            stderr=err_bare,
+        )
+        out_flag = io.StringIO()
+        err_flag = io.StringIO()
+        rc_flag = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["--no-contrib"],
+            stdout=out_flag,
+            stderr=err_flag,
+        )
+        self.assertEqual(rc_bare, 0)
+        self.assertEqual(rc_flag, 0)
+        self.assertEqual(err_bare.getvalue(), "")
+        self.assertEqual(err_flag.getvalue(), "")
+        mock_subprocess.run.assert_not_called()
+        self.assertIn("usage: fx [--dir BUILD_DIR]", out_bare.getvalue())
+        self.assertEqual(out_bare.getvalue(), out_flag.getvalue())
+
     def test_help_vendor_registered_command_via_top_level_help(self) -> None:
         vendor_reg_dir = (
             self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"

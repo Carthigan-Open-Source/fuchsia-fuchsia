@@ -373,7 +373,14 @@ def run_registry(
 
 
 def _can_handle_help_directly(cmd_args: Sequence[str]) -> bool:
-    return len(cmd_args) == 1 and not cmd_args[0].startswith("-")
+    return (
+        not cmd_args
+        or (
+            cmd_args[0].startswith("--")
+            and not cmd_args[0].startswith("--full")
+        )
+        or (len(cmd_args) == 1 and not cmd_args[0].startswith("-"))
+    )
 
 
 @builtin("help", can_handle=_can_handle_help_directly)
@@ -387,10 +394,18 @@ def run_help(
     stderr: TextIO | None = None,
 ) -> int:
     """Built-in implementation of `fx help`."""
-    assert len(args) == 1
-    assert not args[0].startswith("-")
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
+
+    # Bare `fx help` / `fx -h` / `fx --help` (and `--*` flags other than `--full*`)
+    if not args or (
+        args[0].startswith("--") and not args[0].startswith("--full")
+    ):
+        out.write(_SHORT_USAGE)
+        return 0
+
+    assert len(args) == 1
+    assert not args[0].startswith("-")
 
     cmd_name = args[0]
     resolved_bdir = resolve_build_dir(fuchsia_dir, build_dir_override)

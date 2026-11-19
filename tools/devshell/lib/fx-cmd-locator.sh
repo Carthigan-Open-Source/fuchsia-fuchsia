@@ -349,6 +349,35 @@ function resolve_fx_command_dispatch {
   local -r req_vendor="${2:-}"
   [[ -n "${cmd_name}" ]] || return 1
 
+  if [[ -n "${_FX_PRE_RESOLVED_CMD:-}" ]]; then
+    local pre_cmd="${_FX_PRE_RESOLVED_CMD}"
+    local pre_kind="${_FX_PRE_RESOLVED_KIND:-}"
+    local pre_vendor="${_FX_PRE_RESOLVED_VENDOR:-}"
+    local pre_exec="${_FX_PRE_RESOLVED_EXEC:-}"
+    local pre_mode="${_FX_PRE_RESOLVED_MODE:-}"
+    # Clear in-process for direct callers; callers using command substitution
+    # (e.g. scripts/fx) run in a subshell and must also unset these in the
+    # parent shell so they do not leak into executed subcommands.
+    unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
+    if [[ -z "${req_vendor}" && "${pre_cmd}" == "${cmd_name}" ]]; then
+      if [[ "${pre_kind}" == "not_found" || -z "${pre_exec}" ]]; then
+        _fx_registry_log "lookup '${cmd_name}': not found in registry or legacy paths"
+        return 1
+      fi
+      if _fx_registry_log_enabled; then
+        if [[ -n "${pre_vendor}" ]]; then
+          _fx_registry_log "lookup '${cmd_name}': not in vendor registry; falling back to legacy vendor path $(_relative "${pre_exec}")"
+        elif [[ "${pre_kind}" == "legacy_host_tool" || "${pre_mode}" == "legacy_host_tool" ]]; then
+          _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy host-tools binary $(_relative "${pre_exec}")"
+        else
+          _fx_registry_log "lookup '${cmd_name}': not in registry; falling back to legacy path $(_relative "${pre_exec}")"
+        fi
+      fi
+      printf 'legacy\n%s\n\n%s\n1\n' "${pre_vendor}" "${pre_exec}"
+      return 0
+    fi
+  fi
+
   local build_dir=""
   if fx-build-dir-if-present >/dev/null 2>&1; then
     build_dir="${FUCHSIA_BUILD_DIR:-}"

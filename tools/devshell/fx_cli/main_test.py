@@ -17,8 +17,8 @@ import tempfile
 import time
 import unittest
 import zipfile
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TextIO
 from unittest import mock
 
 import main as fx_main
@@ -70,6 +70,36 @@ def _locate_scripts_fx() -> pathlib.Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _isolated_python_env(
+    extra_env: Mapping[str, str],
+    *,
+    executable: str = sys.executable,
+    version_info: tuple[int, int] = (
+        sys.version_info.major,
+        sys.version_info.minor,
+    ),
+) -> dict[str, str]:
+    """Build a minimal env for running sys.executable without workspace PYTHONPATH.
+
+    Under Bazel host_py_test, sys.executable points to the compact
+    @prebuilt_python interpreter (`python<X>.<Y>-real`) whose stdlib lives in a
+    sibling `lib_python<X>.<Y>.zip`. Pass only PYTHONHOME and that stdlib zip so
+    CPython can start on isolated Swarming shards without exposing workspace or
+    runfiles paths on sys.path.
+    """
+    env = dict(extra_env)
+    # Do not call .resolve(): python<X>.<Y>-real is a symlink pointing outside
+    # the compact runtime directory.
+    py_path = pathlib.Path(executable).absolute()
+    stdlib_zip = (
+        py_path.parent / f"lib_python{version_info[0]}.{version_info[1]}.zip"
+    )
+    if py_path.name.endswith("-real") and stdlib_zip.is_file():
+        env["PYTHONHOME"] = str(py_path.parent)
+        env["PYTHONPATH"] = str(stdlib_zip)
+    return env
 
 
 class MainTest(unittest.TestCase):
@@ -164,7 +194,9 @@ class MainTest(unittest.TestCase):
         self.assertIn("Missing command name", str(ctx_empty.exception))
         self.assertTrue(ctx_empty.exception.show_usage)
 
-        stdout_buf = io.StringIO()
+        stdout_buf1 = io.StringIO()
+        stdout_buf2 = io.StringIO()
+        stdout_buf3 = io.StringIO()
         stderr_buf = io.StringIO()
         with mock.patch.object(
             fx_main, "exec_legacy_fx", autospec=True, return_value=0
@@ -172,18 +204,29 @@ class MainTest(unittest.TestCase):
             rc1 = fx_main.main(
                 ["-h"],
                 fuchsia_dir=self.fuchsia_dir,
-                stdout=stdout_buf,
+                stdout=stdout_buf1,
                 stderr=stderr_buf,
             )
             rc2 = fx_main.main(
                 ["-h", "--full"],
                 fuchsia_dir=self.fuchsia_dir,
-                stdout=stdout_buf,
+                stdout=stdout_buf2,
+                stderr=stderr_buf,
+            )
+            rc3 = fx_main.main(
+                ["help", "--no-contrib"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf3,
                 stderr=stderr_buf,
             )
         self.assertEqual(rc1, 0)
         self.assertEqual(rc2, 0)
-        self.assertEqual(mock_legacy.call_count, 2)
+        self.assertEqual(rc3, 0)
+        self.assertIn("usage: fx [--dir BUILD_DIR]", stdout_buf1.getvalue())
+        self.assertEqual(stdout_buf2.getvalue(), "")
+        self.assertEqual(stdout_buf1.getvalue(), stdout_buf3.getvalue())
+        self.assertEqual(stderr_buf.getvalue(), "")
+        mock_legacy.assert_called_once_with(self.fuchsia_dir, ("-h", "--full"))
 
     def test_is_valid_device_supports_all_vars_sh_formats(self) -> None:
         valid_devices = (
@@ -304,13 +347,31 @@ class MainTest(unittest.TestCase):
         self.assertEqual(mock_legacy.call_count, 0)
         self.assertEqual(stdout_buf.getvalue().strip(), str(self.fuchsia_dir))
 
-        # Unmigrated legacy command delegates to scripts/fx-legacy
+        # Unmigrated legacy command delegates to scripts/fx-legacy with pre-resolved env vars
         legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-cmd"
         legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
         legacy_script.chmod(0o755)
 
+        captured_env: dict[str, str] = {}
+
+        def _fake_exec_legacy(fdir: pathlib.Path, argv: Sequence[str]) -> int:
+            del fdir, argv
+            for k in (
+                "_FX_PRE_RESOLVED_CMD",
+                "_FX_PRE_RESOLVED_KIND",
+                "_FX_PRE_RESOLVED_VENDOR",
+                "_FX_PRE_RESOLVED_EXEC",
+                "_FX_PRE_RESOLVED_MODE",
+            ):
+                if k in os.environ:
+                    captured_env[k] = os.environ[k]
+            return 0
+
         with mock.patch.object(
-            fx_main, "exec_legacy_fx", autospec=True, return_value=0
+            fx_main,
+            "exec_legacy_fx",
+            autospec=True,
+            side_effect=_fake_exec_legacy,
         ) as mock_legacy2:
             rc2 = fx_main.main(
                 ["--dir", "out/default", "legacy-cmd", "arg1"],
@@ -320,6 +381,232 @@ class MainTest(unittest.TestCase):
             )
         self.assertEqual(rc2, 0)
         self.assertEqual(mock_legacy2.call_count, 1)
+        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_CMD"), "legacy-cmd")
+        self.assertEqual(
+            captured_env.get("_FX_PRE_RESOLVED_KIND"), "legacy_script"
+        )
+        self.assertEqual(
+            captured_env.get("_FX_PRE_RESOLVED_EXEC"), str(legacy_script)
+        )
+        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_MODE"), "legacy")
+
+    def test_legacy_fallback_pre_resolved_not_found(self) -> None:
+        captured_env: dict[str, str] = {}
+
+        def _fake_exec_legacy(fdir: pathlib.Path, argv: Sequence[str]) -> int:
+            del fdir, argv
+            for k in (
+                "_FX_PRE_RESOLVED_CMD",
+                "_FX_PRE_RESOLVED_KIND",
+                "_FX_PRE_RESOLVED_VENDOR",
+                "_FX_PRE_RESOLVED_EXEC",
+                "_FX_PRE_RESOLVED_MODE",
+            ):
+                if k in os.environ:
+                    captured_env[k] = os.environ[k]
+            return 1
+
+        with mock.patch.object(
+            fx_main,
+            "exec_legacy_fx",
+            autospec=True,
+            side_effect=_fake_exec_legacy,
+        ) as mock_legacy:
+            rc = fx_main.main(
+                ["nonexistent-cmd-xyz"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc, 1)
+        mock_legacy.assert_called_once_with(
+            self.fuchsia_dir, ("nonexistent-cmd-xyz",)
+        )
+        self.assertEqual(
+            captured_env.get("_FX_PRE_RESOLVED_CMD"), "nonexistent-cmd-xyz"
+        )
+        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_KIND"), "not_found")
+        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_EXEC"), "")
+
+    def test_pre_resolved_env_stripped_on_direct_vendor_help_and_reentry(
+        self,
+    ) -> None:
+        stale_env = {
+            "_FX_PRE_RESOLVED_CMD": "stale-cmd",
+            "_FX_PRE_RESOLVED_KIND": "not_found",
+            "_FX_PRE_RESOLVED_VENDOR": "stale-vendor",
+            "_FX_PRE_RESOLVED_EXEC": "/stale/exec",
+            "_FX_PRE_RESOLVED_MODE": "legacy",
+        }
+        pre_keys = tuple(stale_env.keys())
+
+        # Direct registered command must not observe inherited _FX_PRE_RESOLVED_*.
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(
+            "#!/bin/bash\n"
+            "for v in _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND "
+            "_FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE; do\n"
+            '  if [[ -n "${!v+x}" ]]; then echo "LEAKED:${v}=${!v}"; fi\n'
+            "done\n"
+            'echo "CLEAN_DIRECT"\n',
+            encoding="utf-8",
+        )
+        reg_cmd_script.chmod(0o755)
+        with mock.patch.dict(os.environ, stale_env, clear=False):
+            out_direct = io.StringIO()
+            rc_direct = fx_main.main(
+                ["my-reg-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_direct,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_direct, 0)
+        self.assertEqual(out_direct.getvalue().strip(), "CLEAN_DIRECT")
+
+        # `fx vendor <v> <legacy-cmd>` fallback must not populate or forward _FX_PRE_RESOLVED_*.
+        vendor_script = (
+            self.fuchsia_dir
+            / "vendor"
+            / "acme"
+            / "scripts"
+            / "devshell"
+            / "v-legacy"
+        )
+        vendor_script.parent.mkdir(parents=True, exist_ok=True)
+        vendor_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        vendor_script.chmod(0o755)
+
+        vendor_captured: dict[str, str] = {}
+
+        def _capture_vendor(fdir: pathlib.Path, argv: Sequence[str]) -> int:
+            del fdir, argv
+            for k in pre_keys:
+                if k in os.environ:
+                    vendor_captured[k] = os.environ[k]
+            return 0
+
+        with mock.patch.dict(os.environ, stale_env, clear=False):
+            with mock.patch.object(
+                fx_main,
+                "exec_legacy_fx",
+                autospec=True,
+                side_effect=_capture_vendor,
+            ) as mock_vendor_legacy:
+                rc_vendor = fx_main.main(
+                    ["vendor", "acme", "v-legacy"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_vendor, 0)
+        mock_vendor_legacy.assert_called_once_with(
+            self.fuchsia_dir, ("vendor", "acme", "v-legacy")
+        )
+        self.assertEqual(vendor_captured, {})
+
+        # `fx help --full` fallback must not forward inherited _FX_PRE_RESOLVED_*.
+        help_captured: dict[str, str] = {}
+
+        def _capture_help(fdir: pathlib.Path, argv: Sequence[str]) -> int:
+            del fdir, argv
+            for k in pre_keys:
+                if k in os.environ:
+                    help_captured[k] = os.environ[k]
+            return 0
+
+        with mock.patch.dict(os.environ, stale_env, clear=False):
+            with mock.patch.object(
+                fx_main,
+                "exec_legacy_fx",
+                autospec=True,
+                side_effect=_capture_help,
+            ) as mock_help_legacy:
+                rc_help = fx_main.main(
+                    ["help", "--full"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_help, 0)
+        mock_help_legacy.assert_called_once_with(
+            self.fuchsia_dir, ("help", "--full")
+        )
+        self.assertEqual(help_captured, {})
+
+        # `run_fx_reentry` on a legacy command must neither populate nor forward _FX_PRE_RESOLVED_*.
+        legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-re"
+        legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        legacy_script.chmod(0o755)
+        reentry_script = self.fuchsia_dir / "scripts" / "fx-reentry"
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text(
+            "#!/bin/bash\n"
+            "for v in _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND "
+            "_FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE; do\n"
+            '  if [[ -n "${!v+x}" ]]; then echo "LEAKED:${v}=${!v}"; fi\n'
+            "done\n"
+            'echo "CLEAN_REENTRY|$*"\n',
+            encoding="utf-8",
+        )
+        reentry_script.chmod(0o755)
+        with mock.patch.dict(
+            os.environ, {**stale_env, "FX_ENTRY_CMD": "parent"}, clear=False
+        ):
+            out_reentry = io.StringIO()
+            rc_reentry = fx_main.run_fx_reentry(
+                self.fuchsia_dir,
+                ["legacy-re", "arg1"],
+                stdout=out_reentry,
+                stderr=io.StringIO(),
+            )
+            remaining = {k: os.environ[k] for k in pre_keys if k in os.environ}
+        self.assertEqual(rc_reentry, 0)
+        self.assertEqual(
+            out_reentry.getvalue().strip(), "CLEAN_REENTRY|legacy-re arg1"
+        )
+        self.assertEqual(remaining, {})
+
+    @mock.patch.object(fx_main, "_run_iterative", autospec=True, spec_set=True)
+    def test_iterative_mode_does_not_populate_pre_resolved_env(
+        self, mock_iterative: mock.MagicMock
+    ) -> None:
+        reg_file = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        observed_after_rerun: dict[str, str] = {}
+
+        def _fake_iterative(
+            fdir: pathlib.Path,
+            display_name: str,
+            run_cmd: Callable[[], int],
+            *,
+            stdout: TextIO | None = None,
+        ) -> int:
+            del fdir, display_name, stdout
+            # Simulate the registered tool disappearing before the next iteration.
+            reg_file.write_text("{}", encoding="utf-8")
+            rc_rerun = run_cmd()
+            for k in (
+                "_FX_PRE_RESOLVED_CMD",
+                "_FX_PRE_RESOLVED_KIND",
+                "_FX_PRE_RESOLVED_VENDOR",
+                "_FX_PRE_RESOLVED_EXEC",
+                "_FX_PRE_RESOLVED_MODE",
+            ):
+                if k in os.environ:
+                    observed_after_rerun[k] = os.environ[k]
+            return rc_rerun
+
+        mock_iterative.side_effect = _fake_iterative
+        rc = fx_main.main(
+            ["-i", "my-reg-cmd"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc, 0)
+        mock_iterative.assert_called_once()
+        self.assertEqual(observed_after_rerun, {})
 
     @mock.patch.object(
         fx_main.metrics,
@@ -873,7 +1160,7 @@ class MainTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("BypassSandbox: true", stderr_buf.getvalue())
 
-            # help command is allowed
+            # help command is allowed and handled directly in Python
             stdout_buf_help = io.StringIO()
             stderr_buf_help = io.StringIO()
             with mock.patch.object(
@@ -886,7 +1173,10 @@ class MainTest(unittest.TestCase):
                     stderr=stderr_buf_help,
                 )
             self.assertEqual(rc_help, 0)
-            self.assertEqual(mock_legacy.call_count, 1)
+            self.assertEqual(mock_legacy.call_count, 0)
+            self.assertIn(
+                "usage: fx [--dir BUILD_DIR]", stdout_buf_help.getvalue()
+            )
             self.assertNotIn("BypassSandbox: true", stderr_buf_help.getvalue())
 
     def _setup_scripts_fx_sandbox(
@@ -1945,17 +2235,52 @@ class MainTest(unittest.TestCase):
                 script_to_run = extract_dir / "main.py"
             completed = subprocess.run(
                 [sys.executable, "-S", str(script_to_run), "get-src-dir"],
-                env={
-                    "FUCHSIA_DIR": str(fuchsia_dir),
-                    "PYTHONSAFEPATH": "1",
-                    "PATH": os.environ.get("PATH", ""),
-                },
+                env=_isolated_python_env(
+                    {
+                        "FUCHSIA_DIR": str(fuchsia_dir),
+                        "PYTHONSAFEPATH": "1",
+                        "PATH": os.environ.get("PATH", ""),
+                    }
+                ),
                 capture_output=True,
                 text=True,
                 check=False,
             )
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
         self.assertEqual(completed.stdout.strip(), str(fuchsia_dir))
+
+    def test_isolated_python_env_preserves_only_compact_stdlib(self) -> None:
+        base_env = {"FUCHSIA_DIR": "/tmp/fuchsia", "PYTHONSAFEPATH": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            regular_dir = tmp_path / "regular_python" / "bin"
+            regular_dir.mkdir(parents=True)
+            regular_py = regular_dir / "python3.14"
+            regular_py.write_text("", encoding="utf-8")
+
+            compact_dir = tmp_path / "prebuilt_python"
+            compact_dir.mkdir()
+            compact_py = compact_dir / "python3.14-real"
+            compact_py.symlink_to(regular_py)
+            stdlib_zip = compact_dir / "lib_python3.14.zip"
+            stdlib_zip.write_text("", encoding="utf-8")
+
+            compact_env = _isolated_python_env(
+                base_env,
+                executable=str(compact_py),
+                version_info=(3, 14),
+            )
+            self.assertEqual(compact_env["FUCHSIA_DIR"], "/tmp/fuchsia")
+            self.assertEqual(compact_env["PYTHONSAFEPATH"], "1")
+            self.assertEqual(compact_env["PYTHONHOME"], str(compact_dir))
+            self.assertEqual(compact_env["PYTHONPATH"], str(stdlib_zip))
+
+            regular_env = _isolated_python_env(
+                base_env,
+                executable=str(regular_py),
+                version_info=(3, 14),
+            )
+            self.assertEqual(regular_env, base_env)
 
     @mock.patch.object(
         fx_main.metrics,

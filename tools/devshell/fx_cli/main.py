@@ -33,6 +33,20 @@ import registry
 _DEBUGINFOD_PUBLIC_URL = "https://storage.googleapis.com/fuchsia-artifacts"
 _INOTIFY_EXCLUDE_REGEX = r"/(\.|lock|compile_commands.json|lcov.info)"
 _INOTIFY_BATCH_TIMEOUT_SEC = 0.01
+_PRE_RESOLVED_ENV_VARS = (
+    "_FX_PRE_RESOLVED_CMD",
+    "_FX_PRE_RESOLVED_KIND",
+    "_FX_PRE_RESOLVED_VENDOR",
+    "_FX_PRE_RESOLVED_EXEC",
+    "_FX_PRE_RESOLVED_MODE",
+)
+
+
+def _clear_pre_resolved_env() -> None:
+    """Remove any inherited pre-resolved dispatch handoff variables."""
+    for key in _PRE_RESOLVED_ENV_VARS:
+        os.environ.pop(key, None)
+
 
 _FORWARDED_SIGNALS = tuple(
     sig
@@ -429,6 +443,7 @@ def _dispatch_direct_command(
     build_dir_override: str | None = None,
     no_build: bool | None = None,
     force_build: bool | None = None,
+    pre_resolved_out: dict[str, str] | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     before_execute: Callable[[], None] | None = None,
@@ -493,6 +508,16 @@ def _dispatch_direct_command(
 
     kind = dispatch.kind
     if kind not in ("registered_script", "registered_target"):
+        if pre_resolved_out is not None and vendor is None:
+            pre_resolved_out["_FX_PRE_RESOLVED_CMD"] = target_cmd
+            pre_resolved_out["_FX_PRE_RESOLVED_KIND"] = str(kind or "")
+            pre_resolved_out["_FX_PRE_RESOLVED_VENDOR"] = str(
+                dispatch.vendor or ""
+            )
+            pre_resolved_out["_FX_PRE_RESOLVED_EXEC"] = str(
+                dispatch.exec_path or ""
+            )
+            pre_resolved_out["_FX_PRE_RESOLVED_MODE"] = str(dispatch.mode or "")
         return None
 
     lookup_name = f"vendor {vendor} {target_cmd}" if vendor else target_cmd
@@ -752,6 +777,7 @@ def run_fx_reentry(
     """Handle `fx fx-reentry [-f] <cmd> [args...]`."""
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
+    _clear_pre_resolved_env()
     if not os.environ.get("FX_ENTRY_CMD"):
         print(
             "ERROR: Attempting to use fx-reentry without FX_ENTRY_CMD set. "
@@ -798,6 +824,7 @@ def main(
     raw_argv = tuple(sys.argv[1:] if argv is None else argv)
 
     env_start = os.environ.pop("_FX_START_TIME_MICROS", "")
+    _clear_pre_resolved_env()
     try:
         start_time_micros = (
             int(env_start) if env_start else int(time.time() * 1_000_000)
@@ -876,6 +903,7 @@ def main(
 
     def _invoke_direct(
         before_execute: Callable[[], None] | None = None,
+        pre_resolved_out: dict[str, str] | None = None,
     ) -> int | None:
         return _dispatch_direct_command(
             fuchsia_dir,
@@ -884,12 +912,17 @@ def main(
             build_dir_override=parsed.build_dir,
             no_build=True if parsed.no_build else None,
             force_build=True if parsed.force_build else None,
+            pre_resolved_out=pre_resolved_out,
             stdout=out,
             stderr=err,
             before_execute=before_execute,
         )
 
-    rc = _invoke_direct(before_execute=_on_before_execute)
+    pre_resolved_env: dict[str, str] = {}
+    rc = _invoke_direct(
+        before_execute=_on_before_execute,
+        pre_resolved_out=pre_resolved_env,
+    )
     if rc is not None:
         if parsed.iterative and rc != 130 and parsed.command_name != "help":
             display_name = " ".join((parsed.command_name, *parsed.command_args))
@@ -922,6 +955,7 @@ def main(
     # Not a built-in or registered command: hand off to the bash dispatcher.
     os.environ.clear()
     os.environ.update(orig_env)
+    os.environ.update(pre_resolved_env)
     os.environ["_FX_START_TIME_MICROS"] = str(start_time_micros)
     return exec_legacy_fx(fuchsia_dir, raw_argv)
 

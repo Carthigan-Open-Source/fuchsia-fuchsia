@@ -769,7 +769,7 @@ TEST_single_python_invocation_per_command_dispatch() {
   cat > "${py_wrapper}" <<EOF
 #!/bin/bash
 for arg in "\$@"; do
-  if [[ "\${arg}" == *"locator.py"* || "\${arg}" == *"registry.py"* ]]; then
+  if [[ "\${arg}" == *"main.py"* || "\${arg}" == *"locator.py"* || "\${arg}" == *"registry.py"* ]]; then
     printf '%s\n' "\$*" >> "${BT_TEMP_DIR}/_py_calls.log"
     break
   fi
@@ -881,10 +881,10 @@ EOF
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${help_built}" "BUILT_TARGET_HELP"
   BT_EXPECT_EQ "$(_count_py_calls)" 1
 
-  # 5. fx help --full
+  # 5. fx help --full (via fx-legacy)
   : > "${BT_TEMP_DIR}/_py_calls.log"
   local help_full
-  help_full="$("${fx}" help --full 2>/dev/null)"
+  help_full="$(FX_PYTHON_CLI=0 "${fx}" help --full 2>/dev/null)"
   BT_EXPECT_EQ $? 0
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "${help_full}" "single-sh"
   BT_EXPECT_EQ "$(_count_py_calls)" 1
@@ -907,6 +907,60 @@ EOF
   BT_EXPECT_EQ $? 0
   BT_EXPECT_EQ "${out_vendor}" "V_SINGLE_OK|"
   BT_EXPECT_EQ "$(_count_py_calls)" 1
+
+  # 8. fx <legacy-unregistered-cmd> via Python front door spawns main.py once,
+  # does NOT spawn locator.py a second time, and clears _FX_PRE_RESOLVED_*
+  # before invoking the subcommand.
+  cat > "${BT_TEMP_DIR}/tools/devshell/legacy-single-py" <<'EOF'
+#!/bin/bash
+for v in _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE; do
+  if [[ -n "${!v+x}" ]]; then
+    echo "LEAKED:${v}=${!v}" >&2
+    exit 99
+  fi
+done
+echo "LEGACY_SINGLE_PY_OK|$*"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/legacy-single-py"
+  : > "${BT_TEMP_DIR}/_py_calls.log"
+  local out_legacy_single
+  out_legacy_single="$(FX_PYTHON_CLI=1 "${fx}" legacy-single-py arg1 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_legacy_single}" "LEGACY_SINGLE_PY_OK|arg1"
+  BT_EXPECT_EQ "$(_count_py_calls)" 1
+
+  # 9. Inherited stale _FX_PRE_RESOLVED_* env vars are ignored on non-fallback
+  # legacy invocations (FX_PYTHON_CLI=0).
+  local out_stale_legacy
+  out_stale_legacy="$(
+    _FX_PRE_RESOLVED_CMD=legacy-single-py \
+    _FX_PRE_RESOLVED_KIND=not_found \
+    _FX_PRE_RESOLVED_EXEC="" \
+    FX_PYTHON_CLI=0 "${fx}" legacy-single-py from-stale 2>/dev/null
+  )"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_EQ "${out_stale_legacy}" "LEGACY_SINGLE_PY_OK|from-stale"
+
+  # 10. Bare `fx help` via Python front door prints short usage in 1 Python call.
+  : > "${BT_TEMP_DIR}/_py_calls.log"
+  local out_bare_help
+  out_bare_help="$(FX_PYTHON_CLI=1 "${fx}" help 2>/dev/null)"
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out_bare_help}" "usage: fx [--dir BUILD_DIR]"
+  BT_EXPECT_EQ "$(_count_py_calls)" 1
+
+  # 11. Unknown command via Python front door uses pre-resolved not_found fast
+  # path (spawns main.py once and does NOT spawn locator.py).
+  : > "${BT_TEMP_DIR}/_py_calls.log"
+  local rc_unknown=0
+  FX_PYTHON_CLI=1 "${fx}" nonexistent-single-py-cmd >/dev/null 2>&1 || rc_unknown=$?
+  BT_EXPECT_EQ "${rc_unknown}" 1
+  if ! grep -q "main.py" "${BT_TEMP_DIR}/_py_calls.log"; then
+    BT_FAIL "Expected unknown command to invoke main.py, log: $(<"${BT_TEMP_DIR}/_py_calls.log")"
+  fi
+  if grep -q "locator.py" "${BT_TEMP_DIR}/_py_calls.log"; then
+    BT_FAIL "Expected unknown command not to spawn locator.py after main.py pre-resolution, log: $(<"${BT_TEMP_DIR}/_py_calls.log")"
+  fi
 }
 
 TEST_supports_spaces_in_fuchsia_dir() {

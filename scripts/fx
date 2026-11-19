@@ -297,6 +297,9 @@ esac
 # Experimental opt-in (FX_PYTHON_CLI=1) to dispatch through the Python front
 # door (tools/devshell/fx_cli/main.py). Unregistered commands re-exec this
 # script with _FX_LEGACY_FALLBACK=1 to run the bash dispatcher below.
+if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]]; then
+  unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
+fi
 if [[ "${_FX_LEGACY_FALLBACK:-0}" == "1" ]]; then
   unset _FX_LEGACY_FALLBACK
 elif [[ "${FX_PYTHON_CLI:-0}" != "0" ]]; then
@@ -495,6 +498,7 @@ while [[ $# -ne 0 ]]; do
       break
       ;;
     help|--help|-h)
+      unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
       if [[ "$2" =~ ^\-\-full ]]; then
         shift
         fullhelp "$@"
@@ -553,6 +557,7 @@ _raw_command_path=""
 _find_status=1
 _dispatch_info="$(resolve_fx_command_dispatch "${command_name}")"
 _dispatch_rc=$?
+unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
 if [[ ${_dispatch_rc} -eq 2 ]]; then
   exit 2
 elif [[ ${_dispatch_rc} -eq 0 ]]; then
