@@ -21,7 +21,6 @@ class ConsoleResponse(BaseModel):
 class ConsoleRequest(BaseRequest[ConsoleResponse]):
     """Request execution of a raw zxdb console command."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["console"] = COMMAND_NAME
     input: str
     thread_id: int | None = Field(

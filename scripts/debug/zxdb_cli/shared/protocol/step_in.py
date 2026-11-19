@@ -14,7 +14,6 @@ COMMAND_NAME: Final = "step-in"
 class StepInRequest(BaseRequest[dict[str, Any]]):
     """Request to step into a function call."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["step-in"] = COMMAND_NAME
     thread_id: int = Field(validation_alias=THREAD_ID_ALIAS)
     single_thread: bool | None = None

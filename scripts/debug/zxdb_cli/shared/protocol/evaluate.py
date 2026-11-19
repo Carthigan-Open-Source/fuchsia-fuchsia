@@ -22,7 +22,6 @@ class EvaluateResponse(BaseModel):
 class EvaluateRequest(BaseRequest[EvaluateResponse]):
     """Request evaluation of an expression in a given stack frame."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["evaluate"] = COMMAND_NAME
     thread_id: int = Field(validation_alias=THREAD_ID_ALIAS)
 

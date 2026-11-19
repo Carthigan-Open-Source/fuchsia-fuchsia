@@ -31,6 +31,5 @@ class ThreadsResponse(BaseModel):
 class ThreadsRequest(BaseRequest[ThreadsResponse]):
     """Request list of threads."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["threads"] = COMMAND_NAME
     response_type: ClassVar[Any] = ThreadsResponse

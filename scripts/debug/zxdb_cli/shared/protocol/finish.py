@@ -13,7 +13,6 @@ COMMAND_NAME: Final = "finish"
 class FinishRequest(BaseRequest[dict[str, Any]]):
     """Request to finish execution of current frame (step out)."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["finish"] = COMMAND_NAME
     thread_id: int = Field(validation_alias=THREAD_ID_ALIAS)
     single_thread: bool | None = None

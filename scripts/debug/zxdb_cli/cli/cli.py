@@ -206,7 +206,7 @@ async def main(args: list[str]) -> int:
     assert req is not None
     assert isinstance(req, BaseRequest)
     if parsed_args.ack_seq is not None:
-        req.ack_seq = parsed_args.ack_seq
+        req = req.model_copy(update={"ack_seq": parsed_args.ack_seq})
     return await send_command(req)
 
 

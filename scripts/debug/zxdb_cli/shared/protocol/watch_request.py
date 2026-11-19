@@ -33,7 +33,6 @@ class WatchRequest(BaseRequest[dict[str, Any]]):
     To clear all active watchpoints, set `clear=True`.
     """
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["watch"] = COMMAND_NAME
     name: str = ""
     thread_id: int | None = Field(

@@ -36,7 +36,6 @@ class DriverListResponse(BaseModel):
 class DriverListRequest(BaseRequest[DriverListResponse]):
     """Request to list running driver_hosts, drivers, and device nodes."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["driver-list"] = COMMAND_NAME
     filter: str | None = None
     response_type: ClassVar[Any] = DriverListResponse

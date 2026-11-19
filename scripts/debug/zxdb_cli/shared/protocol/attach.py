@@ -13,7 +13,6 @@ COMMAND_NAME: Final = "attach"
 class AttachRequest(BaseRequest[dict[str, Any]]):
     """Request to attach to a process or driver_host."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["attach"] = COMMAND_NAME
     # Place 'int' first in the Union to avoid Pydantic standard coercion of
     # PIDs to strings.

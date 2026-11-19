@@ -13,7 +13,6 @@ COMMAND_NAME: Final = "continue"
 class ContinueRequest(BaseRequest[dict[str, Any]]):
     """Request to resume execution of a thread."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["continue"] = COMMAND_NAME
     thread_id: int = Field(validation_alias=THREAD_ID_ALIAS)
     single_thread: bool | None = None

@@ -13,7 +13,6 @@ COMMAND_NAME: Final = "detach"
 class DetachRequest(BaseRequest[dict[str, Any]]):
     """Request to detach from a process."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["detach"] = COMMAND_NAME
     pid: int | None = None
     all: bool = False

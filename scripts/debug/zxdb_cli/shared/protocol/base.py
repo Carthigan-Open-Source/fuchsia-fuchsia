@@ -48,10 +48,12 @@ class BaseRequest(BaseModel, Generic[T_Resp]):
     """Base class for all requests.
 
     Pydantic models only accept keyword arguments, so instantiation is already
-    keyword-only.
+    keyword-only. Requests are frozen (read-only) so that subclasses can
+    narrow `command` and `last_seen_seq` in a type-safe way; use
+    `model_copy(update=...)` to derive a modified request.
     """
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     command: str
     last_seen_seq: int | None = None

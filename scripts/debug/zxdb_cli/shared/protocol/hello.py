@@ -12,7 +12,6 @@ COMMAND_NAME: Final = "hello"
 class HelloRequest(BaseRequest[dict[str, Any]]):
     """Initial handshake request to verify protocol version."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["hello"] = COMMAND_NAME
     version: int
     response_type: ClassVar[Any] = dict[str, Any]

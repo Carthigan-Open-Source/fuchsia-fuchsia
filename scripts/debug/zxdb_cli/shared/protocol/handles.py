@@ -38,7 +38,6 @@ class HandlesResponse(BaseModel):
 class HandlesRequest(BaseRequest[HandlesResponse]):
     """Request the Zircon handle table for a target process."""
 
-    # pyrefly: ignore[bad-override-mutable-attribute]
     command: Literal["handles"] = COMMAND_NAME
     pid: int | None = None
     type: str | None = None
