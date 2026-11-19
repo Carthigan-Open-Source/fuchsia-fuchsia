@@ -148,6 +148,12 @@ closed protocol PairingDelegate {
     /// response is received. The OnPairingComplete method will be called when this
     /// occurs.  Any response sent in this case will be ignored.
     ///
+    /// This request is not ordered with respect to other protocols such as
+    /// `fuchsia.bluetooth.le` or `Access.WatchPeers`. A delegate may receive a
+    /// pairing request for a peer before being notified of that peer or its
+    /// connection on another protocol, and should use the provided `peer`
+    /// information rather than assuming prior notification.
+    ///
     /// + request `peer` information about the peer being paired
     /// + request `method` method of pairing active. See `PairingMethod`
     /// + request `displayed_passkey` a passkey to display to the user if
@@ -303,6 +309,12 @@ closed protocol PairingDelegate2 {
     /// Multiple requests can be active at one time for different peers, and
     /// requests can outlive this protocol.  Dropping the request protocol will
     /// automatically reject the pairing.
+    ///
+    /// This request is not ordered with respect to other protocols such as
+    /// `fuchsia.bluetooth.le` or `Access.WatchPeers`. A delegate may receive a
+    /// pairing request for a peer before being notified of that peer or its
+    /// connection on another protocol, and should use the provided `peer`
+    /// information rather than assuming prior notification.
     ///
     /// All fields will always be present.
     strict StartRequest(resource table {
