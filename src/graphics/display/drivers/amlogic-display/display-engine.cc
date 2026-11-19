@@ -526,21 +526,33 @@ display::ConfigCheckResult DisplayEngine::CheckConfiguration(
     // Validate that the image ID was previously imported and that its actual
     // buffer dimensions match the layer's declared metadata.
     if (layer.image_id() != display::kInvalidDriverImageId) {
-      fbl::AutoLock image_lock(&image_mutex_);
-      auto image_it = imported_images_.find(layer.image_id());
-      if (image_it == imported_images_.end()) {
-        fdf::warn("CheckConfig failure: unknown image ID {}", layer.image_id().value());
-        return display::ConfigCheckResult::kInvalidConfig;
+      bool image_is_afbc = false;
+      {
+        fbl::AutoLock image_lock(&image_mutex_);
+        auto image_it = imported_images_.find(layer.image_id());
+        if (image_it == imported_images_.end()) {
+          fdf::warn("CheckConfig failure: unknown image ID {}", layer.image_id().value());
+          return display::ConfigCheckResult::kInvalidConfig;
+        }
+        if (image_it->image_width !=
+                static_cast<uint32_t>(layer.image_metadata().dimensions().width()) ||
+            image_it->image_height !=
+                static_cast<uint32_t>(layer.image_metadata().dimensions().height())) {
+          fdf::warn("CheckConfig failure: image ID {} dimensions {}x{} do not match layer {}x{}",
+                    layer.image_id().value(), image_it->image_width, image_it->image_height,
+                    layer.image_metadata().dimensions().width(),
+                    layer.image_metadata().dimensions().height());
+          return display::ConfigCheckResult::kUnsupportedConfig;
+        }
+        image_is_afbc = image_it->is_afbc;
       }
-      if (image_it->image_width !=
-              static_cast<uint32_t>(layer.image_metadata().dimensions().width()) ||
-          image_it->image_height !=
-              static_cast<uint32_t>(layer.image_metadata().dimensions().height())) {
-        fdf::warn("CheckConfig failure: image ID {} dimensions {}x{} do not match layer {}x{}",
-                  layer.image_id().value(), image_it->image_width, image_it->image_height,
-                  layer.image_metadata().dimensions().width(),
-                  layer.image_metadata().dimensions().height());
-        return display::ConfigCheckResult::kUnsupportedConfig;
+      if (image_is_afbc) {
+        fbl::AutoLock capture_lock(&capture_mutex_);
+        if (current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
+          fdf::warn(
+              "CheckConfig failure: AFBC layers are not supported while display capture is active");
+          return display::ConfigCheckResult::kUnsupportedConfig;
+        }
       }
     }
   }
@@ -587,9 +599,18 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
     if (!display_attached_ || display_id != display_id_) {
       return;
     }
-    // Since Amlogic does not support plug'n play (fixed display), there is no way
-    // a checked configuration could be invalid at this point.
-    video_input_unit_->FlipOnVsync(layers[0], *image_it, display_mode, color_conversion,
+    const ImageInfo& image_info = *image_it;
+    {
+      fbl::AutoLock capture_lock(&capture_mutex_);
+      if (image_info.is_afbc &&
+          current_capture_target_image_id_ != display::kInvalidDriverCaptureImageId) {
+        fdf::error("Refusing to apply AFBC configuration while display capture is in progress");
+        return;
+      }
+      current_image_is_afbc_ = image_info.is_afbc;
+    }
+
+    video_input_unit_->FlipOnVsync(layers[0], image_info, display_mode, color_conversion,
                                    config_stamp);
   } else {
     if (fully_initialized()) {
@@ -602,6 +623,10 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
         }
       }
       video_input_unit_->DisableLayer(config_stamp);
+      {
+        fbl::AutoLock lock2(&capture_mutex_);
+        current_image_is_afbc_ = false;
+      }
     }
   }
 }
@@ -950,6 +975,11 @@ zx::result<> DisplayEngine::StartCapture(display::DriverCaptureImageId capture_i
   if (!fully_initialized()) {
     fdf::error("Failed to start capture before initializing the display");
     return zx::error(ZX_ERR_SHOULD_WAIT);
+  }
+
+  if (current_image_is_afbc_) {
+    fdf::error("Display capture is not supported while displaying AFBC images");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
   const CaptureImageInfo& info = *it;
