@@ -91,6 +91,7 @@ constexpr zx::duration kSnapshotSharedRequestWindow = zx::sec(5);
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 constexpr char kDeviceIdPath[] = "/data/device_id.txt";
 constexpr char kCurrentLogsDir[] = "/cache/current_system_logs";
+constexpr char kPreviousLogsDir[] = "/cache/previous_system_logs";
 constexpr char kPreviousLogsFilePath[] = "/tmp/log.system.previous_boot.txt";
 constexpr char kPreviousBootKernelLogPath[] = "/tmp/log.kernel.previous_boot.txt";
 constexpr char kPreviousBootInspectPath[] = "/tmp/inspect.previous_boot.json";

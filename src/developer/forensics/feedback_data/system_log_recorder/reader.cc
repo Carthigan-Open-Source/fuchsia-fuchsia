@@ -237,7 +237,7 @@ fit::result<ReaderError, ConcatenateResult> Concatenate(const std::string& logs_
 
   // Only read the files the writer created, which are named after their number. The lower the
   // number, the older the file.
-  const std::vector<uint64_t> file_nums = GetNumberedFiles(logs_dir);
+  const std::vector<uint64_t> file_nums = GetNumberedEntries(logs_dir, EntryType::kFile);
 
   std::string uncompressed_log;
   uncompressed_log.reserve(max_decompressed_size.ToBytes());
@@ -292,7 +292,7 @@ std::optional<zx::time_boot> ApproximateLastTimestamp(const std::string& logs_di
                                                       Decoder* decoder) {
   // Check the files from newest to oldest because the newest file may not have a timestamp yet,
   // e.g., right after the writer started a new file.
-  const std::vector<uint64_t> file_nums = GetNumberedFiles(logs_dir);
+  const std::vector<uint64_t> file_nums = GetNumberedEntries(logs_dir, EntryType::kFile);
   for (auto it = file_nums.rbegin(); it != file_nums.rend(); ++it) {
     std::string encoded_log;
     if (!files::ReadFileToString(files::JoinPath(logs_dir, std::to_string(*it)), &encoded_log)) {

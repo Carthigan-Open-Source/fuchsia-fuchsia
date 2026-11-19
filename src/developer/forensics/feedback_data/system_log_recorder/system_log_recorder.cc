@@ -58,7 +58,8 @@ SystemLogRecorder::SystemLogRecorder(async_dispatcher_t* archive_dispatcher,
                          : std::nullopt),
       log_source_(archive_dispatcher, std::move(services), &store_),
       writer_(write_dispatcher, std::in_place, write_parameters.logs_dir,
-              write_parameters.max_num_files, write_parameters.total_log_size, std::move(decoder)),
+              write_parameters.max_num_files, write_parameters.total_log_size, std::move(decoder),
+              write_parameters.previous_logs_dir),
       receiver_(this, archive_dispatcher),
       next_collection_id_(0) {}
 

@@ -153,7 +153,7 @@ TEST(ReaderTest, SortsMessages) {
   LogMessageStore store(StorageSize::Kilobytes(8), StorageSize::Kilobytes(8), &redactor,
                         MakeIdentityEncoder(), /*ignore_before_timestamp=*/std::nullopt);
   SystemLogWriter writer(temp_dir.path(), /*max_num_files=*/1u, kTotalLogSize,
-                         std::make_unique<IdentityDecoder>());
+                         std::make_unique<IdentityDecoder>(), /*previous_logs_dir=*/std::nullopt);
 
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0", zx::msec(0))));
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 3", zx::msec(3))));
@@ -273,7 +273,7 @@ TEST(ReaderTest, SortsMessagesMultipleFiles) {
   LogMessageStore store(kMaxLogLineSize * 4, kMaxLogLineSize * 4, &redactor, MakeIdentityEncoder(),
                         /*ignore_before_timestamp=*/std::nullopt);
   SystemLogWriter writer(temp_dir.path(), /*max_num_files=*/8u, kTotalLogSize,
-                         std::make_unique<IdentityDecoder>());
+                         std::make_unique<IdentityDecoder>(), /*previous_logs_dir=*/std::nullopt);
 
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0", zx::msec(0))));
   EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 3", zx::msec(3))));

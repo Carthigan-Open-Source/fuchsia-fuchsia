@@ -28,7 +28,7 @@ std::optional<uint64_t> ParseEntryNumber(const std::string& name) {
 
 }  // namespace
 
-std::vector<uint64_t> GetNumberedFiles(const std::string& dir) {
+std::vector<uint64_t> GetNumberedEntries(const std::string& dir, const EntryType type) {
   std::vector<std::string> names;
   if (!files::ReadDirContents(dir, &names)) {
     return {};
@@ -37,7 +37,14 @@ std::vector<uint64_t> GetNumberedFiles(const std::string& dir) {
   std::vector<uint64_t> numbers;
   for (const std::string& name : names) {
     const std::optional<uint64_t> number = ParseEntryNumber(name);
-    if (number.has_value() && files::IsFile(files::JoinPath(dir, name))) {
+    if (!number.has_value()) {
+      continue;
+    }
+
+    const std::string path = files::JoinPath(dir, name);
+    const bool matches_type =
+        (type == EntryType::kFile) ? files::IsFile(path) : files::IsDirectory(path);
+    if (matches_type) {
       numbers.push_back(*number);
     }
   }

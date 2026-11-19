@@ -966,6 +966,43 @@ TEST_F(SystemLogRecorderMultiDispatcherTest, RestartResumesPersistingAfterCacheP
 )");
 }
 
+TEST_F(SystemLogRecorderMultiDispatcherTest, EvictsPreviousBootLogsWhenBudgetReached) {
+  std::unique_ptr<async::LoopInterface> write_loop = test_loop().StartNewLoop();
+
+  files::ScopedTempDir temp_dir;
+  const std::string logs_dir = files::JoinPath(temp_dir.path(), "current_logs");
+  const std::string previous_logs_dir = files::JoinPath(temp_dir.path(), "previous_logs");
+  const std::string boot_0_dir = files::JoinPath(previous_logs_dir, "0");
+  ASSERT_TRUE(files::CreateDirectory(boot_0_dir));
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_0_dir, "0"), "prev0"));
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_0_dir, "boot_info.json"), "{}"));
+
+  const zx::duration kWriterPeriod = zx::sec(1);
+  const StorageSize kWriteSize = StorageSize::Kilobytes(1);
+
+  // With max_num_files = 1 and 1 previous-boot file already on disk, starting file 0 in the
+  // current boot evicts the previous-boot log file while keeping boot_info.json.
+  SystemLogRecorder recorder(dispatcher(), write_loop->dispatcher(), services(),
+                             SystemLogRecorder::WriteParameters{
+                                 .period = kWriterPeriod,
+                                 .max_write_size = kWriteSize,
+                                 .logs_dir = logs_dir,
+                                 .previous_logs_dir = previous_logs_dir,
+                                 .max_num_files = 1u,
+                                 .total_log_size = kWriteSize,
+                                 .fallback_buffer_size = kFallbackLogBufferSize,
+                             },
+                             std::make_unique<IdentityRedactor>(inspect::BoolProperty()),
+                             std::make_unique<ProductionEncoder>(),
+                             std::make_unique<ProductionDecoder>());
+
+  RunLoopUntilIdle();
+
+  EXPECT_FALSE(files::IsFile(files::JoinPath(boot_0_dir, "0")));
+  EXPECT_TRUE(files::IsFile(files::JoinPath(boot_0_dir, "boot_info.json")));
+  EXPECT_TRUE(files::IsFile(files::JoinPath(logs_dir, "0")));
+}
+
 }  // namespace
 }  // namespace system_log_recorder
 }  // namespace feedback_data
