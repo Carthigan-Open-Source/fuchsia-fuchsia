@@ -111,6 +111,19 @@ async fn new_device_connection(
     resolution.get_connection(ctx).await.map_err(anyhow::Error::from)
 }
 
+// Checks that a strict context has the settings that strict mode can't default, so that a
+// missing one is reported when the context is created rather than at the first connection.
+fn check_strict_config(context: &EnvironmentContext) -> Result<()> {
+    if let Err(e) = context.get_shared_data_path() {
+        anyhow::bail!("A strict context requires `shared_data` in its config: {e}");
+    }
+    let keys: Vec<PathBuf> = context.get(ffx_config::keys::SSH_PRIVATE_KEY).unwrap_or_default();
+    if !keys.iter().any(|key| !key.as_os_str().is_empty()) {
+        anyhow::bail!("A strict context requires `ssh.priv` in its config");
+    }
+    Ok(())
+}
+
 impl EnvContext {
     pub(crate) fn write_err<T: std::fmt::Display>(&self, thread_id: std::thread::ThreadId, err: T) {
         let lib = self.lib_ctx.upgrade().expect("library context instance deallocated early");
@@ -121,11 +134,18 @@ impl EnvContext {
         self.lib_ctx.upgrade().expect("library context instance deallocated early")
     }
 
+    /// Creates a context configured by `config_json`. With `strict`, the context runs in ffx
+    /// strict mode, as `ffx --strict` does: it uses only the given configuration, and it resolves
+    /// target names and serial numbers from the target registry instead of discovering them.
     pub fn new(
         lib_ctx: Weak<LibContext>,
         config_json: Option<String>,
         isolate_dir: Option<PathBuf>,
+        strict: bool,
     ) -> Result<Self> {
+        if strict && isolate_dir.is_some() {
+            anyhow::bail!("A strict context can't use an isolate directory");
+        }
         let config_json = match config_json.filter(|s| !s.is_empty()) {
             Some(json_str) => {
                 let parsed: Value = serde_json::from_str(&json_str)?;
@@ -138,6 +158,9 @@ impl EnvContext {
         let env_path = None;
         let current_dir = std::env::current_dir()?;
         let context = match isolate_dir {
+            _ if strict => {
+                EnvironmentContext::strict(ExecutableKind::Test, runtime_args).map_err(fxe)?
+            }
             Some(d) => EnvironmentContext::isolated(
                 ExecutableKind::Test,
                 d,
@@ -157,6 +180,9 @@ impl EnvContext {
             )
             .map_err(fxe)?,
         };
+        if strict {
+            check_strict_config(&context)?;
+        }
         logging::init_logging(&context);
         logging::LOG_SINK.add_log_output(&context)?;
         log::info!("Logging setup for EnvContext instance: {}", logging::log_id(&context));
@@ -171,8 +197,12 @@ impl EnvContext {
         } else {
             Mutex::new(None)
         };
-        let cache_path = context.get_cache_path()?;
-        std::fs::create_dir_all(&cache_path)?;
+        // A strict context has no cache directory, since it resolves nothing
+        // from configured locations.
+        if !strict {
+            let cache_path = context.get_cache_path()?;
+            std::fs::create_dir_all(&cache_path)?;
+        }
         Ok(Self { context, device_connection, target_spec, lib_ctx })
     }
 
@@ -441,6 +471,7 @@ mod tests {
             Weak::new(),
             Some(config.to_string()),
             Some(isolate_dir.path().to_path_buf()),
+            false,
         )
         .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -472,6 +503,7 @@ mod tests {
                 Weak::new(),
                 Some(config.to_string()),
                 Some(isolate_dir.path().to_path_buf()),
+                false,
             )
             .unwrap(),
         );
@@ -497,5 +529,44 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(c, &healthy_conn))
         );
+    }
+
+    #[test]
+    fn test_strict_context() {
+        let shared_data = tempfile::tempdir().unwrap();
+        let config = json!({
+            "shared_data": shared_data.path().to_str().unwrap(),
+            "ssh.priv": ["/keys/fuchsia_ed25519"],
+            "target.default": "id:SERIAL-A",
+        });
+
+        let env_ctx = EnvContext::new(Weak::new(), Some(config.to_string()), None, true).unwrap();
+
+        assert!(env_ctx.context.is_strict());
+        assert_eq!(env_ctx.target_spec, TargetInfoQuery::Id("SERIAL-A".to_string()));
+    }
+
+    #[test]
+    fn test_strict_context_rejects_isolate_dir() {
+        let isolate_dir = tempfile::tempdir().unwrap();
+
+        let res = EnvContext::new(Weak::new(), None, Some(isolate_dir.path().to_path_buf()), true);
+
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_strict_context_requires_settings() {
+        let shared_data = tempfile::tempdir().unwrap();
+        let shared_data = shared_data.path().to_str().unwrap();
+        for (config, missing) in [
+            (json!({"ssh.priv": ["/keys/fuchsia_ed25519"]}), "shared_data"),
+            (json!({"shared_data": shared_data}), "ssh.priv"),
+            (json!({"shared_data": shared_data, "ssh.priv": []}), "ssh.priv"),
+        ] {
+            let err =
+                EnvContext::new(Weak::new(), Some(config.to_string()), None, true).unwrap_err();
+            assert!(err.to_string().contains(missing), "{config}: {err}");
+        }
     }
 }

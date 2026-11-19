@@ -45,6 +45,7 @@ pub(crate) enum LibraryCommand {
         responder: Responder<CmdResult<Arc<EnvContext>>>,
         config_json: Option<String>,
         isolate_dir: Option<PathBuf>,
+        strict: bool,
     },
     OpenDeviceProxy {
         env: Arc<EnvContext>,
@@ -185,17 +186,22 @@ impl LibraryCommand {
                     }
                 }
             }
-            Self::CreateEnvContext { lib, calling_thread, responder, config_json, isolate_dir } => {
-                match EnvContext::new(Arc::downgrade(&lib), config_json, isolate_dir) {
-                    Ok(e) => {
-                        responder.send(Ok(Arc::new(e))).unwrap();
-                    }
-                    Err(e) => {
-                        lib.write_err(calling_thread, e);
-                        responder.send(Err(FcTransportStatus::INTERNAL)).unwrap();
-                    }
+            Self::CreateEnvContext {
+                lib,
+                calling_thread,
+                responder,
+                config_json,
+                isolate_dir,
+                strict,
+            } => match EnvContext::new(Arc::downgrade(&lib), config_json, isolate_dir, strict) {
+                Ok(e) => {
+                    responder.send(Ok(Arc::new(e))).unwrap();
                 }
-            }
+                Err(e) => {
+                    lib.write_err(calling_thread, e);
+                    responder.send(Err(FcTransportStatus::INTERNAL)).unwrap();
+                }
+            },
             Self::OpenRemoteControlProxy { env, calling_thread, responder } => {
                 match env.connect_remote_control_proxy().await {
                     Ok(h) => {

@@ -214,7 +214,7 @@ class Context:
     """
 
     _handle: fuchsia_controller_internal.InternalHandle | None
-    _directory: IsolateDir
+    _directory: IsolateDir | None
 
     def __init__(
         self,
@@ -224,6 +224,39 @@ class Context:
     ) -> None:
         if isolate_dir is None:
             isolate_dir = IsolateDir()
+        self._create(config, isolate_dir, target, strict=False)
+
+    @classmethod
+    def strict(
+        cls,
+        config: dict[str, Any],
+        target: str | None = None,
+    ) -> "Context":
+        """Creates a context that runs in ffx strict mode, as `ffx --strict` does.
+
+        The context uses only `config`, with no isolate directory, and resolves
+        target names and serial numbers (`id:<serial>`) from the target
+        registry in `shared_data` instead of discovering them.
+
+        Args:
+            config: ffx configuration, as a dictionary of dotted keys. It must
+                set `shared_data` and `ssh.priv`.
+            target: The target to connect to.
+
+        Raises:
+            RuntimeError: `config` lacks a setting that strict mode requires.
+        """
+        context = cls.__new__(cls)
+        context._create(config, None, target, strict=True)
+        return context
+
+    def _create(
+        self,
+        config: dict[str, Any] | None,
+        isolate_dir: IsolateDir | None,
+        target: str | None,
+        strict: bool,
+    ) -> None:
         if target is not None:
             if config is not None:
                 maybe_target = None
@@ -249,7 +282,9 @@ class Context:
         else:
             config_json = None
         self._handle = fuchsia_controller_internal.context_create(
-            config_json, isolate_dir.directory()
+            config_json,
+            isolate_dir.directory() if isolate_dir is not None else None,
+            strict,
         )
         self._directory = isolate_dir
 

@@ -50,6 +50,7 @@ pub unsafe extern "C" fn create_ffx_env_context(
     lib_ctx: *const LibContext,
     config_json: *const i8,
     isolate_dir: *const i8,
+    strict: bool,
 ) -> FcTransportStatus {
     if env_ctx.is_null() || lib_ctx.is_null() {
         return FcTransportStatus::INVALID_ARGS;
@@ -83,6 +84,7 @@ pub unsafe extern "C" fn create_ffx_env_context(
         responder,
         config_json,
         isolate_dir,
+        strict,
     });
     match rx.recv() {
         Ok(r) => match r {
@@ -717,7 +719,13 @@ mod test {
         // `testing_lib_context`, `config` is null (0 entries), and `isolate_dir_cstr` is a valid
         // NUL-terminated C string that remains live for the duration of the call.
         let status = unsafe {
-            create_ffx_env_context(&mut env, lib_ctx, std::ptr::null(), isolate_dir_cstr.as_ptr())
+            create_ffx_env_context(
+                &mut env,
+                lib_ctx,
+                std::ptr::null(),
+                isolate_dir_cstr.as_ptr(),
+                false,
+            )
         };
         assert_eq!(status, FcTransportStatus::OK);
         assert!(!env.is_null());
@@ -840,6 +848,7 @@ mod test {
                 lib_ctx,
                 invalid_utf8.as_ptr() as *const i8,
                 std::ptr::null(),
+                false,
             )
         };
         assert_eq!(status, FcTransportStatus::INVALID_ARGS);
@@ -851,6 +860,7 @@ mod test {
                 lib_ctx,
                 std::ptr::null(),
                 invalid_utf8.as_ptr() as *const i8,
+                false,
             )
         };
         assert_eq!(status, FcTransportStatus::INVALID_ARGS);
