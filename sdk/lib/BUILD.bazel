@@ -10,6 +10,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//sdk/lib/c/skills/libc-rollers/scripts:host_tests",
         "//sdk/lib/fidl/cpp/tests/conformance:fidl_cpp_conformance_tests_bin",
         "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests_host_test",
         "//sdk/lib/fit-promise/tests:host_tests",
