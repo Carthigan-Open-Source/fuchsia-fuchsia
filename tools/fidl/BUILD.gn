@@ -13,7 +13,6 @@ group("fidl") {
     "lib:lib($host_toolchain)",
     "//tools/fidl/fidl_api_diff($host_toolchain)",
     "//tools/fidl/fidl_api_summarize($host_toolchain)",
-    "//tools/fidl/fidlcparsequality($host_toolchain)",
     "//tools/fidl/fidldoc($host_toolchain)",
     "//tools/fidl/fidlgen_python($host_toolchain)",
     "//tools/fidl/fidlgen_rust($host_toolchain)",
