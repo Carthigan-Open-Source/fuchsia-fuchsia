@@ -385,14 +385,7 @@ impl<DS: DataStore, TS: SystemTimeSource> Server<DS, TS> {
         let record =
             LeaseRecord::new(Some(offered), options, self.time_source.now(), lease_length_seconds)?;
         let Self { records, pool, store, .. } = self;
-        let entry = records.entry(client_id);
-        let current = match &entry {
-            std::collections::hash_map::Entry::Occupied(occupied) => {
-                let LeaseRecord { current, .. } = occupied.get();
-                *current
-            }
-            std::collections::hash_map::Entry::Vacant(_vacant) => None,
-        };
+        let current = records.get(&client_id).and_then(|LeaseRecord { current, .. }| *current);
         let newly_allocated = match current {
             Some(current) => {
                 // If there is a lease record with a currently leased address, and the offered address
@@ -405,34 +398,41 @@ impl<DS: DataStore, TS: SystemTimeSource> Server<DS, TS> {
                 false
             }
             None => {
-                match pool.allocate_addr(offered) {
-                    Ok(()) => (),
-                    // An error here indicates that the offered address is already allocated, an
-                    // irrecoverable inconsistency.
-                    Err(e) => panic!("fatal server address allocation failure: {}", e),
+                // An unavailable offered address indicates an irrecoverable inconsistency.
+                assert!(
+                    pool.addr_is_available(offered),
+                    "fatal server address allocation failure: {} is unavailable",
+                    offered
+                );
+                // `client_id` is taking ownership of `offered`, so any other client's inactive
+                // record still referencing `offered` as its `previous` address is superseded.
+                // Evict it so retained records stay bounded by the managed pool size.
+                let stale_ids: Vec<_> = records
+                    .iter()
+                    .filter(|(id, LeaseRecord { current, previous, .. })| {
+                        *id != &client_id && current.is_none() && *previous == Some(offered)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for stale_id in stale_ids {
+                    if let Some(store) = store.as_mut() {
+                        store
+                            .delete(&stale_id)
+                            .context("failed to delete stale client from stash")?;
+                    }
+                    let _: Option<LeaseRecord> = records.remove(&stale_id);
                 }
                 true
             }
         };
-        if let Some(store) = store {
-            if let Err(e) =
-                store.insert(entry.key(), &record).context("failed to store client in stash")
-            {
-                // The lease record is not inserted into `records` on this path, so expired lease
-                // reclamation (which only considers `records`) would never release the address.
-                // Undo the allocation performed above to avoid leaking the address, which would
-                // otherwise allow a client to exhaust the pool by repeatedly triggering data store
-                // failures.
-                if newly_allocated {
-                    match pool.release_addr(offered) {
-                        Ok(()) => (),
-                        Err(_) => unreachable!("address was just allocated above"),
-                    }
-                }
-                return Err(e);
-            }
+        if let Some(store) = store.as_mut() {
+            store.insert(&client_id, &record).context("failed to store client in stash")?;
         }
-        let _ = entry.insert_entry(record);
+        if newly_allocated {
+            pool.allocate_addr(offered)
+                .unwrap_or_else(|e| unreachable!("address was checked available above: {e}"));
+        }
+        let _: Option<LeaseRecord> = records.insert(client_id, record);
         Ok(())
     }
 
@@ -1554,7 +1554,7 @@ pub mod tests {
     use datastore::{ActionRecordingDataStore, DataStoreAction, FailingDataStore};
     use dhcp_protocol::{AtLeast, AtMostBytes};
     use net_declare::net::prefix_length_v4;
-    use net_declare::{fidl_ip_v4, std_ip_v4};
+    use net_declare::{fidl_ip_v4, net_mac, std_ip_v4};
     use net_types::ethernet::Mac as MacAddr;
     use net_types::ip::{Ipv4, PrefixLength};
     use std::cell::RefCell;
@@ -1604,6 +1604,11 @@ pub mod tests {
             pub fn actions(&mut self) -> std::vec::Drain<'_, DataStoreAction> {
                 let Self { actions } = self;
                 actions.drain(..)
+            }
+
+            pub fn clear(&mut self) {
+                let Self { actions } = self;
+                actions.clear()
             }
 
             pub fn load_client_records(&mut self) -> Result<ClientRecords, ActionRecordingError> {
@@ -4587,6 +4592,79 @@ pub mod tests {
                     DhcpOption::SubnetMask(subnet_mask),
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn allocating_addr_evicts_previous_inactive_owner_and_preserves_self_reclaim() {
+        const CLIENT_1_MAC: MacAddr = net_mac!("01:02:03:04:05:01");
+        const CLIENT_2_MAC: MacAddr = net_mac!("01:02:03:04:05:02");
+
+        let mut server = new_test_minimal_server();
+        let pool_ip = std_ip_v4!("192.168.0.2");
+        server.params.managed_addrs.pool_range_start = pool_ip;
+        server.params.managed_addrs.pool_range_stop = std_ip_v4!("192.168.0.3");
+        server.pool = AddressPool::new(server.params.managed_addrs.pool_range());
+
+        let client_1_id = ClientIdentifier::from(CLIENT_1_MAC);
+        let client_2_id = ClientIdentifier::from(CLIENT_2_MAC);
+
+        let disc_1 = Message { chaddr: CLIENT_1_MAC, ..new_test_discover() };
+        assert_eq!(
+            extract_message(server.dispatch(disc_1).expect("disc_1 failed")).yiaddr,
+            pool_ip
+        );
+        let rel_1 = Message { chaddr: CLIENT_1_MAC, ciaddr: pool_ip, ..new_test_release() };
+        assert_eq!(server.dispatch(rel_1), Ok(ServerAction::AddressRelease(pool_ip)));
+        assert_matches!(
+            server.records.get(&client_1_id),
+            Some(LeaseRecord { current: None, previous: Some(ip), .. }) if *ip == pool_ip
+        );
+        server.store.as_mut().expect("missing store").clear();
+
+        // Returning client re-acquires its own previous IP without triggering a delete.
+        let disc_1_again = Message { chaddr: CLIENT_1_MAC, ..new_test_discover() };
+        assert_eq!(
+            extract_message(server.dispatch(disc_1_again).expect("disc_1_again failed")).yiaddr,
+            pool_ip
+        );
+        assert_matches!(
+            server.records.get(&client_1_id),
+            Some(LeaseRecord { current: Some(ip), previous: None, .. }) if *ip == pool_ip
+        );
+        assert_matches!(
+            server.store.as_mut().expect("missing store").actions().as_slice(),
+            [DataStoreAction::StoreClientRecord {
+                client_id,
+                record: LeaseRecord { current: Some(ip), previous: None, .. },
+            }] if *client_id == client_1_id && *ip == pool_ip
+        );
+
+        let rel_1_again = Message { chaddr: CLIENT_1_MAC, ciaddr: pool_ip, ..new_test_release() };
+        assert_eq!(server.dispatch(rel_1_again), Ok(ServerAction::AddressRelease(pool_ip)));
+        server.store.as_mut().expect("missing store").clear();
+
+        // A new client acquiring `pool_ip` evicts client 1's superseded inactive record.
+        let disc_2 = Message { chaddr: CLIENT_2_MAC, ..new_test_discover() };
+        assert_eq!(
+            extract_message(server.dispatch(disc_2).expect("disc_2 failed")).yiaddr,
+            pool_ip
+        );
+        assert_eq!(server.records.len(), 1);
+        assert!(!server.records.contains_key(&client_1_id));
+        assert_matches!(
+            server.records.get(&client_2_id),
+            Some(LeaseRecord { current: Some(ip), previous: None, .. }) if *ip == pool_ip
+        );
+        assert_matches!(
+            server.store.as_mut().expect("missing store").actions().as_slice(),
+            [
+                DataStoreAction::Delete { client_id: del_id },
+                DataStoreAction::StoreClientRecord {
+                    client_id: ins_id,
+                    record: LeaseRecord { current: Some(ip), previous: None, .. },
+                },
+            ] if *del_id == client_1_id && *ins_id == client_2_id && *ip == pool_ip
         );
     }
 }
