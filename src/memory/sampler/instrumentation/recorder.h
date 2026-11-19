@@ -10,6 +10,7 @@
 #if FUCHSIA_API_LEVEL_AT_LEAST(29)
 #include <fidl/fuchsia.memory.sampler/cpp/fidl.h>
 #include <lib/component/incoming/cpp/protocol.h>
+#include <lib/zx/result.h>
 #include <lib/zx/socket.h>
 
 #include <atomic>
@@ -34,8 +35,9 @@ namespace memory_sampler {
 class Recorder {
  public:
   DISALLOW_COPY_ASSIGN_AND_MOVE(Recorder);
-  // Returns a reference to the singleton object, initializing (and
-  // blocking) it if necessary.
+  // Returns a pointer to the singleton object, initializing (and
+  // blocking) it if necessary, or nullptr if initialization failed or
+  // the recorder disconnected.
   static Recorder *Get();
   // Returns a pointer to the singleton object if it is initialized;
   // returns nullptr otherwise.
@@ -46,9 +48,6 @@ class Recorder {
   // Decides whether to discard or sample this deallocation, and acts
   // appropriately.
   void MaybeForgetAllocation(void *address) __TA_EXCLUDES(&lock_);
-  // Collects the module layout of the current process and
-  // communicates it to the profiler.
-  void SetModulesInfo();
 
   // Convenience factory method for use in tests. This eschews the
   // singleton interface, and supports providing a custom FIDL
@@ -85,7 +84,12 @@ class Recorder {
   friend struct RecorderTestPeer;
 
   Recorder(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, zx::socket socket,
-           std::function<PoissonSampler &()> get_poisson_sampler);
+           std::function<PoissonSampler &()> get_poisson_sampler, bool is_disabled = false);
+  // Initializes a Recorder in `storage` and transmits the initial module map,
+  // returning nullptr if connecting or initial setup fails.
+  static Recorder *InitInPlace(
+      void *storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end,
+      std::function<PoissonSampler &()> get_poisson_sampler);
   // Initializes the singleton into statically-allocated storage.
   static void InitSingletonOnce();
   fbl::Mutex lock_;

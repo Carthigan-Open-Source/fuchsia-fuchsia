@@ -11,12 +11,14 @@
 #include <lib/sys/cpp/component_context.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
 #include <lib/zx/socket.h>
+#include <zircon/rights.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -35,6 +37,23 @@ struct RecorderTestPeer {
   // can exercise a signalling path after an earlier one already fired.
   static void ResetPeerSignaled(Recorder& recorder) {
     recorder.peer_signaled_.store(false, std::memory_order_relaxed);
+  }
+
+  struct InPlaceDeleter {
+    void operator()(Recorder* recorder) const {
+      if (recorder != nullptr) {
+        recorder->~Recorder();
+      }
+    }
+  };
+
+  using ScopedInPlaceRecorder = std::unique_ptr<Recorder, InPlaceDeleter>;
+
+  static ScopedInPlaceRecorder InitInPlace(
+      void* storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end,
+      std::function<PoissonSampler&()> get_poisson_sampler) {
+    return ScopedInPlaceRecorder{
+        Recorder::InitInPlace(storage, std::move(client_end), std::move(get_poisson_sampler))};
   }
 };
 
@@ -265,9 +284,10 @@ TEST(RecorderTest, SetModulesInfo) {
   auto endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
   Sampler sampler{dispatcher, std::move(endpoints->server)};
 
-  auto recorder = memory_sampler::Recorder::CreateRecorderForTesting(
-      fidl::SyncClient{std::move(endpoints->client)}, GetSamplerThatAlwaysSamples);
-  recorder.SetModulesInfo();
+  alignas(Recorder) std::byte storage[sizeof(Recorder)];
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
+                                                GetSamplerThatAlwaysSamples);
+  ASSERT_NE(recorder, nullptr);
 
   loop.RunUntilIdle();
 }
@@ -554,6 +574,82 @@ TEST(RecorderTest, DisconnectsOnFidlPeerClosed) {
   recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
   recorder.MaybeForgetAllocation(kTestAddress);
   EXPECT_TRUE(recorder.is_disabled());
+}
+
+TEST(RecorderTest, InitFailsGracefullyOnConnectError) {
+  alignas(Recorder) std::byte storage[sizeof(Recorder)];
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::error(ZX_ERR_NOT_FOUND),
+                                                GetSamplerThatAlwaysSamples);
+  EXPECT_EQ(recorder, nullptr);
+}
+
+TEST(RecorderTest, InitFailsGracefullyWhenPeerClosedOnStartup) {
+  auto endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
+  endpoints->server.reset();
+
+  alignas(Recorder) std::byte storage[sizeof(Recorder)];
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
+                                                GetSamplerThatAlwaysSamples);
+  EXPECT_EQ(recorder, nullptr);
+
+  auto closed_endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
+  closed_endpoints->server.reset();
+  auto test_recorder = memory_sampler::Recorder::CreateRecorderForTesting(
+      fidl::SyncClient{std::move(closed_endpoints->client)}, GetSamplerThatAlwaysSamples);
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  EXPECT_TRUE(test_recorder.is_disabled());
+#endif
+  test_recorder.MaybeRecordAllocation(kTestAddress, kTestSize);
+  test_recorder.MaybeForgetAllocation(kTestAddress);
+}
+
+TEST(RecorderTest, InitSucceedsAndSendsModulesInfo) {
+  class Sampler : public SamplerImpl {
+   public:
+    using SamplerImpl::SamplerImpl;
+    void SetProcessInfo(fuchsia_memory_sampler::wire::SamplerSetProcessInfoRequest* request,
+                        SetProcessInfoCompleter::Sync& completer) override {
+      called_ = true;
+      EXPECT_FALSE(request->module_map().empty());
+    }
+    bool called() const { return called_; }
+
+   private:
+    bool called_ = false;
+  };
+
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  auto endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
+  Sampler sampler{loop.dispatcher(), std::move(endpoints->server)};
+
+  alignas(Recorder) std::byte storage[sizeof(Recorder)];
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(endpoints->client)),
+                                                GetSamplerThatAlwaysSamples);
+  ASSERT_NE(recorder, nullptr);
+  EXPECT_FALSE(recorder->is_disabled());
+
+  loop.RunUntilIdle();
+  EXPECT_TRUE(sampler.called());
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  ASSERT_TRUE(sampler.socket().is_valid());
+  recorder->MaybeRecordAllocation(kTestAddress, kTestSize);
+  auto datagram = ReadDatagram(sampler.socket());
+  VerifyAllocationDatagram(datagram, kTestAddress, kTestSize);
+#endif
+}
+
+TEST(RecorderTest, InitFailsGracefullyOnChannelWriteError) {
+  auto endpoints = fidl::CreateEndpoints<fuchsia_memory_sampler::Sampler>();
+  zx::channel read_only_channel;
+  ASSERT_EQ(
+      endpoints->client.TakeChannel().replace(ZX_RIGHT_READ | ZX_RIGHT_WAIT, &read_only_channel),
+      ZX_OK);
+  fidl::ClientEnd<fuchsia_memory_sampler::Sampler> read_only_client{std::move(read_only_channel)};
+
+  alignas(Recorder) std::byte storage[sizeof(Recorder)];
+  auto recorder = RecorderTestPeer::InitInPlace(storage, zx::ok(std::move(read_only_client)),
+                                                GetSamplerThatAlwaysSamples);
+  EXPECT_EQ(recorder, nullptr);
 }
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
