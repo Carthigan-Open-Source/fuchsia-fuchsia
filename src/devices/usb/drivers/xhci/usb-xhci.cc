@@ -740,6 +740,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
   }
   HubInfo hub;
   std::optional<HubInfo> prev_hub;
+  uint32_t prev_context_entries = 0;
   uint32_t prev_speed = 0;
   uint32_t prev_multi_tt = 0;
   uint32_t prev_hub_bit = 0;
@@ -757,7 +758,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
     prev_hub = state->GetHubLocked();
     hub.speed = speed;
     hub.hub_speed = speed;
-    hub.multi_tt = multi_tt;
+    hub.multi_tt = (speed == fdescriptor::UsbSpeed::kHigh) && multi_tt;
     hub.hub_configured = true;
     hub.rh_port = state->GetPort();
     if (state->GetHubLocked()) {
@@ -776,21 +777,27 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
     }
     state->GetHubLocked() = hub;
     uint8_t slot = state->GetSlot();
-    // Initialize input slot context data structure (6.2.2) with 1 context entry
-    // Set root hub port number to port number and context entries to 1
+    // Per Intel xHCI 1.2 Specification Section 6.2.2 (Tables 6-4, 6-5, 6-6) and Section 6.2.2.2
+    // (Configure Endpoint Command Usage,
+    // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+    // Configure Endpoint with A0 = 1 requires Context Entries >= 1 (preserving any higher active
+    // endpoint DCI already enabled) and MTT = 1 only for a High-Speed hub with Multi-TT enabled
+    // (when Hub = 1 on a non-High-Speed hub, MTT must be 0; ancestor TT state for downstream
+    // Low-/Full-Speed children is preserved in hub.tt_info).
     control = static_cast<uint32_t*>(state->GetInputContext()->virt());
-    // Evaluate slot context
     control[0] = 0;
     control[1] = 1;
     slot_context = reinterpret_cast<SlotContext*>(reinterpret_cast<unsigned char*>(control) +
                                                   slot_size_bytes_);
+    prev_context_entries = slot_context->CONTEXT_ENTRIES();
     prev_speed = slot_context->SPEED();
     prev_multi_tt = slot_context->MULTI_TT();
     prev_hub_bit = slot_context->HUB();
     prev_port_count = slot_context->PORT_COUNT();
     prev_ttt = slot_context->TTT();
-    slot_context->set_SPEED(speed)
-        .set_MULTI_TT(multi_tt)
+    slot_context->set_CONTEXT_ENTRIES(std::max<uint32_t>(slot_context->CONTEXT_ENTRIES(), 1))
+        .set_SPEED(speed)
+        .set_MULTI_TT(hub.multi_tt)
         .set_HUB(1)
         .set_PORT_COUNT(desc->b_nbr_ports)
         .set_TTT((speed == fdescriptor::UsbSpeed::kHigh)
@@ -813,7 +820,8 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
             if (state->GetInputContext()) {
               control[0] = 0;
               control[1] = 0;
-              slot_context->set_SPEED(prev_speed)
+              slot_context->set_CONTEXT_ENTRIES(prev_context_entries)
+                  .set_SPEED(prev_speed)
                   .set_MULTI_TT(prev_multi_tt)
                   .set_HUB(prev_hub_bit)
                   .set_PORT_COUNT(prev_port_count)

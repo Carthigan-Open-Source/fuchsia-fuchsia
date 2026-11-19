@@ -26,6 +26,10 @@ struct tt_info_t {
   // tt_port_number: the port number of the High Speed Hub that the full/low speed device/hub
   // environment is connected behind. Set in PARENT_PORT_NUMBER of slot context.
   uint8_t tt_port_number;
+  // multi_tt: whether the ancestor High Speed Hub owning this TT has Multi-TT enabled. Set in
+  // MULTI_TT of slot context for downstream Low-/Full-Speed devices (xHCI 1.2 Section 6.2.2,
+  // Table 6-4).
+  bool multi_tt = false;
 };
 
 // This does need to be arena-allocated since it is freed in interrupt context
