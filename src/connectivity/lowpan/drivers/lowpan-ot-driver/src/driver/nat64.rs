@@ -14,10 +14,6 @@ const NAT64_IP4CIDR_DEFAULT_PREFIX_LEN: u8 = 24;
 /// A failed `fuchsia.net.masquerade/Control.SetEnabled` call.
 #[derive(thiserror::Error, Debug)]
 enum SetEnabledError {
-    /// netcfg responded with `RETRY_EXCEEDED`, after which it keeps the
-    /// Control channel open.
-    #[error("masquerade SetEnabled failed with RETRY_EXCEEDED")]
-    RetryExceeded,
     /// netcfg rejected the request, after which it closes the Control channel.
     #[error("masquerade SetEnabled failed with {0:?}")]
     Rejected(fidl_fuchsia_net_masquerade::Error),
@@ -35,9 +31,6 @@ impl MasqueradeControl {
     async fn set_enabled(&self, enabled: bool) -> Result<(), SetEnabledError> {
         match self.proxy.set_enabled(enabled).await {
             Ok(Ok(_was_enabled)) => Ok(()),
-            Ok(Err(fidl_fuchsia_net_masquerade::Error::RetryExceeded)) => {
-                Err(SetEnabledError::RetryExceeded)
-            }
             Ok(Err(err)) => Err(SetEnabledError::Rejected(err)),
             Err(err) => Err(SetEnabledError::Fidl(err)),
         }
@@ -221,9 +214,6 @@ impl Nat64 {
                 Err(SetEnabledError::Fidl(err)) if err.is_closed() => {
                     warn!(err:?; "NAT64: masquerade control channel closed, recreating it");
                 }
-                // netcfg keeps the Control channel open after RETRY_EXCEEDED,
-                // so keep using it.
-                Err(err @ SetEnabledError::RetryExceeded) => return Err(err.into()),
                 Err(err) => {
                     self.lowpan_nat_ctrl = None;
                     return Err(err.into());
@@ -249,16 +239,7 @@ impl Nat64 {
             .map_err(|err| format_err!("masquerade Factory.Create failed with {err:?}"))?;
 
         let ctrl = MasqueradeControl { proxy, config };
-        match ctrl.set_enabled(true).await {
-            Ok(()) => {}
-            // netcfg keeps the Control channel open after RETRY_EXCEEDED, so
-            // keep it for the next attempt rather than creating another one.
-            Err(err @ SetEnabledError::RetryExceeded) => {
-                self.lowpan_nat_ctrl = Some(ctrl);
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        }
+        ctrl.set_enabled(true).await?;
 
         info!("NAT64: masquerade configured with {:?}", ctrl.config);
 
@@ -280,10 +261,6 @@ impl Nat64 {
         };
         match ctrl.set_enabled(false).await {
             Ok(()) => info!("NAT64: masquerade config disabled"),
-            // netcfg keeps the Control channel open after RETRY_EXCEEDED.
-            Err(err @ SetEnabledError::RetryExceeded) => {
-                warn!(err:?; "NAT64: failed to disable masquerade");
-            }
             Err(err) => {
                 warn!(err:?; "NAT64: failed to disable masquerade, clearing control channel");
                 self.lowpan_nat_ctrl = None;
@@ -548,43 +525,6 @@ mod test {
             },
         );
         assert_matches!(enable_res, Err(_));
-    }
-
-    #[fuchsia::test]
-    async fn test_enable_masquerade_keeps_control_proxy_after_retry_exceeded() {
-        let mut nat64 = Nat64::new();
-        let (factory_proxy, mut factory_stream) = create_proxy_and_stream::<FactoryMarker>();
-
-        let (enable_res, mut control_stream) = futures::join!(
-            nat64.enable_masquerade(
-                1,
-                NAT64_IP4CIDR_DEFAULT_SUBNET,
-                NAT64_IP4CIDR_DEFAULT_PREFIX_LEN,
-                || Ok(factory_proxy),
-            ),
-            async {
-                let mut control_stream = respond_to_create(&mut factory_stream).await;
-                respond_to_set_enabled(
-                    &mut control_stream,
-                    true,
-                    Err(MasqueradeError::RetryExceeded),
-                )
-                .await;
-                control_stream
-            },
-        );
-        assert_matches!(enable_res, Err(_));
-
-        let (enable_res, ()) = futures::join!(
-            nat64.enable_masquerade(
-                1,
-                NAT64_IP4CIDR_DEFAULT_SUBNET,
-                NAT64_IP4CIDR_DEFAULT_PREFIX_LEN,
-                || panic!("factory should not be connected after RETRY_EXCEEDED"),
-            ),
-            respond_to_set_enabled(&mut control_stream, true, Ok(false)),
-        );
-        enable_res.expect("retrying enable_masquerade should succeed");
     }
 
     #[fuchsia::test]
