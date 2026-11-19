@@ -599,52 +599,47 @@ pub fn urb_status_to_string(status: i32) -> String {
     }
 }
 
-/// Categorized host-side step action.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostAction {
-    Open,
-    Close,
-    StatDev,
-    Read,
-    Pread,
-    Lseek,
-    Write,
-    Poll,
-    EpollCheck,
-    ReadSysfs,
-    GetSpeed,
-    GetCapabilities,
-    ConnectInfo,
-    GetDriver,
-    ClaimInterface,
-    ReleaseInterface,
-    DisconnectClaim,
-    SetInterface,
-    SetConfiguration,
-    ClearHalt,
-    Reset,
-    RawIoctl,
-    Control,
-    Bulk,
-    SubmitUrb,
-    DiscardUrb,
-    ReapUrbNdelay,
-    ReapUrb,
-    InspectUrb,
-    StartOp,
-    AwaitTask,
-}
-
-/// Categorized gadget-side step action.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GadgetAction {
-    ScriptControl,
-    ReleaseControl,
-    EpPushIn,
-    EpPopOut,
-    EpAssertEmpty,
-    Disconnect,
-    Reconnect,
+/// Parses `"ifno"` and `"sub_ioctl"` / `"ioctl_code"` for a `"usbdevfs_ioctl"` step.
+///
+/// Panics if `"ifno"` or `"ioctl_code"` is non-integer or out of 32-bit range, if `"sub_ioctl"`
+/// is unrecognized, if both `"sub_ioctl"` and `"ioctl_code"` are set, or if neither is set, so
+/// scenario typos fail immediately instead of silently defaulting.
+pub fn parse_usbdevfs_ioctl_params(
+    params: &Value,
+    disconnect_code: i32,
+    connect_code: i32,
+) -> (i32, i32) {
+    let ifno = match params.get("ifno") {
+        Some(val) => val
+            .as_i64()
+            .map(|v| i32::try_from(v).expect("usbdevfs_ioctl ifno out of i32 range"))
+            .expect("usbdevfs_ioctl ifno must be an integer"),
+        None => 0,
+    };
+    let ioctl_code = match (params.get("sub_ioctl"), params.get("ioctl_code")) {
+        (Some(sub), None) => match sub.as_str() {
+            Some("disconnect") => disconnect_code,
+            Some("connect") => connect_code,
+            other => panic!("unknown usbdevfs_ioctl sub_ioctl: {other:?}"),
+        },
+        (None, Some(code)) => code
+            .as_i64()
+            .map(|v| {
+                if v >= 0 {
+                    u32::try_from(v).expect("usbdevfs_ioctl ioctl_code out of u32 range") as i32
+                } else {
+                    i32::try_from(v).expect("usbdevfs_ioctl ioctl_code out of i32 range")
+                }
+            })
+            .expect("usbdevfs_ioctl ioctl_code must be an integer"),
+        (Some(_), Some(_)) => {
+            panic!("usbdevfs_ioctl step cannot specify both sub_ioctl and ioctl_code")
+        }
+        (None, None) => {
+            panic!("usbdevfs_ioctl step must specify either sub_ioctl or ioctl_code")
+        }
+    };
+    (ifno, ioctl_code)
 }
 
 /// Recorded golden trace (`generated/*.json`) produced by executing a [`Scenario`] on Linux.
@@ -1164,6 +1159,7 @@ mod tests {
             "clear_halt",
             "reset",
             "raw_ioctl",
+            "usbdevfs_ioctl",
             "control",
             "bulk",
             "submit_urb",
@@ -1233,5 +1229,42 @@ mod tests {
         let disc_default: DeviceCommand =
             serde_json::from_value(json!({ "cmd": "disconnect" })).unwrap();
         assert_eq!(disc_default, DeviceCommand::Disconnect { wait_for_held_transfer: false });
+    }
+
+    #[test]
+    fn test_parse_usbdevfs_ioctl_params() {
+        assert_eq!(
+            parse_usbdevfs_ioctl_params(&json!({ "ifno": -1, "sub_ioctl": "disconnect" }), 22, 23),
+            (-1, 22)
+        );
+        assert_eq!(
+            parse_usbdevfs_ioctl_params(&json!({ "sub_ioctl": "connect" }), 22, 23),
+            (0, 23)
+        );
+        assert_eq!(
+            parse_usbdevfs_ioctl_params(&json!({ "ifno": 0, "ioctl_code": 0x1234 }), 22, 23),
+            (0, 0x1234)
+        );
+        assert_eq!(
+            parse_usbdevfs_ioctl_params(
+                &json!({ "ifno": 0, "ioctl_code": 0x8004_55ffu32 }),
+                22,
+                23
+            ),
+            (0, 0x8004_55ffu32 as i32)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown usbdevfs_ioctl sub_ioctl")]
+    fn test_parse_usbdevfs_ioctl_params_rejects_unknown_sub_ioctl() {
+        let _ = parse_usbdevfs_ioctl_params(&json!({ "sub_ioctl": "typo" }), 22, 23);
+    }
+
+    #[test]
+    #[should_panic(expected = "usbdevfs_ioctl ifno must be an integer")]
+    fn test_parse_usbdevfs_ioctl_params_rejects_non_integer_ifno() {
+        let _ =
+            parse_usbdevfs_ioctl_params(&json!({ "ifno": "0", "sub_ioctl": "disconnect" }), 22, 23);
     }
 }

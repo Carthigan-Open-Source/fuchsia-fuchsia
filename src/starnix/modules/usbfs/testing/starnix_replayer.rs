@@ -38,17 +38,18 @@ use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, USB_DIR_IN, USBDEVFS_BULK,
-    USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLEAR_HALT, USBDEVFS_CONNECTINFO, USBDEVFS_CONTROL,
-    USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER,
-    USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER, USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED,
-    USBDEVFS_GETDRIVER, USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY, USBDEVFS_RELEASEINTERFACE,
-    USBDEVFS_RESET, USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
+    USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLEAR_HALT, USBDEVFS_CONNECT, USBDEVFS_CONNECTINFO,
+    USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT, USBDEVFS_DISCONNECT_CLAIM,
+    USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER, USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER,
+    USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED, USBDEVFS_GETDRIVER, USBDEVFS_IOCTL,
+    USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY, USBDEVFS_RELEASEINTERFACE, USBDEVFS_RESET,
+    USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB,
     USBDEVFS_URB_BULK_CONTINUATION, USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_NO_FSBR,
     USBDEVFS_URB_NO_INTERRUPT, USBDEVFS_URB_SHORT_NOT_OK, USBDEVFS_URB_TYPE_BULK,
     USBDEVFS_URB_TYPE_CONTROL, USBDEVFS_URB_TYPE_INTERRUPT, USBDEVFS_URB_TYPE_ISO,
     USBDEVFS_URB_ZERO_PACKET, uaddr, usb_ctrlrequest, usb_device_descriptor, usbdevfs_bulktransfer,
     usbdevfs_connectinfo, usbdevfs_ctrltransfer, usbdevfs_disconnect_claim, usbdevfs_getdriver,
-    usbdevfs_setinterface,
+    usbdevfs_ioctl, usbdevfs_setinterface,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -56,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use usbfs_trace_schema::{
     DIVERGENCES_JSON, DeviceSpec, DivergenceManifest, RecordedStep, RecordedTrace, Step,
-    StepOutcome, errno_to_name, urb_status_to_string,
+    StepOutcome, errno_to_name, parse_usbdevfs_ioctl_params, urb_status_to_string,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -1409,6 +1410,68 @@ fn execute_step_outcome(
                 Err(e) => errno_to_outcome(e),
             }
         }
+        "usbdevfs_ioctl" => {
+            let Some(file) = ctx.get_fd(p) else {
+                return StepOutcome::error("EBADF");
+            };
+            let (ifno, ioctl_code) =
+                parse_usbdevfs_ioctl_params(p, USBDEVFS_DISCONNECT as i32, USBDEVFS_CONNECT as i32);
+            let data_vec: Vec<u8> = p
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|b| b as u8)).collect())
+                .unwrap_or_default();
+            let ioctl_size = (((ioctl_code as u32) >> 16) & 0x3fff) as usize;
+            let has_data = p.get("data").is_some() || data_mode.is_some();
+            let data_addr = if has_data {
+                let buf_len = ioctl_size.max(data_vec.len()).max(4);
+                let canary_buf = CanaryUserBuffer::new(ctx, current_task, buf_len, false, arch32);
+                if !data_vec.is_empty() {
+                    canary_buf.write_at(current_task, 0, &data_vec);
+                }
+                ctx.resolve_ptr(data_mode, canary_buf.user_addr)
+            } else {
+                UserAddress::NULL
+            };
+            let arg_page = ctx.map_rw_buffer(current_task, 64, arch32);
+            let addr = ctx.resolve_ptr(arg_mode, arg_page);
+            let ioctl_req = if arch32 {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if arg_mode.unwrap_or("valid") == "valid" {
+                        let ctl32 = arch32::usbdevfs_ioctl {
+                            ifno,
+                            ioctl_code,
+                            data: uaddr32 { addr: data_addr.ptr() as u32 },
+                        };
+                        current_task
+                            .write_object(UserRef::new(addr), &ctl32)
+                            .expect("write ioctl32");
+                    }
+                    arch32::USBDEVFS_IOCTL
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let _ = data_addr;
+                    unreachable!("arch32 steps are only replayed on aarch64")
+                }
+            } else {
+                if arg_mode.unwrap_or("valid") == "valid" {
+                    let ctl = usbdevfs_ioctl {
+                        ifno,
+                        ioctl_code,
+                        data: uaddr { addr: data_addr.ptr() as u64 },
+                    };
+                    current_task.write_object(UserRef::new(addr), &ctl).expect("write ioctl");
+                }
+                USBDEVFS_IOCTL
+            };
+            match syscall_res_to_i64(file.ops().ioctl(&file, current_task, ioctl_req, addr.into()))
+            {
+                Ok(rc) => StepOutcome::ok(json!({ "ifno": ifno, "retval": rc })),
+                Err(e) => errno_to_outcome(e),
+            }
+        }
         "control" => {
             let Some(file) = ctx.get_fd(p) else {
                 return StepOutcome::error("EBADF");
@@ -2088,7 +2151,7 @@ pub(crate) fn replay_trace(name: &str, trace_json: &str) {
                 .expect("map scratch page");
                 let unmapped_page = do_mmap(
                     current_task,
-                    UserAddress::NULL,
+                    UserAddress::from(0x1ff0_0000u64),
                     *PAGE_SIZE as usize,
                     0,
                     MAP_ANONYMOUS | MAP_PRIVATE,

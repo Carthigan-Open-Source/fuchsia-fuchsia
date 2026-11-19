@@ -7,17 +7,18 @@
 pub mod linux_ffs_daemon;
 
 use linux_uapi::{
-    USBDEVFS_BULK, USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLEAR_HALT, USBDEVFS_CONNECTINFO,
-    USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT_CLAIM,
-    USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER, USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER,
-    USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED, USBDEVFS_GETDRIVER, USBDEVFS_REAPURB,
-    USBDEVFS_REAPURBNDELAY, USBDEVFS_RELEASEINTERFACE, USBDEVFS_RESET, USBDEVFS_SETCONFIGURATION,
-    USBDEVFS_SETINTERFACE, USBDEVFS_SUBMITURB, USBDEVFS_URB_BULK_CONTINUATION,
-    USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_NO_FSBR, USBDEVFS_URB_NO_INTERRUPT,
-    USBDEVFS_URB_SHORT_NOT_OK, USBDEVFS_URB_TYPE_BULK, USBDEVFS_URB_TYPE_CONTROL,
-    USBDEVFS_URB_TYPE_INTERRUPT, USBDEVFS_URB_TYPE_ISO, USBDEVFS_URB_ZERO_PACKET, uaddr,
-    usb_ctrlrequest, usbdevfs_bulktransfer, usbdevfs_connectinfo, usbdevfs_ctrltransfer,
-    usbdevfs_disconnect_claim, usbdevfs_getdriver, usbdevfs_setinterface,
+    USBDEVFS_BULK, USBDEVFS_CLAIMINTERFACE, USBDEVFS_CLEAR_HALT, USBDEVFS_CONNECT,
+    USBDEVFS_CONNECTINFO, USBDEVFS_CONTROL, USBDEVFS_DISCARDURB, USBDEVFS_DISCONNECT,
+    USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER,
+    USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER, USBDEVFS_GET_CAPABILITIES, USBDEVFS_GET_SPEED,
+    USBDEVFS_GETDRIVER, USBDEVFS_IOCTL, USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY,
+    USBDEVFS_RELEASEINTERFACE, USBDEVFS_RESET, USBDEVFS_SETCONFIGURATION, USBDEVFS_SETINTERFACE,
+    USBDEVFS_SUBMITURB, USBDEVFS_URB_BULK_CONTINUATION, USBDEVFS_URB_ISO_ASAP,
+    USBDEVFS_URB_NO_FSBR, USBDEVFS_URB_NO_INTERRUPT, USBDEVFS_URB_SHORT_NOT_OK,
+    USBDEVFS_URB_TYPE_BULK, USBDEVFS_URB_TYPE_CONTROL, USBDEVFS_URB_TYPE_INTERRUPT,
+    USBDEVFS_URB_TYPE_ISO, USBDEVFS_URB_ZERO_PACKET, uaddr, usb_ctrlrequest, usbdevfs_bulktransfer,
+    usbdevfs_connectinfo, usbdevfs_ctrltransfer, usbdevfs_disconnect_claim, usbdevfs_getdriver,
+    usbdevfs_ioctl, usbdevfs_setinterface,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 pub use usbfs_trace_schema::{
     DeviceCommand, DeviceResponse, DeviceSpec, DivergenceManifest, RecordedStep, RecordedTrace,
-    Scenario, Step, StepOutcome, errno_to_name, urb_status_to_string,
+    Scenario, Step, StepOutcome, errno_to_name, parse_usbdevfs_ioctl_params, urb_status_to_string,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -73,6 +74,14 @@ pub struct UsbdevfsBulktransfer32 {
     pub ep: u32,
     pub len: u32,
     pub timeout: u32,
+    pub data: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct UsbdevfsIoctl32 {
+    pub ifno: i32,
+    pub ioctl_code: i32,
     pub data: u32,
 }
 
@@ -260,6 +269,7 @@ impl Drop for CanaryBuffer {
 }
 
 struct UrbSlot {
+    fd: RawFd,
     urb_page_ptr: *mut u8,
     owns_page: bool,
     arch32: bool,
@@ -649,6 +659,11 @@ fn execute_step(
             let mut st = state.lock().unwrap();
             let fd_name = p.get("fd").and_then(Value::as_str).unwrap_or("fd1");
             if let Some(fd) = st.fds.remove(fd_name) {
+                for u in st.urbs.values_mut() {
+                    if u.fd == fd {
+                        u.in_flight = false;
+                    }
+                }
                 // SAFETY: Closes owned usbfs fd.
                 let rc = unsafe { libc::close(fd) };
                 if rc < 0 {
@@ -988,6 +1003,50 @@ fn execute_step(
             let rc = unsafe { libc::ioctl(raw_fd, request as libc::Ioctl, ptr) };
             if rc < 0 { outcome_err(last_errno()) } else { outcome_ok(json!({ "retval": rc })) }
         }
+        "usbdevfs_ioctl" => {
+            let raw_fd = state.lock().unwrap().get_fd(p);
+            let (ifno, ioctl_code) =
+                parse_usbdevfs_ioctl_params(p, USBDEVFS_DISCONNECT as i32, USBDEVFS_CONNECT as i32);
+            let data_vec: Vec<u8> = p
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|b| b as u8)).collect())
+                .unwrap_or_default();
+            let ioctl_size = (((ioctl_code as u32) >> 16) & 0x3fff) as usize;
+            let has_data = p.get("data").is_some() || data_mode.is_some();
+            let mut data_buf = CanaryBuffer::new(ioctl_size.max(data_vec.len()).max(4), false);
+            if !data_vec.is_empty() {
+                data_buf.write_at(0, &data_vec);
+            }
+            let data_addr =
+                if has_data { resolve_ptr_mode(data_mode, data_buf.user_ptr()) } else { 0 };
+            let rc = if arch32 {
+                let ctl32 = UsbdevfsIoctl32 { ifno, ioctl_code, data: data_addr as u32 };
+                let mut ctl32_buf =
+                    CanaryBuffer::new(std::mem::size_of::<UsbdevfsIoctl32>(), false);
+                ctl32_buf.write_at(0, ctl32.as_bytes());
+                let ptr = resolve_ptr_mode(arg_mode, ctl32_buf.user_ptr());
+                // SAFETY: `USBDEVFS_IOCTL32` takes a user pointer to `UsbdevfsIoctl32`; `ptr` is
+                // either `ctl32_buf` (mapped <4GiB and live across the call), 0, or an intentional
+                // fault address (`PROT_NONE` / OOB), and `ctl32.data` is either `data_buf` (live
+                // across the call), 0, or an intentional fault address.
+                unsafe { libc::ioctl(raw_fd, USBDEVFS_IOCTL32 as libc::Ioctl, ptr) }
+            } else {
+                let mut ctl =
+                    usbdevfs_ioctl { ifno, ioctl_code, data: uaddr { addr: data_addr as u64 } };
+                let ptr = resolve_ptr_mode(arg_mode, &mut ctl as *mut usbdevfs_ioctl as usize);
+                // SAFETY: `USBDEVFS_IOCTL` takes a user pointer to `usbdevfs_ioctl`; `ptr` is
+                // either stack-allocated `ctl` (live across the call), 0, or an intentional fault
+                // address (`PROT_NONE` / OOB), and `ctl.data` is either `data_buf` (live across
+                // the call), 0, or an intentional fault address.
+                unsafe { libc::ioctl(raw_fd, USBDEVFS_IOCTL as libc::Ioctl, ptr) }
+            };
+            if rc < 0 {
+                outcome_err(last_errno())
+            } else {
+                outcome_ok(json!({ "ifno": ifno, "retval": rc }))
+            }
+        }
         "control" => {
             let raw_fd = state.lock().unwrap().get_fd(p);
             let bm_request_type =
@@ -1298,6 +1357,7 @@ fn execute_step(
             st.urbs.insert(
                 urb_name.clone(),
                 UrbSlot {
+                    fd: raw_fd,
                     urb_page_ptr,
                     owns_page,
                     arch32,
@@ -1572,11 +1632,15 @@ fn execute_step(
                 let mut st = state.lock().unwrap();
                 let has_inflight_urb =
                     st.urbs.values().any(|u| u.in_flight && (u.is_in || u.is_control));
+                let fds: Vec<(RawFd, bool)> = st
+                    .fds
+                    .values()
+                    .map(|&fd| (fd, st.urbs.values().any(|u| u.in_flight && u.fd == fd)))
+                    .collect();
                 for u in st.urbs.values_mut() {
                     u.in_flight = false;
                 }
                 st.unpopped_out_packets.clear();
-                let fds: Vec<RawFd> = st.fds.values().copied().collect();
                 (st.control_addr.clone(), !tasks.is_empty() || has_inflight_urb, fds)
             };
             let resp =
@@ -1584,19 +1648,22 @@ fn execute_step(
                     .expect("Disconnect RPC failed");
             assert!(resp.ok, "Disconnect failed: {:?}", resp.error);
             // Wait until host-side USB device removal has finished notifying all open `usbfs` file
-            // descriptors (`POLLERR | POLLHUP`) before running subsequent `poll` steps.
+            // descriptors (`POLLERR | POLLHUP`, plus `POLLOUT` on any fd that had an un-reaped URB
+            // in flight at disconnect) before running subsequent `poll` steps.
             let poll_deadline = Instant::now() + Duration::from_secs(2);
-            for fd in open_fds {
+            for (fd, expect_pollout) in open_fds {
+                let events = if expect_pollout { libc::POLLOUT } else { 0 };
+                let expected =
+                    libc::POLLERR | libc::POLLHUP | if expect_pollout { libc::POLLOUT } else { 0 };
                 loop {
                     let remaining_ms = poll_deadline
                         .saturating_duration_since(Instant::now())
                         .as_millis()
                         .min(libc::c_int::MAX as u128)
                         as libc::c_int;
-                    let mut pfd = libc::pollfd { fd, events: 0, revents: 0 };
+                    let mut pfd = libc::pollfd { fd, events, revents: 0 };
                     // SAFETY: Polls open `usbfs` fd to observe disconnect revents.
                     let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
-                    let expected = libc::POLLERR | libc::POLLHUP;
                     if rc < 0
                         || (pfd.revents & libc::POLLNVAL) != 0
                         || (pfd.revents & expected) == expected
