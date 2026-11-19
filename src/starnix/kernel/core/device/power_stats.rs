@@ -251,11 +251,11 @@ mod tests {
     use super::*;
     use crate::device::service_watcher::watch_service_dir_for_testing;
     use crate::testing::spawn_kernel_and_run;
-    use fidl::endpoints::{ServerEnd, create_sync_proxy};
+    use fidl::endpoints::{create_sync_proxy, create_sync_proxy_and_stream};
     use fuchsia_async as fasync;
     use futures::StreamExt;
     use futures::channel::{mpsc, oneshot};
-    use futures::future::select;
+    use futures::future::{join, select};
     use starnix_sync::Mutex;
     use std::pin::pin;
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -308,29 +308,26 @@ mod tests {
             .await;
     }
 
-    fn spawn_server<F: Future<Output = ()> + 'static>(serve: impl FnOnce() -> F + Send + 'static) {
-        std::thread::spawn(move || fasync::LocalExecutor::default().run_singlethreaded(serve()));
-    }
-
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
         let dir = vfs::directory::immutable::simple();
-        let proxy = vfs::directory::serve_read_only(dir.clone(), vfs::ExecutionScope::new());
-        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, proxy);
+        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir.clone());
         dir
     }
 
-    fn add_instance(
-        dir: &Arc<Simple>,
-        name: &str,
-        on_open: impl Fn(zx::Channel) + Send + Sync + 'static,
-    ) {
+    fn add_service_instance(dir: &Simple, name: &str, service: Arc<vfs::service::Service>) {
         let instance_dir = vfs::pseudo_directory! {
-            "device" => vfs::service::endpoint(move |_scope, channel| {
-                on_open(channel.into_zx_channel());
-            }),
+            "device" => service,
         };
         dir.add_entry_may_overwrite(name, instance_dir, /* overwrite = */ true)
             .expect("add service instance");
+    }
+
+    fn add_provider_instance(dir: &Simple, name: &str, reports: Vec<fpowerstats::Stats>) {
+        add_service_instance(
+            dir,
+            name,
+            vfs::service::host(move |stream| serve_provider(stream, reports.clone())),
+        );
     }
 
     #[::fuchsia::test]
@@ -344,16 +341,11 @@ mod tests {
                 let _ = notified_tx.unbounded_send(provider.clone());
             });
 
-            add_instance(&dir, "default", move |server_end| {
-                spawn_server(move || {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    serve_provider(
-                        stream,
-                        vec![stats("cpu_c2", vec![state(0, 5, 120)]), stats("lpcm_soc", vec![])],
-                    )
-                });
-            });
+            add_provider_instance(
+                &dir,
+                "default",
+                vec![stats("cpu_c2", vec![state(0, 5, 120)]), stats("lpcm_soc", vec![])],
+            );
 
             let provider = notified_rx.next().await.expect("provider discovered");
             assert_eq!(provider.instance_name(), "default");
@@ -371,19 +363,21 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    fn entity_stats_returns_eio_when_entity_omitted_from_stats_report() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-        spawn_server(move || {
-            serve_provider(server.into_stream(), vec![stats("b", vec![state(0, 1, 10)])])
-        });
-        let provider = PowerStatsProvider::new("test", ["a", "b"], proxy);
-
-        assert_eq!(
-            provider.entity_stats("b").expect("GetStats succeeded").state_residency_data[0]
-                .total_time_ms,
-            10
-        );
-        assert_eq!(provider.entity_stats("a"), error!(EIO));
+    async fn entity_stats_returns_eio_when_entity_omitted_from_stats_report() {
+        let (proxy, stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+        join(
+            serve_provider(stream, vec![stats("b", vec![state(0, 1, 10)])]),
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("test", ["a", "b"], proxy);
+                assert_eq!(
+                    provider.entity_stats("b").expect("GetStats succeeded").state_residency_data[0]
+                        .total_time_ms,
+                    10
+                );
+                assert_eq!(provider.entity_stats("a"), error!(EIO));
+            }),
+        )
+        .await;
     }
 
     #[::fuchsia::test]
@@ -406,14 +400,8 @@ mod tests {
                 let _ = notified_tx.unbounded_send(provider.clone());
             });
 
-            add_instance(&dir, "broken_closed", |_| {});
-            add_instance(&dir, "healthy", move |server_end| {
-                spawn_server(move || {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    serve_provider(stream, vec![stats("cpu_c2", vec![state(0, 4, 80)])])
-                });
-            });
+            add_service_instance(&dir, "broken_closed", vfs::service::endpoint(|_, _| {}));
+            add_provider_instance(&dir, "healthy", vec![stats("cpu_c2", vec![state(0, 4, 80)])]);
 
             let provider = notified_rx.next().await.expect("healthy provider discovered");
             assert_eq!(provider.instance_name(), "healthy");
@@ -434,34 +422,24 @@ mod tests {
                 let _ = notified_tx.unbounded_send(provider.clone());
             });
 
-            add_instance(&dir, "first", move |server_end| {
-                spawn_server(move || {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    serve_provider(
-                        stream,
-                        vec![
-                            stats("shared", vec![state(0, 1, 10)]),
-                            stats("only_first", vec![state(0, 2, 20)]),
-                        ],
-                    )
-                });
-            });
+            add_provider_instance(
+                &dir,
+                "first",
+                vec![
+                    stats("shared", vec![state(0, 1, 10)]),
+                    stats("only_first", vec![state(0, 2, 20)]),
+                ],
+            );
             let first = notified_rx.next().await.expect("first provider discovered");
 
-            add_instance(&dir, "second", move |server_end| {
-                spawn_server(move || {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    serve_provider(
-                        stream,
-                        vec![
-                            stats("shared", vec![state(0, 9, 999)]),
-                            stats("only_second", vec![state(0, 3, 30)]),
-                        ],
-                    )
-                });
-            });
+            add_provider_instance(
+                &dir,
+                "second",
+                vec![
+                    stats("shared", vec![state(0, 9, 999)]),
+                    stats("only_second", vec![state(0, 3, 30)]),
+                ],
+            );
             let second = notified_rx.next().await.expect("second provider discovered");
 
             assert_eq!(
@@ -512,21 +490,23 @@ mod tests {
 
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
             let stop_rx = Arc::new(Mutex::new(Some(stop_rx)));
-            add_instance(&dir, "first", move |server_end| {
-                let stop_rx = stop_rx.lock().take().expect("stop_rx taken once");
-                spawn_server(move || async move {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    let serve_fut = pin!(serve_provider(
-                        stream,
-                        vec![
-                            stats("cpu_c2", vec![state(0, 5, 100)]),
-                            stats("unrecovered_entity", vec![state(0, 1, 10)]),
-                        ],
-                    ));
-                    let _ = select(serve_fut, stop_rx).await;
-                });
-            });
+            add_service_instance(
+                &dir,
+                "first",
+                vfs::service::host(move |stream| {
+                    let stop_rx = stop_rx.lock().take().expect("stop_rx taken once");
+                    async move {
+                        let serve_fut = pin!(serve_provider(
+                            stream,
+                            vec![
+                                stats("cpu_c2", vec![state(0, 5, 100)]),
+                                stats("unrecovered_entity", vec![state(0, 1, 10)]),
+                            ],
+                        ));
+                        let _ = select(serve_fut, stop_rx).await;
+                    }
+                }),
+            );
 
             let first = announced_rx.next().await.expect("first provider discovered");
             assert_eq!(first.instance_name(), "first");
@@ -546,13 +526,11 @@ mod tests {
             assert_eq!(first.entity_stats_with_clock("unrecovered_entity", &*expired), error!(EIO));
 
             // Inject a restarted instance serving `cpu_c2`; listeners receive a new provider.
-            add_instance(&dir, "first_restarted", move |server_end| {
-                spawn_server(move || {
-                    let stream =
-                        ServerEnd::<fpowerstats::DeviceMarker>::new(server_end).into_stream();
-                    serve_provider(stream, vec![stats("cpu_c2", vec![state(0, 7, 250)])])
-                });
-            });
+            add_provider_instance(
+                &dir,
+                "first_restarted",
+                vec![stats("cpu_c2", vec![state(0, 7, 250)])],
+            );
 
             let restarted = announced_rx.next().await.expect("restarted provider discovered");
             assert_eq!(restarted.instance_name(), "first_restarted");
@@ -602,24 +580,19 @@ mod tests {
         }
     }
 
-    /// Serves `GetStats` on `server`, replying to the `n`th call (counting from 1) with
-    /// `reports(n)`, and returns the number of calls served.
-    fn spawn_stats_server(
-        server: ServerEnd<fpowerstats::DeviceMarker>,
-        reports: impl Fn(u64) -> Vec<fpowerstats::Stats> + Send + 'static,
-    ) -> Arc<AtomicU64> {
-        let call_count = Arc::new(AtomicU64::new(0));
-        let call_count_server = call_count.clone();
-        spawn_server(move || async move {
-            let mut stream = server.into_stream();
-            while let Some(Ok(request)) = stream.next().await {
-                if let fpowerstats::DeviceRequest::GetStats { responder } = request {
-                    let n = call_count_server.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = responder.send(&reports(n));
-                }
+    /// Serves `GetStats` on `stream`, replying to the `n`th call (counting from 1) with
+    /// `reports(n)` and recording the number of calls served in `call_count`.
+    async fn serve_stats(
+        mut stream: fpowerstats::DeviceRequestStream,
+        call_count: Arc<AtomicU64>,
+        reports: impl Fn(u64) -> Vec<fpowerstats::Stats>,
+    ) {
+        while let Some(Ok(request)) = stream.next().await {
+            if let fpowerstats::DeviceRequest::GetStats { responder } = request {
+                let n = call_count.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = responder.send(&reports(n));
             }
-        });
-        call_count
+        }
     }
 
     fn total_time_ms(
@@ -631,168 +604,202 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    fn entity_stats_reuses_snapshot_within_ttl_and_refreshes_after_expiry() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-        let call_count = spawn_stats_server(server, |n| {
-            vec![stats("a", vec![state(0, 1, n * 10)]), stats("b", vec![state(0, 2, n * 100)])]
-        });
-        let provider = PowerStatsProvider::new("cached", ["a", "b"], proxy);
-        let t0 = zx::BootInstant::get();
-        let clock = FakeClock::at(t0);
+    async fn entity_stats_reuses_snapshot_within_ttl_and_refreshes_after_expiry() {
+        let (proxy, stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+        let call_count = Arc::new(AtomicU64::new(0));
+        join(
+            serve_stats(stream, call_count.clone(), |n| {
+                vec![stats("a", vec![state(0, 1, n * 10)]), stats("b", vec![state(0, 2, n * 100)])]
+            }),
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("cached", ["a", "b"], proxy);
+                let t0 = zx::BootInstant::get();
+                let clock = FakeClock::at(t0);
 
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        clock.advance(zx::BootDuration::from_millis(10));
-        assert_eq!(total_time_ms(&provider, "b", &clock), Ok(100));
-        assert_eq!(call_count.load(Ordering::Relaxed), 1);
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                clock.advance(zx::BootDuration::from_millis(10));
+                assert_eq!(total_time_ms(&provider, "b", &clock), Ok(100));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
 
-        clock.set(t0 + STATS_CACHE_TTL);
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
-        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+                clock.set(t0 + STATS_CACHE_TTL);
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
+                assert_eq!(call_count.load(Ordering::Relaxed), 2);
+            }),
+        )
+        .await;
     }
 
     #[::fuchsia::test]
-    fn entity_stats_ttl_starts_when_get_stats_reply_arrives() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+    async fn entity_stats_ttl_starts_when_get_stats_reply_arrives() {
+        let (proxy, stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
         let t0 = zx::BootInstant::get();
         let clock = FakeClock::at(t0);
         let server_clock = clock.clone();
-        let call_count = spawn_stats_server(server, move |_| {
-            // Each reply arrives 40 ms after its request.
-            server_clock.advance(zx::BootDuration::from_millis(40));
-            vec![stats("a", vec![state(0, 1, 10)])]
-        });
-        let provider = PowerStatsProvider::new("slow", ["a"], proxy);
+        let call_count = Arc::new(AtomicU64::new(0));
+        join(
+            serve_stats(stream, call_count.clone(), move |_| {
+                // Each reply arrives 40 ms after its request.
+                server_clock.advance(zx::BootDuration::from_millis(40));
+                vec![stats("a", vec![state(0, 1, 10)])]
+            }),
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("slow", ["a"], proxy);
 
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        assert_eq!(call_count.load(Ordering::Relaxed), 1);
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
 
-        // 60 ms after the request but 20 ms after the reply, the report is still reused.
-        clock.set(t0 + zx::BootDuration::from_millis(60));
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        assert_eq!(call_count.load(Ordering::Relaxed), 1);
+                // 60 ms after the request but 20 ms after the reply, the report is still reused.
+                clock.set(t0 + zx::BootDuration::from_millis(60));
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
 
-        // 50 ms after the reply, the report has expired.
-        clock.set(t0 + zx::BootDuration::from_millis(90));
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+                // 50 ms after the reply, the report has expired.
+                clock.set(t0 + zx::BootDuration::from_millis(90));
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                assert_eq!(call_count.load(Ordering::Relaxed), 2);
+            }),
+        )
+        .await;
     }
 
     #[::fuchsia::test]
-    fn entity_stats_excludes_suspend_during_get_stats_from_report_age() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+    async fn entity_stats_excludes_suspend_during_get_stats_from_report_age() {
+        let (proxy, stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
         let clock = FakeClock::at(zx::BootInstant::get());
         let server_clock = clock.clone();
-        let call_count = spawn_stats_server(server, move |n| {
-            // The system suspends after the provider reads its counters and before the reply
-            // arrives.
-            let reports = vec![stats("a", vec![state(0, 1, n * 10)])];
-            server_clock.suspend(STATS_CACHE_TTL * 2);
-            reports
-        });
-        let provider = PowerStatsProvider::new("suspended", ["a"], proxy);
+        let call_count = Arc::new(AtomicU64::new(0));
+        join(
+            serve_stats(stream, call_count.clone(), move |n| {
+                // The system suspends after the provider reads its counters and before the reply
+                // arrives.
+                let reports = vec![stats("a", vec![state(0, 1, n * 10)])];
+                server_clock.suspend(STATS_CACHE_TTL * 2);
+                reports
+            }),
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("suspended", ["a"], proxy);
 
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        // The report predates the suspend, so it has already expired when the reply arrives.
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
-        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                // The report predates the suspend, so it has already expired when the reply
+                // arrives.
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
+                assert_eq!(call_count.load(Ordering::Relaxed), 2);
+            }),
+        )
+        .await;
     }
 
     #[::fuchsia::test]
-    fn entity_stats_reuses_failure_until_ttl() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
+    async fn entity_stats_reuses_failure_until_ttl() {
+        let (proxy, mut stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
         let clock = FakeClock::at(zx::BootInstant::get());
         let server_clock = clock.clone();
         let call_count = Arc::new(AtomicU64::new(0));
         let call_count_server = call_count.clone();
-        spawn_server(move || async move {
-            let mut stream = server.into_stream();
-            // Dropping a responder closes the channel, so the unanswered first call is kept here.
-            let mut unanswered = Vec::new();
-            while let Some(Ok(request)) = stream.next().await {
-                if let fpowerstats::DeviceRequest::GetStats { responder } = request {
-                    if call_count_server.fetch_add(1, Ordering::Relaxed) == 0 {
-                        // The system suspends while the first call waits to time out.
-                        server_clock.suspend(STATS_CACHE_TTL * 2);
-                        unanswered.push(responder);
-                    } else {
-                        let _ = responder.send(&[stats("a", vec![state(0, 1, 10)])]);
+        join(
+            async move {
+                // Dropping a responder closes the channel, so the unanswered first call is kept
+                // here.
+                let mut unanswered = Vec::new();
+                while let Some(Ok(request)) = stream.next().await {
+                    if let fpowerstats::DeviceRequest::GetStats { responder } = request {
+                        if call_count_server.fetch_add(1, Ordering::Relaxed) == 0 {
+                            // The system suspends while the first call waits to time out.
+                            server_clock.suspend(STATS_CACHE_TTL * 2);
+                            unanswered.push(responder);
+                        } else {
+                            let _ = responder.send(&[stats("a", vec![state(0, 1, 10)])]);
+                        }
                     }
                 }
-            }
-        });
-        let provider = PowerStatsProvider::new("recovering", ["a"], proxy);
+            },
+            fasync::unblock(move || {
+                let provider = PowerStatsProvider::new("recovering", ["a"], proxy);
 
-        assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
-        // The failure is reused despite the suspend, since it has no counters to age.
-        let failed_at = clock.now();
-        clock.advance(zx::BootDuration::from_millis(10));
-        assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
-        assert_eq!(call_count.load(Ordering::Relaxed), 1);
+                assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+                // The failure is reused despite the suspend, since it has no counters to age.
+                let failed_at = clock.now();
+                clock.advance(zx::BootDuration::from_millis(10));
+                assert_eq!(total_time_ms(&provider, "a", &clock), error!(EIO));
+                assert_eq!(call_count.load(Ordering::Relaxed), 1);
 
-        clock.set(failed_at + STATS_CACHE_TTL);
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        assert_eq!(call_count.load(Ordering::Relaxed), 2);
+                clock.set(failed_at + STATS_CACHE_TTL);
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
+                assert_eq!(call_count.load(Ordering::Relaxed), 2);
+            }),
+        )
+        .await;
     }
 
     #[::fuchsia::test]
-    fn entity_stats_slower_reply_does_not_replace_newer_report() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-        let (first_received_tx, first_received_rx) = std::sync::mpsc::channel();
+    async fn entity_stats_slower_reply_does_not_replace_newer_report() {
+        let (proxy, mut stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+        let (first_received_tx, first_received_rx) = oneshot::channel::<()>();
         let (newer_cached_tx, newer_cached_rx) = oneshot::channel::<()>();
-        spawn_server(move || async move {
-            let mut stream = server.into_stream();
-            let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder: first })) =
-                stream.next().await
-            else {
-                panic!("expected first GetStats");
-            };
-            first_received_tx.send(()).expect("send first_received");
-            let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder: second })) =
-                stream.next().await
-            else {
-                panic!("expected second GetStats");
-            };
-            // Reply to the second call first, and to the first call only once the reply to the
-            // second call is cached.
-            let _ = second.send(&[stats("a", vec![state(0, 1, 20)])]);
-            newer_cached_rx.await.expect("newer report cached");
-            let _ = first.send(&[stats("a", vec![state(0, 1, 10)])]);
-        });
         let provider = Arc::new(PowerStatsProvider::new("racing", ["a"], proxy));
         let clock = FakeClock::at(zx::BootInstant::get());
+        join(
+            async move {
+                let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder: first })) =
+                    stream.next().await
+                else {
+                    panic!("expected first GetStats");
+                };
+                first_received_tx.send(()).expect("send first_received");
+                let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder: second })) =
+                    stream.next().await
+                else {
+                    panic!("expected second GetStats");
+                };
+                // Reply to the second call first, and to the first call only once the reply to the
+                // second call is cached.
+                let _ = second.send(&[stats("a", vec![state(0, 1, 20)])]);
+                newer_cached_rx.await.expect("newer report cached");
+                let _ = first.send(&[stats("a", vec![state(0, 1, 10)])]);
+            },
+            async move {
+                let slow_reader = {
+                    let provider = provider.clone();
+                    let clock = clock.clone();
+                    fasync::unblock(move || total_time_ms(&provider, "a", &clock))
+                };
+                first_received_rx.await.expect("first GetStats received");
+                let fast_provider = provider.clone();
+                let fast_clock = clock.clone();
+                assert_eq!(
+                    fasync::unblock(move || total_time_ms(&fast_provider, "a", &fast_clock)).await,
+                    Ok(20)
+                );
+                newer_cached_tx.send(()).expect("signal newer report cached");
+                assert_eq!(slow_reader.await, Ok(10));
 
-        let slow_reader = {
-            let provider = provider.clone();
-            let clock = clock.clone();
-            std::thread::spawn(move || total_time_ms(&provider, "a", &clock))
-        };
-        first_received_rx.recv().expect("first GetStats received");
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
-        newer_cached_tx.send(()).expect("signal newer report cached");
-        assert_eq!(slow_reader.join().expect("slow reader"), Ok(10));
-
-        // The cached report is the reply to the second call.
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
+                // The cached report is the reply to the second call.
+                assert_eq!(total_time_ms(&provider, "a", &clock), Ok(20));
+            },
+        )
+        .await;
     }
 
     #[::fuchsia::test]
-    fn entity_stats_reuses_report_until_ttl_after_channel_closes() {
-        let (proxy, server) = create_sync_proxy::<fpowerstats::DeviceMarker>();
-        let server_thread = std::thread::spawn(move || {
-            fasync::LocalExecutor::default().run_singlethreaded(async move {
-                let mut stream = server.into_stream();
-                if let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder })) =
-                    stream.next().await
-                {
-                    let _ = responder.send(&[stats("a", vec![state(0, 1, 10)])]);
-                }
-            });
+    async fn entity_stats_reuses_report_until_ttl_after_channel_closes() {
+        let (proxy, mut stream) = create_sync_proxy_and_stream::<fpowerstats::DeviceMarker>();
+        let server_task = fasync::Task::local(async move {
+            if let Some(Ok(fpowerstats::DeviceRequest::GetStats { responder })) =
+                stream.next().await
+            {
+                let _ = responder.send(&[stats("a", vec![state(0, 1, 10)])]);
+            }
         });
-        let provider = PowerStatsProvider::new("closed", ["a"], proxy);
+        let provider = Arc::new(PowerStatsProvider::new("closed", ["a"], proxy));
         let clock = FakeClock::at(zx::BootInstant::get());
 
-        assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
-        server_thread.join().expect("server thread exited and closed channel");
+        let first_provider = provider.clone();
+        let first_clock = clock.clone();
+        assert_eq!(
+            fasync::unblock(move || total_time_ms(&first_provider, "a", &first_clock)).await,
+            Ok(10)
+        );
+        server_task.await;
         assert_eq!(total_time_ms(&provider, "a", &clock), Ok(10));
 
         clock.advance(STATS_CACHE_TTL);

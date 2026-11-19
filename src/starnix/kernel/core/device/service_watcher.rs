@@ -21,6 +21,8 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+#[cfg(test)]
+use vfs::directory::immutable::Simple;
 use zx::Peered as _;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -760,10 +762,10 @@ impl MemberOpener for SyncServiceInstanceOpener {
     }
 }
 
-/// Connects `service_dir` to the per-[`Kernel`] [`ServiceWatcher`] for `S` on the kernel's main
-/// async executor while suppressing the default `/svc/<S::SERVICE_NAME>` lookup.
+/// Serves `service_dir` and connects it to the per-[`Kernel`] [`ServiceWatcher`] for `S` on the
+/// kernel's main async executor while suppressing the default `/svc/<S::SERVICE_NAME>` lookup.
 #[cfg(test)]
-pub(crate) fn watch_service_dir_for_testing<S>(kernel: &Kernel, service_dir: fio::DirectoryProxy)
+pub(crate) fn watch_service_dir_for_testing<S>(kernel: &Kernel, service_dir: Arc<Simple>)
 where
     S: ServiceMarker<Proxy: Send + Sync + 'static>,
 {
@@ -772,7 +774,13 @@ where
     let weak_kernel = kernel.weak_self.clone();
     kernel.kthreads.spawn_future(
         move || async move {
-            let _ = state.watch_service_dir(&weak_kernel, service_dir).await;
+            // Serve the test directory inside the future so its `ExecutionScope` and proxy
+            // receiver bind to the `kthreads` executor rather than the caller's thread-local
+            // executor.
+            let proxy = vfs::directory::serve_read_only(service_dir, vfs::ExecutionScope::new());
+            if let Err(e) = state.watch_service_dir(&weak_kernel, proxy).await {
+                log_warn!("{}: test service watcher failed: {e:#}", S::SERVICE_NAME);
+            }
         },
         "service_watcher_test_dir",
     );
@@ -790,12 +798,10 @@ mod tests {
     use starnix_uapi::error;
     use std::collections::HashSet;
     use vfs::directory::helper::DirectlyMutable as _;
-    use vfs::directory::immutable::Simple;
 
     fn start_test_service_dir(kernel: &Kernel) -> Arc<Simple> {
         let dir = vfs::directory::immutable::simple();
-        let proxy = vfs::directory::serve_read_only(dir.clone(), vfs::ExecutionScope::new());
-        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, proxy);
+        watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir.clone());
         dir
     }
 
@@ -860,8 +866,7 @@ mod tests {
                 },
             );
 
-            let proxy = vfs::directory::serve_read_only(dir, vfs::ExecutionScope::new());
-            watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, proxy);
+            watch_service_dir_for_testing::<fpowerstats::ServiceMarker>(kernel, dir);
 
             let seen = done_rx.await.expect("both instances discovered concurrently");
             assert_eq!(seen, HashSet::from(["first".to_string(), "second".to_string()]));
