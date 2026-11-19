@@ -15,7 +15,6 @@ thread_test_subpackages = [
   "//src/connectivity/lowpan/service:lowpanservice",
   "//src/connectivity/network/mdns/service:mdns",
   "//src/connectivity/network/netstack3:package-debug",
-  "//src/connectivity/network/tun/network-tun",
   "//src/connectivity/openthread/tests/ot-rcp-fuchsia",
 
   # The simulated medium, one per test.

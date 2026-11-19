@@ -5,8 +5,7 @@
 //! A hermetic Thread network for integration tests.
 //!
 //! [`ThreadTestNetwork`] runs any number of Thread nodes, each `lowpan-ot-driver` on top of
-//! `ot-rcp-fuchsia` in its own netemul realm (with its own netstack, network-tun, mdns and
-//! lowpanservice):
+//! `ot-rcp-fuchsia` in its own netemul realm (with its own netstack, mdns and lowpanservice):
 //!
 //! * Thread Border Routers ([`NodeKind::BorderRouter`]) also have a WLAN client interface. All of
 //!   them are on one netemul network, standing for the home WLAN.

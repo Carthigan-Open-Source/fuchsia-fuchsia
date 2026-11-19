@@ -28,7 +28,6 @@ pub const WLAN_INTERFACE_NAME: &str = "wlan0";
 /// Child names inside a node realm.
 mod child {
     pub(super) const NETSTACK: &str = "netstack";
-    pub(super) const NETWORK_TUN: &str = "network-tun";
     pub(super) const MDNS: &str = "mdns";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice";
     pub(super) const OT_RCP: &str = "ot-rcp";
@@ -38,7 +37,6 @@ mod child {
 /// Subpackage component URLs, relative to the test package.
 mod url {
     pub(super) const NETSTACK: &str = "netstack-debug#meta/netstack3-debug.cm";
-    pub(super) const NETWORK_TUN: &str = "network-tun#meta/network-tun.cm";
     pub(super) const MDNS: &str = "mdns#meta/mdns.cm";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice#meta/lowpanservice.cm";
     pub(super) const OT_RCP: &str = "ot-rcp-fuchsia#meta/ot-rcp-fuchsia.cm";
@@ -102,7 +100,6 @@ const DRIVER_PROTOCOLS_FROM_NETSTACK: &[&str] = &[
     "fuchsia.posix.socket.Provider",
     "fuchsia.posix.socket.raw.Provider",
 ];
-const DRIVER_PROTOCOLS_FROM_NETWORK_TUN: &[&str] = &["fuchsia.net.tun.Control"];
 const DRIVER_PROTOCOLS_FROM_LOWPANSERVICE: &[&str] = &[
     "fuchsia.factory.lowpan.FactoryRegister",
     "fuchsia.lowpan.driver.Register",
@@ -192,12 +189,6 @@ fn realm_children(
             ..Default::default()
         },
         fnetemul::ChildDef {
-            source: Some(fnetemul::ChildSource::Component(url::NETWORK_TUN.to_string())),
-            name: Some(child::NETWORK_TUN.to_string()),
-            uses: Some(fnetemul::ChildUses::Capabilities(vec![log_sink()])),
-            ..Default::default()
-        },
-        fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Component(url::MDNS.to_string())),
             name: Some(child::MDNS.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(
@@ -238,24 +229,28 @@ fn realm_children(
             source: Some(fnetemul::ChildSource::Component(url::LOWPAN_OT_DRIVER.to_string())),
             name: Some(child::LOWPAN_OT_DRIVER.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(
-                [log_sink(), data_storage()]
-                    .into_iter()
-                    .chain(std::iter::once(fnetemul::Capability::ChildDep(fnetemul::ChildDep {
-                        name: Some(child::OT_RCP.to_string()),
-                        capability: Some(fnetemul::ExposedCapability::Service(
-                            SPINEL_SERVICE.to_string(),
-                        )),
-                        ..Default::default()
-                    })))
-                    .chain(protocol_deps(child::NETSTACK, DRIVER_PROTOCOLS_FROM_NETSTACK))
-                    .chain(protocol_deps(child::NETWORK_TUN, DRIVER_PROTOCOLS_FROM_NETWORK_TUN))
-                    .chain(protocol_deps(child::LOWPANSERVICE, DRIVER_PROTOCOLS_FROM_LOWPANSERVICE))
-                    .chain(protocol_deps(child::MDNS, DRIVER_PROTOCOLS_FROM_MDNS))
-                    .chain(protocol_deps(
-                        test_services::COMPONENT_NAME,
-                        DRIVER_PROTOCOLS_FROM_TEST_SERVICES,
-                    ))
-                    .collect(),
+                [
+                    log_sink(),
+                    data_storage(),
+                    // The sandbox's network-tun, shared by every node.
+                    fnetemul::Capability::NetemulNetworkTun(fnetemul::Empty),
+                ]
+                .into_iter()
+                .chain(std::iter::once(fnetemul::Capability::ChildDep(fnetemul::ChildDep {
+                    name: Some(child::OT_RCP.to_string()),
+                    capability: Some(fnetemul::ExposedCapability::Service(
+                        SPINEL_SERVICE.to_string(),
+                    )),
+                    ..Default::default()
+                })))
+                .chain(protocol_deps(child::NETSTACK, DRIVER_PROTOCOLS_FROM_NETSTACK))
+                .chain(protocol_deps(child::LOWPANSERVICE, DRIVER_PROTOCOLS_FROM_LOWPANSERVICE))
+                .chain(protocol_deps(child::MDNS, DRIVER_PROTOCOLS_FROM_MDNS))
+                .chain(protocol_deps(
+                    test_services::COMPONENT_NAME,
+                    DRIVER_PROTOCOLS_FROM_TEST_SERVICES,
+                ))
+                .collect(),
             )),
             // Started by the fixture once the node's interfaces are in place, see `Node::new`.
             eager: Some(false),
