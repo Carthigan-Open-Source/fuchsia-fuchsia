@@ -53,6 +53,7 @@ exports_files(
         "//src/sys/component_manager/lib/builtins:__pkg__",
         "//src/sys/fuzzing/common:__pkg__",
         "//src/sys/fuzzing/fuzzctl:__pkg__",
+        "//src/sys/lib/elf_runner:__pkg__",
         "//src/sys/pkg/bin/system-update-checker:__pkg__",
         "//src/sys/pkg/bin/system-updater:__pkg__",
         "//src/sys/pkg/lib/eager-package-config:__pkg__",

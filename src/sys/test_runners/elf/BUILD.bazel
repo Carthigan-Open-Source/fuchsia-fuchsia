@@ -20,6 +20,7 @@ exports_files(
     ["create_raw_processes.shard.cml"],
     visibility = [
         "//src/memory/stacktrack/collector:__pkg__",
+        "//src/sys/lib/elf_runner:__pkg__",
         "//zircon/system/ulib/zx/test:__pkg__",
         "//zircon/system/utest/psutils:__pkg__",
     ],
