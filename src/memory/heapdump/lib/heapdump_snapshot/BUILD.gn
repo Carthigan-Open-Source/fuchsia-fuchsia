@@ -44,6 +44,7 @@ measure_tape("measure_tape_for_snapshot_element") {
 rustc_library("heapdump_snapshot") {
   sources = [
     "src/lib.rs",
+    "src/pipelined_proxy.rs",
     "src/snapshot.rs",
     "src/streamer.rs",
   ]
@@ -67,6 +68,7 @@ rustc_library("heapdump_snapshot") {
 rustc_library("heapdump_snapshot_fdomain") {
   sources = [
     "src/lib.rs",
+    "src/pipelined_proxy.rs",
     "src/snapshot.rs",
     "src/streamer.rs",
   ]
@@ -91,6 +93,7 @@ if (is_fuchsia) {
   rustc_test("heapdump_snapshot_test") {
     sources = [
       "src/lib.rs",
+      "src/pipelined_proxy.rs",
       "src/snapshot.rs",
       "src/streamer.rs",
     ]
@@ -117,6 +120,7 @@ if (is_host) {
   rustc_test("heapdump_snapshot_fdomain_test") {
     sources = [
       "src/lib.rs",
+      "src/pipelined_proxy.rs",
       "src/snapshot.rs",
       "src/streamer.rs",
     ]

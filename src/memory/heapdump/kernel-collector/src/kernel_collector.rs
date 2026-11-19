@@ -261,6 +261,10 @@ impl<'a> KernelCollector<'a> {
                             // Reads the heap profile from the shared VMO, and build a copy.
                             let mut profile = collect_profile(self.region)?;
                             // Stream the heap profile back to the caller.
+                            let mut receiver =
+                                heapdump_snapshot::SnapshotReceiverPipelinedProxy::new(
+                                    &mut receiver,
+                                );
                             if payload.multi_process.unwrap_or(false) {
                                 receiver
                                     .batch(&[fheapdump_client::SnapshotElement::SnapshotHeader(
@@ -314,7 +318,8 @@ impl<'a> KernelCollector<'a> {
                                     .await?;
                                 trace_index += 1;
                             }
-                            streamer.end_of_snapshot().await?
+                            streamer.end_of_snapshot().await?;
+                            receiver.finish().await?
                         }
                         _ => {
                             warn!("Unsupported process selector");

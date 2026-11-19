@@ -5,6 +5,9 @@
 use flex_fuchsia_memory_heapdump_client as fheapdump_client;
 use thiserror::Error;
 
+mod pipelined_proxy;
+pub use pipelined_proxy::SnapshotReceiverPipelinedProxy;
+
 mod snapshot;
 pub use snapshot::{
     Allocation, ExecutableRegion, Snapshot, SnapshotWithHeader, StackTrace, ThreadInfo,

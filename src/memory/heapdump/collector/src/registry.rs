@@ -11,6 +11,7 @@ use fuchsia_async as fasync;
 use fuchsia_sync::Mutex as SyncMutex;
 use futures::StreamExt;
 use futures::lock::Mutex as AsyncMutex;
+use heapdump_snapshot::SnapshotReceiverPipelinedProxy;
 use itertools::Itertools;
 use log::{info, warn};
 use std::collections::hash_map::{Entry, HashMap};
@@ -209,7 +210,9 @@ impl Registry {
                     let snapshot = self.snapshot_storage.lock().await.get_snapshot(snapshot_id);
                     start_detached_task(async move {
                         if let Some(snapshot) = snapshot {
-                            snapshot.write_to(&mut receiver).await.context("streaming snapshot")
+                            let mut receiver = SnapshotReceiverPipelinedProxy::new(&mut receiver);
+                            snapshot.write_to(&mut receiver).await.context("streaming snapshot")?;
+                            receiver.finish().await.context("finishing snapshot")
                         } else {
                             receiver
                                 .report_error(CollectorError::StoredSnapshotNotFound)
@@ -344,6 +347,8 @@ async fn take_and_send_live_snapshots(
         return Err(first_error.expect("processes cannot be empty"));
     }
 
+    let mut receiver = SnapshotReceiverPipelinedProxy::new(receiver);
+
     for (snapshot, process) in snapshots {
         #[cfg(fuchsia_api_level_at_least = "HEAD")]
         if multi_process {
@@ -361,7 +366,7 @@ async fn take_and_send_live_snapshots(
         #[cfg(not(fuchsia_api_level_at_least = "HEAD"))]
         let _ = process; // silence unused variable warning
 
-        snapshot.write_to(receiver).await.context("streaming snapshot")?;
+        snapshot.write_to(&mut receiver).await.context("streaming snapshot")?;
     }
 
     // Send the end of stream marker.
@@ -369,6 +374,9 @@ async fn take_and_send_live_snapshots(
     if multi_process {
         receiver.batch(&[]).await.context("sending marker")?;
     }
+
+    // Wait for all the batches to be acknowledged.
+    receiver.finish().await.context("finishing snapshot")?;
 
     Ok(())
 }
@@ -492,9 +500,9 @@ mod tests {
     impl Snapshot for FakeSnapshot {
         async fn write_to(
             &self,
-            dest: &mut fheapdump_client::SnapshotReceiverProxy,
+            dest: &mut SnapshotReceiverPipelinedProxy<'_>,
         ) -> Result<(), anyhow::Error> {
-            let fut = dest.batch(&[
+            dest.batch(&[
                 fheapdump_client::SnapshotElement::Allocation(fheapdump_client::Allocation {
                     address: Some(FAKE_ALLOCATION_ADDRESS),
                     size: Some(FAKE_ALLOCATION_SIZE),
@@ -514,22 +522,21 @@ mod tests {
                     program_addresses: Some(FAKE_ALLOCATION_STACK_TRACE.to_vec()),
                     ..Default::default()
                 }),
-            ]);
-            fut.await?;
+            ])
+            .await?;
 
             if self.with_contents {
-                let fut = dest.batch(&[fheapdump_client::SnapshotElement::BlockContents(
+                dest.batch(&[fheapdump_client::SnapshotElement::BlockContents(
                     fheapdump_client::BlockContents {
                         address: Some(FAKE_ALLOCATION_ADDRESS),
                         contents: Some(FAKE_ALLOCATION_CONTENTS.to_vec()),
                         ..Default::default()
                     },
-                )]);
-                fut.await?;
+                )])
+                .await?;
             }
 
-            let fut = dest.batch(&[]);
-            fut.await?;
+            dest.batch(&[]).await?;
 
             Ok(())
         }

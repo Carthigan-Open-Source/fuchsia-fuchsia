@@ -185,7 +185,7 @@ impl SnapshotV1 {
 impl Snapshot for SnapshotV1 {
     async fn write_to(
         &self,
-        dest: &mut fheapdump_client::SnapshotReceiverProxy,
+        dest: &mut heapdump_snapshot::SnapshotReceiverPipelinedProxy<'_>,
     ) -> Result<(), anyhow::Error> {
         let mut streamer = heapdump_snapshot::Streamer::new(dest);
 
@@ -491,7 +491,10 @@ mod tests {
 
             let process = registry.get_process(&koid).unwrap();
             let snapshot = process.take_live_snapshot(with_contents).unwrap();
+            let mut receiver_proxy =
+                heapdump_snapshot::SnapshotReceiverPipelinedProxy::new(&mut receiver_proxy);
             snapshot.write_to(&mut receiver_proxy).await.expect("failed to write snapshot");
+            receiver_proxy.finish().await.unwrap();
 
             receive_worker.await.expect("failed to receive snapshot")
         });
@@ -597,7 +600,10 @@ mod tests {
                             .expect("snapshot not found")
                     })
                     .await;
+                let mut receiver_proxy =
+                    heapdump_snapshot::SnapshotReceiverPipelinedProxy::new(&mut receiver_proxy);
                 snapshot.write_to(&mut receiver_proxy).await.expect("failed to write snapshot");
+                receiver_proxy.finish().await.unwrap();
                 receive_worker.await.expect("failed to receive snapshot")
             })
         };

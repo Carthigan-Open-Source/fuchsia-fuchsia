@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use async_trait::async_trait;
-use fidl_fuchsia_memory_heapdump_client as fheapdump_client;
 use std::fmt::Debug;
 use zx::Koid;
 
@@ -38,6 +37,6 @@ pub trait Snapshot: Send + Sync {
     /// Writes this snapshot into a SnapshotReceiver channel.
     async fn write_to(
         &self,
-        dest: &mut fheapdump_client::SnapshotReceiverProxy,
+        dest: &mut heapdump_snapshot::SnapshotReceiverPipelinedProxy<'_>,
     ) -> Result<(), anyhow::Error>;
 }

@@ -6,7 +6,7 @@ use flex_fuchsia_memory_heapdump_client as fheapdump_client;
 use measure_tape_for_snapshot_element::Measurable;
 use zx_types::ZX_CHANNEL_MAX_MSG_BYTES;
 
-use crate::Error;
+use crate::{Error, SnapshotReceiverPipelinedProxy};
 
 // Number of bytes the header of a vector occupies in a fidl message.
 // TODO(https://fxbug.dev/42181010): This should be a constant in a FIDL library.
@@ -21,18 +21,18 @@ const FIDL_HEADER_BYTES: usize = 16;
 const EMPTY_BUFFER_SIZE: usize = FIDL_HEADER_BYTES + FIDL_VECTOR_HEADER_BYTES;
 
 /// Implements pagination on top of a SnapshotReceiver channel.
-pub struct Streamer<'a> {
-    dest: &'a mut fheapdump_client::SnapshotReceiverProxy,
+pub struct Streamer<'a, 'b> {
+    dest: &'a mut SnapshotReceiverPipelinedProxy<'b>,
     buffer: Vec<fheapdump_client::SnapshotElement>,
     buffer_size: usize,
 }
 
-impl<'a> Streamer<'a> {
+impl<'a, 'b> Streamer<'a, 'b> {
     /// Prepares to send a snapshot over the given channel.
     ///
     /// Takes a mutable reference to be sure that nobody else can write into the channel at the
     /// same time.
-    pub fn new(dest: &'a mut fheapdump_client::SnapshotReceiverProxy) -> Streamer<'a> {
+    pub fn new(dest: &'a mut SnapshotReceiverPipelinedProxy<'b>) -> Streamer<'a, 'b> {
         Streamer { dest, buffer: Vec::new(), buffer_size: EMPTY_BUFFER_SIZE }
     }
 
@@ -129,6 +129,7 @@ mod tests {
         let (mut receiver_proxy, receiver_stream) =
             client.create_proxy_and_stream::<fheapdump_client::SnapshotReceiverMarker>();
         let receive_worker = fasync::Task::local(Snapshot::receive_single_from(receiver_stream));
+        let mut receiver_proxy = SnapshotReceiverPipelinedProxy::new(&mut receiver_proxy);
 
         // Transmit a snapshot with the given `allocations`, all referencing the same thread info
         // and stack trace, with a single executable region.
@@ -183,6 +184,7 @@ mod tests {
                 .unwrap();
         }
         streamer.end_of_snapshot().await.unwrap();
+        receiver_proxy.finish().await.unwrap();
 
         // Receive the snapshot we just transmitted and verify that the allocations and the
         // executable region we received match those that were sent.

@@ -21,6 +21,7 @@ rustc_library(
     name = "heapdump_snapshot",
     srcs = [
         "src/lib.rs",
+        "src/pipelined_proxy.rs",
         "src/snapshot.rs",
         "src/streamer.rs",
     ],
@@ -44,6 +45,7 @@ rustc_library(
     name = "heapdump_snapshot_fdomain",
     srcs = [
         "src/lib.rs",
+        "src/pipelined_proxy.rs",
         "src/snapshot.rs",
         "src/streamer.rs",
     ],
