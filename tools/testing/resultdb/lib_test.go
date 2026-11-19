@@ -1763,6 +1763,89 @@ func TestTestCaseToResultSink_StructuredTestID_TargetTest(t *testing.T) {
 	}
 }
 
+// The legacy test_id keeps its pre-split form.
+func TestTestCaseToResultSink_StructuredTestID_RunnerDerived(t *testing.T) {
+	for _, tc := range []struct {
+		runner       string
+		caseName     string
+		wantFineName string
+		wantCaseName string
+		wantScheme   string
+		wantLegacyID string
+	}{
+		{
+			runner:       "gtest_runner",
+			caseName:     "Inst/FrobnicatedSuite.VerifyOutput/0",
+			wantFineName: "Inst/FrobnicatedSuite",
+			wantCaseName: "VerifyOutput/0",
+			wantScheme:   "gtest",
+			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:Inst/FrobnicatedSuite.VerifyOutput/0",
+		},
+		{
+			runner:       "rust_test_runner",
+			caseName:     "tests::verify_output",
+			wantFineName: "tests",
+			wantCaseName: "verify_output",
+			wantScheme:   "rust",
+			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:tests::verify_output",
+		},
+		{
+			runner:       "rust_test_runner",
+			caseName:     "verify_output",
+			wantFineName: "crate",
+			wantCaseName: "verify_output",
+			wantScheme:   "rust",
+			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:verify_output",
+		},
+		{
+			runner:       "elf_test_runner",
+			caseName:     "main",
+			wantFineName: "",
+			wantCaseName: "main",
+			wantScheme:   "flat",
+			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:main",
+		},
+	} {
+		t.Run(tc.runner+"/"+tc.caseName, func(t *testing.T) {
+			format, suiteNames, caseNames := runtests.CaseNamesForRunner(tc.runner, []string{tc.caseName})
+			detail := &runtests.TestDetails{
+				Name:      "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+				Status:    runtests.TestSuccess,
+				StartTime: time.Now(),
+				TestResult: runtests.TestResult{
+					Runner: tc.runner,
+					Cases: []runtests.TestCaseResult{
+						{
+							DisplayName: tc.caseName,
+							SuiteName:   suiteNames[0],
+							CaseName:    caseNames[0],
+							Status:      runtests.TestSuccess,
+							Format:      format,
+						},
+					},
+				},
+			}
+			if got := DetermineScheme(detail); got != tc.wantScheme {
+				t.Errorf("DetermineScheme() = %q, want %q", got, tc.wantScheme)
+			}
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, t.TempDir())
+			if len(results) != 1 {
+				t.Fatalf("expected 1 result, got %d", len(results))
+			}
+			want := &sinkpb.TestIdentifier{
+				FineName:           tc.wantFineName,
+				CaseNameComponents: []string{tc.wantCaseName},
+			}
+			if !proto.Equal(results[0].TestIdStructured, want) {
+				t.Errorf("TestIdStructured diff: got %+v, want %+v", results[0].TestIdStructured, want)
+			}
+			if results[0].TestId != tc.wantLegacyID {
+				t.Errorf("TestId diff: got %q, want %q", results[0].TestId, tc.wantLegacyID)
+			}
+		})
+	}
+}
+
 func TestTestCaseToResultSink_StructuredTestID_HostTest(t *testing.T) {
 	outputRoot := t.TempDir()
 	detail := &runtests.TestDetails{
@@ -2762,5 +2845,21 @@ func TestPrecludedResults(t *testing.T) {
 			}
 			t.Fatalf("did not find result for %q in mapped results", tc.wantTestID)
 		})
+	}
+}
+
+func TestLegacyTestCaseIDForCase(t *testing.T) {
+	testCase := &runtests.TestCaseResult{DisplayName: "Suite.Case", SuiteName: "Suite", CaseName: "Case"}
+	for _, tc := range []struct {
+		runner string
+		want   string
+	}{
+		{"gtest_runner", "pkg.cm/:Suite.Case"},
+		{"", "pkg.cm/Suite:Case"},
+	} {
+		detail := &runtests.TestDetails{Name: "pkg.cm", TestResult: runtests.TestResult{Runner: tc.runner}}
+		if got := LegacyTestCaseIDForCase(detail, testCase); got != tc.want {
+			t.Errorf("LegacyTestCaseIDForCase(runner=%q) = %q, want %q", tc.runner, got, tc.want)
+		}
 	}
 }

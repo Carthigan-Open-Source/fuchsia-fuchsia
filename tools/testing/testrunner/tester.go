@@ -1012,6 +1012,7 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 	}
 	testResult.FailureReason = failureReason(testResult.Status, test.Timeout)
 	testResult.Tags = append(testResult.Tags, build.TestTag{Key: "test_outcome", Value: suiteResult.Outcome})
+	testResult.Runner = suiteResult.Runner
 
 	var suiteArtifacts []string
 	var stdioPath string
@@ -1037,8 +1038,14 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 	testResult.OutputFiles = suiteArtifacts
 	testResult.OutputDir = suiteArtifactDir
 
+	caseNames := make([]string, len(suiteResult.Cases))
+	for i, testCase := range suiteResult.Cases {
+		caseNames[i] = testCase.Name
+	}
+	caseFormat, splitSuiteNames, splitCaseNames := runtests.CaseNamesForRunner(suiteResult.Runner, caseNames)
+
 	var cases []runtests.TestCaseResult
-	for _, testCase := range suiteResult.Cases {
+	for i, testCase := range suiteResult.Cases {
 		var status runtests.TestStatus
 		switch testCase.Outcome {
 		case ffxutil.TestPassed:
@@ -1074,10 +1081,11 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 		}
 		cases = append(cases, runtests.TestCaseResult{
 			DisplayName:   testCase.Name,
-			CaseName:      testCase.Name,
+			SuiteName:     splitSuiteNames[i],
+			CaseName:      splitCaseNames[i],
 			Status:        status,
 			FailureReason: failureReason(status, test.Timeout, caseStderr),
-			Format:        "FTF",
+			Format:        caseFormat,
 			OutputFiles:   artifacts,
 			OutputDir:     testCaseArtifactDir,
 			Tags:          []build.TestTag{{Key: "test_outcome", Value: testCase.Outcome}},

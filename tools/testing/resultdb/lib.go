@@ -569,7 +569,7 @@ func testCaseToResultSink(testCases []runtests.TestCaseResult, tags []*resultpb.
 	var propCache []cachedPropsAndTags
 
 	for _, testCase := range testCases {
-		testID := LegacyTestCaseID(testDetail.Name, testCase.SuiteName, testCase.CaseName)
+		testID := LegacyTestCaseIDForCase(testDetail, &testCase)
 		if len(testID) > MaxTestIDLength {
 			log.Printf("[ERROR] Skip uploading to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testID)
 			testsSkipped = append(testsSkipped, testID)
@@ -770,6 +770,16 @@ func StructuredDetailIdentifier(scheme string) (string, string) {
 // structured test identifiers.
 func LegacyTestCaseID(testName, suiteName, caseName string) string {
 	return fmt.Sprintf("%s/%s:%s", testName, suiteName, caseName)
+}
+
+// LegacyTestCaseIDForCase returns the legacy test_id for testCase. For tests
+// that report a runner, it keeps the pre-split form (empty suite, full case
+// name from DisplayName) so the legacy test_id and its history don't change.
+func LegacyTestCaseIDForCase(testDetail *runtests.TestDetails, testCase *runtests.TestCaseResult) string {
+	if testDetail.Runner != "" && testCase.DisplayName != "" {
+		return LegacyTestCaseID(testDetail.Name, "", testCase.DisplayName)
+	}
+	return LegacyTestCaseID(testDetail.Name, testCase.SuiteName, testCase.CaseName)
 }
 
 // testDetailsToResultSink converts TestDetail defined in /tools/testing/runtests/runtests.go

@@ -6,6 +6,8 @@
 package runtests
 
 import (
+	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -246,6 +248,9 @@ type TestResult struct {
 
 	// ExitCode is the process exit code of the test binary.
 	ExitCode *int `json:"exit_code,omitempty"`
+
+	// Runner is the test's runner, if known.
+	Runner string `json:"runner,omitempty"`
 }
 
 // FailureReasonError represents a problem that caused a test to fail, such as a crash
@@ -304,4 +309,78 @@ type TestCaseResult struct {
 	OutputDir string `json:"output_dir,omitempty"`
 	// Tags contain test case metadata.
 	Tags []build.TestTag `json:"tags"`
+}
+
+const (
+	FormatFTF        = "FTF"
+	FormatGoogleTest = "GoogleTest"
+	FormatRust       = "Rust"
+	FormatGo         = "Go"
+)
+
+var runnerFamilies = []struct {
+	prefix string
+	format string
+}{
+	{"gtest_", FormatGoogleTest},
+	{"gunit_", FormatGoogleTest},
+	{"zxtest_", FormatGoogleTest},
+	{"rust_test_", FormatRust},
+	{"go_test_", FormatGo},
+}
+
+// FormatForRunner returns the test case format for runner. Keep in sync with
+// format_for_runner in pilot.rs.
+func FormatForRunner(runner string) string {
+	for _, family := range runnerFamilies {
+		if strings.HasPrefix(runner, family.prefix) {
+			return family.format
+		}
+	}
+	return FormatFTF
+}
+
+// SplitCaseName splits name into suite and case names for format. Keep in sync
+// with split_case_name in pilot.rs.
+func SplitCaseName(format, name string) (suiteName, caseName string, ok bool) {
+	switch format {
+	case FormatGoogleTest:
+		suite, testCase, found := strings.Cut(name, ".")
+		if !found || suite == "" || testCase == "" {
+			return "", name, false
+		}
+		return suite, testCase, true
+	case FormatRust:
+		i := strings.LastIndex(name, "::")
+		if i < 0 {
+			return "", name, true
+		}
+		if name[i+len("::"):] == "" {
+			return "", name, false
+		}
+		return name[:i], name[i+len("::"):], true
+	case FormatGo:
+		return "", name, true
+	default:
+		return "", name, true
+	}
+}
+
+// CaseNamesForRunner returns the format for runner and the split names.
+func CaseNamesForRunner(runner string, names []string) (format string, suiteNames, caseNames []string) {
+	format = FormatForRunner(runner)
+	suiteNames = make([]string, len(names))
+	caseNames = make([]string, len(names))
+	for i, name := range names {
+		suite, testCase, ok := SplitCaseName(format, name)
+		if !ok {
+			log.Printf("[Warn] case %q cannot be split as %s for runner %q; reporting all cases as %s", name, format, runner, FormatFTF)
+			for j := range names {
+				suiteNames[j] = ""
+			}
+			return FormatFTF, suiteNames, slices.Clone(names)
+		}
+		suiteNames[i], caseNames[i] = suite, testCase
+	}
+	return format, suiteNames, caseNames
 }

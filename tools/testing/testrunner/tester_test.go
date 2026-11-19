@@ -1624,3 +1624,66 @@ func TestFFXTesterReconnect_UpdatesRegisteredTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessTestResultRunnerFormat(t *testing.T) {
+	for _, tc := range []struct {
+		desc       string
+		runner     string
+		caseName   string
+		wantFormat string
+		wantSuite  string
+		wantCase   string
+	}{
+		{"gtest", "gtest_runner", "MySuite.MyCase", "GoogleTest", "MySuite", "MyCase"},
+		{"gtest variant", "zxtest_runner", "Inst/MySuite.MyCase/0", "GoogleTest", "Inst/MySuite", "MyCase/0"},
+		{"rust", "rust_test_runner", "tests::my_test", "Rust", "tests", "my_test"},
+		{"go", "go_test_runner", "TestFoo/sub", "Go", "", "TestFoo/sub"},
+		{"unknown runner", "elf_test_runner", "MySuite.MyCase", "FTF", "", "MySuite.MyCase"},
+		{"no runner", "", "MySuite.MyCase", "FTF", "", "MySuite.MyCase"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			envelope := ffxutil.TestRunResultEnvelope{
+				Data: ffxutil.TestRunResult{
+					Suites: []ffxutil.SuiteResult{{
+						Outcome: ffxutil.TestPassed,
+						Name:    "fuchsia-pkg://foo#meta/bar.cm",
+						Runner:  tc.runner,
+						Cases:   []ffxutil.CaseResult{{Outcome: ffxutil.TestPassed, Name: tc.caseName}},
+					}},
+				},
+				SchemaID: "https://fuchsia.dev/schema/ffx_test/run_summary-8d1dd964.json",
+			}
+			envelopeBytes, err := json.Marshal(envelope)
+			if err != nil {
+				t.Fatalf("failed to marshal envelope: %s", err)
+			}
+			if err := os.WriteFile(filepath.Join(tmpDir, "run_summary.json"), envelopeBytes, 0o644); err != nil {
+				t.Fatalf("failed to write run_summary.json: %s", err)
+			}
+			runResult, err := ffxutil.GetRunResult(tmpDir)
+			if err != nil {
+				t.Fatalf("ffxutil.GetRunResult failed: %s", err)
+			}
+			test := testsharder.Test{Test: build.Test{PackageURL: "fuchsia-pkg://foo#meta/bar.cm"}}
+
+			testDetails, err := processTestResult(runResult, test, 5*time.Second, false)
+			if err != nil {
+				t.Fatalf("processTestResult failed: %s", err)
+			}
+
+			if testDetails.Runner != tc.runner {
+				t.Errorf("got runner %q, want %q", testDetails.Runner, tc.runner)
+			}
+			if len(testDetails.Cases) != 1 {
+				t.Fatalf("got %d test cases, want 1", len(testDetails.Cases))
+			}
+			got := testDetails.Cases[0]
+			if got.Format != tc.wantFormat || got.SuiteName != tc.wantSuite || got.CaseName != tc.wantCase || got.DisplayName != tc.caseName {
+				t.Errorf("got (format, suite, case, display) = (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+					got.Format, got.SuiteName, got.CaseName, got.DisplayName,
+					tc.wantFormat, tc.wantSuite, tc.wantCase, tc.caseName)
+			}
+		})
+	}
+}

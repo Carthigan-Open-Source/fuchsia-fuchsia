@@ -193,7 +193,7 @@ func collectFailedTargetsAndTestIDs(tests []runtests.TestDetails) (map[string]bo
 			tc := &t.Cases[j]
 			if caseIsInScope(tc) {
 				addValidID(t.Name, structuredCaseTestID(scheme, t, tc))
-				addValidID(t.Name, resultdb.LegacyTestCaseID(t.Name, tc.SuiteName, tc.CaseName))
+				addValidID(t.Name, resultdb.LegacyTestCaseIDForCase(t, tc))
 			}
 		}
 	}
@@ -346,7 +346,7 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 				continue
 			}
 			if caseIsInScope(tc) {
-				if tv := cmp.Or(unstable[structuredCaseTestID(scheme, t, tc)], unstable[resultdb.LegacyTestCaseID(t.Name, tc.SuiteName, tc.CaseName)]); tv != nil {
+				if tv := cmp.Or(unstable[structuredCaseTestID(scheme, t, tc)], unstable[resultdb.LegacyTestCaseIDForCase(t, tc)]); tv != nil {
 					matchedCases++
 					applyVerdict(dryRun, &tc.Status, &tc.ExonerationExplanation, &tc.Tags, tv)
 					continue

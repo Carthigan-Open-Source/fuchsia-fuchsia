@@ -304,3 +304,119 @@ func TestTestPrecludedSerialization(t *testing.T) {
 		t.Errorf("case.Status = %q, want %q", parsed.Tests[0].Cases[0].Status, TestPrecluded)
 	}
 }
+
+func TestFormatForRunner(t *testing.T) {
+	for _, tc := range []struct {
+		runner string
+		want   string
+	}{
+		{"gtest_runner", FormatGoogleTest},
+		{"gtest_create_raw_processes_runner", FormatGoogleTest},
+		{"gunit_runner", FormatGoogleTest},
+		{"zxtest_runner", FormatGoogleTest},
+		{"rust_test_runner", FormatRust},
+		{"rust_test_create_raw_processes_runner", FormatRust},
+		{"rust_test_next_vdso_runner", FormatRust},
+		{"go_test_runner", FormatGo},
+		{"elf_test_runner", FormatFTF},
+		{"elf_test_create_raw_processes_ambient_exec_runner", FormatFTF},
+		{"starnix_test_runner", FormatFTF},
+		{"starnix_unit_test_runner", FormatFTF},
+		{"stress_test_runner", FormatFTF},
+		{"fuzz_test_runner", FormatFTF},
+		{"fuzz_starnix_test_runner", FormatFTF},
+		{"netemul_test_runner", FormatFTF},
+		{"rust_runner", FormatFTF},
+		{"gtest", FormatFTF},
+		{"", FormatFTF},
+	} {
+		if got := FormatForRunner(tc.runner); got != tc.want {
+			t.Errorf("FormatForRunner(%q) = %q, want %q", tc.runner, got, tc.want)
+		}
+	}
+}
+
+func TestSplitCaseName(t *testing.T) {
+	for _, tc := range []struct {
+		format    string
+		name      string
+		wantSuite string
+		wantCase  string
+		wantOk    bool
+	}{
+		{FormatGoogleTest, "Suite.Case", "Suite", "Case", true},
+		{FormatGoogleTest, "Inst/Suite.Case/0", "Inst/Suite", "Case/0", true},
+		{FormatGoogleTest, "TypedSuite/0.Case", "TypedSuite/0", "Case", true},
+		{FormatGoogleTest, "NoDot", "", "NoDot", false},
+		{FormatGoogleTest, ".Case", "", ".Case", false},
+		{FormatGoogleTest, "Suite.", "", "Suite.", false},
+		{FormatRust, "tests::module::test_fn", "tests::module", "test_fn", true},
+		{FormatRust, "test_fn", "", "test_fn", true},
+		{FormatRust, "tests::", "", "tests::", false},
+		{FormatGo, "TestFoo/sub.test", "", "TestFoo/sub.test", true},
+		{FormatFTF, "Suite.Case", "", "Suite.Case", true},
+	} {
+		gotSuite, gotCase, gotOk := SplitCaseName(tc.format, tc.name)
+		if gotSuite != tc.wantSuite || gotCase != tc.wantCase || gotOk != tc.wantOk {
+			t.Errorf("SplitCaseName(%q, %q) = (%q, %q, %t), want (%q, %q, %t)",
+				tc.format, tc.name, gotSuite, gotCase, gotOk, tc.wantSuite, tc.wantCase, tc.wantOk)
+		}
+	}
+}
+
+func TestCaseNamesForRunner(t *testing.T) {
+	for _, tc := range []struct {
+		desc       string
+		runner     string
+		names      []string
+		wantFormat string
+		wantSuites []string
+		wantCases  []string
+	}{
+		{
+			desc:       "gtest",
+			runner:     "gtest_runner",
+			names:      []string{"A.b", "Inst/C.d/1"},
+			wantFormat: FormatGoogleTest,
+			wantSuites: []string{"A", "Inst/C"},
+			wantCases:  []string{"b", "d/1"},
+		},
+		{
+			desc:       "gtest falls back to FTF if any name cannot be split",
+			runner:     "gtest_runner",
+			names:      []string{"A.b", "unsplittable"},
+			wantFormat: FormatFTF,
+			wantSuites: []string{"", ""},
+			wantCases:  []string{"A.b", "unsplittable"},
+		},
+		{
+			desc:       "rust",
+			runner:     "rust_test_next_vdso_runner",
+			names:      []string{"tests::a", "b"},
+			wantFormat: FormatRust,
+			wantSuites: []string{"tests", ""},
+			wantCases:  []string{"a", "b"},
+		},
+		{
+			desc:       "unknown runner",
+			runner:     "elf_test_runner",
+			names:      []string{"A.b"},
+			wantFormat: FormatFTF,
+			wantSuites: []string{""},
+			wantCases:  []string{"A.b"},
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			gotFormat, gotSuites, gotCases := CaseNamesForRunner(tc.runner, tc.names)
+			if gotFormat != tc.wantFormat {
+				t.Errorf("format = %q, want %q", gotFormat, tc.wantFormat)
+			}
+			if diff := cmp.Diff(tc.wantSuites, gotSuites); diff != "" {
+				t.Errorf("suite names mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantCases, gotCases); diff != "" {
+				t.Errorf("case names mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
