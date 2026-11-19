@@ -389,7 +389,7 @@ void InitializeStruct(Struct* s) {
   s->unions.nullable_u->set_b(bool_distribution(rand_engine));
 
   s->table.set_s(random_string);
-  s->xunion_.set_s(random_string);
+  s->xunion.set_s(random_string);
 
   // bool
   s->b = bool_distribution(rand_engine);
@@ -711,7 +711,7 @@ void ExpectEq(const Struct& a, const Struct& b) {
 
   // tables and xunions
   EXPECT_TRUE(fidl::Equals(a.table, b.table));
-  EXPECT_TRUE(fidl::Equals(a.xunion_, b.xunion_));
+  EXPECT_TRUE(fidl::Equals(a.xunion, b.xunion));
 
   // bool
   EXPECT_EQ(a.b, b.b);
