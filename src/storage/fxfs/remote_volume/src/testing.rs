@@ -14,10 +14,14 @@ use fxfs::filesystem::FxFilesystemBuilder;
 use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::volume::root_volume;
-use fxfs::object_store::{Directory, NewChildStoreOptions, ObjectStore};
+use fxfs::object_store::{
+    Directory, NewChildStoreOptions, ObjectStore, SetExtendedAttributeMode, StoreOptions,
+};
+use fxfs_crypto::Crypt;
 use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
 use fxfs_platform::fuchsia::volumes_directory::VolumesDirectory;
 use refaults_vmo::PageFaultCounter;
+use std::future::Future;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use storage_device::DeviceHolder;
@@ -29,14 +33,18 @@ pub const FILE_MODE: u32 = 0o100644;
 pub const FILE_UID: u32 = 1000;
 pub const FILE_GID: u32 = 2000;
 pub const FILE_RDEV: u64 = 42;
+pub const FILE_SELINUX_CONTEXT: &[u8] = b"u:object_r:file_test:s0";
 pub const EMPTY_FILE_PATH: &str = "empty";
 pub const SUBDIR_PATH: &str = "dir";
 pub const SUBDIR_MODE: u32 = 0o040750;
 pub const SUBDIR_UID: u32 = 1002;
 pub const SUBDIR_GID: u32 = 1003;
+pub const SUBDIR_SELINUX_CONTEXT: &[u8] = b"u:object_r:dir_test:s0";
 pub const NESTED_FILE_PATH: &str = "dir/nested";
 pub const NESTED_FILE_CONTENTS: &[u8] = b"nested contents";
 pub const SYMLINK_PATH: &str = "symlink";
+pub const VERITY_FILE_PATH: &str = "verity";
+pub const VERITY_FILE_CONTENTS: &[u8] = b"verified contents";
 
 struct FixtureIds {
     root_directory_object_id: u64,
@@ -44,6 +52,7 @@ struct FixtureIds {
     empty_file_object_id: u64,
     subdir_object_id: u64,
     nested_file_object_id: u64,
+    verity_file_object_id: u64,
 }
 
 async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
@@ -98,13 +107,44 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         .create_symlink(&mut transaction, FILE_PATH.as_bytes(), SYMLINK_PATH)
         .await
         .expect("create symlink failed");
+    let verity_file = root_dir
+        .create_child_file(&mut transaction, VERITY_FILE_PATH)
+        .await
+        .expect("create verity file failed");
     transaction.commit().await.expect("commit failed");
 
     let mut buf = file.allocate_buffer(FILE_CONTENTS.len()).await;
     buf.as_mut_ptr_slice().copy_from_slice(FILE_CONTENTS);
     file.write_or_append(Some(0), buf.as_ref()).await.expect("write file failed");
+    file.set_extended_attribute(
+        fio::SELINUX_CONTEXT_NAME.into(),
+        FILE_SELINUX_CONTEXT.to_vec(),
+        SetExtendedAttributeMode::Set,
+    )
+    .await
+    .expect("set file selinux context failed");
+
+    let mut buf = verity_file.allocate_buffer(VERITY_FILE_CONTENTS.len()).await;
+    buf.as_mut_ptr_slice().copy_from_slice(VERITY_FILE_CONTENTS);
+    verity_file.write_or_append(Some(0), buf.as_ref()).await.expect("write verity file failed");
+    verity_file
+        .enable_verity(fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .expect("enable_verity failed");
 
     subdir.set_casefold(true).await.expect("set_casefold failed");
+    subdir
+        .set_extended_attribute(
+            fio::SELINUX_CONTEXT_NAME.into(),
+            SUBDIR_SELINUX_CONTEXT.to_vec(),
+            SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("set dir selinux context failed");
     let mut transaction = store
         .filesystem()
         .new_transaction(
@@ -132,22 +172,29 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         empty_file_object_id: empty_file.object_id(),
         subdir_object_id: subdir.object_id(),
         nested_file_object_id: nested_file.object_id(),
+        verity_file_object_id: verity_file.object_id(),
     }
 }
 
-/// A freshly formatted, unencrypted Fxfs volume served from a background executor thread.
+/// A freshly formatted Fxfs volume served from a background executor thread.
 ///
-/// Dropping a `TestVolume` shuts down the filesystem and joins the background thread, propagating
-/// any panic from it.
-pub struct TestVolume {
+/// Dropping a `MountedVolume` shuts down the filesystem and joins the background thread,
+/// propagating any panic from it.
+pub struct MountedVolume {
     volume: Option<Volume>,
-    ids: FixtureIds,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl TestVolume {
-    pub fn new() -> Self {
+impl MountedVolume {
+    /// Formats a filesystem, creates a volume (encrypted if `crypt` is `Some`), runs `populate` on
+    /// the volume's `ObjectStore`, and mounts it remotely.
+    pub fn start<T, F, Fut>(crypt: Option<Arc<dyn Crypt>>, populate: F) -> (Self, T)
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<ObjectStore>) -> Fut + Send + 'static,
+        Fut: Future<Output = T>,
+    {
         let (init_tx, init_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -162,10 +209,22 @@ impl TestVolume {
                     let root_volume =
                         root_volume(filesystem.clone()).await.expect("root_volume failed");
                     let vol_store = root_volume
-                        .new_volume("vol", NewChildStoreOptions::default())
+                        .new_volume(
+                            "vol",
+                            NewChildStoreOptions {
+                                options: StoreOptions {
+                                    crypt: crypt.clone(),
+                                    ..StoreOptions::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
                         .await
                         .expect("new_volume failed");
-                    let ids = populate_test_store(&vol_store).await;
+                    let output = populate(vol_store.clone()).await;
+                    if crypt.is_some() {
+                        vol_store.lock().await.expect("lock store failed");
+                    }
                     drop(vol_store);
 
                     let page_fault_counter = Arc::new(
@@ -183,11 +242,11 @@ impl TestVolume {
                     let (client_end, server_end) =
                         fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
                     let (info, initial_layers, _guid) = volumes_directory
-                        .mount_remote_volume("vol", None, server_end)
+                        .mount_remote_volume("vol", crypt, server_end)
                         .await
                         .expect("mount_remote_volume failed");
 
-                    init_tx.send((info, initial_layers, client_end, ids)).unwrap();
+                    init_tx.send((info, initial_layers, client_end, output)).unwrap();
 
                     let _ = shutdown_rx.await;
 
@@ -198,7 +257,7 @@ impl TestVolume {
             })
             .expect("Failed to spawn executor thread");
 
-        let (info, initial_layers, client_end, ids) = match init_rx.recv() {
+        let (info, initial_layers, client_end, output) = match init_rx.recv() {
             Ok(init) => init,
             // The executor thread exited before initialization finished, so it must have panicked.
             Err(_) => match thread.join() {
@@ -209,11 +268,52 @@ impl TestVolume {
         // Construct `Volume` on the test thread so that any pager-backed VMO reads during layer
         // opening are serviced by the running executor thread.
         let volume = Volume::new(info, initial_layers, client_end).expect("Volume::new failed");
-        Self { volume: Some(volume), ids, shutdown: Some(shutdown_tx), thread: Some(thread) }
+        (Self { volume: Some(volume), shutdown: Some(shutdown_tx), thread: Some(thread) }, output)
     }
 
     pub fn volume(&self) -> &Volume {
         self.volume.as_ref().unwrap()
+    }
+}
+
+impl Drop for MountedVolume {
+    fn drop(&mut self) {
+        // Drop the volume on the client thread first so its `Close` FIDL call completes while the
+        // executor thread is still running.
+        drop(self.volume.take());
+        if let Some(shutdown) = self.shutdown.take() {
+            // This only fails if the executor thread already exited, in which case the join below
+            // reports why.
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            if let Err(panic) = thread.join() {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+}
+
+/// A freshly formatted, unencrypted Fxfs volume served from a background executor thread.
+///
+/// Dropping a `TestVolume` shuts down the filesystem and joins the background thread, propagating
+/// any panic from it.
+pub struct TestVolume {
+    mounted: MountedVolume,
+    ids: FixtureIds,
+}
+
+impl TestVolume {
+    pub fn new() -> Self {
+        let (mounted, ids) =
+            MountedVolume::start(None, |store| async move { populate_test_store(&store).await });
+        Self { mounted, ids }
+    }
+
+    pub fn volume(&self) -> &Volume {
+        self.mounted.volume()
     }
 
     /// The object ID of the volume's root directory.
@@ -240,24 +340,9 @@ impl TestVolume {
     pub fn nested_file_object_id(&self) -> u64 {
         self.ids.nested_file_object_id
     }
-}
 
-impl Drop for TestVolume {
-    fn drop(&mut self) {
-        // Drop the volume on the client thread first so its `Close` FIDL call completes while the
-        // executor thread is still running.
-        drop(self.volume.take());
-        if let Some(shutdown) = self.shutdown.take() {
-            // This only fails if the executor thread already exited, in which case the join below
-            // reports why.
-            let _ = shutdown.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            if let Err(panic) = thread.join() {
-                if !std::thread::panicking() {
-                    std::panic::resume_unwind(panic);
-                }
-            }
-        }
+    /// The object ID of [`VERITY_FILE_PATH`].
+    pub fn verity_file_object_id(&self) -> u64 {
+        self.ids.verity_file_object_id
     }
 }

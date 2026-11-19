@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
+use futures::executor::block_on;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{self, Filesystem, SyncOptions, TruncateGuard};
 use fxfs::lsm_tree::LSMTree;
@@ -26,7 +27,9 @@ use fxfs::object_store::allocator::Reservation;
 use fxfs::object_store::transaction::{
     self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
 };
-use fxfs::object_store::{HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue};
+use fxfs::object_store::{
+    HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue, StoreObjectHandle,
+};
 use fxfs_crypto::CipherHolder;
 use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
 use std::ops::ControlFlow;
@@ -67,6 +70,23 @@ fn map_to_status(err: Error) -> zx::Status {
     } else {
         log::warn!("Internal error: {err:?}");
         zx::Status::INTERNAL
+    }
+}
+
+/// Returns the node's inline SELinux context, or `FxfsError::NotSupported` if the context is stored
+/// out of line in an extended attribute.
+fn get_inline_selinux_context(
+    handle: &StoreObjectHandle<RemoteObjectStore>,
+) -> Result<Option<fio::SelinuxContext>, Error> {
+    match block_on(handle.get_inline_selinux_context())? {
+        Some(fio::SelinuxContext::UseExtendedAttributes(_)) => {
+            // TODO(https://fxbug.dev/570053552): Return `UseExtendedAttributes` once `xattr_get`
+            // has a FIDL fallback for out-of-line extended attributes. Returning it while
+            // `xattr_get` fails with `NOT_SUPPORTED` (`EOPNOTSUPP`) causes Starnix to treat the
+            // node as unlabeled (`ENODATA | EOPNOTSUPP => None`).
+            Err(FxfsError::NotSupported.into())
+        }
+        context => Ok(context),
     }
 }
 
@@ -637,18 +657,25 @@ impl SyncIoDirectory for LocalFxIoDirectory {
 mod tests {
     use super::LocalFxIo;
     use crate::testing::{
-        EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV, FILE_UID,
-        NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH, SUBDIR_UID, SYMLINK_PATH,
-        TestVolume,
+        EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
+        FILE_SELINUX_CONTEXT, FILE_UID, MountedVolume, NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE,
+        SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SYMLINK_PATH, TestVolume,
+        VERITY_FILE_PATH,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{Filesystem, SyncOptions};
-    use fxfs::object_store::transaction::{self, LockKeys, TransactionSink};
-    use fxfs::object_store::{
-        ObjectKey, ObjectKind, ObjectStoreTrait, ObjectValue, PosixAttributes,
+    use fxfs::object_store::transaction::{
+        self, LockKey, LockKeys, Options, TransactionSink, lock_keys,
     };
+    use fxfs::object_store::{
+        Directory, FscryptDirInfo, FscryptPolicyFlags, MAX_INLINE_XATTR_SIZE, ObjectKey,
+        ObjectKind, ObjectStoreTrait, ObjectValue, PosixAttributes, SetExtendedAttributeMode,
+    };
+    use fxfs_crypto::Crypt;
+    use fxfs_insecure_crypto::new_insecure_crypt;
+    use std::sync::Arc;
     use sync_io_client::{AllocateMode, Factory, SyncIo, XattrSetMode, zxio_fsverity_descriptor_t};
 
     const BASIC_ATTRIBUTES: fio::NodeAttributesQuery = fio::NodeAttributesQuery::ID
@@ -659,6 +686,11 @@ mod tests {
         .union(fio::NodeAttributesQuery::GID)
         .union(fio::NodeAttributesQuery::CONTENT_SIZE)
         .union(fio::NodeAttributesQuery::LINK_COUNT);
+
+    /// Every attribute a query can ask for that isn't in `BASIC_ATTRIBUTES`. This includes
+    /// `PENDING_ACCESS_TIME_UPDATE`, which is ignored because the volume is read-only.
+    const OTHER_ATTRIBUTES: fio::NodeAttributesQuery =
+        fio::NodeAttributesQuery::all().difference(BASIC_ATTRIBUTES);
 
     #[derive(Debug)]
     enum Opened {
@@ -1182,19 +1214,277 @@ mod tests {
             file.io().attr_get(BASIC_ATTRIBUTES),
             Ok((expected.mutable_attributes, expected.immutable_attributes))
         );
-        let extended_query = fio::NodeAttributesQuery::RDEV
-            | fio::NodeAttributesQuery::STORAGE_SIZE
-            | fio::NodeAttributesQuery::CREATION_TIME
-            | fio::NodeAttributesQuery::MODIFICATION_TIME
-            | fio::NodeAttributesQuery::ACCESS_TIME
-            | fio::NodeAttributesQuery::CHANGE_TIME;
-        let (mutable, immutable) = file.io().attr_get(extended_query).expect("attr_get failed");
+        let (mutable, immutable) = file.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
         assert_eq!(mutable.rdev, Some(FILE_RDEV));
         assert!(immutable.storage_size.unwrap() >= FILE_CONTENTS.len() as u64);
         assert!(mutable.creation_time.unwrap() > 0);
         assert!(mutable.modification_time.unwrap() > 0);
         assert!(mutable.access_time.unwrap() > 0);
         assert!(immutable.change_time.unwrap() > 0);
+        // Files don't report casefold.
+        assert_eq!(mutable.casefold, None);
+        assert_eq!(mutable.encryption_policy, None);
+        assert_eq!(
+            mutable.selinux_context,
+            Some(fio::SelinuxContext::Data(FILE_SELINUX_CONTEXT.to_vec()))
+        );
+        assert_eq!(immutable.verity_enabled, Some(false));
+        assert_eq!(immutable.options, None);
+        assert_eq!(immutable.root_hash, None);
+    }
+
+    #[fuchsia::test]
+    fn attr_get_verity_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let query = BASIC_ATTRIBUTES | fio::NodeAttributesQuery::VERITY_ENABLED;
+        let file = root
+            .open(VERITY_FILE_PATH, fio::PERM_READABLE, None, query, TestFactory)
+            .expect("open failed")
+            .expect_file();
+        let mut expected = file_attributes(test_volume.verity_file_object_id(), None);
+        expected.immutable_attributes.verity_enabled = Some(true);
+        assert_eq!(file.attributes(), Some(&expected));
+        assert_eq!(
+            file.io().attr_get(query),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+
+        // TODO(https://fxbug.dev/570053552): Flip these once the FIDL fallback exists.
+        for query in [fio::NodeAttributesQuery::OPTIONS, fio::NodeAttributesQuery::ROOT_HASH] {
+            assert_eq!(
+                file.io().attr_get(query).err(),
+                Some(zx::Status::NOT_SUPPORTED),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn attr_get_out_of_line_selinux_context() {
+        const LARGE_FILE_PATH: &str = "large_selinux_file";
+        const REUSED_FILE_PATH: &str = "reused_selinux_file";
+        const LARGE_DIR_PATH: &str = "large_selinux_dir";
+        const LARGE_CONTEXT: &[u8] = &[b'a'; MAX_INLINE_XATTR_SIZE + 1];
+        const SHORT_CONTEXT: &[u8] = b"u:object_r:short_test:s0";
+
+        let (mounted, ()) = MountedVolume::start(None, |store| async move {
+            let root_id = store.root_directory_object_id();
+            let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+            let mut transaction = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let large_file = root_dir
+                .create_child_file(&mut transaction, LARGE_FILE_PATH)
+                .await
+                .expect("create large file failed");
+            let reused_file = root_dir
+                .create_child_file(&mut transaction, REUSED_FILE_PATH)
+                .await
+                .expect("create reused file failed");
+            let large_dir = root_dir
+                .create_child_dir(&mut transaction, LARGE_DIR_PATH)
+                .await
+                .expect("create large dir failed");
+            transaction.commit().await.expect("commit failed");
+
+            large_file
+                .set_extended_attribute(
+                    fio::SELINUX_CONTEXT_NAME.into(),
+                    LARGE_CONTEXT.to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set large file selinux context failed");
+
+            // Overwriting a >256-byte xattr with a short value keeps it stored out of line in the
+            // previously allocated attribute.
+            reused_file
+                .set_extended_attribute(
+                    fio::SELINUX_CONTEXT_NAME.into(),
+                    LARGE_CONTEXT.to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set reused file large selinux context failed");
+            reused_file
+                .set_extended_attribute(
+                    fio::SELINUX_CONTEXT_NAME.into(),
+                    SHORT_CONTEXT.to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("overwrite reused file selinux context failed");
+
+            large_dir
+                .set_extended_attribute(
+                    fio::SELINUX_CONTEXT_NAME.into(),
+                    LARGE_CONTEXT.to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set large dir selinux context failed");
+        });
+
+        let root = mounted.volume().root();
+        // TODO(https://fxbug.dev/570053552): Flip these to expect `UseExtendedAttributes` once
+        // `xattr_get` has a FIDL fallback for out-of-line extended attributes.
+        for path in [LARGE_FILE_PATH, REUSED_FILE_PATH, LARGE_DIR_PATH] {
+            assert_eq!(
+                root.open(
+                    path,
+                    fio::PERM_READABLE,
+                    None,
+                    fio::NodeAttributesQuery::SELINUX_CONTEXT,
+                    TestFactory,
+                )
+                .err(),
+                Some(zx::Status::NOT_SUPPORTED),
+                "{path}"
+            );
+
+            // Queries that do not ask for SELINUX_CONTEXT still succeed.
+            let opened = open(&root, path).expect("open without SELINUX_CONTEXT failed");
+            assert!(opened.io().attr_get(BASIC_ATTRIBUTES).is_ok(), "{path}");
+            for query in [fio::NodeAttributesQuery::SELINUX_CONTEXT, OTHER_ATTRIBUTES] {
+                assert_eq!(
+                    opened.io().attr_get(query).err(),
+                    Some(zx::Status::NOT_SUPPORTED),
+                    "{path}: {query:?}"
+                );
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn attr_get_encrypted_directory() {
+        const ENCRYPTED_DIR_PATH: &str = "encrypted";
+        const ENCRYPTED_CASEFOLD_DIR_PATH: &str = "encrypted_casefold";
+        const WRAPPING_KEY_ID: [u8; 16] = u128::to_le_bytes(2);
+        const CASEFOLD_WRAPPING_KEY_ID: [u8; 16] = u128::to_le_bytes(3);
+        const WRAPPING_KEY_BYTES: [u8; 32] = [0x11; 32];
+        const CASEFOLD_WRAPPING_KEY_BYTES: [u8; 32] = [0x22; 32];
+        const CASEFOLD_FLAGS: fio::FscryptPolicyFlags =
+            fio::FscryptPolicyFlags::PAD_16.union(fio::FscryptPolicyFlags::IV_INO_LBLK_32);
+
+        let crypt = Arc::new(new_insecure_crypt());
+        crypt
+            .add_wrapping_key(WRAPPING_KEY_ID, WRAPPING_KEY_BYTES)
+            .expect("add_wrapping_key failed");
+        crypt
+            .add_wrapping_key(CASEFOLD_WRAPPING_KEY_ID, CASEFOLD_WRAPPING_KEY_BYTES)
+            .expect("add_wrapping_key failed");
+
+        let (mounted, ()) =
+            MountedVolume::start(Some(crypt as Arc<dyn Crypt>), |store| async move {
+                let root_id = store.root_directory_object_id();
+                let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let encrypted_dir = root_dir
+                    .create_child_dir(&mut transaction, ENCRYPTED_DIR_PATH)
+                    .await
+                    .expect("create encrypted dir failed");
+                let encrypted_casefold_dir = root_dir
+                    .create_child_dir(&mut transaction, ENCRYPTED_CASEFOLD_DIR_PATH)
+                    .await
+                    .expect("create encrypted casefold dir failed");
+                transaction.commit().await.expect("commit failed");
+
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                encrypted_dir
+                    .set_wrapping_key(&mut transaction, WRAPPING_KEY_ID)
+                    .await
+                    .expect("set_wrapping_key failed");
+                transaction.commit().await.expect("commit failed");
+
+                encrypted_casefold_dir.set_casefold(true).await.expect("set_casefold failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_casefold_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                encrypted_casefold_dir
+                    .set_wrapping_key(
+                        &mut transaction,
+                        FscryptDirInfo::new(
+                            CASEFOLD_WRAPPING_KEY_ID,
+                            FscryptPolicyFlags::from(CASEFOLD_FLAGS),
+                        ),
+                    )
+                    .await
+                    .expect("set_wrapping_key on casefold dir failed");
+                transaction.commit().await.expect("commit failed");
+            });
+
+        let root = mounted.volume().root();
+        let (root_mutable, _) =
+            root.attr_get(fio::NodeAttributesQuery::ENCRYPTION_POLICY).expect("attr_get failed");
+        assert_eq!(root_mutable.encryption_policy, None);
+
+        let query =
+            fio::NodeAttributesQuery::ENCRYPTION_POLICY | fio::NodeAttributesQuery::CASEFOLD;
+        let expected_encrypted = fio::FscryptPolicy {
+            key_identifier: WRAPPING_KEY_ID,
+            flags: fio::FscryptPolicyFlags::PAD_16,
+        };
+        let dir = root
+            .open(ENCRYPTED_DIR_PATH, fio::PERM_READABLE, None, query, TestFactory)
+            .expect("open encrypted dir failed")
+            .expect_directory();
+        assert_eq!(
+            dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy),
+            Some(expected_encrypted)
+        );
+        assert_eq!(dir.attributes().and_then(|a| a.mutable_attributes.casefold), Some(false));
+        let (mutable, _) = dir.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
+        assert_eq!(mutable.encryption_policy, Some(expected_encrypted));
+        assert_eq!(mutable.casefold, Some(false));
+
+        let expected_casefold =
+            fio::FscryptPolicy { key_identifier: CASEFOLD_WRAPPING_KEY_ID, flags: CASEFOLD_FLAGS };
+        let casefold_dir = root
+            .open(ENCRYPTED_CASEFOLD_DIR_PATH, fio::PERM_READABLE, None, query, TestFactory)
+            .expect("open encrypted casefold dir failed")
+            .expect_directory();
+        assert_eq!(
+            casefold_dir.attributes().and_then(|a| a.mutable_attributes.encryption_policy),
+            Some(expected_casefold)
+        );
+        assert_eq!(
+            casefold_dir.attributes().and_then(|a| a.mutable_attributes.casefold),
+            Some(true)
+        );
+        let (mutable, _) = casefold_dir.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
+        assert_eq!(mutable.encryption_policy, Some(expected_casefold));
+        assert_eq!(mutable.casefold, Some(true));
     }
 
     #[fuchsia::test]
@@ -1210,8 +1500,14 @@ mod tests {
             root.attr_get(BASIC_ATTRIBUTES),
             Ok((expected.mutable_attributes, expected.immutable_attributes))
         );
-        let (root_mutable, _) = root.attr_get(fio::NodeAttributesQuery::CASEFOLD).unwrap();
+        let (root_mutable, _) = root
+            .attr_get(
+                fio::NodeAttributesQuery::CASEFOLD | fio::NodeAttributesQuery::SELINUX_CONTEXT,
+            )
+            .unwrap();
         assert_eq!(root_mutable.casefold, Some(false));
+        // The root has no SELinux context.
+        assert_eq!(root_mutable.selinux_context, None);
 
         let directory = open(&root, SUBDIR_PATH).expect("open failed");
         let expected = directory_attributes(
@@ -1223,15 +1519,8 @@ mod tests {
             directory.io().attr_get(BASIC_ATTRIBUTES),
             Ok((expected.mutable_attributes, expected.immutable_attributes))
         );
-        let extended_query = fio::NodeAttributesQuery::CASEFOLD
-            | fio::NodeAttributesQuery::RDEV
-            | fio::NodeAttributesQuery::STORAGE_SIZE
-            | fio::NodeAttributesQuery::CREATION_TIME
-            | fio::NodeAttributesQuery::MODIFICATION_TIME
-            | fio::NodeAttributesQuery::ACCESS_TIME
-            | fio::NodeAttributesQuery::CHANGE_TIME;
         let (mutable, immutable) =
-            directory.io().attr_get(extended_query).expect("attr_get failed");
+            directory.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
         assert_eq!(mutable.casefold, Some(true));
         assert_eq!(mutable.rdev, Some(0));
         assert_eq!(immutable.storage_size, Some(0));
@@ -1239,6 +1528,14 @@ mod tests {
         assert!(mutable.modification_time.unwrap() > 0);
         assert!(mutable.access_time.unwrap() > 0);
         assert!(immutable.change_time.unwrap() > 0);
+        assert_eq!(mutable.encryption_policy, None);
+        assert_eq!(
+            mutable.selinux_context,
+            Some(fio::SelinuxContext::Data(SUBDIR_SELINUX_CONTEXT.to_vec()))
+        );
+        assert_eq!(immutable.verity_enabled, Some(false));
+        assert_eq!(immutable.options, None);
+        assert_eq!(immutable.root_hash, None);
     }
 
     #[fuchsia::test]

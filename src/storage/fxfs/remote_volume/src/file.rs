@@ -8,8 +8,8 @@ use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
 use fxfs::object_store::{
-    HandleOptions, ObjectAttributes, ObjectKey, ObjectKind, ObjectStoreTrait, ObjectValue,
-    StoreObjectHandle,
+    AttributeId, AttributeKey, HandleOptions, ObjectAttributes, ObjectKey, ObjectKind,
+    ObjectStoreTrait, ObjectValue, StoreObjectHandle,
 };
 use std::sync::Arc;
 use vfs::attributes;
@@ -59,6 +59,20 @@ impl RemoteFile {
         else {
             return Err(FxfsError::Inconsistent.into());
         };
+        let verity_descriptor_query =
+            fio::NodeAttributesQuery::OPTIONS | fio::NodeAttributesQuery::ROOT_HASH;
+        let verity_enabled = if query
+            .intersects(verity_descriptor_query | fio::NodeAttributesQuery::VERITY_ENABLED)
+        {
+            Some(self.is_verity_enabled()?)
+        } else {
+            None
+        };
+        if verity_enabled == Some(true) && query.intersects(verity_descriptor_query) {
+            // TODO(https://fxbug.dev/570053552): FIDL fallback. The options and root hash are in
+            // the fsverity descriptor, which is stored out of line in the Merkle attribute.
+            return Err(FxfsError::NotSupported.into());
+        }
         Ok(attributes!(
             query,
             Mutable {
@@ -69,6 +83,9 @@ impl RemoteFile {
                 uid: posix_attributes.map(|a| a.uid),
                 gid: posix_attributes.map(|a| a.gid),
                 rdev: posix_attributes.map(|a| a.rdev),
+                selinux_context: crate::get_inline_selinux_context(&self.handle)?,
+                // `encryption_policy` is always absent: lookup fails in fscrypt directories, so
+                // fscrypt files can't be opened.
             },
             Immutable {
                 protocols: fio::NodeProtocolKinds::FILE,
@@ -77,10 +94,28 @@ impl RemoteFile {
                 // files are backed by one.
                 content_size: 0,
                 storage_size: allocated_size,
+                // TODO(https://fxbug.dev/570053552): Report 0 for open unlinked or unnamed
+                // temporary files (like `FxFile`'s `to_be_purged` check) once write/unlink support
+                // lands.
                 link_count: refs,
                 id: object_id,
                 change_time: change_time.as_nanos(),
+                verity_enabled: verity_enabled,
             }
         ))
+    }
+
+    /// Returns whether fsverity is enabled, which the kind of the data attribute record shows.
+    fn is_verity_enabled(&self) -> Result<bool, Error> {
+        let key = ObjectKey::attribute(
+            self.handle.object_id(),
+            AttributeId::DATA,
+            AttributeKey::Attribute,
+        );
+        match block_on(self.handle.store().tree().find_value(&key))?.ok_or(FxfsError::NotFound)? {
+            ObjectValue::Attribute { .. } => Ok(false),
+            ObjectValue::VerifiedAttribute { .. } => Ok(true),
+            _ => Err(FxfsError::Inconsistent.into()),
+        }
     }
 }

@@ -72,6 +72,8 @@ impl RemoteDirectory {
                 gid: props.posix_attributes.map(|a| a.gid),
                 rdev: props.posix_attributes.map(|a| a.rdev),
                 casefold: self.directory.dir_type().is_casefold(),
+                selinux_context: crate::get_inline_selinux_context(self.directory.handle())?,
+                encryption_policy: props.dir_type.fscrypt_policy(),
             },
             Immutable {
                 protocols: fio::NodeProtocolKinds::DIRECTORY,
@@ -81,6 +83,7 @@ impl RemoteDirectory {
                 link_count: props.refs + 1 + props.sub_dirs,
                 id: self.directory.object_id(),
                 change_time: props.change_time.as_nanos(),
+                verity_enabled: false,
             }
         ))
     }
