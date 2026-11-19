@@ -277,7 +277,9 @@ class Foo(AsyncLazyReady):
             raise FooDeviceNotFoundError(f"Failed to connect to {_FOO_MONIKER}") from err
 
     async def _close(self) -> None:
-        """Clean up proxy connection on device close."""
+        """Clean up proxy connection and background event tasks on device close/suspend."""
+        self._ready = False
+        # If make_ready() spawned background event-stream asyncio.Tasks, cancel and await them here.
         self._proxy = None
 
     @ensure_ready
