@@ -9,9 +9,6 @@
                 // TODO(https://fxbug.dev/42080092): This test causes the test suite to fail on NUC.
                 "RestartRead.ReadFromPipeRestarts",
 
-                // TODO(https://fxbug.dev/493672905): Bug in Starnix invalidation handling.
-                "FuseServerTest.InvalidateMountDir",
-
                 // TODO(https://fxbug.dev/391599171): Some features of userfaultfd that Starnix
                 // can't support with its current implementation. Enable as support is extended.
                 "UffdTest.PopulateFromAnotherUffd",
@@ -43,7 +40,8 @@
                 "SignalHandling.SignalDeliveryWakesOnlyOneFutex",
 
                 // TODO(https://fxbug.dev/297440106)
-                // TODO(https://fxbug.dev/365540067)
+                // TODO(https://fxbug.dev/365540067): WaitUntilZombie races against exited thread-group
+                // leader removal from /proc/<pid>/task/<pid>.
                 "PidFdTest.PidFdOpenAfterZombification",
                 "ZombieProcTest.*",
 

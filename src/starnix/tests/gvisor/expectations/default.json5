@@ -149,6 +149,28 @@
                 "AllInetTests/UdpSocketTest.DisconnectAfterBindToUnspecAndConnect/1",
                 "IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastIPPacketInfo/*",
                 "IPv4UDPSockets/IPv4UDPUnboundSocketTest.SendWithProtNoneBufEfaults/*",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/4",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/5",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/6",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/7",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/8",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/9",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/10",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/11",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/16",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/17",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/18",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/19",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/20",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/21",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/22",
+                "AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/23",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyReuseAddrDoesNotReserveV4Any/TCP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyReuseAddrDoesNotReserveV4Any/UDP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyReuseAddrListenReservesV4Any/TCP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyReuseAddrListenReservesV4Any/UDP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyWithListenReservesEverything/TCP",
+                "AllFamilies/SocketMultiProtocolInetLoopbackTest.DualStackV6AnyWithListenReservesEverything/UDP",
             ],
         },
         {
@@ -399,6 +421,9 @@
                 "IPTablesTest.GetInfoNonexistentTable",
                 "IPTablesTest.GetEntriesNonexistentTable",
 
+                // TODO(https://fxbug.dev/528464338): Support SO_MARK and netfilter mark matching.
+                "IPTablesBasic.GetRevisionMatchMark",
+
                 // ip6tables_test
                 "IP6TablesBasic.GetRevision",
 
@@ -435,6 +460,14 @@
                 // lseek_test
                 // Assumes structure of root directory.
                 "LseekTest.EtcPasswdDup",
+
+                // link_test
+                // TODO(https://fxbug.dev/474544848): New failing tests.
+                "LinkTest.LinkAtWithEmptyPathNeedsNoCapForSameCreds",
+                "LinkTest.LinkAtWithEmptyPathNeedsNoCapForAtFcwd",
+
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                "LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
 
                 // madvise_test
                 "MadviseDontneedTest.CleansPrivateFilePage",
@@ -591,6 +624,16 @@
                 // packet_socket_test
                 "PacketSocketNoCapTest.CreationFailsWithEPERM",
 
+                // partial_bad_buffer_test
+                "PartialBadBufferTest.PreadBig",
+                "PartialBadBufferTest.PreadSmall",
+                "PartialBadBufferTest.PreadvBig",
+                "PartialBadBufferTest.PreadvSmall",
+                "PartialBadBufferTest.ReadBig",
+                "PartialBadBufferTest.ReadSmall",
+                "PartialBadBufferTest.ReadvBig",
+                "PartialBadBufferTest.ReadvSmall",
+
                 // ping_socket_test
                 "PingSocket.ReceiveIPPacketInfo",
                 "PingSocket.ReceiveTOS",
@@ -614,6 +657,17 @@
                 "PrctlTest.PDeathSig",
                 "PrctlTest.OrphansReparentedToSubreaper",
 
+                // Failing new tests from gvisor.
+                "PrctlTest.TaggedAddrCtrl",
+
+                // priority_test
+                // TODO(https://fxbug.dev/528464949): Support ioprio_set and ioprio_get.
+                "IoprioTest.BasicSetGet",
+                "IoprioTest.ChildPID",
+                "IoprioTest.InvalidClassesAndData",
+                "IoprioTest.RtRequiresCapability",
+                "IoprioTest.ValidWho",
+
                 // processes_test
                 "Processes.SetPGIDOfZombie",
 
@@ -624,6 +678,22 @@
                 "ProcPidFile.SubprocessRunning",
                 "ProcPidFile.SubprocessZombie",
                 "ProcPidFile.SubprocessExited",
+
+                // TODO(https://fxbug.dev/528464354): Make /proc/sys/kernel/hostname and domainname pollable.
+                "ProcSysKernelDomainname.EpollNotifiesOnChange",
+                "ProcSysKernelHostname.EpollLatchesAndWakesAllSubscribers",
+                "ProcSysKernelHostname.EpollNotifiesOnChange",
+
+                // TODO(https://fxbug.dev/566839792): Implement /proc/sys/user/max_user_namespaces and CLONE_NEWUSER.
+                "ProcSysUserMaxUserNamespaces.HasNumericValue",
+                "ProcSysUserMaxUserNamespaces.WriteUpdatesValue",
+                "ProcSysUserMaxUserNamespaces.RejectsNegativeValue",
+                "ProcSysUserMaxUserNamespaces.WriteRequiresCapSysResource",
+                "ProcSysUserMaxUserNamespaces.WriteDoesNotAffectParentNamespace",
+                "ProcSysUserMaxUserNamespaces.LimitBlocksNestedUserNamespace",
+                "ProcSysUserMaxUserNamespaces.RecursiveLimitBlocksGrandchild",
+                "ProcSysUserMaxUserNamespaces.ExitedNamespaceReleasesCharge",
+                "ProcSysUserMaxUserNamespaces.RefusedNestingReleasesPartialCharge",
 
                 // TODO(https://fxbug.dev/576397884): Emit FDSize in /proc/[pid]/status.
                 "ProcPidStatusTest.InvalidCloseDoesNotGrowFDTable",
@@ -641,6 +711,7 @@
 
                 // TODO(https://fxbug.dev/585101896): Return EPERM for write checks on immutable proc task directories.
                 "ProcTask.ImmutableTaskDirectories",
+                "ProcTask.TaskDirCannotBeDeleted",
 
                 // TODO(https://fxbug.dev/578599318): Preserve procfs lookup errors during creation, link, and rename.
                 "ProcTest.Create",
@@ -701,6 +772,9 @@
                 "ProcSysNetIpv4Sack.CanReadAndWrite",
                 "ProcSysNetIpv4Recovery.CanReadAndWrite",
 
+                // TODO(https://fxbug.dev/365094116): Investigate and re-enable
+                "ProcSysNetPortRange.CanReadAndWrite",
+
                 // TODO(https://fxbug.dev/584255018): Implement /proc/sys/net/ipv6/conf/*/keep_addr_on_down.
                 "ProcSysNetIpv6KeepAddrOnDown.Exists",
                 "ProcSysNetIpv6KeepAddrOnDown.CanReadAndWrite",
@@ -749,6 +823,11 @@
                 "JobControlTest.ProcStatControllingTTY",
                 "JobControlTest.ProcStatControllingTTYMaster",
                 "JobControlTest.ProcStatNoControllingTTY",
+
+                // TODO(https://fxbug.dev/566839736): Flush replica input queue on TCSETSF and TCSETSF2.
+                "PtyTest.TCSETSFFlushesOnlyReplicaInput",
+                "PtyTest.TCSETSFOnMasterFlushesReplicaInput",
+                "PtyTest.TCSETSF2FlushesReplicaInput",
 
                 // ptrace tests
                 "PtraceTest.ChangeRegSetInOptSyscall",
@@ -830,6 +909,13 @@
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindWithReuse/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.BindAndReleaseDifferentDevice/*",
                 "BindToDeviceTest/BindToDeviceSequenceTest.CannotBindTo0AfterMixingReuseAddrAndNotReuseAddr/*",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindDoubleReuseAddrReusePortThenReuseAddr/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindDoubleReuseAddrReusePortThenReusePort/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReuseAddr/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrReusePortThenReusePort/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddr/1",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReuseAddrThenReuseAddrReusePortThenReuseAddr/*",
+                "BindToDeviceTest/BindToDeviceSequenceTest.BindReusePortThenReuseAddrReusePort/1",
 
                 // socket_bind_to_device_test
                 "BindToDeviceTest/BindToDeviceTest.GetsockoptDefault/*",
@@ -857,6 +943,10 @@
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/[234589]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCINQSucceeds/1[01]",
                 "FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/*",
+
+                // socket_inet_loopback_isolated_test
+                // TODO(https://fxbug.dev/414851239): Fix and re-enable
+                "AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/TCP",
 
                 // socket_inet_loopback_nogotsan_test
                 "AllFamilies/SocketMultiProtocolInetLoopbackTest.UDPBindMayBindOtherBoundPortsReuseAddr/UDP",
@@ -928,6 +1018,7 @@
                 "NetlinkRouteTest.LinkInfoKind",
                 "NetlinkRouteTest.LinkMulticastGroupNamespaced",
                 "NetlinkRouteTest.LinkedToNetns",
+                "NetlinkRouteTest.VethAdd",
                 "NetlinkRouteTest.VethAddShortPeerIfInfoMsg",
                 "NetlinkRouteTest.VethOperStateUpWhenBothEndsUp",
                 "NetlinkRouteTest.DeleteRouteRemovesFirstMatchOnly",
@@ -993,6 +1084,7 @@
 
                 // socket_unix_unbound_stream_test
                 "AllUnixDomainSockets/UnixStreamSocketPairTest.SinglePeek/*",
+                "AllUnixDomainSockets/UnixStreamSocketPairTest.ZeroLengthMessageFDDiscarded/*",
 
                 // stat_test
                 "StatTest.StatxMntId",
@@ -1014,6 +1106,10 @@
                 // semaphore_test
                 "SemaphoreTest.*",
                 "SempahoreTest.*",
+
+                // sendfile_socket_test
+                // TODO(https://fxbug.dev/582347521): Support SO_LINGER on stream sockets.
+                "AddressFamily/SendFileTest.Shutdown/1",
 
                 // tcp_socket_test
                 "AllInetTests/SimpleTcpSocketTest.SetSocketAttachDetachFilter/*",
@@ -1088,9 +1184,27 @@
                 // write_test
                 "WriteTest.WriteExceedsRLimit",
 
+                // truncate_test
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                "TruncateTest.TruncateNonWriteable",
+
+                // uidgid_test
+                // Failing new tests from gvisor.
+                "ProcSelfSetgroupsTest.AllowAfterDenyFails",
+                "ProcSelfSetgroupsTest.BadValueReturnsEINVAL",
+                "ProcSelfSetgroupsTest.ChildUserNamespaceInheritsDeny",
+                "ProcSelfSetgroupsTest.DenyAfterGidMapFails",
+                "ProcSelfSetgroupsTest.DenyTogglesReadback",
+                "ProcSelfSetgroupsTest.ExistsAndInheritsParentState",
+                "ProcSelfSetgroupsTest.SetgroupsSyscallFailsAfterDeny",
+                "ProcSelfSetgroupsTest.SetgroupsSyscallFailsBeforeGidMap",
+
                 // xattr_test
                 "XattrTest.SecurityCapacityXattr",
                 "XattrTest.UnknownPrefixRequiresReadPermission",
+
+                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
+                "XattrTest.TrustedNamespaceWithCapSysAdminInNewUserns",
 
                 // fuse_test
                 "FuseTest.CloneDevice",
@@ -1139,40 +1253,13 @@
         {
             type: "skip",
             matchers: [
-                // TODO(https://fxbug.dev/528464338): Support SO_MARK and netfilter mark matching.
-                "IPTablesBasic.GetRevisionMatchMark",
-
-                // TODO(https://fxbug.dev/528464949): Support ioprio_set and ioprio_get.
-                "IoprioTest.BasicSetGet",
-                "IoprioTest.ChildPID",
-                "IoprioTest.InvalidClassesAndData",
-                "IoprioTest.RtRequiresCapability",
-                "IoprioTest.ValidWho",
-
-                // TODO(https://fxbug.dev/528464354): Make /proc/sys/kernel/hostname and domainname pollable.
-                "ProcSysKernelDomainname.EpollNotifiesOnChange",
-                "ProcSysKernelHostname.EpollLatchesAndWakesAllSubscribers",
-                "ProcSysKernelHostname.EpollNotifiesOnChange",
-
-                // TODO(https://fxbug.dev/528465482): Support sched_setattr and sched_getattr.
-                "SchedAttrTest.BasicSetGet",
-                "SchedAttrTest.ChildPID",
-                "SchedAttrTest.ImpossiblePIDReturnsESRCH",
-                "SchedAttrTest.InvalidArgs",
-                "SchedAttrTest.InvalidPIDReturnsEINVAL",
-                "SchedAttrTest.StructSizeE2BIG",
-                "SchedSetschedulerTest.BasicSetGet",
-
                 // TODO(https://fxbug.dev/530576820): De-flake and re-enable.
                 "AIOTest.CloneVm",
 
                 // Passes on arm64, fails on x64.
                 "SysretTest.BadRsp",
 
-                // madvise_test
-                "MadviseDontforkTest.AddressLength",
-                "MadviseDontforkTest.DontforkAnonPrivate",
-                "MadviseDontforkTest.DontforkShared",
+                // madvise_test hugepage subrange tests time out.
                 "MadviseDontneedHugePageSubrangeTest.OneHugePagePartial",
                 "MadviseDontneedHugePageSubrangeTest.OneHugePageWhole",
                 "MadviseDontneedHugePageSubrangeTest.ThreeHugePagesPartialEnd",
@@ -1182,11 +1269,6 @@
                 "MadviseDontneedHugePageSubrangeTest.TwoHugePagesPartialStart",
                 "MadviseDontneedHugePageSubrangeTest.TwoHugePagesPartialStartAndEnd",
                 "MadviseDontneedTest.CleansPrivateFileHugePageSubrange",
-                "MadviseDontneedTest.DoesNotModifySharedAnonPage",
-                "MadviseDontneedTest.DoesNotModifySharedFilePage",
-                "MadviseDontneedTest.IgnoresPermissions",
-                "MadviseDontneedTest.ZerosCOWAnonPageInCallerOnly",
-                "MadviseDontneedTest.ZerosPrivateAnonPage",
 
                 // These tests hang.
                 "Syscall32Bit.Sysenter",
@@ -1254,28 +1336,8 @@
                 // Times out.
                 "ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyIdle",
 
-                // Passes in debian image, remove.
+                // Opening 65k ICMP sockets exhausts Netstack/system resources and crashes the target.
                 "PingSocket.ICMPPortExhaustion",
-                "Pipes/PipeTest.ZeroSize/*",
-                "PollTest.BlockingEventPOLLRDNORM",
-                "PollTest.BlockingEventPOLLWRNORM",
-                "ProcTask.TaskDirCannotBeDeleted",
-                "SigaltstackTest.WalksOffBottom",
-                "Signalfd/SignalfdTest.Blocking/*",
-                "Signalfd/SignalfdTest.ThreadGroup/*",
-                "AddressFamily/SendFileTest.SendMultiple/*",
-                "AddressFamily/SendFileTest.Shutdown/*",
-                "BindToDeviceTest/BindToDeviceDistributionTest.Tcp/*",
-                "BindToDeviceTest/BindToDeviceDistributionTest.Udp/*",
-                "AllConnectedSockets/DataTransferStressTest.BigDataTransfer/*",
-                "AllUnixDomainSockets/UnboundDgramUnixSocketPairTest.ZeroWriteAllowed/*",
-                "AllUnixDomainSockets/UnixStreamSocketPairTest.ZeroLengthMessageFDDiscarded/*",
-                "TeeTest.BlockingWrite",
-                "TeeTest.MultiPage",
-                "TeeTest.Blocking",
-                "TimerTest.ProcessKilledOnCPUHardLimit",
-                "TimerTest.ProcessKilledOnCPUSoftLimit",
-                "TimerTest.ProcessPingedRepeatedlyAfterCPUSoftLimit",
 
                 // These tests are flaky.
                 "PselectTest.SignalMaskBlocksSignal",
@@ -1313,12 +1375,8 @@
                 // libpthread.  See h//g/grte/c/AOZW4ySVadE/m/NhMQgRs-5r8J
                 "RobustFutexTest.PthreadMutexAttr",
 
-                // socket_bind_to_device_test
-                "BindToDeviceTest*",
-
-                // partial_bad_buffer_test
-                // Passes in debian image, remove.
-                "PartialBadBufferTest*",
+                // socket_bind_to_device_distribution_test times out.
+                "BindToDeviceTest/BindToDeviceDistributionTest.*",
 
                 // exec_binary_test
                 // Passes on x86 and fails on arm.
@@ -1364,77 +1422,26 @@
                 // TODO(https://fxbug.dev/353534690) deflake
                 "AllInetTests/RawPacketTest.SendFrom*/*",
 
-                // TODO(https://fxbug.dev/365094116): Investigate and re-enable
+                // TODO(https://fxbug.dev/365094116): Aborts proc_net_test mid-run.
                 "ProcSysNetIpv4IpForward.CanReadAndWrite",
-                "ProcSysNetPortRange.CanReadAndWrite",
 
-                // TODO(https://fxbug.dev/379127911): Investigate and re-enable
+                // TODO(https://fxbug.dev/379127911): RLIMIT_CPU is not enforced, so child processes spin until timeout.
+                "TimerTest.ProcessKilledOnCPUHardLimit",
+                "TimerTest.ProcessKilledOnCPUSoftLimit",
+                "TimerTest.ProcessPingedRepeatedlyAfterCPUSoftLimit",
                 "TimerTest.RlimitCpuInheritedAcrossFork",
-
-                // TODO(https://fxbug.dev/397205797): Fix and re-enable
-                "ExecTest.Setpgid",
-
-                // TODO(https://fxbug.dev/414851239): Fix and re-enable
-                "AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyCloseAndBindAgain/UDP",
-                "AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/UDP",
-                "AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/TCP",
-
-                // TODO(https://fxbug.dev/429143932): Investigate and re-enable
-                "PreadvTest.MMConcurrencyStress",
 
                 // TODO(https://fxbug.dev/361175318): FUTEX_TRYLOCK_PI is not supported yet
                 "SharedPrivate/PrivateAndSharedFutexTest.PITryLock*",
-
-                // TODO(https://fxbug.dev/468074994): Investigate and re-enable.
-                "NetlinkRouteTest.VethAdd",
-
-                // TODO(https://fxbug.dev/474544848): New failing tests.
-                "LinkTest.LinkAtWithEmptyPathNeedsNoCapForSameCreds",
-                "LinkTest.LinkAtWithEmptyPathNeedsNoCapForAtFcwd",
-
-                // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
-                "LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
-                "TruncateTest.TruncateNonWriteable",
-                "XattrTest.TrustedNamespaceWithCapSysAdminInNewUserns",
 
                 // TODO(https://fxbug.dev/487789159): Crashing somewhere in the forked process logic.
                 "GetSockOpt/GetSockOptRequiresCapNetAdminTest.Validate/*",
                 "GetSockOptRequiresCapNetAdminTests/GetSockOptRequiresCapNetAdminTest.*",
                 "SetSockOpt/SetSockOptRequiresCapNetAdminTest.*",
 
-                // Test behavior change by kernel version
-                "MemfdTest.SealWriteWithMmap",
-
-                // Failing new tests from gvisor.
-                "PrctlTest.TaggedAddrCtrl",
-                "ProcSelfSetgroupsTest.AllowAfterDenyFails",
-                "ProcSelfSetgroupsTest.BadValueReturnsEINVAL",
-                "ProcSelfSetgroupsTest.ChildUserNamespaceInheritsDeny",
-                "ProcSelfSetgroupsTest.DenyAfterGidMapFails",
-                "ProcSelfSetgroupsTest.DenyTogglesReadback",
-                "ProcSelfSetgroupsTest.ExistsAndInheritsParentState",
-                "ProcSelfSetgroupsTest.SetgroupsSyscallFailsAfterDeny",
-                "ProcSelfSetgroupsTest.SetgroupsSyscallFailsBeforeGidMap",
-
                 // TODO(https://fxbug.dev/297440106): Races on child exit.
                 "AffinityTest.SetAffinityOtherUidRequiresCapSysNice",
                 "SetpriorityTest.OtherUidRequiresCapSysNice",
-
-                // TODO(https://fxbug.dev/566839792): Implement /proc/sys/user/max_user_namespaces and CLONE_NEWUSER.
-                "ProcSysUserMaxUserNamespaces.HasNumericValue",
-                "ProcSysUserMaxUserNamespaces.WriteUpdatesValue",
-                "ProcSysUserMaxUserNamespaces.RejectsNegativeValue",
-                "ProcSysUserMaxUserNamespaces.WriteRequiresCapSysResource",
-                "ProcSysUserMaxUserNamespaces.WriteDoesNotAffectParentNamespace",
-                "ProcSysUserMaxUserNamespaces.LimitBlocksNestedUserNamespace",
-                "ProcSysUserMaxUserNamespaces.RecursiveLimitBlocksGrandchild",
-                "ProcSysUserMaxUserNamespaces.ExitedNamespaceReleasesCharge",
-                "ProcSysUserMaxUserNamespaces.RefusedNestingReleasesPartialCharge",
-
-                // TODO(https://fxbug.dev/566839736): Flush replica input queue on TCSETSF and TCSETSF2.
-                "PtyTest.TCSETSFFlushesOnlyReplicaInput",
-                "PtyTest.TCSETSFOnMasterFlushesReplicaInput",
-                "PtyTest.TCSETSF2FlushesReplicaInput",
 
                 // TODO(https://fxbug.dev/568844571): Preserve x0 on arm64 SECCOMP_RET_TRAP (passes on x64, fails on arm64).
                 "SeccompTest.RetTrapCausesSIGSYS",

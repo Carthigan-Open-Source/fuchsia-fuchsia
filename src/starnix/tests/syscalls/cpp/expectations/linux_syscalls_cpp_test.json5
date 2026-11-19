@@ -12,14 +12,9 @@
                 // TODO(https://fxbug.dev/437153843): Flaking, albeit very infrequently.
                 "FuseTest.Stats",
 
-                // TODO(https://fxbug.dev/493672905): Flaking on Machina, failing on Starnix.
-                "FuseServerTest.InvalidateMountDir",
-
                 // TODO(https://fxbug.dev/437167254)
                 "IoctlTest.SIOCSIFADDR_Success",
                 "IoctlTest.SIOCSIFNETMASK_Success",
-                "IoctlTest.SIOCGIFNETMASK_Success",
-                "IoctlTest.SIOCGIFADDR_Success",
                 "IoctlTest.SIOCSIFADDR_WithMultipleAddressesOnInterface",
                 "IoctlTest.SIOCSIFNETMASK_WithMultipleAddressesOnInterface",
 
@@ -31,7 +26,6 @@
                 "PerfEventOpenTest.MmapFirstRecordPageIsValid",
                 "PerfEventOpenTest.MmapMetadataPageIsValid",
                 "PerfEventOpenTest.InvalidDataTailIgnoredByKernel",
-                "PerfEventOpenTest.ThreadSamplingResolvesLinuxPidTid",
 
                 // TODO(https://fxbug.dev/436914153): This is flakey.
                 "Pty.EchoFlags",
@@ -56,10 +50,6 @@
                 "SysfsPowerTest.SuspendStateFileWriteFailsEpollDelete",
                 "SysfsPowerTest.SuspendStateFileWriteInvalidFails",
                 "SysfsPowerTest.WakeLockBlocksSuspend",
-
-                // TODO(https://fxbug.dev/342416456): Not Machina-specific. Rework the test to take
-                // into account logs from the system. Skipped since it's flakey.
-                "SyslogTest.ProcKmsgPoll",
 
                 // TODO(https://fxbug.dev/500700818): De-flake and re-enable.
                 "SysctlTest.DisableIpv6",
@@ -136,6 +126,9 @@
                 "PerfEventOpenTest.WhenResetAndDisabledEventCountShouldBeZero",
                 "PerfEventOpenTest.SettingIoctlEnabledCallWorks",
                 "PerfEventOpenTest.ReadEventWithBufferTooSmallFails",
+
+                // TODO(https://fxbug.dev/479282469)
+                "PerfEventOpenTest.ThreadSamplingResolvesLinuxPidTid",
 
                 // TODO(https://fxbug.dev/460206055): Machina currently uses a different binary name than Starnix.
                 "PrctlTest.Argv0SniffingIsUndetectableInUserspace",
