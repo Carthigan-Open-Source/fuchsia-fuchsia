@@ -10,6 +10,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/testing/sl4f/proxy:tests",
         "//src/testing/system-validation:tests",
         "//src/testing/trf_codegen/lib/runtime:tests",
     ],
