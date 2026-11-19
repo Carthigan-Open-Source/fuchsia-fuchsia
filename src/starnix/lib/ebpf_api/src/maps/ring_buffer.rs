@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::buffer::{MapBuffer, VmoOrName};
+use super::buffer::VmoOrName;
 use super::lock::RwMapLock;
 use super::vmar::AllocatedVmar;
 use super::{MapError, MapImpl, MapKey, MapValueRef};
@@ -29,6 +29,9 @@ struct RingBufferState {
     /// Address of the mapped ring buffer VMO.
     base_addr: usize,
 
+    /// System page size in bytes.
+    page_size: usize,
+
     /// The mask corresponding to the size of the ring buffer. This is used to map back the
     /// position in the ringbuffer (that are always growing) to their actual position in the memory
     /// object.
@@ -38,7 +41,7 @@ struct RingBufferState {
 impl RingBufferState {
     /// Pointer to the start of the data of the ring buffer.
     fn data_addr(&self) -> usize {
-        self.base_addr + 3 * *MapBuffer::PAGE_SIZE
+        self.base_addr + 3 * self.page_size
     }
 
     /// The never decreasing position of the read head of the ring buffer. This is updated
@@ -46,7 +49,7 @@ impl RingBufferState {
     fn consumer_position(&self) -> &AtomicU64 {
         // SAFETY: `RingBuffer::state()` wraps `self` in a lock, which
         // guarantees that the lock is acquired here.
-        unsafe { &*((self.base_addr + *MapBuffer::PAGE_SIZE) as *const AtomicU64) }
+        unsafe { &*((self.base_addr + self.page_size) as *const AtomicU64) }
     }
 
     /// The never decreasing position of the writing head of the ring buffer. This is updated
@@ -54,7 +57,7 @@ impl RingBufferState {
     fn producer_position(&self) -> &AtomicU64 {
         // SAFETY: `RingBuffer::state()` wraps `self` in a lock, which
         // guarantees that the lock is acquired here.
-        unsafe { &*((self.base_addr + *MapBuffer::PAGE_SIZE * 2) as *const AtomicU64) }
+        unsafe { &*((self.base_addr + self.page_size * 2) as *const AtomicU64) }
     }
 
     /// Address of the specified `position` within the buffer.
@@ -124,7 +127,7 @@ impl RingBuffer {
             return Err(MapError::InvalidParam);
         }
 
-        let page_size = *MapBuffer::PAGE_SIZE;
+        let page_size = zx::system_get_page_size() as usize;
         // Size must be a power of 2 and a multiple of page_size.
         let size = schema.max_entries as usize;
         if size == 0 || size % page_size != 0 || size & (size - 1) != 0 {
@@ -231,7 +234,7 @@ impl RingBuffer {
     }
 
     fn state<'a>(&'a self) -> RwMapLock<'a, RingBufferState> {
-        let page_size = *MapBuffer::PAGE_SIZE;
+        let page_size = zx::system_get_page_size() as usize;
 
         // Creates a `RwMapLock` that wraps `RingBufferState`.
         //
@@ -246,7 +249,11 @@ impl RingBuffer {
                 lock_cell,
                 self.vmo.as_handle_ref(),
                 RINGBUF_LOCK_SIGNAL,
-                RingBufferState { base_addr: self.vmar.base() + page_size, mask: self.mask },
+                RingBufferState {
+                    base_addr: self.vmar.base() + page_size,
+                    page_size,
+                    mask: self.mask,
+                },
             )
         }
     }
@@ -314,7 +321,7 @@ impl RingBuffer {
     unsafe fn get_ringbuf_and_header_by_addr(
         addr: usize,
     ) -> (&'static RingBuffer, &'static RingBufferRecordHeader) {
-        let page_size = *MapBuffer::PAGE_SIZE;
+        let page_size = zx::system_get_page_size() as usize;
         // addr is the data section. First access the header.
         #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
         let header = unsafe {
@@ -402,7 +409,7 @@ impl MapImpl for RingBuffer {
         }
         let data_position = state.data_position(producer_position) + BPF_RINGBUF_HDR_SZ as usize;
         let data_length = size | BPF_RINGBUF_BUSY_BIT;
-        let page_count = ((data_position - state.data_addr()) / *MapBuffer::PAGE_SIZE + 3)
+        let page_count = ((data_position - state.data_addr()) / state.page_size + 3)
             .try_into()
             .map_err(|_| MapError::SizeLimit)?;
         let header = state.header(producer_position);
