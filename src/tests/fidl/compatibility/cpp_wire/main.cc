@@ -133,16 +133,16 @@ class EchoClientApp {
                                                       result_variant);
   }
 
-  fidl::WireResult<Echo::EchoXunions> EchoXunions(::fidl::VectorView<wire::AllTypesXunion> value,
-                                                  ::fidl::StringView forward_to_server) {
-    return client_->EchoXunions(std::move(value), std::move(forward_to_server));
+  fidl::WireResult<Echo::EchoFlexibleUnions> EchoFlexibleUnions(
+      ::fidl::VectorView<wire::AllTypesFlexibleUnion> value, ::fidl::StringView forward_to_server) {
+    return client_->EchoFlexibleUnions(std::move(value), std::move(forward_to_server));
   }
 
-  fidl::WireResult<Echo::EchoXunionsWithError> EchoXunionsWithError(
-      ::fidl::VectorView<wire::AllTypesXunion> value, wire::DefaultEnum err,
+  fidl::WireResult<Echo::EchoFlexibleUnionsWithError> EchoFlexibleUnionsWithError(
+      ::fidl::VectorView<wire::AllTypesFlexibleUnion> value, wire::DefaultEnum err,
       ::fidl::StringView forward_to_server, wire::RespondWith result_variant) {
-    return client_->EchoXunionsWithError(std::move(value), err, std::move(forward_to_server),
-                                         result_variant);
+    return client_->EchoFlexibleUnionsWithError(std::move(value), err, std::move(forward_to_server),
+                                                result_variant);
   }
 
   fidl::WireResult<Echo::EchoTablePayload> EchoTablePayload(
@@ -453,19 +453,20 @@ class EchoConnection final : public fidl::WireServer<Echo> {
     }
   }
 
-  void EchoXunions(EchoXunionsRequestView request, EchoXunionsCompleter::Sync& completer) override {
+  void EchoFlexibleUnions(EchoFlexibleUnionsRequestView request,
+                          EchoFlexibleUnionsCompleter::Sync& completer) override {
     if (request->forward_to_server.empty()) {
       completer.Reply(std::move(request->value));
     } else {
       EchoClientApp app;
-      auto result = app.EchoXunions(std::move(request->value), "");
+      auto result = app.EchoFlexibleUnions(std::move(request->value), "");
       ZX_ASSERT_MSG(result.ok(), "Forwarding failed: %s", result.FormatDescription().c_str());
       completer.Reply(std::move(result->value));
     }
   }
 
-  void EchoXunionsWithError(EchoXunionsWithErrorRequestView request,
-                            EchoXunionsWithErrorCompleter::Sync& completer) override {
+  void EchoFlexibleUnionsWithError(EchoFlexibleUnionsWithErrorRequestView request,
+                                   EchoFlexibleUnionsWithErrorCompleter::Sync& completer) override {
     if (request->forward_to_server.empty()) {
       if (request->result_variant == wire::RespondWith::kErr) {
         completer.ReplyError(request->result_err);
@@ -474,8 +475,8 @@ class EchoConnection final : public fidl::WireServer<Echo> {
       }
     } else {
       EchoClientApp app;
-      auto result = app.EchoXunionsWithError(std::move(request->value), request->result_err, "",
-                                             request->result_variant);
+      auto result = app.EchoFlexibleUnionsWithError(std::move(request->value), request->result_err,
+                                                    "", request->result_variant);
       ZX_ASSERT_MSG(result.ok(), "Forwarding failed: %s", result.FormatDescription().c_str());
       if (result.value().is_error()) {
         completer.ReplyError(result.value().error_value());
