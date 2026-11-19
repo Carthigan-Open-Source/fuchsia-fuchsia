@@ -238,14 +238,18 @@ impl CurrentTask {
 
         self.signal_vfork();
 
-        // Release references to resources specific to the running task before triggering its
-        // delayed releaser for the last time. This schedules any RCU-guarded references retained
-        // solely by this task for RCU reclamation. Triggering the delayed releaser runs RCU
-        // callbacks, ensuring that:
+        // Release references to resources specific to the running task before the pre-detach
+        // delayed releaser trigger. This schedules any RCU-guarded references retained solely by
+        // this task for RCU reclamation. Triggering the delayed releaser runs RCU callbacks,
+        // ensuring that:
         //
         // 1. Any delayed release actions registered by the resource being dropped during
-        //    reclamation are applied during the final delayed releaser trigger.
+        //    reclamation are applied during this pre-detach trigger.
         // 2. Any other drop side-effects happen before the thread group sends zombie notifications.
+        //
+        // A post-detach trigger also runs at the end of `exit()`, after zombie notifications and
+        // once the task has been removed from its thread group and the pid table, to drain any
+        // delayed releases queued during detachment.
         //
         // Specifically, the following resources require explicit release:
         //
@@ -264,7 +268,8 @@ impl CurrentTask {
         // thread without an active delayed releaser. Dropping `fs` in particular may tear down an
         // entire mount namespace, which acquires `DirEntry` locks, and dropping
         // `proc_pid_directory_cache` registers an `FsNode` in the thread-local delayed releaser,
-        // so both must happen here on the exiting thread before `trigger_delayed_releaser()`.
+        // so both must happen here on the exiting thread before the pre-detach
+        // `trigger_delayed_releaser()`.
 
         if let Some(ref running_state) = self.running_state {
             *running_state.files.lock() = None;
@@ -288,6 +293,12 @@ impl CurrentTask {
         self.task.thread_group().remove(self.kernel().pids.lock(), &self.task);
 
         self.ptrace_disconnect();
+
+        // Drain any delayed releases queued while detaching from the thread group or ptrace state
+        // (for example, dropping the last reference to a controlling terminal's devpts node).
+        // Release actions drained here run after the task has been removed from its thread group
+        // and the PID table, so they must not rely on thread-group or PID membership.
+        self.trigger_delayed_releaser();
     }
 
     /// Returns the [`TaskRunningState`] for the [`Task`].

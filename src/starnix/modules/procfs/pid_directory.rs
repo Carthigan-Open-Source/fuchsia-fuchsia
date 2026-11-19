@@ -1806,11 +1806,7 @@ impl DynamicFileSource for StatFile {
             session = tg_state.session.id;
 
             // TTY device ID.
-            tty_nr = tg_state
-                .controlling_terminal
-                .as_ref()
-                .map(|t| t.terminal.device().bits())
-                .unwrap_or(0) as i32;
+            tty_nr = tg_state.controlling_terminal_device().map(|d| d.bits()).unwrap_or(0) as i32;
 
             cutime = duration_to_scheduler_clock(tg_state.children_time_stats.user_time);
             cstime = duration_to_scheduler_clock(tg_state.children_time_stats.system_time);
@@ -2228,6 +2224,7 @@ mod tests {
         spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
     };
     use assert_matches::assert_matches;
+    use starnix_core::device::terminal::{TerminalSide, TtyState};
     use starnix_core::mm::DumpPolicy;
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::task::{ExitStatus, KernelFeatures, TaskStateCode};
@@ -3741,6 +3738,46 @@ mod tests {
             let _ = release_sender.send(());
             assert!(stat_text.contains(") S "), "{stat_text:?}");
             assert!(status_text.lines().any(|l| l == "State:\tS (sleeping)"), "{status_text:?}");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_stat_preserves_tty_nr_for_non_leader_zombie() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let tty_state = Arc::new(TtyState::default());
+            let terminal = tty_state
+                .get_next_terminal(current_task.fs().root().entry.clone(), FsCred::root())
+                .expect("get_next_terminal");
+            let expected_tty_nr = terminal.device().bits() as i32;
+
+            let leader = create_task(current_task.kernel(), "leader");
+            leader
+                .thread_group()
+                .set_controlling_terminal(&leader, &terminal, TerminalSide::Replica, false, true)
+                .expect("set_controlling_terminal");
+
+            let child = leader.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+            let child_tg = Arc::clone(child.thread_group());
+            // Drop the child so it exits and remains an unreaped zombie under `leader`.
+            std::mem::drop(child);
+            assert!(child_tg.controlling_terminal().is_none());
+
+            let stat_file = current_task
+                .open_file(format!("/proc/{child_pid}/stat").as_str().into(), OpenFlags::RDONLY)
+                .expect("open zombie stat");
+            let mut buf = VecOutputBuffer::new(1024);
+            let n = stat_file.read_at(current_task, 0, &mut buf).expect("read zombie stat");
+            let text = String::from_utf8(buf.data()[..n].to_vec()).expect("utf8");
+            // Fields after ") " start at field 3 (state), so index 4 is field 7 (tty_nr).
+            let after_comm = text.rsplit_once(") ").expect("stat comm").1;
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            assert_eq!(fields[0], "Z");
+            assert_eq!(fields[4].parse::<i32>().expect("tty_nr"), expected_tty_nr);
+
+            std::mem::drop(child_tg);
+            std::mem::drop(leader);
         })
         .await;
     }

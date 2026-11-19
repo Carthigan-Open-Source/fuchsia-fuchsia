@@ -36,6 +36,7 @@ use starnix_types::ownership::{OwnedRef, Releasable};
 use starnix_types::stats::TaskTimeStats;
 use starnix_types::time::{itimerspec_from_itimerval, timeval_from_duration};
 use starnix_uapi::auth::{CAP_SYS_ADMIN, CAP_SYS_RESOURCE};
+use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::resource_limits::{Resource, ResourceLimits};
@@ -179,6 +180,11 @@ pub struct ThreadGroupMutableState {
 
     /// The controlling terminal of the thread group.
     pub controlling_terminal: Option<ControllingTerminal>,
+
+    /// Preserved controlling terminal device ID for an unreaped non-leader zombie whose
+    /// `controlling_terminal` reference was released on exit so `/proc/<pid>/stat` still reports
+    /// `tty_nr`.
+    zombie_controlling_terminal_device: Option<DeviceId>,
 
     pub did_exec: bool,
 
@@ -683,6 +689,7 @@ impl ThreadGroup {
                     is_child_subreaper: false,
                     session,
                     controlling_terminal: None,
+                    zombie_controlling_terminal_device: None,
                     did_exec: false,
                     last_signal: None,
                     children_time_stats: Default::default(),
@@ -895,8 +902,12 @@ impl ThreadGroup {
             pids.kill_process(&self.leader, Arc::downgrade(task));
             pids.remove_task(&task.tid);
 
-            let disassociated_controlling_terminal =
-                if state.session == self.leader { state.controlling_terminal.take() } else { None };
+            let is_session_leader = state.session == self.leader;
+            let controlling_terminal = state.controlling_terminal.take();
+            if !is_session_leader {
+                state.zombie_controlling_terminal_device =
+                    controlling_terminal.as_ref().map(|t| t.terminal.device());
+            }
 
             // I have no idea if dropping the lock here is correct, and I don't want to think about
             // it. If problems do turn up with another thread observing an intermediate state of
@@ -909,14 +920,20 @@ impl ThreadGroup {
             // for an idea.
             std::mem::drop(state);
 
-            // Disassociate the controlling terminal when the session leader exits.
-            // This cannot be called while holding the ThreadGroup state lock.
-            if let Some(controlling_terminal) = disassociated_controlling_terminal {
-                controlling_terminal.terminal.disassociate_controlling_session_if(
-                    Some(&sid),
-                    Some(controlling_terminal.side),
-                );
+            // Disassociate the session when the session leader exits; this cannot be called while
+            // holding the ThreadGroup state lock.
+            if is_session_leader {
+                if let Some(controlling_terminal) = &controlling_terminal {
+                    controlling_terminal.terminal.disassociate_controlling_session_if(
+                        Some(&sid),
+                        Some(controlling_terminal.side),
+                    );
+                }
             }
+            // Explicitly drop the controlling terminal here (for both leaders and non-leaders) so
+            // any terminal devpts node is released before CurrentTask::exit() drains its delayed
+            // releaser, while non-leader zombies keep the DeviceId for /proc/<pid>/stat.
+            std::mem::drop(controlling_terminal);
 
             for notification in zombie_notifications {
                 notification.deliver(&mut pids);
@@ -2043,6 +2060,15 @@ pub enum WaitableChildResult {
 
 #[apply(state_implementation!)]
 impl ThreadGroupMutableState<Base = ThreadGroup> {
+    /// Returns the controlling terminal device ID of this thread group, including for unreaped
+    /// non-leader zombies whose `ControllingTerminal` reference was released on exit.
+    pub fn controlling_terminal_device(&self) -> Option<DeviceId> {
+        self.controlling_terminal
+            .as_ref()
+            .map(|t| t.terminal.device())
+            .or(self.zombie_controlling_terminal_device)
+    }
+
     /// Returns the parent-death [`Signal`] configured for this process via `PR_SET_PDEATHSIG`.
     pub fn parent_death_signal(&self) -> Option<Signal> {
         self.parent_death_signal
