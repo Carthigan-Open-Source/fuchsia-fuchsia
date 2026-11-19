@@ -92,7 +92,6 @@ source_set("processing") {
   ]
   configs -= [ "//build/config:default_optimize" ]
   deps = [
-    ":coefficient_table",
     "//sdk/fidl/fuchsia.audio:fuchsia.audio_cpp",
     "//sdk/lib/syslog/cpp",
     "//zircon/system/ulib/trace",
@@ -102,6 +101,7 @@ source_set("processing") {
     "//src/media/audio/*",
   ]
   public_deps = [
+    ":coefficient_table",
     "//src/lib/fxl",
     "//src/media/audio/lib/format2",
   ]

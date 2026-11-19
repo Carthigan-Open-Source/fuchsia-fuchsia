@@ -28,6 +28,7 @@ test_suite(
         "//src/media/audio/lib/wav:audio_lib_wav_unittests",
         "//src/media/audio/services/ffxdaemon:tests",
         "//src/media/audio/services/mixer/common:tests",
+        "//src/media/audio/services/mixer/fidl:tests",
         "//src/media/audio/services/mixer/mix:tests",
         "//src/media/audio/tools/audio-driver-ctl:tests",
         "//src/media/codec/codecs/test:timestamp_extrapolator_tests",

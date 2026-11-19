@@ -42,6 +42,7 @@ idk_cc_source_library_zx(
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/lib/timekeeper:__pkg__",
         "//src/media/audio/services/common/testing:__pkg__",
+        "//src/media/audio/services/mixer/fidl:__pkg__",
         "//src/memory/thrasher:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]

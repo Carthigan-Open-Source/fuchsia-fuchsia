@@ -71,13 +71,13 @@ fx_cc_library(
     ],
     disable_build_flags = ["//build/config:default_optimize"],
     implementation_deps = [
-        ":coefficient_table",
         "//sdk/fidl/fuchsia.audio:fuchsia.audio_cpp",
         "//sdk/lib/syslog/cpp",
         "//zircon/system/ulib/trace",
     ],
     visibility = ["//src/media/audio:__subpackages__"],
     deps = [
+        ":coefficient_table",
         "//src/lib/fxl",
         "//src/media/audio/lib/format2",
     ],
