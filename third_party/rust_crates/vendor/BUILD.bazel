@@ -3596,14 +3596,14 @@ alias(
 )
 
 alias(
-    name = "winnow-1.0.4",
-    actual = "//third_party/rust_crates/vendor/winnow-1.0.4:winnow",
+    name = "winnow-1.0.5",
+    actual = "//third_party/rust_crates/vendor/winnow-1.0.5:winnow",
     tags = ["manual"],
 )
 
 alias(
     name = "winnow",
-    actual = "//third_party/rust_crates/vendor/winnow-1.0.4:winnow",
+    actual = "//third_party/rust_crates/vendor/winnow-1.0.5:winnow",
     tags = ["manual"],
 )
 

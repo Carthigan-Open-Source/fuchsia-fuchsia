@@ -281,7 +281,7 @@ vt100 = "0.16.2"
 vte = "0.15"
 walkdir = "2.5.0"
 which = "8.0.6"
-winnow = "1.0.4"
+winnow = "1.0.5"
 xml = "1.4.0"
 zerocopy = { version = "0.8.63", features = ["alloc", "derive", "simd", "std"] }
 zerotrie = { version = "0.2.5", features = ["alloc"] }
