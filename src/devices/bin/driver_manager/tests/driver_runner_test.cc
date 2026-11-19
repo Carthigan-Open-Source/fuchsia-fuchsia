@@ -71,7 +71,7 @@ class DriverRunnerTest : public DriverRunnerTestBase, public ::testing::WithPara
              driver_loader::Loader::DynamicLinkingPassiveAbi dl_passive_abi) mutable {};
       dynamic_linker_ = driver_loader::Loader::Create(dispatcher(), std::move(load_driver_handler));
       driver_runner_.emplace(
-          ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilityStore(),
+          ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilities(),
           driver_index_->Connect(), inspector_, &LoaderFactory, dispatcher(), false,
           driver_manager::OfferInjector{{
               .power_inject_offer = false,
@@ -83,7 +83,7 @@ class DriverRunnerTest : public DriverRunnerTestBase, public ::testing::WithPara
               std::move(driver_host_runner)},
           std::move(cpu_element_mgr));
     } else {
-      driver_runner_.emplace(ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilityStore(),
+      driver_runner_.emplace(ConnectToRealm(), ConnectToIntrospector(), ConnectToCapabilities(),
                              driver_index_->Connect(), inspector_, &LoaderFactory, dispatcher(),
                              false,
                              driver_manager::OfferInjector{{
@@ -168,8 +168,6 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesAndCpuOverride) {
   // Create a dictionary and power dependencies.
   zx::eventpair d_ep1, d_ep2;
   ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &d_ep1, &d_ep2));
-  fuchsia_component_sandbox::wire::DictionaryRef dict_ref;
-  dict_ref.token = std::move(d_ep1);
 
   zx::event token;
   ASSERT_EQ(zx::event::create(0, &token), ZX_OK);
@@ -197,8 +195,8 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesAndCpuOverride) {
   ASSERT_EQ(zx::event::create(0, &cpu_override_token), ZX_OK);
 
   driver_runner().RestartWithDictionaryAndPowerDependencies(
-      "dev.second", fidl::ToNatural(std::move(dict_ref)), std::move(power_deps),
-      std::move(cpu_override_token), {}, std::move(release_fence2));
+      "dev.second", std::move(d_ep1), std::move(power_deps), std::move(cpu_override_token), {},
+      std::move(release_fence2));
 
   // Our driver should get closed.
   while (!stop_listener.is_stopped()) {
@@ -345,8 +343,6 @@ TEST_P(DriverRunnerTest, RestartWithCpuTokenOverrideOnly) {
   // Create a dictionary and power dependencies.
   zx::eventpair d_ep1, d_ep2;
   ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &d_ep1, &d_ep2));
-  fuchsia_component_sandbox::wire::DictionaryRef dict_ref;
-  dict_ref.token = std::move(d_ep1);
 
   zx::event cpu_override_token;
   ASSERT_EQ(zx::event::create(0, &cpu_override_token), ZX_OK);
@@ -364,9 +360,9 @@ TEST_P(DriverRunnerTest, RestartWithCpuTokenOverrideOnly) {
     return false;
   });
 
-  driver_runner().RestartWithDictionaryAndPowerDependencies(
-      "dev.second", fidl::ToNatural(std::move(dict_ref)), {}, std::move(cpu_override_token), {},
-      std::move(release_fence2));
+  driver_runner().RestartWithDictionaryAndPowerDependencies("dev.second", std::move(d_ep1), {},
+                                                            std::move(cpu_override_token), {},
+                                                            std::move(release_fence2));
 
   // Our driver should get closed.
   while (!stop_listener.is_stopped()) {
@@ -513,8 +509,6 @@ TEST_P(DriverRunnerTest, RestartWithNodePowerTokenOverrides) {
 
   zx::eventpair d_ep1, d_ep2;
   ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &d_ep1, &d_ep2));
-  fuchsia_component_sandbox::wire::DictionaryRef dict_ref;
-  dict_ref.token = std::move(d_ep1);
 
   zx::event override_token;
   ASSERT_EQ(zx::event::create(0, &override_token), ZX_OK);
@@ -544,9 +538,9 @@ TEST_P(DriverRunnerTest, RestartWithNodePowerTokenOverrides) {
     return false;
   });
 
-  driver_runner().RestartWithDictionaryAndPowerDependencies(
-      "dev.second", fidl::ToNatural(std::move(dict_ref)), {}, std::nullopt, std::move(overrides),
-      std::move(release_fence2));
+  driver_runner().RestartWithDictionaryAndPowerDependencies("dev.second", std::move(d_ep1), {},
+                                                            std::nullopt, std::move(overrides),
+                                                            std::move(release_fence2));
 
   while (!stop_listener.is_stopped()) {
     RunLoopUntilIdle();
@@ -3537,8 +3531,6 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesRootWithoutPowerElementChil
 
   zx::eventpair d_ep1, d_ep2;
   ASSERT_EQ(ZX_OK, zx::eventpair::create(0, &d_ep1, &d_ep2));
-  fuchsia_component_sandbox::wire::DictionaryRef dict_ref;
-  dict_ref.token = std::move(d_ep1);
 
   zx::event token;
   ASSERT_EQ(zx::event::create(0, &token), ZX_OK);
@@ -3567,8 +3559,8 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesRootWithoutPowerElementChil
   // Restart the subtree rooted at "root" (where root has NO power element, but child "second"
   // DOES).
   driver_runner().RestartWithDictionaryAndPowerDependencies(
-      "root", fidl::ToNatural(std::move(dict_ref)), std::move(power_deps),
-      std::move(cpu_override_token), {}, std::move(release_fence2));
+      "root", std::move(d_ep1), std::move(power_deps), std::move(cpu_override_token), {},
+      std::move(release_fence2));
 
   while (!stop_listener_second.is_stopped() || !stop_listener_root.is_stopped()) {
     RunLoopUntilIdle();

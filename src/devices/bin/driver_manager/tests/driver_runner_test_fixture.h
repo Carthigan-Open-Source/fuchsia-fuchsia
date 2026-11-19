@@ -6,7 +6,7 @@
 #define SRC_DEVICES_BIN_DRIVER_MANAGER_TESTS_DRIVER_RUNNER_TEST_FIXTURE_H_
 
 #include <fidl/fuchsia.component.decl/cpp/test_base.h>
-#include <fidl/fuchsia.component.sandbox/cpp/test_base.h>
+#include <fidl/fuchsia.component.runtime/cpp/test_base.h>
 #include <fidl/fuchsia.component/cpp/test_base.h>
 #include <fidl/fuchsia.driver.framework/cpp/test_base.h>
 #include <fidl/fuchsia.driver.host/cpp/test_base.h>
@@ -424,30 +424,20 @@ class TestIntrospector : public fidl::testing::TestBase<fuchsia_component::Intro
   bool enabled_ = false;
 };
 
-class TestCapStore : public fidl::testing::TestBase<fuchsia_component_sandbox::CapabilityStore> {
+class TestCapabilities : public fidl::testing::TestBase<fuchsia_component_runtime::Capabilities> {
  public:
-  void Import(ImportRequest& request, ImportCompleter::Sync& completer) override {
-    completer.Reply(fit::ok());
-  }
   void DictionaryCopy(DictionaryCopyRequest& request,
                       DictionaryCopyCompleter::Sync& completer) override {
     completer.Reply(fit::ok());
   }
-  void Export(ExportRequest& request, ExportCompleter::Sync& completer) override {
-    zx::eventpair d_ep1, d_ep2;
-    ZX_ASSERT(zx::eventpair::create(0, &d_ep1, &d_ep2) == ZX_OK);
-    fuchsia_component_sandbox::DictionaryRef dict_ref{{.token = std::move(d_ep1)}};
-    completer.Reply(
-        fit::ok(fuchsia_component_sandbox::Capability::WithDictionary(std::move(dict_ref))));
-  }
 
  private:
   void handle_unknown_method(
-      fidl::UnknownMethodMetadata<fuchsia_component_sandbox::CapabilityStore> metadata,
+      fidl::UnknownMethodMetadata<fuchsia_component_runtime::Capabilities> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override {}
 
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
-    printf("Not implemented: CapabilityStore::%s\n", name.c_str());
+    printf("Not implemented: Capabilities::%s\n", name.c_str());
   }
 };
 
@@ -628,7 +618,7 @@ class DriverRunnerTestBase : public gtest::TestLoopFixture {
 
   fidl::ClientEnd<fuchsia_component::Realm> ConnectToRealm();
   fidl::ClientEnd<fuchsia_component::Introspector> ConnectToIntrospector();
-  fidl::ClientEnd<fuchsia_component_sandbox::CapabilityStore> ConnectToCapabilityStore();
+  fidl::ClientEnd<fuchsia_component_runtime::Capabilities> ConnectToCapabilities();
   fidl::ClientEnd<fuchsia_driver_token::Debug> ConnectToDebug();
 
   void EnableIntrospector() { introspector_.Enable(); }
@@ -751,13 +741,13 @@ class DriverRunnerTestBase : public gtest::TestLoopFixture {
  protected:
   TestRealm realm_;
   TestIntrospector introspector_;
-  TestCapStore cap_store_;
+  TestCapabilities capabilities_server_;
   TestDirectory driver_host_dir_{dispatcher()};
   TestDirectory driver_dir_{dispatcher()};
   TestDriverHost driver_host_;
   fidl::ServerBindingGroup<fuchsia_component::Realm> realm_bindings_;
   fidl::ServerBindingGroup<fuchsia_component::Introspector> introspector_bindings_;
-  fidl::ServerBindingGroup<fuchsia_component_sandbox::CapabilityStore> capstore_bindings_;
+  fidl::ServerBindingGroup<fuchsia_component_runtime::Capabilities> capabilities_bindings_;
   fidl::ServerBindingGroup<fdh::DriverHost> driver_host_bindings_;
 
   std::shared_ptr<Devfs> devfs_;

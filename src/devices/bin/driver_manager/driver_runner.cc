@@ -4,7 +4,7 @@
 
 #include "src/devices/bin/driver_manager/driver_runner.h"
 
-#include <fidl/fuchsia.component.sandbox/cpp/common_types_format.h>
+#include <fidl/fuchsia.component.runtime/cpp/common_types_format.h>
 #include <fidl/fuchsia.driver.development/cpp/wire.h>
 #include <fidl/fuchsia.driver.host/cpp/wire.h>
 #include <fidl/fuchsia.driver.index/cpp/wire.h>
@@ -328,7 +328,7 @@ Collection ToCollection(const Node& node, fdf::DriverPackageType package_type) {
 DriverRunner::DriverRunner(
     fidl::ClientEnd<fcomponent::Realm> realm,
     fidl::ClientEnd<fcomponent::Introspector> introspector,
-    fidl::ClientEnd<fuchsia_component_sandbox::CapabilityStore> capability_store,
+    fidl::ClientEnd<fuchsia_component_runtime::Capabilities> capabilities,
     fidl::ClientEnd<fdi::DriverIndex> driver_index, inspect::ComponentInspector& inspect,
     LoaderServiceFactory loader_service_factory, async_dispatcher_t* dispatcher,
     bool enable_test_shutdown_delays, OfferInjector offer_injector,
@@ -339,7 +339,7 @@ DriverRunner::DriverRunner(
     std::optional<fidl::ClientEnd<fpower::Admin>> statecontrol_admin)
     : driver_index_(std::move(driver_index), dispatcher),
       loader_service_factory_(std::move(loader_service_factory)),
-      dictionary_util_(std::move(capability_store), dispatcher),
+      dictionary_util_(std::move(capabilities), dispatcher),
       dispatcher_(dispatcher),
       root_node_(std::make_shared<Node>(kRootDeviceName, std::weak_ptr<Node>{}, this, dispatcher)),
       pending_node_manager_(this, dispatcher),
@@ -1408,181 +1408,145 @@ zx::result<uint32_t> DriverRunner::RestartNodesColocatedWithDriverUrl(
   return zx::ok(static_cast<uint32_t>(driver_hosts.size() + matching_nodes_without_hosts));
 }
 
-void DriverRunner::RestartWithDictionary(fidl::StringView moniker,
-                                         fuchsia_component_sandbox::wire::DictionaryRef dictionary,
+void DriverRunner::RestartWithDictionary(fidl::StringView moniker, zx::eventpair dictionary,
                                          zx::eventpair reset_eventpair) {
-  dictionary_util_.ImportDictionaryWire(std::move(dictionary), [this,
-                                                                moniker =
-                                                                    std::string(moniker.get()),
-                                                                reset_eventpair =
-                                                                    std::move(reset_eventpair)](
-                                                                   zx::result<
-                                                                       fuchsia_component_sandbox::
-                                                                           NewCapabilityId>
-                                                                       result) mutable {
-    if (result.is_error()) {
-      return;
-    }
-
-    std::shared_ptr<driver_manager::Node> restarted_node = nullptr;
-    PerformBFS(root_node_, [&](const std::shared_ptr<driver_manager::Node>& current) {
-      if (current->MakeComponentMoniker() == moniker && current->HasDriverComponent()) {
-        if (current->HasSubtreeDictionaryRef()) {
-          fdf_log::error(
-              "RestartWithDictionary requested node id already contains a dictionary_ref from another RestartWithDictionary operation.");
-          return false;
-        }
-        ZX_ASSERT_MSG(restarted_node == nullptr, "Multiple nodes with same moniker not possible.");
-        restarted_node = current;
-        current->SetSubtreeDictionaryRef(result.value());
-        current->RestartNode();
+  std::string moniker_str(moniker.get());
+  std::shared_ptr<driver_manager::Node> restarted_node = nullptr;
+  PerformBFS(root_node_, [&](const std::shared_ptr<driver_manager::Node>& current) {
+    if (current->MakeComponentMoniker() == moniker_str && current->HasDriverComponent()) {
+      if (current->HasSubtreeDictionaryRef()) {
+        fdf_log::error(
+            "RestartWithDictionary requested node id already contains a dictionary_ref from another RestartWithDictionary operation.");
         return false;
       }
-
-      return true;
-    });
-
-    if (restarted_node != nullptr) {
-      std::weak_ptr<driver_manager::Node> weak_restarted_node = restarted_node;
-      std::unique_ptr<async::WaitOnce> wait = std::make_unique<async::WaitOnce>(
-          reset_eventpair.release(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
-      async::WaitOnce* wait_ptr = wait.get();
-      zx_status_t status = wait_ptr->Begin(
-          dispatcher_,
-          [weak_restarted_node = std::move(weak_restarted_node), moved_wait = std::move(wait)](
-              async_dispatcher_t* dispatcher, async::WaitOnce* wait, zx_status_t status,
-              const zx_packet_signal_t* signal) {
-            fdf_log::info("RestartWithDictionary operation released.");
-            auto restarted_node = weak_restarted_node.lock();
-            if (!restarted_node) {
-              return;
-            }
-            restarted_node->SetSubtreeDictionaryRef(std::nullopt);
-            restarted_node->RestartNode();
-          });
-
-      if (status != ZX_OK) {
-        fdf_log::error("Failed to Begin async::Wait for RestartWithDictionary.");
-      }
+      ZX_ASSERT_MSG(restarted_node == nullptr, "Multiple nodes with same moniker not possible.");
+      restarted_node = current;
+      current->SetSubtreeDictionaryRef(std::move(dictionary));
+      current->RestartNode();
+      return false;
     }
+
+    return true;
   });
+
+  if (restarted_node != nullptr) {
+    std::weak_ptr<driver_manager::Node> weak_restarted_node = restarted_node;
+    std::unique_ptr<async::WaitOnce> wait = std::make_unique<async::WaitOnce>(
+        reset_eventpair.release(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
+    async::WaitOnce* wait_ptr = wait.get();
+    zx_status_t status = wait_ptr->Begin(
+        dispatcher_,
+        [weak_restarted_node = std::move(weak_restarted_node), moved_wait = std::move(wait)](
+            async_dispatcher_t* dispatcher, async::WaitOnce* wait, zx_status_t status,
+            const zx_packet_signal_t* signal) {
+          fdf_log::info("RestartWithDictionary operation released.");
+          auto restarted_node = weak_restarted_node.lock();
+          if (!restarted_node) {
+            return;
+          }
+          restarted_node->SetSubtreeDictionaryRef(std::nullopt);
+          restarted_node->RestartNode();
+        });
+
+    if (status != ZX_OK) {
+      fdf_log::error("Failed to Begin async::Wait for RestartWithDictionary.");
+    }
+  }
 }
 
 void DriverRunner::RestartWithDictionaryAndPowerDependencies(
-    std::string moniker, fuchsia_component_sandbox::DictionaryRef dictionary,
+    std::string moniker, zx::eventpair dictionary,
     std::vector<fuchsia_power_broker::LevelDependency> power_dependencies,
     std::optional<zx::event> cpu_token_override,
     std::vector<fuchsia_driver_development::NodePowerTokenOverride> node_power_token_overrides,
     zx::eventpair release_fence) {
-  dictionary_util_.ImportDictionary(std::move(dictionary), [this, moniker = std::move(moniker),
-                                                            power_dependencies =
-                                                                std::move(power_dependencies),
-                                                            cpu_token_override =
-                                                                std::move(cpu_token_override),
-                                                            node_power_token_overrides = std::move(
-                                                                node_power_token_overrides),
-                                                            release_fence =
-                                                                std::move(release_fence)](
-                                                               zx::result<
-                                                                   fuchsia_component_sandbox::
-                                                                       NewCapabilityId>
-                                                                   result) mutable {
-    if (result.is_error()) {
-      fdf_log::error(
-          "Failed to import dictionary for RestartWithDictionaryAndPowerDependencies: {}",
-          result.status_string());
-      return;
-    }
-
-    std::shared_ptr<driver_manager::Node> restarted_node = nullptr;
-    PerformBFS(root_node_, [&](const std::shared_ptr<driver_manager::Node>& current) {
-      if (current->MakeComponentMoniker() == moniker && current->HasDriverComponent()) {
-        if (current->HasSubtreeDictionaryRef()) {
-          fdf_log::error(
-              "RestartWithDictionaryAndPowerDependencies requested node id already contains a dictionary_ref from another restart operation.");
-          return false;
-        }
-        ZX_ASSERT_MSG(restarted_node == nullptr, "Multiple nodes with same moniker not possible.");
-        restarted_node = current;
-        current->SetSubtreeDictionaryRef(result.value());
-
-        // Clone power dependencies for the node
-        std::vector<fuchsia_power_broker::LevelDependency> deps;
-        for (const auto& dep : power_dependencies) {
-          if (!dep.requires_token().has_value() || !dep.dependent_level().has_value() ||
-              !dep.requires_level_by_preference().has_value()) {
-            fdf_log::warn("Power dependency is invalid, skipping.");
-            continue;
-          }
-          fuchsia_power_broker::DependencyToken clone;
-          zx_status_t status = dep.requires_token()->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-          if (status != ZX_OK) {
-            fdf_log::error("Failed to duplicate power token: {}", zx_status_get_string(status));
-            continue;
-          }
-          deps.push_back(fuchsia_power_broker::LevelDependency{{
-              .dependent_level = dep.dependent_level().value(),
-              .requires_token = std::move(clone),
-              .requires_level_by_preference = dep.requires_level_by_preference().value(),
-          }});
-        }
-        current->SetPowerDependencyOverrides(std::move(deps));
-
-        if (cpu_token_override.has_value()) {
-          zx::event clone;
-          zx_status_t status = cpu_token_override->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-          if (status == ZX_OK) {
-            current->SetCpuTokenOverride(std::move(clone));
-          } else {
-            fdf_log::error("Failed to duplicate CPU token override: {}",
-                           zx_status_get_string(status));
-          }
-        }
-
-        std::map<std::string, zx::event> token_overrides_map;
-        for (auto& override_entry : node_power_token_overrides) {
-          if (!override_entry.target_node().empty() && override_entry.token().is_valid()) {
-            token_overrides_map.emplace(override_entry.target_node(),
-                                        std::move(override_entry.token()));
-          }
-        }
-        current->SetNodeTokenOverrides(std::move(token_overrides_map));
-
-        current->RestartNode();
+  std::shared_ptr<driver_manager::Node> restarted_node = nullptr;
+  PerformBFS(root_node_, [&](const std::shared_ptr<driver_manager::Node>& current) {
+    if (current->MakeComponentMoniker() == moniker && current->HasDriverComponent()) {
+      if (current->HasSubtreeDictionaryRef()) {
+        fdf_log::error(
+            "RestartWithDictionaryAndPowerDependencies requested node id already contains a dictionary_ref from another restart operation.");
         return false;
       }
+      ZX_ASSERT_MSG(restarted_node == nullptr, "Multiple nodes with same moniker not possible.");
+      restarted_node = current;
+      current->SetSubtreeDictionaryRef(std::move(dictionary));
 
-      return true;
-    });
-
-    if (restarted_node != nullptr) {
-      std::weak_ptr<driver_manager::Node> weak_restarted_node = restarted_node;
-      std::unique_ptr<async::WaitOnce> wait = std::make_unique<async::WaitOnce>(
-          release_fence.release(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
-      async::WaitOnce* wait_ptr = wait.get();
-      zx_status_t status = wait_ptr->Begin(
-          dispatcher_,
-          [weak_restarted_node = std::move(weak_restarted_node), moved_wait = std::move(wait)](
-              async_dispatcher_t* dispatcher, async::WaitOnce* wait, zx_status_t status,
-              const zx_packet_signal_t* signal) {
-            fdf_log::info("RestartWithDictionaryAndPowerDependencies operation released.");
-            auto restarted_node = weak_restarted_node.lock();
-            if (!restarted_node) {
-              return;
-            }
-            restarted_node->SetSubtreeDictionaryRef(std::nullopt);
-            restarted_node->SetPowerDependencyOverrides(std::nullopt);
-            restarted_node->SetCpuTokenOverride(std::nullopt);
-            restarted_node->SetNodeTokenOverrides({});
-            restarted_node->RestartNode();
-          });
-
-      if (status != ZX_OK) {
-        fdf_log::error(
-            "Failed to Begin async::Wait for RestartWithDictionaryAndPowerDependencies.");
+      // Clone power dependencies for the node
+      std::vector<fuchsia_power_broker::LevelDependency> deps;
+      for (const auto& dep : power_dependencies) {
+        if (!dep.requires_token().has_value() || !dep.dependent_level().has_value() ||
+            !dep.requires_level_by_preference().has_value()) {
+          fdf_log::warn("Power dependency is invalid, skipping.");
+          continue;
+        }
+        fuchsia_power_broker::DependencyToken clone;
+        zx_status_t status = dep.requires_token()->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
+        if (status != ZX_OK) {
+          fdf_log::error("Failed to duplicate power token: {}", zx_status_get_string(status));
+          continue;
+        }
+        deps.push_back(fuchsia_power_broker::LevelDependency{{
+            .dependent_level = dep.dependent_level().value(),
+            .requires_token = std::move(clone),
+            .requires_level_by_preference = dep.requires_level_by_preference().value(),
+        }});
       }
+      current->SetPowerDependencyOverrides(std::move(deps));
+
+      if (cpu_token_override.has_value()) {
+        zx::event clone;
+        zx_status_t status = cpu_token_override->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
+        if (status == ZX_OK) {
+          current->SetCpuTokenOverride(std::move(clone));
+        } else {
+          fdf_log::error("Failed to duplicate CPU token override: {}",
+                         zx_status_get_string(status));
+        }
+      }
+
+      std::map<std::string, zx::event> token_overrides_map;
+      for (auto& override_entry : node_power_token_overrides) {
+        if (!override_entry.target_node().empty() && override_entry.token().is_valid()) {
+          token_overrides_map.emplace(override_entry.target_node(),
+                                      std::move(override_entry.token()));
+        }
+      }
+      current->SetNodeTokenOverrides(std::move(token_overrides_map));
+
+      current->RestartNode();
+      return false;
     }
+
+    return true;
   });
+
+  if (restarted_node != nullptr) {
+    std::weak_ptr<driver_manager::Node> weak_restarted_node = restarted_node;
+    std::unique_ptr<async::WaitOnce> wait = std::make_unique<async::WaitOnce>(
+        release_fence.release(), ZX_EVENTPAIR_PEER_CLOSED | ZX_EVENTPAIR_SIGNALED);
+    async::WaitOnce* wait_ptr = wait.get();
+    zx_status_t status = wait_ptr->Begin(
+        dispatcher_,
+        [weak_restarted_node = std::move(weak_restarted_node), moved_wait = std::move(wait)](
+            async_dispatcher_t* dispatcher, async::WaitOnce* wait, zx_status_t status,
+            const zx_packet_signal_t* signal) {
+          fdf_log::info("RestartWithDictionaryAndPowerDependencies operation released.");
+          auto restarted_node = weak_restarted_node.lock();
+          if (!restarted_node) {
+            return;
+          }
+          restarted_node->SetSubtreeDictionaryRef(std::nullopt);
+          restarted_node->SetPowerDependencyOverrides(std::nullopt);
+          restarted_node->SetCpuTokenOverride(std::nullopt);
+          restarted_node->SetNodeTokenOverrides({});
+          restarted_node->RestartNode();
+        });
+
+    if (status != ZX_OK) {
+      fdf_log::error("Failed to Begin async::Wait for RestartWithDictionaryAndPowerDependencies.");
+    }
+  }
 }
 
 std::unordered_set<DriverHost*> DriverRunner::DriverHostsWithDriverUrl(std::string_view url) {

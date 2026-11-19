@@ -20,7 +20,7 @@ fx_cc_library(
         "//src/power/testing/system-integration/storage:__pkg__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_cpp",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp",
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
         "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
         "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",

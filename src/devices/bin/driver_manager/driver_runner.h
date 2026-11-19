@@ -87,7 +87,7 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   // |Dynamic_linker_args| should be set if dynamic linking is available.
   DriverRunner(fidl::ClientEnd<fuchsia_component::Realm> realm,
                fidl::ClientEnd<fuchsia_component::Introspector> introspector,
-               fidl::ClientEnd<fuchsia_component_sandbox::CapabilityStore> capability_store,
+               fidl::ClientEnd<fuchsia_component_runtime::Capabilities> capabilities,
                fidl::ClientEnd<fuchsia_driver_index::DriverIndex> driver_index,
                inspect::ComponentInspector& inspect, LoaderServiceFactory loader_service_factory,
                async_dispatcher_t* dispatcher, bool enable_test_shutdown_delays,
@@ -211,15 +211,14 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   zx::result<uint32_t> RestartNodesColocatedWithDriverUrl(
       std::string_view url, fuchsia_driver_development::RestartRematchFlags rematch_flags);
 
-  void RestartWithDictionary(fidl::StringView moniker,
-                             fuchsia_component_sandbox::wire::DictionaryRef dictionary,
+  void RestartWithDictionary(fidl::StringView moniker, zx::eventpair dictionary,
                              zx::eventpair reset_eventpair);
 
   /// Restarts driver components bound to the node identified by |moniker|, providing
   /// custom power dependencies, CPU token override, and targeted child node power token overrides.
   /// Releasing |release_fence| reverts all temporary overrides and restarts the drivers again.
   void RestartWithDictionaryAndPowerDependencies(
-      std::string moniker, fuchsia_component_sandbox::DictionaryRef dictionary,
+      std::string moniker, zx::eventpair dictionary,
       std::vector<fuchsia_power_broker::LevelDependency> power_dependencies,
       std::optional<zx::event> cpu_token_override,
       std::vector<fuchsia_driver_development::NodePowerTokenOverride> node_power_token_overrides,

@@ -176,6 +176,23 @@ fuchsia_unittest_component("composite-node-spec-impl-test") {
   deps = [ ":composite_node_spec_impl_test" ]
 }
 
+cc_test_executable("dictionary_util_test") {
+  testonly = true
+  sources = [ "dictionary_util_test.cc" ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp_testing",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+    "//src/devices/bin/driver_manager:driver_runner",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/loop_fixture",
+  ]
+}
+
+fuchsia_unittest_component("dictionary-util-test") {
+  deps = [ ":dictionary_util_test" ]
+}
+
 cc_test_executable("node_removal_tracker_test") {
   testonly = true
   sources = [ "node_removal_tracker_test.cc" ]
@@ -238,6 +255,7 @@ fuchsia_test_package("driver-runner-tests") {
     ":all-drivers-element-test",
     ":bind-manager-test",
     ":composite-node-spec-impl-test",
+    ":dictionary-util-test",
     ":driver-runner-test",
     ":node-removal-tracker-test",
     ":node-shutdown-test",

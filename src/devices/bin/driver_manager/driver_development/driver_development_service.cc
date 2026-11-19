@@ -566,7 +566,7 @@ void DriverDevelopmentService::RestartWithDictionaryAndPowerDependencies(
   }
 
   driver_runner_.RestartWithDictionaryAndPowerDependencies(
-      std::string(request->moniker.get()), fidl::ToNatural(std::move(request->dictionary)),
+      std::string(request->moniker.get()), std::move(request->dictionary),
       fidl::ToNatural(request->power_dependencies).value(),
       request->cpu_token_override.is_valid()
           ? std::make_optional(std::move(request->cpu_token_override))

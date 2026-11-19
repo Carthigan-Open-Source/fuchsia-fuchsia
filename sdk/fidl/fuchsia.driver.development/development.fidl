@@ -4,7 +4,6 @@
 
 library fuchsia.driver.development;
 
-using fuchsia.component.sandbox;
 using fuchsia.driver.framework;
 using fuchsia.power.broker;
 using fuchsia.url;
@@ -170,8 +169,11 @@ open protocol Manager {
     strict RestartWithDictionary(resource struct {
         /// Moniker of the node to restart with the dictionary.
         moniker string:NODE_MONIKER_MAX;
-        /// Dictionary to give to the drivers on and under the nodes.
-        dictionary fuchsia.component.sandbox.DictionaryRef;
+        /// Dictionary to give to the drivers on and under the nodes. It must reference a
+        /// dictionary created with `fuchsia.component.runtime/Capabilities.DictionaryCreate`.
+        /// Each driver that is started receives a shallow copy of the dictionary, taken when the
+        /// driver starts.
+        dictionary zx.Handle:<EVENTPAIR, zx.RIGHTS_BASIC>;
     }) -> (resource struct {
         /// The caller should keep this handle alive while the modified drivers are needed.
         /// Releasing this will reset the operation.
@@ -196,8 +198,9 @@ open protocol Manager {
     strict RestartWithDictionaryAndPowerDependencies(resource struct {
         /// Moniker of the node to restart with the dictionary and power dependencies.
         moniker string:NODE_MONIKER_MAX;
-        /// Dictionary to give to the drivers on and under the nodes.
-        dictionary fuchsia.component.sandbox.DictionaryRef;
+        /// Dictionary to give to the drivers on and under the nodes. See
+        /// `RestartWithDictionary` for the requirements on this handle.
+        dictionary zx.Handle:<EVENTPAIR, zx.RIGHTS_BASIC>;
         /// Custom power dependencies to give to the restarted node.
         power_dependencies
                 vector<fuchsia.power.broker.LevelDependency>:fuchsia.power.broker.MAX_DEPENDENCIES_IN_ADD_ELEMENT;

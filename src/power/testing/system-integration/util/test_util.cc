@@ -766,62 +766,48 @@ zx::eventpair TestLoopBase::PrepareDriverWithPowerTokenOverrides(
                        /*use_df_elements=*/true, std::move(custom_entries), target_child_nodes);
 }
 
-fuchsia_component_sandbox::DictionaryRef TestLoopBase::CreateDictionaryForTest(
+zx::eventpair TestLoopBase::CreateDictionaryForTest(
     std::vector<CustomDictionaryEntry> custom_entries) {
-  // Start a background loop to run the sandbox connectors.
+  // Start a background loop to serve the receivers of the connectors in the dictionary.
   sandbox_connector_loop_.StartThread("sandbox-loop");
 
-  // Counter for the capability store.
-  auto cap_store = component::Connect<fuchsia_component_sandbox::CapabilityStore>();
-  uint32_t dict_id = next_cap_id_++;
-  auto capstore_result = fidl::Call(*cap_store)->DictionaryCreate({dict_id});
-  EXPECT_EQ(true, capstore_result.is_ok());
+  auto capabilities = component::Connect<fuchsia_component_runtime::Capabilities>();
+  ZX_ASSERT_MSG(capabilities.is_ok(),
+                "Failed to connect to fuchsia.component.runtime.Capabilities");
+  zx::eventpair dict, dict_peer;
+  ZX_ASSERT(zx::eventpair::create(0, &dict, &dict_peer) == ZX_OK);
+  auto create_result = fidl::Call(*capabilities)->DictionaryCreate({std::move(dict_peer)});
+  EXPECT_EQ(true, create_result.is_ok());
 
-  auto [sag_client, sag_server] = fidl::Endpoints<fuchsia_component_sandbox::Receiver>::Create();
-  uint32_t sag_id = next_cap_id_++;
-  auto connector_res = fidl::Call(*cap_store)->ConnectorCreate({sag_id, {std::move(sag_client)}});
-  EXPECT_EQ(true, connector_res.is_ok());
-
-  auto [broker_client, broker_server] =
-      fidl::Endpoints<fuchsia_component_sandbox::Receiver>::Create();
-  uint32_t broker_id = next_cap_id_++;
-  connector_res = fidl::Call(*cap_store)->ConnectorCreate({broker_id, {std::move(broker_client)}});
-  EXPECT_EQ(true, connector_res.is_ok());
-
-  auto [cpu_element_client, cpu_element_server] =
-      fidl::Endpoints<fuchsia_component_sandbox::Receiver>::Create();
-  uint32_t cpu_element_id = next_cap_id_++;
-  connector_res =
-      fidl::Call(*cap_store)->ConnectorCreate({cpu_element_id, {std::move(cpu_element_client)}});
-  EXPECT_EQ(true, connector_res.is_ok());
-
-  auto insert_res =
-      fidl::Call(*cap_store)
-          ->DictionaryInsert({dict_id, {"fuchsia.power.system.ActivityGovernor", sag_id}});
-  EXPECT_EQ(true, insert_res.is_ok());
-
-  insert_res = fidl::Call(*cap_store)
-                   ->DictionaryInsert({dict_id, {"fuchsia.power.broker.Topology", broker_id}});
-  EXPECT_EQ(true, insert_res.is_ok());
-
-  insert_res =
-      fidl::Call(*cap_store)
-          ->DictionaryInsert({dict_id, {"fuchsia.power.system.CpuElementManager", cpu_element_id}});
-  EXPECT_EQ(true, insert_res.is_ok());
-
-  for (auto& entry : custom_entries) {
-    uint32_t cap_id = next_cap_id_++;
+  auto insert_connector = [&](const std::string& name,
+                              fidl::ClientEnd<fuchsia_component_runtime::Receiver> client_end) {
+    zx::eventpair conn, conn_peer;
+    ZX_ASSERT(zx::eventpair::create(0, &conn, &conn_peer) == ZX_OK);
     auto connector_res =
-        fidl::Call(*cap_store)->ConnectorCreate({cap_id, {std::move(entry.client_end)}});
+        fidl::Call(*capabilities)->ConnectorCreate({std::move(conn_peer), std::move(client_end)});
     EXPECT_EQ(true, connector_res.is_ok());
 
-    auto insert_custom_res =
-        fidl::Call(*cap_store)->DictionaryInsert({dict_id, {entry.name, cap_id}});
-    EXPECT_EQ(true, insert_custom_res.is_ok());
-  }
+    zx::eventpair dict_dup;
+    ZX_ASSERT(dict.duplicate(ZX_RIGHT_SAME_RIGHTS, &dict_dup) == ZX_OK);
+    auto insert_res =
+        fidl::Call(*capabilities)->DictionaryInsert({std::move(dict_dup), name, std::move(conn)});
+    EXPECT_EQ(true, insert_res.is_ok());
+  };
 
-  auto dict_export = fidl::Call(*cap_store)->Export({dict_id});
-  auto dict_ref = std::move(dict_export->capability().dictionary().value());
+  auto [sag_client, sag_server] = fidl::Endpoints<fuchsia_component_runtime::Receiver>::Create();
+  insert_connector("fuchsia.power.system.ActivityGovernor", std::move(sag_client));
+
+  auto [broker_client, broker_server] =
+      fidl::Endpoints<fuchsia_component_runtime::Receiver>::Create();
+  insert_connector("fuchsia.power.broker.Topology", std::move(broker_client));
+
+  auto [cpu_element_client, cpu_element_server] =
+      fidl::Endpoints<fuchsia_component_runtime::Receiver>::Create();
+  insert_connector("fuchsia.power.system.CpuElementManager", std::move(cpu_element_client));
+
+  for (auto& entry : custom_entries) {
+    insert_connector(entry.name, std::move(entry.client_end));
+  }
 
   sag_connector_.emplace(
       async_patterns::PassDispatcher,
@@ -838,7 +824,7 @@ fuchsia_component_sandbox::DictionaryRef TestLoopBase::CreateDictionaryForTest(
       std::string(fidl::DiscoverableProtocolDefaultPath<fuchsia_power_system::CpuElementManager>),
       std::move(cpu_element_server));
 
-  return dict_ref;
+  return dict;
 }
 
 std::vector<fuchsia_driver_development::NodeInfo> TestLoopBase::GetNodeInfo(

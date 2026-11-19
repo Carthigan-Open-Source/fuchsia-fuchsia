@@ -37,7 +37,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
-        "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
         "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
         "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_rust",
         "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
@@ -79,7 +78,10 @@ rustc_test(
     crate = ":driver_manager_core",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+        "//src/lib/fuchsia",
+    ],
 )
 
 fx_unittest_package(

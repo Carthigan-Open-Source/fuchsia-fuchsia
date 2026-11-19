@@ -26,7 +26,6 @@ rustc_library(
     visibility = ["//src/devices/bin/driver_manager_rust:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-        "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
         "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_rust",
