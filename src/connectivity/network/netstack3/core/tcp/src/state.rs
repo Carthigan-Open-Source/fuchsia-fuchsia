@@ -1395,7 +1395,7 @@ impl<I: Instant, R: ReceiveBuffer> Recv<I, R> {
         match self.timer {
             Some(ReceiveTimer::DelayedAck { at }) => (at <= now).then(|| {
                 self.timer = None;
-                self.make_ack(snd_max, now)
+                RecvSegmentArgumentsProvider::Recv(self).make_ack(snd_max, now)
             }),
             None => None,
         }
@@ -1432,19 +1432,6 @@ impl<I: Instant, R: ReceiveBuffer> Recv<I, R> {
     }
 }
 
-impl<'a, I: Instant, R: ReceiveBuffer> RecvSegmentArgumentsProvider<'a, I> for &'a mut Recv<I, R> {
-    fn take_rcv_segment_args(
-        self,
-    ) -> (SeqNum, UnscaledWindowSize, SackBlocks, &'a TimestampOptionState<I>) {
-        let WindowSizeCalculation { rcv_nxt, window_size, threshold: _ } =
-            self.calculate_window_size();
-        // A segment was produced, update the receiver with last info.
-        self.last_window_update = (rcv_nxt, window_size);
-        self.ts_opt.process_tx_ack(rcv_nxt);
-        (rcv_nxt, window_size >> self.wnd_scale, self.sack_blocks(), &self.ts_opt)
-    }
-}
-
 /// Cached parameters for states that do not have a full receive state machine.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -1463,16 +1450,6 @@ impl<I: Instant> RecvParams<I> {
 
     fn timestamp_option_for_non_ack(&self, now: I) -> Option<TimestampOption> {
         self.ts_opt.make_option_for_non_ack(now).map(TxTimestampOption::into)
-    }
-}
-
-impl<'a, I: Instant> RecvSegmentArgumentsProvider<'a, I> for &'a mut RecvParams<I> {
-    fn take_rcv_segment_args(
-        self,
-    ) -> (SeqNum, UnscaledWindowSize, SackBlocks, &'a TimestampOptionState<I>) {
-        // A segment was produced, update the receiver with last info.
-        self.ts_opt.process_tx_ack(self.ack);
-        (self.ack, self.wnd >> self.wnd_scale, SackBlocks::default(), &self.ts_opt)
     }
 }
 
@@ -1531,38 +1508,6 @@ impl<'a, I: Instant, R: ReceiveBuffer> CalculatedRecvParams<'a, I, R> {
     }
 }
 
-impl<'a, I: Instant, R> RecvSegmentArgumentsProvider<'a, I> for CalculatedRecvParams<'a, I, R> {
-    fn take_rcv_segment_args(
-        self,
-    ) -> (SeqNum, UnscaledWindowSize, SackBlocks, &'a TimestampOptionState<I>) {
-        let (ack, wnd, wnd_scale, sack_blocks, ts_opt) = match self {
-            Self::Recv {
-                backing_state,
-                cached_window: WindowSizeCalculation { rcv_nxt, window_size, threshold: _ },
-            } => {
-                // A segment was produced, update the receiver with last info.
-                backing_state.last_window_update = (rcv_nxt, window_size);
-                backing_state.ts_opt.process_tx_ack(rcv_nxt);
-                (
-                    rcv_nxt,
-                    window_size,
-                    backing_state.wnd_scale,
-                    backing_state.sack_blocks(),
-                    &backing_state.ts_opt,
-                )
-            }
-            Self::RecvParams {
-                backing_state: RecvParams { ack, wnd_scale, wnd, ts_opt, last_ack_recv: _ },
-            } => {
-                // A segment was produced, update the receiver with last info.
-                ts_opt.process_tx_ack(*ack);
-                (*ack, *wnd, *wnd_scale, SackBlocks::default(), &*ts_opt)
-            }
-        };
-        (ack, wnd >> wnd_scale, sack_blocks, ts_opt)
-    }
-}
-
 impl<'a, I: Instant, R: ReceiveBuffer> CalculatedRecvParams<'a, I, R> {
     fn from_recv(recv: &'a mut Recv<I, R>) -> Self {
         let cached_window = recv.calculate_window_size();
@@ -1570,14 +1515,78 @@ impl<'a, I: Instant, R: ReceiveBuffer> CalculatedRecvParams<'a, I, R> {
     }
 }
 
-trait RecvSegmentArgumentsProvider<'a, I: Instant>: Sized {
+/// Provides the receive state needed to construct outgoing segments.
+enum RecvSegmentArgumentsProvider<'a, I, R> {
+    Recv(&'a mut Recv<I, R>),
+    RecvParams(&'a mut RecvParams<I>),
+    CalculatedRecvParams(CalculatedRecvParams<'a, I, R>),
+}
+
+impl<'a, I, R> From<&'a mut Recv<I, R>> for RecvSegmentArgumentsProvider<'a, I, R> {
+    fn from(recv: &'a mut Recv<I, R>) -> Self {
+        Self::Recv(recv)
+    }
+}
+
+impl<'a, I, R> From<CalculatedRecvParams<'a, I, R>> for RecvSegmentArgumentsProvider<'a, I, R> {
+    fn from(params: CalculatedRecvParams<'a, I, R>) -> Self {
+        Self::CalculatedRecvParams(params)
+    }
+}
+
+impl<'a, I: Instant, R: ReceiveBuffer> RecvSegmentArgumentsProvider<'a, I, R> {
     /// Returns the receive state needed to construct a segment.
     ///
-    /// The implementer assumes that the parameters *will be sent to a peer* and
+    /// The provider assumes that the parameters *will be sent to a peer* and
     /// may cache the yielded values as the last sent receiver information.
     fn take_rcv_segment_args(
         self,
-    ) -> (SeqNum, UnscaledWindowSize, SackBlocks, &'a TimestampOptionState<I>);
+    ) -> (SeqNum, UnscaledWindowSize, SackBlocks, &'a TimestampOptionState<I>) {
+        match self {
+            Self::Recv(recv) => {
+                let WindowSizeCalculation { rcv_nxt, window_size, threshold: _ } =
+                    recv.calculate_window_size();
+                // A segment was produced, update the receiver with last info.
+                recv.last_window_update = (rcv_nxt, window_size);
+                recv.ts_opt.process_tx_ack(rcv_nxt);
+                (rcv_nxt, window_size >> recv.wnd_scale, recv.sack_blocks(), &recv.ts_opt)
+            }
+            Self::RecvParams(params) => {
+                // A segment was produced, update the receiver with last info.
+                params.ts_opt.process_tx_ack(params.ack);
+                (params.ack, params.wnd >> params.wnd_scale, SackBlocks::default(), &params.ts_opt)
+            }
+            Self::CalculatedRecvParams(calculated) => {
+                let (ack, wnd, wnd_scale, sack_blocks, ts_opt) = match calculated {
+                    CalculatedRecvParams::Recv {
+                        backing_state,
+                        cached_window: WindowSizeCalculation { rcv_nxt, window_size, threshold: _ },
+                    } => {
+                        // A segment was produced, update the receiver with last
+                        // info.
+                        backing_state.last_window_update = (rcv_nxt, window_size);
+                        backing_state.ts_opt.process_tx_ack(rcv_nxt);
+                        (
+                            rcv_nxt,
+                            window_size,
+                            backing_state.wnd_scale,
+                            backing_state.sack_blocks(),
+                            &backing_state.ts_opt,
+                        )
+                    }
+                    CalculatedRecvParams::RecvParams {
+                        backing_state: RecvParams { ack, wnd_scale, wnd, ts_opt, last_ack_recv: _ },
+                    } => {
+                        // A segment was produced, update the receiver with last
+                        // info.
+                        ts_opt.process_tx_ack(*ack);
+                        (*ack, *wnd, *wnd_scale, SackBlocks::default(), &*ts_opt)
+                    }
+                };
+                (ack, wnd >> wnd_scale, sack_blocks, ts_opt)
+            }
+        }
+    }
 
     /// Consumes this provider and calls `f` with the arguments that should be
     /// put in the segment to be returned by `f`.
@@ -1645,11 +1654,11 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
     /// Polls for new segments with enabled options.
     ///
     /// See [`SendInner::poll_send`].
-    fn poll_send<'a>(
+    fn poll_send<'a, R: ReceiveBuffer>(
         &mut self,
         id: &impl StateMachineDebugId,
         counters: &TcpCountersRefs<'_>,
-        rcv: impl RecvSegmentArgumentsProvider<'a, I>,
+        rcv: RecvSegmentArgumentsProvider<'a, I, R>,
         now: I,
         socket_options: &SocketOptions,
         gso: Gso,
@@ -1661,7 +1670,7 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
     /// Processes an incoming ACK.
     ///
     /// See [`SendInner::process_ack`].
-    fn process_ack<'a, R: RecvSegmentArgumentsProvider<'a, I>>(
+    fn process_ack<'a, R: ReceiveBuffer>(
         &mut self,
         id: &impl StateMachineDebugId,
         counters: &TcpCountersRefs<'_>,
@@ -1671,7 +1680,7 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
         seg_sack_blocks: &SackBlocks,
         rx_ts_opt: Option<RxTimestampOption>,
         pure_ack: bool,
-        rcv: R,
+        rcv: RecvSegmentArgumentsProvider<'a, I, R>,
         now: I,
         socket_options: &SocketOptions,
     ) -> (Option<Segment<()>>, DataAcked) {
@@ -1723,12 +1732,12 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
     /// segments worth of payload (up to [`TCP_GSO_MAX_PAYLOAD`]), in which
     /// case [`TxSegment::gso_size`] is set and the IP layer must segment it on
     /// egress.
-    fn poll_send<'a>(
+    fn poll_send<'a, R: ReceiveBuffer>(
         &mut self,
         fin_queued: bool,
         id: &impl StateMachineDebugId,
         counters: &TcpCountersRefs<'_>,
-        rcv: impl RecvSegmentArgumentsProvider<'a, I>,
+        rcv: RecvSegmentArgumentsProvider<'a, I, R>,
         now: I,
         SocketOptions {
             keep_alive,
@@ -2047,7 +2056,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
 
     /// Processes an incoming ACK and returns a segment if one needs to be sent,
     /// along with whether at least one byte of data was ACKed.
-    fn process_ack<'a, R: RecvSegmentArgumentsProvider<'a, I>>(
+    fn process_ack<'a, R: ReceiveBuffer>(
         &mut self,
         fin_queued: bool,
         id: &impl StateMachineDebugId,
@@ -2058,7 +2067,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
         seg_sack_blocks: &SackBlocks,
         rx_ts_opt: Option<RxTimestampOption>,
         pure_ack: bool,
-        rcv: R,
+        rcv: RecvSegmentArgumentsProvider<'a, I, R>,
         now: I,
         SocketOptions {
             keep_alive,
@@ -2981,7 +2990,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                         rcv: rcv.map(|s| s.with_buffer(rcv_buffer)),
                                     };
                                     let ack = Some(
-                                        established.rcv.make_ack(established.snd.max, now)
+                                        RecvSegmentArgumentsProvider::Recv(established.rcv.get_mut())
+                                            .make_ack(established.snd.max, now)
                                     );
                                     (State::Established(established), ack)
                                 })
@@ -3117,7 +3127,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         // Enter quickacks when we receive a segment out of
                         // the window.
                         rcv.reset_quickacks();
-                        Some(rcv.make_ack(snd_max, now))
+                        Some(RecvSegmentArgumentsProvider::from(rcv).make_ack(snd_max, now))
                     };
 
                     return (segment, NewlyClosed::No);
@@ -3315,7 +3325,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             seg_options.sack_blocks(),
                             seg_options.timestamp().map(RxTimestampOption::from),
                             pure_ack,
-                            rcv.get_mut(),
+                            rcv.get_mut().into(),
                             now,
                             options,
                         );
@@ -3334,7 +3344,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             seg_options.sack_blocks(),
                             seg_options.timestamp().map(RxTimestampOption::from),
                             pure_ack,
-                            closed_rcv,
+                            RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                             now,
                             options,
                         );
@@ -3355,7 +3365,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             seg_options.sack_blocks(),
                             seg_options.timestamp().map(RxTimestampOption::from),
                             pure_ack,
-                            closed_rcv,
+                            RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                             now,
                             options,
                         );
@@ -3384,7 +3394,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             seg_options.sack_blocks(),
                             seg_options.timestamp().map(RxTimestampOption::from),
                             pure_ack,
-                            rcv.get_mut(),
+                            rcv.get_mut().into(),
                             now,
                             options,
                         );
@@ -3432,7 +3442,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                 seg_options.sack_blocks(),
                                 seg_options.timestamp().map(RxTimestampOption::from),
                                 pure_ack,
-                                closed_rcv,
+                                RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                                 now,
                                 options,
                             )
@@ -3573,7 +3583,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                 let segment =
                     (!matches!(rcv.timer, Some(ReceiveTimer::DelayedAck { .. }))).then(|| {
                         rcv.remaining_quickacks = rcv.remaining_quickacks.saturating_sub(1);
-                        rcv.make_ack(snd_max, now)
+                        RecvSegmentArgumentsProvider::Recv(rcv).make_ack(snd_max, now)
                     });
                 (segment, rcv.nxt())
             };
@@ -3618,7 +3628,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         // Per RFC 793 (https://tools.ietf.org/html/rfc793#page-75):
                         //   Enter the CLOSE-WAIT state.
                         let mut params = rcv.handle_fin();
-                        let segment = params.make_ack(snd_max, now);
+                        let segment = RecvSegmentArgumentsProvider::<I, R>::RecvParams(&mut params)
+                            .make_ack(snd_max, now);
                         let closewait =
                             CloseWait { snd: snd.to_ref().to_takeable(), closed_rcv: params };
                         assert_eq!(
@@ -3639,7 +3650,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     }
                     State::FinWait1(FinWait1 { snd, rcv }) => {
                         let mut params = rcv.handle_fin();
-                        let segment = params.make_ack(snd_max, now);
+                        let segment = RecvSegmentArgumentsProvider::<I, R>::RecvParams(&mut params)
+                            .make_ack(snd_max, now);
                         let closing = Closing { snd: snd.to_ref().take(), closed_rcv: params };
                         assert_eq!(
                             self.transition_to_state(counters, State::Closing(closing)),
@@ -3649,7 +3661,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     }
                     State::FinWait2(FinWait2 { last_seq, rcv, timeout_at: _, snd_info }) => {
                         let mut params = rcv.handle_fin();
-                        let segment = params.make_ack(snd_max, now);
+                        let segment = RecvSegmentArgumentsProvider::<I, R>::RecvParams(&mut params)
+                            .make_ack(snd_max, now);
                         let timewait = TimeWait {
                             last_seq: *last_seq,
                             expiry: new_time_wait_expiry(now),
@@ -3668,7 +3681,10 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         //     Remain in the TIME-WAIT state.  Restart the 2 MSL time-wait
                         //     timeout.
                         *expiry = new_time_wait_expiry(now);
-                        Some(closed_rcv.make_ack(*last_seq, now))
+                        Some(
+                            RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv)
+                                .make_ack(*last_seq, now),
+                        )
                     }
                 }
             } else {
@@ -3751,7 +3767,16 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             let seg = rcv
                 .poll_send(snd.max, now)
                 .map(|seg| TxSegment::without_gso(seg.into_empty()))
-                .or_else(|| snd.poll_send(id, counters, &mut *rcv, now, socket_options, gso));
+                .or_else(|| {
+                    snd.poll_send(
+                        id,
+                        counters,
+                        RecvSegmentArgumentsProvider::Recv(&mut *rcv),
+                        now,
+                        socket_options,
+                        gso,
+                    )
+                });
             // We must have piggybacked an ACK so we can cancel the timer now.
             if seg.is_some() && matches!(rcv.timer, Some(ReceiveTimer::DelayedAck { .. })) {
                 rcv.timer = None;
@@ -3821,13 +3846,23 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             State::Established(Established { snd, rcv }) => {
                 poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options, gso)
             }
-            State::CloseWait(CloseWait { snd, closed_rcv }) => {
-                snd.poll_send(id, counters, closed_rcv, now, socket_options, gso)
-            }
+            State::CloseWait(CloseWait { snd, closed_rcv }) => snd.poll_send(
+                id,
+                counters,
+                RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
+                now,
+                socket_options,
+                gso,
+            ),
             State::LastAck(LastAck { snd, closed_rcv })
-            | State::Closing(Closing { snd, closed_rcv }) => {
-                snd.poll_send(id, counters, closed_rcv, now, socket_options, gso)
-            }
+            | State::Closing(Closing { snd, closed_rcv }) => snd.poll_send(
+                id,
+                counters,
+                RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
+                now,
+                socket_options,
+                gso,
+            ),
             State::FinWait1(FinWait1 { snd, rcv }) => {
                 poll_rcv_then_snd(id, counters, snd, rcv, now, socket_options, gso)
             }
@@ -7463,13 +7498,13 @@ mod test {
                 .poll_send(
                     &FakeStateMachineDebugId::default(),
                     &counters.refs(),
-                    &mut RecvParams {
+                    RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                         ack: TEST_ISS,
                         wnd: WindowSize::DEFAULT,
                         wnd_scale: WindowScale::ZERO,
                         ts_opt: default_ts_opt_state(TEST_IRS + 1),
                         last_ack_recv: None,
-                    },
+                    }),
                     FakeInstant::default(),
                     &SocketOptions::default_for_state_tests(),
                     Gso::Disabled,
@@ -7536,7 +7571,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut rcv,
+                RecvSegmentArgumentsProvider::Recv(&mut rcv),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -7568,7 +7603,7 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -7609,7 +7644,7 @@ mod test {
                 fin_queued,
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -7750,7 +7785,7 @@ mod test {
                 .poll_send(
                     &FakeStateMachineDebugId::default(),
                     &counters.refs(),
-                    &mut recv_params,
+                    RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                     FakeInstant::default(),
                     &socket_options,
                     Gso::Enabled,
@@ -7785,7 +7820,9 @@ mod test {
                         snd.poll_send(
                             &FakeStateMachineDebugId::default(),
                             &counters.refs(),
-                            &mut recv_params,
+                            RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(
+                                &mut recv_params
+                            ),
                             FakeInstant::default(),
                             &socket_options,
                             Gso::Enabled,
@@ -7824,7 +7861,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7847,7 +7884,7 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7864,7 +7901,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7885,7 +7922,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7915,7 +7952,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7953,7 +7990,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -7984,7 +8021,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &fin_counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -8028,7 +8065,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -8083,7 +8120,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut rcv,
+                RecvSegmentArgumentsProvider::Recv(&mut rcv),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -8136,7 +8173,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut rcv,
+                RecvSegmentArgumentsProvider::Recv(&mut rcv),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -8178,7 +8215,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut rcv,
+                RecvSegmentArgumentsProvider::Recv(&mut rcv),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -8212,7 +8249,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut rcv,
+                RecvSegmentArgumentsProvider::Recv(&mut rcv),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Enabled,
@@ -9232,13 +9269,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 FakeInstant::default(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9396,13 +9433,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9427,13 +9464,13 @@ mod test {
                 &SackBlocks::EMPTY,
                 None,
                 true,
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd_scale: WindowScale::default(),
                     wnd: WindowSize::DEFAULT,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default(),
             ),
@@ -9446,13 +9483,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9477,13 +9514,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9511,13 +9548,13 @@ mod test {
                     &SackBlocks::EMPTY,
                     None,
                     true,
-                    &mut RecvParams {
+                    RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                         ack: TEST_IRS + 1,
                         wnd_scale: WindowScale::default(),
                         wnd: WindowSize::DEFAULT,
                         ts_opt: default_ts_opt_state(TEST_IRS + 1),
                         last_ack_recv: None,
-                    },
+                    }),
                     clock.now(),
                     &SocketOptions::default(),
                 ),
@@ -9535,13 +9572,13 @@ mod test {
                     &SackBlocks::EMPTY,
                     None,
                     true,
-                    &mut RecvParams {
+                    RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                         ack: TEST_IRS + 1,
                         wnd_scale: WindowScale::default(),
                         wnd: WindowSize::DEFAULT,
                         ts_opt: default_ts_opt_state(TEST_IRS + 1),
                         last_ack_recv: None,
-                    },
+                    }),
                     clock.now(),
                     &SocketOptions::default(),
                 ),
@@ -9560,13 +9597,13 @@ mod test {
                     &SackBlocks::EMPTY,
                     None,
                     true,
-                    &mut RecvParams {
+                    RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                         ack: TEST_IRS + 1,
                         wnd_scale: WindowScale::default(),
                         wnd: WindowSize::DEFAULT,
                         ts_opt: default_ts_opt_state(TEST_IRS + 1),
                         last_ack_recv: None,
-                    },
+                    }),
                     clock.now(),
                     &SocketOptions::default(),
                 ),
@@ -9579,13 +9616,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9606,13 +9643,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9651,13 +9688,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -9693,13 +9730,13 @@ mod test {
                 &SackBlocks::EMPTY,
                 None,
                 true,
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd_scale: WindowScale::default(),
                     wnd: WindowSize::DEFAULT,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default(),
             ),
@@ -9712,13 +9749,13 @@ mod test {
             snd.poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut RecvParams {
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut RecvParams {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::ZERO,
                     ts_opt: default_ts_opt_state(TEST_IRS + 1),
                     last_ack_recv: None,
-                },
+                }),
                 clock.now(),
                 &SocketOptions::default_for_state_tests(),
                 Gso::Disabled,
@@ -11075,7 +11112,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &socket_options,
                 Gso::Enabled,
@@ -11101,7 +11138,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &socket_options,
                 Gso::Enabled,
@@ -11126,7 +11163,7 @@ mod test {
             .poll_send(
                 &FakeStateMachineDebugId::default(),
                 &counters.refs(),
-                &mut recv_params,
+                RecvSegmentArgumentsProvider::<_, NullBuffer>::RecvParams(&mut recv_params),
                 FakeInstant::default(),
                 &socket_options,
                 Gso::Enabled,
