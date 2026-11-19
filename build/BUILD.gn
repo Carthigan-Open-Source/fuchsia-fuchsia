@@ -601,7 +601,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//third_party/android/platform/external/avb:*",
     "//third_party/lz4:*",
     "//zircon/kernel/arch/x86/phys:*",
-    "//zircon/kernel/dev/coresight:*",
     "//zircon/kernel/lib/acpi_lite:*",
     "//zircon/kernel/lib/arch:*",
     "//zircon/kernel/lib/arch/arm64:*",
