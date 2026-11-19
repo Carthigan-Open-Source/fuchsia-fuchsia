@@ -16,7 +16,7 @@ use errors::ffx_bail;
 use ffx_config::EnvironmentContext;
 use ffx_emulator_common::config::EMU_START_TIMEOUT;
 use ffx_emulator_common::tuntap::{TAP_INTERFACE_NAME, tap_ready};
-use ffx_emulator_common::{config, dump_log_to_out, host_is_mac, process};
+use ffx_emulator_common::{config, host_is_mac, process};
 use ffx_emulator_config::{EmulatorEngine, EngineConsoleType, ShowDetail};
 use ffx_target::{KnockError, TargetInfoQuery};
 use fho::{FfxContext, Result, bug, return_bug, return_user_error, user_error};
@@ -270,6 +270,18 @@ fn qcow2_image_path(raw_path: &Path) -> PathBuf {
 }
 
 const KNOCK_TARGET_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Appended to an `emu start` error message when connecting to the emulator failed because the
+/// SSH banner exchange timed out.
+const SSH_BANNER_TIMEOUT_HINT: &str = "\nThere was a timeout during the SSH banner exchange: the \
+    client was unable to establish a connection to the SSH server within the timeout period. \
+    Check the target logs, or restart the emulator by running \
+    `ffx emu stop --all && ffx emu start`.";
+
+/// Returns whether a knock error was caused by a timeout during the SSH banner exchange.
+fn is_ssh_banner_timeout(e: &impl std::fmt::Debug) -> bool {
+    format!("{e:?}").contains("timed out during banner exchange")
+}
 
 pub(crate) mod comms;
 pub(crate) mod crosvm;
@@ -936,16 +948,13 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                             );
                         }
                         KnockError::Critical(e) => {
-                            eprintln!("Failed to connect to emulator: {e:?}");
-                            if format!("{e:?}").contains("timed out during banner exchange") {
-                                eprintln!(
-                                    "There was a timeout during SSH banner exchange,\n client was \
-                                    unable to establish a connection to the SSH server\n within the timeout \
-                                    period. Please check target logs or restart the emulator\n \
-                                    by running `ffx emu stop --all && ffx emu start`."
-                                );
+                            // End the line of progress dots before the error is printed.
+                            eprintln!();
+                            let mut message = format!("Failed to connect to emulator: {e:?}");
+                            if is_ssh_banner_timeout(&e) {
+                                message.push_str(SSH_BANNER_TIMEOUT_HINT);
                             }
-                            return Ok(1);
+                            return_user_error!("{message}");
                         }
                     }
                 }
@@ -953,17 +962,16 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                 // Perform a check to make sure the process is still alive, otherwise report
                 // failure to launch.
                 if !self.is_running().await {
-                    let log_contents = match fs::read_to_string(&self.emu_config().host.log) {
-                        Ok(s) => s,
-                        Err(e) => format!("could not read log: {e}"),
-                    };
-                    let message = format!("Emulator process failed to launch.\n{log_contents}");
+                    let message = format!(
+                        "Emulator process failed to launch.\n{}",
+                        self.read_log_for_error()
+                    );
                     log::error!("{message}");
-                    eprintln!("\n{message}");
                     self.set_engine_state(EngineState::Staged);
                     self.save_to_disk().await?;
 
-                    return Ok(1);
+                    eprintln!();
+                    return_user_error!("{message}");
                 }
 
                 // Output a little status indicator to show we haven't gotten stuck.
@@ -977,74 +985,64 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
             }
 
             // If we're here, it means the emulator did not start within the timeout.
-
-            eprintln!();
-            eprintln!(
-                "After {} seconds, the emulator has not responded to network queries.",
-                self.emu_config().runtime.startup_timeout.as_secs()
+            log::warn!("Emulator did not respond to a health check before timing out.");
+            let mut message = format!(
+                "After {startup_timeout} seconds, the emulator has not responded to network \
+                queries.\nHere are the following errors encountered while connecting:"
             );
-            eprintln!("Here are the following errors encountered while connecting:");
             for (i, e) in connection_errors.iter().enumerate() {
-                eprintln!("\t{}: {e:?}", i + 1);
+                message.push_str(&format!("\n\t{}: {e:?}", i + 1));
             }
-            if connection_errors
-                .iter()
-                .any(|e| format!("{e:?}").contains("timed out during banner exchange"))
-            {
-                eprintln!(
-                    "There was a timeout during SSH banner exchange,\n client was \
-                    unable to establish a connection to the SSH server\n within the timeout \
-                    period. Please check target logs or restart the emulator\n \
-                    by running `ffx emu stop --all && ffx emu start`."
-                );
+            if connection_errors.iter().any(is_ssh_banner_timeout) {
+                message.push_str(SSH_BANNER_TIMEOUT_HINT);
             }
             if self.is_running().await {
-                eprintln!("The emulator process is still running (pid {}).", self.get_pid());
-                eprintln!(
-                    "The emulator is configured to {} network access.",
-                    match self.emu_config().host.networking {
-                        NetworkingMode::Tap => "use tun/tap-based",
-                        NetworkingMode::User => "use user-mode/port-mapped",
-                        NetworkingMode::None => "disable all",
-                        NetworkingMode::Auto => return_bug!(
-                            "Auto Networking mode should not be possible after staging \
-                            is complete. Configuration is corrupt; bailing out."
-                        ),
-                    }
-                );
-                eprintln!(
-                    "Hardware acceleration is {}.",
-                    if self.emu_config().host.acceleration == AccelerationMode::Hyper {
-                        "enabled"
-                    } else {
-                        "disabled, which significantly slows down the emulator"
-                    }
-                );
-                eprintln!(
-                    "You can execute `ffx target list` to keep monitoring the device, \
-                    or `ffx emu stop` to terminate it."
-                );
-                eprintln!(
-                    "You can also change the timeout if you keep encountering this \
-                    message by executing `ffx config set {} <seconds>`.",
-                    EMU_START_TIMEOUT
-                );
-            } else {
-                eprintln!();
-                eprintln!(
-                    "Emulator process failed to launch, but we don't know the cause. \
-                    Printing the contents of the emulator log...\n"
-                );
-                match dump_log_to_out(&self.emu_config().host.log, &mut std::io::stderr()) {
-                    Ok(_) => (),
-                    Err(e) => eprintln!("Couldn't print the log: {:?}", e),
+                let networking = match self.emu_config().host.networking {
+                    NetworkingMode::Tap => "use tun/tap-based",
+                    NetworkingMode::User => "use user-mode/port-mapped",
+                    NetworkingMode::None => "disable all",
+                    NetworkingMode::Auto => return_bug!(
+                        "Auto Networking mode should not be possible after staging \
+                        is complete. Configuration is corrupt; bailing out."
+                    ),
                 };
+                let acceleration = if self.emu_config().host.acceleration == AccelerationMode::Hyper
+                {
+                    "enabled"
+                } else {
+                    "disabled, which significantly slows down the emulator"
+                };
+                message.push_str(&format!(
+                    "\nThe emulator process is still running (pid {}).\
+                    \nThe emulator is configured to {networking} network access.\
+                    \nHardware acceleration is {acceleration}.\
+                    \nYou can execute `ffx target list` to keep monitoring the device, \
+                    or `ffx emu stop` to terminate it.\
+                    \nYou can also change the timeout if you keep encountering this \
+                    message by executing `ffx config set {EMU_START_TIMEOUT} <seconds>`.",
+                    self.get_pid(),
+                ));
+            } else {
+                message.push_str(&format!(
+                    "\nEmulator process failed to launch, but we don't know the cause. \
+                    The contents of the emulator log are:\n{}",
+                    self.read_log_for_error()
+                ));
             }
 
-            log::warn!("Emulator did not respond to a health check before timing out.");
-            return Ok(1);
+            eprintln!();
+            return_user_error!("{message}");
         }
         Ok(0)
+    }
+
+    /// Reads the emulator's log, to be included in an error message. The log can contain guest
+    /// output that isn't valid UTF-8, so it's converted lossily rather than discarded.
+    fn read_log_for_error(&self) -> String {
+        match fs::read(&self.emu_config().host.log) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => format!("Couldn't read the emulator log: {e}"),
+        }
     }
 
     fn show(&self, details: Vec<ShowDetail>) -> Vec<ShowDetail> {
@@ -1117,7 +1115,6 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         // Now that the threads are reading and writing, we wait for one to send back an error.
         let error = rx.recv().map_err(|e| bug!("recv error: {e}"));
         log::debug!("{error:?}");
-        eprintln!("{error:?}");
         stream.shutdown(Shutdown::Both).map_err(|e| bug!("Error shutting down stream: {e}"))?;
         Ok(())
     }
