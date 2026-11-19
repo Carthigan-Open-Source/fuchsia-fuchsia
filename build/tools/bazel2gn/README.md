@@ -520,8 +520,11 @@ so `bazel2gn` translates test rules too:
     a `-gn` suffix, because CTF releases and the tests that subpackage a CTF
     package identify it by name; only the GN copy is published or released
     until the CTF release is built with Bazel. `package_name` defaults to
-    `name`, `components` maps to `deps`, and `subpackages`,
-    `test_component_names`, and `visibility` are passed through. Any other attribute (such as
+    `name`, `components` and `test_components` map to `deps`, and
+    `subpackages`, `test_component_names`, and `visibility` are passed
+    through. Same-package test components listed in `test_components` are
+    converted like those of an `fx_package()` with `test_components` (see
+    below), except that no `test_type` is added from an `fx_test()`. Any other attribute (such as
     `resources`) is an error.
 *   `fx_component_manifest_with_expectations()` and `fx_expectations()` map to
     `fuchsia_component_manifest_with_expectations()` and

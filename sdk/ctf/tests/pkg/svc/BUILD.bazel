@@ -42,13 +42,9 @@ fx_unittest_component(
     component_name = "svc-tests",
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn does not support test_components
-# on ctf_fx_package; keep the GN copy above the sentinel.
-# @bazel2gn:skip
 ctf_fx_package(
     name = "svc-tests",
     testonly = True,
-    test_component_names = ["svc-tests"],
     test_components = [":svc-tests-component"],
 )
 

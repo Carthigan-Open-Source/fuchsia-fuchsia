@@ -2,24 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//sdk/ctf/build/ctf.gni")
-
-# TODO(https://fxbug.dev/570694755): bazel2gn only converts
-# fx_unittest_component when listed in fx_package.test_components, and does not
-# support test_components on ctf_fx_package.
-fuchsia_unittest_component("svc-tests-component") {
-  component_name = "svc-tests"
-  deps = [ ":svc-unittests" ]
-}
-
-# TODO(https://fxbug.dev/570694755): bazel2gn does not support test_components
-# on ctf_fx_package; remove once synced from BUILD.bazel.
-ctf_fuchsia_package("svc-tests") {
-  package_name = "svc-tests"
-  testonly = true
-  deps = [ ":svc-tests-component" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -67,6 +49,17 @@ cc_test_executable("svc-unittests") {
   ]
   testonly = true
   emit_tool_path = false
+}
+
+fuchsia_unittest_component("svc-tests-component") {
+  deps = [ ":svc-unittests" ]
+  component_name = "svc-tests"
+}
+
+ctf_fuchsia_package("svc-tests") {
+  testonly = true
+  package_name = "svc-tests"
+  deps = [ ":svc-tests-component" ]
 }
 
 fuchsia_component_manifest("svc-tests-root_manifest") {

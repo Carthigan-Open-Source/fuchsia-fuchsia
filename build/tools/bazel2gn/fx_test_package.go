@@ -61,9 +61,10 @@ const gnEnvironmentLabelPrefix = "//build/testing/environments:"
 //     un-skipped `fx_test()` in the same file whose `package` refers to it.
 //  2. Every un-skipped `fx_test_component()`,
 //     `fx_test_component_with_expectations()`, or `fx_unittest_component()`
-//     listed in the `test_components` of such an `fx_package()` is marked to be
-//     converted to its GN counterpart. Any other test component in the same
-//     file listed in `test_components` is an error.
+//     listed in the `test_components` of such an `fx_package()`, or of an
+//     un-skipped `ctf_fx_package()`, is marked to be converted to its GN
+//     counterpart. Any other test component in the same file listed in
+//     `test_components` is an error.
 //
 // This must run before `resolveComponentTargets()`, which handles the
 // manifests and `fx_packaged_binary()` deps of the marked components.
@@ -96,12 +97,19 @@ func resolveTestPackages(f *syntax.File) error {
 	// `test_type` of the package's `fx_test()`, if any.
 	testComponents := map[string]string{}
 	testComponentPackages := map[string]syntax.Stmt{}
+	// The rule (`fx_package` or `ctf_fx_package`) of each entry in
+	// `testComponentPackages`, for error messages.
+	testComponentPackageRules := map[string]string{}
+	// Test components listed only by `ctf_fx_package()`s so far. Those have
+	// no `fx_test()`, so they don't constrain the `test_type`.
+	ctfOnlyTestComponents := map[string]bool{}
 	for _, stmt := range f.Stmts {
 		call, ok := callOfStmt(stmt)
 		if !ok {
 			continue
 		}
-		if fn, ok := call.Fn.(*syntax.Ident); !ok || fn.Name != "fx_package" {
+		fn, ok := call.Fn.(*syntax.Ident)
+		if !ok || (fn.Name != "fx_package" && fn.Name != ctfFxPackageRule) {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -116,6 +124,22 @@ func resolveTestPackages(f *syntax.File) error {
 			return stmtError(stmt, err)
 		}
 		if len(components) == 0 {
+			continue
+		}
+		if fn.Name == ctfFxPackageRule {
+			// `ctfFxPackageToGN()` converts the package itself.
+			for _, c := range components {
+				cName, ok := strings.CutPrefix(c, ":")
+				if !ok {
+					continue
+				}
+				if _, ok := testComponents[cName]; !ok {
+					testComponents[cName] = ""
+					testComponentPackages[cName] = stmt
+					testComponentPackageRules[cName] = ctfFxPackageRule
+					ctfOnlyTestComponents[cName] = true
+				}
+			}
 			continue
 		}
 		name, _ := callStringAttr(call, "name")
@@ -145,11 +169,13 @@ func resolveTestPackages(f *syntax.File) error {
 				continue
 			}
 			cName := strings.TrimPrefix(c, ":")
-			if prev, ok := testComponents[cName]; ok && prev != testType {
+			if prev, ok := testComponents[cName]; ok && prev != testType && !ctfOnlyTestComponents[cName] {
 				return stmtError(stmt, fmt.Errorf("test component %q is in fx_packages whose fx_tests have different test_type (%q and %q), but its GN copy can only have one; use # @bazel2gn:skip and write the GN copy by hand", c, prev, testType))
 			}
 			testComponents[cName] = testType
 			testComponentPackages[cName] = stmt
+			testComponentPackageRules[cName] = "fx_package"
+			delete(ctfOnlyTestComponents, cName)
 		}
 	}
 
@@ -210,7 +236,7 @@ func resolveTestPackages(f *syntax.File) error {
 	for name := range testComponents {
 		if !resolved[name] {
 			pkgStmt := testComponentPackages[name]
-			return stmtError(pkgStmt, fmt.Errorf("test component \":%s\" isn't an un-skipped fx_test_component, fx_test_component_with_expectations, or fx_unittest_component in the same BUILD.bazel, so bazel2gn can't convert it to GN; use # @bazel2gn:skip on the fx_package and write the GN copy by hand", name))
+			return stmtError(pkgStmt, fmt.Errorf("test component \":%s\" isn't an un-skipped fx_test_component, fx_test_component_with_expectations, or fx_unittest_component in the same BUILD.bazel, so bazel2gn can't convert it to GN; use # @bazel2gn:skip on the %s and write the GN copy by hand", name, testComponentPackageRules[name]))
 		}
 	}
 	return nil

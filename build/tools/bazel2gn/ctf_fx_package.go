@@ -31,7 +31,7 @@ const ctfFxPackageRule = "ctf_fx_package"
 // hand-written GN copy.
 func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
-	var components, subpackages, testComponentNames, visArg *syntax.BinaryExpr
+	var components, testComponents, subpackages, testComponentNames, visArg *syntax.BinaryExpr
 
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
@@ -63,6 +63,8 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			}
 		case "components":
 			components = binaryExpr
+		case "test_components":
+			testComponents = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
 		case "test_component_names":
@@ -90,13 +92,17 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		"testonly = true",
 		fmt.Sprintf("package_name = %s", strconv.Quote(packageName)),
 	}
+	hasDeps := false
 	for _, attr := range []struct {
 		gnName       string
 		arg          *syntax.BinaryExpr
 		transformers []transformer
 	}{
-		// GN `ctf_fuchsia_package()` takes components in `deps`.
+		// GN `ctf_fuchsia_package()` takes components and test components in
+		// `deps`. The test components are converted to GN by
+		// `resolveTestPackages()`.
 		{"deps", components, []transformer{bazelDepToGN}},
+		{"deps", testComponents, []transformer{bazelDepToGN}},
 		{"subpackages", subpackages, []transformer{bazelDepToGN}},
 		{"test_component_names", testComponentNames, nil},
 	} {
@@ -110,7 +116,14 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		if len(lines) == 0 {
 			return nil, errors.New("unexpected empty GN expression")
 		}
-		lines[0] = attr.gnName + " = " + lines[0]
+		op := " = "
+		if attr.gnName == "deps" {
+			if hasDeps {
+				op = " += "
+			}
+			hasDeps = true
+		}
+		lines[0] = attr.gnName + op + lines[0]
 		body = append(body, lines...)
 	}
 
