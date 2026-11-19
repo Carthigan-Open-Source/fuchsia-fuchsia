@@ -25,6 +25,7 @@ test_suite(
         "//src/power/shutdown-shim/tests",
         "//src/power/testing/fake-activity-governor:tests",
         "//src/power/testing/thermal-test-control:tests",
+        "//src/power/testing/topology-test-daemon/tests",
         "//src/power/tools/cli:tests",
     ],
 )
