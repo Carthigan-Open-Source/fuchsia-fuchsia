@@ -18,12 +18,12 @@ define values, and generate a client library.
 
 ## Update build rules
 
-To prevent cyclic dependencies when generating client libraries, define a
-`fuchsia_component_manifest` rule that compiles the component manifest. Pass this compiled manifest
-GN label into the `fuchsia_component` rule.
+To prevent cyclic dependencies when generating client libraries, define a rule that compiles the
+component manifest (`fx_component_manifest` in Bazel or `fuchsia_component_manifest` in GN). Pass
+the label of this compiled manifest to the component rule (`fx_component` or `fuchsia_component`).
 
-```gn
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.gn" region_tag="component" adjust_indentation="auto" %}
+```bazel
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.bazel" region_tag="component" adjust_indentation="auto" %}
 ```
 
 ## Declare configuration schema
@@ -76,12 +76,12 @@ for [Assembling Structured Configuration][sa-sc-docs].
 
 ## Package the component {#define-package-configuration-values-using-gn}
 
-To package the component, add the `fuchsia_component` rule as a dependency of a `fuchsia_package`:
+To package the component, add it to an `fx_package` (Bazel) or `fuchsia_package` (GN) rule:
 
 * {C++}
 
-  ```gn
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.gn" region_tag="package" adjust_indentation="auto" %}
+  ```bazel
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.bazel" region_tag="package" adjust_indentation="auto" %}
   ```
 
 * {Rust}
@@ -116,13 +116,13 @@ Components with unresolved or invalid required configuration capabilities will f
 ## Reading the configuration
 
 Components read their resolved configuration values with a generated library. Generate a library
-using the following build templates:
+using the following build rules:
 
 * {C++}
 
-  ```gn
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.gn" region_tag="binary" adjust_indentation="auto" %}
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.gn" region_tag="library" adjust_indentation="auto" %}
+  ```bazel
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.bazel" region_tag="binary" adjust_indentation="auto" %}
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/cpp/BUILD.bazel" region_tag="library" adjust_indentation="auto" %}
   ```
 
 * {Rust}
