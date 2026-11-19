@@ -244,6 +244,13 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/media/lib/test/BUILD.bazel",
+            "targets": [
+                "codec_client"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/security/bin/kms/BUILD.bazel",
             "targets": [
                 "bin"
