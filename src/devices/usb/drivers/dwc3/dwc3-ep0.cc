@@ -357,22 +357,25 @@ void Dwc3::HandleEp0TransferNotReadyEvent(uint8_t ep_num, uint32_t stage) {
       }
       break;
     case Ep0::State::TwoStage:
-      ZX_ASSERT(stage);  // Must be 1 or 2.
-      if (stage == DEPEVT_XFER_NOT_READY_STAGE_DATA) {
-        Ep0EndAndStall();
-        Ep0QueueSetup();
-      } else {
-        ep0_.state = Ep0::State::WaitFidl;
-      }
-      break;
+    case Ep0::State::WaitNrdyIn:
+    case Ep0::State::WaitFidl:
     case Ep0::State::WaitHost:
-      ZX_ASSERT(stage);  // Must be 1 or 2.
-      if (stage == DEPEVT_XFER_NOT_READY_STAGE_DATA) {
+      if (stage == DEPEVT_XFER_NOT_READY_STAGE_DATA ||
+          (stage == DEPEVT_XFER_NOT_READY_STAGE_STATUS && ep_num != kEp0In)) {
         Ep0EndAndStall();
         Ep0QueueSetup();
+      } else if (stage == DEPEVT_XFER_NOT_READY_STAGE_STATUS) {
+        if (ep0_.state == Ep0::State::WaitHost) {
+          Ep0StartStatusIn();
+        } else {
+          ep0_.state = Ep0::State::WaitFidl;
+        }
       } else {
-        EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_STATUS_2, 0, 0);
-        ep0_.state = Ep0::State::Status;
+        fdf::error(
+            "unexpected XferNotReady stage {} on ep{} in state {} "
+            "(cur_setup: req_type=0x{:02x}, req=0x{:02x}, val=0x{:04x}, idx=0x{:04x}, len={})",
+            stage, ep_num, ep0_.state, ep0_.cur_setup.bm_request_type, ep0_.cur_setup.b_request,
+            ep0_.cur_setup.w_value, ep0_.cur_setup.w_index, ep0_.cur_setup.w_length);
       }
       break;
     case Ep0::State::DataOut:
@@ -392,12 +395,6 @@ void Dwc3::HandleEp0TransferNotReadyEvent(uint8_t ep_num, uint32_t stage) {
     case Ep0::State::WaitNrdyOut:
       if (ep_num == kEp0Out) {
         EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_STATUS_3, 0, 0);
-        ep0_.state = Ep0::State::Status;
-      }
-      break;
-    case Ep0::State::WaitNrdyIn:
-      if (ep_num == kEp0In) {
-        EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_STATUS_3, 0, 0);
         ep0_.state = Ep0::State::Status;
       }
       break;
@@ -448,6 +445,13 @@ void Dwc3::Ep0EndAndStall() {
   EpSetStall(ep0_.out, true);
 }
 
+void Dwc3::Ep0StartStatusIn() {
+  const uint32_t trb_control =
+      (ep0_.cur_setup.w_length == 0) ? TRB_TRBCTL_STATUS_2 : TRB_TRBCTL_STATUS_3;
+  EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, trb_control, 0, 0);
+  ep0_.state = Ep0::State::Status;
+}
+
 void Dwc3::HandleEp0Setup(size_t length) {
   TRACE_DURATION("dwc3", "Dwc3::HandleEp0Setup", "length", length);
   // Copy the setup packet to ensure it is correctly captured in the Then closure.
@@ -462,10 +466,18 @@ void Dwc3::HandleEp0Setup(size_t length) {
     // handle some special setup requests in this driver
     switch (setup.b_request) {
       case fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress):
+        if (setup.w_value > 127 || setup.w_index != 0 || setup.w_length != 0) {
+          fail();
+          return;
+        }
         SetDeviceAddress(setup.w_value);
         ep0_.state = Ep0::State::WaitHost;
         return;
       case fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration): {
+        if (setup.w_length != 0) {
+          fail();
+          return;
+        }
         ResetConfiguration();
         const uint64_t setup_gen = ep0_.setup_generation;
         WaitForAllUserEndpointsIdle([this, setup, length, setup_gen](bool idle) {
@@ -592,11 +604,11 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
 
         switch (ep0_.state) {
           case Ep0::State::TwoStage:
+          case Ep0::State::WaitNrdyIn:
             ep0_.state = Ep0::State::WaitHost;
             break;
           case Ep0::State::WaitFidl:
-            EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_STATUS_2, 0, 0);
-            ep0_.state = Ep0::State::Status;
+            Ep0StartStatusIn();
             break;
           case Ep0::State::WaitHost:
             // Nonsensical case that should never happen. See state commentary.
