@@ -2253,6 +2253,26 @@ impl NetpolNetworksService {
             | UpdateApplied::None => {}
         }
 
+        if let Some(telemetry) = &self.telemetry {
+            match event {
+                UpdateApplied::NetworkChanged { network_id, .. } => {
+                    if let Some(props) = self.network_registry.networks.get(&network_id) {
+                        telemetry.send(TelemetryEvent::NetworkChanged(NetworkEventMetadata {
+                            id: network_id.get().get(),
+                            name: props.name.clone(),
+                            transport: props.network_type,
+                            is_fuchsia_provisioned: network_id.is_fuchsia(),
+                            connectivity_state: props.connectivity_state,
+                        }));
+                    }
+                }
+                UpdateApplied::NetworkRemoved(network_id) => {
+                    telemetry.send(TelemetryEvent::NetworkRemoved(network_id.get().get()));
+                }
+                UpdateApplied::DnsChanged(_) | UpdateApplied::None => {}
+            }
+        }
+
         // Notify watchers of default network changes if one occurred.
         if let Some(DefaultChangedEvent { previous_default }) = default_changed {
             self.notify_default_network_changed(previous_default, &mut property_watchers).await;
@@ -2264,20 +2284,6 @@ impl NetpolNetworksService {
         let prev_generation = self.current_generation.properties;
         if event != UpdateApplied::None {
             self.current_generation.properties += 1;
-        }
-
-        if let UpdateApplied::NetworkChanged { network_id, .. } = event {
-            if let Some(telemetry) = &self.telemetry {
-                if let Some(props) = self.network_registry.networks.get(&network_id) {
-                    telemetry.send(TelemetryEvent::NetworkChanged(NetworkEventMetadata {
-                        id: network_id.get().get(),
-                        name: props.name.clone(),
-                        transport: props.network_type,
-                        is_fuchsia_provisioned: network_id.is_fuchsia(),
-                        connectivity_state: props.connectivity_state,
-                    }));
-                }
-            }
         }
 
         for (id, mut registration) in property_watchers {
@@ -5236,5 +5242,80 @@ mod tests {
             }
         );
         assert_matches!((&mut watch_fut2_empty_hanging).now_or_never(), None);
+    }
+
+    fn setup_service_with_telemetry()
+    -> (NetpolNetworksService, futures::channel::mpsc::Receiver<TelemetryEvent>) {
+        let mut service = NetpolNetworksService::default();
+        let (tx, rx) =
+            futures::channel::mpsc::channel(crate::telemetry::TELEMETRY_EVENT_BUFFER_SIZE);
+        service.set_telemetry(TelemetrySender::new(tx));
+        (service, rx)
+    }
+
+    #[fuchsia::test]
+    async fn telemetry_network_removed_events() {
+        let (mut service, mut rx) = setup_service_with_telemetry();
+
+        // Adding a network that immediately becomes the default sends both
+        // NetworkChanged and DefaultNetworkChanged.
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(
+                FUCHSIA_ID_1,
+                NetworkUpdate::Properties(FUCHSIA_NET_1.change_with(
+                    true,
+                    None,
+                    None,
+                    Some(fnp_properties::ConnectivityState::FullConnectivity),
+                )),
+            ))
+            .await;
+        assert_matches!(
+            rx.try_recv(),
+            Ok(TelemetryEvent::NetworkChanged(NetworkEventMetadata { id, .. }))
+                if id == FUCHSIA_ID_1.get().get()
+        );
+        assert_matches!(
+            rx.try_recv(),
+            Ok(TelemetryEvent::DefaultNetworkChanged(NetworkEventMetadata { id, .. }))
+                if id == FUCHSIA_ID_1.get().get()
+        );
+
+        // Adding and removing a non-default network sends NetworkChanged then NetworkRemoved.
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(
+                DELEGATED_ID_1,
+                NetworkUpdate::Properties(DELEGATED_NET_1.change_with(
+                    true,
+                    None,
+                    None,
+                    Some(fnp_properties::ConnectivityState::LocalConnectivity),
+                )),
+            ))
+            .await;
+        assert_matches!(
+            rx.try_recv(),
+            Ok(TelemetryEvent::NetworkChanged(NetworkEventMetadata { id, .. }))
+                if id == DELEGATED_ID_1.get().get()
+        );
+
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(DELEGATED_ID_1, NetworkUpdate::Remove))
+            .await;
+        assert_matches!(
+            rx.try_recv(),
+            Ok(TelemetryEvent::NetworkRemoved(id)) if id == DELEGATED_ID_1.get().get()
+        );
+
+        // Removing the default network sends both NetworkRemoved and DefaultNetworkLost.
+        service
+            .update(NetworkRegistryUpdate::ChangeNetwork(FUCHSIA_ID_1, NetworkUpdate::Remove))
+            .await;
+        assert_matches!(
+            rx.try_recv(),
+            Ok(TelemetryEvent::NetworkRemoved(id)) if id == FUCHSIA_ID_1.get().get()
+        );
+        assert_matches!(rx.try_recv(), Ok(TelemetryEvent::DefaultNetworkLost));
+        assert_matches!(rx.try_recv(), Err(_));
     }
 }

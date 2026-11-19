@@ -146,6 +146,14 @@ impl<S: InspectSender> NetworkPropertiesProcessor<S> {
             ts.matrix.fold_or_log_error(1u64 << bit_index);
         }
     }
+
+    pub fn log_network_removed(&mut self, network_id: u64) {
+        for ts in self.connectivity_matrices.iter().flatten() {
+            if ts.network_id == network_id {
+                ts.matrix.fold_or_log_error(0);
+            }
+        }
+    }
 }
 
 #[derive(Unit, PartialEq, Eq, Hash)]
@@ -351,16 +359,19 @@ mod tests {
 
         processor.log_network_changed(eth_metadata, &harness.mock_time_matrix_client);
         processor.log_network_changed(wlan_metadata, &harness.mock_time_matrix_client);
+        processor.log_network_removed(0);
+        // Removing an unknown network is a no-op.
+        processor.log_network_removed(99);
 
         let mut time_matrix_calls = harness.mock_time_matrix_client.drain_calls();
 
-        // FullConnectivity maps to bit 3 -> value 2^3 = 8
+        // FullConnectivity maps to bit 3 -> value 2^3 = 8, followed by 0 on removal.
         assert_eq!(
             &time_matrix_calls.drain::<u64>("network_0/connectivity")[..],
-            &[TimeMatrixCall::Fold(Timed::now(1 << 3))]
+            &[TimeMatrixCall::Fold(Timed::now(1 << 3)), TimeMatrixCall::Fold(Timed::now(0))]
         );
 
-        // LocalConnectivity maps to bit 1 -> value 2^1 = 2
+        // LocalConnectivity maps to bit 1 -> value 2^1 = 2; unaffected by network 0's removal.
         assert_eq!(
             &time_matrix_calls.drain::<u64>("network_1/connectivity")[..],
             &[TimeMatrixCall::Fold(Timed::now(1 << 1))]
