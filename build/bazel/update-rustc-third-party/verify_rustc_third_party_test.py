@@ -216,6 +216,128 @@ class VerifyRustcThirdPartyTest(unittest.TestCase):
                 findings[0].message,
             )
 
+    def test_verify_postprocess_crates_vendor_licenses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cargo_toml_lic_str = """\
+                [patch.crates-io]
+                zstd-sys = { path = "forks/zstd-sys" }
+
+                [gn.package.zstd-sys."2.1.2+zstd.1.5.7"]
+                uses_fuchsia_license = true
+            """
+            self._write(
+                root, "third_party/rust_crates/Cargo.toml", cargo_toml_lic_str
+            )
+            cargo_toml_lic = tomllib.loads(textwrap.dedent(cargo_toml_lic_str))
+            self._write(root, "third_party/rust_crates/BUILD.bazel", "")
+            self._write(root, "third_party/rust_crates/vendor/BUILD.bazel", "")
+            self._write(
+                root,
+                "third_party/rust_crates/forks/zstd-sys/BUILD.bazel",
+                """\
+                package(
+                    default_package_metadata = [":package_info"],
+                    default_visibility = ["//visibility:public"],
+                )
+                """,
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/ansi_term-0.12.1/LICENCE",
+                "MIT\n",
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/ansi_term-0.12.1/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+                )
+                """,
+            )
+            intree_target = root / "src/intree_crate"
+            self._write(root, "src/intree_crate/LICENCE", "MIT\n")
+            self._write(
+                root,
+                "src/intree_crate/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+                )
+                """,
+            )
+            intree_dir = root / "third_party/rust_crates/intree"
+            intree_dir.mkdir(parents=True, exist_ok=True)
+            (intree_dir / "intree_crate").symlink_to(intree_target)
+
+            lic_findings = (
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml_lic
+                )
+            )
+            self.assertEqual(len(lic_findings), 3)
+            self.assertEqual(
+                {f.filepath for f in lic_findings},
+                {
+                    "third_party/rust_crates/forks/zstd-sys/BUILD.bazel",
+                    "third_party/rust_crates/intree/intree_crate/BUILD.bazel",
+                    "third_party/rust_crates/vendor/ansi_term-0.12.1/BUILD.bazel",
+                },
+            )
+
+            self._write(
+                root,
+                "third_party/rust_crates/forks/zstd-sys/BUILD.bazel",
+                """\
+                package(
+                    default_package_metadata = [
+                        "//:license",
+                        ":package_info",
+                    ],
+                    default_visibility = ["//visibility:public"],
+                )
+                """,
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/ansi_term-0.12.1/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+                    license_text = "LICENCE",
+                )
+                """,
+            )
+            self._write(
+                root,
+                "src/intree_crate/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+                    license_text = "LICENCE",
+                )
+                """,
+            )
+            self.assertEqual(
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml_lic
+                ),
+                [],
+            )
+
     def test_verify_vendor_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

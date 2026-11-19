@@ -154,6 +154,45 @@ def verify_crate_annotations(
     return []
 
 
+def _check_crate_license_rules(
+    build_file: pathlib.Path,
+    fuchsia_dir: pathlib.Path,
+    content: str,
+) -> list[Finding]:
+    """Checks `license(...)` rules in a crate `BUILD.bazel`."""
+    crate_dir = build_file.parent
+    rel_pkg = str(crate_dir.relative_to(fuchsia_dir))
+    rel_build = str(build_file.relative_to(fuchsia_dir))
+    findings: list[Finding] = []
+    if 'license_text = "license"' in content and '":license"' in content:
+        findings.append(
+            Finding(
+                filepath=rel_build,
+                message=(
+                    f"{rel_build} has an unrenamed ':license' target "
+                    "colliding with a lowercase 'license' file. "
+                    "Run `fx update-rustc-third-party`."
+                ),
+            )
+        )
+    if (
+        fallback := postprocess_crates_vendor.license_needs_explicit_text(
+            content, crate_dir
+        )
+    ) is not None:
+        findings.append(
+            Finding(
+                filepath=rel_build,
+                message=(
+                    f"{rel_build} defines license() without license_text "
+                    f"and {rel_pkg}/LICENSE does not exist (found "
+                    f"{fallback!r}). Run `fx update-rustc-third-party`."
+                ),
+            )
+        )
+    return findings
+
+
 def verify_postprocess_crates_vendor(
     fuchsia_dir: pathlib.Path,
     cargo_toml: dict[str, Any],
@@ -180,6 +219,11 @@ def verify_postprocess_crates_vendor(
     visibilities = postprocess_crates_vendor.get_rust_package_visibilities(
         fuchsia_dir, cargo_toml
     )
+    fuchsia_license_crates = (
+        postprocess_crates_vendor.get_rust_fuchsia_license_crates(
+            fuchsia_dir, cargo_toml
+        )
+    )
 
     try:
         postprocess_crates_vendor.check_package_groups_exist(
@@ -198,6 +242,11 @@ def verify_postprocess_crates_vendor(
         pkg_path_to_vis = (
             postprocess_crates_vendor.get_restricted_crate_packages(
                 fuchsia_dir, path_overrides, visibilities
+            )
+        )
+        fuchsia_license_pkgs = (
+            postprocess_crates_vendor.get_fuchsia_license_crate_packages(
+                fuchsia_dir, path_overrides, fuchsia_license_crates
             )
         )
     except ValueError as err:
@@ -250,14 +299,40 @@ def verify_postprocess_crates_vendor(
                         ),
                     )
                 )
-        if 'license_text = "license"' in content and '":license"' in content:
+        findings.extend(
+            _check_crate_license_rules(build_file, fuchsia_dir, content)
+        )
+
+    for sub in ("forks", "intree"):
+        sub_dir = fuchsia_dir / "third_party/rust_crates" / sub
+        if not sub_dir.is_dir():
+            continue
+        for build_file in sorted(
+            dirpath / "BUILD.bazel"
+            for dirpath, _, filenames in sub_dir.walk(follow_symlinks=True)
+            if "BUILD.bazel" in filenames
+        ):
+            findings.extend(
+                _check_crate_license_rules(
+                    build_file, fuchsia_dir, build_file.read_text()
+                )
+            )
+
+    for pkg_path in sorted(fuchsia_license_pkgs):
+        build_file = fuchsia_dir / pkg_path / "BUILD.bazel"
+        if not build_file.is_file():
+            continue
+        rel_build = str(build_file.relative_to(fuchsia_dir))
+        content = build_file.read_text()
+        if not postprocess_crates_vendor.has_fuchsia_license(content):
             findings.append(
                 Finding(
                     filepath=rel_build,
                     message=(
-                        f"{rel_build} has an unrenamed ':license' target "
-                        "colliding with a lowercase 'license' file. "
-                        "Run `fx update-rustc-third-party`."
+                        f"Fuchsia-licensed crate {pkg_path} must include "
+                        '"//:license" in package default_package_metadata or '
+                        "default_applicable_licenses. Run "
+                        "`fx update-rustc-third-party`."
                     ),
                 )
             )
