@@ -17,6 +17,7 @@
     use: [
         {
             protocol: [
+                "fuchsia.net.tun.Control",
                 "fuchsia.netemul.network.NetworkContext",
                 "fuchsia.netemul.test.CounterA",
                 "fuchsia.netemul.test.CounterB",

@@ -11,6 +11,7 @@ use fidl_fuchsia_data as fdata;
 use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_logger as flogger;
+use fidl_fuchsia_net_tun as fnet_tun;
 use fidl_fuchsia_netemul::{
     self as fnetemul, ChildDef, ChildUses, ManagedRealmMarker, ManagedRealmRequest,
     NETEMUL_SERVICES_COMPONENT_NAME, RealmOptions, SandboxRequest, SandboxRequestStream,
@@ -629,6 +630,20 @@ async fn create_realm_instance(
                                     .await?;
                                 UniqueCapability::new_protocol::<ftracing_provider::RegistryMarker>(
                                 )
+                            }
+                            fnetemul::Capability::NetemulNetworkTun(fnetemul::Empty) => {
+                                builder
+                                    .add_route(
+                                        Route::new()
+                                            .capability(Capability::protocol::<
+                                                fnet_tun::ControlMarker,
+                                            >(
+                                            ))
+                                            .from(Ref::parent())
+                                            .to(&child_ref),
+                                    )
+                                    .await?;
+                                UniqueCapability::new_protocol::<fnet_tun::ControlMarker>()
                             }
                         };
                         match unique_caps.entry(cap) {
@@ -2209,6 +2224,39 @@ mod tests {
             network_context.setup(&[]).await,
             Ok((zx::sys::ZX_OK, Some(_setup_handle)))
         );
+    }
+
+    #[fixture(with_sandbox)]
+    #[fuchsia::test]
+    async fn network_tun_used_by_child(sandbox: fnetemul::SandboxProxy) {
+        let realm = TestRealm::new(
+            &sandbox,
+            fnetemul::RealmOptions {
+                children: Some(vec![fnetemul::ChildDef {
+                    source: Some(fnetemul::ChildSource::Component(COUNTER_URL.to_string())),
+                    name: Some("counter-with-network-tun".to_string()),
+                    exposes: Some(vec![CounterMarker::PROTOCOL_NAME.to_string()]),
+                    uses: Some(fnetemul::ChildUses::Capabilities(vec![
+                        fnetemul::Capability::LogSink(fnetemul::Empty {}),
+                        fnetemul::Capability::NetemulNetworkTun(fnetemul::Empty {}),
+                        counter_config_cap(),
+                    ])),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        );
+        let counter = realm.connect_to_protocol::<CounterMarker>();
+        let (tun_control, server_end) = fidl::endpoints::create_proxy::<fnet_tun::ControlMarker>();
+        counter
+            .connect_to_protocol(fnet_tun::ControlMarker::PROTOCOL_NAME, server_end.into_channel())
+            .expect("failed to connect to network-tun through counter");
+        let (device, server_end) = fidl::endpoints::create_proxy::<fnet_tun::DeviceMarker>();
+        tun_control
+            .create_device(&fnet_tun::DeviceConfig::default(), server_end)
+            .expect("calling create device");
+        let _signals: zx::EventPair =
+            device.get_signals().await.expect("network-tun device is served");
     }
 
     #[fixture(with_sandbox)]

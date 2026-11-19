@@ -173,6 +173,10 @@ closed protocol Sandbox {
                         /// A dependency on the capability to register a tracing
                         /// provider.
                         7: tracing_provider Empty;
+                        /// The [`fuchsia.net.tun/Control`] offered by netemul,
+                        /// shared between all the managed realms in a given
+                        /// sandbox.
+                        8: netemul_network_tun Empty;
                     }>:MAX;
                 };
 
