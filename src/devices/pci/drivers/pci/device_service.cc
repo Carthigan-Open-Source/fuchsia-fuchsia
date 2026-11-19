@@ -12,6 +12,7 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "src/devices/pci/drivers/pci/bus.h"
@@ -130,15 +131,19 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
   };
   uint8_t bar_id = request->bar_id;
 
-  fbl::AutoLock devices_lock(&devices_lock_);
-  auto it = devices_.find(bdf);
-  if (it == devices_.end()) {
-    fdf::debug("could not find device {:02x}:{:02x}.{:1x}", bdf.bus_id, bdf.device_id,
-               bdf.function_id);
-    completer.ReplyError(ZX_ERR_NOT_FOUND);
-    return;
+  // Hold a reference so devices_lock_ isn't held across the BAR mapping and read.
+  fbl::RefPtr<pci::Device> device;
+  {
+    fbl::AutoLock devices_lock(&devices_lock_);
+    auto it = devices_.find(bdf);
+    if (it == devices_.end()) {
+      fdf::debug("could not find device {:02x}:{:02x}.{:1x}", bdf.bus_id, bdf.device_id,
+                 bdf.function_id);
+      completer.ReplyError(ZX_ERR_NOT_FOUND);
+      return;
+    }
+    device = it->second;
   }
-  auto& device = it->second;
 
   if (device->bar_count() <= bar_id) {
     fdf::debug("invalid BAR id {}", bar_id);
@@ -154,7 +159,9 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
     return;
   }
 
-  if (request->offset > bar->size || request->offset + request->size > bar->size) {
+  // The subtraction can't wrap because offset <= bar->size.
+  if (request->size == 0 || request->offset > bar->size ||
+      request->size > bar->size - request->offset) {
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
     return;
   }
@@ -162,28 +169,42 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
   // Only MMIO is supported.
   if (!bar->is_mmio) {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+    return;
+  }
+
+  // Unallocated BARs have no backing address space.
+  if (!bar->allocation) {
+    fdf::error("BAR {} is not allocated", bar_id);
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
+  }
+
+  // Reads to a BAR with memory decode disabled can raise an SError on some platforms.
+  if (!config::Command.ReadFrom(device->config().get()).memory_space()) {
+    fdf::error("memory decode is disabled for BAR {}", bar_id);
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
   }
 
   auto result = bar->allocation->CreateVmo();
   if (result.is_error()) {
-    fdf::debug("failed to create VMO: {}", result);
+    fdf::error("failed to create VMO: {}", result);
     completer.ReplyError(result.error_value());
     return;
   }
 
-  size_t size = std::min<uint64_t>(request->size, PciFidl::wire::kReadbarMaxSize);
-  size = std::min<uint64_t>(bar->size, size);
+  const size_t size = std::min<uint64_t>(request->size, PciFidl::wire::kReadbarMaxSize);
+
   zx::result<fdf::MmioBuffer> mmio = fdf::MmioBuffer::Create(
-      0, bar->size, std::move(result.value()), ZX_CACHE_POLICY_UNCACHED_DEVICE);
+      request->offset, size, std::move(result.value()), ZX_CACHE_POLICY_UNCACHED_DEVICE);
   if (mmio.is_error()) {
     fdf::debug("failed to create MmioBuffer: {}", mmio);
-    completer.ReplyError(result.status_value());
+    completer.ReplyError(mmio.status_value());
     return;
   }
 
-  std::vector<uint8_t> buffer;
-  buffer.resize(size);
-  mmio->ReadBuffer(request->offset, buffer.data(), size);
+  std::vector<uint8_t> buffer(size);
+  mmio->ReadBuffer(0, buffer.data(), size);
   completer.ReplySuccess(::fidl::VectorView<uint8_t>::FromExternal(buffer));
 }
 

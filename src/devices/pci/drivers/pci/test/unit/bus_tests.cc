@@ -4,6 +4,8 @@
 
 #include <fidl/fuchsia.hardware.pci.root/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.pci/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/driver/legacy-bind-constants/legacy-bind-constants.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/mmio/cpp/mmio.h>
@@ -37,6 +39,7 @@
 #include "src/devices/pci/drivers/pci/bus.h"
 #include "src/devices/pci/drivers/pci/capabilities/msix.h"
 #include "src/devices/pci/drivers/pci/composite.h"
+#include "src/devices/pci/drivers/pci/test/fakes/fake_allocator.h"
 #include "src/devices/pci/drivers/pci/test/fakes/fake_root_service.h"
 #include "src/devices/pci/drivers/pci/test/fakes/test_device.h"
 #include "src/lib/testing/predicates/status.h"
@@ -1409,6 +1412,70 @@ TEST_F(PciBusTests, BridgeWindowsSurviveBusRestart) {
   EXPECT_EQ(bridge->io_limit(), 0xFFFFu);
   EXPECT_EQ(bridge->mem_base(), 0x10000000u);
   EXPECT_EQ(bridge->mem_limit(), 0xBFFFFFFFu);
+}
+
+TEST_F(PciBusTests, ReadBar) {
+  ecam().get_device({})->set_vendor_id(0x8086).set_device_id(0x8086);
+  ASSERT_OK(StartDriver());
+  auto* bus = this->bus();
+
+  constexpr size_t kBarSize = 0x2000;
+  pci::Device* dev = bus->GetDevice({});
+  ASSERT_NE(dev, nullptr);
+  {
+    fbl::AutoLock _(dev->dev_lock());
+    dev->bars() = {};
+    dev->bars()[0] = Bar{
+        .size = kBarSize,
+        .bar_id = 0,
+        .is_mmio = true,
+        .allocation = std::make_unique<FakeAllocation>(
+            fuchsia_hardware_pci_root::AddressSpace::kMemory, 0, kBarSize),
+    };
+    dev->bars()[1] = Bar{.size = kBarSize, .bar_id = 1, .is_mmio = true};
+    dev->bars()[2] = Bar{.size = 0x100, .bar_id = 2, .is_mmio = false};
+  }
+  config::Command.FromValue(0).set_memory_space(true).WriteTo(dev->config().get());
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(loop.StartThread());
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_hardware_pci::Debug>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(server_end),
+                   static_cast<fidl::WireServer<fuchsia_hardware_pci::Debug>*>(bus));
+  fidl::WireSyncClient client(std::move(client_end));
+
+  {
+    auto res = client->ReadBar({}, /*bar_id=*/0, /*offset=*/kBarSize - 16, /*size=*/16);
+    ASSERT_OK(res.status());
+    ASSERT_OK(*res);
+    EXPECT_EQ(res->value()->buffer.size(), 16u);
+  }
+  {
+    auto res = client->ReadBar({}, /*bar_id=*/0, /*offset=*/0, /*size=*/kBarSize);
+    ASSERT_OK(res.status());
+    ASSERT_OK(*res);
+    EXPECT_EQ(res->value()->buffer.size(), fuchsia_hardware_pci::wire::kReadbarMaxSize);
+  }
+
+  EXPECT_STATUS(*client->ReadBar({.bus = 1}, /*bar_id=*/0, /*offset=*/0, /*size=*/16),
+                ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/pci::kMaxBarCount, /*offset=*/0, /*size=*/16),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/3, /*offset=*/0, /*size=*/16), ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/0, /*offset=*/0, /*size=*/0), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/0, /*offset=*/kBarSize, /*size=*/0),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(
+      *client->ReadBar({}, /*bar_id=*/0, /*offset=*/kBarSize, /*size=*/UINT64_MAX - kBarSize + 1),
+      ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/0, /*offset=*/kBarSize - 16, /*size=*/17),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/2, /*offset=*/0, /*size=*/16),
+                ZX_ERR_NOT_SUPPORTED);
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/1, /*offset=*/0, /*size=*/16), ZX_ERR_BAD_STATE);
+
+  config::Command.FromValue(0).WriteTo(dev->config().get());
+  EXPECT_STATUS(*client->ReadBar({}, /*bar_id=*/0, /*offset=*/0, /*size=*/16), ZX_ERR_BAD_STATE);
 }
 
 }  // namespace
