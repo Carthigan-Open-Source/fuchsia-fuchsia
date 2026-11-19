@@ -79,6 +79,22 @@ complicated; for example, `go_library` from `rules_go` in Bazel requires sources
 for [embed][goembed] to be specified in [`embedsrcs`][embedsrcs], whereas
 `go_library` in GN mixes embed sources with other sources in `sources`.
 
+#### C++ header dependencies (`deps`, `implementation_deps`) and `check_includes_strict`
+
+GN's `check_includes_strict = true` enforces direct header dependencies:
+
+*   `deps` in Bazel C++ library rules maps to `public_deps` in GN (headers
+    `#include`d by the target's own public `hdrs`), while `implementation_deps`
+    maps to `deps` in GN (headers `#include`d only by `srcs`).
+*   With `check_includes_strict = true` in GN, `public_deps` does not allow
+    downstream consumers to `#include` transitive headers without declaring a
+    direct dependency on the target providing the header.
+*   When unmigrated GN consumers still rely on transitive `#include`s through an
+    umbrella or transitional library, annotate the target in `BUILD.bazel` with
+    `# @bazel2gn:raw_attribute:check_includes_strict = false` (accompanied by a
+    `TODO` referencing the cleanup bug) until those GN consumers declare direct
+    dependencies or migrate.
+
 To bridge this gap, modifying the template implementation in GN while
 maintaining backward compatibility is preferred because:
 

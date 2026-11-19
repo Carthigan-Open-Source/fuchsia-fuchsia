@@ -693,7 +693,9 @@ var attrMapsByRules = map[string]map[string]string{
 	"fx_cc_shared_library": fxCcSharedLibAttrMap,
 	// Like `fx_cc_library()`, `deps` of `fx_cc_library_headers()` are public
 	// (their headers propagate to dependents), which GN `library_headers()`
-	// expects as `public_deps`.
+	// expects as `public_deps`. It uses `ccLibAttrMap` rather than
+	// `fxCcLibAttrMap` because `fx_cc_library_headers()` does not accept
+	// `build_flags` or `disable_build_flags`.
 	"fx_cc_library_headers": ccLibAttrMap,
 	"fx_cc_test_binary":     fxCcBinaryAttrMap,
 	"icu_executable":        fxCcBinaryAttrMap,
