@@ -209,7 +209,7 @@
              path="prebuilt/tools/buildstats/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
     <package name="fuchsia/tools/ninjatrace/${platform}"
-             version="git_revision:05bbc38fc8fcdec5ec01cbbef31a50ae41865aa9"
+             version="git_revision:bc740d991a51a7ba22e91573ef5e45d84aa2528a"
              path="prebuilt/tools/ninjatrace/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
 
