@@ -2449,9 +2449,21 @@ fn connect_cmd_inspect_summary(cmd: &ConnectCommand) -> String {
 }
 
 fn send_deauthenticate_request(bssid: &Bssid, mlme_sink: &MlmeSink) {
+    send_deauthenticate_request_with_reason(
+        bssid,
+        fidl_ieee80211::ReasonCode::StaLeaving,
+        mlme_sink,
+    );
+}
+
+fn send_deauthenticate_request_with_reason(
+    bssid: &Bssid,
+    reason_code: fidl_ieee80211::ReasonCode,
+    mlme_sink: &MlmeSink,
+) {
     mlme_sink.send(MlmeRequest::Deauthenticate(fidl_mlme::DeauthenticateRequest {
         peer_sta_address: bssid.to_array(),
-        reason_code: fidl_ieee80211::ReasonCode::StaLeaving,
+        reason_code,
     }));
 }
 
