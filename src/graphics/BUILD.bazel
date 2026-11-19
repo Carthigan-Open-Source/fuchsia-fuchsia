@@ -19,6 +19,16 @@ test_suite(
     ],
 )
 
+# Kept separate from `target_tests` because `goldfish_benchmark` fails under
+# KASan and Bazel does not yet expose kernel-only variant selection.
+test_suite(
+    name = "non_kasan_target_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [
+        "//src/graphics/tests/goldfish_benchmark:tests",
+    ],
+)
+
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
