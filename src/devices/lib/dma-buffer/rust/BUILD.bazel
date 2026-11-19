@@ -26,12 +26,14 @@ rustc_library(
     visibility = [
         "//src/connectivity/ethernet/drivers/gvnic:__pkg__",
         "//src/devices/block/drivers/cqhci:__pkg__",
+        "//src/devices/block/drivers/nvme:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
     ],
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fuchsia-runtime",
         "//src/lib/mapped-vmo",
+        "//src/lib/shared-buffer",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
@@ -50,5 +52,6 @@ rustc_test(
 
 fx_unittest_package(
     name = "dma-buffer-rust-tests",
+    max_log_severity = "ERROR",
     unit_tests = [":dma_buffer_lib_test"],
 )

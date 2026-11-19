@@ -44,12 +44,14 @@ rustc_library("rust") {
     ":*",
     "//src/connectivity/ethernet/drivers/gvnic:*",
     "//src/devices/block/drivers/cqhci:*",
+    "//src/devices/block/drivers/nvme:*",
     "//src/graphics/display/drivers/virtio-gpu-display:*",
   ]
   deps = [
     "//sdk/rust/zx",
     "//src/lib/fuchsia-runtime",
     "//src/lib/mapped-vmo",
+    "//src/lib/shared-buffer",
     "//third_party/rust_crates:zerocopy",
   ]
 }
@@ -64,6 +66,7 @@ if (is_fuchsia) {
              "//sdk/rust/zx",
              "//src/lib/fuchsia-runtime",
              "//src/lib/mapped-vmo",
+             "//src/lib/shared-buffer",
              "//third_party/rust_crates:zerocopy",
            ] +
            [
@@ -79,4 +82,9 @@ fuchsia_unittest_package("dma-buffer-rust-tests") {
   package_name = "dma-buffer-rust-tests-gn"
   component_name = "dma-buffer-rust-tests"
   deps = [ ":dma_buffer_lib_test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
