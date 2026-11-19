@@ -23,7 +23,7 @@ namespace power {
 namespace {
 
 fuchsia_hardware_power::DomainMetadata ConvertMetadata(
-    const aml_meson_power_metadata::DomainMetadata& parsed) {
+    const aml_meson_power_metadata::Aml_meson_powerMetadata& parsed) {
   fuchsia_hardware_power::DomainMetadata metadata;
   if (parsed.domains.has_value()) {
     std::vector<fuchsia_hardware_power::Domain> domains;
@@ -435,7 +435,7 @@ zx::result<> AmlPower::Start(fdf::DriverContext context) {
   auto dict_result = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(
       "fuchsia.hardware.power.DomainMetadata");
   if (dict_result.is_ok()) {
-    auto parsed = aml_meson_power_metadata::DomainMetadata::Parse(dict_result.value());
+    auto parsed = aml_meson_power_metadata::Aml_meson_powerMetadata::Parse(dict_result.value());
     if (!parsed.has_value()) {
       fdf::error("Failed to parse DomainMetadata from Dictionary");
       return zx::error(ZX_ERR_INTERNAL);
