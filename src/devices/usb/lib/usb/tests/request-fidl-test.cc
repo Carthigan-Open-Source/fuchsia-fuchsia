@@ -1399,4 +1399,74 @@ TEST(RequestFidlTest, PhysMapRepeatedWithoutUnpinReturnsBadStateTest) {
   EXPECT_OK(fidl_request.Unpin());
 }
 
+// Verifies that PhysMap() keeps pinned_vmos_ physical page addresses page-aligned and phys_iter()
+// dynamically applies the region's sub-page offset via vmo_offset.
+//
+// Note: PhysMap() enforces end_offset <= kMaxTransferSize (1024 bytes < kPageSize) on inline kData
+// regions (returning ZX_ERR_INVALID_ARGS if exceeded), so valid kData regions always reside within
+// a single page. Keeping page_list page-aligned and computing vmo_offset in phys_iter() preserves
+// PhysIter's page-alignment contract and ensures sub-slicing a pinned kData region via offset() and
+// size() updates reflects the updated sub-page offset rather than a stale offset baked into
+// page_list[0].
+TEST(RequestFidlTest, PhysMapKeepPhysListPageAlignedAndApplyDynamicVmoOffset) {
+  const size_t kPageSize = zx_system_get_page_size();
+  constexpr size_t kInitialOffset = 128;
+  constexpr size_t kInitialSize = 512;
+  static_assert(kInitialOffset + kInitialSize <= fuchsia_hardware_usb_request::kMaxTransferSize);
+
+  usb::FidlRequest fidl_request;
+  fidl_request.add_data(std::vector<uint8_t>(kInitialOffset + kInitialSize, 0x5A), kInitialSize,
+                        kInitialOffset);
+
+  zx::bti fake_bti;
+  ASSERT_OK(fake_bti_create(fake_bti.reset_and_get_address()));
+  ASSERT_OK(fidl_request.PhysMap(fake_bti));
+
+  auto collect_segments = [&](size_t max_len) {
+    std::vector<std::pair<zx_paddr_t, size_t>> segments;
+    for (auto [paddr, len] : fidl_request.phys_iter(0, max_len)) {
+      segments.emplace_back(paddr, len);
+    }
+    return segments;
+  };
+
+  // 1. Initial unaligned slice [128, 640).
+  auto initial_segments = collect_segments(kPageSize);
+  ASSERT_EQ(initial_segments.size(), 1u);
+  EXPECT_EQ(initial_segments[0].first, FAKE_BTI_PHYS_ADDR + kInitialOffset);
+  EXPECT_EQ(initial_segments[0].second, kInitialSize);
+
+  // 2. Advance sub-slice within the already-pinned VMO to [256, 640).
+  constexpr size_t kUpdatedOffset = 256;
+  constexpr size_t kUpdatedSize = 384;
+  static_assert(kUpdatedOffset + kUpdatedSize <= kInitialOffset + kInitialSize);
+  fidl_request->data()->at(0).offset(kUpdatedOffset).size(kUpdatedSize);
+
+  auto updated_segments = collect_segments(kPageSize);
+  ASSERT_EQ(updated_segments.size(), 1u);
+  EXPECT_EQ(updated_segments[0].first, FAKE_BTI_PHYS_ADDR + kUpdatedOffset);
+  EXPECT_EQ(updated_segments[0].second, kUpdatedSize);
+
+  // 3. Reset sub-slice offset to 0 across [0, 640) to verify page-aligned base address.
+  fidl_request->data()->at(0).offset(0).size(kInitialOffset + kInitialSize);
+
+  auto aligned_segments = collect_segments(kPageSize);
+  ASSERT_EQ(aligned_segments.size(), 1u);
+  EXPECT_EQ(aligned_segments[0].first, FAKE_BTI_PHYS_ADDR);
+  EXPECT_EQ(aligned_segments[0].second, kInitialOffset + kInitialSize);
+
+  // 4. Out-of-bounds offset or length exceeding the pinned VMO size asserts rather than wrapping.
+  // Note: zxtest's ASSERT_DEATH constructs zxtest::internal::DeathStatement(callable) and invokes
+  // callable() on a monitored thread (unlike GoogleTest's statement-based ASSERT_DEATH).
+  const auto call_phys_iter = [&]() { (void)fidl_request.phys_iter(0, kPageSize); };
+  fidl_request->data()->at(0).offset(kPageSize).size(64);
+  ASSERT_DEATH(call_phys_iter);
+
+  fidl_request->data()->at(0).offset(kUpdatedOffset).size(kInitialSize);
+  ASSERT_DEATH(call_phys_iter);
+
+  fidl_request->data()->at(0).offset(0).size(kInitialOffset + kInitialSize);
+  EXPECT_OK(fidl_request.Unpin());
+}
+
 }  // namespace

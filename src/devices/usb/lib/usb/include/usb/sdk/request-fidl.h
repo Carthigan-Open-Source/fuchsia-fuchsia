@@ -19,21 +19,25 @@ using FidlRequest = internal::FidlRequest<dma_buffer::PhysIter>;
 using FidlRequestPool = internal::FidlRequestPool<FidlRequest>;
 
 // Template specialization for internal::FidlRequest<dma_buffer::PhysIter>.
+// TODO(https://fxbug.dev/583939366): Return zx::result<dma_buffer::PhysIter> instead of asserting.
 template <>
 inline dma_buffer::PhysIter FidlRequest::phys_iter(size_t idx, size_t max_length) const {
-  ZX_ASSERT(request_.data()->at(idx).size());
-  ZX_ASSERT(pinned_vmos_.find(idx) != pinned_vmos_.end());
-  auto length = request_.data()->at(idx).size().value();
+  const auto& region = request_.data()->at(idx);
+  ZX_ASSERT(region.size().has_value());
+  const auto pinned_it = pinned_vmos_.find(idx);
+  ZX_ASSERT(pinned_it != pinned_vmos_.end());
+  const auto& pinned = pinned_it->second;
+  const uint64_t length = region.size().value();
+  const uint64_t offset = region.offset().value_or(0);
   // phys_iter is only called for Buffer::Tag::kData via PhysMap pinned_vmos_.
-  // PhysMap pins the sub-range and already offsets phys_list[0] by any sub-page offset,
-  // so vmo_offset must be 0 to avoid double-offsetting.
-  constexpr uint64_t vmo_offset = 0;
-  return dma_buffer::PhysIter{pinned_vmos_.at(idx).phys_list,
-                              pinned_vmos_.at(idx).phys_count,
-                              vmo_offset,
-                              length,
-                              max_length,
-                              /*merge=*/true};
+  // PhysMap pins page-aligned physical pages for [0, pinned.mapped.size) within a single page
+  // (kMaxTransferSize < kPageSize); enforce bounds before applying the sub-page vmo_offset.
+  ZX_ASSERT(offset < kPageSize);
+  ZX_ASSERT(offset <= pinned.mapped.size);
+  ZX_ASSERT(length <= pinned.mapped.size - offset);
+  return dma_buffer::PhysIter{
+      pinned.page_list, pinned.phys_count, offset, static_cast<size_t>(length), max_length,
+      /*merge=*/true};
 }
 
 }  // namespace usb

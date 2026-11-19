@@ -749,7 +749,6 @@ class FidlRequest {
       uint64_t pages = USB_ROUNDUP(page_length, kPageSize) / kPageSize;
 
       std::unique_ptr<zx_paddr_t[]> paddrs{new zx_paddr_t[pages]};
-      const size_t sub_offset = reg_offset & (kPageSize - 1);
       const size_t pin_offset = page_offset;
       const size_t pin_length = pages * kPageSize;
 
@@ -762,11 +761,8 @@ class FidlRequest {
         return status;
       }
 
-      // Account for the initial misalignment if any
-      paddrs.get()[0] += sub_offset;
-
       pinned_vmos_[idx].pmt = pmt;
-      pinned_vmos_[idx].phys_list = paddrs.release();
+      pinned_vmos_[idx].page_list = paddrs.release();
       pinned_vmos_[idx].phys_count = pages;
     }
 
@@ -810,7 +806,7 @@ class FidlRequest {
         zx_status_t status = zx_pmt_unpin(pinned.pmt);
         ZX_DEBUG_ASSERT(status == ZX_OK);
       }
-      delete[] pinned.phys_list;
+      delete[] pinned.page_list;
     }
     shared_contexts_.clear();
     return ZX_OK;
@@ -923,7 +919,7 @@ class FidlRequest {
 
   struct pinned_vmo_t {
     zx_handle_t pmt;
-    uint64_t* phys_list;
+    uint64_t* page_list;
     size_t phys_count;
     // mapped: only used for fuchsia_hardware_usb_request::Buffer::Tag::kData.
     MappedVmo mapped;
