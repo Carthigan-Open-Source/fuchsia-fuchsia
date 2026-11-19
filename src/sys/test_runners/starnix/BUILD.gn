@@ -5,7 +5,6 @@
 import("//build/components.gni")
 
 fuchsia_component("test_runners") {
-  testonly = true
   manifest = "meta/starnix_test_runners.cml"
   component_name = "starnix_test_runners"
 }
@@ -19,7 +18,6 @@ resource("mount_syscall_deps") {
 # LINT.ThenChange(BUILD.bazel)
 
 fuchsia_component("starnix_test_runner") {
-  testonly = true
   manifest = "meta/starnix_test_runner.cml"
   component_name = "starnix_test_runner"
   deps = [
@@ -29,7 +27,6 @@ fuchsia_component("starnix_test_runner") {
 }
 
 fuchsia_component("starnix_unit_test_runner") {
-  testonly = true
   manifest = "meta/starnix_unit_test_runner.cml"
   component_name = "starnix_unit_test_runner"
   deps = [ "//src/sys/test_runners/rust:bin" ]
@@ -39,7 +36,6 @@ fuchsia_component("starnix_unit_test_runner") {
 # (`//src/sys/test_manager:pkg` and `//sdk/ctf/*`) and its packaged binaries
 # depend on dual-built `rustc_dylib` `//src/storage/lib/vfs/rust:vfs_dylib`.
 fuchsia_package("starnix-test-runners") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -84,7 +80,6 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_binary("bin") {
-  testonly = true
   sources = [
     "src/binder_latency.rs",
     "src/debian_guest.rs",

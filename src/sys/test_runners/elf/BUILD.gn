@@ -7,7 +7,6 @@ import("//build/components.gni")
 # Retained in GN because //src/sys/test_manager:pkg depends on these packages
 # via GN subpackages.
 fuchsia_package("elf-test-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -17,7 +16,6 @@ fuchsia_package("elf-test-runner") {
 }
 
 fuchsia_package("elf-test-ambient-exec-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -27,7 +25,6 @@ fuchsia_package("elf-test-ambient-exec-runner") {
 }
 
 fuchsia_package("elf-test-create-raw-processes-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -38,7 +35,6 @@ fuchsia_package("elf-test-create-raw-processes-runner") {
 }
 
 fuchsia_package("elf-test-create-raw-processes-ambient-exec-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -111,7 +107,6 @@ rustc_library("lib") {
 }
 
 rustc_binary("bin") {
-  testonly = true
   sources = [ "src/main.rs" ]
   output_name = "elf_test_runner"
   configs += [ "//build/config/rust:bootfs" ]
@@ -124,13 +119,11 @@ rustc_binary("bin") {
 }
 
 fuchsia_component_manifest("elf-test-runner-component-manifest") {
-  testonly = true
   component_name = "elf-test-runner"
   manifest = "meta/elf_test_runner.cml"
 }
 
 fuchsia_component("elf-test-runner-component") {
-  testonly = true
   cm_label = ":elf-test-runner-component-manifest"
   visibility = [
     ":*",
@@ -140,40 +133,34 @@ fuchsia_component("elf-test-runner-component") {
 }
 
 fuchsia_component_manifest("elf-test-ambient-exec-runner-component-manifest") {
-  testonly = true
   component_name = "elf-test-ambient-exec-runner"
   manifest = "meta/elf_test_ambient_exec_runner.cml"
 }
 
 fuchsia_component("elf-test-ambient-exec-runner-component") {
-  testonly = true
   cm_label = ":elf-test-ambient-exec-runner-component-manifest"
   deps = [ ":bin" ]
 }
 
 fuchsia_component_manifest(
     "elf-test-create-raw-processes-runner-component-manifest") {
-  testonly = true
   component_name = "elf-test-create-raw-processes-runner"
   manifest = "meta/elf_test_create_raw_processes_runner.cml"
 }
 
 fuchsia_component("elf-test-create-raw-processes-runner-component") {
-  testonly = true
   cm_label = ":elf-test-create-raw-processes-runner-component-manifest"
   deps = [ ":bin" ]
 }
 
 fuchsia_component_manifest(
     "elf-test-create-raw-processes-ambient-exec-runner-component-manifest") {
-  testonly = true
   component_name = "elf-test-create-raw-processes-ambient-exec-runner"
   manifest = "meta/elf_test_create_raw_processes_ambient_exec_runner.cml"
 }
 
 fuchsia_component(
     "elf-test-create-raw-processes-ambient-exec-runner-component") {
-  testonly = true
   cm_label =
       ":elf-test-create-raw-processes-ambient-exec-runner-component-manifest"
   deps = [ ":bin" ]

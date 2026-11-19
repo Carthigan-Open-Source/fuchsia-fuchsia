@@ -75,7 +75,7 @@ pub fn take_opt_str_value_from_dict(
     name: &str,
 ) -> Result<Option<String>, Error> {
     match take_value(dict, name) {
-        Some(fdata::DictionaryValue::Str(value)) => Ok(Some(value.clone())),
+        Some(fdata::DictionaryValue::Str(value)) => Ok(Some(value)),
         Some(_) => Err(anyhow!("{} must a string", name)),
         _ => Ok(None),
     }

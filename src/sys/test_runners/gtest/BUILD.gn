@@ -6,7 +6,6 @@ import("//build/components.gni")
 import("//tools/cmc/build/expect_includes.gni")
 
 fuchsia_package("gtest-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -17,7 +16,6 @@ fuchsia_package("gtest-runner") {
 }
 
 fuchsia_package("gtest-create-raw-processes-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -28,7 +26,6 @@ fuchsia_package("gtest-create-raw-processes-runner") {
 }
 
 fuchsia_package("zxtest-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -124,7 +121,6 @@ rustc_library("lib") {
 }
 
 rustc_binary("gtest_bin") {
-  testonly = true
   sources = [
     "src/main.rs",
     "src/test_server.rs",
@@ -205,7 +201,6 @@ rustc_test("gtest_bin_test") {
 }
 
 rustc_binary("gunit_bin") {
-  testonly = true
   sources = [
     "src/main.rs",
     "src/test_server.rs",
@@ -292,13 +287,11 @@ rustc_test("gunit_bin_test") {
 }
 
 fuchsia_component_manifest("gtest-runner-component_manifest") {
-  testonly = true
   component_name = "gtest-runner"
   manifest = "meta/gtest_runner.cml"
 }
 
 fuchsia_component("gtest-runner-component") {
-  testonly = true
   cm_label = ":gtest-runner-component_manifest"
   visibility = [
     ":*",
@@ -309,25 +302,21 @@ fuchsia_component("gtest-runner-component") {
 
 fuchsia_component_manifest(
     "gtest-create-raw-processes-runner-component_manifest") {
-  testonly = true
   component_name = "gtest-create-raw-processes-runner"
   manifest = "meta/gtest_create_raw_processes_runner.cml"
 }
 
 fuchsia_component("gtest-create-raw-processes-runner-component") {
-  testonly = true
   cm_label = ":gtest-create-raw-processes-runner-component_manifest"
   deps = [ ":gtest_bin" ]
 }
 
 fuchsia_component_manifest("zxtest-runner-component_manifest") {
-  testonly = true
   component_name = "zxtest-runner"
   manifest = "meta/zxtest_runner.cml"
 }
 
 fuchsia_component("zxtest-runner-component") {
-  testonly = true
   cm_label = ":zxtest-runner-component_manifest"
   visibility = [
     ":*",

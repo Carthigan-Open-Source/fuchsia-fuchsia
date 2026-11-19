@@ -68,7 +68,6 @@ rustc_library(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = ["src/main.rs"],
     binary_name = "elf_test_runner",
     build_flags = ["//build/config/rust:bootfs"],
@@ -82,14 +81,12 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "bin_packaged_bin",
-    testonly = True,
     binary = ":bin",
     binary_name = "elf_test_runner",
 )
 
 fx_component_manifest(
     name = "elf-test-runner-component-manifest",
-    testonly = True,
     component_name = "elf-test-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -101,7 +98,6 @@ fx_component_manifest(
 
 fx_component(
     name = "elf-test-runner-component",
-    testonly = True,
     compiled_manifest = ":elf-test-runner-component-manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":bin_packaged_bin"],
@@ -110,7 +106,6 @@ fx_component(
 # Identical to elf-test-runner-component, just with the ambient exec job policy.
 fx_component_manifest(
     name = "elf-test-ambient-exec-runner-component-manifest",
-    testonly = True,
     component_name = "elf-test-ambient-exec-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -121,7 +116,6 @@ fx_component_manifest(
 
 fx_component(
     name = "elf-test-ambient-exec-runner-component",
-    testonly = True,
     compiled_manifest = ":elf-test-ambient-exec-runner-component-manifest",
     deps = [":bin_packaged_bin"],
 )
@@ -130,7 +124,6 @@ fx_component(
 # policy.
 fx_component_manifest(
     name = "elf-test-create-raw-processes-runner-component-manifest",
-    testonly = True,
     component_name = "elf-test-create-raw-processes-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -141,7 +134,6 @@ fx_component_manifest(
 
 fx_component(
     name = "elf-test-create-raw-processes-runner-component",
-    testonly = True,
     compiled_manifest = ":elf-test-create-raw-processes-runner-component-manifest",
     deps = [":bin_packaged_bin"],
 )
@@ -150,7 +142,6 @@ fx_component(
 # ambient exec job policies.
 fx_component_manifest(
     name = "elf-test-create-raw-processes-ambient-exec-runner-component-manifest",
-    testonly = True,
     component_name = "elf-test-create-raw-processes-ambient-exec-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -161,7 +152,6 @@ fx_component_manifest(
 
 fx_component(
     name = "elf-test-create-raw-processes-ambient-exec-runner-component",
-    testonly = True,
     compiled_manifest = ":elf-test-create-raw-processes-ambient-exec-runner-component-manifest",
     deps = [":bin_packaged_bin"],
 )

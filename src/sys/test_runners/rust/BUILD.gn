@@ -8,7 +8,6 @@ import("//build/components.gni")
 # //bundles/assembly/bazel_inputs bridge (//bundles/assembly:testing_support is
 # non-testonly).
 fuchsia_package("rust-test-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -19,7 +18,6 @@ fuchsia_package("rust-test-runner") {
 }
 
 fuchsia_package("rust-test-create-raw-processes-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -30,7 +28,6 @@ fuchsia_package("rust-test-create-raw-processes-runner") {
 }
 
 fuchsia_package("rust-test-next-vdso-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -74,7 +71,6 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_binary("bin") {
-  testonly = true
   sources = [
     "src/main.rs",
     "src/test_server.rs",
@@ -148,13 +144,11 @@ if (is_fuchsia) {
 }
 
 fuchsia_component_manifest("rust_test_runner_manifest") {
-  testonly = true
   component_name = "rust-test-runner"
   manifest = "meta/rust-test-runner.cml"
 }
 
 fuchsia_component("rust_test_runner") {
-  testonly = true
   cm_label = ":rust_test_runner_manifest"
   visibility = [
     ":*",
@@ -164,25 +158,21 @@ fuchsia_component("rust_test_runner") {
 }
 
 fuchsia_component_manifest("rust_test_create_raw_processes_runner_manifest") {
-  testonly = true
   component_name = "rust-test-create-raw-processes-runner"
   manifest = "meta/rust-test-create-raw-processes-runner.cml"
 }
 
 fuchsia_component("rust_test_create_raw_processes_runner") {
-  testonly = true
   cm_label = ":rust_test_create_raw_processes_runner_manifest"
   deps = [ ":bin" ]
 }
 
 fuchsia_component_manifest("rust_test_next_vdso_runner_manifest") {
-  testonly = true
   component_name = "rust-test-next-vdso-runner"
   manifest = "meta/rust-test-next-vdso-runner.cml"
 }
 
 fuchsia_component("rust_test_next_vdso_runner") {
-  testonly = true
   cm_label = ":rust_test_next_vdso_runner_manifest"
   deps = [ ":bin" ]
 }

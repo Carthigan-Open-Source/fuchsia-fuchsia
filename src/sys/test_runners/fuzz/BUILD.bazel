@@ -17,7 +17,6 @@ package(default_applicable_licenses = ["//:license"])
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = [
         "src/launcher.rs",
         "src/main.rs",
@@ -41,14 +40,12 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "bin_packaged_bin",
-    testonly = True,
     binary = ":bin",
     binary_name = "fuzz_test_runner",
 )
 
 fx_component_manifest(
     name = "fuzz-test-runner-component-manifest",
-    testonly = True,
     component_name = "fuzz-test-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -59,14 +56,12 @@ fx_component_manifest(
 
 fx_component(
     name = "fuzz-test-runner-component",
-    testonly = True,
     compiled_manifest = ":fuzz-test-runner-component-manifest",
     deps = [":bin_packaged_bin"],
 )
 
 fx_component_manifest(
     name = "fuzz-starnix-test-runner-component-manifest",
-    testonly = True,
     component_name = "fuzz-starnix-test-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -77,7 +72,6 @@ fx_component_manifest(
 
 fx_component(
     name = "fuzz-starnix-test-runner-component",
-    testonly = True,
     compiled_manifest = ":fuzz-starnix-test-runner-component-manifest",
     deps = [":bin_packaged_bin"],
 )

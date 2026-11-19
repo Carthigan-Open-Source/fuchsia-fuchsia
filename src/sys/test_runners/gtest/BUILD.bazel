@@ -73,7 +73,6 @@ rustc_library(
 
 rustc_binary(
     name = "gtest_bin",
-    testonly = True,
     srcs = [
         "src/main.rs",
         "src/test_server.rs",
@@ -126,7 +125,6 @@ rustc_test(
 
 rustc_binary(
     name = "gunit_bin",
-    testonly = True,
     srcs = [
         "src/main.rs",
         "src/test_server.rs",
@@ -179,14 +177,12 @@ rustc_test(
 
 fx_packaged_binary(
     name = "gtest_packaged_bin",
-    testonly = True,
     binary = ":gtest_bin",
     binary_name = "gtest_runner",
 )
 
 fx_component_manifest(
     name = "gtest-runner-component_manifest",
-    testonly = True,
     component_name = "gtest-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -198,7 +194,6 @@ fx_component_manifest(
 
 fx_component(
     name = "gtest-runner-component",
-    testonly = True,
     compiled_manifest = ":gtest-runner-component_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":gtest_packaged_bin"],
@@ -206,7 +201,6 @@ fx_component(
 
 fx_component_manifest(
     name = "gtest-create-raw-processes-runner-component_manifest",
-    testonly = True,
     component_name = "gtest-create-raw-processes-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -218,14 +212,12 @@ fx_component_manifest(
 
 fx_component(
     name = "gtest-create-raw-processes-runner-component",
-    testonly = True,
     compiled_manifest = ":gtest-create-raw-processes-runner-component_manifest",
     deps = [":gtest_packaged_bin"],
 )
 
 fx_component_manifest(
     name = "zxtest-runner-component_manifest",
-    testonly = True,
     component_name = "zxtest-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -236,7 +228,6 @@ fx_component_manifest(
 
 fx_component(
     name = "zxtest-runner-component",
-    testonly = True,
     compiled_manifest = ":zxtest-runner-component_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":gtest_packaged_bin"],

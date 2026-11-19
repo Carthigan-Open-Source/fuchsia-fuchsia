@@ -25,14 +25,12 @@ test_suite(
 
 fx_packaged_binary(
     name = "gunit_packaged_bin",
-    testonly = True,
     binary = "//src/sys/test_runners/gtest:gunit_bin",
     binary_name = "gunit_runner",
 )
 
 fx_component_manifest(
     name = "gunit-runner-component_manifest",
-    testonly = True,
     component_name = "gunit-runner",
     includes = [
         "//sdk/lib/syslog:client.shard",
@@ -44,7 +42,6 @@ fx_component_manifest(
 
 fx_component(
     name = "gunit-runner-component",
-    testonly = True,
     compiled_manifest = ":gunit-runner-component_manifest",
     deps = [
         ":gunit_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/test_runners/gtest:gunit_bin

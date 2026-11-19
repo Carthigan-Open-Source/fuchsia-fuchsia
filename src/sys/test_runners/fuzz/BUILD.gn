@@ -13,7 +13,6 @@ group("tests") {
 # //src/sys/test_manager:pkg includes
 # //src/sys/test_runners/fuzz:fuzz-test-runner in subpackages.
 fuchsia_package("fuzz-test-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -52,7 +51,6 @@ fuchsia_package("fuzz-test-runner") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_binary("bin") {
-  testonly = true
   sources = [
     "src/launcher.rs",
     "src/main.rs",
@@ -75,25 +73,21 @@ rustc_binary("bin") {
 }
 
 fuchsia_component_manifest("fuzz-test-runner-component-manifest") {
-  testonly = true
   component_name = "fuzz-test-runner"
   manifest = "meta/fuzz_test_runner.cml"
 }
 
 fuchsia_component("fuzz-test-runner-component") {
-  testonly = true
   cm_label = ":fuzz-test-runner-component-manifest"
   deps = [ ":bin" ]
 }
 
 fuchsia_component_manifest("fuzz-starnix-test-runner-component-manifest") {
-  testonly = true
   component_name = "fuzz-starnix-test-runner"
   manifest = "meta/fuzz_starnix_test_runner.cml"
 }
 
 fuchsia_component("fuzz-starnix-test-runner-component") {
-  testonly = true
   cm_label = ":fuzz-starnix-test-runner-component-manifest"
   deps = [ ":bin" ]
 }

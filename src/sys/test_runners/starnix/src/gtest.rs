@@ -4,8 +4,10 @@
 
 use crate::{helpers, results_parser};
 use anyhow::{Context, Error};
+use fidl_fuchsia_component_runner as frunner;
 use fidl_fuchsia_test::{self as ftest, Result_ as TestResult, Status};
 use ftest::CaseListenerProxy;
+use fuchsia_async as fasync;
 use futures::AsyncBufReadExt;
 use futures::io::BufReader;
 use gtest_runner_lib::parser;
@@ -13,7 +15,6 @@ use gtest_runner_lib::parser::{IndividualTestOutputStatus, TestSuiteOutput};
 use helpers::TestType;
 use std::collections::HashMap;
 use test_runners_lib::cases::TestCaseInfo;
-use {fidl_fuchsia_component_runner as frunner, fuchsia_async as fasync};
 
 const DYNAMIC_SKIP_RESULT: &str = "SKIPPED";
 
@@ -275,7 +276,7 @@ pub fn create_tests_filter_arg(tests: &Vec<ftest::Invocation>, test_type: TestTy
     let mut test_filter_arg = helpers::format_arg(test_type, FILTER_ARG);
     for test in tests {
         let test_name = test.name.clone().expect("No test name.");
-        test_filter_arg = format!("{}{}:", test_filter_arg, &test_name);
+        test_filter_arg = format!("{}{}:", test_filter_arg, test_name);
     }
 
     test_filter_arg

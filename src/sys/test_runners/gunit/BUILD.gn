@@ -8,7 +8,6 @@ import("//build/components.gni")
 # //bundles/assembly/bazel_inputs bridge (//bundles/assembly:testing_support is
 # non-testonly).
 fuchsia_package("gunit-runner") {
-  testonly = true
   visibility = [
     ":*",
     "//bundles/assembly/*",
@@ -52,13 +51,11 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fuchsia_component_manifest("gunit-runner-component_manifest") {
-  testonly = true
   component_name = "gunit-runner"
   manifest = "meta/gunit_runner.cml"
 }
 
 fuchsia_component("gunit-runner-component") {
-  testonly = true
   cm_label = ":gunit-runner-component_manifest"
   deps = [ "//src/sys/test_runners/gtest:gunit_bin" ]
 }

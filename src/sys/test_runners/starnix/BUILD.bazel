@@ -32,7 +32,6 @@ exports_files(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = [
         "src/binder_latency.rs",
         "src/debian_guest.rs",
