@@ -311,24 +311,23 @@ fn build_generic_metadata_value(
 fn resolve_offer_config_id(
     offer: &DmlOffer,
     to_name: &str,
-    driver_config_map: &HashMap<String, String>,
-) -> Option<String> {
+) -> Result<Option<String>, anyhow::Error> {
     if let Some(config_id) = &offer.driver_config {
-        return Some(normalize_config_id(config_id));
+        return Ok(Some(normalize_config_id(config_id)));
     }
     if let Some(meta) = &offer.metadata {
         if let Some(id_str) = meta.id() {
-            return Some(normalize_config_id(id_str));
+            return Ok(Some(normalize_config_id(id_str)));
         }
-        return driver_config_map.get(to_name).cloned();
+        anyhow::bail!("metadata offer to '{to_name}' must name `id` or `driver_config`");
     }
     if offer.service.is_none() && (!offer.extra.is_empty() || offer.properties.is_some()) {
-        return driver_config_map.get(to_name).cloned();
+        anyhow::bail!("offer to '{to_name}' must name `driver_config`");
     }
     if offer.properties.is_some() && offer.service.is_some() {
-        return offer.service.as_ref().map(|s| normalize_config_id(s));
+        return Ok(offer.service.as_ref().map(|s| normalize_config_id(s)));
     }
-    None
+    Ok(None)
 }
 
 fn extract_offer_config_val(offer: &DmlOffer) -> Value {
@@ -356,10 +355,9 @@ fn extract_offer_config_val(offer: &DmlOffer) -> Value {
 fn process_offer_driver_config(
     offer: &DmlOffer,
     to_name: &str,
-    driver_config_map: &HashMap<String, String>,
     device: &mut fbdc::Device,
 ) -> Result<(), anyhow::Error> {
-    let Some(config_id) = resolve_offer_config_id(offer, to_name, driver_config_map) else {
+    let Some(config_id) = resolve_offer_config_id(offer, to_name)? else {
         return Ok(());
     };
 
@@ -604,21 +602,6 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
 
     let board_dml = load_dml_file_root(input_path)?;
 
-    // Build a mapping from driver DML names and child device names to their config IDs.
-    // 1. Initial mapping: Load each driver DML file and map the driver's DML name to its primary
-    // configuration ID
-    // 2. Child device mapping: In the child processing loop below, extract the driver name from
-    //    each child's component URL and insert a mapping from `child.name` to that `config_id`.
-    // This enables subsequent offer processing to resolve the config ID for a target device
-    // even when an offer does not specify an explicit `config` or metadata ID.
-    let mut driver_config_map: HashMap<String, String> = HashMap::new();
-    for dml_path in &args.driver_dml {
-        let driver_dml = load_driver_dml(Path::new(dml_path))?;
-        if let Some(config) = driver_dml.driver_configs.first() {
-            driver_config_map.insert(driver_dml.name, config.driver_config.clone());
-        }
-    }
-
     let mut devices = Vec::new();
     let mut aggregates = Vec::new();
 
@@ -639,15 +622,6 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
         }
         if child.publish_priority.is_some() {
             devices[idx].publish_priority = child.publish_priority;
-        }
-        // Map the child device name to its driver's config ID in `driver_config_map`.
-        if let Some(url) = &child.url {
-            // Extract driver name from component URL (e.g. "fuchsia-pkg://.../buttons#meta/buttons.cm" -> "buttons").
-            let driver_name =
-                url.split('#').next().and_then(|u| u.split('/').next_back()).unwrap_or("");
-            if let Some(config_id) = driver_config_map.get(driver_name) {
-                driver_config_map.insert(child.name.clone(), config_id.clone());
-            }
         }
 
         if !child.metadata.is_empty() {
@@ -741,7 +715,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
         }
         let to_name = strip_hash(&offer.to);
         let dev_idx = get_or_create_device_idx(&mut devices, &to_name, None);
-        process_offer_driver_config(offer, &to_name, &driver_config_map, &mut devices[dev_idx])?;
+        process_offer_driver_config(offer, &to_name, &mut devices[dev_idx])?;
         process_service_offer(
             offer,
             &to_name,
@@ -1192,7 +1166,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1252,7 +1225,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1328,7 +1300,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1413,7 +1384,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -1543,7 +1513,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -1627,7 +1596,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1678,7 +1646,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1729,7 +1696,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1780,7 +1746,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1831,7 +1796,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1882,7 +1846,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -1944,7 +1907,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2035,7 +1997,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2083,7 +2044,6 @@ mod tests {
                 fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
                 bind_output: Some(bind_out.to_str().unwrap().to_string()),
                 cml_output: Some(cml_out.to_str().unwrap().to_string()),
-                driver_dml: vec![],
             };
             compile_board(&args, "2026").unwrap();
             let fidl_bytes = fs::read(&fidl_out).unwrap();
@@ -2222,7 +2182,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -2270,7 +2229,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -2316,7 +2274,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -2379,7 +2336,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2464,7 +2420,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2537,7 +2492,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2630,7 +2584,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2744,42 +2697,12 @@ mod tests {
         )
         .unwrap();
 
-        let driver_file = temp_dir.join("buttons.dml");
-        fs::write(
-            &driver_file,
-            r##"{
-                "name": "buttons",
-                "capabilities": [
-                    {
-                        "service": "fuchsia.hardware.buttons.Service"
-                    },
-                    {
-                        "driver_config": "fuchsia.buttons.GpioButtonsMetadata",
-                        "properties": {
-                            "buttons": {
-                                "type": "vector",
-                                "max_count": 10,
-                                "element": { "type": "object" }
-                            },
-                            "gpios": {
-                                "type": "vector",
-                                "max_count": 10,
-                                "element": { "type": "object" }
-                            }
-                        }
-                    }
-                ]
-            }"##,
-        )
-        .unwrap();
-
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
             out_dir: None,
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![driver_file.to_str().unwrap().to_string()],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2805,11 +2728,108 @@ mod tests {
 
         // Clean up
         let _ = fs::remove_file(&main_file);
-        let _ = fs::remove_file(&driver_file);
         let _ = fs::remove_file(&fidl_out);
         let _ = fs::remove_file(&bind_out);
         let _ = fs::remove_file(&cml_out);
         let _ = fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_board_offer_without_driver_config_error() {
+        let temp_dir = std::env::temp_dir().join("test_temp_offer_without_driver_config");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let main_file = temp_dir.join("main.dml");
+        let fidl_out = temp_dir.join("board-config.fidl");
+        let bind_out = temp_dir.join("board.bind");
+        let cml_out = temp_dir.join("board.cml");
+
+        for offer_json in [
+            r##"{
+                "from": "#gpio-controller-ff634400",
+                "to": "#gpio-buttons",
+                "buttons": [{ "id": "POWER" }]
+            }"##,
+            r##"{
+                "from": "#gpio-controller-ff634400",
+                "to": "#gpio-buttons",
+                "properties": { "buttons": [{ "id": "POWER" }] }
+            }"##,
+        ] {
+            fs::write(
+                &main_file,
+                format!(
+                    r##"{{
+                        "name": "test_board",
+                        "children": [{{ "name": "gpio-buttons" }}],
+                        "offers": [{offer_json}]
+                    }}"##
+                ),
+            )
+            .unwrap();
+
+            let args = CompileBoardArgs {
+                input_file: main_file.to_str().unwrap().to_string(),
+                out_dir: None,
+                fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
+                bind_output: Some(bind_out.to_str().unwrap().to_string()),
+                cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            };
+
+            let err = compile_board(&args, "2026").unwrap_err().to_string();
+            assert!(
+                err.contains("offer to 'gpio-buttons' must name `driver_config`"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_board_metadata_offer_without_id_error() {
+        let temp_dir = std::env::temp_dir().join("test_temp_metadata_offer_without_id");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let main_file = temp_dir.join("main.dml");
+        let fidl_out = temp_dir.join("board-config.fidl");
+        let bind_out = temp_dir.join("board.bind");
+        let cml_out = temp_dir.join("board.cml");
+
+        fs::write(
+            &main_file,
+            r##"{
+                "name": "test_board",
+                "children": [{ "name": "gpio-buttons" }],
+                "offers": [
+                    {
+                        "to": "#gpio-buttons",
+                        "metadata": {
+                            "data": { "foo": 1 }
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        let args = CompileBoardArgs {
+            input_file: main_file.to_str().unwrap().to_string(),
+            out_dir: None,
+            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
+            bind_output: Some(bind_out.to_str().unwrap().to_string()),
+            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+        };
+
+        let err = compile_board(&args, "2026").unwrap_err().to_string();
+        assert!(
+            err.contains("metadata offer to 'gpio-buttons' must name `id` or `driver_config`"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2874,7 +2894,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -2993,7 +3012,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3095,7 +3113,6 @@ mod tests {
             fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
             bind_output: Some(bind_out.to_str().unwrap().to_string()),
             cml_output: Some(cml_out.to_str().unwrap().to_string()),
-            driver_dml: vec![],
         };
 
         compile_board(&args, "2026").unwrap();
@@ -3160,7 +3177,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3220,7 +3236,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3274,7 +3289,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3328,7 +3342,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3382,7 +3395,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3433,7 +3445,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3474,7 +3485,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
@@ -3517,7 +3527,6 @@ mod tests {
             fidl_output: None,
             bind_output: None,
             cml_output: None,
-            driver_dml: vec![],
         };
 
         let res = compile_board(&args, "2026");
