@@ -211,6 +211,22 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         delay = await self.thread.attach_all_nodes_to("0e080000000000010000")
         self.assertEqual(delay, 30000)
 
+    async def test_long_multi_chunk_response_exceeding_2000_bytes(self) -> None:
+        mock_socket = mock.MagicMock()
+        chunk_1 = ("fd00:1234::/64 paros med 1800\r\n" * 50).encode("utf-8")
+        chunk_2 = ("fd00:5678::/64 paros med 1800\r\n" * 50).encode("utf-8")
+        chunk_3 = b"Done\r\n"
+        mock_socket.read = mock.AsyncMock(
+            side_effect=[chunk_1, chunk_2, chunk_3]
+        )
+        self.thread._ot_cli_socket = mock_socket
+        self.thread._ready = True
+
+        output = await self.thread.run_ot_cli("netdata show")
+        lines = output.splitlines()
+        self.assertEqual(len(lines), 100)
+        self.assertGreater(len(output), 2500)
+
     async def test_transport_error_raises_honeydew_thread_error(self) -> None:
         self.thread._ready = True
         mock_device_proxy = mock.AsyncMock()
@@ -222,6 +238,15 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(HoneydewThreadError):
                 await self.thread.get_role()
+
+        mock_socket = mock.MagicMock()
+        mock_socket.write.side_effect = FcTransportStatus(
+            FcTransportStatus.FC_ERR_CHANNEL_WRITE
+        )
+        self.thread._ot_cli_socket = mock_socket
+        self.thread._ready = True
+        with self.assertRaises(HoneydewThreadError):
+            await self.thread.run_ot_cli("state")
 
 
 if __name__ == "__main__":

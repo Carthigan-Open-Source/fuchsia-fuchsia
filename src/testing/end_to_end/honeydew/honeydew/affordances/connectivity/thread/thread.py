@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 
 import fidl_fuchsia_factory_lowpan as f_factory_lowpan
 import fidl_fuchsia_lowpan_device as f_lowpan_device
@@ -23,6 +24,7 @@ from honeydew.affordances.connectivity.thread.errors import (
     ThreadDeviceNotFoundError,
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
+from honeydew.affordances.connectivity.thread.utils import ot_cli
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.transports.fuchsia_controller import (
@@ -38,6 +40,7 @@ _DATASET_CONNECTOR_CAPABILITY = "fuchsia.lowpan.thread.DatasetConnector"
 _REQUIRED_CAPABILITIES = [_FACTORY_LOOKUP_CAPABILITY]
 _DEFAULT_INTERFACE_NAME = "lowpan0"
 _DEFAULT_NETWORK_NAME = "OpenThread"
+_DEFAULT_CLI_TIMEOUT = 30.0
 _MAKE_READY_TIMEOUT = 15.0
 _MAKE_READY_RETRY_DELAY = 0.5
 
@@ -80,6 +83,13 @@ class Thread(Affordance, AsyncLazyReady):
         self._device_proxy: f_lowpan_device.DeviceClient | None = None
         self._dataset_proxy: f_lowpan_thread.DatasetClient | None = None
         self._ot_cli_socket: AsyncSocket | None = None
+        self._rx_buffer: str = ""
+        # Use an incremental UTF-8 decoder so multi-byte UTF-8 sequences split
+        # across consecutive `AsyncSocket.read()` chunks decode cleanly.
+        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(
+            errors="replace"
+        )
+        self._cli_lock = asyncio.Lock()
 
         self.verify_supported()
 
@@ -131,6 +141,8 @@ class Thread(Affordance, AsyncLazyReady):
                             server_socket=server_socket.take()
                         )
                         self._ot_cli_socket = AsyncSocket(client_socket)
+                        self._rx_buffer = ""
+                        self._utf8_decoder.reset()
                         return
                     except (FcTransportStatus, ZxStatus) as err:
                         last_err = err
@@ -154,6 +166,11 @@ class Thread(Affordance, AsyncLazyReady):
         self._factory_device_proxy = None
         self._device_proxy = None
         self._dataset_proxy = None
+        self._rx_buffer = ""
+        self._utf8_decoder.reset()
+        # `_cli_lock` does not need to be released explicitly here: closing
+        # `_ot_cli_socket` wakes any in-flight `read()`, and the `async with
+        # self._cli_lock:` block releases the lock on exit.
         self._ready = False
 
     def _connect_device_proxy(self) -> f_lowpan_device.DeviceClient:
@@ -191,6 +208,150 @@ class Thread(Affordance, AsyncLazyReady):
         )
         self._dataset_proxy = f_lowpan_thread.DatasetClient(client.take())
         return self._dataset_proxy
+
+    def _drain_pending_socket(self) -> None:
+        """Discards any unread bytes already sitting in the socket before a new command.
+
+        The `SetupOtCli` stream socket may contain unsolicited asynchronous
+        OpenThread CLI output or trailing prompt bytes that arrived between
+        commands. Performing non-blocking reads until `FC_ERR_SHOULD_WAIT` and
+        resetting `_rx_buffer` ensures stale bytes do not contaminate the next
+        command's response.
+
+        TODO(https://fxbug.dev/570921520): When `wait_for_cli_event()` is
+        implemented, buffer drained unsolicited lines into an event queue
+        instead of discarding them so asynchronous CLI events are not lost
+        across commands.
+        """
+        if self._ot_cli_socket is None:
+            return
+        while True:
+            try:
+                chunk = self._ot_cli_socket.socket.read()
+            except FcTransportStatus as status:
+                if (
+                    status.args
+                    and status.args[0] == FcTransportStatus.FC_ERR_SHOULD_WAIT
+                ):
+                    break
+                raise
+            if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+                break
+        self._rx_buffer = ""
+        self._utf8_decoder.reset()
+
+    async def _read_next_line(self) -> str:
+        """Reads from `_ot_cli_socket` until a full newline-terminated line is available."""
+        assert self._ot_cli_socket is not None
+        while "\n" not in self._rx_buffer:
+            chunk = await self._ot_cli_socket.read()
+            if not chunk:
+                raise HoneydewThreadError(
+                    "OT CLI socket closed unexpectedly (EOF)"
+                )
+            self._rx_buffer += self._utf8_decoder.decode(chunk)
+        raw_line, self._rx_buffer = self._rx_buffer.split("\n", 1)
+        return raw_line.rstrip("\r")
+
+    @ensure_ready
+    async def _send_raw_command(
+        self, command: str, timeout: float = _DEFAULT_CLI_TIMEOUT
+    ) -> str:
+        """Sends a command over the `SetupOtCli` socket and reads until `Done` or `Error`.
+
+        Args:
+            command: Raw OpenThread CLI command string to write to the socket
+                (e.g. `"state"`, `"ipaddr"`, or `"br omrprefix local"`).
+                Leading/trailing whitespace is stripped and a trailing newline
+                (`"\\n"`) is appended before sending.
+            timeout: Maximum time in seconds to wait for a terminal `"Done"` or
+                `"Error ..."` line before raising `HoneydewThreadError`.
+                Defaults to `_DEFAULT_CLI_TIMEOUT` (30.0s).
+
+        Returns:
+            Raw CRLF-joined response lines read from the socket up to and
+            including the terminal `"Done"` or `"Error ..."` line.
+
+        Raises:
+            HoneydewThreadError: If the command times out, the socket hits EOF,
+                or a Zircon/Fuchsia Controller transport error occurs.
+        """
+        assert self._ot_cli_socket is not None
+        async with self._cli_lock:
+            try:
+                self._drain_pending_socket()
+                cmd_bytes = f"{command.strip()}\n".encode("utf-8")
+                self._ot_cli_socket.write(cmd_bytes)
+
+                collected_lines: list[str] = []
+                async with asyncio.timeout(timeout):
+                    while True:
+                        line = await self._read_next_line()
+                        collected_lines.append(line)
+                        stripped = line.strip()
+                        if stripped.startswith("> "):
+                            stripped = stripped[2:].strip()
+                        if stripped == "Done" or stripped.startswith("Error "):
+                            break
+                return "\r\n".join(collected_lines) + "\r\n"
+            except TimeoutError as err:
+                raise HoneydewThreadError(
+                    f"Timed out after {timeout}s waiting for OT CLI response to '{command}'"
+                ) from err
+            except (FcTransportStatus, ZxStatus) as err:
+                self._close()
+                raise HoneydewThreadError(
+                    f"Transport error on OT CLI socket during '{command}'"
+                ) from err
+
+    async def run_ot_cli(self, command: str) -> str:
+        """Executes a raw OpenThread CLI command and returns the cleaned output.
+
+        Args:
+            command: OpenThread CLI command string to send (e.g. `"state"` or `"ipaddr"`).
+
+        Returns:
+            Newline-joined output lines with the echoed command, prompt (`>`), and
+            trailing `Done` marker stripped.
+
+        Raises:
+            HoneydewThreadError: If the CLI returns an `Error` line or the socket times out.
+        """
+        raw_output = await self._send_raw_command(command)
+        lines = ot_cli.parse_response(command, raw_output)
+        return "\n".join(lines)
+
+    async def wait_for_cli_event(
+        self, pattern: str, timeout: float = _DEFAULT_CLI_TIMEOUT
+    ) -> str:
+        """Waits for an unsolicited OpenThread CLI event line matching `pattern`.
+
+        Why this function is needed:
+        OpenThread CLI commands such as `udp` (incoming UDP packet
+        notifications: `<N> bytes from <ip> <port> <payload>`) and
+        `srp client callback` (`SRP client callback - error:OK`) emit
+        unsolicited asynchronous output lines directly onto the `SetupOtCli`
+        Zircon socket without a `Done` terminator. Because `lowpan-ot-driver`
+        forwards all `otCliOutputCallback` bytes exclusively to the CLI socket
+        and does not expose CLI-originated UDP or SRP client events via FIDL
+        callbacks, E2E test cases (such as bidirectional UDP Tx/Rx and SRP
+        client callback verification) need this method to capture asynchronous
+        CLI events.
+
+        Args:
+            pattern: Substring or regular expression pattern to match against
+                unsolicited OpenThread CLI output lines.
+            timeout: Maximum time in seconds to wait for a matching event line.
+
+        Returns:
+            The matched unsolicited CLI output line.
+        """
+        # TODO(https://fxbug.dev/570921520): Implement this method (together
+        # with buffering unsolicited lines in `_drain_pending_socket()`) when
+        # the first E2E test case calls `wait_for_cli_event()`. Currently kept
+        # as an empty placeholder because no test case invokes it yet.
+        del pattern, timeout
+        return ""
 
     @ensure_ready
     async def get_role(self) -> ThreadRole:
