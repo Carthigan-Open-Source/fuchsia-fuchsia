@@ -7,6 +7,8 @@
 #![deny(clippy::await_holding_lock)]
 
 pub mod commands;
+mod inspect;
+pub mod namespace;
 pub mod queue;
 pub mod queue_pair;
 pub mod registers;
