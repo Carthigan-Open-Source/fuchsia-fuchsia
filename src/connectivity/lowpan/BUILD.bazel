@@ -19,6 +19,7 @@ test_suite(
         "//src/connectivity/lowpan/lib/spinel_pack:tests",
         "//src/connectivity/lowpan/service:tests",
         "//src/connectivity/lowpan/tests",
+        "//src/connectivity/lowpan/tools/lowpanctl:tests",
     ],
 )
 
