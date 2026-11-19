@@ -83,11 +83,11 @@ rust_library(
     version = "1.0.1",
     deps = select({
         "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
-            "//third_party/rust_crates/vendor/psm-0.1.24:psm",  # aarch64-unknown-linux-gnu
+            "//third_party/rust_crates/vendor/psm-0.1.27:psm",  # aarch64-unknown-linux-gnu
             "//third_party/rust_crates/vendor/stacker-0.1.25:stacker",  # aarch64-unknown-linux-gnu
         ],
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [
-            "//third_party/rust_crates/vendor/psm-0.1.24:psm",  # x86_64-unknown-linux-gnu
+            "//third_party/rust_crates/vendor/psm-0.1.27:psm",  # x86_64-unknown-linux-gnu
             "//third_party/rust_crates/vendor/stacker-0.1.25:stacker",  # x86_64-unknown-linux-gnu
         ],
         "//conditions:default": [],

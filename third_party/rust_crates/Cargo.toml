@@ -986,7 +986,7 @@ rustflags = []
 [gn.package.proc-macro2."1.0.107"]
 rustflags = ["--cfg=span_locations", "--cfg=wrap_proc_macro"]
 
-[gn.package.psm."0.1.24"]
+[gn.package.psm."0.1.27"]
 # Has build script but no config needed.
 
 [gn.package.pulldown-cmark."0.13.6"]
