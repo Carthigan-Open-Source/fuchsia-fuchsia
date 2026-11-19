@@ -11,7 +11,10 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":net_interfaces_tests"],
-    visibility = ["//src/connectivity/network:__pkg__"],
+    visibility = [
+        "//src/connectivity/network:__pkg__",
+        "//src/connectivity/network/lib:__pkg__",
+    ],
 )
 
 alias(

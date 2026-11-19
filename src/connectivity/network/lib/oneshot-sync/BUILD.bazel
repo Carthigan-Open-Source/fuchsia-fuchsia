@@ -8,6 +8,13 @@ load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "host_tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tests = [":oneshot-sync-tests"],
+    visibility = ["//src/connectivity/network/lib:__pkg__"],
+)
+
 rustc_library(
     name = "oneshot-sync",
     srcs = ["src/lib.rs"],

@@ -8,6 +8,13 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tests = [":dns-server-watcher-test"],
+    visibility = ["//src/connectivity/network/lib:__pkg__"],
+)
+
 rustc_library(
     name = "dns_server_watcher",
     srcs = [
