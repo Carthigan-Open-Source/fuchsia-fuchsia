@@ -3393,6 +3393,7 @@ pub const ZX_IOMMU_MAX_DESC_LEN: usize = 4096;
 multiconst!(u32, [
     ZX_IOMMU_TYPE_STUB = 0;
     ZX_IOMMU_TYPE_INTEL = 1;
+    ZX_IOMMU_TYPE_ARM_SMMU = 2;
 ]);
 
 pub const ZX_SAMPLER_MIN_PERIOD: zx_duration_t = 10_000;
