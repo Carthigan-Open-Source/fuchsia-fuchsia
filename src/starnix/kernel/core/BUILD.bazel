@@ -457,8 +457,8 @@ rustc_test(
     edition = "2024",
     # Linking the lib tests requires a lot of memory.
     # Notes: if (is_asan || target_cpu == "riscv64"), linking is known to
-    # OOM on n2-standard-2.
-    # For other configurations, building on n2-standard-8 is significantly
+    # OOM on default RBE workers.
+    # For other configurations, building on large RBE workers is significantly
     # faster due to the memory usage.
     exec_properties = RBE_USE_LARGE_WORKER,
     link_deps = ["//src/starnix/kernel/syscall_loop:module_changes_breakpoint"],
