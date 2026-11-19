@@ -45,13 +45,16 @@ void Dwc3::EpSetConfig(Endpoint& ep, bool enable) {
 
 zx_status_t Dwc3::EpSetStall(Endpoint& ep, bool stall) {
   TRACE_DURATION("dwc3", "Dwc3::EpSetStall", "ep_num", ep.ep_num, "stall", stall);
+  ZX_DEBUG_ASSERT(ep.ep_num != kEp0In || !stall);
   if (!ep.enabled) {
     return ZX_ERR_BAD_STATE;
   }
 
   if (stall && !ep.stalled) {
     CmdEpSetStall(ep);
-  } else if (!stall && ep.stalled) {
+  } else if (!stall && ep.stalled && ep.ep_num > kEp0In) {
+    // DWC3 hardware clears control endpoint stalls automatically upon receiving the next SETUP
+    // token and forbids issuing DEPCSTALL to control endpoints.
     CmdEpClearStall(ep);
   }
 

@@ -810,8 +810,9 @@ TEST_F(UnmanagedTestFixture, WaitZlpInTransferCompleteMismatch) {
     // Mismatch: Send Transfer Complete on EP0 OUT instead of IN
     Dwc3TestHelper::HandleEp0TransferCompleteEvent(drv, 0);  // 0 is EP0 OUT
 
-    // Expectation: Stall and reset to Setup
-    EXPECT_TRUE(Dwc3TestHelper::IsEp0InStalled(drv));
+    // Expectation: Stall physical EP0 (ep0_.out) and reset to Setup
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
     EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
   });
 
@@ -870,8 +871,9 @@ TEST_F(UnmanagedTestFixture, WaitZlpInTransferNotReadyMismatch) {
     Dwc3TestHelper::HandleEp0TransferNotReadyEvent(
         drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);  // 0 is EP0 OUT
 
-    // Expectation: Stall and reset to Setup
-    EXPECT_TRUE(Dwc3TestHelper::IsEp0InStalled(drv));
+    // Expectation: Stall physical EP0 (ep0_.out) and reset to Setup
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
     EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
   });
 
@@ -3117,6 +3119,163 @@ TEST_F(UnmanagedTestFixture, ConfigureEndpointIsoch) {
   ASSERT_TRUE(result.is_error());
   ASSERT_TRUE(result.error_value().is_domain_error());
   EXPECT_EQ(result.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+  TearDownAndPowerOffDriver();
+}
+
+// Verifies that EP0 protocol stalls always issue DEPCMD::DEPSSTALL on physical EP0 (ep0_.out,
+// ep_num = 0) even when aborting DataIn or WaitZlpIn, never set ep0_.in.stalled, and clear
+// ep0_.out.stalled on the next Setup packet without issuing DEPCMD::DEPCSTALL.
+TEST_F(UnmanagedTestFixture, Ep0ProtocolStallsPhysicalEp0AndClearsOnNextSetup) {
+  SetUpAndPowerOnDriver();
+
+  auto ep0_out_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_clear_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  dut_.RunInEnvironmentTypeContext([ep0_out_stall_cmd_count, ep0_in_stall_cmd_count,
+                                    ep0_clear_stall_cmd_count](Environment& env) {
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback(
+        [ep0_out_stall_cmd_count, ep0_clear_stall_cmd_count](uint64_t val_raw) {
+          const uint32_t cmd_type =
+              DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmd_type == DEPCMD::DEPSSTALL) {
+            ep0_out_stall_cmd_count->fetch_add(1);
+          } else if (cmd_type == DEPCMD::DEPCSTALL) {
+            ep0_clear_stall_cmd_count->fetch_add(1);
+          }
+        });
+    env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback(
+        [ep0_in_stall_cmd_count, ep0_clear_stall_cmd_count](uint64_t val_raw) {
+          const uint32_t cmd_type =
+              DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmd_type == DEPCMD::DEPSSTALL) {
+            ep0_in_stall_cmd_count->fetch_add(1);
+          } else if (cmd_type == DEPCMD::DEPCSTALL) {
+            ep0_clear_stall_cmd_count->fetch_add(1);
+          }
+        });
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+
+    // 1. Trigger an opposite-direction XferNotReady(Data) on EP0 OUT (ep_num = 0) while in
+    // Ep0::State::DataIn, causing Ep0EndAndStall() to stall physical EP0 (ep0_.out).
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::DataIn);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
+    EXPECT_EQ(ep0_out_stall_cmd_count->load(), 1u);
+    EXPECT_EQ(ep0_in_stall_cmd_count->load(), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+
+    // 2. Deliver a new Setup packet (which causes hardware to clear physical EP0 stall state) and
+    // verify that software clears ep0_.out.stalled without issuing DEPCSTALL.
+    auto setup = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress), 5, 0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, setup);
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
+    EXPECT_EQ(ep0_clear_stall_cmd_count->load(), 0u);
+    Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/true);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+
+    // 3. Trigger a WaitZlpIn directional error and verify DEPCMD::DEPSSTALL is issued again on
+    // physical EP0 (ep0_.out).
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::WaitZlpIn);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
+    EXPECT_EQ(ep0_out_stall_cmd_count->load(), 2u);
+    EXPECT_EQ(ep0_in_stall_cmd_count->load(), 0u);
+    EXPECT_EQ(ep0_clear_stall_cmd_count->load(), 0u);
+  });
+
+  TearDownAndPowerOffDriver();
+}
+
+// Verifies that when a USB reset arrives while physical EP0 (ep0_.out) is stalled (before the next
+// Setup packet), Ep0Reset() -> EpReset() clears ep0_.out.stalled in software without issuing
+// DEPCMD::DEPCSTALL to control endpoints, whereas clearing a stall on a non-control endpoint
+// (ep_num > kEp0In) still issues DEPCMD::DEPCSTALL.
+TEST_F(UnmanagedTestFixture, Ep0ResetClearsStallInSoftwareWithoutIssuingClearStallCommand) {
+  SetUpAndPowerOnDriver();
+
+  auto ep0_out_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_clear_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep2_clear_stall_cmd_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  auto cleanup_depcmd2 = DeferClearDepcmdCallbacks(2);
+  dut_.RunInEnvironmentTypeContext([ep0_out_stall_cmd_count, ep0_clear_stall_cmd_count,
+                                    ep2_clear_stall_cmd_count](Environment& env) {
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback(
+        [ep0_out_stall_cmd_count, ep0_clear_stall_cmd_count](uint64_t val_raw) {
+          const uint32_t cmd_type =
+              DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmd_type == DEPCMD::DEPSSTALL) {
+            ep0_out_stall_cmd_count->fetch_add(1);
+          } else if (cmd_type == DEPCMD::DEPCSTALL) {
+            ep0_clear_stall_cmd_count->fetch_add(1);
+          }
+        });
+    env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback([ep0_clear_stall_cmd_count](
+                                                                 uint64_t val_raw) {
+      const uint32_t cmd_type = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      if (cmd_type == DEPCMD::DEPCSTALL) {
+        ep0_clear_stall_cmd_count->fetch_add(1);
+      }
+    });
+    env.reg_region()[DEPCMD::Get(2).addr()].SetWriteCallback([ep2_clear_stall_cmd_count](
+                                                                 uint64_t val_raw) {
+      const uint32_t cmd_type = DEPCMD::Get(2).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      if (cmd_type == DEPCMD::DEPCSTALL) {
+        ep2_clear_stall_cmd_count->fetch_add(1);
+      }
+    });
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+
+    // 1. Stall physical EP0 (ep0_.out).
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::DataIn);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    ASSERT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(ep0_out_stall_cmd_count->load(), 1u);
+
+    // 2. Trigger Ep0Reset() before the next Setup packet arrives; ep0_.out.stalled must clear to
+    // false in software without issuing DEPCSTALL on EP0 OUT or EP0 IN.
+    Dwc3TestHelper::Ep0Reset(drv);
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
+    EXPECT_EQ(ep0_clear_stall_cmd_count->load(), 0u);
+
+    // 3. Re-enable EP0 and verify a subsequent stall still issues DEPSSTALL on physical EP0.
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetEp0State(drv, Dwc3TestHelper::State::DataIn);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(ep0_out_stall_cmd_count->load(), 2u);
+
+    // 4. Verify non-control endpoints (ep_num > kEp0In) still issue DEPCSTALL when clearing stall.
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    Dwc3TestHelper::EpEnable(drv, uep->ep, true);
+    EXPECT_EQ(Dwc3TestHelper::EpSetStall(drv, uep->ep, true), ZX_OK);
+    EXPECT_TRUE(uep->ep.stalled);
+    EXPECT_EQ(Dwc3TestHelper::EpSetStall(drv, uep->ep, false), ZX_OK);
+    EXPECT_FALSE(uep->ep.stalled);
+    EXPECT_EQ(ep2_clear_stall_cmd_count->load(), 1u);
+    EXPECT_EQ(ep0_clear_stall_cmd_count->load(), 0u);
+  });
 
   TearDownAndPowerOffDriver();
 }

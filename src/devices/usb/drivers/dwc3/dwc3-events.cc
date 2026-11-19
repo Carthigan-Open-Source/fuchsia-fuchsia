@@ -90,7 +90,7 @@ void Dwc3::HandleEpEvent(uint32_t event) {
         if (ep0_.state == Ep0::State::Setup) {
           EpSetStall(ep0_.out, true);
         } else {
-          Ep0EndAndStall(ep0_.out);
+          Ep0EndAndStall();
           Ep0QueueSetup();
         }
         break;

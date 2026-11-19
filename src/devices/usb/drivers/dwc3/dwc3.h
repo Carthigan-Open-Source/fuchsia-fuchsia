@@ -495,7 +495,7 @@ class Dwc3 : public fdf::DriverBase2,
   void Ep0CancelTransfers();
   // Ends any ongoing transfers, retires uncompleted TRBs, and stalls the endpoint.
   // Used in preparation for gracefully restarting a failed control transfer.
-  void Ep0EndAndStall(Endpoint& ep);
+  void Ep0EndAndStall();
 
   // General EP stuff
   void EpEnable(Endpoint& ep, bool enable);
