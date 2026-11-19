@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ ":lowpan-integration-tests_package" ]
+  deps = [
+    ":lowpan-integration-tests_package",
+    "thread-integration-tests:tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

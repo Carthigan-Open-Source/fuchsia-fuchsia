@@ -14,6 +14,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
@@ -160,13 +161,20 @@ fx_packaged_binary(
     binary_name = "ot_rcp_fuchsia",
 )
 
-# Included by packages that launch the RCP as a component.
 fx_component(
     name = "ot-rcp-fuchsia-component",
     testonly = True,
     compiled_manifest = ":ot-rcp-fuchsia-manifest",
-    visibility = ["//src/connectivity/openthread/tests/ot-rcp-fuchsia:__subpackages__"],
     deps = [":bin_packaged"],
+)
+
+# Subpackaged by tests whose realms run the RCP
+# ("ot-rcp-fuchsia#meta/ot-rcp-fuchsia.cm"), through the GN wrapper in
+# BUILD.gn.
+fx_package(
+    name = "ot-rcp-fuchsia",
+    testonly = True,
+    components = [":ot-rcp-fuchsia-component"],
 )
 
 # The platform calls back into the OpenThread core (otTaskletsProcess,

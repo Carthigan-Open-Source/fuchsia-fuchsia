@@ -106,14 +106,20 @@ fx_component_manifest(
     manifest = "meta/rf-medium-dispatcher.cml",
 )
 
-# Included by test packages whose realms contain a medium
-# ("#meta/rf-medium-dispatcher.cm").
 fx_component(
     name = "rf-medium-dispatcher-component",
     testonly = True,
     compiled_manifest = ":rf-medium-dispatcher-manifest",
-    visibility = ["//src/connectivity/openthread/tests:__subpackages__"],
     deps = [":bin_packaged"],
+)
+
+# Subpackaged by tests whose realms contain a medium
+# ("rf-medium-dispatcher#meta/rf-medium-dispatcher.cm"), through the GN wrapper
+# in BUILD.gn.
+fx_package(
+    name = "rf-medium-dispatcher",
+    testonly = True,
+    components = [":rf-medium-dispatcher-component"],
 )
 
 rustc_test(

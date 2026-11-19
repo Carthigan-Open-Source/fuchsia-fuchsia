@@ -35,6 +35,7 @@ fidl("test.lowpan.rfsim") {
   ]
   visibility = [
     ":*",
+    "//src/connectivity/lowpan/tests/thread-integration-tests/*",
     "//src/connectivity/openthread/tests/*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
