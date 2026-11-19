@@ -17,10 +17,11 @@ if (is_host) {
 
   python_library("wlan_test_utils") {
     testonly = true
+    imports = [ "." ]
     sources = [
-      "__init__.py",
-      "odpm_utils.py",
-      "throughput_utils.py",
+      "wlan_test_utils/__init__.py",
+      "wlan_test_utils/odpm_utils.py",
+      "wlan_test_utils/throughput_utils.py",
     ]
     library_deps = [
       "//src/performance/lib/perf_publish",
