@@ -13,6 +13,7 @@ test_suite(
         "//src/graphics/display/lib/api-protocols/cpp:tests",
         "//src/graphics/display/lib/api-types/cpp:tests",
         "//src/graphics/display/lib/designware-dsi:tests",
+        "//src/graphics/display/lib/designware-hdmi:tests",
         "//src/graphics/display/lib/driver-framework-migration-utils/logging:tests",
         "//src/graphics/display/lib/driver-utils:tests",
         "//src/graphics/display/lib/edid:tests",
