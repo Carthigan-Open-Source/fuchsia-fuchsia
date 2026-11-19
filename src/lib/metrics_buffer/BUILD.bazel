@@ -25,7 +25,7 @@ fx_cc_library(
         "metrics_buffer.h",
         "metrics_impl.h",
     ],
-    # Uses Fuchsia-only FIDL, async-loop, component incoming, and sys/cpp APIs.
+    # Uses Fuchsia-only FIDL, async-loop, and component incoming APIs.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/media/drivers/amlogic_decoder:__pkg__",
@@ -33,13 +33,12 @@ fx_cc_library(
         "//src/sysmem/server:__pkg__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/driver/logging/cpp",
-        "//sdk/lib/sys/cpp",
     ],
     alwayslink = True,
 )
@@ -50,10 +49,9 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":metrics_buffer",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
-        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
-        "//sdk/lib/fdio",
-        "//sdk/lib/vfs/cpp",
+        "//sdk/lib/component/outgoing/cpp",
         "//src/lib/fxl/test:gtest_main",
         "@com_google_googletest//:gtest",
     ],

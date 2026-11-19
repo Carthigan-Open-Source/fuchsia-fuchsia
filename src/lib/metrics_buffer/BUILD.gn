@@ -50,13 +50,12 @@ if (is_fuchsia) {
       "//src/sysmem/server:*",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_hlcpp_conversion",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/driver/logging/cpp",
-      "//sdk/lib/sys/cpp",
     ]
   }
 }
@@ -65,10 +64,9 @@ if (is_fuchsia) {
     sources = [ "metrics_buffer_unittests.cc" ]
     deps = [
       ":metrics_buffer",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
-      "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
-      "//sdk/lib/fdio",
-      "//sdk/lib/vfs/cpp",
+      "//sdk/lib/component/outgoing/cpp",
       "//src/lib/fxl/test:gtest_main",
       "//third_party/googletest:gtest",
     ]
