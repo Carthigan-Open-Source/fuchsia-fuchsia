@@ -136,6 +136,14 @@ async fn run_mock_function(mut stream: fusb_function::UsbFunctionRequestStream) 
         }
     }
 }
+
+fn bulk_eps(
+    ep_in: fusb_endpoint::EndpointProxy,
+    ep_out: fusb_endpoint::EndpointProxy,
+) -> EndpointPair {
+    EndpointPair { ep_in, ep_in_addr: TEST_EP_IN_ADDR, ep_out, ep_out_addr: TEST_EP_OUT_ADDR }
+}
+
 #[fuchsia::test]
 async fn test_loopback() {
     let (ep_in_client, ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
@@ -178,6 +186,7 @@ async fn test_loopback() {
         &mut vmos_registered,
         u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
+        PipeType::Bulk,
     )
     .await
     .unwrap();
@@ -301,10 +310,7 @@ async fn test_vendor_requests() {
     scope.spawn_local(async move {
         let mut zero_function = UsbZeroFunctionDevice::new(
             func_client_proxy,
-            ep_in_proxy,
-            TEST_EP_IN_ADDR,
-            ep_out_proxy,
-            TEST_EP_OUT_ADDR,
+            bulk_eps(ep_in_proxy, ep_out_proxy),
             0,
             TestMode::SourceSink,
         );
@@ -545,7 +551,9 @@ async fn test_source_sink() {
     let ep_out_proxy = ep_out_client.into_proxy();
 
     let mut vmos_registered = false;
-    let _tasks = run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered).await.unwrap();
+    let _tasks = run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered, PipeType::Bulk)
+        .await
+        .unwrap();
 
     // Await setup events: ep_out registered (1), ep_in registered (1),
     // ep_out queued initial request (1), ep_in queued initial request (1)
@@ -635,17 +643,9 @@ async fn test_set_configured_source_sink_queues_full_vmo_requests() {
     let ep_i = ep_in_c.into_proxy();
     let ep_o = ep_out_c.into_proxy();
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            f_p,
-            ep_i,
-            TEST_EP_IN_ADDR,
-            ep_o,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::SourceSink,
-        )
-        .handle_requests(iface_s.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
+            .handle_requests(iface_s.into_stream())
+            .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -678,10 +678,7 @@ async fn test_endpoint_stall_state() {
 
     let mut device = UsbZeroFunctionDevice::new(
         func_client.into_proxy(),
-        ep_in_client.into_proxy(),
-        TEST_EP_IN_ADDR,
-        ep_out_client.into_proxy(),
-        TEST_EP_OUT_ADDR,
+        bulk_eps(ep_in_client.into_proxy(), ep_out_client.into_proxy()),
         0,
         TestMode::SourceSink,
     );
@@ -732,10 +729,7 @@ async fn test_standard_endpoint_halt() {
     scope.spawn_local(run_mock_function(func_s.into_stream()));
     let mut dev = UsbZeroFunctionDevice::new(
         func_c.into_proxy(),
-        ep_in_c.into_proxy(),
-        TEST_EP_IN_ADDR,
-        ep_out_c.into_proxy(),
-        TEST_EP_OUT_ADDR,
+        bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy()),
         0, // interface_num
         TestMode::SourceSink,
     );
@@ -893,17 +887,9 @@ async fn test_loopback_mode_and_set_interface() {
 
     let (f_p, ep_i, ep_o) = (func_c.into_proxy(), ep_in_c.into_proxy(), ep_out_c.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            f_p,
-            ep_i,
-            TEST_EP_IN_ADDR,
-            ep_o,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::Loopback,
-        )
-        .handle_requests(iface_s.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::Loopback)
+            .handle_requests(iface_s.into_stream())
+            .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -1101,7 +1087,9 @@ async fn test_source_sink_cancellation() {
 
     let mut vmos_registered = false;
     let (sink_task, source_task) =
-        run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered).await.unwrap();
+        run_source_sink(ep_in_proxy, ep_out_proxy, &mut vmos_registered, PipeType::Bulk)
+            .await
+            .unwrap();
 
     assert_eq!(event_out_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_out_rx.next().await, Some(MockEvent::RequestQueued));
@@ -1311,6 +1299,7 @@ async fn test_loopback_cancellation() {
         &mut vmos_registered,
         u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
+        PipeType::Bulk,
     )
     .await
     .unwrap();
@@ -1410,6 +1399,7 @@ async fn test_transfer_size_exceeds_vmo_size() {
         &mut vmos_registered,
         DEFAULT_VMO_SIZE + 1,
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
+        PipeType::Bulk,
     )
     .await;
     assert_eq!(res.err(), Some(Status::INVALID_ARGS));
@@ -1570,23 +1560,23 @@ fn test_get_usb_protocol_non_int_and_unknown_properties() {
 #[fuchsia::test]
 fn test_max_packet_size_for_speed_all_speeds() {
     assert_eq!(
-        UsbZeroFunctionDevice::max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full),
+        PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full),
         USB_MAX_PACKET_SIZE_FULL_SPEED
     );
     assert_eq!(
-        UsbZeroFunctionDevice::max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High),
+        PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High),
         USB_MAX_PACKET_SIZE_HIGH_SPEED
     );
     assert_eq!(
-        UsbZeroFunctionDevice::max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Super),
+        PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Super),
         USB_MAX_PACKET_SIZE_SUPER_SPEED
     );
     assert_eq!(
-        UsbZeroFunctionDevice::max_packet_size_for_speed(fusb_descriptor::UsbSpeed::EnhancedSuper),
+        PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::EnhancedSuper),
         USB_MAX_PACKET_SIZE_SUPER_SPEED
     );
     assert_eq!(
-        UsbZeroFunctionDevice::max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low),
+        PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low),
         USB_MAX_PACKET_SIZE_HIGH_SPEED
     );
 }
@@ -1706,17 +1696,9 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     let ep_i = ep_in_c.into_proxy();
     let ep_o = ep_out_c.into_proxy();
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            f_p,
-            ep_i,
-            TEST_EP_IN_ADDR,
-            ep_o,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::SourceSink,
-        )
-        .handle_requests(iface_s.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
+            .handle_requests(iface_s.into_stream())
+            .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -1972,17 +1954,9 @@ async fn test_set_configured_superspeed() {
     let ep_i = ep_in_c.into_proxy();
     let ep_o = ep_out_c.into_proxy();
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            f_p,
-            ep_i,
-            TEST_EP_IN_ADDR,
-            ep_o,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::SourceSink,
-        )
-        .handle_requests(iface_s.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
+            .handle_requests(iface_s.into_stream())
+            .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -2042,17 +2016,9 @@ async fn test_loopback_scatter_gather() {
 
     let (f_p, ep_i, ep_o) = (func_c.into_proxy(), ep_in_c.into_proxy(), ep_out_c.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            f_p,
-            ep_i,
-            TEST_EP_IN_ADDR,
-            ep_o,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::Loopback,
-        )
-        .handle_requests(iface_s.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::Loopback)
+            .handle_requests(iface_s.into_stream())
+            .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -2354,20 +2320,11 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
     );
 
     let function_proxy = function_client.into_proxy();
-    let endpoint_in_proxy = endpoint_in_client.into_proxy();
-    let endpoint_out_proxy = endpoint_out_client.into_proxy();
+    let bulk_pair = bulk_eps(endpoint_in_client.into_proxy(), endpoint_out_client.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            function_proxy,
-            endpoint_in_proxy,
-            TEST_EP_IN_ADDR,
-            endpoint_out_proxy,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::SourceSink,
-        )
-        .handle_requests(interface_server.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(function_proxy, bulk_pair, 0, TestMode::SourceSink)
+            .handle_requests(interface_server.into_stream())
+            .await;
     });
 
     let proxy = interface_client.into_proxy();
@@ -2491,20 +2448,11 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
     ));
 
     let function_proxy = function_client.into_proxy();
-    let endpoint_in_proxy = endpoint_in_client.into_proxy();
-    let endpoint_out_proxy = endpoint_out_client.into_proxy();
+    let bulk_pair = bulk_eps(endpoint_in_client.into_proxy(), endpoint_out_client.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(
-            function_proxy,
-            endpoint_in_proxy,
-            TEST_EP_IN_ADDR,
-            endpoint_out_proxy,
-            TEST_EP_OUT_ADDR,
-            0,
-            TestMode::Loopback,
-        )
-        .handle_requests(interface_server.into_stream())
-        .await;
+        UsbZeroFunctionDevice::new(function_proxy, bulk_pair, 0, TestMode::Loopback)
+            .handle_requests(interface_server.into_stream())
+            .await;
     });
 
     let proxy = interface_client.into_proxy();

@@ -38,6 +38,7 @@ const USB_ZERO_IN_VMO_ID: u64 = 100;
 const QUEUE_DEPTH: usize = 32;
 
 const SG_IN_SHORT_ZLP_FLAG: u16 = 1;
+const SG_TARGET_BULK: u16 = 0;
 
 const USB_ZERO_WRITE_PAYLOAD: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
 const USB_ZERO_READ_PAYLOAD: &[u8] = &[0x12, 0x34, 0x56, 0x78];
@@ -116,6 +117,109 @@ impl TryFrom<u8> for TestMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PipeType {
+    Bulk,
+}
+
+impl PipeType {
+    fn request_info(self) -> fusb_request::RequestInfo {
+        match self {
+            Self::Bulk => fusb_request::RequestInfo::Bulk(fusb_request::BulkRequestInfo::default()),
+        }
+    }
+
+    fn max_packet_size_for_speed(self, speed: fusb_descriptor::UsbSpeed) -> u16 {
+        match self {
+            Self::Bulk => match speed {
+                fusb_descriptor::UsbSpeed::Full => USB_MAX_PACKET_SIZE_FULL_SPEED,
+                fusb_descriptor::UsbSpeed::High => USB_MAX_PACKET_SIZE_HIGH_SPEED,
+                fusb_descriptor::UsbSpeed::Super | fusb_descriptor::UsbSpeed::EnhancedSuper => {
+                    USB_MAX_PACKET_SIZE_SUPER_SPEED
+                }
+                _ => USB_MAX_PACKET_SIZE_HIGH_SPEED,
+            },
+        }
+    }
+
+    fn endpoint_configuration(
+        self,
+        speed: fusb_descriptor::UsbSpeed,
+    ) -> fusb_function::EndpointConfiguration {
+        let w_max_packet_size = self.max_packet_size_for_speed(speed);
+        let (ep_type, b_interval, w_bytes_per_interval) = match self {
+            Self::Bulk => (fusb_descriptor::EndpointType::Bulk, 0, 0),
+        };
+        let super_speed_companion = matches!(
+            speed,
+            fusb_descriptor::UsbSpeed::Super | fusb_descriptor::UsbSpeed::EnhancedSuper
+        )
+        .then_some(fusb_function::SuperSpeedEndpointCompanionDescriptor {
+            b_max_burst: 0,
+            bm_attributes: 0,
+            w_bytes_per_interval,
+        });
+        fusb_function::EndpointConfiguration {
+            descriptor: Some(fusb_function::EndpointDescriptor {
+                bm_attributes: ep_type.into_primitive(),
+                w_max_packet_size,
+                b_interval,
+            }),
+            super_speed_companion,
+            ..Default::default()
+        }
+    }
+}
+
+type EndpointTaskPair = (fasync::Task<()>, fasync::Task<()>);
+
+struct EndpointPair {
+    ep_in: fusb_endpoint::EndpointProxy,
+    ep_in_addr: u8,
+    ep_out: fusb_endpoint::EndpointProxy,
+    ep_out_addr: u8,
+}
+
+struct PipeState {
+    pipe_type: PipeType,
+    ep_in: fusb_endpoint::EndpointProxy,
+    ep_in_addr: u8,
+    ep_out: fusb_endpoint::EndpointProxy,
+    ep_out_addr: u8,
+    vmos_registered: bool,
+    tasks: Option<EndpointTaskPair>,
+    requeue_rx: Option<mpsc::UnboundedReceiver<usize>>,
+    sg_config: Rc<RefCell<ScatterGatherConfig>>,
+}
+
+impl PipeState {
+    fn new(pipe_type: PipeType, eps: EndpointPair) -> Self {
+        Self {
+            pipe_type,
+            ep_in: eps.ep_in,
+            ep_in_addr: eps.ep_in_addr,
+            ep_out: eps.ep_out,
+            ep_out_addr: eps.ep_out_addr,
+            vmos_registered: false,
+            tasks: None,
+            requeue_rx: None,
+            sg_config: Rc::new(RefCell::new(ScatterGatherConfig::default())),
+        }
+    }
+
+    fn endpoint_addrs(&self) -> [u8; 2] {
+        [self.ep_in_addr, self.ep_out_addr]
+    }
+
+    fn endpoints(&self) -> [(u8, &fusb_endpoint::EndpointProxy); 2] {
+        [(self.ep_in_addr, &self.ep_in), (self.ep_out_addr, &self.ep_out)]
+    }
+
+    fn is_active(&self) -> bool {
+        self.vmos_registered || self.tasks.is_some()
+    }
+}
+
 struct UsbZeroFunction {
     // Stored to keep the driver node handle alive per Fuchsia component driver lifecycle rules.
     _node: Node,
@@ -126,20 +230,13 @@ struct UsbZeroFunction {
 
 struct UsbZeroFunctionDevice {
     function_client: fusb_function::UsbFunctionProxy,
-    ep_in: fusb_endpoint::EndpointProxy,
-    ep_in_addr: u8,
-    ep_out: fusb_endpoint::EndpointProxy,
-    ep_out_addr: u8,
+    bulk: PipeState,
     interface_num: u8,
     is_configured: bool,
-    vmos_registered: bool,
-    endpoint_tasks: Option<(fasync::Task<()>, fasync::Task<()>)>,
-    requeue_rx: Option<mpsc::UnboundedReceiver<usize>>,
     mode: TestMode,
     speed: Option<fusb_descriptor::UsbSpeed>,
     stalled_endpoints: Vec<u8>,
     control_loopback_buf: Vec<u8>,
-    sg_config: Rc<RefCell<ScatterGatherConfig>>,
 }
 
 const BIND_USB_PROTOCOL_KEY: &str = "fuchsia.BIND_USB_PROTOCOL";
@@ -288,15 +385,11 @@ impl Driver for UsbZeroFunction {
         let ep_out = ep_out_client.into_proxy();
 
         let function_client_clone = function_client.clone();
-        let ep_in_clone = ep_in.clone();
-        let ep_out_clone = ep_out.clone();
+        let bulk_eps = EndpointPair { ep_in, ep_in_addr, ep_out, ep_out_addr };
         scope.spawn_local(async move {
             let mut device = UsbZeroFunctionDevice::new(
                 function_client_clone,
-                ep_in_clone,
-                ep_in_addr,
-                ep_out_clone,
-                ep_out_addr,
+                bulk_eps,
                 interface_num,
                 initial_mode,
             );
@@ -340,30 +433,41 @@ async fn configure_ep(
 impl UsbZeroFunctionDevice {
     fn new(
         function_client: fusb_function::UsbFunctionProxy,
-        ep_in: fusb_endpoint::EndpointProxy,
-        ep_in_addr: u8,
-        ep_out: fusb_endpoint::EndpointProxy,
-        ep_out_addr: u8,
+        bulk_eps: EndpointPair,
         interface_num: u8,
         mode: TestMode,
     ) -> Self {
         Self {
             function_client,
-            ep_in,
-            ep_in_addr,
-            ep_out,
-            ep_out_addr,
+            bulk: PipeState::new(PipeType::Bulk, bulk_eps),
             interface_num,
             is_configured: false,
-            vmos_registered: false,
-            endpoint_tasks: None,
-            requeue_rx: None,
             mode,
             speed: None,
             stalled_endpoints: Vec::new(),
             control_loopback_buf: Vec::new(),
-            sg_config: Rc::new(RefCell::new(ScatterGatherConfig::default())),
         }
+    }
+
+    fn pipes(&self) -> [&PipeState; 1] {
+        [&self.bulk]
+    }
+
+    fn pipes_mut(&mut self) -> [&mut PipeState; 1] {
+        [&mut self.bulk]
+    }
+
+    fn interface_endpoint_addrs(&self) -> [u8; USB_ZERO_NUM_ENDPOINTS as usize] {
+        [self.bulk.ep_in_addr, self.bulk.ep_out_addr]
+    }
+
+    /// Returns the type of the pipe that owns `ep_addr`, defaulting to `PipeType::Bulk` for
+    /// addresses outside this interface.
+    fn pipe_type_for_endpoint(&self, ep_addr: u8) -> PipeType {
+        self.pipes()
+            .into_iter()
+            .find(|p| p.endpoint_addrs().contains(&ep_addr))
+            .map_or(PipeType::Bulk, |p| p.pipe_type)
     }
 
     /// Resets the halt state and data toggle for all endpoints associated with this interface,
@@ -373,7 +477,7 @@ impl UsbZeroFunctionDevice {
             self.stalled_endpoints.clear();
             return;
         }
-        for ep_addr in [self.ep_in_addr, self.ep_out_addr] {
+        for ep_addr in self.interface_endpoint_addrs() {
             if let Err(e) = self.clear_endpoint_stall(ep_addr).await {
                 warn!("Failed to clear endpoint stall for {}: {:?}", ep_addr, e);
             }
@@ -393,39 +497,42 @@ impl UsbZeroFunctionDevice {
     }
 
     async fn cleanup_endpoints(&mut self) {
-        let had_tasks = if let Some((read_task, write_task)) = self.endpoint_tasks.take() {
-            let _ = join(read_task.abort(), write_task.abort()).await;
-            true
-        } else {
-            false
-        };
-        let was_active = self.is_configured || self.vmos_registered || had_tasks;
-        self.requeue_rx = None;
+        let mut had_tasks = false;
+        for pipe in self.pipes_mut() {
+            if let Some((read_task, write_task)) = pipe.tasks.take() {
+                let _ = join(read_task.abort(), write_task.abort()).await;
+                had_tasks = true;
+            }
+            pipe.requeue_rx = None;
+        }
+        let was_active =
+            self.is_configured || had_tasks || self.pipes().iter().any(|p| p.vmos_registered);
         self.is_configured = false;
         if was_active {
-            for (ep_addr, ep) in [(self.ep_in_addr, &self.ep_in), (self.ep_out_addr, &self.ep_out)]
-            {
-                // ZX_ERR_IO_NOT_PRESENT and closed channels are expected on disconnect/teardown.
-                match ep.cancel_all().await {
-                    Ok(Ok(())) | Ok(Err(zx::sys::ZX_ERR_IO_NOT_PRESENT)) => {}
-                    Err(err) if err.is_closed() => {}
-                    Ok(Err(raw)) => {
-                        warn!(
-                            "Failed to cancel requests on endpoint {:#x}: {:?}",
-                            ep_addr,
-                            Status::err_from_raw(raw)
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            "FIDL error canceling requests on endpoint {:#x}: {:?}",
-                            ep_addr, err
-                        );
+            for pipe in self.pipes() {
+                for (ep_addr, ep) in pipe.endpoints() {
+                    // ZX_ERR_IO_NOT_PRESENT and closed channels are expected on disconnect/teardown.
+                    match ep.cancel_all().await {
+                        Ok(Ok(())) | Ok(Err(zx::sys::ZX_ERR_IO_NOT_PRESENT)) => {}
+                        Err(err) if err.is_closed() => {}
+                        Ok(Err(raw)) => {
+                            warn!(
+                                "Failed to cancel requests on endpoint {:#x}: {:?}",
+                                ep_addr,
+                                Status::err_from_raw(raw)
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "FIDL error canceling requests on endpoint {:#x}: {:?}",
+                                ep_addr, err
+                            );
+                        }
                     }
                 }
             }
         }
-        for ep_addr in [self.ep_in_addr, self.ep_out_addr] {
+        for ep_addr in self.interface_endpoint_addrs() {
             // ZX_ERR_IO_NOT_PRESENT and closed channels are expected on disconnect/teardown.
             match self.function_client.disable_endpoint(ep_addr).await {
                 Ok(Ok(())) | Ok(Err(zx::sys::ZX_ERR_IO_NOT_PRESENT)) => {}
@@ -442,23 +549,29 @@ impl UsbZeroFunctionDevice {
                 }
             }
         }
-        if self.vmos_registered {
+        if self.pipes().iter().any(|p| p.vmos_registered) {
             let in_ids: Vec<u64> =
                 (USB_ZERO_IN_VMO_ID..USB_ZERO_IN_VMO_ID + QUEUE_DEPTH as u64).collect();
             let out_ids: Vec<u64> =
                 (USB_ZERO_OUT_VMO_ID..USB_ZERO_OUT_VMO_ID + QUEUE_DEPTH as u64).collect();
-            let _ = self.ep_in.unregister_vmos(&in_ids).await;
-            let _ = self.ep_out.unregister_vmos(&out_ids).await;
-            self.vmos_registered = false;
-        }
-        if was_active {
-            for ep in [&self.ep_in, &self.ep_out] {
-                let mut events = ep.take_event_stream();
-                while let Some(Some(Ok(_))) = events.next().now_or_never() {}
+            for pipe in self.pipes_mut() {
+                if pipe.vmos_registered {
+                    let _ = pipe.ep_in.unregister_vmos(&in_ids).await;
+                    let _ = pipe.ep_out.unregister_vmos(&out_ids).await;
+                    pipe.vmos_registered = false;
+                }
             }
         }
-        {
-            let mut sg = self.sg_config.borrow_mut();
+        if was_active {
+            for pipe in self.pipes() {
+                for (_ep_addr, ep) in pipe.endpoints() {
+                    let mut events = ep.take_event_stream();
+                    while let Some(Some(Ok(_))) = events.next().now_or_never() {}
+                }
+            }
+        }
+        for pipe in self.pipes() {
+            let mut sg = pipe.sg_config.borrow_mut();
             sg.in_flight_out = 0;
             sg.requeue_on_cancel = false;
         }
@@ -503,44 +616,20 @@ impl UsbZeroFunctionDevice {
         Ok(())
     }
 
-    fn max_packet_size_for_speed(speed: fusb_descriptor::UsbSpeed) -> u16 {
-        match speed {
-            fusb_descriptor::UsbSpeed::Full => USB_MAX_PACKET_SIZE_FULL_SPEED,
-            fusb_descriptor::UsbSpeed::High => USB_MAX_PACKET_SIZE_HIGH_SPEED,
-            fusb_descriptor::UsbSpeed::Super | fusb_descriptor::UsbSpeed::EnhancedSuper => {
-                USB_MAX_PACKET_SIZE_SUPER_SPEED
-            }
-            _ => USB_MAX_PACKET_SIZE_HIGH_SPEED,
-        }
-    }
-
-    /// Configures and activates the IN and OUT bulk endpoints.
+    /// Configures and activates the interface endpoints.
     async fn activate_endpoints(&self, speed: fusb_descriptor::UsbSpeed) -> Result<(), Status> {
-        let w_max_packet_size = Self::max_packet_size_for_speed(speed);
-        let super_speed_companion = match speed {
-            fusb_descriptor::UsbSpeed::Super | fusb_descriptor::UsbSpeed::EnhancedSuper => {
-                Some(fusb_function::SuperSpeedEndpointCompanionDescriptor {
-                    b_max_burst: 0,
-                    bm_attributes: 0,
-                    w_bytes_per_interval: 0,
-                })
+        let mut configured_addrs = Vec::with_capacity(USB_ZERO_NUM_ENDPOINTS as usize);
+        for pipe in self.pipes() {
+            let ep_config = pipe.pipe_type.endpoint_configuration(speed);
+            for ep_addr in pipe.endpoint_addrs() {
+                if let Err(e) = configure_ep(&self.function_client, ep_addr, &ep_config).await {
+                    for prev_addr in configured_addrs {
+                        let _ = self.function_client.disable_endpoint(prev_addr).await;
+                    }
+                    return Err(e);
+                }
+                configured_addrs.push(ep_addr);
             }
-            _ => None,
-        };
-        let ep_config = fusb_function::EndpointConfiguration {
-            descriptor: Some(fusb_function::EndpointDescriptor {
-                bm_attributes: fusb_descriptor::EndpointType::Bulk.into_primitive(),
-                w_max_packet_size,
-                b_interval: 0,
-            }),
-            super_speed_companion: super_speed_companion.clone(),
-            ..Default::default()
-        };
-
-        configure_ep(&self.function_client, self.ep_in_addr, &ep_config).await?;
-        if let Err(e) = configure_ep(&self.function_client, self.ep_out_addr, &ep_config).await {
-            let _ = self.function_client.disable_endpoint(self.ep_in_addr).await;
-            return Err(e);
         }
         Ok(())
     }
@@ -549,44 +638,59 @@ impl UsbZeroFunctionDevice {
         &mut self,
         configured: bool,
         speed: fusb_descriptor::UsbSpeed,
-    ) -> Result<Option<(fasync::Task<()>, fasync::Task<()>)>, Status> {
+    ) -> Result<(), Status> {
         self.cleanup_endpoints().await;
         self.speed = if configured { Some(speed) } else { None };
-        if configured {
-            self.activate_endpoints(speed).await?;
-            let res = match self.mode {
-                TestMode::SourceSink => {
-                    run_source_sink(
-                        self.ep_in.clone(),
-                        self.ep_out.clone(),
-                        &mut self.vmos_registered,
-                    )
-                    .await
-                }
-                TestMode::Loopback => run_loopback(
-                    self.ep_in.clone(),
-                    self.ep_out.clone(),
-                    &mut self.vmos_registered,
-                    Self::max_packet_size_for_speed(speed).into(),
-                    self.sg_config.clone(),
+        if !configured {
+            return Ok(());
+        }
+
+        self.activate_endpoints(speed).await?;
+
+        let mode = self.mode;
+        let mut start_err = None;
+        for pipe in self.pipes_mut() {
+            let res = match mode {
+                TestMode::SourceSink => run_source_sink(
+                    pipe.ep_in.clone(),
+                    pipe.ep_out.clone(),
+                    &mut pipe.vmos_registered,
+                    pipe.pipe_type,
                 )
                 .await
-                .map(|(r_task, w_task, requeue_rx)| {
-                    self.requeue_rx = Some(requeue_rx);
-                    (r_task, w_task)
+                .map(|tasks| {
+                    pipe.tasks = Some(tasks);
                 }),
-            };
-            match res {
-                Ok((r_task, w_task)) => Ok(Some((r_task, w_task))),
-                Err(e) => {
-                    self.cleanup_endpoints().await;
-                    Err(e)
+                TestMode::Loopback => {
+                    let transfer_size = pipe.pipe_type.max_packet_size_for_speed(speed).into();
+                    run_loopback(
+                        pipe.ep_in.clone(),
+                        pipe.ep_out.clone(),
+                        &mut pipe.vmos_registered,
+                        transfer_size,
+                        pipe.sg_config.clone(),
+                        pipe.pipe_type,
+                    )
+                    .await
+                    .map(|(read_task, write_task, requeue_rx)| {
+                        pipe.tasks = Some((read_task, write_task));
+                        pipe.requeue_rx = Some(requeue_rx);
+                    })
                 }
+            };
+            if let Err(e) = res {
+                start_err = Some(e);
+                break;
             }
-        } else {
-            Ok(None)
         }
+
+        if let Some(e) = start_err {
+            self.cleanup_endpoints().await;
+            return Err(e);
+        }
+        Ok(())
     }
+
     async fn handle_vendor_request(
         &mut self,
         vendor_req: VendorRequest,
@@ -613,16 +717,7 @@ impl UsbZeroFunctionDevice {
             VendorRequest::ConfigureEndpoint => {
                 let ep_addr = validate_vendor_out_request(setup, write)?;
                 let speed = self.speed.unwrap_or(fusb_descriptor::UsbSpeed::High);
-                let w_max_packet_size = Self::max_packet_size_for_speed(speed);
-                let ep_config = fusb_function::EndpointConfiguration {
-                    descriptor: Some(fusb_function::EndpointDescriptor {
-                        bm_attributes: fusb_descriptor::EndpointType::Bulk.into_primitive(),
-                        w_max_packet_size,
-                        b_interval: 0,
-                    }),
-                    super_speed_companion: None,
-                    ..Default::default()
-                };
+                let ep_config = self.pipe_type_for_endpoint(ep_addr).endpoint_configuration(speed);
                 configure_ep(&self.function_client, ep_addr, &ep_config).await?;
                 Ok(Vec::new())
             }
@@ -727,6 +822,13 @@ impl UsbZeroFunctionDevice {
                 {
                     return Err(Status::INVALID_ARGS);
                 }
+                let is_configured = self.is_configured;
+                let mode = self.mode;
+                let pipe = match setup.w_index {
+                    SG_TARGET_BULK => &mut self.bulk,
+                    _ => return Err(Status::INVALID_ARGS),
+                };
+
                 let mut new_config = if write.is_empty() {
                     ScatterGatherConfig::default()
                 } else {
@@ -780,21 +882,21 @@ impl UsbZeroFunctionDevice {
                     }
                 };
 
-                if self.is_configured && self.mode == TestMode::Loopback {
+                if is_configured && mode == TestMode::Loopback {
                     let expected_requeued = {
-                        let mut sg = self.sg_config.borrow_mut();
+                        let mut sg = pipe.sg_config.borrow_mut();
                         let in_flight = sg.in_flight_out;
                         new_config.in_flight_out = in_flight;
                         new_config.requeue_on_cancel = in_flight > 0;
                         *sg = new_config;
-                        if let Some(rx) = &mut self.requeue_rx {
-                            while let Ok(_) = rx.try_recv() {}
+                        if let Some(rx) = pipe.requeue_rx.as_mut() {
+                            while rx.try_recv().is_ok() {}
                         }
                         in_flight
                     };
-                    let _ = self.ep_in.cancel_all().await;
-                    let _ = self.ep_out.cancel_all().await;
-                    if let Some(rx) = &mut self.requeue_rx {
+                    let _ = pipe.ep_in.cancel_all().await;
+                    let _ = pipe.ep_out.cancel_all().await;
+                    if let Some(rx) = pipe.requeue_rx.as_mut() {
                         let mut requeued = 0;
                         while requeued < expected_requeued {
                             let Some(n) = rx.next().await else {
@@ -803,9 +905,9 @@ impl UsbZeroFunctionDevice {
                             requeued += n;
                         }
                     }
-                    self.sg_config.borrow_mut().requeue_on_cancel = false;
+                    pipe.sg_config.borrow_mut().requeue_on_cancel = false;
                 } else {
-                    *self.sg_config.borrow_mut() = new_config;
+                    *pipe.sg_config.borrow_mut() = new_config;
                 }
                 Ok(Vec::new())
             }
@@ -829,7 +931,7 @@ impl UsbZeroFunctionDevice {
             return Err(Status::NOT_SUPPORTED);
         }
         let ep_addr = (setup.w_index & 0xff) as u8;
-        if ![self.ep_in_addr, self.ep_out_addr].contains(&ep_addr) {
+        if !self.interface_endpoint_addrs().contains(&ep_addr) {
             return Err(Status::NOT_SUPPORTED);
         }
         Ok(ep_addr)
@@ -855,7 +957,7 @@ impl UsbZeroFunctionDevice {
                         && setup.w_index <= 0xff
                     {
                         let ep_addr = (setup.w_index & 0xff) as u8;
-                        if [self.ep_in_addr, self.ep_out_addr].contains(&ep_addr)
+                        if self.interface_endpoint_addrs().contains(&ep_addr)
                             || (ep_addr & fusb_descriptor::ENDPOINT_NUMBER_MASK) == 0
                         {
                             let is_stalled = self.stalled_endpoints.contains(&ep_addr);
@@ -942,11 +1044,9 @@ impl UsbZeroFunctionDevice {
                     responder,
                 } => {
                     info!("Set configured: {}", configured);
-                    let status = self.handle_set_configured(configured, speed).await;
 
-                    match status {
-                        Ok(tasks) => {
-                            self.endpoint_tasks = tasks;
+                    match self.handle_set_configured(configured, speed).await {
+                        Ok(()) => {
                             self.is_configured = configured;
                             let _ = responder.send(Ok(()));
                         }
@@ -969,7 +1069,7 @@ impl UsbZeroFunctionDevice {
                 }
             }
         }
-        if self.is_configured || self.vmos_registered || self.endpoint_tasks.is_some() {
+        if self.is_configured || self.pipes().iter().any(|p| p.is_active()) {
             self.cleanup_endpoints().await;
         }
         info!("handle_requests exiting");
@@ -1005,7 +1105,7 @@ async fn register_vmos(
     response.into_iter().map(|mut h| h.vmo.take().ok_or(Status::INTERNAL)).collect()
 }
 
-fn make_bulk_request(vmo_id: u64, offset: u64, size: u64) -> fusb_request::Request {
+fn make_request(vmo_id: u64, offset: u64, size: u64, pipe_type: PipeType) -> fusb_request::Request {
     fusb_request::Request {
         data: Some(vec![fusb_request::BufferRegion {
             buffer: Some(fusb_request::Buffer::VmoId(vmo_id)),
@@ -1014,17 +1114,16 @@ fn make_bulk_request(vmo_id: u64, offset: u64, size: u64) -> fusb_request::Reque
             ..Default::default()
         }]),
         defer_completion: Some(false),
-        information: Some(
-            fusb_request::RequestInfo::Bulk(fusb_request::BulkRequestInfo::default()),
-        ),
+        information: Some(pipe_type.request_info()),
         ..Default::default()
     }
 }
 
-fn make_sg_bulk_request(
+fn make_sg_request(
     vmo_id: u64,
     regions: &[ScatterGatherRegion],
     short: bool,
+    pipe_type: PipeType,
 ) -> fusb_request::Request {
     fusb_request::Request {
         data: Some(
@@ -1039,9 +1138,7 @@ fn make_sg_bulk_request(
                 .collect(),
         ),
         defer_completion: Some(false),
-        information: Some(
-            fusb_request::RequestInfo::Bulk(fusb_request::BulkRequestInfo::default()),
-        ),
+        information: Some(pipe_type.request_info()),
         short: if short { Some(true) } else { None },
         ..Default::default()
     }
@@ -1073,10 +1170,11 @@ fn spawn_endpoint_pump_ring(
     base_vmo_id: u64,
     transfer_size: u64,
     queue_depth: usize,
+    pipe_type: PipeType,
 ) -> fasync::Task<()> {
     fasync::Task::local(async move {
         let mut event_stream = ep.take_event_stream();
-        let make_req = |vmo_id, size| make_bulk_request(vmo_id, 0, size);
+        let make_req = |vmo_id, size| make_request(vmo_id, 0, size, pipe_type);
         let reqs: Vec<_> =
             (0..queue_depth as u64).map(|i| make_req(base_vmo_id + i, transfer_size)).collect();
         let _ = queue_requests_batch(&ep, reqs);
@@ -1095,7 +1193,8 @@ fn spawn_endpoint_pump_ring(
                                 }
                                 zx::sys::ZX_ERR_IO_NOT_PRESENT => {
                                     warn!(
-                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping bulk pump loop"
+                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} pump loop",
+                                        pipe_type
                                     );
                                     return;
                                 }
@@ -1130,13 +1229,14 @@ fn spawn_endpoint_pump_ring(
     })
 }
 
-/// Runs the driver in uncoupled Source/Sink testing mode for Bulk endpoints.
+/// Runs the driver in uncoupled Source/Sink testing mode for an IN/OUT endpoint pair.
 async fn run_source_sink(
     ep_in: fusb_endpoint::EndpointProxy,
     ep_out: fusb_endpoint::EndpointProxy,
     vmos_registered: &mut bool,
+    pipe_type: PipeType,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>), Status> {
-    info!("Starting source/sink loop (Bulk Only)");
+    info!("Starting source/sink loop ({:?})", pipe_type);
 
     // Register VMOs
     let _vmo_out =
@@ -1161,12 +1261,22 @@ async fn run_source_sink(
 
     // Queue whole-VMO requests on both endpoints. The host sees the same
     // stream of max-packet-size packets either way, but queueing one packet
-    // per request adds a completion round trip for every packet and caps bulk
+    // per request adds a completion round trip for every packet and caps
     // throughput far below what the link can carry.
-    let sink_task =
-        spawn_endpoint_pump_ring(ep_out, USB_ZERO_OUT_VMO_ID, DEFAULT_VMO_SIZE, QUEUE_DEPTH);
-    let source_task =
-        spawn_endpoint_pump_ring(ep_in, USB_ZERO_IN_VMO_ID, DEFAULT_VMO_SIZE, QUEUE_DEPTH);
+    let sink_task = spawn_endpoint_pump_ring(
+        ep_out,
+        USB_ZERO_OUT_VMO_ID,
+        DEFAULT_VMO_SIZE,
+        QUEUE_DEPTH,
+        pipe_type,
+    );
+    let source_task = spawn_endpoint_pump_ring(
+        ep_in,
+        USB_ZERO_IN_VMO_ID,
+        DEFAULT_VMO_SIZE,
+        QUEUE_DEPTH,
+        pipe_type,
+    );
 
     Ok((sink_task, source_task))
 }
@@ -1305,11 +1415,12 @@ async fn run_loopback(
     vmos_registered: &mut bool,
     transfer_size: u64,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
+    pipe_type: PipeType,
 ) -> Result<(fasync::Task<()>, fasync::Task<()>, mpsc::UnboundedReceiver<usize>), Status> {
     if transfer_size > DEFAULT_VMO_SIZE {
         return Err(Status::INVALID_ARGS);
     }
-    info!("Starting loopback loop (Bulk Only)");
+    info!("Starting loopback loop ({:?})", pipe_type);
 
     // Register and map OUT VMOs (PERM_WRITE is required on riscv64 for zx_cache_flush).
     let vmos_out =
@@ -1358,7 +1469,7 @@ async fn run_loopback(
     *vmos_registered = true;
 
     let (requeue_tx, requeue_rx) = mpsc::unbounded();
-    let (read_bulk, write_bulk) = spawn_loopback_pair(
+    let (read_task, write_task) = spawn_loopback_pair(
         ep_in,
         ep_out,
         mapped_in,
@@ -1368,16 +1479,22 @@ async fn run_loopback(
         transfer_size,
         sg_config,
         requeue_tx,
+        pipe_type,
     );
 
-    Ok((read_bulk, write_bulk, requeue_rx))
+    Ok((read_task, write_task, requeue_rx))
 }
 
-fn make_out_req(vmo_id: u64, sg: &ScatterGatherConfig, buffer_size: u64) -> fusb_request::Request {
+fn make_out_req(
+    vmo_id: u64,
+    sg: &ScatterGatherConfig,
+    buffer_size: u64,
+    pipe_type: PipeType,
+) -> fusb_request::Request {
     if sg.out_regions.is_empty() {
-        make_bulk_request(vmo_id, 0, buffer_size)
+        make_request(vmo_id, 0, buffer_size, pipe_type)
     } else {
-        make_sg_bulk_request(vmo_id, &sg.out_regions, false)
+        make_sg_request(vmo_id, &sg.out_regions, false, pipe_type)
     }
 }
 
@@ -1425,6 +1542,7 @@ fn spawn_loopback_pair(
     buffer_size: u64,
     sg_config: Rc<RefCell<ScatterGatherConfig>>,
     requeue_tx: mpsc::UnboundedSender<usize>,
+    pipe_type: PipeType,
 ) -> (fasync::Task<()>, fasync::Task<()>) {
     let (mut tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
     let (mut ack_tx, mut ack_rx) = mpsc::channel::<Vec<u8>>(QUEUE_DEPTH);
@@ -1442,7 +1560,7 @@ fn spawn_loopback_pair(
         for (i, mapped) in mapped_out.iter().enumerate() {
             let vmo_id = base_out_id + (i as u64);
             flush_out_vmo(mapped, &initial_sg, buffer_size);
-            initial_reqs.push(make_out_req(vmo_id, &initial_sg, buffer_size));
+            initial_reqs.push(make_out_req(vmo_id, &initial_sg, buffer_size, pipe_type));
         }
         initial_sg.in_flight_out =
             if queue_requests_batch(&ep_out_clone, initial_reqs).is_ok() { count_out } else { 0 };
@@ -1488,7 +1606,8 @@ fn spawn_loopback_pair(
                                 }
                                 zx::sys::ZX_ERR_IO_NOT_PRESENT => {
                                     warn!(
-                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping loopback read"
+                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback read",
+                                        pipe_type
                                     );
                                     return;
                                 }
@@ -1551,7 +1670,7 @@ fn spawn_loopback_pair(
                         let mut re_reqs = Vec::with_capacity(requeue_slots.len());
                         for (id, idx) in requeue_slots {
                             flush_out_vmo(&mapped_out[idx], &sg, buffer_size);
-                            re_reqs.push(make_out_req(id, &sg, buffer_size));
+                            re_reqs.push(make_out_req(id, &sg, buffer_size, pipe_type));
                         }
                         let requeued = re_reqs.len();
                         if requeued > 0 && queue_requests_batch(&ep_out_clone, re_reqs).is_ok() {
@@ -1599,14 +1718,15 @@ fn spawn_loopback_pair(
                     let is_zlp = data.is_empty();
                     let req = if is_zlp {
                         zlp_slots.push_back(slot);
-                        make_sg_bulk_request(vmo_id, &[], sg.in_short_zlp)
+                        make_sg_request(vmo_id, &[], sg.in_short_zlp, pipe_type)
                     } else if sg.in_regions.is_empty() {
                         let write_len = std::cmp::min(data.len(), mapped.size());
                         mapped.write_slice(0, &data[..write_len]);
-                        make_sg_bulk_request(
+                        make_sg_request(
                             vmo_id,
                             &[ScatterGatherRegion { offset: 0, size: write_len as u64 }],
                             sg.in_short_zlp,
+                            pipe_type,
                         )
                     } else {
                         let total_in_cap: usize =
@@ -1624,7 +1744,7 @@ fn spawn_loopback_pair(
                                 .push(ScatterGatherRegion { offset: r.offset, size: chunk as u64 });
                             copied += chunk;
                         }
-                        make_sg_bulk_request(vmo_id, &active_regions, sg.in_short_zlp)
+                        make_sg_request(vmo_id, &active_regions, sg.in_short_zlp, pipe_type)
                     };
 
                     // Recycle data buffer back to read_task
@@ -1671,7 +1791,8 @@ fn spawn_loopback_pair(
                             match status {
                                 zx::sys::ZX_ERR_IO_NOT_PRESENT => {
                                     warn!(
-                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping loopback write"
+                                        "Endpoint disconnected (IO_NOT_PRESENT), stopping {:?} loopback write",
+                                        pipe_type
                                     );
                                     return;
                                 }
