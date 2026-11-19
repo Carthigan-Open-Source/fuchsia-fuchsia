@@ -13,6 +13,10 @@ fuchsia_driver_dml("dwc3-dml") {
   driver_name = "dwc3"
 }
 
+fuchsia_driver_dml_cpp_parser("dwc3-metadata") {
+  dml_label = ":dwc3-dml"
+}
+
 driver_bind_rules("dwc3_bind") {
   dml_label = ":dwc3-dml"
   bind_output = "dwc3.bindbc"
@@ -53,6 +57,7 @@ source_set("common") {
   ]
   public_deps = [
     ":dwc3-config",
+    ":dwc3-metadata",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",

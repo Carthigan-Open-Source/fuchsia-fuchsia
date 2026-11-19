@@ -34,7 +34,10 @@
 #include <zircon/syscalls.h>
 #include <zircon/threads.h>
 
+#include <format>
+#include <limits>
 #include <sstream>
+#include <string>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/designware/platform/cpp/bind.h>
@@ -42,6 +45,7 @@
 #include <hwreg/bitfields.h>
 
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
+#include "src/devices/usb/drivers/dwc3/dwc3_parser.h"
 
 namespace dwc3 {
 
@@ -588,61 +592,7 @@ zx::result<> Dwc3::Start(fdf::DriverContext context) {
 
 namespace {
 
-// Helper to find a value in dictionary.
-const std::optional<std::reference_wrapper<const fuchsia_driver_metadata::DictionaryValue>>
-FindMetadataValue(const fuchsia_driver_metadata::Dictionary& dict, std::string_view key) {
-  if (!dict.entries().has_value()) {
-    return std::nullopt;
-  }
-  for (const fuchsia_driver_metadata::DictionaryEntry& entry : *dict.entries()) {
-    if (entry.key() == key) {
-      return entry.value();
-    }
-  }
-  return std::nullopt;
-}
-
-// Helper to get an uint32 value.
-zx::result<uint32_t> GetUint32(const fuchsia_driver_metadata::Dictionary& dict,
-                               std::string_view key) {
-  std::optional maybe_val = FindMetadataValue(dict, key);
-  if (!maybe_val) {
-    return zx::error(ZX_ERR_NOT_FOUND);
-  }
-  const auto& val = maybe_val->get();
-  if (!val.int64().has_value()) {
-    fdf::error("Metadata key '{}' is not an integer", key);
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  if (val.int64().value() > std::numeric_limits<uint32_t>::max() || val.int64().value() < 0) {
-    fdf::error("Metadata key '{}' value {} out of range for uint32", key, val.int64().value());
-    return zx::error(ZX_ERR_OUT_OF_RANGE);
-  }
-  return zx::ok(static_cast<uint32_t>(val.int64().value()));
-}
-
-// Helper to get a boolean value or check property presence.
-zx::result<bool> GetBool(const fuchsia_driver_metadata::Dictionary& dict, std::string_view key) {
-  std::optional maybe_val = FindMetadataValue(dict, key);
-  if (!maybe_val) {
-    return zx::error(ZX_ERR_NOT_FOUND);
-  }
-  const auto& val = maybe_val->get();
-  if (val.boolean().has_value()) {
-    return zx::ok(val.boolean().value());
-  }
-  if (val.int64().has_value()) {
-    return zx::ok(val.int64().value() != 0);
-  }
-  if (val.int64_vec().has_value()) {
-    if (val.int64_vec().value().empty()) {
-      return zx::ok(true);
-    }
-    return zx::ok(val.int64_vec().value().front() != 0);
-  }
-  fdf::error("Metadata key '{}' is not a valid boolean", key);
-  return zx::error(ZX_ERR_INVALID_ARGS);
-}
+constexpr std::string_view kDwc3ConfigId = "fuchsia.hardware.usb.dwc3.Config";
 
 }  // namespace
 
@@ -667,61 +617,44 @@ zx::result<> Dwc3::LoadMetadata(fdf::PDev& pdev) {
     }
   }
 
-  zx::result meta = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(
-      "fuchsia.driver.metadata.Dictionary");
-  if (meta.is_error()) {
-    if (meta.error_value() != ZX_ERR_NOT_FOUND) {
-      fdf::error("Failed to retrieve driver metadata: {}", meta.status_string());
-      return meta.take_error();
+  zx::result dict = pdev.GetFidlMetadata<fuchsia_driver_metadata::Dictionary>(kDwc3ConfigId);
+  if (dict.is_error()) {
+    if (dict.error_value() != ZX_ERR_NOT_FOUND) {
+      fdf::error("Failed to retrieve {} metadata: {}", kDwc3ConfigId, dict.status_string());
+      return dict.take_error();
     }
     return zx::ok();
   }
 
-  zx::result interrupt_moderation_us_res = GetUint32(*meta, "interrupt-moderation-us");
-  if (interrupt_moderation_us_res.is_error() &&
-      interrupt_moderation_us_res.error_value() != ZX_ERR_NOT_FOUND) {
-    return interrupt_moderation_us_res.take_error();
-  }
-  if (interrupt_moderation_us_res.is_ok()) {
-    uint32_t value = interrupt_moderation_us_res.value();
-    uint32_t imodi = value * 4;  // units of 250ns.
-    if (imodi < value || imodi > std::numeric_limits<uint16_t>::max()) {
-      fdf::error(
-          "Metadata key 'interrupt-moderation-us' value {} out of range for 16-bit IMODI register",
-          interrupt_moderation_us_res.value());
+  std::optional config = dwc3_metadata::Dwc3Metadata::Parse(*dict);
+  ZX_ASSERT(config.has_value());
+
+  if (config->interrupt_moderation_us.has_value()) {
+    uint32_t value = *config->interrupt_moderation_us;
+    if (value > std::numeric_limits<uint16_t>::max() / 4) {
+      fdf::error("interrupt_moderation_us value {} out of range for 16-bit IMODI register", value);
       return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
-    interrupt_moderation_ = imodi;
+    interrupt_moderation_ = value * 4;  // units of 250ns.
   } else {
     interrupt_moderation_ = 0;
   }
 
-  zx::result fladj_res = GetUint32(*meta, "quirk-frame-length-adjustment");
-  if (fladj_res.is_error() && fladj_res.error_value() == ZX_ERR_NOT_FOUND) {
-    fladj_res = GetUint32(*meta, "snps,quirk-frame-length-adjustment");
-  }
-  if (fladj_res.is_error() && fladj_res.error_value() != ZX_ERR_NOT_FOUND) {
-    return fladj_res.take_error();
-  }
-  if (fladj_res.is_ok()) {
-    fladj_ = fladj_res.value();
-    if (*fladj_ > 0x3fu) {
-      fdf::info(
-          "quirk-frame-length-adjustment value {:#x} exceeds maximum of 0x3f and will be masked",
-          *fladj_);
-    }
-  } else {
-    fladj_ = std::nullopt;
+  fladj_ = config->quirk_frame_length_adjustment;
+  if (fladj_.has_value() && *fladj_ > 0x3fu) {
+    fdf::info(
+        "quirk_frame_length_adjustment value {:#x} exceeds maximum of 0x3f and will be masked",
+        *fladj_);
   }
 
-  zx::result lpm_sel_res = GetBool(*meta, "gfladj-refclk-lpm-sel-quirk");
-  if (lpm_sel_res.is_error() && lpm_sel_res.error_value() == ZX_ERR_NOT_FOUND) {
-    lpm_sel_res = GetBool(*meta, "snps,gfladj-refclk-lpm-sel-quirk");
-  }
-  if (lpm_sel_res.is_error() && lpm_sel_res.error_value() != ZX_ERR_NOT_FOUND) {
-    return lpm_sel_res.take_error();
-  }
-  fladj_refclk_lpm_sel_ = lpm_sel_res.value_or(false);
+  fladj_refclk_lpm_sel_ = config->gfladj_refclk_lpm_sel_quirk.value_or(false);
+
+  fdf::info(
+      "Loaded dwc3 config: interrupt_moderation={} (250ns units), fladj={}, "
+      "gfladj_refclk_lpm_sel={}",
+      interrupt_moderation_,
+      fladj_.has_value() ? std::format("{:#x}", *fladj_) : std::string("none"),
+      fladj_refclk_lpm_sel_);
 
   return zx::ok();
 }

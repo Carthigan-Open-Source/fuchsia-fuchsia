@@ -34,6 +34,7 @@
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
 #include "src/devices/usb/drivers/dwc3/dwc3.h"
 #include "src/devices/usb/drivers/dwc3/dwc3_config.h"
+#include "src/lib/testing/predicates/status.h"
 
 namespace dwc3 {
 
@@ -139,6 +140,7 @@ class Dwc3TestHelper {
   static void SetInterruptModeration(Dwc3& drv, uint32_t imodi) {
     drv.interrupt_moderation_ = imodi;
   }
+  static uint32_t GetInterruptModeration(Dwc3& drv) { return drv.interrupt_moderation_; }
   static void StartEvents(Dwc3& drv) { drv.StartEvents(); }
   static zx::result<> PushEventToFifo(Dwc3& drv, uint32_t event) {
     if (drv.event_fifo_.TotalSlots() == 0) {
@@ -589,24 +591,28 @@ class Environment : public fdf_testing::Environment {
     std::vector<fuchsia_driver_metadata::DictionaryEntry> entries;
     if (interrupt_moderation_us.has_value()) {
       entries.push_back(fuchsia_driver_metadata::DictionaryEntry{{
-          .key = "interrupt-moderation-us",
+          .key = "interrupt_moderation_us",
           .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(*interrupt_moderation_us),
       }});
     }
     if (fladj.has_value()) {
       entries.push_back(fuchsia_driver_metadata::DictionaryEntry{{
-          .key = "quirk-frame-length-adjustment",
+          .key = "quirk_frame_length_adjustment",
           .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(*fladj),
       }});
     }
     if (refclk_lpm_sel) {
       entries.push_back(fuchsia_driver_metadata::DictionaryEntry{{
-          .key = "gfladj-refclk-lpm-sel-quirk",
+          .key = "gfladj_refclk_lpm_sel_quirk",
           .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
       }});
     }
     dictionary.entries() = std::move(entries);
-    pdev_.AddFidlMetadata("fuchsia.driver.metadata.Dictionary", dictionary);
+    AddDictionaryMetadata("fuchsia.hardware.usb.dwc3.Config", std::move(dictionary));
+  }
+
+  void AddDictionaryMetadata(std::string id, fuchsia_driver_metadata::Dictionary dictionary) {
+    ASSERT_OK(pdev_.AddFidlMetadata(std::move(id), dictionary));
   }
 
   void SetInterruptModerationUs(uint32_t us) { SetDriverMetadata(us); }

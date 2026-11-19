@@ -1147,8 +1147,8 @@ INSTANTIATE_TEST_SUITE_P(
 class InterruptModeration
     : public TestFixture<false, testing::TestWithParam<std::optional<uint32_t>>> {};
 
-const auto kInterruptModerationCases =
-    testing::Values(std::nullopt, 1, 1000, std::numeric_limits<uint32_t>::max(), 20000);
+const auto kInterruptModerationCases = testing::Values(std::nullopt, 1, 1000, 16383, 16384,
+                                                       std::numeric_limits<uint32_t>::max(), 20000);
 
 TEST_P(InterruptModeration, Values) {
   namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -1182,8 +1182,7 @@ TEST_P(InterruptModeration, Values) {
     args.config(cfg.ToVmo());
   });
   if (interrupt_moderation_us.has_value() &&
-      static_cast<uint16_t>(interrupt_moderation_us.value()) >=
-          std::numeric_limits<uint16_t>::max() / 4) {
+      interrupt_moderation_us.value() > std::numeric_limits<uint16_t>::max() / 4) {
     dut_.RunInEnvironmentTypeContext(
         [](Environment& env) { env.usb_phy().set_expect_connection_status_observer_call(false); });
     ASSERT_STATUS(res, ZX_ERR_OUT_OF_RANGE);
@@ -1396,6 +1395,54 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentUnsupportedVersion) {
   });
 
   EXPECT_FALSE(gfladj_written_flag->load());
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, UntypedDictionaryMetadataIgnored) {
+  ver_number_ = 0x5533310a;
+
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    fuchsia_driver_metadata::Dictionary dictionary{{
+        .entries =
+            std::vector<fuchsia_driver_metadata::DictionaryEntry>{
+                {{
+                    .key = "interrupt-moderation-us",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
+                }},
+                {{
+                    .key = "quirk-frame-length-adjustment",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
+                }},
+                {{
+                    .key = "gfladj-refclk-lpm-sel-quirk",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
+                }},
+                {{
+                    .key = "interrupt_moderation_us",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(1000),
+                }},
+                {{
+                    .key = "quirk_frame_length_adjustment",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithInt64(0xa0),
+                }},
+                {{
+                    .key = "gfladj_refclk_lpm_sel_quirk",
+                    .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
+                }},
+            },
+    }};
+    env.AddDictionaryMetadata("fuchsia.driver.metadata.Dictionary", std::move(dictionary));
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  ASSERT_OK(WaitForPhy());
+
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetInterruptModeration(drv), 0u);
+    EXPECT_FALSE(drv.fladj().has_value());
+    EXPECT_FALSE(drv.fladj_refclk_lpm_sel());
+  });
 
   EXPECT_OK(dut_.StopDriver().status_value());
 }
