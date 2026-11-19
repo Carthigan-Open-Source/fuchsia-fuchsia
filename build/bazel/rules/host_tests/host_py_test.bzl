@@ -109,7 +109,7 @@ else:
     )
     return [DefaultInfo(files = depset([ctx.outputs.out]))]
 
-_host_py_test_main = rule(
+host_py_test_main = rule(
     implementation = _host_py_test_main_impl,
     doc = """Generate a Python entry point that imports `main` and calls `main_callable`.
 
@@ -200,7 +200,7 @@ def legacy_host_py_test(
         main_dir + "/" if main_dir else "",
         name.replace("/", "_"),
     )
-    _host_py_test_main(
+    host_py_test_main(
         name = name + ".main_callable",
         testonly = kwargs.get("testonly", False),
         main = main,
