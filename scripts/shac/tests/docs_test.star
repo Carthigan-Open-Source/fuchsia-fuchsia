@@ -116,19 +116,19 @@ def test_doc_checker_triggers_on_docs_and_filters_findings():
             level = "notice",
             filepath = "docs/affected.md",
             line = 10,
-            message = "Informational note\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+            message = "Informational note\n\nRun `fx doc-checker` to reproduce.",
         ),
         testing.finding(
             level = "warning",
             filepath = "docs/affected.md",
             line = 20,
-            message = "Warning on affected file\n\nTry fixing this\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+            message = "Warning on affected file\n\nTry fixing this\n\nRun `fx doc-checker` to reproduce.",
         ),
         testing.finding(
             level = "error",
             filepath = "docs/unaffected.md",
             line = 40,
-            message = "Propagated error on unaffected file\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+            message = "Propagated error on unaffected file\n\nRun `fx doc-checker` to reproduce.",
         ),
     ))
 
@@ -150,7 +150,7 @@ def test_doc_checker_triggers_on_deleted_non_doc_file():
             level = "error",
             filepath = "docs/bind.md",
             line = 98,
-            message = msg + "\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+            message = msg + "\n\nRun `fx doc-checker` to reproduce.",
         ),
     ))
 
@@ -172,7 +172,7 @@ def test_doc_checker_triggers_on_renamed_non_doc_file():
             level = "error",
             filepath = "docs/bind.md",
             line = 98,
-            message = msg + "\n\nRun `fx doc-checker --local-links-only` to reproduce.",
+            message = msg + "\n\nRun `fx doc-checker` to reproduce.",
         ),
     ))
 

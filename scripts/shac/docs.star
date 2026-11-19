@@ -39,7 +39,7 @@ def _doc_checker(ctx):
         msg = finding["message"]
         if finding["help_suggestion"]:
             msg += "\n\n" + finding["help_suggestion"]
-        msg += "\n\nRun `fx doc-checker --local-links-only` to reproduce."
+        msg += "\n\nRun `fx doc-checker` to reproduce."
         filepath = abspath[len(ctx.scm.root) + 1:]
         level = {
             "Info": "notice",
