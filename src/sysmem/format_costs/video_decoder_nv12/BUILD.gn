@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_inputs.gni")
-
-bazel_input_file("format_costs") {
-  generator = ":video_decoder_nv12"
-  outputs =
-      [ "$target_out_dir/video_decoder_nv12.format_costs_persistent_fidl" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
