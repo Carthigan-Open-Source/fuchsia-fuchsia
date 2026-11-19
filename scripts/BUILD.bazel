@@ -39,6 +39,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//scripts/clang/tests/stack_size_estimator:host_tests",
+        "//scripts/debug/zxdb_cli/cli:host_tests",
         "//scripts/debug/zxdb_cli/daemon_manager:host_tests",
         "//scripts/debug/zxdb_cli/shared:host_tests",
         "//scripts/disable_ctf_tests:host_tests",
