@@ -71,8 +71,8 @@ bitfield! {
 
 impl TypeField {
     fn command_type(&self) -> Result<MuxCommandMarker, FrameParseError> {
-        MuxCommandMarker::try_from(self.command_type_raw())
-            .or(Err(FrameParseError::UnsupportedMuxCommandType(self.command_type_raw())))
+        let raw = self.command_type_raw();
+        MuxCommandMarker::try_from(raw).map_err(|_| FrameParseError::UnsupportedMuxCommandType(raw))
     }
 
     fn command_response(&self) -> CommandResponse {
