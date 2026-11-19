@@ -8,9 +8,7 @@ import("//build/testing/host_test_data.gni")
 
 # A collection of utilities useful to debuggers and similar programs.
 
-# elflib_unittest.cc resolves test_data via "../../src/lib/elflib/test_data/"
-# relative to the GN build directory, which does not match Bazel's host_test()
-# runtime directory layout, and bazel2gn does not translate host_test().
+# bazel2gn does not translate host_test().
 if (is_host) {
   host_test_data("test_data") {
     sources = [
@@ -25,10 +23,13 @@ if (is_host) {
       "test_data/unstripped_example_stripped.x64.rel.elf",
       "test_data/unstripped_example_stripped.x64.rela.elf",
     ]
+    outputs = [ "$root_out_dir/test_data/elflib/{{source_file_part}}" ]
   }
 
   host_test("elflib_unittest") {
     binary_path = "$root_out_dir/elflib_unittest"
+    args = [ "env ELFLIB_TEST_DATA_DIR=" +
+             rebase_path("$root_out_dir/test_data/elflib", root_build_dir) ]
     deps = [ ":elflib_unittest_bin" ]
     data_deps = [ ":test_data" ]
   }

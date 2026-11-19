@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <initializer_list>
 #include <iterator>
 #include <string_view>
@@ -37,8 +38,13 @@ inline std::string GetTestBinaryPath(std::string_view bin) {
 #if defined(__Fuchsia__)
   return std::string("/pkg/data/") + std::string(bin);
 #else
-  // host tests will be invoked from the build directory.
-  return std::string("../../src/lib/elflib/test_data/") + std::string(bin);
+  // Bazel runs host_test from runtime_dir ("test_data/elflib"); GN's host_test
+  // wrapper sets ELFLIB_TEST_DATA_DIR to the toolchain-scoped $root_out_dir path.
+  const char* dir = std::getenv("ELFLIB_TEST_DATA_DIR");
+  if (dir == nullptr) {
+    dir = "test_data/elflib";
+  }
+  return std::string(dir) + "/" + std::string(bin);
 #endif
 }
 

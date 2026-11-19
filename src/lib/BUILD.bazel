@@ -15,6 +15,7 @@ test_suite(
         "//src/lib/containers/cpp:host_tests",
         "//src/lib/debug/dap/python:host_tests",
         "//src/lib/debug/dap/python/zxdb:host_tests",
+        "//src/lib/elflib:host_tests",
         "//src/lib/fidl/c/walker_tests:fidl-walker-host-tests_host_test",
         "//src/lib/fidl/llcpp/tests/conformance:fidl_llcpp_conformance_tests_bin",
         "//src/lib/fidl/llcpp/tests/message_container:host_tests",
