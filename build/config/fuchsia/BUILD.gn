@@ -334,6 +334,7 @@ sanitizer_default_options("scudo_default_options") {
 
 # LINT.ThenChange(BUILD.bazel:scudo_default_options)
 
+# LINT.IfChange(uses-outline-atomics-fxbug98632)
 # TODO(https://fxbug.dev/42180987): This works around a toolchain issue in LTO builds
 # where code generation results in a dependency on a Zircon vDSO call but
 # doesn't link -lzircon to supply it at link time.  This is added to deps of
@@ -356,6 +357,8 @@ group("uses-outline-atomics-fxbug98632") {
     deps = [ "//src/zircon/lib/zircon" ]
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:uses-outline-atomics-fxbug98632)
 
 # toolchain_variant.{executable_,source,}deps point to these usually, so
 # BUILDCONFIG.gn (for $default_toolchain) and the toolchain definitions don't

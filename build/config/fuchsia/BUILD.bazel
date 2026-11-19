@@ -14,6 +14,7 @@ load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/config/sanitizers:sanitizer_default_options.bzl", "sanitizer_default_options")
 
 package(default_applicable_licenses = ["//:license"])
@@ -271,3 +272,29 @@ extra_linker_flags(
     visibility = ["//:__subpackages__"],
 )
 # LINT.ThenChange(BUILD.gn:scudo_default_options)
+
+# LINT.IfChange(uses-outline-atomics-fxbug98632)
+# TODO(https://fxbug.dev/42180987): This works around a toolchain issue in LTO
+# builds where code generation results in a dependency on a Zircon vDSO call
+# but doesn't link -lzircon to supply it at link time. This is added to deps of
+# the few targets where this has caused link failures to just explicitly link
+# it in. As soon as the toolchain issues are resolved, this and the deps on it
+# will all be removed.
+fx_cc_library(
+    name = "uses-outline-atomics-fxbug98632",
+    visibility = [
+        "//src/developer/debug/debug_agent/test_data:__pkg__",
+        "//src/developer/debug/e2e_tests/inferiors:__pkg__",
+        "//src/graphics/examples/vkproto:__pkg__",
+        "//src/graphics/examples/vkproto/cmd-buf-benchmark:__pkg__",
+        "//third_party/boringssl:__pkg__",
+        "//third_party/ffmpeg:__pkg__",
+        "//third_party/icu/default:__pkg__",
+        "//third_party/icu/latest:__pkg__",
+    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
+        "//conditions:default": [],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:uses-outline-atomics-fxbug98632)
