@@ -1218,33 +1218,36 @@ impl Kernel {
         open_flags: fio::Flags,
         purpose: NamespaceNodePurpose,
     ) -> Result<(fio::DirectorySynchronousProxy, String), Errno> {
+        let (ns_root, remaining_subdir) =
+            self.container_namespace.find_closest_entry(path).map_err(|err| {
+                log_debug!("Unable to find a channel for {}. Received error: {}", path, err);
+                errno!(ENOENT)
+            })?;
+
         check_ns_dir_path(path, purpose)?;
+        security::check_container_namespace_access(current_task, path, purpose)?;
 
-        match self.container_namespace.find_closest_channel(path) {
-            Ok((root_channel, remaining_subdir)) => {
-                security::check_container_namespace_access(current_task, path, purpose)?;
+        let root_channel =
+            self.container_namespace.get_namespace_channel(ns_root).map_err(|err| {
+                log_error!("Unable to clone channel for {} (root {}): {}", path, ns_root, err);
+                errno!(ENOENT)
+            })?;
 
-                let root_proxy = fio::DirectorySynchronousProxy::new(root_channel);
-                if !remaining_subdir.is_empty() {
-                    syncio::directory_open_directory_sync(
-                        &root_proxy,
-                        &remaining_subdir,
-                        open_flags,
-                        zx::MonotonicInstant::INFINITE,
-                    )
-                    .map_err(|status| {
-                        log_error!("Failed to initialize the subdirs: {}", status);
-                        from_status_like_fdio!(status)
-                    })?;
-                }
-
-                Ok((root_proxy, remaining_subdir))
-            }
-            Err(err) => {
-                log_error!("Unable to find a channel for {}. Received error: {}", path, err);
-                Err(errno!(ENOENT))
-            }
+        let root_proxy = fio::DirectorySynchronousProxy::new(root_channel);
+        if !remaining_subdir.is_empty() {
+            syncio::directory_open_directory_sync(
+                &root_proxy,
+                remaining_subdir,
+                open_flags,
+                zx::MonotonicInstant::INFINITE,
+            )
+            .map_err(|status| {
+                log_error!("Failed to initialize the subdirs: {}", status);
+                from_status_like_fdio!(status)
+            })?;
         }
+
+        Ok((root_proxy, remaining_subdir.to_owned()))
     }
 
     /// Returns an iterator of the command line arguments.
@@ -1452,6 +1455,7 @@ impl HwCaps {
 #[cfg(test)]
 mod test {
     use super::*;
+    use fidl::endpoints::Proxy;
 
     #[test]
     fn test_parse_cmdline() {
@@ -1654,5 +1658,202 @@ mod test {
             assert_eq!(all_but_one.arch64.hwcap, expected_sve_hwcap, "{flag:?}");
             assert_eq!(all_but_one.arch64.hwcap2, all_sve_hwcap2 & !hwcap2_bit, "{flag:?}");
         }
+    }
+
+    #[::fuchsia::test]
+    async fn open_ns_dir_validates_before_cloning() {
+        crate::testing::spawn_kernel_and_run(async move |current_task| {
+            let (pkg_client, pkg_server) = zx::Channel::create();
+            let (svc_client, svc_server) = zx::Channel::create();
+            let (lifecycle_client, lifecycle_server) = zx::Channel::create();
+            let (data_client, data_server) = zx::Channel::create();
+            let (nested_client, nested_server) = zx::Channel::create();
+            let container_namespace = ContainerNamespace::from(vec![
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/pkg".to_string()),
+                    directory: Some(ClientEnd::new(pkg_client)),
+                    ..Default::default()
+                },
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/svc".to_string()),
+                    directory: Some(ClientEnd::new(svc_client)),
+                    ..Default::default()
+                },
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/tmp_lifecycle".to_string()),
+                    directory: Some(ClientEnd::new(lifecycle_client)),
+                    ..Default::default()
+                },
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/data".to_string()),
+                    directory: Some(ClientEnd::new(data_client)),
+                    ..Default::default()
+                },
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/foo/bar".to_string()),
+                    directory: Some(ClientEnd::new(nested_client)),
+                    ..Default::default()
+                },
+            ]);
+            let kernel = Kernel::new(
+                b"".into(),
+                KernelFeatures::default(),
+                SystemLimits::default(),
+                container_namespace,
+                SchedulerManager::empty_for_tests(),
+                None,
+                fuchsia_inspect::Node::default(),
+                security::testing::kernel_state(None),
+                /* time_adjustment_proxy = */ None,
+                /* device_tree = */ None,
+            )
+            .expect("failed to create test kernel");
+
+            for missing_path in [
+                "/missing",
+                "/foo",
+                "/svc",
+                "/svc/fuchsia.logger.LogSink",
+                "/tmp_lifecycle",
+                "/tmp_lifecycle/sub",
+                "/data/../pkg",
+            ] {
+                for purpose in [
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                    NamespaceNodePurpose::VolumeKeys,
+                ] {
+                    assert_eq!(
+                        kernel
+                            .open_ns_dir(
+                                current_task,
+                                missing_path,
+                                fio::Flags::PROTOCOL_DIRECTORY,
+                                purpose,
+                            )
+                            .err(),
+                        Some(errno!(ENOENT)),
+                        "expected ENOENT for {missing_path} ({purpose:?})"
+                    );
+                }
+            }
+
+            for (denied_path, purpose) in [
+                ("/pkg", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/pkg/data", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/pkg/meta", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/pkg/data/system", NamespaceNodePurpose::DirectoryMount { read_only: false }),
+                ("/pkg", NamespaceNodePurpose::VolumeKeys),
+                ("/pkg/data/system", NamespaceNodePurpose::VolumeKeys),
+            ] {
+                assert_eq!(
+                    kernel
+                        .open_ns_dir(
+                            current_task,
+                            denied_path,
+                            fio::Flags::PROTOCOL_DIRECTORY,
+                            purpose,
+                        )
+                        .err(),
+                    Some(errno!(EACCES)),
+                    "expected EACCES for {denied_path} ({purpose:?})"
+                );
+            }
+
+            // Rejected calls must not have sent any `Cloneable.Clone` messages on namespace
+            // channels.
+            let mut buf = zx::MessageBuf::new();
+            for server in
+                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
+            {
+                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
+            }
+
+            // Allowed exact-root lookups clone only the closest matching namespace channel and
+            // return an empty `remaining_subdir` without invoking `directory_open_directory_sync`.
+            let (_proxy, subdir) = kernel
+                .open_ns_dir(
+                    current_task,
+                    "/data",
+                    fio::Flags::PROTOCOL_DIRECTORY,
+                    NamespaceNodePurpose::DirectoryMount { read_only: false },
+                )
+                .expect("expected /data lookup to succeed");
+            assert_eq!(subdir, "");
+            assert_eq!(data_server.read(&mut buf), Ok(()));
+            for server in
+                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
+            {
+                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
+            }
+
+            let (_proxy, subdir) = kernel
+                .open_ns_dir(
+                    current_task,
+                    "/foo/bar",
+                    fio::Flags::PROTOCOL_DIRECTORY,
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                )
+                .expect("expected /foo/bar lookup to succeed");
+            assert_eq!(subdir, "");
+            assert_eq!(nested_server.read(&mut buf), Ok(()));
+            for server in
+                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
+            {
+                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
+            }
+
+            // Non-empty `remaining_subdir` lookups initialize the subdirectory against the cloned
+            // root channel.
+            let real_pkg_channel: zx::Channel = fuchsia_fs::directory::open_in_namespace(
+                "/pkg",
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+            )
+            .expect("failed to open /pkg")
+            .into_channel()
+            .expect("into_channel")
+            .into();
+            let real_ns = ContainerNamespace::from(vec![
+                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                    path: Some("/data".to_string()),
+                    directory: Some(ClientEnd::new(real_pkg_channel)),
+                    ..Default::default()
+                },
+            ]);
+            let real_kernel = Kernel::new(
+                b"".into(),
+                KernelFeatures::default(),
+                SystemLimits::default(),
+                real_ns,
+                SchedulerManager::empty_for_tests(),
+                None,
+                fuchsia_inspect::Node::default(),
+                security::testing::kernel_state(None),
+                /* time_adjustment_proxy = */ None,
+                /* device_tree = */ None,
+            )
+            .expect("failed to create test kernel");
+            let (_proxy, subdir) = real_kernel
+                .open_ns_dir(
+                    current_task,
+                    "/data/meta",
+                    fio::Flags::PROTOCOL_DIRECTORY,
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                )
+                .expect("expected /data/meta lookup to succeed");
+            assert_eq!(subdir, "meta");
+            assert_eq!(
+                real_kernel
+                    .open_ns_dir(
+                        current_task,
+                        "/data/missing_subdir",
+                        fio::Flags::PROTOCOL_DIRECTORY,
+                        NamespaceNodePurpose::DirectoryMount { read_only: true },
+                    )
+                    .err(),
+                Some(errno!(ENOENT))
+            );
+        })
+        .await;
     }
 }
