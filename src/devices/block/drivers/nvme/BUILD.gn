@@ -181,6 +181,7 @@ rustc_library("nvme_rust") {
   sources = [
     "src/commands.rs",
     "src/inspect.rs",
+    "src/io_processor.rs",
     "src/lib.rs",
     "src/namespace.rs",
     "src/queue.rs",
@@ -191,6 +192,7 @@ rustc_library("nvme_rust") {
   deps = [
     "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
     "//sdk/lib/driver/mmio/rust:mmio",
     "//sdk/lib/scheduler/rust",
@@ -198,7 +200,10 @@ rustc_library("nvme_rust") {
     "//src/devices/lib/dma-buffer/rust",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl/rust/fidl",
+    "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
     "//src/storage/lib/block_server",
     "//third_party/rust_crates:bitfield",
     "//third_party/rust_crates:bitflags",
@@ -211,7 +216,6 @@ rustc_library("nvme_rust") {
     "//sdk/lib/driver/fake-bti/rust",
     "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
     "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
     "//src/storage/lib/block_client/rust",
     "//third_party/rust_crates:assert_matches",
   ]

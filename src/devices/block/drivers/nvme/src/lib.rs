@@ -8,6 +8,7 @@
 
 pub mod commands;
 mod inspect;
+pub mod io_processor;
 pub mod namespace;
 pub mod queue;
 pub mod queue_pair;
