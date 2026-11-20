@@ -774,7 +774,8 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         &mut self,
         context: &EnvironmentContext,
         mut emulator_cmd: Command,
-    ) -> Result<i32> {
+        out: &mut dyn Write,
+    ) -> Result<()> {
         if self.emu_config().runtime.console == ConsoleType::None {
             let stdout = File::create(&self.emu_config().host.log).map_err(|e| {
                 bug!("Couldn't open log file {:?}: {e}", &self.emu_config().host.log)
@@ -783,7 +784,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                 bug!("Failed trying to clone stdout for the emulator process: {e}.")
             })?;
             emulator_cmd.stdout(stdout).stderr(stderr);
-            eprintln!("Logging to {:?}", self.emu_config().host.log);
+            writeln!(out, "Logging to {:?}", self.emu_config().host.log).bug()?;
         }
 
         // If using TAP, check for an upscript to run.
@@ -879,9 +880,17 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         )
         .map_err(|e| bug!("Failed to restore signal mask: {e}"))?;
 
+        // The emulator is running from here on, so errors writing progress to `out` are ignored:
+        // they aren't important enough to derail the launch or skip the cleanup on failure.
         if self.emu_config().runtime.debugger {
-            eprintln!("The emulator will wait for a debugger to attach before starting up.");
-            eprintln!("Attach to process {} to continue launching the emulator.", self.get_pid());
+            writeln!(out, "The emulator will wait for a debugger to attach before starting up.")
+                .ok();
+            writeln!(
+                out,
+                "Attach to process {} to continue launching the emulator.",
+                self.get_pid()
+            )
+            .ok();
         }
 
         if self.emu_config().runtime.console == ConsoleType::Console {
@@ -890,7 +899,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
             match fuchsia_async::unblock(move || process::monitored_child_process(&child_arc)).await
             {
                 Ok(_) => {
-                    return Ok(0);
+                    return Ok(());
                 }
                 Err(e) => {
                     if let Some(stop_error) = self.stop_emulator().await.err() {
@@ -905,7 +914,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
         } else if !self.emu_config().runtime.startup_timeout.is_zero() {
             // Wait until the emulator is considered "active" before returning to the user.
             let startup_timeout = self.emu_config().runtime.startup_timeout.as_secs();
-            eprint!("Waiting for Fuchsia to start (up to {} seconds).", startup_timeout);
+            write!(out, "Waiting for Fuchsia to start (up to {} seconds).", startup_timeout).ok();
             log::debug!("Waiting for Fuchsia to start (up to {} seconds)...", startup_timeout);
             let name = self.emu_config().runtime.name.clone();
             let start = Instant::now();
@@ -935,9 +944,9 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                 )
                 .await;
                 if let Ok(()) = compat_res {
-                    eprintln!("\nEmulator is ready.");
+                    writeln!(out, "\nEmulator is ready.").ok();
                     log::debug!("Emulator is ready after {} seconds.", start.elapsed().as_secs());
-                    return Ok(0);
+                    return Ok(());
                 } else {
                     match compat_res.unwrap_err() {
                         KnockError::NonCritical(e) => {
@@ -949,7 +958,7 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                         }
                         KnockError::Critical(e) => {
                             // End the line of progress dots before the error is printed.
-                            eprintln!();
+                            writeln!(out).ok();
                             let mut message = format!("Failed to connect to emulator: {e:?}");
                             if is_ssh_banner_timeout(&e) {
                                 message.push_str(SSH_BANNER_TIMEOUT_HINT);
@@ -970,15 +979,13 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                     self.set_engine_state(EngineState::Staged);
                     self.save_to_disk().await?;
 
-                    eprintln!();
+                    writeln!(out).ok();
                     return_user_error!("{message}");
                 }
 
                 // Output a little status indicator to show we haven't gotten stuck.
-                // Note that we discard the result on the flush call; it's not important enough
-                // that we flushed the output stream to derail the launch.
-                eprint!(".");
-                std::io::stderr().flush().ok();
+                write!(out, ".").ok();
+                out.flush().ok();
 
                 // Sleep for a bit to allow the instance to make progress
                 Timer::new(Duration::from_secs(1)).await;
@@ -1030,10 +1037,10 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                 ));
             }
 
-            eprintln!();
+            writeln!(out).ok();
             return_user_error!("{message}");
         }
-        Ok(0)
+        Ok(())
     }
 
     /// Reads the emulator's log, to be included in an error message. The log can contain guest
