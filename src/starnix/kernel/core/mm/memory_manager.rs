@@ -1201,8 +1201,8 @@ impl MemoryManagerState {
     /// Returns whether any mapping in `ranges` needs a user VMAR update for `access`.
     ///
     /// For each `(addr, length)` item, `length: None` checks only the mapping covering the single
-    /// address `addr`, whereas `length: Some(len)` checks all mappings intersecting
-    /// `addr..(addr + len)`.
+    /// address `addr`, whereas `length: Some(len)` (with `len > 0`) checks all mappings
+    /// intersecting `addr..(addr + len)`.
     fn any_ranges_need_vmar_update<I>(&self, ranges: I, access: MappingAccess) -> bool
     where
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
@@ -1233,7 +1233,8 @@ impl MemoryManagerState {
     }
 
     /// Ensures that the mapping at `addr` (if `length` is `None`) or all mappings intersecting
-    /// `addr..(addr + len)` (if `length` is `Some(len)`) are mapped in the user VMAR for reading.
+    /// `addr..(addr + len)` (if `length` is `Some(len)` with `len > 0`) are mapped in the user VMAR
+    /// for reading.
     ///
     /// Returns `true` if any mappings were updated in the user VMAR.
     fn ensure_range_mapped_in_user_vmar(
@@ -1253,8 +1254,8 @@ impl MemoryManagerState {
     }
 
     /// Ensures that the mapping at `addr` (if `length` is `None`) or all mappings intersecting
-    /// `addr..(addr + len)` (if `length` is `Some(len)`) are mapped in the user VMAR with the
-    /// permissions needed for `access`.
+    /// `addr..(addr + len)` (if `length` is `Some(len)` with `len > 0`) are mapped in the user VMAR
+    /// with the permissions needed for `access`.
     ///
     /// Returns `true` if any mappings were updated in the user VMAR.
     fn ensure_range_mapped_in_user_vmar_for_access(
@@ -1277,9 +1278,9 @@ impl MemoryManagerState {
     /// needed for `access`.
     ///
     /// For each `(addr, length)` item, `length: None` handles a fault at the single address `addr`
-    /// (updating the mapping covering `addr`), whereas `length: Some(len)` updates all mappings
-    /// intersecting the range `addr..(addr + len)`. Returns `true` if any mappings were updated in
-    /// the user VMAR.
+    /// (updating the mapping covering `addr`), whereas `length: Some(len)` (with `len > 0`) updates
+    /// all mappings intersecting the range `addr..(addr + len)`. Returns `true` if any mappings
+    /// were updated in the user VMAR.
     ///
     /// For writing, writable `LAZY_PRIVATE_FILE` mappings are first moved onto a copy-on-write
     /// child of their file VMO.
@@ -2581,6 +2582,13 @@ impl MemoryManagerState {
         on_fault: bool,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<(), Errno> {
+        let memlock_rlimit = current_task.thread_group().get_rlimit(Resource::MEMLOCK);
+        if memlock_rlimit == 0
+            && crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_err()
+        {
+            return error!(EPERM);
+        }
+
         let desired_end_addr =
             desired_addr.checked_add(desired_length).ok_or_else(|| errno!(EINVAL))?;
         let start_addr = round_down_to_system_page_size(desired_addr)?;
@@ -2605,13 +2613,15 @@ impl MemoryManagerState {
             return error!(ENOMEM);
         }
 
-        let memlock_rlimit = current_task.thread_group().get_rlimit(Resource::MEMLOCK);
         let total_locked = self.mappings.locked_usage as u64;
         if total_locked + num_new_locked_bytes > memlock_rlimit {
             if crate::security::check_task_capable(current_task, CAP_IPC_LOCK).is_err() {
-                let code = if memlock_rlimit > 0 { errno!(ENOMEM) } else { errno!(EPERM) };
-                return Err(code);
+                return error!(ENOMEM);
             }
+        }
+
+        if start_addr == end_addr {
+            return Ok(());
         }
 
         // The first write to a writable `LAZY_PRIVATE_FILE` mapping moves it onto a copy-on-write
@@ -3974,7 +3984,8 @@ impl MlockShadowProcess {
 
 impl MemoryManager {
     /// Ensures that the mapping at `addr` (if `length` is `None`) or all mappings intersecting
-    /// `addr..(addr + len)` (if `length` is `Some(len)`) are mapped in the user VMAR for reading.
+    /// `addr..(addr + len)` (if `length` is `Some(len)` with `len > 0`) are mapped in the user VMAR
+    /// for reading.
     ///
     /// Returns `true` if any mappings were updated in the user VMAR.
     pub fn ensure_range_mapped_in_user_vmar(
@@ -3986,8 +3997,8 @@ impl MemoryManager {
     }
 
     /// Ensures that the mapping at `addr` (if `length` is `None`) or all mappings intersecting
-    /// `addr..(addr + len)` (if `length` is `Some(len)`) are mapped in the user VMAR with the
-    /// permissions needed for `access`.
+    /// `addr..(addr + len)` (if `length` is `Some(len)` with `len > 0`) are mapped in the user VMAR
+    /// with the permissions needed for `access`.
     ///
     /// Returns `true` if any mappings were updated in the user VMAR.
     fn ensure_range_mapped_in_user_vmar_for_access(
@@ -4003,9 +4014,9 @@ impl MemoryManager {
     /// needed for `access`.
     ///
     /// For each `(addr, length)` item, `length: None` handles a fault at the single address `addr`
-    /// (updating the mapping covering `addr`), whereas `length: Some(len)` updates all mappings
-    /// intersecting the range `addr..(addr + len)`. Returns `true` if any mappings were updated in
-    /// the user VMAR.
+    /// (updating the mapping covering `addr`), whereas `length: Some(len)` (with `len > 0`) updates
+    /// all mappings intersecting the range `addr..(addr + len)`. Returns `true` if any mappings
+    /// were updated in the user VMAR.
     pub fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &self,
         ranges: I,

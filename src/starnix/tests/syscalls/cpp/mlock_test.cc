@@ -4,17 +4,21 @@
 
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <optional>
 #include <string_view>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
 #include "src/lib/files/file.h"
 #include "src/lib/fxl/strings/split_string.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/proc_test_base.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -143,6 +147,148 @@ TEST_F(MlockProcTest, RoundingIsCorrect) {
   ASSERT_EQ(smap->start, reinterpret_cast<uintptr_t>(mapping->mapping()));
   ASSERT_EQ(smap->end, reinterpret_cast<uintptr_t>(mapping->mapping()) + (2 * page_size));
   ASSERT_TRUE(smap->ContainsFlag("lo")) << *smap;
+}
+
+TEST_F(MlockProcTest, ZeroLengthAligned) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  uint8_t* start;
+  auto mapping = MapIsolated(page_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  // With a page-aligned address and length 0, the rounded range is empty, so mlock() and mlock2()
+  // succeed as a no-op without locking or populating the mapping, even on PROT_NONE or unmapped
+  // addresses.
+  EXPECT_THAT(mlock(start, 0), SyscallSucceeds());
+  EXPECT_THAT(syscall(SYS_mlock2, start, 0, MLOCK_ONFAULT), SyscallSucceeds());
+  auto smap = GetSmapsEntry(start);
+  ASSERT_TRUE(smap.has_value());
+  EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
+  EXPECT_EQ(GetRss(start), 0u);
+
+  void* guard_page = mapping->mapping();
+  EXPECT_THAT(mlock(guard_page, 0), SyscallSucceeds());
+  auto guard_smap = GetSmapsEntry(guard_page);
+  ASSERT_TRUE(guard_smap.has_value());
+  EXPECT_FALSE(guard_smap->ContainsFlag("lo")) << *guard_smap;
+
+  EXPECT_THAT(mlock(nullptr, 0), SyscallSucceeds());
+  EXPECT_THAT(munlock(nullptr, 0), SyscallSucceeds());
+}
+
+TEST_F(MlockProcTest, ZeroLengthUnaligned) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  uint8_t* start;
+  auto mapping = MapIsolated(page_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  // With an unaligned address and length 0, rounding start down and end up produces a single-page
+  // range, so mlock() locks that page. munlock(..., 0) on the page-aligned start is a no-op,
+  // whereas munlock(..., 0) on the unaligned address unlocks the page.
+  ASSERT_THAT(mlock(start + 10, 0), SyscallSucceeds());
+  auto smap = GetSmapsEntry(start);
+  ASSERT_TRUE(smap.has_value());
+  EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
+
+  ASSERT_THAT(munlock(start, 0), SyscallSucceeds());
+  smap = GetSmapsEntry(start);
+  ASSERT_TRUE(smap.has_value());
+  EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
+
+  ASSERT_THAT(munlock(start + 10, 0), SyscallSucceeds());
+  smap = GetSmapsEntry(start);
+  ASSERT_TRUE(smap.has_value());
+  EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
+
+  EXPECT_THAT(mlock(reinterpret_cast<void*>(10), 0), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(munlock(reinterpret_cast<void*>(10), 0), SyscallFailsWithErrno(ENOMEM));
+}
+
+TEST_F(MlockProcTest, ZeroLengthRlimitMemlockZeroWithoutCapIpcLock) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  uint8_t* start;
+  auto mapping = MapIsolated(page_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  // When RLIMIT_MEMLOCK is 0 and the caller lacks CAP_IPC_LOCK, mlock() and mlock2() fail with
+  // EPERM even on empty ranges, whereas munlock() still succeeds.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([start] {
+    test_helper::UnsetCapabilityEffective(CAP_IPC_LOCK);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+    struct rlimit rlim = {.rlim_cur = 0, .rlim_max = 0};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    EXPECT_THAT(mlock(start, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(syscall(SYS_mlock2, start, 0, MLOCK_ONFAULT), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(mlock(nullptr, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(mlock(reinterpret_cast<void*>(10), 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(munlock(nullptr, 0), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(MlockProcTest, ZeroLengthRlimitMemlockZeroWithCapIpcLock) {
+  if (!test_helper::HasCapabilityEffective(CAP_IPC_LOCK)) {
+    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
+  }
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  uint8_t* start;
+  auto mapping = MapIsolated(page_size, &start);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([this, start] {
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+    struct rlimit rlim = {.rlim_cur = 0, .rlim_max = 0};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    EXPECT_THAT(mlock(start, 0), SyscallSucceeds());
+    EXPECT_THAT(syscall(SYS_mlock2, start, 0, MLOCK_ONFAULT), SyscallSucceeds());
+    EXPECT_THAT(mlock(nullptr, 0), SyscallSucceeds());
+    auto smap = GetSmapsEntry(start);
+    ASSERT_TRUE(smap.has_value());
+    EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(MlockProcTest, ZeroLengthExceedingRlimitMemlock) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  struct rlimit rlim;
+  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+  if (rlim.rlim_max < (2 * page_size) && !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
+    GTEST_SKIP() << "RLIMIT_MEMLOCK max too small to lock two pages";
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([page_size, rlim] {
+    if (rlim.rlim_cur < (2 * page_size)) {
+      struct rlimit raised = {
+          .rlim_cur = 2 * page_size,
+          .rlim_max = std::max<rlim_t>(rlim.rlim_max, 2 * page_size),
+      };
+      ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &raised), SyscallSucceeds());
+    }
+
+    test_helper::UnsetCapabilityEffective(CAP_IPC_LOCK);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+
+    uint8_t* start;
+    auto mapping = MapIsolated(3 * page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+
+    ASSERT_THAT(mlock(start, 2 * page_size), SyscallSucceeds());
+
+    struct rlimit lowered = {.rlim_cur = page_size, .rlim_max = page_size};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &lowered), SyscallSucceeds());
+
+    EXPECT_THAT(mlock(start + (2 * page_size), 0), SyscallFailsWithErrno(ENOMEM));
+    EXPECT_THAT(syscall(SYS_mlock2, start + (2 * page_size), 0, MLOCK_ONFAULT),
+                SyscallFailsWithErrno(ENOMEM));
+    EXPECT_THAT(mlock(nullptr, 0), SyscallFailsWithErrno(ENOMEM));
+    EXPECT_THAT(munlock(start + (2 * page_size), 0), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(MlockProcTest, SplitMapping) {
