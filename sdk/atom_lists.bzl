@@ -56,6 +56,7 @@ STABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/images/cpp:cpp_idk",
     "//sdk/lib/inspect/component/cpp:cpp_idk",
     "//sdk/lib/magma_common:magma_common_idk",
+    "//sdk/lib/media/cpp:cpp_idk",
     "//sdk/lib/media/cpp:no_converters_idk",
     "//sdk/lib/stdcompat:stdcompat_idk",
     "//sdk/lib/sys/component/cpp/testing:cpp_library_idk",
