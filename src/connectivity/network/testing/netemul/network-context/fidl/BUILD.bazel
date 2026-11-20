@@ -20,7 +20,6 @@ fidl_library(
         "//src/lib/network/fidl_fuchsia_posix_socket_ext:__pkg__",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.device",
         "//sdk/fidl/fuchsia.hardware.network",
         "//sdk/fidl/fuchsia.net",
     ],

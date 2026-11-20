@@ -38,7 +38,6 @@ if (is_fuchsia) {
     edition = "2024"
     proc_macro_deps = [ "//src/connectivity/network/tests/integration/macros:netstack_testing_macros" ]
     deps = [
-      "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
       "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
       "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
       "//sdk/fidl/fuchsia.net.dhcp:fuchsia.net.dhcp_rust",

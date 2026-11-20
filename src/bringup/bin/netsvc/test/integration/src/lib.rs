@@ -6,7 +6,6 @@ use fidl::prelude::*;
 use fidl_fuchsia_driver_token as fdriver_token;
 use fidl_fuchsia_hardware_network as fhardware_network;
 use fidl_fuchsia_net_tun as fnet_tun;
-use fidl_fuchsia_netemul_network as fnetemul_network;
 use futures::{Future, FutureExt as _, StreamExt as _, TryStreamExt as _};
 use net_declare::{fidl_mac, std_ip_v6};
 use net_types::Witness as _;
@@ -377,10 +376,7 @@ async fn with_netsvc_and_netstack_full<F1, F2, Fut2, X, A, V>(
     let ep = network.create_endpoint(&netsvc_name).await.expect("create endpoint");
     let () = ep.set_link_up(true).await.expect("set link up");
 
-    let () = netsvc_realm
-        .add_virtual_device(&ep, netemul::devfs_device_path("ep").as_path())
-        .await
-        .expect("add virtual device");
+    let () = netsvc_realm.add_virtual_device(&ep, "ep").await.expect("add virtual device");
 
     let netstack_realm =
         sandbox.create_netstack_realm::<Netstack3, _>(&ns_name).expect("create netstack realm");
@@ -807,10 +803,8 @@ async fn survives_device_removal(name: &str) {
                 .await
                 .expect("create endpoint");
             let () = ep.set_link_up(true).await.expect("set link up");
-            let () = netsvc_realm
-                .add_virtual_device(&ep, netemul::devfs_device_path(&ep_name).as_path())
-                .await
-                .expect("add virtual device");
+            let () =
+                netsvc_realm.add_virtual_device(&ep, &ep_name).await.expect("add virtual device");
 
             // Wait until we observe any netsvc packet with the source mac set to
             // our endpoint, as proof that it is alive.
@@ -896,36 +890,10 @@ async fn starts_device_in_multicast_promiscuous(name: &str) {
         }
     );
 
-    // Add the device to devfs and wait for netsvc to set it to multicast
-    // promiscuous.
+    // Publish the device to fuchsia.hardware.network.Service and wait for netsvc
+    // to set it to multicast promiscuous.
 
-    let (client_end, connector_stream) = fidl::endpoints::create_request_stream();
-    let () = netsvc_realm
-        .add_raw_device(netemul::devfs_device_path("ep").as_path(), client_end)
-        .await
-        .expect("add virtual device");
-
-    let netdevice = netdevice.into_proxy();
-    let netdevice = &netdevice;
-    let connector_fut = connector_stream.for_each_concurrent(None, |r| async move {
-        match r.expect("connector error") {
-            fnetemul_network::DeviceProxy_Request::ServeDevice { req, control_handle: _ } => {
-                netdevice.clone(req).expect("clone failed")
-            }
-            fnetemul_network::DeviceProxy_Request::ServeController { req, control_handle: _ } => {
-                let rs = req.into_stream();
-                rs.for_each(|req| async move {
-                    match req.expect("request error") {
-                        fidl_fuchsia_device::ControllerRequest::GetTopologicalPath {
-                            responder,
-                        } => responder.send(Ok("some_topopath")).expect("send topopath response"),
-                        req => panic!("unexpected request {:?}", req),
-                    }
-                })
-                .await
-            }
-        };
-    });
+    let () = netsvc_realm.add_raw_device("ep", netdevice).await.expect("add virtual device");
 
     let new_state = futures::select! {
         state = mac_state_stream.next() => state,
@@ -934,7 +902,6 @@ async fn starts_device_in_multicast_promiscuous(name: &str) {
             panic!("netsvc stopped unexpectedly with {:?}", e);
         },
         () = services.fuse() => panic!("ServiceFs ended unexpectedly"),
-        () = connector_fut.fuse() => panic!("connector future ended unexpectedly"),
     };
 
     assert_matches::assert_matches!(
@@ -1031,7 +998,7 @@ async fn filters_interface_by_bus_topology(name: &str) {
         .expect("get event stream");
 
     let sandbox = netemul::TestSandbox::new().expect("create sandbox");
-    let args = DEFAULT_NETSVC_ARGS.into_iter().chain(["--interface", "/netemul/selected-ep"]);
+    let args = DEFAULT_NETSVC_ARGS.into_iter().chain(["--interface", "/selected-ep"]);
     let (netsvc_realm, services) = create_netsvc_realm(&sandbox, &netsvc_name, args);
 
     let netsvc_stopped_fut = netstack_testing_common::wait_for_component_stopped_with_stream(
@@ -1049,7 +1016,7 @@ async fn filters_interface_by_bus_topology(name: &str) {
     let ignored_ep = ignored_network.create_endpoint(IGNORED_EP).await.expect("create ignored ep");
     let () = ignored_ep.set_link_up(true).await.expect("set ignored ep link up");
     let () = netsvc_realm
-        .add_virtual_device(&ignored_ep, netemul::devfs_device_path(IGNORED_EP).as_path())
+        .add_virtual_device(&ignored_ep, IGNORED_EP)
         .await
         .expect("add ignored virtual device");
 
@@ -1057,7 +1024,7 @@ async fn filters_interface_by_bus_topology(name: &str) {
     let selected_ep = network.create_endpoint(SELECTED_EP).await.expect("create selected ep");
     let () = selected_ep.set_link_up(true).await.expect("set selected ep link up");
     let () = netsvc_realm
-        .add_virtual_device(&selected_ep, netemul::devfs_device_path(SELECTED_EP).as_path())
+        .add_virtual_device(&selected_ep, SELECTED_EP)
         .await
         .expect("add selected virtual device");
 
@@ -1126,10 +1093,7 @@ async fn filters_interface_by_bus_topology_no_match(name: &str) {
     let network = sandbox.create_network("net").await.expect("create network");
     let ep = network.create_endpoint(EP_NAME).await.expect("create ep");
     let () = ep.set_link_up(true).await.expect("set ep link up");
-    let () = netsvc_realm
-        .add_virtual_device(&ep, std::path::Path::new(EP_NAME))
-        .await
-        .expect("add virtual device");
+    let () = netsvc_realm.add_virtual_device(&ep, EP_NAME).await.expect("add virtual device");
 
     let netstack_realm =
         sandbox.create_netstack_realm::<Netstack3, _>(&ns_name).expect("create netstack realm");

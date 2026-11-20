@@ -20,7 +20,6 @@ rustc_test(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
         "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
         "//sdk/fidl/fuchsia.net.dhcp:fuchsia.net.dhcp_rust",
         "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",

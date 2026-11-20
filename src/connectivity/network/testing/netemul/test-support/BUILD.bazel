@@ -106,25 +106,6 @@ fx_component(
 )
 
 fx_component_manifest(
-    name = "devfs-subdir-user_manifest",
-    testonly = True,
-    component_name = "devfs-subdir-user",
-    includes = [
-        "//sdk/lib/inspect:client.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/devfs-subdir-user.cml",
-)
-
-fx_component(
-    name = "devfs-subdir-user",
-    testonly = True,
-    compiled_manifest = ":devfs-subdir-user_manifest",
-    visibility = ["//src/connectivity/network/testing/netemul/service:__pkg__"],
-    deps = [":bin_packaged_bin"],
-)
-
-fx_component_manifest(
     name = "counter-without-program_manifest",
     testonly = True,
     component_name = "counter-without-program",

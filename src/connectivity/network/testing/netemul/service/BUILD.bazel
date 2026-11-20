@@ -36,7 +36,6 @@ rustc_binary(
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
         "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
         "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
-        "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
         "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
@@ -72,7 +71,6 @@ rustc_test(
     proc_macro_deps = ["//src/lib/testing/fixture"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
         "//src/connectivity/network/testing/netemul/test-support:fidl_rust",
         "//src/lib/diagnostics/data/rust",
         "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
@@ -145,7 +143,6 @@ fx_test_component(
         "//src/connectivity/network/testing/netemul/test-support:counter-alternative",
         "//src/connectivity/network/testing/netemul/test-support:counter-with-shutdown",
         "//src/connectivity/network/testing/netemul/test-support:counter-without-program",
-        "//src/connectivity/network/testing/netemul/test-support:devfs-subdir-user",
     ],
 )
 

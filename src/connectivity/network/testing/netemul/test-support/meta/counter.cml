@@ -33,11 +33,6 @@
             path: "/cache",
         },
         {
-            directory: "test-specific-devfs",
-            rights: [ "r*" ],
-            path: "/dev",
-        },
-        {
             config: "fuchsia.netemul.test.Config",
             key: "routed_config",
             availability: "optional",
