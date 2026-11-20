@@ -375,6 +375,26 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-wlan-commit-message-review"
+  display_name: "Fuchsia WLAN Commit Message Review"
+  description: "WLAN commit message intent, supporting context links, and diff alignment."
+  tags: "code-review-agent"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-commit-message-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/fidl/fuchsia\\.wlan\\..*"
+    path_regex: "src/connectivity/wlan/.*"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(bundles/buildbot|connectivity|drivers|tests/end_to_end)/wlan/.*"
+    path_regex: "starnix/android/hal/wifi.*"
+  }
+}
+
+configs: {
   id: "fuchsia-devicetree-visitor"
   display_name: "Fuchsia Devicetree Visitor"
   description: "Devicetree visitor C++ implementation and guidelines."
