@@ -67,9 +67,9 @@ or you can use `k ut $TEST_NAME` to run a specific test.
 
 Many parts of the kernel provide diagnostics, whose output requires manual
 inspection. Some of these diagnostics are used to verify correctness (e.g.
-[`timer_diag`](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/timer_tests.cc;l=198;drc=2031b0ccd0bb978f1c4056a7764f6810e527e156)),
+[`timer_diag`](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/timer_tests.rs)),
 while others simply stress test a part of the system (e.g.
-[`timer_stress`](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/timer_tests.cc;l=198;drc=2031b0ccd0bb978f1c4056a7764f6810e527e156)).
+[`timer_stress`](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/tests/timer_tests.rs)).
 
 To run a diagnostic, simply pass its name to the `k` command. For example, to
 run the kernel's [builtin

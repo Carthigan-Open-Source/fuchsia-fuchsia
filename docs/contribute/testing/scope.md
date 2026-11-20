@@ -219,7 +219,7 @@ code that compiles into the kernel image and runs in kernelspace. These tests
 are even more difficult to write and to troubleshoot, but have the most access
 to kernel internals, and can be run even when userspace bootstrapping is broken.
 This is sometimes necessary for testing. For instance,
-[`timer_tests.cc`][timer-tests] tests timer deadlines, which cannot be tested
+[`timer_tests.rs`][timer-tests] tests timer deadlines, which cannot be tested
 precisely just by exercising kernel APIs from userspace because the kernel
 reserves some [slack][timer-slack] in how it may coalesce timers set from
 userspace.
@@ -382,7 +382,7 @@ See also:
 [testing-integration]: /docs/development/testing/components/integration_testing.md
 [testing-v2]: /docs/development/testing/components/README.md
 [timer-slack]: /docs/concepts/kernel/timer_slack.md
-[timer-tests]: /zircon/kernel/tests/timer_tests.cc
+[timer-tests]: /zircon/kernel/tests/timer_tests.rs
 [timers-test]: https://fuchsia.googlesource.com/fuchsia/+/main/src/zircon/tests/timers/timers.cc
 [userboot]: /docs/concepts/process/userboot.md
 [utest-core]: /zircon/system/utest/core/README.md
