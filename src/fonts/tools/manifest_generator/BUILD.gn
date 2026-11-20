@@ -90,7 +90,6 @@ if (is_host) {
     edition = "2024"
     visibility = [
       ":*",
-      "//build/bazel/target_tests:*",
       "//src/fonts/build:*",
       "//src/fonts/collections:*",
       "//vendor/google/*",

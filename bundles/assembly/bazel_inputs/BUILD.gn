@@ -37,7 +37,6 @@ _AIB_TOOLS_DEPS = [
   "//build/assembly/tools/assembly_config:bazel_input($host_toolchain)",
 
   # Tools included by the AIBs.
-  "//build/bazel/target_tests:font_manifest_generator_bazel_input($host_toolchain)",
   "//src/storage/bin/fvm:bazel_input($host_toolchain)",
   "//src/storage/blobfs/tools:bazel_input($host_toolchain)",
   "//zircon/tools/zbi:bazel_input($host_toolchain)",
