@@ -252,6 +252,40 @@ bool UsbXhci::DrainDisabledSubtree(
   return root_drained;
 }
 
+zx_status_t UsbXhci::RemoveSubtreeFromBusOnDdkDispatcher(
+    const fbl::RefPtr<DeviceState>& root,
+    const std::vector<fbl::RefPtr<DeviceState>>& removable_downstream, zx_status_t root_error) {
+  if (!running_ || !SnapshotBusClient().is_valid()) {
+    return ZX_OK;
+  }
+  auto remove_if_added = [this](const fbl::RefPtr<DeviceState>& state) -> zx_status_t {
+    bool added = false;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      added = state->TakeBusDeviceAddedForRemovalLocked();
+    }
+    if (!added || !running_) {
+      return ZX_OK;
+    }
+    ddk::UsbBusInterfaceProtocolClient bus = SnapshotBusClient();
+    if (!bus.is_valid()) {
+      return ZX_OK;
+    }
+    return bus.RemoveDevice(state->device_id());
+  };
+  for (const fbl::RefPtr<DeviceState>& t : removable_downstream) {
+    zx_status_t status = remove_if_added(t);
+    if (status != ZX_OK) {
+      fdf::error("Failed to remove downstream device {}: {}", t->device_id(),
+                 zx_status_get_string(status));
+    }
+  }
+  if (!root) {
+    return root_error;
+  }
+  return remove_if_added(root);
+}
+
 fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     DeviceState& state, fbl::RefPtr<DeviceState> keep_alive) {
   uint8_t slot = 0;
@@ -530,55 +564,68 @@ TRBPromise UsbXhci::SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketS
 }
 
 zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t speed) {
-  bool is_usb_3 = false;
   fdf::debug("Device online. slot - {} port - {}", slot, port);
+  fbl::RefPtr<DeviceState> state = slot > 0 ? GetDeviceState(slot - 1) : nullptr;
+  if (!state) {
+    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
+  uint32_t hub_id = 0;
+  bool is_root_hub = false;
+  bool is_usb_3 = false;
   {
-    auto state = slot > 0 ? GetDeviceState(slot - 1) : nullptr;
-    if (!state) {
-      fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
-      return ZX_ERR_IO_NOT_PRESENT;
-    }
     fbl::AutoLock transaction_lock(&state->transaction_lock());
     if (state->IsDisconnecting()) {
       return ZX_ERR_IO_NOT_PRESENT;
     }
-    if (state->GetHubLocked() && state->GetHubLocked()->hub_state) {
-      transaction_lock.release();
-      return PostCallback([=, this](const ddk::UsbBusInterfaceProtocolClient& bus) {
-        uint32_t hub_id;
-        {
-          auto state = GetDeviceState(slot - 1);
-          if (!state) {
-            fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
-            return ZX_ERR_IO_NOT_PRESENT;
-          }
-          fbl::AutoLock _(&state->transaction_lock());
-          if (state->IsDisconnecting()) {
-            return ZX_ERR_IO_NOT_PRESENT;
-          }
-          if (!state->GetHubLocked() || !state->GetHubLocked()->hub_state) {
-            // Race condition -- device was unplugged before we got a chance to notify the
-            // bus driver.
-            return ZX_OK;
-          }
-          hub_id = SlotIdToDeviceId(state->GetHubLocked()->hub_state->GetSlot());
-        }
-        bus.AddDevice(slot - 1, hub_id, speed);
-        return ZX_OK;
-      })
-                 ? ZX_OK
-                 : ZX_ERR_IO_NOT_PRESENT;
+    const std::optional<HubInfo>& hub = state->GetHubLocked();
+    if (!hub.has_value() || !hub->hub_state) {
+      is_root_hub = true;
+      is_usb_3 = GetPortState(port).is_USB3;
+      hub_id = static_cast<uint32_t>(is_usb_3 ? UsbHciGetMaxDeviceCount() - 1
+                                              : UsbHciGetMaxDeviceCount() - 2);
+    } else {
+      hub_id = SlotIdToDeviceId(hub->hub_state->GetSlot());
     }
-    is_usb_3 = GetPortState(port).is_USB3;
   }
-  fdf::info("xhci: DeviceOnline slot={} port={} speed={} is_usb_3={} -> calling bus.AddDevice",
-            slot, port, speed, is_usb_3);
-  return PostCallback([=, this](const ddk::UsbBusInterfaceProtocolClient& bus) {
-    bus.AddDevice(slot - 1,
-                  static_cast<uint32_t>(is_usb_3 ? UsbHciGetMaxDeviceCount() - 1
-                                                 : UsbHciGetMaxDeviceCount() - 2),
-                  speed);
-    return ZX_OK;
+  return PostCallback([this, slot, port, speed, hub_id, is_root_hub, is_usb_3,
+                       state = std::move(state)] {
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      if (state->IsDisconnecting()) {
+        return;
+      }
+    }
+    ddk::UsbBusInterfaceProtocolClient bus = SnapshotBusClient();
+    if (IsHaltedOrStopping() || !bus.is_valid()) {
+      return;
+    }
+    if (is_root_hub) {
+      fdf::info("xhci: DeviceOnline slot={} port={} speed={} is_usb_3={} -> calling bus.AddDevice",
+                slot, port, speed, is_usb_3);
+    }
+    if (bus.AddDevice(slot - 1, hub_id, speed) == ZX_OK) {
+      bool already_removed = false;
+      {
+        fbl::AutoLock _(&state->transaction_lock());
+        already_removed = !state->MarkBusDeviceAddedLocked();
+      }
+      // If UsbHciHubDeviceRemoved() ran reentrantly on ddk_interaction_dispatcher_ during
+      // bus.AddDevice() (taking the inline fast path and marking kRemoved while skipping
+      // bus.RemoveDevice()), remove the newly registered device now so usb-bus does not retain an
+      // orphan. Non-reentrant disconnects remain in kNotAdded until their queued
+      // RemoveSubtreeFromBusOnDdkDispatcher() runs next on ddk_interaction_dispatcher_.
+      if (already_removed && running_) {
+        ddk::UsbBusInterfaceProtocolClient current_bus = SnapshotBusClient();
+        if (current_bus.is_valid()) {
+          zx_status_t remove_status = current_bus.RemoveDevice(slot - 1);
+          if (remove_status != ZX_OK) {
+            fdf::warn("DeviceOnline reentrant cleanup bus.RemoveDevice({}) failed: {}", slot - 1,
+                      zx_status_get_string(remove_status));
+          }
+        }
+      }
+    }
   })
              ? ZX_OK
              : ZX_ERR_IO_NOT_PRESENT;
@@ -604,11 +651,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
   // controller may still be accessing them until the slot is disabled.
   auto targets = CollectDisconnectSubtree(state);
   std::vector<fpromise::promise<void, zx_status_t>> disable_promises;
+  disable_promises.reserve(targets.size());
   for (auto& t : targets) {
     disable_promises.push_back(DisableSlotCommand(*t, t));
   }
   return fpromise::join_promise_vector(std::move(disable_promises))
-      .then([this, slot, targets = std::move(targets)](
+      .then([this, targets = std::move(targets)](
                 fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results) mutable
                 -> fpromise::promise<void, zx_status_t> {
         std::vector<fbl::RefPtr<DeviceState>> removable_downstream;
@@ -621,48 +669,32 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
         }
         fbl::RefPtr<DeviceState> root = root_drained ? targets[0] : nullptr;
         fpromise::bridge<void, zx_status_t> bridge;
-        if (!PostCallback([this, slot, root = std::move(root),
-                           removable_downstream = std::move(removable_downstream), root_error,
-                           cb = std::move(bridge.completer)](
-                              const ddk::UsbBusInterfaceProtocolClient& bus) mutable {
-              if (root) {
-                if (root->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
-                  Shutdown(ZX_ERR_BAD_STATE);
-                }
-              }
-              for (auto& t : removable_downstream) {
-                if (t->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
-                  Shutdown(ZX_ERR_BAD_STATE);
-                }
-              }
-              if (!running_ || !bus.is_valid()) {
-                cb.complete_ok();
-                return ZX_OK;
-              }
-              for (const fbl::RefPtr<DeviceState>& t : removable_downstream) {
-                if (running_ && bus.is_valid()) {
-                  zx_status_t status = bus.RemoveDevice(t->device_id());
-                  if (status != ZX_OK) {
-                    fdf::error("Failed to remove downstream device {}: {}", t->device_id(),
-                               zx_status_get_string(status));
-                  }
-                }
-              }
-              if (!root) {
-                cb.complete_error(root_error);
-                return root_error;
-              }
-              zx_status_t status = bus.RemoveDevice(slot - 1);
-              if (status != ZX_OK) {
-                cb.complete_error(status);
-                return status;
-              }
-              cb.complete_ok();
-              return status;
-            })) {
-          return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
-        }
-        return bridge.consumer.promise();
+        // Use bridge.consumer.promise_or(ZX_ERR_IO_NOT_PRESENT) so that if PostCallback() rejects
+        // the task during teardown or Stop() shuts down ddk_interaction_dispatcher_ before the
+        // task runs, the promise resolves with ZX_ERR_IO_NOT_PRESENT instead of abandoning
+        // downstream continuations.
+        PostCallback([this, root = std::move(root),
+                      removable_downstream = std::move(removable_downstream), root_error,
+                      completer = std::move(bridge.completer)] mutable {
+          if (root) {
+            if (root->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
+              Shutdown(ZX_ERR_BAD_STATE);
+            }
+          }
+          for (auto& t : removable_downstream) {
+            if (t->slot_disabled_.Wait(zx::duration::infinite()) != ZX_OK) {
+              Shutdown(ZX_ERR_BAD_STATE);
+            }
+          }
+          const zx_status_t status =
+              RemoveSubtreeFromBusOnDdkDispatcher(root, removable_downstream, root_error);
+          if (status != ZX_OK) {
+            completer.complete_error(status);
+            return;
+          }
+          completer.complete_ok();
+        });
+        return bridge.consumer.promise_or(fpromise::error(ZX_ERR_IO_NOT_PRESENT));
       })
       .box();
 }
@@ -898,22 +930,16 @@ void UsbXhci::ShutdownDdkInteractionDispatcher() {
   {
     fbl::AutoLock _(&ddk_interaction_lock_);
     ddk_interaction_shutting_down_ = true;
-  }
-  if (ddk_interaction_dispatcher_.get()) {
+    if (!ddk_interaction_dispatcher_.get()) {
+      return;
+    }
     ddk_interaction_dispatcher_.ShutdownAsync();
-    ddk_interaction_shutdown_.Wait();
   }
-  std::unique_ptr<async::Executor> executor;
+  ddk_interaction_shutdown_.Wait();
+  fdf::SynchronizedDispatcher dispatcher_to_destroy;
   {
     fbl::AutoLock _(&ddk_interaction_lock_);
-    executor = std::move(ddk_interaction_executor_);
-  }
-  // Destroy the executor before destroying ddk_interaction_dispatcher_ (so its underlying
-  // async_dispatcher_t remains valid during Executor::~Executor()) and outside
-  // ddk_interaction_lock_ (so destroying cancelled tasks cannot re-enter the lock).
-  executor.reset();
-  if (ddk_interaction_dispatcher_.get()) {
-    ddk_interaction_dispatcher_ = fdf::SynchronizedDispatcher{};
+    dispatcher_to_destroy = std::move(ddk_interaction_dispatcher_);
   }
 }
 
@@ -1156,19 +1182,62 @@ void UsbXhci::UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf
   // that the system is halted for any longer
   static const zx::duration kAbnormalHaltedDuration = zx::sec(12);
 
-  if (bus_intf == nullptr || bus_intf->ops == nullptr) {
-    fdf::info("xhci: UsbHciSetBusInterface clearing bus_ interface on unbind");
-    bus_.clear();
-    return;
-  }
+  struct FenceState {
+    std::atomic_bool ran = false;
+    libsync::Completion done;
+  };
+  std::shared_ptr<FenceState> fence;
+  bool clearing = false;
+  bool wait_for_shutdown = false;
+  {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    if (bus_intf == nullptr || bus_intf->ops == nullptr || bus_.is_valid()) {
+      // Clear bus_ when unbinding (null bus_intf, or re-invoked while bus_ is already valid).
+      clearing = true;
+    } else {
+      bus_ = bus_intf;
+    }
 
-  // We must be unbinding if the bus is currently valid.
-  if (bus_.is_valid()) {
-    bus_.clear();
+    if (clearing) {
+      // Clear bus_ and enqueue a barrier task under the same lock acquisition so no callback
+      // queued after this point can snapshot the previous bus_ client and any already-running or
+      // queued callback finishes before UsbHciSetBusInterface() returns.
+      bus_.clear();
+      if (ddk_interaction_started_ && !IsOnDdkInteractionDispatcherLocked()) {
+        if (ddk_interaction_shutting_down_ || !ddk_interaction_dispatcher_.get()) {
+          wait_for_shutdown = true;
+        } else {
+          fence = std::make_shared<FenceState>();
+          const zx_status_t status =
+              async::PostTask(ddk_interaction_dispatcher_.async_dispatcher(),
+                              [fence, signal = fit::defer([fence] { fence->done.Signal(); })] {
+                                fence->ran.store(true, std::memory_order_release);
+                              });
+          if (status != ZX_OK) {
+            fence.reset();
+            wait_for_shutdown = true;
+          }
+        }
+      }
+    }
+  }
+  if (clearing) {
+    if (bus_intf == nullptr || bus_intf->ops == nullptr) {
+      fdf::info("xhci: UsbHciSetBusInterface clearing bus_ interface on unbind");
+    } else {
+      fdf::info("xhci: UsbHciSetBusInterface clearing existing bus_ interface");
+    }
+    if (fence) {
+      fence->done.Wait();
+      if (!fence->ran.load(std::memory_order_acquire)) {
+        wait_for_shutdown = true;
+      }
+    }
+    if (wait_for_shutdown) {
+      ddk_interaction_shutdown_.Wait();
+    }
     return;
   }
-  ZX_ASSERT(bus_intf != nullptr);
-  bus_ = bus_intf;
 
   USBCMD::Get(cap_length_)
       .ReadFrom(&mmio_.value())
@@ -1565,7 +1634,7 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
       }).box());
 
   if (sync_status != ZX_OK) {
-    return (!running_ || !bus_.is_valid()) ? ZX_OK : sync_status;
+    return (!running_ || !SnapshotBusClient().is_valid()) ? ZX_OK : sync_status;
   }
 
   if (!IsHaltedOrStopping()) {
@@ -1581,22 +1650,45 @@ zx_status_t UsbXhci::UsbHciHubDeviceRemoved(uint32_t hub_id, uint32_t port) {
     }
   }
   RunUntilIdle();
-  if (!running_ || !bus_.is_valid()) {
+  if (!running_) {
     return ZX_OK;
   }
-  for (const fbl::RefPtr<DeviceState>& t : removal->removable_downstream) {
-    if (running_ && bus_.is_valid()) {
-      zx_status_t status = bus_.RemoveDevice(t->device_id());
-      if (status != ZX_OK) {
-        fdf::error("Failed to remove downstream device {}: {}", t->device_id(),
-                   zx_status_get_string(status));
-      }
+  fbl::RefPtr<DeviceState> root =
+      (removal->root_drained && !removal->targets.empty()) ? removal->targets[0] : nullptr;
+  struct RemoveOutcome {
+    zx_status_t status = ZX_OK;
+    libsync::Completion done;
+  };
+  std::shared_ptr<RemoveOutcome> outcome;
+  std::shared_ptr<libsync::Completion> enqueued_signal;
+  {
+    fbl::AutoLock lock(&ddk_interaction_lock_);
+    if (ddk_interaction_shutting_down_ || !ddk_interaction_dispatcher_.get()) {
+      return ZX_OK;
     }
+    if (IsOnDdkInteractionDispatcherLocked()) {
+      lock.release();
+      return RemoveSubtreeFromBusOnDdkDispatcher(root, removal->removable_downstream,
+                                                 removal->root_error);
+    }
+    outcome = std::make_shared<RemoveOutcome>();
+    const zx_status_t post_status =
+        async::PostTask(ddk_interaction_dispatcher_.async_dispatcher(),
+                        [this, root = std::move(root), removal = std::move(removal), outcome,
+                         signal = fit::defer([outcome] { outcome->done.Signal(); })] mutable {
+                          outcome->status = RemoveSubtreeFromBusOnDdkDispatcher(
+                              root, removal->removable_downstream, removal->root_error);
+                        });
+    if (post_status != ZX_OK) {
+      return ZX_OK;
+    }
+    enqueued_signal = std::move(hub_remove_enqueued_for_testing_);
   }
-  if (!removal->root_drained) {
-    return removal->root_error;
+  if (enqueued_signal) {
+    enqueued_signal->Signal();
   }
-  return bus_.RemoveDevice(device_id);
+  outcome->done.Wait();
+  return outcome->status;
 }
 
 zx_status_t UsbXhci::UsbHciHubDeviceReset(uint32_t device_id, uint32_t port) {
@@ -2383,15 +2475,15 @@ zx::result<> UsbXhci::Start(fdf::DriverContext context) {
   auto ddk_dispatcher_result = fdf::SynchronizedDispatcher::Create(
       fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "xhci-ddk-interaction",
       [this](fdf_dispatcher_t*) { ddk_interaction_shutdown_.Signal(); });
-  if (ddk_dispatcher_result.is_ok()) {
-    ddk_interaction_dispatcher_ = std::move(*ddk_dispatcher_result);
-    fbl::AutoLock _(&ddk_interaction_lock_);
-    ddk_interaction_executor_ =
-        std::make_unique<async::Executor>(ddk_interaction_dispatcher_.async_dispatcher());
-  } else {
+  if (ddk_dispatcher_result.is_error()) {
     fdf::error("Failed to create xhci-ddk-interaction dispatcher: {}", ddk_dispatcher_result);
+    return ddk_dispatcher_result.take_error();
+  }
+  {
     fbl::AutoLock _(&ddk_interaction_lock_);
-    ddk_interaction_executor_ = std::make_unique<async::Executor>(dispatcher());
+    ddk_interaction_started_ = true;
+    ddk_interaction_shutting_down_ = false;
+    ddk_interaction_dispatcher_ = std::move(*ddk_dispatcher_result);
   }
 
   zx::result pdev_result =

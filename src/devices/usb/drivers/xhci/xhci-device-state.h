@@ -46,6 +46,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
     port_ = port;
     hub_ = hub;
     disconnecting_ = false;
+    bus_registration_state_ = BusRegistrationState::kNotAdded;
     slot_disable_started_ = false;
     slot_disable_status_.reset();
     slot_disabled_.Reset();
@@ -69,6 +70,25 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   }
 
   bool IsDisconnecting() const __TA_REQUIRES(transaction_lock_) { return disconnecting_; }
+
+  // Transitions bus registration state from kNotAdded -> kAdded when bus.AddDevice() succeeds.
+  // Returns false if RemoveSubtreeFromBusOnDdkDispatcher() already ran reentrantly during
+  // bus.AddDevice() (state is kRemoved), signaling that the caller should immediately remove the
+  // newly registered device from bus_ instead of leaving it orphaned.
+  bool MarkBusDeviceAddedLocked() __TA_REQUIRES(transaction_lock_) {
+    if (bus_registration_state_ == BusRegistrationState::kRemoved) {
+      return false;
+    }
+    bus_registration_state_ = BusRegistrationState::kAdded;
+    return true;
+  }
+
+  // Transitions bus registration state to kRemoved and returns true iff the device was previously
+  // marked kAdded.
+  bool TakeBusDeviceAddedForRemovalLocked() __TA_REQUIRES(transaction_lock_) {
+    return std::exchange(bus_registration_state_, BusRegistrationState::kRemoved) ==
+           BusRegistrationState::kAdded;
+  }
 
   // Marks that a Disable Slot command has been issued for this slot. Returns the previous value.
   bool ExchangeSlotDisableStarted() __TA_REQUIRES(transaction_lock_) {
@@ -151,6 +171,9 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   }
 
   // Marks the device as disconnecting and tears down active endpoint transfer rings.
+  // Preserves bus_registration_state_ so DeviceOffline() and UsbHciHubDeviceRemoved() on
+  // ddk_interaction_dispatcher_ still know whether to call bus.RemoveDevice() after
+  // DrainAndResetDeviceOnInterrupter() runs ResetHci().
   void ResetHci() {
     std::vector<fpromise::completer<void, zx_status_t>> waiters;
     {
@@ -190,6 +213,12 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
                                             std::unique_ptr<dma_buffer::PagedBuffer>* out)
       __TA_REQUIRES(transaction_lock_);
 
+  enum class BusRegistrationState : uint8_t {
+    kNotAdded,
+    kAdded,
+    kRemoved,
+  };
+
   uint32_t device_id_;
   UsbXhci* const hci_;
   uint8_t slot_ = 0;
@@ -198,6 +227,8 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   fbl::Mutex transaction_lock_;
   std::optional<HubInfo> hub_ __TA_GUARDED(transaction_lock_);
   bool disconnecting_ __TA_GUARDED(transaction_lock_) = false;
+  BusRegistrationState bus_registration_state_ __TA_GUARDED(transaction_lock_) =
+      BusRegistrationState::kNotAdded;
   bool slot_disable_started_ __TA_GUARDED(transaction_lock_) = false;
   std::optional<zx_status_t> slot_disable_status_ __TA_GUARDED(transaction_lock_);
   std::vector<fpromise::completer<void, zx_status_t>> slot_disable_waiters_

@@ -10,7 +10,7 @@
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
-#include <lib/async/cpp/executor.h>
+#include <lib/async/cpp/task.h>
 #include <lib/dma-buffer/buffer.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
@@ -19,10 +19,12 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/pci/cpp/pci.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/fpromise/promise.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/inspect.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/profile.h>
 #include <unistd.h>
 
@@ -444,6 +446,25 @@ class UsbXhci : public fdf::DriverBase2,
 
   void SetRunningForTesting(bool running) { running_ = running; }
   void SignalBringupForTesting() { sync_completion_signal(&bringup_); }
+  zx_status_t FlushDdkCallbacksForTesting(zx::duration timeout = zx::sec(5)) {
+    auto done = std::make_shared<libsync::Completion>();
+    if (!PostCallback([signal = fit::defer([done] { done->Signal(); })] {})) {
+      return ZX_OK;
+    }
+    return done->Wait(timeout);
+  }
+  bool IsDdkInteractionShuttingDownForTesting() {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    return ddk_interaction_shutting_down_;
+  }
+  bool IsBusInterfaceValidForTesting() {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    return bus_.is_valid();
+  }
+  void SetHubRemoveEnqueuedCompletionForTesting(std::shared_ptr<libsync::Completion> completion) {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    hub_remove_enqueued_for_testing_ = std::move(completion);
+  }
 
   // Asynchronously submits a command to the command queue.
   TRBPromise SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context);
@@ -478,6 +499,25 @@ class UsbXhci : public fdf::DriverBase2,
       const fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results,
       std::string_view context, std::vector<fbl::RefPtr<DeviceState>>* removable_downstream,
       zx_status_t* root_error);
+  zx_status_t RemoveSubtreeFromBusOnDdkDispatcher(
+      const fbl::RefPtr<DeviceState>& root,
+      const std::vector<fbl::RefPtr<DeviceState>>& removable_downstream, zx_status_t root_error)
+      __TA_EXCLUDES(ddk_interaction_lock_);
+  bool IsOnDdkInteractionDispatcherLocked() const __TA_REQUIRES(ddk_interaction_lock_) {
+    const fdf::UnownedDispatcher current_dispatcher = fdf::Dispatcher::GetCurrent();
+    return ddk_interaction_dispatcher_.get() != nullptr && current_dispatcher->get() != nullptr &&
+           current_dispatcher->async_dispatcher() == ddk_interaction_dispatcher_.async_dispatcher();
+  }
+  // Snapshots the raw Banjo bus interface client under ddk_interaction_lock_ so callers can invoke
+  // bus methods without holding ddk_interaction_lock_ across reentrant callbacks.
+  // UsbHciSetBusInterface(nullptr) clears bus_ and fences ddk_interaction_dispatcher_ (waiting for
+  // any in-flight bus callback to finish, except when invoked reentrantly from
+  // ddk_interaction_dispatcher_ itself), so callers must invoke UsbHciSetBusInterface(nullptr)
+  // from a context that does not block in-flight bus callbacks before destroying bus_intf->ctx.
+  ddk::UsbBusInterfaceProtocolClient SnapshotBusClient() __TA_EXCLUDES(ddk_interaction_lock_) {
+    fbl::AutoLock _(&ddk_interaction_lock_);
+    return bus_;
+  }
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbXhci);
 
@@ -485,17 +525,13 @@ class UsbXhci : public fdf::DriverBase2,
   // number we create to save resources for now.
   static constexpr uint16_t kMaxInterrupters = 2;
 
-  template <typename T>
-  bool PostCallback(T&& callback) {
+  bool PostCallback(fit::closure callback) __TA_EXCLUDES(ddk_interaction_lock_) {
     fbl::AutoLock _(&ddk_interaction_lock_);
-    if (ddk_interaction_shutting_down_ || !ddk_interaction_executor_) {
+    if (ddk_interaction_shutting_down_ || !ddk_interaction_dispatcher_.get()) {
       return false;
     }
-    ddk_interaction_executor_->schedule_task(fpromise::make_ok_promise().then(
-        [this, cb = std::forward<T>(callback)](fpromise::result<void, void>& result) mutable {
-          cb(bus_);
-        }));
-    return true;
+    return async::PostTask(ddk_interaction_dispatcher_.async_dispatcher(), std::move(callback)) ==
+           ZX_OK;
   }
 
   fpromise::promise<void, zx_status_t> ConfigureHubAsync(uint32_t device_id, usb_speed_t speed,
@@ -614,15 +650,20 @@ class UsbXhci : public fdf::DriverBase2,
   // Isochronous scheduling threshold in units of frames.
   uint32_t ist_frames_;
 
-  // USB bus protocol client
-  ddk::UsbBusInterfaceProtocolClient bus_;
-
-  // Pending DDK callbacks that need to be ran on the dedicated DDK interaction thread
-  fdf::SynchronizedDispatcher ddk_interaction_dispatcher_;
+  // Pending DDK callbacks that need to be run on the dedicated DDK interaction thread, plus the
+  // USB bus protocol client they invoke.
+  // Leaf lock: never wait on ddk_interaction_dispatcher_ or invoke bus_ callbacks while holding
+  // ddk_interaction_lock_.
+  // ddk_interaction_shutdown_ must outlive ddk_interaction_dispatcher_ because the dispatcher's
+  // shutdown callback signals ddk_interaction_shutdown_.
   libsync::Completion ddk_interaction_shutdown_;
   fbl::Mutex ddk_interaction_lock_;
+  ddk::UsbBusInterfaceProtocolClient bus_ __TA_GUARDED(ddk_interaction_lock_);
+  bool ddk_interaction_started_ __TA_GUARDED(ddk_interaction_lock_) = false;
   bool ddk_interaction_shutting_down_ __TA_GUARDED(ddk_interaction_lock_) = false;
-  std::unique_ptr<async::Executor> ddk_interaction_executor_ __TA_GUARDED(ddk_interaction_lock_);
+  fdf::SynchronizedDispatcher ddk_interaction_dispatcher_ __TA_GUARDED(ddk_interaction_lock_);
+  std::shared_ptr<libsync::Completion> hub_remove_enqueued_for_testing_
+      __TA_GUARDED(ddk_interaction_lock_);
 
   // Whether or not the HCI instance is currently active
   std::atomic_bool running_ = true;
