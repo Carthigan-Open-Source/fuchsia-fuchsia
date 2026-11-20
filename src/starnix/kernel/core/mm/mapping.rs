@@ -109,10 +109,12 @@ impl Mapping {
             | MappingNameRef::Heap
             | MappingNameRef::Vma(_)
             | MappingNameRef::Ashmem(_)
-            | MappingNameRef::AioContext(_) => Access::rwx(),
-            // The vDSO and vvar mappings are backed by read-only kernel VMOs (with execute rights
-            // for the vDSO) and cannot be made writable by userspace via `mprotect`.
-            MappingNameRef::Vdso => Access::READ | Access::EXEC,
+            | MappingNameRef::AioContext(_)
+            // Each process maps a private copy-on-write clone of the vDSO, so it can be made
+            // writable via `mprotect` (for example, by debuggers setting breakpoints).
+            | MappingNameRef::Vdso => Access::rwx(),
+            // The vvar mapping exposes read-only kernel data (e.g. clock state), so userspace
+            // cannot make it writable or executable.
             MappingNameRef::Vvar => Access::READ,
             MappingNameRef::File(file) => {
                 let mut access = file.file().max_access_for_memory_mapping();
