@@ -479,7 +479,7 @@ fx_package(
     testonly = True,
     components = [":component-for-tests"],
     visibility = [
-        "//src/connectivity/network/tests/benchmarks/socket-tun:__pkg__",
+        "//src/connectivity/network:__subpackages__",
         "//src/developer/adb/bin/adb-sideload:__pkg__",
         "//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__",
     ],
