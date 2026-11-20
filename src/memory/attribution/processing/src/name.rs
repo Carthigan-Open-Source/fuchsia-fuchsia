@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bstr::BStr;
+use bstr::{BStr, ByteSlice};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -100,8 +100,10 @@ impl ZXName {
 
 impl std::fmt::Display for ZXName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Escapes non utf-8 sequences.
-        std::fmt::Display::fmt(self.as_bstr(), f)
+        // Escapes non-UTF-8 sequences and control characters.
+        self.as_bstr().chars().try_for_each(|ch| {
+            if ch.is_control() { write!(f, "{}", ch.escape_default()) } else { f.write_char(ch) }
+        })
     }
 }
 
@@ -262,6 +264,26 @@ mod tests {
     fn not_utf8() {
         let data: [u8; 2] = [0xff, 0xff];
         assert_eq!("\u{FFFD}\u{FFFD}", ZXName::from_bytes_lossy(&data).to_string());
+    }
+
+    #[test]
+    fn display_escapes_control_characters() {
+        assert_eq!(
+            r"vmo\u{1b}[2J\u{1b}[H",
+            ZXName::from_string_lossy("vmo\x1b[2J\x1b[H").to_string()
+        );
+        assert_eq!(
+            r"a\u{7}b\rc\nd\te\u{7f}f\u{9b}g",
+            ZXName::from_string_lossy("a\x07b\rc\nd\te\x7ff\u{9b}g").to_string()
+        );
+        assert_eq!(
+            "a\u{FFFD}\\u{1b}[31mb",
+            ZXName::from_bytes_lossy(b"a\xff\x1b[31mb").to_string()
+        );
+        assert_eq!(
+            r#"normal_vmo:1.2-a'"\"#,
+            ZXName::from_string_lossy(r#"normal_vmo:1.2-a'"\"#).to_string()
+        );
     }
 
     #[test]
