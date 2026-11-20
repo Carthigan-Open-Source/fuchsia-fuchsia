@@ -711,7 +711,7 @@ async fn get_bootitems() -> Result<std::vec::Vec<u8>, Error> {
         connect_to_protocol::<fboot::ItemsMarker>().context("Failed to connect to boot items")?;
 
     let items_response = items
-        .get2(zbi::Type::Devicetree.into(), None)
+        .get2(zbi::Type::DEVICETREE.into(), None)
         .await
         .context("FIDL: Failed to get devicetree item")?
         .map_err(|e| anyhow!("Failed to get devicetree item {:?}", e))?;
