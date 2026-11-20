@@ -61,6 +61,12 @@ driver_register!(DwSpiDriver);
 
 impl DwSpiDriver {
     async fn get_max_bus_clock(pdev: &fidl_next::Client<fpdev::Device>) -> u64 {
+        if let Ok(dict) = pdev.get_dictionary_metadata(SpiBusMetadata::SERIALIZABLE_NAME).await
+            && let Some(parsed) = dw_spi_metadata::SpiBusMetadata::parse(&dict, "")
+        {
+            return parsed.channels.into_iter().filter_map(|c| c.max_frequency_hz).min().unwrap_or(0)
+                as u64;
+        }
         if let Ok(metadata) = pdev.get_typed_metadata::<SpiBusMetadata>().await {
             let channels = metadata.channels.unwrap_or(vec![]);
             channels.into_iter().filter_map(|c| c.max_frequency_hz).min().unwrap_or(0) as u64

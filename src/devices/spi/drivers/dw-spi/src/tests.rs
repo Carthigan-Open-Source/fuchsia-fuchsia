@@ -148,6 +148,117 @@ async fn test_init() {
 }
 
 #[fuchsia::test]
+async fn test_dictionary_spi_bus_metadata() {
+    let mut service_fs = ServiceFs::new();
+    let scope = fasync::Scope::new_with_name("test");
+
+    let pdev = FakePDev::new();
+
+    let spi_dict = fmetadata::Dictionary {
+        entries: Some(vec![
+            fmetadata::DictionaryEntry {
+                key: "provider".to_string(),
+                value: fmetadata::DictionaryValue::Int64(2),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels._count".to_string(),
+                value: fmetadata::DictionaryValue::Int64(2),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.cs".to_string(),
+                value: fmetadata::DictionaryValue::Int64(0),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.id".to_string(),
+                value: fmetadata::DictionaryValue::Int64(10),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.0.max_frequency_hz".to_string(),
+                value: fmetadata::DictionaryValue::Int64(40_000_000),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.1.cs".to_string(),
+                value: fmetadata::DictionaryValue::Int64(1),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.1.id".to_string(),
+                value: fmetadata::DictionaryValue::Int64(11),
+            },
+            fmetadata::DictionaryEntry {
+                key: "channels.1.max_frequency_hz".to_string(),
+                value: fmetadata::DictionaryValue::Int64(20_000_000),
+            },
+        ]),
+        ..Default::default()
+    };
+    let serialized_metadata = fidl::persist(&spi_dict).expect("Failed to serialize metadata");
+    pdev.add_metadata(fspi_businfo::SpiBusMetadata::SERIALIZABLE_NAME, serialized_metadata);
+
+    let vmo = Vmo::create(0x100).expect("Failed to create VMO");
+    vmo.set_cache_policy(zx::CachePolicy::UnCachedDevice).expect("Failed to set cache policy");
+    let mapping = mapped_vmo::Mapping::create_from_vmo(
+        &vmo,
+        0x100,
+        zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
+    )
+    .expect("Failed to map VMO");
+
+    let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("Failed to duplicate VMO");
+    let mut pdev_config: fake_pdev::Config = Default::default();
+    let mmio = fdevice::natural::Mmio { offset: Some(0), size: Some(0x100), vmo: Some(dup) };
+    pdev_config.mmios.insert(0, mmio);
+    pdev_config.use_fake_irq = true;
+    pdev.set_config(pdev_config);
+
+    let powerdomain = FakePowerDomain::new();
+    let clock_bus = FakeClock::new();
+    clock_bus.set_rate(200_000_000);
+    let clock_regs = FakeClock::new();
+    let reset = FakeReset::new();
+    let gpio = FakeGpio::default();
+
+    let mut harness = TestHarness::<DwSpiDriver>::new()
+        .add_offer(pdev.serve(&mut service_fs, scope.to_handle(), "pdev"))
+        .add_offer(powerdomain.serve(&mut service_fs, scope.to_handle(), "power-domain"))
+        .add_offer(clock_bus.serve(&mut service_fs, scope.to_handle(), "bus"))
+        .add_offer(clock_regs.serve(&mut service_fs, scope.to_handle(), "registers"))
+        .add_offer(reset.serve(&mut service_fs, scope.to_handle(), "reset"))
+        .add_offer(gpio.serve(&mut service_fs, scope.to_handle(), "cs-0"))
+        .set_driver_incoming(service_fs);
+
+    let started_driver = harness.start_driver().await.expect("Failed to start driver");
+
+    let read_u32 = |offset: usize| -> u32 {
+        let mut bytes = [0u8; 4];
+        mapping.read_at(offset, &mut bytes);
+        u32::from_le_bytes(bytes)
+    };
+
+    // Min max_frequency_hz across channels is 20 MHz, bus clock is 200 MHz -> baudr = 10.
+    let baudr = read_u32(0x14);
+    assert_eq!(baudr, 10);
+
+    // Verify the Dictionary-encoded SpiBusMetadata was forwarded intact to the child node.
+    let metadata_proxy = fuchsia_component::client::connect_to_named_protocol_at_dir_root::<
+        fmetadata::MetadataMarker,
+    >(
+        started_driver.driver_outgoing(),
+        &format!("svc/{}/default/metadata", fspi_businfo::SpiBusMetadata::SERIALIZABLE_NAME),
+    )
+    .expect("Failed to connect to forwarded SPI bus metadata");
+    let persisted = metadata_proxy
+        .get_persisted_metadata()
+        .await
+        .expect("FIDL call failed")
+        .expect("GetPersistedMetadata failed");
+    let forwarded_dict: fmetadata::Dictionary =
+        fidl::unpersist(&persisted).expect("Failed to unpersist forwarded dictionary");
+    assert_eq!(forwarded_dict, spi_dict);
+
+    started_driver.stop_driver().await;
+}
+
+#[fuchsia::test]
 async fn test_exchange_vector() {
     let mut service_fs = ServiceFs::new();
     let scope = fasync::Scope::new_with_name("test");

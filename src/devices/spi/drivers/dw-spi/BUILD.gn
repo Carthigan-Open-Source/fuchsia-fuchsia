@@ -11,6 +11,10 @@ fuchsia_driver_dml("dw-spi-dml") {
   driver_name = "dw-spi"
 }
 
+fuchsia_driver_dml_rust_parser("dw-spi-metadata") {
+  dml_label = ":dw-spi-dml"
+}
+
 driver_bind_rules("bind_rules") {
   dml_label = ":dw-spi-dml"
   bind_output = "dw-spi.bindbc"
@@ -36,6 +40,7 @@ fuchsia_rust_driver("dw-spi-driver") {
     "src/tests.rs",
   ]
   deps = [
+    ":dw-spi-metadata",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust_next",
     "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_rust_next",
