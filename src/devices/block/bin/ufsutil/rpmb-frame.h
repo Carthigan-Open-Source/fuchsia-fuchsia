@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.hardware.rpmb/cpp/wire.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -27,9 +28,18 @@ struct RpmbFrame {
 static_assert(sizeof(RpmbFrame) == fuchsia_hardware_rpmb::wire::kFrameSize);
 
 constexpr uint16_t kRpmbWriteCounterReadRequest = 0x0002;
+constexpr uint16_t kRpmbAuthenticatedDataWriteRequest = 0x0003;
 constexpr uint16_t kRpmbAuthenticatedDataReadRequest = 0x0004;
+constexpr uint16_t kRpmbResultReadRequest = 0x0005;
 constexpr uint16_t kRpmbWriteCounterReadResponse = 0x0200;
+constexpr uint16_t kRpmbAuthenticatedDataWriteResponse = 0x0300;
 constexpr uint16_t kRpmbAuthenticatedDataReadResponse = 0x0400;
+
+// The authentication key and the MAC are an HMAC-SHA256 key and digest of this size.
+constexpr size_t kRpmbKeySize = sizeof(RpmbFrame::key_mac);
+
+// The MAC covers each frame from `data` to the end.
+constexpr size_t kRpmbMacOffset = offsetof(RpmbFrame, data);
 
 // Operation results carried in the low bits of `RpmbFrame::result`.
 enum class RpmbResult : uint16_t {

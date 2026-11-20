@@ -53,6 +53,7 @@ executable("ufsutil") {
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
+    "//third_party/boringssl:crypto",
     "//zircon/system/ulib/fzl",
     "//zircon/third_party/ulib/safemath",
   ]
@@ -84,6 +85,7 @@ cc_test_executable("ufsutil-test-bin") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
+    "//third_party/boringssl:crypto",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/zxtest",
     "//zircon/third_party/ulib/safemath",
