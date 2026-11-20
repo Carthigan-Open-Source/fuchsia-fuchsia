@@ -10,6 +10,7 @@ test_suite(
     name = "target_tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/connectivity/ethernet/drivers/usb-ncm-function:tests",
         "//src/connectivity/lib/network-device/cpp:tests",
         "//src/connectivity/location:target_tests",
         "//src/connectivity/overnet/tests/fidl:tests",
@@ -21,6 +22,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        "//src/connectivity/ethernet/drivers/usb-ncm-function:host_tests",
         "//src/connectivity/lib/at-commands:host_tests",
         "//src/connectivity/lib/at-commands/codegen:host_tests",
         "//src/connectivity/overnet/tests/fidl:host_tests",
