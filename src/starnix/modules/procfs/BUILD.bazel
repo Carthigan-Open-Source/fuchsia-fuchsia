@@ -24,7 +24,6 @@ rustc_library(
         "cgroups.rs",
         "config_gz.rs",
         "cpuinfo.rs",
-        "device_tree.rs",
         "devices.rs",
         "filesystems.rs",
         "fs.rs",

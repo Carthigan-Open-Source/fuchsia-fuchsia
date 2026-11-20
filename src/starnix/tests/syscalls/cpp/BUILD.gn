@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
+import("//build/rust/rustc_binary.gni")
 import("//build/test.gni")
 import("//build/testing/host_test.gni")
 import("//build/testing/host_test_data.gni")
@@ -68,7 +69,6 @@ syscall_tests_without_deps = [
   "symlink_test",
   "sync_test",
   "sysctl_test",
-  "sysfs_kernel_test",
   "sysfs_power_test",
   "sysinfo_test",
   "syslog_test",
@@ -207,6 +207,11 @@ syscall_tests_etc = [
   {
     name = "timers_test"
     executables = [ ":timers_test_exec_child" ]
+  },
+  {
+    name = "sysfs_kernel_test"
+    includes =
+        [ "//src/starnix/tests/syscalls/cpp/meta/sysfs_kernel_test.shard.cml" ]
   },
 ]
 
@@ -692,6 +697,7 @@ foreach(test_def, syscall_tests_etc) {
                            [
                              "container_config",
                              "executables",
+                             "includes",
                              "name",
                              "resources",
                            ])
@@ -773,7 +779,7 @@ fuchsia_test_package("starnix_syscalls_cpp_tests") {
     ":crash_test",
     ":ext4_write_test",
   ]
-  deps = []
+  deps = [ "test_components:fake_boot_items" ]
   foreach(test_name, all_test_names) {
     test_components += [ ":${test_name}" ]
     deps += [ ":${test_name}_config" ]
@@ -817,7 +823,7 @@ fuchsia_test_package("starnix_syscalls_cpp_tests") {
 if (current_cpu == "arm64") {
   fuchsia_test_package("starnix_arch32_syscalls_cpp_tests") {
     test_components = []
-    deps = []
+    deps = [ "test_components:fake_boot_items" ]
     foreach(test_name, all_test_names) {
       test_components += [ ":${test_name}_arch32" ]
       deps += [ ":${test_name}_config" ]

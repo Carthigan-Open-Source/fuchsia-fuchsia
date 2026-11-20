@@ -3531,4 +3531,17 @@ TEST(ProcfsMemoryStatsTest, MemoryStatsStayConsistentWhileMappingsChange) {
   EXPECT_EQ(churn_failures.load(), 0);
 }
 
+TEST_F(ProcTest, DeviceTreeSymlinkMatchesSysfs) {
+  if (access("/sys/firmware/devicetree/base", F_OK) == 0) {
+    struct stat st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, "/proc/device-tree", &st, AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds());
+    EXPECT_TRUE(S_ISLNK(st.st_mode));
+  } else {
+    struct stat st{};
+    EXPECT_THAT(fstatat(AT_FDCWD, "/proc/device-tree", &st, AT_SYMLINK_NOFOLLOW),
+                SyscallFailsWithErrno(ENOENT));
+  }
+}
+
 }  // namespace

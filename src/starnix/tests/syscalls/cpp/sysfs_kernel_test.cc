@@ -84,6 +84,64 @@ TEST(SysfsHierarchyTest, DeviceSubsystemSymlinks) {
   EXPECT_THAT(access("/sys/devices/virtual/subsystem", F_OK), SyscallFailsWithErrno(ENOENT));
 }
 
+TEST(SysfsHierarchyTest, DevicetreeNodes) {
+  if (!test_helper::IsStarnix() && access("/sys/firmware/devicetree/base", F_OK) != 0) {
+    struct stat st{};
+    EXPECT_THAT(fstatat(AT_FDCWD, "/proc/device-tree", &st, AT_SYMLINK_NOFOLLOW),
+                SyscallFailsWithErrno(ENOENT));
+    GTEST_SKIP() << "/sys/firmware/devicetree/base not available on this host";
+  }
+
+  struct stat base_st{};
+  ASSERT_THAT(stat("/sys/firmware/devicetree/base", &base_st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISDIR(base_st.st_mode));
+
+  EXPECT_EQ(ReadSymlink("/proc/device-tree"), "/sys/firmware/devicetree/base");
+  struct stat proc_st{};
+  ASSERT_THAT(stat("/proc/device-tree", &proc_st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISDIR(proc_st.st_mode));
+  EXPECT_EQ(proc_st.st_dev, base_st.st_dev);
+  EXPECT_EQ(proc_st.st_ino, base_st.st_ino);
+
+  if (test_helper::IsStarnix()) {
+    std::string root_name;
+    ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/name", &root_name));
+    EXPECT_EQ(root_name, std::string("\0", 1));
+
+    struct stat model_st{};
+    ASSERT_THAT(stat("/sys/firmware/devicetree/base/model", &model_st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(model_st.st_mode));
+    EXPECT_EQ(model_st.st_mode & 0777, static_cast<mode_t>(0444));
+    EXPECT_EQ(model_st.st_size, 13);
+
+    std::string model;
+    ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/model", &model));
+    EXPECT_EQ(model, std::string("Starnix Test\0", 13));
+
+    std::string proc_model;
+    ASSERT_TRUE(files::ReadFileToString("/proc/device-tree/model", &proc_model));
+    EXPECT_EQ(proc_model, model);
+
+    std::string compatible;
+    ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/compatible", &compatible));
+    EXPECT_EQ(compatible, std::string("fuchsia,starnix-test\0", 21));
+
+    std::string chosen_name;
+    ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/chosen/name", &chosen_name));
+    EXPECT_EQ(chosen_name, std::string("chosen\0", 7));
+
+    std::string bootargs;
+    ASSERT_TRUE(
+        files::ReadFileToString("/sys/firmware/devicetree/base/chosen/bootargs", &bootargs));
+    EXPECT_EQ(bootargs, std::string("console=ttyS0\0", 14));
+
+    std::string memory_name;
+    ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/memory@80000000/name",
+                                        &memory_name));
+    EXPECT_EQ(memory_name, std::string("memory\0", 7));
+  }
+}
+
 TEST(SysfsHierarchyTest, DefaultClassesAndCpuDevices) {
   EXPECT_THAT(access("/sys/class/bdi", F_OK), SyscallSucceeds());
   EXPECT_THAT(access("/sys/class/net", F_OK), SyscallSucceeds());
