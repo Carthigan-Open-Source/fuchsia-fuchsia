@@ -17,6 +17,7 @@ exports_files(
         "//sdk/lib/vulkan:__pkg__",
         "//src/connectivity/policy/http-client:__pkg__",
         "//src/media/audio/services/ffxdaemon:__pkg__",
+        "//src/power/testing/fake-powersensor:__pkg__",
         "//src/starnix/modules/usbfs:__pkg__",
     ],
 )
