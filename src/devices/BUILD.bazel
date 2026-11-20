@@ -24,6 +24,7 @@ test_suite(
         "//src/devices/bin/driver_debug/tests",
         "//src/devices/bin/driver_playground:tests",
         "//src/devices/bin/driver_runtime:tests",
+        "//src/devices/bin/driver_runtime/microbenchmarks:tests",
         "//src/devices/block/bin/sdio:tests",
         "//src/devices/block/bin/ufsutil:tests",
         "//src/devices/block/lib/common:tests",
