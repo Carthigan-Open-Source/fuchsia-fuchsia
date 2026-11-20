@@ -4,7 +4,7 @@
 
 use ffx_command_error::{Error, Result};
 use ffx_target::{TargetConnectError, TargetConnector, TargetResolutionError};
-use fho::{FhoEnvironment, TryFromEnv};
+use fho::{FhoEnvironment, TargetNeed, TryFromEnv};
 use std::time::Duration;
 use target_holders::{FhoTargetEnvironment, target_interface};
 
@@ -93,6 +93,7 @@ impl<T> TryFromEnv for Connector<T>
 where
     T: TryFromEnv<Error = ffx_command_error::Error>,
 {
+    const TARGET_NEED: TargetNeed = TargetNeed::Required;
     type Error = ffx_command_error::Error;
     async fn try_from_env(env: &FhoEnvironment) -> Result<Self, Self::Error> {
         let target_env = target_interface(env);

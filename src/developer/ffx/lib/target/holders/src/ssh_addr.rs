@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::target_interface;
-use fho::{FhoEnvironment, TryFromEnv};
+use fho::{FhoEnvironment, TargetNeed, TryFromEnv};
 use std::net::SocketAddr;
 use std::ops::Deref;
 
@@ -12,6 +12,7 @@ use std::ops::Deref;
 pub struct SshAddrHolder(SocketAddr);
 
 impl TryFromEnv for SshAddrHolder {
+    const TARGET_NEED: TargetNeed = TargetNeed::Required;
     type Error = ffx_command_error::Error;
     async fn try_from_env(env: &FhoEnvironment) -> std::result::Result<Self, Self::Error> {
         let target_env = target_interface(env);

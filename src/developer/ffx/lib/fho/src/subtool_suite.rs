@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{FfxMain, FfxTool, FhoEnvironment, TryFromEnv};
+use crate::{FfxMain, FfxTool, FhoEnvironment, TargetNeed, TryFromEnv};
 use argh::{ArgsInfo, FromArgs, SubCommand};
 use ffx_command::{Error, LocalBoxFuture, Result};
 use std::cell::RefCell;
@@ -138,8 +138,8 @@ impl<S: SubtoolSuite> FfxTool for FfxSubtoolSuite<S> {
     fn has_schema(&self) -> bool {
         self.subtool.has_schema()
     }
-    fn requires_target() -> bool {
-        false
+    fn target_need() -> TargetNeed {
+        TargetNeed::None
     }
 }
 
