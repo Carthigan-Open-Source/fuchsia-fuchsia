@@ -8,6 +8,9 @@ use component_events::events::Event;
 use fidl::endpoints::{DiscoverableProtocolMarker, ServerEnd, ServiceMarker as _};
 use fidl_fuchsia_component_test as ftest;
 use fidl_fuchsia_data as fdata;
+use fidl_fuchsia_device as fdevice;
+use fidl_fuchsia_driver_framework as fdf;
+use fidl_fuchsia_driver_token as fdriver_token;
 use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_logger as flogger;
@@ -51,7 +54,96 @@ const CUSTOM_ARTIFACTS_PATH: &str = "/custom_artifacts";
 const CUSTOM_ARTIFACTS_CAPABILITY: &str = "custom_artifacts";
 const PARENT_PKG_PATH: &str = "/parent_pkg";
 const HWNETWORK_SERVICE_MEMBER_NAME: &str = "device";
-const DEVICE_TOPOLOGY_MEMBER_NAME: &str = "device_topology";
+const DEVICE_TOKEN_MEMBER_NAME: &str = "token";
+
+#[derive(Default)]
+struct NodeTokens {
+    by_instance: HashMap<String, zx::Koid>,
+    by_koid: HashMap<zx::Koid, fdevice::ControllerProxy>,
+}
+
+/// Converts a devfs-style topological path into `NodeBusTopology` `BusInfo` segments.
+///
+/// Each `/`-delimited path component is split into UTF-8-safe chunks of at most
+/// `MAX_DEVICE_ADDRESS_STR_LEN` bytes, capped at `MAX_SEGMENTS` total segments, and
+/// encoded as `DeviceAddress::StringValue` entries (with `BusType::DeviceTree` on the root
+/// segment).
+fn topological_path_to_bus_info(path: &str) -> Vec<fdf::BusInfo> {
+    let max_str_len: usize = fdf::MAX_DEVICE_ADDRESS_STR_LEN
+        .try_into()
+        .expect("MAX_DEVICE_ADDRESS_STR_LEN fits in usize");
+    let max_segments: usize =
+        fdriver_token::MAX_SEGMENTS.try_into().expect("MAX_SEGMENTS fits in usize");
+    path.split('/')
+        .flat_map(|mut segment| {
+            std::iter::from_fn(move || {
+                if segment.is_empty() {
+                    return None;
+                }
+                let split_at = if segment.len() <= max_str_len {
+                    segment.len()
+                } else {
+                    (0..=max_str_len).rev().find(|&idx| segment.is_char_boundary(idx)).unwrap_or(0)
+                };
+                let (chunk, rest) = segment.split_at(split_at);
+                segment = rest;
+                Some(chunk)
+            })
+        })
+        .take(max_segments)
+        .enumerate()
+        .map(|(i, chunk)| fdf::BusInfo {
+            bus: (i == 0).then_some(fdf::BusType::DeviceTree),
+            address: Some(fdf::DeviceAddress::StringValue(chunk.to_string())),
+            ..Default::default()
+        })
+        .collect()
+}
+
+async fn handle_node_bus_topology_request(
+    request: fdriver_token::NodeBusTopologyRequest,
+    node_tokens: &fuchsia_sync::Mutex<NodeTokens>,
+) -> Result<(), fidl::Error> {
+    match request {
+        fdriver_token::NodeBusTopologyRequest::Get { token, responder } => {
+            let controller =
+                token.koid().ok().and_then(|koid| node_tokens.lock().by_koid.get(&koid).cloned());
+            let Some(controller) = controller else {
+                return responder.send(Err(zx::Status::NOT_FOUND.into_raw()));
+            };
+            match controller.get_topological_path().await {
+                Ok(Ok(path)) => {
+                    let bus_info = topological_path_to_bus_info(&path);
+                    responder.send(Ok(&bus_info))
+                }
+                Ok(Err(err)) => responder.send(Err(err)),
+                Err(e) => {
+                    error!("failed to get topological path from controller: {e:?}");
+                    responder.send(Err(zx::Status::INTERNAL.into_raw()))
+                }
+            }
+        }
+        fdriver_token::NodeBusTopologyRequest::_UnknownMethod { ordinal, .. } => {
+            error!("unexpected NodeBusTopology method ordinal: {ordinal}");
+            Ok(())
+        }
+    }
+}
+
+async fn serve_node_bus_topology(
+    stream: fdriver_token::NodeBusTopologyRequestStream,
+    node_tokens: Arc<fuchsia_sync::Mutex<NodeTokens>>,
+) {
+    stream
+        .try_for_each(|request| {
+            let node_tokens = Clone::clone(&node_tokens);
+            async move { handle_node_bus_topology_request(request, &node_tokens).await }
+        })
+        .await
+        .unwrap_or_else(|e| {
+            error!("error serving NodeBusTopology: {e:?}");
+        });
+}
 
 #[derive(Error, Debug)]
 enum CreateRealmError {
@@ -186,6 +278,7 @@ async fn create_realm_instance(
     devfs: Arc<SimpleImmutableDir>,
     devfs_proxy: fio::DirectoryProxy,
     hwnetwork_service_proxy: fio::DirectoryProxy,
+    node_tokens: Arc<fuchsia_sync::Mutex<NodeTokens>>,
     custom_artifacts_proxy: fio::DirectoryProxy,
     pkg_dir_path: &str,
 ) -> Result<(RealmInstance, ExposedProtocols), CreateRealmError> {
@@ -220,15 +313,21 @@ async fn create_realm_instance(
                 let devfs_proxy = Clone::clone(&devfs_proxy);
                 let custom_artifacts_proxy = Clone::clone(&custom_artifacts_clone);
                 let hwnetwork_service_proxy = Clone::clone(&hwnetwork_service_proxy);
-                Box::pin(async {
+                let node_tokens = Clone::clone(&node_tokens);
+                Box::pin(async move {
                     let mut fs = ServiceFs::new();
                     let _ = fs
                         .dir("svc")
-                        .add_remote(fhwnet::ServiceMarker::SERVICE_NAME, hwnetwork_service_proxy);
+                        .add_remote(fhwnet::ServiceMarker::SERVICE_NAME, hwnetwork_service_proxy)
+                        .add_fidl_service(|stream: fdriver_token::NodeBusTopologyRequestStream| {
+                            stream
+                        });
                     fs.add_remote(DEVFS, devfs_proxy)
                         .add_remote(CUSTOM_ARTIFACTS_CAPABILITY, custom_artifacts_proxy)
                         .serve_connection(handles.outgoing_dir)?
-                        .collect::<()>()
+                        .for_each_concurrent(None, move |stream| {
+                            serve_node_bus_topology(stream, Clone::clone(&node_tokens))
+                        })
                         .await;
                     Ok(())
                 })
@@ -246,6 +345,12 @@ async fn create_realm_instance(
                         NETEMUL_SERVICES_COMPONENT_NAME,
                     ),
                 ))
+                .capability(Capability::protocol::<fdriver_token::NodeBusTopologyMarker>().as_(
+                    generate_protocol_name_alias(
+                        fdriver_token::NodeBusTopologyMarker::PROTOCOL_NAME,
+                        NETEMUL_SERVICES_COMPONENT_NAME,
+                    ),
+                ))
                 .from(&netemul_services)
                 .to(Ref::parent()),
         )
@@ -253,10 +358,16 @@ async fn create_realm_instance(
 
     // Keep track of the protocols that exist in the realm along with the children that offer
     // that protocol.
-    let mut capability_from_children: ExposedProtocols = HashMap::from_iter(std::iter::once((
-        fhwnet::ServiceMarker::SERVICE_NAME.to_string(),
-        vec![NETEMUL_SERVICES_COMPONENT_NAME.to_string()],
-    )));
+    let mut capability_from_children: ExposedProtocols = HashMap::from_iter([
+        (
+            fhwnet::ServiceMarker::SERVICE_NAME.to_string(),
+            vec![NETEMUL_SERVICES_COMPONENT_NAME.to_string()],
+        ),
+        (
+            fdriver_token::NodeBusTopologyMarker::PROTOCOL_NAME.to_string(),
+            vec![NETEMUL_SERVICES_COMPONENT_NAME.to_string()],
+        ),
+    ]);
     let mut children_with_uses = vec![];
     for ChildDef {
         source,
@@ -743,6 +854,7 @@ struct ManagedRealm {
     realm: RealmInstance,
     devfs: Arc<SimpleImmutableDir>,
     hwnetwork_service: Arc<SimpleImmutableDir>,
+    node_tokens: Arc<fuchsia_sync::Mutex<NodeTokens>>,
     capability_from_children: ExposedProtocols,
 }
 
@@ -805,6 +917,7 @@ fn realm_moniker(realm: &RealmInstance) -> String {
 
 async fn add_hwnetwork_service(
     hwnetwork_service: &Arc<SimpleImmutableDir>,
+    node_tokens: &Arc<fuchsia_sync::Mutex<NodeTokens>>,
     instance_name: String,
     device_proxy: fnetemul_network::DeviceProxy_Proxy,
 ) -> Result<(), zx::Status> {
@@ -818,11 +931,29 @@ async fn add_hwnetwork_service(
             "failed to serve controller on path svc/{}/{}/{}: {:?}",
             fhwnet::ServiceMarker::SERVICE_NAME,
             instance_name,
-            DEVICE_TOPOLOGY_MEMBER_NAME,
+            DEVICE_TOKEN_MEMBER_NAME,
             err
         );
         zx::Status::INTERNAL
     })?;
+    let token = zx::Event::create();
+    let koid = token.koid().map_err(|err| {
+        error!("failed to get koid for token of {instance_name}: {err:?}");
+        err
+    })?;
+    {
+        let mut guard = node_tokens.lock();
+        if guard.by_instance.contains_key(&instance_name) {
+            error!("duplicate node token entry for {instance_name}");
+            return Err(zx::Status::ALREADY_EXISTS);
+        }
+        if guard.by_koid.contains_key(&koid) {
+            error!("duplicate node token koid {koid:?} for {instance_name}");
+            return Err(zx::Status::ALREADY_EXISTS);
+        }
+        assert!(guard.by_instance.insert(instance_name.clone(), koid).is_none());
+        assert!(guard.by_koid.insert(koid, device_controller).is_none());
+    }
     instance_dir
         .add_entry(
             HWNETWORK_SERVICE_MEMBER_NAME,
@@ -842,49 +973,48 @@ async fn add_hwnetwork_service(
             }),
         )
         .expect("adding the member service should always succeed");
-    // TODO(https://fxbug.dev/501161302): Remove or replace once netcfg no
-    // longer needs topo path.
+    let token = Arc::new(token);
     instance_dir
         .add_entry(
-            DEVICE_TOPOLOGY_MEMBER_NAME,
-            vfs::service::host::<fidl_fuchsia_device_fs::TopologicalPathRequestStream, _, _>(
-                move |requests| {
-                    requests
-                        .try_for_each({
-                            let device_controller = device_controller.clone();
-                            move |request| {
-                                let device_controller = device_controller.clone();
-                                async move {
-                                    use fidl_fuchsia_device_fs::TopologicalPathRequest;
-                                    match request {
-                                        TopologicalPathRequest::GetTopologicalPath {
-                                            responder,
-                                        } => {
-                                            match device_controller.get_topological_path().await? {
-                                                Ok(path) => responder.send(Ok(&path)),
-                                                Err(err) => responder.send(Err(err)),
-                                            }
-                                        }
-                                    }
-                                }
+            DEVICE_TOKEN_MEMBER_NAME,
+            vfs::service::host::<fdriver_token::NodeTokenRequestStream, _, _>(move |requests| {
+                let token = Arc::clone(&token);
+                requests
+                    .try_for_each(move |request| {
+                        let token = Arc::clone(&token);
+                        async move {
+                            match request {
+                                fdriver_token::NodeTokenRequest::Get { responder } => responder
+                                    .send(
+                                        token
+                                            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                            .map_err(zx::Status::into_raw),
+                                    ),
                             }
+                        }
+                    })
+                    .map(|result| {
+                        result.unwrap_or_else(|err| {
+                            error!("error while serving token: {err:?}");
                         })
-                        .map(|result| {
-                            result.unwrap_or_else(|err| {
-                                error!("error while serving device_topology: {err:?}");
-                            })
-                        })
-                },
-            ),
+                    })
+            }),
         )
-        .expect("adding the device topology should always succeed");
+        .expect("adding the device token should always succeed");
     Ok(())
 }
 
 impl ManagedRealm {
     async fn run_service(self) -> Result {
-        let Self { scope, server_end, realm, devfs, hwnetwork_service, capability_from_children } =
-            self;
+        let Self {
+            scope,
+            server_end,
+            realm,
+            devfs,
+            hwnetwork_service,
+            node_tokens,
+            capability_from_children,
+        } = self;
         let mut stream = server_end.into_stream();
         while let Some(request) = stream.try_next().await.context("FIDL error")? {
             match request {
@@ -955,6 +1085,7 @@ impl ManagedRealm {
                     let device = device.into_proxy();
                     let devfs = devfs.clone();
                     let hwnetwork_service = hwnetwork_service.clone();
+                    let node_tokens = node_tokens.clone();
                     let response = (|| async move {
                         let (parent_path, device_name) =
                             split_path_into_dir_and_file_name(&std::path::Path::new(&path))
@@ -994,6 +1125,7 @@ impl ManagedRealm {
                         response?;
                         add_hwnetwork_service(
                             &hwnetwork_service,
+                            &node_tokens,
                             device_name.to_string(),
                             device.clone(),
                         )
@@ -1007,6 +1139,7 @@ impl ManagedRealm {
                 ManagedRealmRequest::RemoveDevice { path, responder } => {
                     let devfs = devfs.clone();
                     let hwnetwork_service = hwnetwork_service.clone();
+                    let node_tokens = node_tokens.clone();
                     let response = (|| async move {
                         let (parent_path, device_name) =
                             split_path_into_dir_and_file_name(&std::path::Path::new(&path))
@@ -1048,6 +1181,13 @@ impl ManagedRealm {
                             }
                         };
                         response?;
+                        {
+                            let mut guard = node_tokens.lock();
+                            if let Some(koid) = guard.by_instance.remove(device_name) {
+                                let _: Option<fdevice::ControllerProxy> =
+                                    guard.by_koid.remove(&koid);
+                            }
+                        }
                         match hwnetwork_service
                             .remove_entry(device_name, true /* must be directory */)?
                         {
@@ -1423,12 +1563,14 @@ async fn handle_sandbox(
                             hwnetwork_service.clone(),
                             vfs::execution_scope::ExecutionScope::new(),
                         );
+                        let node_tokens = Arc::new(fuchsia_sync::Mutex::new(NodeTokens::default()));
                         match create_realm_instance(
                             options,
                             &prefix,
                             devfs.clone(),
                             devfs_proxy,
                             hwnetwork_service_proxy,
+                            node_tokens.clone(),
                             custom_artifacts,
                             pkg_dir_path,
                         )
@@ -1441,6 +1583,7 @@ async fn handle_sandbox(
                                     realm,
                                     devfs,
                                     hwnetwork_service,
+                                    node_tokens,
                                     capability_from_children,
                                 })
                                 .await
@@ -1504,7 +1647,6 @@ mod tests {
     use cm_rust::NativeIntoFidl as _;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::Proxy as _;
-    use fidl_fuchsia_device as fdevice;
     use fidl_fuchsia_netemul as fnetemul;
     use fidl_fuchsia_netemul_test::{self as fnetemul_test, CounterMarker};
     use fixture::fixture;
@@ -2792,90 +2934,132 @@ mod tests {
         );
     }
 
-    #[fixture(with_sandbox)]
+    enum HwNetworkServiceVariant {
+        ShortName,
+        LongName,
+    }
+
+    impl HwNetworkServiceVariant {
+        fn device_name(self) -> &'static str {
+            match self {
+                Self::ShortName => "test",
+                Self::LongName => "test_device_with_name_exceeding_thirty_two_bytes",
+            }
+        }
+    }
+
+    #[test_case(HwNetworkServiceVariant::ShortName; "short_name")]
+    #[test_case(HwNetworkServiceVariant::LongName; "long_name")]
     #[fuchsia::test]
-    async fn hwnetwork_service(sandbox: fnetemul::SandboxProxy) {
-        let realm = TestRealm::new(&sandbox, fnetemul::RealmOptions { ..Default::default() });
+    async fn hwnetwork_service(variant: HwNetworkServiceVariant) {
+        let test_device_name = variant.device_name();
+        // TODO(https://fxbug.dev/42075656): Use #[fixture] for this once it
+        // integrates well with #[test_case].
+        with_sandbox(&format!("hwnetwork_service_{test_device_name}"), |sandbox| async move {
+            let realm = TestRealm::new(&sandbox, fnetemul::RealmOptions { ..Default::default() });
 
-        const TEST_DEVICE_NAME: &str = "test";
-        let endpoint = create_endpoint(
-            &sandbox,
-            TEST_DEVICE_NAME,
-            fnetemul_network::EndpointConfig {
-                mtu: 1500,
-                mac: None,
-                port_class: fidl_fuchsia_hardware_network::PortClass::Virtual,
-                checksum_offload: false,
-            },
-        )
+            let endpoint = create_endpoint(
+                &sandbox,
+                test_device_name,
+                fnetemul_network::EndpointConfig {
+                    mtu: 1500,
+                    mac: None,
+                    port_class: fidl_fuchsia_hardware_network::PortClass::Virtual,
+                    checksum_offload: false,
+                },
+            )
+            .await;
+
+            realm
+                .realm
+                .add_device(test_device_name, get_device_proxy(&endpoint))
+                .await
+                .expect("calling add device")
+                .map_err(zx::Status::err_from_raw)
+                .expect("error adding device");
+
+            let service = realm.connect_to_service(fhwnet::ServiceMarker);
+
+            // Read the directory to see if the device instance is there.
+            let instances = service.clone().enumerate().await.expect("enumerate failed");
+
+            let names: Vec<_> = instances.iter().map(|p| p.instance_name()).collect();
+            assert_eq!(names, vec![test_device_name]);
+
+            // Verify we can connect to the members of the service.
+            let instance =
+                service.connect_to_instance(test_device_name).expect("connect to instance failed");
+            let _device = instance.connect_to_device().expect("connect to device failed");
+            let device_token = instance.connect_to_token().expect("connect to device token failed");
+
+            // Verify token works with NodeBusTopology.
+            let token = device_token
+                .get()
+                .await
+                .expect("get token failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get token returned error");
+            let bus_topology = realm.connect_to_protocol::<fdriver_token::NodeBusTopologyMarker>();
+            let bus_info = bus_topology
+                .get(token)
+                .await
+                .expect("bus_topology.get failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("bus_topology.get returned error");
+            let (first, rest) = bus_info.split_first().expect("expected non-empty bus_info");
+            assert_eq!(first.bus, Some(fdf::BusType::DeviceTree));
+            let mut reconstructed = String::new();
+            for (i, segment) in std::iter::once(first).chain(rest.iter()).enumerate() {
+                if i > 0 {
+                    assert_eq!(segment.bus, None);
+                }
+                let chunk = assert_matches::assert_matches!(
+                    &segment.address,
+                    Some(fdf::DeviceAddress::StringValue(chunk)) => chunk.as_str()
+                );
+                reconstructed.push_str(chunk);
+            }
+            assert!(reconstructed.contains(test_device_name), "{reconstructed}");
+
+            // Adding the device again causes an error.
+            let result = realm
+                .realm
+                .add_device(test_device_name, get_device_proxy(&endpoint))
+                .await
+                .expect("calling add device again");
+            assert_eq!(
+                result.map_err(zx::Status::err_from_raw),
+                Err(zx::Status::ALREADY_EXISTS),
+                "Expected ALREADY_EXISTS when adding duplicate device"
+            );
+
+            // We can remove the device so that it can no longer be enumerated.
+            realm
+                .realm
+                .remove_device(test_device_name)
+                .await
+                .expect("calling remove device")
+                .map_err(zx::Status::err_from_raw)
+                .expect("error removing device");
+
+            // Reuse the service proxy to check that it reflects the removal.
+            let instances = service.enumerate().await.expect("enumerate failed after removal");
+            let names: Vec<_> = instances.iter().map(|p| p.instance_name()).collect();
+            assert_eq!(names, Vec::<&str>::new());
+
+            // Removing it again causes an error.
+            let result = realm
+                .realm
+                .remove_device(test_device_name)
+                .await
+                .expect("calling remove device again");
+            assert_eq!(
+                result.map_err(zx::Status::err_from_raw),
+                Err(zx::Status::NOT_FOUND),
+                "Expected NOT_FOUND when removing non-existent device"
+            );
+        })
         .await;
-
-        realm
-            .realm
-            .add_device(TEST_DEVICE_NAME, get_device_proxy(&endpoint))
-            .await
-            .expect("calling add device")
-            .map_err(zx::Status::err_from_raw)
-            .expect("error adding device");
-
-        let service = realm.connect_to_service(fhwnet::ServiceMarker);
-
-        // Read the directory to see if the device instance is there.
-        let instances = service.clone().enumerate().await.expect("enumerate failed");
-
-        let names: Vec<_> = instances.iter().map(|p| p.instance_name()).collect();
-        assert_eq!(names, vec![TEST_DEVICE_NAME]);
-
-        // Verify we can connect to the members of the service.
-        let instance =
-            service.connect_to_instance(TEST_DEVICE_NAME).expect("connect to instance failed");
-        let _device = instance.connect_to_device().expect("connect to device failed");
-        let device_topology =
-            instance.connect_to_device_topology().expect("connect to device topology failed");
-
-        // Verify topology works by calling get_topological_path
-        let topo_path = device_topology
-            .get_topological_path()
-            .await
-            .expect("get_topological_path failed")
-            .expect("get_topological_path returned error");
-        assert!(!topo_path.is_empty());
-        assert!(topo_path.contains(TEST_DEVICE_NAME));
-
-        // Adding the "test" device again causes an error.
-        let result = realm
-            .realm
-            .add_device(TEST_DEVICE_NAME, get_device_proxy(&endpoint))
-            .await
-            .expect("calling add device again");
-        assert_eq!(
-            result.map_err(zx::Status::err_from_raw),
-            Err(zx::Status::ALREADY_EXISTS),
-            "Expected ALREADY_EXISTS when adding duplicate device"
-        );
-
-        // We can remove the "test" device so that it can no longer be enumerated.
-        realm
-            .realm
-            .remove_device(TEST_DEVICE_NAME)
-            .await
-            .expect("calling remove device")
-            .map_err(zx::Status::err_from_raw)
-            .expect("error removing device");
-
-        // Reuse the service proxy to check that it reflects the removal.
-        let instances = service.enumerate().await.expect("enumerate failed after removal");
-        let names: Vec<_> = instances.iter().map(|p| p.instance_name()).collect();
-        assert_eq!(names, Vec::<&str>::new());
-
-        // Removing it again causes an error.
-        let result =
-            realm.realm.remove_device(TEST_DEVICE_NAME).await.expect("calling remove device again");
-        assert_eq!(
-            result.map_err(zx::Status::err_from_raw),
-            Err(zx::Status::NOT_FOUND),
-            "Expected NOT_FOUND when removing non-existent device"
-        );
     }
 
     #[fixture(with_sandbox)]

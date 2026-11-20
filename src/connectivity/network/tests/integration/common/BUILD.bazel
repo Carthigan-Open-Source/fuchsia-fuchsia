@@ -30,6 +30,7 @@ rustc_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
         "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
         "//sdk/fidl/fuchsia.net.debug:fuchsia.net.debug_rust",
         "//sdk/fidl/fuchsia.net.dhcp:fuchsia.net.dhcp_rust",

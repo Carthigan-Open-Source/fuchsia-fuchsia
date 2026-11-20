@@ -2762,7 +2762,7 @@ impl<'a> NetCfg<'a> {
         let device_info =
             device_instance.get_device_info().await.context("error getting device info and MAC")?;
 
-        let DeviceInfo { mac, port_class, topological_path } = &device_info;
+        let DeviceInfo { mac, port_class, bus_info } = &device_info;
 
         let mac = mac.ok_or_else(|| {
             warn!("devices without mac address not supported yet");
@@ -2782,8 +2782,7 @@ impl<'a> NetCfg<'a> {
             );
             return Ok(());
         }
-        let device_info =
-            DeviceInfoRef { device_class, mac: &mac, topological_path: &topological_path };
+        let device_info = DeviceInfoRef { device_class, mac: &mac, bus_info };
 
         let interface_type = device_info.interface_type();
         let metric = match interface_type {
@@ -2794,17 +2793,15 @@ impl<'a> NetCfg<'a> {
             InterfaceType::Blackhole => self.interface_metrics.blackhole_metric,
         }
         .into();
-        let (interface_name, interface_naming_id) = match self
-            .interface_naming_config
-            .generate_stable_name(&topological_path, &mac, device_class)
-        {
-            Ok((name, interface_naming_id)) => (name.to_string(), interface_naming_id),
-            Err(interface::NameGenerationError::GenerationError(e)) => {
-                return Err(devices::AddDeviceError::Other(errors::Error::Fatal(
-                    e.context("error getting stable name"),
-                )));
-            }
-        };
+        let (interface_name, interface_naming_id) =
+            match self.interface_naming_config.generate_stable_name(bus_info, &mac, device_class) {
+                Ok((name, interface_naming_id)) => (name.to_string(), interface_naming_id),
+                Err(interface::NameGenerationError::GenerationError(e)) => {
+                    return Err(devices::AddDeviceError::Other(errors::Error::Fatal(
+                        e.context("error getting stable name"),
+                    )));
+                }
+            };
 
         info!(
             "adding {device_instance:?} to stack with name = {interface_name} and \
@@ -3691,10 +3688,10 @@ impl<'a> NetCfg<'a> {
                 errors::Error::NonFatal(e) | errors::Error::Fatal(e) => e,
             })?;
 
-        let DeviceInfo { mac, port_class: _, topological_path } = &device_info;
+        let DeviceInfo { mac, port_class: _, bus_info } = &device_info;
         let mac = mac.ok_or_else(|| anyhow!("devices without mac not supported"))?;
 
-        Ok(interface::generate_identifier(&mac, topological_path))
+        Ok(interface::generate_identifier(&mac, bus_info))
     }
 
     async fn handle_ndp_dns_expired(
@@ -4239,10 +4236,9 @@ mod tests {
     }
 
     const TEST_MAC: fidl_fuchsia_net::MacAddress = fidl_mac!("00:01:02:03:04:05");
-    const TEST_TOPOLOGICAL_PATH: &'static str = "/dev/foo/bar/network-device";
 
     fn test_interface_naming_id() -> interface::InterfaceNamingIdentifier {
-        interface::generate_identifier(&TEST_MAC.into(), TEST_TOPOLOGICAL_PATH)
+        interface::generate_identifier(&TEST_MAC.into(), &[])
     }
 
     async fn expect_get_interface_auth(control: &mut fnet_interfaces_admin::ControlRequestStream) {

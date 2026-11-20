@@ -184,6 +184,11 @@
             to: [ "#netcfg" ],
         },
         {
+            protocol: "fuchsia.driver.token.NodeBusTopology",
+            from: "parent",
+            to: [ "#netcfg" ],
+        },
+        {
             directory: "config-data",
             from: "parent",
             to: "#netcfg",

@@ -37,6 +37,7 @@
     use: [
         {
             protocol: [
+                "fuchsia.driver.token.NodeBusTopology",
                 "fuchsia.net.dhcp.ClientProvider",
                 "fuchsia.net.filter.Control",
                 "fuchsia.net.interfaces.admin.Installer",

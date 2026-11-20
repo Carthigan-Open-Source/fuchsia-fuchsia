@@ -348,6 +348,11 @@
             to: [ "#network" ],
         },
         {
+            protocol: "fuchsia.driver.token.NodeBusTopology",
+            from: "parent",
+            to: [ "#network" ],
+        },
+        {
             storage: "cache",
             from: "self",
             to: [ "#network" ],

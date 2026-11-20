@@ -439,6 +439,11 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                                 >(
                                     constants::netstack::COMPONENT_NAME,
                                 )),
+                                fnetemul::Capability::ChildDep(protocol_dep::<
+                                    fidl_fuchsia_driver_token::NodeBusTopologyMarker,
+                                >(
+                                    fnetemul::NETEMUL_SERVICES_COMPONENT_NAME,
+                                )),
                                 fnetemul::Capability::ChildDep(fnetemul::ChildDep {
                                     name: Some(
                                         fnetemul::NETEMUL_SERVICES_COMPONENT_NAME.to_string(),
