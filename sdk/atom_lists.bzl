@@ -86,6 +86,8 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/memory_barriers:memory_barriers_idk",
     # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
     "//zircon/system/ulib/fbl:fbl_idk",
+    # TODO(https://fxbug.dev/444521390): Stabilize or remove `fzl`.
+    "//zircon/system/ulib/fzl:fzl_idk",
 ]
 
 ALL_CC_SOURCE_LIBRARY_ATOMS = STABLE_CC_SOURCE_LIBRARY_ATOMS + UNSTABLE_CC_SOURCE_LIBRARY_ATOMS

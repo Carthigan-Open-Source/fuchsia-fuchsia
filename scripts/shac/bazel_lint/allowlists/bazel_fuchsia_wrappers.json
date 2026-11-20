@@ -952,13 +952,6 @@
             ]
         },
         {
-            "path": "zircon/system/ulib/fzl/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "fzl"
-            ]
-        },
-        {
             "path": "zircon/system/ulib/trace-engine/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

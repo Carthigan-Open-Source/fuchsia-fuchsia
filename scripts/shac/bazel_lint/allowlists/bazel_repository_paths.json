@@ -495,13 +495,6 @@
             "targets": [
                 "my_driver_rust"
             ]
-        },
-        {
-            "path": "zircon/system/ulib/fzl/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "fzl"
-            ]
         }
     ]
 }
