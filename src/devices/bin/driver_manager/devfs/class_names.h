@@ -90,7 +90,6 @@ const std::unordered_map<std::string_view, ServiceEntry> kClassNameToService = {
     {"media-codec",
      {ServiceEntry::kDevfsAndService, "fuchsia.hardware.mediacodec.Service", "device"}},
     {"midi", {ServiceEntry::kDevfsAndService, "fuchsia.hardware.midi.Service", "controller"}},
-    {"network", {ServiceEntry::kDevfs, "fuchsia.hardware.network.Service", "device"}},
     {"ot-radio", {ServiceEntry::kDevfsAndService, "fuchsia.lowpan.spinel.Service", "device_setup"}},
     {"power-sensor",
      {ServiceEntry::kDevfsAndService, "fuchsia.hardware.power.sensor.Service", "device"}},
@@ -163,7 +162,6 @@ std::unordered_map<std::string_view, uint8_t> classes_that_assume_ordering({
 //
 const std::unordered_set<std::string> kClassesThatAllowTopologicalPath({
     "devfs_service_test",
-    "network",
 });
 // LINT.ThenChange(//src/devices/bin/driver_manager_rust/devfs/src/class_names.rs)
 

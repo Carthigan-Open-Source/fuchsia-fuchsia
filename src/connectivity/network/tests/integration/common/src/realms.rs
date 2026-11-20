@@ -212,10 +212,6 @@ pub mod constants {
         pub mod fake {
             pub const COMPONENT_URL: &str = "fake-netcfg#meta/fake_netcfg.cm";
         }
-        // These capability names and filepaths should match the devfs capabilities used by netcfg
-        // in its component manifest, i.e. netcfg.cml.
-        pub const DEV_CLASS_NETWORK: &str = "dev-class-network";
-        pub const CLASS_NETWORK_PATH: &str = "class/network";
     }
     pub mod socket_proxy {
         pub const COMPONENT_NAME: &str = "network-socket-proxy";

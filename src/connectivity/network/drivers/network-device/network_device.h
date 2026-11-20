@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.driver.token/cpp/wire.h>
 #include <fidl/fuchsia.hardware.network/cpp/wire.h>
 #include <lib/driver/component/cpp/driver_base2.h>
-#include <lib/driver/devfs/cpp/connector.h>
 
 #include <memory>
 
@@ -55,12 +54,6 @@ class NetworkDevice : public fdf::DriverBase2,
   std::unique_ptr<NetworkDeviceInterface> device_;
   zx::event node_token_;
   fidl::ServerBindingGroup<fuchsia_driver_token::NodeToken> token_bindings_;
-
-  // These are used for the child node created to enable discovery through devfs. The child node has
-  // to be kept alive for the child to remain alive and discoverable through devfs.
-  fidl::WireSyncClient<fuchsia_driver_framework::Node> child_node_;
-  driver_devfs::Connector<fuchsia_hardware_network::Device> devfs_connector_{
-      fit::bind_member<&NetworkDevice::Connect>(this)};
 };
 
 }  // namespace network

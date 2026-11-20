@@ -5,7 +5,6 @@
 #include "network_device.h"
 
 #include <lib/driver/component/cpp/driver_export2.h>
-#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/env.h>
 
@@ -16,8 +15,6 @@ namespace network {
 namespace {
 
 constexpr char kDriverName[] = "network-device";
-constexpr char kDevFsClassName[] = "network";
-constexpr char kDevFsChildNodeName[] = "network-device";
 
 }  // namespace
 
@@ -66,27 +63,6 @@ void NetworkDevice::Start(fdf::DriverContext context, fdf::StartCompleter comple
       return result.take_error();
     }
 
-    // Create a devfs connector and child node for netcfg to discover and connect to.
-    zx::result connector = devfs_connector_.Bind(dispatcher());
-    if (connector.is_error()) {
-      fdf::error("failed to bind devfs connector: {}", connector);
-      return connector.take_error();
-    }
-
-    fuchsia_driver_framework::DevfsAddArgs devfs_args;
-    devfs_args.connector(std::move(connector.value()))
-        .class_name(kDevFsClassName)
-        .connector_supports(fuchsia_device_fs::ConnectionType::kController);
-
-    // Use AddOwnedChild to prevent other drivers from binding to the node. The node only exists for
-    // netcfg to discover and connect to, no other drivers are involved.
-    zx::result child = AddOwnedChild(kDevFsChildNodeName, devfs_args);
-    if (child.is_error()) {
-      fdf::error("failed to add child node: {}", child);
-      return child.take_error();
-    }
-
-    child_node_.Bind(std::move(child->node_));
     return zx::ok();
   }();
 

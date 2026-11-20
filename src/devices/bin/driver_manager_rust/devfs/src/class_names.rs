@@ -143,11 +143,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.hardware.midi.Service",
         member_name: "controller",
     },
-    "network" => ServiceEntry {
-        state: State::Devfs,
-        service_name: "fuchsia.hardware.network.Service",
-        member_name: "device",
-    },
     "ot-radio" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.lowpan.spinel.Service",
@@ -259,6 +254,5 @@ pub static CLASSES_THAT_ASSUME_ORDERING: phf::Set<&'static str> = phf_set! {
 
 pub static CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH: phf::Set<&'static str> = phf_set! {
     "devfs_service_test",
-    "network",
 };
 // LINT.ThenChange(//src/devices/bin/driver_manager/devfs/class_names.h)
