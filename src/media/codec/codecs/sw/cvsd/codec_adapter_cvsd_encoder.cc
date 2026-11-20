@@ -56,13 +56,17 @@ CodecAdapterCvsdEncoder::InputLoopStatus CodecAdapterCvsdEncoder::ProcessFormatD
     return kShouldTerminate;
   }
   const auto& input_format = *format_details.pcm_format();
-  if (!input_format.pcm_mode().has_value() ||
-      *input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear ||
-      !input_format.bits_per_sample().has_value() || *input_format.bits_per_sample() != 16 ||
+  if (!input_format.pcm_mode().has_value() || !input_format.bits_per_sample().has_value() ||
+      !input_format.frames_per_second().has_value() || !input_format.channel_map().has_value()) {
+    events_->onCoreCodecFailCodec("CVSD Encoder received incomplete PcmFormat2.");
+    return kShouldTerminate;
+  }
+
+  if (*input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear ||
+      *input_format.bits_per_sample() != 16 ||
       (input_format.bytes_per_sample().has_value() &&
        *input_format.bytes_per_sample() != sizeof(int16_t)) ||
-      !input_format.channel_map().has_value() || input_format.channel_map()->size() != 1 ||
-      !input_format.frames_per_second().has_value()) {
+      input_format.channel_map()->size() != 1) {
     events_->onCoreCodecFailCodec(
         "CVSD Encoder only encodes mono audio with signed 16 bit linear samples.");
     return kShouldTerminate;

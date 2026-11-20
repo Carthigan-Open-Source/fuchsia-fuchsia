@@ -145,8 +145,12 @@ CodecAdapterLc3Encoder::InputLoopStatus CodecAdapterLc3Encoder::ProcessFormatDet
   }
 
   if (!input_format.pcm_mode().has_value() ||
-      *input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear ||
-      !input_format.bits_per_sample().has_value() ||
+      *input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear) {
+    events_->onCoreCodecFailCodec("Unsupported PCM mode for LC3 Encoder.");
+    return kShouldTerminate;
+  }
+
+  if (!input_format.bits_per_sample().has_value() ||
       !IsAcceptableBitsPerUncompAudioSample(*input_format.bits_per_sample())) {
     events_->onCoreCodecFailCodec("Unsupported bits per sample LC3 Encoder.");
     return kShouldTerminate;

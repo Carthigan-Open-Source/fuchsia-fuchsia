@@ -53,7 +53,7 @@ class CodecAdapterSbcEncoder : public CodecAdapterSW<fit::deferred_action<fit::c
  private:
   struct Context {
     fuchsia_media::SbcChannelMode channel_mode;
-    fuchsia_media::PcmFormat2 input_format;
+    uint32_t bits_per_sample;
     bool is_msbc;
     SBC_ENC_PARAMS params;
     size_t precomputed_sbc_frame_length = 0;
@@ -91,7 +91,7 @@ class CodecAdapterSbcEncoder : public CodecAdapterSW<fit::deferred_action<fit::c
       return params.s16NumOfBlocks * params.s16NumOfSubBands;
     }
 
-    size_t pcm_frame_size() const { return *input_format.bits_per_sample() / 8 * channel_count(); }
+    size_t pcm_frame_size() const { return bits_per_sample / 8 * channel_count(); }
 
     size_t pcm_batch_size() const { return pcm_frame_size() * pcm_frames_per_sbc_frame(); }
 
@@ -120,7 +120,7 @@ class CodecAdapterSbcEncoder : public CodecAdapterSW<fit::deferred_action<fit::c
 
   // See the Threading / Locking Rules comment on `CodecAdapterSW::input_processing_thread_`:
   // - `std::optional` engagement and stream-invariant format state (`channel_mode`,
-  //   `input_format`, `is_msbc`, `precomputed_sbc_frame_length`) are populated under `lock_` in
+  //   `bits_per_sample`, `is_msbc`, `precomputed_sbc_frame_length`) are populated under `lock_` in
   //   `CreateContext()` and reset under `lock_` in `CleanUpAfterStream()`.
   // - Per-chunk encoder working state (`params`) is mutated without `lock_` on
   //   `input_processing_thread_` during `EncodeInput()`.

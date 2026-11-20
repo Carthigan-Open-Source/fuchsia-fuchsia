@@ -362,6 +362,7 @@ CodecAdapterAacEncoder::BuildStreamFromFormatDetails(
   if (status != AACENC_OK) {
     return fpromise::error(status);
   }
+  ZX_DEBUG_ASSERT(static_cast<size_t>(enc_info.inputChannels) == pcm_format.channel_map()->size());
 
   // FDK can output in one frame at most 6144 bits per channel (from
   // documentation; tediously, the constant is not exported).
@@ -429,6 +430,7 @@ CodecAdapterAacEncoder::CreateEncoder(const fuchsia_media::PcmFormat2& pcm_forma
   if (status != AACENC_OK) {
     return fpromise::error(status);
   }
+  Encoder encoder_owner(encoder, [](AACENCODER* encoder) { aacEncClose(&encoder); });
 
   uint32_t aot = INT_MAX;
   switch (encoder_settings.aot()) {
@@ -450,16 +452,23 @@ CodecAdapterAacEncoder::CreateEncoder(const fuchsia_media::PcmFormat2& pcm_forma
   constexpr uint32_t kFdkStereo = MODE_2;
 
   uint32_t channel_mode = INT_MAX;
+  size_t expected_channels = 0;
   switch (encoder_settings.channel_mode()) {
     case fuchsia_media::AacChannelMode::kMono:
       channel_mode = kFdkMono;
+      expected_channels = 1;
       break;
     case fuchsia_media::AacChannelMode::kStereo:
       channel_mode = kFdkStereo;
+      expected_channels = 2;
       break;
     default:
       return fpromise::error(kUnsupportedChannelMode);
   };
+
+  if (pcm_format.channel_map()->size() != expected_channels) {
+    return fpromise::error(kChannelCountMismatch);
+  }
 
   if ((status = aacEncoder_SetParam(encoder, AACENC_CHANNELMODE, channel_mode)) != AACENC_OK) {
     return fpromise::error(status);
@@ -534,7 +543,7 @@ CodecAdapterAacEncoder::CreateEncoder(const fuchsia_media::PcmFormat2& pcm_forma
     return fpromise::error(status);
   }
 
-  return fpromise::ok(Encoder(encoder, [](AACENCODER* encoder) { aacEncClose(&encoder); }));
+  return fpromise::ok(std::move(encoder_owner));
 }
 
 ChunkInputStream::ControlFlow CodecAdapterAacEncoder::ProcessInputBlock(
@@ -674,13 +683,18 @@ void CodecAdapterAacEncoder::ReportError(Error error) {
         if constexpr (std::is_same_v<T, InputError>) {
           switch (error) {
             case kNotPcm:
-              events_->onCoreCodecFailCodec("Input to aac encoder must be pcm.");
+              events_->onCoreCodecFailCodec(
+                  "Input to aac encoder must be complete uncompressed pcm.");
               break;
             case kNot16Bit:
               events_->onCoreCodecFailCodec("Input to aac encoder must be 16bit samples.");
               break;
             case kNotLinear:
               events_->onCoreCodecFailCodec("Input to aac encoder must be linear samples.");
+              break;
+            case kChannelCountMismatch:
+              events_->onCoreCodecFailCodec(
+                  "Input channel count does not match AAC encoder channel_mode.");
               break;
           }
         } else if constexpr (std::is_same_v<T, SettingsError>) {

@@ -208,11 +208,15 @@ CodecAdapterSbcEncoder::InputLoopStatus CodecAdapterSbcEncoder::CreateContext(
   }
   const auto& input_format = *format_details.pcm_format();
 
-  if (!input_format.bits_per_sample().has_value() || *input_format.bits_per_sample() != 16 ||
+  if (!input_format.pcm_mode().has_value() || !input_format.bits_per_sample().has_value() ||
+      !input_format.frames_per_second().has_value() || !input_format.channel_map().has_value()) {
+    events_->onCoreCodecFailCodec("SBC Encoder received incomplete PcmFormat2.");
+    return kShouldTerminate;
+  }
+
+  if (*input_format.bits_per_sample() != 16 ||
       (input_format.bytes_per_sample().has_value() &&
        *input_format.bytes_per_sample() != sizeof(int16_t)) ||
-      !input_format.frames_per_second().has_value() || !input_format.channel_map().has_value() ||
-      !input_format.pcm_mode().has_value() ||
       *input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear) {
     events_->onCoreCodecFailCodec(
         "SBC Encoder only encodes audio with signed 16 bit little endian "
@@ -310,7 +314,7 @@ CodecAdapterSbcEncoder::InputLoopStatus CodecAdapterSbcEncoder::CreateContext(
   ZX_ASSERT(sbc_frame_length <= std::numeric_limits<uint32_t>::max());
   Context context{
       .channel_mode = channel_mode,
-      .input_format = input_format,
+      .bits_per_sample = *input_format.bits_per_sample(),
       .is_msbc = is_msbc,
       .params = params,
       .precomputed_sbc_frame_length = sbc_frame_length,

@@ -478,24 +478,34 @@ TEST(CodecAdapterSbcEncoderTest, EmptyStreamEndOfStreamAndPostStopOutputConstrai
   encoder.CoreCodecStopStream();
 }
 
+constexpr char kSbcIncompletePcmFormatMessage[] = "SBC Encoder received incomplete PcmFormat2.";
+constexpr char kSbcUnsupportedSampleFormatMessage[] =
+    "SBC Encoder only encodes audio with signed 16 bit little endian linear samples.";
+
+void ExpectSbcEncoderFormatRejected(const fuchsia_media::FormatDetails& format_details,
+                                    const std::string& expected_message) {
+  std::mutex lock;
+  FakeCodecAdapterEvents events;
+  CodecAdapterSbcEncoder encoder(lock, &events);
+
+  encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+  ASSERT_EQ(events.fail_codec_count(), 0u);
+
+  encoder.CoreCodecStartStream();
+  encoder.CoreCodecQueueInputFormatDetails(
+      std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+  events.WaitForOutputConstraintsChangeCount(1);
+  EXPECT_EQ(events.fail_codec_count(), 1u);
+  EXPECT_EQ(events.last_fail_message(), expected_message);
+  encoder.CoreCodecStopStream();
+}
+
 TEST(CodecAdapterSbcEncoderTest, BytesPerSampleValidation) {
   {
     // Padded 4-byte container for 16-bit PCM is rejected.
-    std::mutex lock;
-    FakeCodecAdapterEvents events;
-    CodecAdapterSbcEncoder encoder(lock, &events);
-
     auto format_details = MakeValidSbcEncoderFormatDetails();
     format_details.pcm_format()->bytes_per_sample() = 4;
-    encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
-    ASSERT_EQ(events.fail_codec_count(), 0u);
-
-    encoder.CoreCodecStartStream();
-    encoder.CoreCodecQueueInputFormatDetails(
-        std::make_shared<const fuchsia_media::FormatDetails>(format_details));
-    events.WaitForOutputConstraintsChangeCount(1);
-    EXPECT_EQ(events.fail_codec_count(), 1u);
-    encoder.CoreCodecStopStream();
+    ExpectSbcEncoderFormatRejected(format_details, kSbcUnsupportedSampleFormatMessage);
   }
 
   {
@@ -516,6 +526,42 @@ TEST(CodecAdapterSbcEncoderTest, BytesPerSampleValidation) {
     encoder.CoreCodecMidStreamOutputBufferReConfigFinish();
     EXPECT_EQ(events.fail_codec_count(), 0u);
     encoder.CoreCodecStopStream();
+  }
+}
+
+TEST(CodecAdapterSbcEncoderTest, IncompletePcmFormatRejected) {
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->pcm_mode().reset();
+    ExpectSbcEncoderFormatRejected(format_details, kSbcIncompletePcmFormatMessage);
+  }
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->bits_per_sample().reset();
+    ExpectSbcEncoderFormatRejected(format_details, kSbcIncompletePcmFormatMessage);
+  }
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->frames_per_second().reset();
+    ExpectSbcEncoderFormatRejected(format_details, kSbcIncompletePcmFormatMessage);
+  }
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->channel_map().reset();
+    ExpectSbcEncoderFormatRejected(format_details, kSbcIncompletePcmFormatMessage);
+  }
+}
+
+TEST(CodecAdapterSbcEncoderTest, UnsupportedSampleFormatRejected) {
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->bits_per_sample() = 24;
+    ExpectSbcEncoderFormatRejected(format_details, kSbcUnsupportedSampleFormatMessage);
+  }
+  {
+    auto format_details = MakeValidSbcEncoderFormatDetails();
+    format_details.pcm_format()->pcm_mode() = fuchsia_media::AudioPcmMode2::kFloat;
+    ExpectSbcEncoderFormatRejected(format_details, kSbcUnsupportedSampleFormatMessage);
   }
 }
 

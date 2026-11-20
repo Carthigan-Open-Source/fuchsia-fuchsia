@@ -64,6 +64,7 @@ class CodecAdapterAacEncoder : public CodecAdapter {
     kNotPcm,
     kNot16Bit,
     kNotLinear,
+    kChannelCountMismatch,
   };
 
   enum SettingsError {

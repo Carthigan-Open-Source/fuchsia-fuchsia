@@ -423,6 +423,62 @@ TEST(CodecAdapterLc3EncoderTest, MissingPcmFormatOrEncoderSettingsRejected) {
   EXPECT_EQ(events.fail_codec_count(), 2u);
 }
 
+TEST(CodecAdapterLc3EncoderTest, MissingAndUnsupportedPcmModeRejected) {
+  constexpr char kExpectedMessage[] = "Unsupported PCM mode for LC3 Encoder.";
+  {
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    TestCodecAdapterLc3Encoder encoder(lock, &events);
+
+    auto format_details = MakeValidLc3EncoderFormatDetails();
+    format_details.pcm_format()->pcm_mode().reset();
+    EXPECT_EQ(encoder.ProcessFormatDetails(format_details),
+              TestCodecAdapterLc3Encoder::kShouldTerminate);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(), kExpectedMessage);
+  }
+  {
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    TestCodecAdapterLc3Encoder encoder(lock, &events);
+
+    auto format_details = MakeValidLc3EncoderFormatDetails();
+    format_details.pcm_format()->pcm_mode() = fuchsia_media::AudioPcmMode2::kFloat;
+    EXPECT_EQ(encoder.ProcessFormatDetails(format_details),
+              TestCodecAdapterLc3Encoder::kShouldTerminate);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(), kExpectedMessage);
+  }
+}
+
+TEST(CodecAdapterLc3EncoderTest, MissingAndUnsupportedBitsPerSampleRejected) {
+  constexpr char kExpectedMessage[] = "Unsupported bits per sample LC3 Encoder.";
+  {
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    TestCodecAdapterLc3Encoder encoder(lock, &events);
+
+    auto format_details = MakeValidLc3EncoderFormatDetails();
+    format_details.pcm_format()->bits_per_sample().reset();
+    EXPECT_EQ(encoder.ProcessFormatDetails(format_details),
+              TestCodecAdapterLc3Encoder::kShouldTerminate);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(), kExpectedMessage);
+  }
+  {
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    TestCodecAdapterLc3Encoder encoder(lock, &events);
+
+    auto format_details = MakeValidLc3EncoderFormatDetails();
+    format_details.pcm_format()->bits_per_sample() = 8;
+    EXPECT_EQ(encoder.ProcessFormatDetails(format_details),
+              TestCodecAdapterLc3Encoder::kShouldTerminate);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(), kExpectedMessage);
+  }
+}
+
 TEST(CodecAdapterLc3EncoderTest, OutOfRangeEncoderNbytesRejected) {
   std::mutex lock;
   FakeCodecAdapterEvents events;

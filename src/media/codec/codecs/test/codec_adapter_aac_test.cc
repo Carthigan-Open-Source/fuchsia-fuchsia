@@ -236,4 +236,100 @@ TEST(CodecAdapterAacEncoderTest, BytesPerSampleValidation) {
   }
 }
 
+TEST(CodecAdapterAacEncoderTest, ChannelMapValidation) {
+  {
+    // Empty channel_map is rejected.
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    CodecAdapterAacEncoder encoder(lock, &events);
+
+    auto format_details = MakeValidAacEncoderFormatDetails();
+    format_details.pcm_format()->channel_map().emplace();
+    encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    ASSERT_EQ(events.fail_codec_count(), 0u);
+
+    encoder.CoreCodecStartStream();
+    encoder.CoreCodecQueueInputFormatDetails(
+        std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    events.WaitForOutputConstraintsChangeCount(1);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(),
+              "Input to aac encoder must be complete uncompressed pcm.");
+    encoder.CoreCodecStopStream();
+  }
+
+  {
+    // 2-channel input with MONO channel_mode is rejected.
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    CodecAdapterAacEncoder encoder(lock, &events);
+
+    auto format_details = MakeValidAacEncoderFormatDetails();
+    format_details.pcm_format()->channel_map() = {fuchsia_media::AudioChannelId2::kFl,
+                                                  fuchsia_media::AudioChannelId2::kFr};
+    encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    ASSERT_EQ(events.fail_codec_count(), 0u);
+
+    encoder.CoreCodecStartStream();
+    encoder.CoreCodecQueueInputFormatDetails(
+        std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    events.WaitForOutputConstraintsChangeCount(1);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(),
+              "Input channel count does not match AAC encoder channel_mode.");
+    encoder.CoreCodecStopStream();
+  }
+
+  {
+    // 1-channel input with STEREO channel_mode is rejected.
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    CodecAdapterAacEncoder encoder(lock, &events);
+
+    auto format_details = MakeValidAacEncoderFormatDetails();
+    format_details.encoder_settings()->aac()->channel_mode() =
+        fuchsia_media::AacChannelMode::kStereo;
+    encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    ASSERT_EQ(events.fail_codec_count(), 0u);
+
+    encoder.CoreCodecStartStream();
+    encoder.CoreCodecQueueInputFormatDetails(
+        std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    events.WaitForOutputConstraintsChangeCount(1);
+    EXPECT_EQ(events.fail_codec_count(), 1u);
+    EXPECT_EQ(events.last_fail_message(),
+              "Input channel count does not match AAC encoder channel_mode.");
+    encoder.CoreCodecStopStream();
+  }
+
+  {
+    // 2-channel input with STEREO channel_mode succeeds and sizes output buffers for 2 channels.
+    std::mutex lock;
+    FakeCodecAdapterEvents events;
+    CodecAdapterAacEncoder encoder(lock, &events);
+
+    auto format_details = MakeValidAacEncoderFormatDetails();
+    format_details.pcm_format()->channel_map() = {fuchsia_media::AudioChannelId2::kFl,
+                                                  fuchsia_media::AudioChannelId2::kFr};
+    format_details.encoder_settings()->aac()->channel_mode() =
+        fuchsia_media::AacChannelMode::kStereo;
+    encoder.CoreCodecInit(std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    ASSERT_EQ(events.fail_codec_count(), 0u);
+
+    encoder.CoreCodecStartStream();
+    encoder.CoreCodecQueueInputFormatDetails(
+        std::make_shared<const fuchsia_media::FormatDetails>(format_details));
+    events.WaitForOutputConstraintsChangeCount(1);
+    EXPECT_EQ(events.fail_codec_count(), 0u);
+    encoder.CoreCodecStopStream();
+
+    auto constraints_result = encoder.CoreCodecGetBufferCollectionConstraints3(kOutputPort);
+    ASSERT_TRUE(constraints_result.has_value());
+    const auto& constraints = constraints_result->constraints;
+    ASSERT_TRUE(constraints.buffer_memory_constraints().has_value());
+    // kFdkMaxOutBytesPerChannel (6144 / 8 = 768) * 2 channels = 1536 bytes.
+    EXPECT_EQ(constraints.buffer_memory_constraints()->min_size_bytes(), 1536u);
+  }
+}
+
 }  // namespace
