@@ -750,14 +750,24 @@ class ControllableReset final : public fidl::testing::WireTestBase<fuchsia_hardw
 
   bool take_asserted() { return std::exchange(asserted_, false); }
   bool take_deasserted() { return std::exchange(deasserted_, false); }
+  void set_assert_result(zx::result<> result) { assert_result_ = result; }
+  void set_deassert_result(zx::result<> result) { deassert_result_ = result; }
 
  private:
   void Assert(AssertCompleter::Sync& completer) override {
+    if (assert_result_.is_error()) {
+      completer.ReplyError(assert_result_.status_value());
+      return;
+    }
     asserted_ = true;
     completer.ReplySuccess();
   }
 
   void Deassert(DeassertCompleter::Sync& completer) override {
+    if (deassert_result_.is_error()) {
+      completer.ReplyError(deassert_result_.status_value());
+      return;
+    }
     deasserted_ = true;
     completer.ReplySuccess();
   }
@@ -773,6 +783,8 @@ class ControllableReset final : public fidl::testing::WireTestBase<fuchsia_hardw
 
   bool asserted_ = false;
   bool deasserted_ = false;
+  zx::result<> assert_result_ = zx::ok();
+  zx::result<> deassert_result_ = zx::ok();
   fidl::ServerBindingGroup<fuchsia_hardware_reset::Reset> bindings_;
 };
 
@@ -1548,8 +1560,10 @@ TEST(DwI2cTest, FastSclStuckLowStaysLatchedUntilTransfer) {
   ASSERT_OK(driver_test.StopDriver());
 }
 
-// Resume is lazy, so a failure to power the controller up surfaces on the next transaction and is
-// latched as I2C_RESUME_FAILED until a transaction completes.
+// The controller is not powered up just for a health check: while it is suspended, kFast reports
+// what kPing reports (the latched faults and counters) without touching the registers. Resume is
+// lazy, so a failure to power the controller up surfaces on the next transaction, and is latched
+// as I2C_RESUME_FAILED until the controller is powered up again.
 TEST_F(DwI2cTransactTest, HealthCheckWhileSuspendedAndAfterPowerUpFailure) {
   zx::result<> suspend_result = zx::error(ZX_ERR_INTERNAL);
   driver_test_.RunInDriverContext([&](TestDwI2c& driver) {
@@ -1558,27 +1572,25 @@ TEST_F(DwI2cTransactTest, HealthCheckWhileSuspendedAndAfterPowerUpFailure) {
   });
   ASSERT_OK(suspend_result);
 
-  // Ping while cleanly suspended returns OK with resources_enabled == false; Fast returns
-  // kUnavailable.
   driver_test_.RunInDriverContext([](TestDwI2c& driver) {
-    HealthCheckResult ping_res =
-        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
-    ASSERT_TRUE(ping_res.is_ok());
-    EXPECT_TRUE(!ping_res->conditions().has_value() || ping_res->conditions()->empty());
-    ASSERT_TRUE(ping_res->diagnostics().has_value());
-    bool found_resources_enabled = false;
-    for (const auto& item : *ping_res->diagnostics()) {
-      if (item.key() == DwI2c::kDiagResourcesEnabled) {
-        EXPECT_FALSE(item.value().bool_value().value());
-        found_resources_enabled = true;
+    for (fuchsia_driver_framework::HealthCheckRequest level :
+         {fuchsia_driver_framework::HealthCheckRequest::kPing,
+          fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      EXPECT_TRUE(!res->conditions().has_value() || res->conditions()->empty());
+      ASSERT_TRUE(res->diagnostics().has_value());
+      bool found_resources_enabled = false;
+      for (const auto& item : *res->diagnostics()) {
+        // No register was sampled.
+        EXPECT_NE(item.key(), DwI2c::kDiagCompType);
+        if (item.key() == DwI2c::kDiagResourcesEnabled) {
+          EXPECT_FALSE(item.value().bool_value().value());
+          found_resources_enabled = true;
+        }
       }
+      EXPECT_TRUE(found_resources_enabled);
     }
-    EXPECT_TRUE(found_resources_enabled);
-
-    HealthCheckResult fast_res =
-        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kFast);
-    ASSERT_TRUE(fast_res.is_error());
-    EXPECT_EQ(fast_res.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
   });
 
   zx::result<> resume_result = zx::error(ZX_ERR_INTERNAL);
@@ -1605,21 +1617,6 @@ TEST_F(DwI2cTransactTest, HealthCheckWhileSuspendedAndAfterPowerUpFailure) {
       EXPECT_EQ(DwI2c::kReasonResumeFailed, res->conditions()->at(0).reason_code());
       EXPECT_EQ(fuchsia_driver_framework::HealthStatus::kUnhealthy,
                 res->conditions()->at(0).status());
-      ASSERT_TRUE(res->diagnostics().has_value());
-      bool found_resources_enabled = false;
-      bool found_failure_count = false;
-      for (const auto& item : *res->diagnostics()) {
-        if (item.key() == DwI2c::kDiagResourcesEnabled) {
-          EXPECT_FALSE(item.value().bool_value().value());
-          found_resources_enabled = true;
-        }
-        if (item.key() == DwI2c::kDiagResumeFailureCount) {
-          EXPECT_EQ(item.value().uint_value().value(), 1u);
-          found_failure_count = true;
-        }
-      }
-      EXPECT_TRUE(found_resources_enabled);
-      EXPECT_TRUE(found_failure_count);
     }
   });
 
@@ -1834,6 +1831,47 @@ class DwI2cRuntimePmTest : public ::testing::Test {
         [](TestDwI2c& driver) { driver.set_autosuspend_delay(zx::duration::infinite()); });
   }
 
+  static const fuchsia_driver_framework::HealthCondition* FindCondition(
+      const fuchsia_driver_framework::HealthCheckResponse& response, std::string_view reason_code) {
+    if (!response.conditions().has_value()) {
+      return nullptr;
+    }
+    for (const auto& cond : *response.conditions()) {
+      if (cond.reason_code() == reason_code) {
+        return &cond;
+      }
+    }
+    return nullptr;
+  }
+
+  static std::optional<uint64_t> FindDiagUint(
+      const std::optional<std::vector<fuchsia_driver_framework::HealthDiagnosticItem>>& diagnostics,
+      std::string_view key) {
+    if (!diagnostics.has_value()) {
+      return std::nullopt;
+    }
+    for (const auto& item : *diagnostics) {
+      if (item.key() == key) {
+        return item.value().uint_value();
+      }
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<std::string> FindDiagString(
+      const std::optional<std::vector<fuchsia_driver_framework::HealthDiagnosticItem>>& diagnostics,
+      std::string_view key) {
+    if (!diagnostics.has_value()) {
+      return std::nullopt;
+    }
+    for (const auto& item : *diagnostics) {
+      if (item.key() == key) {
+        return item.value().string_value();
+      }
+    }
+    return std::nullopt;
+  }
+
   // Reference-counted resources and the controller must outlive the driver.
   SharedRefCountedResources resources_;
   FakeDwI2cController controller_;
@@ -1971,9 +2009,11 @@ TEST_F(DwI2cRuntimePmTest, SystemSuspendWhileRuntimePoweredCancelsAutosuspend) {
   RunInEnvironment([&] { EXPECT_EQ(resources_.powerdomain.disable_calls(), 1u); });
 }
 
-// A failed vote release during power-down treats the controller as unpowered without touching MMIO
-// and is never retried on subsequent power-ups, suspends, or stop.
-TEST_F(DwI2cRuntimePmTest, PowerDownFailureForgetsVoteWithoutRetrying) {
+// A failed vote release during power-down treats the controller as unpowered without touching MMIO,
+// latches I2C_POWER_RELEASE_FAILED in HealthCheck, and is never retried on subsequent power-ups,
+// suspends, or stop. A completed transfer clears transfer faults while keeping
+// I2C_POWER_RELEASE_FAILED latched permanently (since the leaked vote remains held until reboot).
+TEST_F(DwI2cRuntimePmTest, PowerDownFailureLatchesPowerReleaseFailedWithoutRetrying) {
   resources_.serve_irq_controller = true;
   EnableSimulatedBus();
   ASSERT_NO_FATAL_FAILURE(StartDriver());
@@ -1990,32 +2030,96 @@ TEST_F(DwI2cRuntimePmTest, PowerDownFailureForgetsVoteWithoutRetrying) {
     EXPECT_EQ(resources_.irq_controller.ref_count(), 0u);
     resources_.powerdomain.set_disable_result(zx::ok());
   });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      ASSERT_TRUE(res->conditions().has_value());
+      EXPECT_EQ(res->conditions()->size(), 1u);
+      const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(cond, nullptr);
+      EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(cond->occurrence_count(), 1u);
+      EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "disable power domain");
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 1u);
+      EXPECT_FALSE(FindDiagUint(res->diagnostics(), DwI2c::kDiagCompType).has_value());
+    }
+  });
   TakeLog();
 
-  // Powering back up takes fresh votes without retrying the failed Disable.
-  EXPECT_OK(TransactWrite());
+  // Powering back up takes fresh votes without retrying the failed Disable; latch transfer faults
+  // as well so we can verify what a succeeding transfer clears.
+  controller_.StallBus(/*scl_stuck_low=*/true);
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_TIMED_OUT);
+  controller_.UnstallBus();
   EXPECT_EQ(TakeLog(), (EventLog{Enabled(kPowerDomain), Enabled(kIrqController),
                                  Enabled(kRegistersClock), Enabled(kBusClock)}));
   RunInEnvironment([&] {
     EXPECT_EQ(resources_.powerdomain.disable_calls(), 1u);
     EXPECT_EQ(resources_.powerdomain.ref_count(), 2u);
   });
+  driver_test_.RunInDriverContext(
+      [](TestDwI2c& driver) { EXPECT_EQ(driver.health_latch().Snapshot().size(), 3u); });
 
-  // A subsequent clean power-down releases only the new vote (leaving ref_count == 1).
+  // A completed transfer clears transfer faults (timeout + SCL stuck low), but keeps
+  // I2C_POWER_RELEASE_FAILED latched because the leaked vote is never retried.
+  EXPECT_OK(TransactWrite());
+  RunInEnvironment([&] { EXPECT_EQ(resources_.powerdomain.disable_calls(), 1u); });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      ASSERT_TRUE(res->conditions().has_value());
+      EXPECT_EQ(res->conditions()->size(), 1u);
+      const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(cond, nullptr);
+      EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(cond->occurrence_count(), 1u);
+    }
+  });
+
+  // A subsequent clean power-down releases only the new vote (leaving ref_count == 1) and keeps
+  // I2C_POWER_RELEASE_FAILED latched.
   ForceRuntimeSuspend();
   RunInEnvironment([&] {
     EXPECT_EQ(resources_.powerdomain.disable_calls(), 2u);
     EXPECT_EQ(resources_.powerdomain.ref_count(), 1u);
   });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    EXPECT_EQ(driver.health_latch().status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(cond, nullptr);
+      EXPECT_EQ(cond->occurrence_count(), 1u);
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 1u);
+    }
+  });
 
-  // Failing to release the interrupt controller power domain vote still disables the controller's
-  // own power domain since the clocks disabled cleanly.
+  // Failing to release the interrupt controller power domain vote also updates
+  // I2C_POWER_RELEASE_FAILED while still disabling the controller's own power domain since the
+  // clocks disabled cleanly.
   EXPECT_OK(TransactWrite());
   TakeLog();
   RunInEnvironment([&] { resources_.irq_controller.set_disable_result(zx::error(ZX_ERR_IO)); });
   ForceRuntimeSuspend();
   EXPECT_EQ(TakeLog(),
             (EventLog{Disabled(kBusClock), Disabled(kRegistersClock), Disabled(kPowerDomain)}));
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->occurrence_count(), 2u);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason),
+              "disable interrupt controller power domain");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 2u);
+  });
   RunInEnvironment([&] { resources_.irq_controller.set_disable_result(zx::ok()); });
 
   // Neither SystemSuspend nor Stop retries the leaked votes while unpowered.
@@ -2089,8 +2193,9 @@ TEST_F(DwI2cRuntimePmTest, PowerUpFailureRollsBackInterruptControllerVote) {
 
 // When disabling a clock fails during runtime or system suspend, PowerDomain::Disable is skipped so
 // the power domain vote stays held while a clock is still enabled, MMIO is never touched until a
-// subsequent power-up succeeds, and SystemSuspend still returns ZX_OK.
-TEST_F(DwI2cRuntimePmTest, ClockDisableFailureSkipsPowerDomainDisable) {
+// subsequent power-up succeeds, SystemSuspend still returns ZX_OK, and HealthCheck surfaces
+// I2C_POWER_RELEASE_FAILED with the latest failed clock action.
+TEST_F(DwI2cRuntimePmTest, ClockDisableFailureSkipsPowerDomainDisableAndLatchesPowerReleaseFailed) {
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   TakeLog();
 
@@ -2108,6 +2213,19 @@ TEST_F(DwI2cRuntimePmTest, ClockDisableFailureSkipsPowerDomainDisable) {
     EXPECT_EQ(resources_.clock_regs.ref_count(), 1u);
     EXPECT_EQ(resources_.clock_bus.ref_count(), 0u);
     resources_.clock_regs.set_disable_result(zx::ok());
+  });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(cond, nullptr);
+      EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(cond->occurrence_count(), 1u);
+      EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "disable clock-registers");
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 1u);
+    }
   });
 
   // Case 2: power back up (taking fresh votes without retrying the earlier Disable; restore
@@ -2134,6 +2252,19 @@ TEST_F(DwI2cRuntimePmTest, ClockDisableFailureSkipsPowerDomainDisable) {
     EXPECT_EQ(resources_.clock_bus.ref_count(), 1u);
     resources_.clock_bus.set_disable_result(zx::ok());
   });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(cond, nullptr);
+      EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(cond->occurrence_count(), 2u);
+      EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "disable clock-bus");
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 2u);
+    }
+  });
 
   // Neither SystemSuspend nor Stop retries earlier failed releases when already unpowered.
   EXPECT_OK(SystemSuspend());
@@ -2143,6 +2274,92 @@ TEST_F(DwI2cRuntimePmTest, ClockDisableFailureSkipsPowerDomainDisable) {
     EXPECT_EQ(resources_.powerdomain.disable_calls(), 0u);
     EXPECT_EQ(resources_.clock_bus.disable_calls(), 2u);
     EXPECT_EQ(resources_.clock_regs.disable_calls(), 2u);
+  });
+}
+
+// A power-up failure whose rollback succeeds latches only I2C_RESUME_FAILED; if rolling back an
+// already-acquired vote also fails, both I2C_RESUME_FAILED and I2C_POWER_RELEASE_FAILED are
+// latched.
+TEST_F(DwI2cRuntimePmTest, PowerUpFailureAndRollbackFailureLatchHealthConditions) {
+  EnableSimulatedBus();
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  ForceRuntimeSuspend();
+  ExpectVotes(0);
+
+  // Clean rollback: power domain is disabled again and only I2C_RESUME_FAILED is latched.
+  RunInEnvironment([&] { resources_.clock_regs.set_enable_result(zx::error(ZX_ERR_IO)); });
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_IO);
+  EXPECT_FALSE(IsPowered());
+  ExpectVotes(0);
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      ASSERT_TRUE(res->conditions().has_value());
+      EXPECT_EQ(res->conditions()->size(), 1u);
+      const auto* resume_cond = FindCondition(*res, DwI2c::kReasonResumeFailed);
+      ASSERT_NE(resume_cond, nullptr);
+      EXPECT_EQ(resume_cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(resume_cond->occurrence_count(), 1u);
+      EXPECT_EQ(FindDiagString(resume_cond->diagnostics(), DwI2c::kDiagReason),
+                "enable clock-registers");
+      EXPECT_EQ(FindCondition(*res, DwI2c::kReasonPowerReleaseFailed), nullptr);
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 1u);
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 0u);
+    }
+  });
+
+  // Failed rollback: both I2C_RESUME_FAILED and I2C_POWER_RELEASE_FAILED are latched.
+  RunInEnvironment([&] { resources_.powerdomain.set_disable_result(zx::error(ZX_ERR_TIMED_OUT)); });
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_IO);
+  EXPECT_FALSE(IsPowered());
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (auto level : {fuchsia_driver_framework::HealthCheckRequest::kPing,
+                       fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      ASSERT_TRUE(res->conditions().has_value());
+      EXPECT_EQ(res->conditions()->size(), 2u);
+      const auto* resume_cond = FindCondition(*res, DwI2c::kReasonResumeFailed);
+      ASSERT_NE(resume_cond, nullptr);
+      EXPECT_EQ(resume_cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(resume_cond->occurrence_count(), 2u);
+      EXPECT_EQ(FindDiagString(resume_cond->diagnostics(), DwI2c::kDiagReason),
+                "enable clock-registers");
+      const auto* release_cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+      ASSERT_NE(release_cond, nullptr);
+      EXPECT_EQ(release_cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+      EXPECT_EQ(release_cond->occurrence_count(), 1u);
+      EXPECT_EQ(FindDiagString(release_cond->diagnostics(), DwI2c::kDiagReason),
+                "disable power domain");
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 2u);
+      EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 1u);
+    }
+  });
+
+  // Powering up and completing a transfer clears I2C_RESUME_FAILED without clearing
+  // I2C_POWER_RELEASE_FAILED; a subsequent clean power-down also leaves I2C_POWER_RELEASE_FAILED
+  // latched because the leaked rollback vote is never retried.
+  RunInEnvironment([&] {
+    resources_.clock_regs.set_enable_result(zx::ok());
+    resources_.powerdomain.set_disable_result(zx::ok());
+  });
+  EXPECT_OK(TransactWrite());
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    EXPECT_EQ(FindCondition(*res, DwI2c::kReasonResumeFailed), nullptr);
+    EXPECT_NE(FindCondition(*res, DwI2c::kReasonPowerReleaseFailed), nullptr);
+  });
+
+  ForceRuntimeSuspend();
+  RunInEnvironment([&] { EXPECT_EQ(resources_.powerdomain.ref_count(), 1u); });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    EXPECT_EQ(driver.health_latch().status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+    ASSERT_EQ(driver.health_latch().Snapshot().size(), 1u);
+    EXPECT_EQ(driver.health_latch().Snapshot()[0].reason_code(), DwI2c::kReasonPowerReleaseFailed);
   });
 }
 
@@ -2167,7 +2384,8 @@ TEST_F(DwI2cRuntimePmTest, MissingSleepPinStateIsOnlyRequestedOnce) {
 }
 
 // Failing to select the default pin state or failing HostInit() aborts power-up, rolls back
-// acquired votes, re-asserts reset, and selects the sleep pin state.
+// acquired votes, re-asserts reset, selects the sleep pin state, and latches I2C_RESUME_FAILED
+// until a subsequent power-up succeeds.
 TEST_F(DwI2cRuntimePmTest, DefaultPinStateFailureFailsPowerUpAndRollsBack) {
   ASSERT_NO_FATAL_FAILURE(StartDriver());
   ForceRuntimeSuspend();
@@ -2186,6 +2404,16 @@ TEST_F(DwI2cRuntimePmTest, DefaultPinStateFailureFailsPowerUpAndRollsBack) {
     EXPECT_EQ(env.pin_states().last_state(), "sleep");
     EXPECT_TRUE(env.reset().take_asserted());
   });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonResumeFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->occurrence_count(), 1u);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "select default pin state");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 1u);
+  });
 
   // 2. HostInit() failure (bad CompTypeReg) also rolls back votes, re-asserts reset, and selects
   // the sleep pin state.
@@ -2198,14 +2426,133 @@ TEST_F(DwI2cRuntimePmTest, DefaultPinStateFailureFailsPowerUpAndRollsBack) {
     EXPECT_EQ(env.pin_states().last_state(), "sleep");
     EXPECT_TRUE(env.reset().take_asserted());
   });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonResumeFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->occurrence_count(), 2u);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "HostInit failed");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 2u);
+  });
 
-  // 3. Once the error is cleared, the next transaction powers up normally.
+  // 3. Once power-up succeeds, I2C_RESUME_FAILED is cleared.
   controller_.set_comp_type_override(std::nullopt);
   EXPECT_STATUS(TransactWrite(), ZX_ERR_TIMED_OUT);
   EXPECT_TRUE(IsPowered());
   ExpectVotes(1);
   RunInEnvironment(
       [](TestEnvironment& env) { EXPECT_EQ(env.pin_states().last_state(), "default"); });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    EXPECT_EQ(FindCondition(*res, DwI2c::kReasonResumeFailed), nullptr);
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 2u);
+  });
+}
+
+// Reset and non-NOT_FOUND sleep pin-state failures are counted and latched via HealthCheck while
+// still rolling back or completing the remaining power-down steps.
+TEST_F(DwI2cRuntimePmTest, ResetAndSleepPinStateFailuresLatchHealthConditions) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  // 1. A non-NOT_FOUND sleep pin-state error latches I2C_POWER_RELEASE_FAILED while still
+  // asserting reset and releasing votes.
+  RunInEnvironment([](TestEnvironment& env) {
+    env.reset().take_asserted();
+    env.pin_states().set_select_error("sleep", ZX_ERR_IO);
+  });
+  ForceRuntimeSuspend();
+  ExpectVotes(0);
+  RunInEnvironment([](TestEnvironment& env) {
+    EXPECT_TRUE(env.reset().take_asserted());
+    env.pin_states().clear_select_error("sleep");
+  });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->occurrence_count(), 1u);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "select sleep pin state");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 1u);
+  });
+
+  // 2. A reset Deassert error fails power-up, rolls back votes without asserting reset, selects
+  // the sleep pin state, and latches I2C_RESUME_FAILED.
+  RunInEnvironment([](TestEnvironment& env) {
+    env.reset().take_asserted();
+    env.reset().set_deassert_result(zx::error(ZX_ERR_IO));
+  });
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_IO);
+  EXPECT_FALSE(IsPowered());
+  ExpectVotes(0);
+  RunInEnvironment([](TestEnvironment& env) {
+    EXPECT_FALSE(env.reset().take_asserted());
+    EXPECT_EQ(env.pin_states().last_state(), "sleep");
+  });
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonResumeFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "deassert reset");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagResumeFailureCount), 1u);
+  });
+  RunInEnvironment([](TestEnvironment& env) { env.reset().set_deassert_result(zx::ok()); });
+
+  // 3. A reset Assert error on power-down still releases votes and updates
+  // I2C_POWER_RELEASE_FAILED.
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_TIMED_OUT);
+  RunInEnvironment(
+      [](TestEnvironment& env) { env.reset().set_assert_result(zx::error(ZX_ERR_BAD_STATE)); });
+  ForceRuntimeSuspend();
+  ExpectVotes(0);
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    HealthCheckResult res =
+        RunHealthCheck(driver, fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(res.is_ok());
+    const auto* cond = FindCondition(*res, DwI2c::kReasonPowerReleaseFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->occurrence_count(), 2u);
+    EXPECT_EQ(FindDiagString(cond->diagnostics(), DwI2c::kDiagReason), "assert reset");
+    EXPECT_EQ(FindDiagUint(res->diagnostics(), DwI2c::kDiagPowerReleaseFailureCount), 2u);
+  });
+  RunInEnvironment([](TestEnvironment& env) { env.reset().set_assert_result(zx::ok()); });
+}
+
+// A health check never powers the controller up: while runtime suspended, Fast reports the same
+// as Ping (with resources_enabled == false) without touching the registers.
+TEST_F(DwI2cRuntimePmTest, HealthCheckDoesNotPowerUp) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  ForceRuntimeSuspend();
+
+  driver_test_.RunInDriverContext([](TestDwI2c& driver) {
+    for (fuchsia_driver_framework::HealthCheckRequest level :
+         {fuchsia_driver_framework::HealthCheckRequest::kPing,
+          fuchsia_driver_framework::HealthCheckRequest::kFast}) {
+      HealthCheckResult res = RunHealthCheck(driver, level);
+      ASSERT_TRUE(res.is_ok());
+      EXPECT_TRUE(!res->conditions().has_value() || res->conditions()->empty());
+      ASSERT_TRUE(res->diagnostics().has_value());
+      bool found_resources_enabled = false;
+      for (const auto& item : *res->diagnostics()) {
+        EXPECT_NE(item.key(), DwI2c::kDiagCompType);
+        if (item.key() == DwI2c::kDiagResourcesEnabled) {
+          EXPECT_FALSE(item.value().bool_value().value());
+          found_resources_enabled = true;
+        }
+      }
+      EXPECT_TRUE(found_resources_enabled);
+    }
+  });
+  EXPECT_FALSE(IsPowered());
+  ExpectVotes(0);
+  RunInEnvironment([&] { EXPECT_EQ(resources_.powerdomain.enable_calls(), 1u); });
 }
 
 }  // namespace dw_i2c

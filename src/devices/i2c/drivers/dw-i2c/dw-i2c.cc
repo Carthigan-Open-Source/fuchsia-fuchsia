@@ -81,11 +81,23 @@ void DwI2c::RaiseSclStuckLow(uint32_t raw_intr_stat) {
 }
 
 void DwI2c::RecordPowerUpFailure(std::string_view reason) {
-  ++resume_failure_count_;
+  ++power_up_failures_;
   HealthCondition cond;
   cond.reason_code(std::string(kReasonResumeFailed));
   cond.status(HealthStatus::kUnhealthy);
   cond.message("Powering up the I2C controller failed");
+  cond.diagnostics({{HealthDiagnosticItem(
+      {.key = std::string(kDiagReason),
+       .value = HealthDiagnosticValue::WithStringValue(std::string(reason))})}});
+  health_latch_.Raise(std::move(cond));
+}
+
+void DwI2c::RecordPowerReleaseFailure(std::string_view reason) {
+  ++power_down_failures_;
+  HealthCondition cond;
+  cond.reason_code(std::string(kReasonPowerReleaseFailed));
+  cond.status(HealthStatus::kUnhealthy);
+  cond.message("Failed to release I2C controller power resource");
   cond.diagnostics({{HealthDiagnosticItem(
       {.key = std::string(kDiagReason),
        .value = HealthDiagnosticValue::WithStringValue(std::string(reason))})}});
@@ -421,15 +433,18 @@ void DwI2c::Transact(TransactRequestView request, fdf::Arena& arena,
     return;
   }
 
-  if (*transfer) {
+  if (*transfer && !HasLatchedCondition(kReasonPowerReleaseFailed)) {
     // A completed transfer proves the controller is powered, clocked, enabled and able to finish
-    // bus I/O, so every fault this driver raises is resolved. ClearAll() emits a single recovery
+    // bus I/O, so every transfer and resume fault is resolved. ClearAll() emits a single recovery
     // alert instead of one per cleared condition.
     health_latch_.ClearAll();
   } else {
-    // The transfer completed but the controller would not disable afterwards: keep the
-    // I2C_DISABLE_TIMEOUT just latched by EnableAndWait() and clear only the faults this transfer
-    // disproved.
+    // Keep any fault this transfer did not disprove: I2C_DISABLE_TIMEOUT when the controller
+    // refused to disable afterwards, and I2C_POWER_RELEASE_FAILED (which is permanent because
+    // leaked votes are never retried).
+    if (*transfer) {
+      health_latch_.Clear(kReasonDisableTimeout);
+    }
     for (std::string_view code :
          {kReasonEnableTimeout, kReasonBusBusyTimeout, kReasonTransactionTimeout,
           kReasonUnclockedMmioRead, kReasonSclStuckLow, kReasonResumeFailed}) {
@@ -866,8 +881,9 @@ void DwI2c::Stop(fdf::StopCompleter completer) {
 
 void DwI2c::SystemSuspend(fdf::SuspendCompleter completer) {
   autosuspend_task_.Cancel();
-  // Even on failure the controller is no longer considered powered. Failing suspend would make the
-  // driver host stop the driver (and its children) for no benefit, so only log the failure.
+  // Even on failure the controller is no longer considered powered, and any failed release is
+  // surfaced in HealthCheck as I2C_POWER_RELEASE_FAILED. Failing suspend would make the driver host
+  // stop the driver (and its children) for no benefit, so only log the failure.
   if (powered_) {
     if (zx::result result = PowerDown(); result.is_error()) {
       fdf::warn("Failed to release all power votes on suspend: {}", result);
@@ -910,16 +926,23 @@ void DwI2c::OnAutosuspendTimeout() {
   }
 }
 
-zx::result<> DwI2c::AcquireResources(PowerStage& stage) {
-  if (zx::result result = CheckFidlResult(powerdomain_->Enable(), "enable power domain");
-      result.is_error()) {
+zx::result<> DwI2c::AcquireResources(PowerStage& stage, std::string_view& failed_action) {
+  auto check = [&failed_action](const auto& fidl_result, std::string_view action) -> zx::result<> {
+    zx::result<> result = CheckFidlResult(fidl_result, action);
+    if (result.is_error()) {
+      failed_action = action;
+    }
+    return result;
+  };
+
+  if (zx::result result = check(powerdomain_->Enable(), "enable power domain"); result.is_error()) {
     return result;
   }
   stage = PowerStage::kPowerDomain;
 
   if (irq_controller_domain_.is_valid()) {
-    if (zx::result result = CheckFidlResult(irq_controller_domain_->Enable(),
-                                            "enable interrupt controller power domain");
+    if (zx::result result =
+            check(irq_controller_domain_->Enable(), "enable interrupt controller power domain");
         result.is_error()) {
       return result;
     }
@@ -927,36 +950,39 @@ zx::result<> DwI2c::AcquireResources(PowerStage& stage) {
   stage = PowerStage::kIrqController;
 
   // Enable the APB registers clock (pclk) before the I2C functional clock (ic_clk).
-  if (zx::result result = CheckFidlResult(clock_regs_->Enable(), "enable clock-registers");
+  if (zx::result result = check(clock_regs_->Enable(), "enable clock-registers");
       result.is_error()) {
     return result;
   }
   stage = PowerStage::kRegistersClock;
 
-  if (zx::result result = CheckFidlResult(clock_bus_->Enable(), "enable clock-bus");
-      result.is_error()) {
+  if (zx::result result = check(clock_bus_->Enable(), "enable clock-bus"); result.is_error()) {
     return result;
   }
   stage = PowerStage::kBusClock;
 
-  if (zx::result result = CheckFidlResult(reset_->Deassert(), "deassert reset");
-      result.is_error()) {
+  if (zx::result result = check(reset_->Deassert(), "deassert reset"); result.is_error()) {
     return result;
   }
   stage = PowerStage::kReset;
 
   // The pin configuration (including the pin function mux) may have been lost while the power
   // domain was off, so select the "default" state before touching the controller registers.
-  return SelectPinState(kDefaultPinState);
+  if (zx::result result = SelectPinState(kDefaultPinState); result.is_error()) {
+    failed_action = "select default pin state";
+    return result;
+  }
+  return zx::ok();
 }
 
-zx::result<> DwI2c::ReleaseResources(PowerStage stage) {
+zx::result<> DwI2c::ReleaseResources(PowerStage stage, std::string_view& failed_action) {
   zx::result<> result = zx::ok();
-  auto check = [&result](const auto& fidl_result, std::string_view action) -> bool {
+  auto check = [&result, &failed_action](const auto& fidl_result, std::string_view action) -> bool {
     zx::result<> step = CheckFidlResult(fidl_result, action);
     if (step.is_error()) {
       if (result.is_ok()) {
         result = step;
+        failed_action = action;
       }
       return false;
     }
@@ -977,6 +1003,7 @@ zx::result<> DwI2c::ReleaseResources(PowerStage stage) {
   // Select the sleep pin state (if any) and hold the controller in reset while it is powered down.
   if (zx::result step = SelectPinState(kSleepPinState); step.is_error() && result.is_ok()) {
     result = step;
+    failed_action = "select sleep pin state";
   }
   if (stage >= PowerStage::kReset) {
     (void)check(reset_->Assert(), "assert reset");
@@ -1000,9 +1027,13 @@ zx::result<> DwI2c::PowerUp() {
   ZX_DEBUG_ASSERT(!autosuspend_task_.is_pending());
 
   PowerStage stage = PowerStage::kOff;
-  if (zx::result<> result = AcquireResources(stage); result.is_error()) {
-    RecordPowerUpFailure("acquire resources failed");
-    (void)ReleaseResources(stage);
+  std::string_view failed_action;
+  if (zx::result<> result = AcquireResources(stage, failed_action); result.is_error()) {
+    RecordPowerUpFailure(failed_action);
+    std::string_view rollback_failed_action;
+    if (ReleaseResources(stage, rollback_failed_action).is_error()) {
+      RecordPowerReleaseFailure(rollback_failed_action);
+    }
     return result;
   }
 
@@ -1010,11 +1041,16 @@ zx::result<> DwI2c::PowerUp() {
   if (zx::result<> result = HostInit(); result.is_error()) {
     fdf::error("Failed to initialize i2c host controller: {}", result.status_string());
     RecordPowerUpFailure("HostInit failed");
-    (void)ReleaseResources(stage);
+    std::string_view rollback_failed_action;
+    if (ReleaseResources(stage, rollback_failed_action).is_error()) {
+      RecordPowerReleaseFailure(rollback_failed_action);
+    }
     return result;
   }
 
   powered_ = true;
+  // The controller was just reinitialized cleanly, which disproves an earlier power-up failure.
+  health_latch_.Clear(kReasonResumeFailed);
   return zx::ok();
 }
 
@@ -1071,9 +1107,15 @@ zx::result<> DwI2c::PowerDown() {
 
   // From here on the controller is considered unpowered and its registers are never touched,
   // whatever happens. Every resource is released without retries in reverse order, except that the
-  // power domain is not disabled if a clock Disable failed.
+  // power domain is not disabled if a clock Disable failed; any release failure stays latched in
+  // HealthCheck as I2C_POWER_RELEASE_FAILED because leaked votes are never retried.
   powered_ = false;
-  return ReleaseResources(PowerStage::kReset);
+  std::string_view failed_action;
+  zx::result<> result = ReleaseResources(PowerStage::kReset, failed_action);
+  if (result.is_error()) {
+    RecordPowerReleaseFailure(failed_action);
+  }
+  return result;
 }
 
 std::vector<HealthDiagnosticItem> DwI2c::BuildCommonDiagnostics() const {
@@ -1087,7 +1129,9 @@ std::vector<HealthDiagnosticItem> DwI2c::BuildCommonDiagnostics() const {
       HealthDiagnosticItem({.key = std::string(kDiagLastAbortSource),
                             .value = HealthDiagnosticValue::WithUintValue(last_abort_source_)}),
       HealthDiagnosticItem({.key = std::string(kDiagResumeFailureCount),
-                            .value = HealthDiagnosticValue::WithUintValue(resume_failure_count_)}),
+                            .value = HealthDiagnosticValue::WithUintValue(power_up_failures_)}),
+      HealthDiagnosticItem({.key = std::string(kDiagPowerReleaseFailureCount),
+                            .value = HealthDiagnosticValue::WithUintValue(power_down_failures_)}),
       HealthDiagnosticItem({.key = std::string(kDiagUnclockedReadCount),
                             .value = HealthDiagnosticValue::WithUintValue(unclocked_read_count_)})};
 }
@@ -1109,18 +1153,15 @@ void DwI2c::HealthCheck(fuchsia_driver_framework::HealthCheckRequest request,
 
   if (request == HealthCheckRequest::kFast) {
     if (!powered_ || !mmio_.has_value()) {
-      // The controller is unpowered, so registers cannot be sampled. Keep a latched fault (e.g. a
-      // failed power-up) visible to kFast pollers; otherwise report kUnavailable rather than kOk.
-      fuchsia_driver_framework::HealthStatus current_status = health_latch_.status();
-      if (current_status == fuchsia_driver_framework::HealthStatus::kUnhealthy ||
-          current_status == fuchsia_driver_framework::HealthStatus::kDegraded) {
-        HealthCheckResponse response;
-        health_latch_.MergeInto(response);
-        response.diagnostics(BuildCommonDiagnostics());
-        completer(zx::ok(std::move(response)));
-        return;
-      }
-      completer(zx::error(HealthCheckError::kUnavailable));
+      // The controller is runtime suspended (or system suspended), so its registers must not be
+      // touched. Being powered down while idle is normal with runtime PM, and powering up just to
+      // sample the registers would defeat it, so kFast falls back to what kPing reports: the
+      // latched faults (e.g. a failed power-up or power-down) and the lifetime counters, with
+      // resources_enabled == false. Faults are only detected while the controller is in use.
+      HealthCheckResponse response;
+      health_latch_.MergeInto(response);
+      response.diagnostics(BuildCommonDiagnostics());
+      completer(zx::ok(std::move(response)));
       return;
     }
 

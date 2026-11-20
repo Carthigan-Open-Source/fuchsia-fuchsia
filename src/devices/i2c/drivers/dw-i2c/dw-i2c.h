@@ -48,14 +48,19 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   static constexpr std::string_view kReasonTransactionTimeout = "I2C_TRANSACTION_TIMEOUT";
   static constexpr std::string_view kReasonSclStuckLow = "I2C_SCL_STUCK_LOW";
   static constexpr std::string_view kReasonUnclockedMmioRead = "I2C_UNCLOCKED_MMIO_READ";
+  // Powering up the controller failed.
   static constexpr std::string_view kReasonResumeFailed = "I2C_RESUME_FAILED";
+  // A power domain, clock, reset, or pin-state release call failed during power-down or rollback.
+  static constexpr std::string_view kReasonPowerReleaseFailed = "I2C_POWER_RELEASE_FAILED";
 
   // Health diagnostic keys.
+  // Whether the controller is currently powered (runtime resumed).
   static constexpr std::string_view kDiagResourcesEnabled = "resources_enabled";
   static constexpr std::string_view kDiagTimeoutCount = "timeout_count";
   static constexpr std::string_view kDiagTxAbortCount = "tx_abort_count";
   static constexpr std::string_view kDiagLastAbortSource = "last_abort_source";
   static constexpr std::string_view kDiagResumeFailureCount = "resume_failure_count";
+  static constexpr std::string_view kDiagPowerReleaseFailureCount = "power_release_failure_count";
   static constexpr std::string_view kDiagUnclockedReadCount = "unclocked_read_count";
   static constexpr std::string_view kDiagCompType = "comp_type";
   static constexpr std::string_view kDiagExpectedCompType = "expected_comp_type";
@@ -77,7 +82,7 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
                     fdf::ResumeCompleter completer) override;
   // fdf::DriverBase2 health hook. kPing reports the latched fault set and lifetime counters
   // without touching hardware; kFast additionally samples status registers when the controller is
-  // powered.
+  // powered. Neither powers the controller up.
   void HealthCheck(fuchsia_driver_framework::HealthCheckRequest request,
                    HealthCheckCompleter completer) override;
 
@@ -116,6 +121,8 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   void RaiseSclStuckLow(uint32_t raw_intr_stat);
   // Latches I2C_RESUME_FAILED for a failed power-up.
   void RecordPowerUpFailure(std::string_view reason);
+  // Latches I2C_POWER_RELEASE_FAILED for a failed power-down or power-up rollback.
+  void RecordPowerReleaseFailure(std::string_view reason);
 
   struct ReadOp {
     std::span<uint8_t> data;
@@ -224,7 +231,7 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   // the board provides one) -> reset assert -> interrupt controller vote -> power domain. Once
   // quiesced, every resource is released without retries (except that the power domain is not
   // disabled if a clock Disable failed) and the controller is considered unpowered even if a
-  // release fails.
+  // release fails; failures remain latched in `HealthCheck()` as `I2C_POWER_RELEASE_FAILED`.
 
   // The resources acquired so far by a power-up, in power-up order.
   enum class PowerStage {
@@ -239,11 +246,11 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   // Cancels any pending autosuspend and, unless the controller is already powered, powers it up.
   zx::result<> PowerUp();
   zx::result<> PowerDown();
-  zx::result<> AcquireResources(PowerStage& stage);
+  zx::result<> AcquireResources(PowerStage& stage, std::string_view& failed_action);
   // Releases the resources acquired up to `stage` in reverse order and selects the sleep pin state,
   // continuing past failures except that the power domain is not disabled if disabling a clock
-  // failed. Returns the first error.
-  zx::result<> ReleaseResources(PowerStage stage);
+  // failed. Returns the first error and records its description in `failed_action`.
+  zx::result<> ReleaseResources(PowerStage stage, std::string_view& failed_action);
   // (Re-)arms the autosuspend timer if the controller is powered.
   void ScheduleAutosuspend();
   void OnAutosuspendTimeout();
@@ -307,9 +314,12 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   uint64_t timeout_count_ = 0;
   uint64_t tx_abort_count_ = 0;
   uint32_t last_abort_source_ = 0;
-  uint64_t resume_failure_count_ = 0;
   uint64_t unclocked_read_count_ = 0;
   fdf::HealthAlertLatch health_latch_{*this};
+
+  // Runtime PM failure counters, exported to HealthCheck diagnostics.
+  uint64_t power_up_failures_ = 0;
+  uint64_t power_down_failures_ = 0;
 };
 
 }  // namespace dw_i2c
