@@ -223,6 +223,17 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
     });
   }
 
+  void ExpectEndpointIdle(uint8_t ep_num) {
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      auto& uep = GetUserEndpoint(drv, ep_num);
+      EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+      EXPECT_TRUE(uep.server->queued_reqs.empty());
+      EXPECT_TRUE(uep.server->active_reqs.empty());
+      EXPECT_EQ(uep.fifo.GetActiveCount(), 0u);
+      EXPECT_EQ(uep.ep.queued_trbs, 0u);
+    });
+  }
+
   // A VMO size that no driver-owned DMA buffer uses (those are one page, or 64 KiB for EP0), so a
   // registered VMO of this size can be identified among the fake BTI's pinned VMOs.
   static uint64_t UniqueVmoSize() { return 3ul * zx_system_get_page_size(); }
@@ -2590,9 +2601,7 @@ TEST_P(Dwc3EndpointsTest, QueueRequestsWhileStalledResumeOnClearStall) {
 // Verifies that when queuing requests with unregistered VMO IDs alongside valid requests,
 // requests with unregistered VMO IDs complete with ZX_ERR_NOT_FOUND without disrupting valid
 // requests.
-// DISABLED: Requires invalid VMO ID validation and error handling in the driver (addressed in
-// subsequent driver CL).
-TEST_P(Dwc3EndpointsTest, DISABLED_UnregisteredVmoTransferCompletesWithNotFound) {
+TEST_P(Dwc3EndpointsTest, UnregisteredVmoTransferCompletesWithNotFound) {
   const bool enqueue_many = GetParam();
   TriggerConnection();
 
@@ -2607,15 +2616,14 @@ TEST_P(Dwc3EndpointsTest, DISABLED_UnregisteredVmoTransferCompletesWithNotFound)
   // Note: we purposely do NOT call RegisterVmo for VMO ID 1,
   // so any request with vmo_id=1 will fail `get_iter` since the VMO ID is unregistered.
 
+  // Queue both requests before NotReady so UserEpQueueNext processes the unregistered VMO
+  // followed by the valid VMO in a single pass.
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  QueueRequest(2, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 2u);
+
   // Host sends Not Ready event.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
-  dut_.runtime().RunUntilIdle();
-
-  // Queue a request with an unregistered VMO ID (e.g. 1).
-  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
-
-  // Queue a request with a valid VMO ID (2).
-  QueueRequest(2, 0, 512, fdescriptor::EndpointType::kBulk);
 
   // The driver will process these in UserEpQueueNextSingle or UserEpQueueNextOngoing
   // depending on `enqueue_many`. The first should fail `get_iter()` and complete with an
@@ -2679,9 +2687,7 @@ TEST_P(Dwc3EndpointsTest, DISABLED_UnregisteredVmoTransferCompletesWithNotFound)
 
 // Verifies that queuing a request with an unregistered VMO ID immediately completes with
 // ZX_ERR_NOT_FOUND and does not trigger a hardware kick or leave the endpoint in a non-idle state.
-// DISABLED: Requires invalid VMO ID validation and error handling in the driver (addressed in
-// subsequent driver CL).
-TEST_F(Dwc3EndpointsTestBase, DISABLED_UnregisteredVmoIdImmediatelyCompletesNotFound) {
+TEST_P(Dwc3EndpointsTest, UnregisteredVmoIdImmediatelyCompletesNotFound) {
   TriggerConnection();
 
   const uint8_t ep_address = 0x02;
@@ -2690,22 +2696,26 @@ TEST_F(Dwc3EndpointsTestBase, DISABLED_UnregisteredVmoIdImmediatelyCompletesNotF
 
   // Host sends Not Ready event.
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
-  dut_.runtime().RunUntilIdle();
+
+  auto depcmd_writes = std::make_shared<std::atomic<size_t>>(0);
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, depcmd_writes](Environment& env) {
+    env.reg_region()[DEPCMD::Get(ep_num).addr()].SetWriteCallback(
+        [depcmd_writes](uint64_t) { depcmd_writes->fetch_add(1, std::memory_order_relaxed); });
+  });
 
   // Queue a request with an unregistered VMO ID (e.g. 1).
   QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
-  dut_.runtime().RunUntilIdle();
 
   // We should receive 1 completion: ZX_ERR_NOT_FOUND.
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(completions[0].transfer_size, 0UL);
 
-  // The transfer state should remain kIdle since enqueued was 0, so no hardware kick.
-  dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto& uep = GetUserEndpoint(drv, ep_num);
-    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
-  });
+  // Synchronize with the driver dispatcher before checking DEPCMD writes and endpoint state.
+  ExpectEndpointIdle(ep_num);
+  EXPECT_EQ(depcmd_writes->load(std::memory_order_relaxed), 0u);
 }
 
 // Verifies that a zero-length transfer on an IN endpoint correctly generates a zero-length TRB
@@ -2838,8 +2848,7 @@ TEST_P(Dwc3EndpointsTest, ZeroLengthTransferNoDataField) {
 }
 
 // Verifies that a buffer region with an omitted size field is rejected with ZX_ERR_INVALID_ARGS.
-// DISABLED: Requires buffer region size validation in the driver.
-TEST_F(Dwc3EndpointsTestBase, DISABLED_ImplicitBufferRegionSize) {
+TEST_F(Dwc3EndpointsTestBase, ImplicitBufferRegionSize) {
   TriggerConnection();
 
   const uint8_t ep_address = 0x82;  // IN endpoint
@@ -2880,6 +2889,8 @@ TEST_F(Dwc3EndpointsTestBase, DISABLED_ImplicitBufferRegionSize) {
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(completions[0].transfer_size, 0UL);
+  ExpectEndpointIdle(ep_num);
 }
 
 // Verifies that multi-region requests combining zero-length and non-zero-length buffer regions
@@ -2958,8 +2969,7 @@ TEST_F(Dwc3EndpointsTestBase, InvalidOutTransferSize) {
 
 // Verifies that transfers requesting offsets and sizes extending beyond the registered VMO's
 // bounds are rejected with ZX_ERR_OUT_OF_RANGE.
-// DISABLED: Requires registered VMO bounds checking in the driver.
-TEST_F(Dwc3EndpointsTestBase, DISABLED_OutOfRangeVmoTransfer) {
+TEST_F(Dwc3EndpointsTestBase, OutOfRangeVmoTransfer) {
   TriggerConnection();
   const uint8_t ep_address = 0x82;  // IN endpoint
   const uint8_t ep_num = UsbAddressToEpNum(ep_address);
@@ -2977,6 +2987,8 @@ TEST_F(Dwc3EndpointsTestBase, DISABLED_OutOfRangeVmoTransfer) {
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_OUT_OF_RANGE);
+  EXPECT_EQ(completions[0].transfer_size, 0UL);
+  ExpectEndpointIdle(ep_num);
 }
 
 // Verifies that a scatter-gather request across multiple buffer regions successfully
