@@ -93,7 +93,9 @@ When a driver defines a node group, the process is as follows:
     a composite node with the nodes as parents, and binds it to the composite
     driver. The primary node and node names are provided by the composite driver
 
-![device-group-bind-diagram](resources/0197_node_groups/node_group_diagram.png)
+![Node group matches parent nodes by bind rules and composite driver bind rules
+by properties to create a composite node bound to the
+driver.](resources/0197_node_groups/node_group_diagram.png)
 
 #### Node representation
 
@@ -152,7 +154,9 @@ fulfilled:
 
 If an ambiguous case occurs, a warning message will be printed out.
 
-![composite_bind_diagram](resources/0197_node_groups/composite_bind_diagram.png)
+![Two node groups matched via properties against composite driver bind rules:
+one leaves optional node bind rules unmatched and the other matches
+them.](resources/0197_node_groups/composite_bind_diagram.png)
 
 #### Node group API
 

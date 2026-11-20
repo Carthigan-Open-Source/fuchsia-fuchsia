@@ -93,7 +93,9 @@ experimental results.
 
 #### Uncompressed Blobs
 
-![uncompressed_blobs](resources/0207_offline_blob_compression/uncompressed_blobs.svg)
+![Uncompressed blob downloaded from the blob server and compressed on the
+device as Blobfs writes
+it.](resources/0207_offline_blob_compression/uncompressed_blobs.svg)
 
 This is the current behavior. Blobs are downloaded directly in uncompressed form
 and compressed on-the-fly as Blobfs writes the blob to persistent storage.
@@ -101,7 +103,8 @@ and compressed on-the-fly as Blobfs writes the blob to persistent storage.
 
 #### Offline Compression
 
-![offline_compression](resources/0207_offline_blob_compression/offline_compression.svg)
+![Compressed blob downloaded from the blob server and written directly to
+Blobfs.](resources/0207_offline_blob_compression/offline_compression.svg)
 
 The package server supports downloading pre-compressed blob artifacts in a
 format suitable for ingestion by Blobfs. No on-device compression is required,
@@ -111,7 +114,9 @@ memory efficient manner using a streaming decompressor.
 
 #### Delta Between Uncompressed Blobs
 
-![delta_between_uncompressed_blobs](resources/0207_offline_blob_compression/delta_between_uncompressed_blobs.svg)
+![Delta patch from the blob server applied to the decompressed old blob; the
+new blob is recompressed and written to
+Blobfs.](resources/0207_offline_blob_compression/delta_between_uncompressed_blobs.svg)
 
 For each new blob, we find an old blob in the same package, and generate a patch
 between the two uncompressed blobs. Devices will need to download the patch,
@@ -125,7 +130,9 @@ prevent the eventual removal of compression code from Blobfs.
 
 #### Delta Between Compressed Blobs
 
-![delta_between_compressed_blobs](resources/0207_offline_blob_compression/delta_between_compressed_blobs.svg)
+![Delta patch from the blob server applied to the old compressed blob without
+decompression; the compressed new blob is written to
+Blobfs.](resources/0207_offline_blob_compression/delta_between_compressed_blobs.svg)
 
 Similar to above, except that we generate the patch between two offline
 compressed blobs. In this case, we don't need to decompress the old blob or
@@ -179,7 +186,9 @@ A delivery blob is a blob in a format suitable for efficient delivery and
 writing from the server to a device. Delivery blobs will include a header with
 metadata and a payload containing the blob data itself.
 
-![delivery_blob](resources/0207_offline_blob_compression/delivery_blob.svg)
+![Delivery blob layout: shared metadata (magic number, type, header length) and
+Blobfs-specific metadata form the header, followed by the blob
+payload.](resources/0207_offline_blob_compression/delivery_blob.svg)
 
 The delivery blob format shall include the following fields byte aligned and in
 little-endian:
