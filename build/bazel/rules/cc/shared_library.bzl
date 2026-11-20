@@ -17,6 +17,7 @@ load("//build/bazel/rules/cc:providers.bzl", "PrebuiltLibraryInfo")
 visibility([
     "//build/bazel/rules/idk/...",
     "//src/devices/lib/driver/...",
+    "//src/microfuchsia/tee/...",
     "//src/zircon/lib/zircon/...",
     "//third_party/boringssl/...",
 ])

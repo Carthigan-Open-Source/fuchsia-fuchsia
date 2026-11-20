@@ -4,6 +4,7 @@
 
 """Tests for the platform Bazel C++ rules and macros."""
 
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
 load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
 load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
@@ -51,10 +52,23 @@ fx_cc_static_library_zx(
     deps = ["//sdk/lib/fit:headers"],
 )
 
+fx_cc_shared_library(
+    name = "test_empty_shared_library",
+    shared_lib_name = "libtest_empty_shared.so",
+)
+
+fx_cc_shared_library(
+    name = "test_empty_deps_shared_library",
+    shared_lib_name = "libtest_empty_deps_shared.so",
+    deps = [],
+)
+
 filegroup(
     name = "build_only_tests",
     testonly = True,
     srcs = [
+        ":test_empty_deps_shared_library",
+        ":test_empty_shared_library",
         ":test_shared_library_static_libcxx_zx",
         ":test_shared_library_zx",
         ":test_source_library_zx",

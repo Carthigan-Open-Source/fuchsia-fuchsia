@@ -18,7 +18,7 @@ load(
     "@rules_cc//cc:cc_rules_extension_support.bzl",
     _cc_shared_library_for_inherit_attrs = "cc_shared_library",
 )
-load("@rules_cc//cc:defs.bzl", "cc_shared_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_shared_library")
 load(
     "//build/bazel/rules/cc:instrumentation.bzl",
     "CC_INSTRUMENTATION_ATTRS",
@@ -96,6 +96,19 @@ def _fx_cc_shared_library_impl(
 
     kwargs["shared_lib_name"] = shared_lib_name
     kwargs["features"] = features
+
+    # Always attach an empty private `cc_library` so omitted, empty, or
+    # conditional `select()` values resolving to `[]` never leave `deps` empty.
+    empty_dep_name = name + ".empty_dep"
+    cc_library(
+        name = empty_dep_name,
+        tags = kwargs.get("tags"),
+        target_compatible_with = kwargs.get("target_compatible_with"),
+        testonly = kwargs.get("testonly"),
+        visibility = ["//visibility:private"],
+    )
+    deps = kwargs.get("deps")
+    kwargs["deps"] = [":" + empty_dep_name] if deps == None else deps + [":" + empty_dep_name]
 
     wrapped_kwargs = wrap_cc_macro_args_with_build_flags(
         kwargs = kwargs,
