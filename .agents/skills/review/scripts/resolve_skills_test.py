@@ -428,6 +428,81 @@ configs: {
         )
         self.assertEqual(vendor_bazel_resolved, [])
 
+        wlan_fuchsia_files = [
+            "sdk/fidl/fuchsia.wlan.device.service/service.fidl",
+            "src/connectivity/wlan/FIDL.md",
+            "src/connectivity/wlan/BUILD.bazel",
+            "src/connectivity/wlan/wlancfg/src/main.rs",
+            "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm/mac.c",
+            "src/connectivity/wlan/tests/core/BUILD.gn",
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/"
+            "wlan/wlan_policy/wlan_policy.py",
+            "src/testing/end_to_end/mobly_base_tests/fuchsia_wlan_base_test/"
+            "__init__.py",
+            "src/testing/end_to_end/mobly_controller/legacy_access_point/"
+            "access_point.py",
+        ]
+        wlan_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, wlan_fuchsia_files, root, project="fuchsia"
+            )
+        }
+        self.assertEqual(
+            wlan_resolved.get(
+                "src/connectivity/wlan/.agents/skills/wlan-api-review/SKILL.md"
+            ),
+            [
+                "sdk/fidl/fuchsia.wlan.device.service/service.fidl",
+                "src/connectivity/wlan/FIDL.md",
+            ],
+        )
+        self.assertEqual(
+            wlan_resolved.get(
+                "src/connectivity/wlan/.agents/skills/"
+                "wlan-stack-review/SKILL.md"
+            ),
+            [
+                "src/connectivity/wlan/BUILD.bazel",
+                "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/"
+                "mvm/mac.c",
+                "src/connectivity/wlan/wlancfg/src/main.rs",
+            ],
+        )
+        self.assertEqual(
+            wlan_resolved.get(
+                "src/connectivity/wlan/.agents/skills/"
+                "wlan-e2e-code-review/SKILL.md"
+            ),
+            [
+                "src/connectivity/wlan/tests/core/BUILD.gn",
+                "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/"
+                "connectivity/wlan/wlan_policy/wlan_policy.py",
+                "src/testing/end_to_end/mobly_base_tests/"
+                "fuchsia_wlan_base_test/__init__.py",
+                "src/testing/end_to_end/mobly_controller/legacy_access_point/"
+                "access_point.py",
+            ],
+        )
+        vendor_wlan_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                ["tests/end_to_end/wlan/base_functional_test.py"],
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertEqual(
+            vendor_wlan_resolved.get(
+                "src/connectivity/wlan/.agents/skills/"
+                "wlan-e2e-code-review/SKILL.md"
+            ),
+            ["tests/end_to_end/wlan/base_functional_test.py"],
+        )
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [

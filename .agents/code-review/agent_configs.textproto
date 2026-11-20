@@ -323,6 +323,39 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-wlan-stack-review"
+  display_name: "Fuchsia WLAN Stack & In-Tree Driver Review"
+  description: "WLAN stack and driver code review guidelines."
+  tags: "code-review-agent"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-stack-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/.*\\.(rs|c|cc|h|cml|bazel|bzl|gn|gni)"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/wlan/tests/.*\\.(bazel|bzl|gn|gni|py)"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-e2e-review"
+  display_name: "Fuchsia WLAN E2E & Honeydew Review"
+  description: "WLAN end-to-end test and Honeydew affordance code review guidelines."
+  tags: "code-review-agent"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-e2e-code-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni)"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*\\.(py|gn|gni)"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*\\.(py|gn|gni)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/wlan/.*\\.(py|gn|gni)"
+  }
+}
+
+configs: {
   id: "fuchsia-devicetree-visitor"
   display_name: "Fuchsia Devicetree Visitor"
   description: "Devicetree visitor C++ implementation and guidelines."
