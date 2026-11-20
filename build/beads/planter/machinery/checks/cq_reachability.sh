@@ -6379,7 +6379,7 @@ for td in effective_target_dirs:
                     f"Add `wrap_host_rust_test(name = \"{lib_name}_host_test\", "
                     f"binary_name = \"{ut_name}\")` in '{bazel_rel}', expose "
                     f"`test_suite(name = \"host_tests\", tests = [\":"
-                    f"{lib_name}_host_test\"], target_compatible_with = HOST_OS_CONSTRAINTS)` "
+                    f"{lib_name}_host_test\"])` "
                     f"in '{bazel_rel}' wired into the aggregation `host_tests` `test_suite()`, "
                     f"and keep '\":{ut_name}($host_toolchain)\"' in `group(\"tests\")`."
                 )
@@ -6501,14 +6501,14 @@ for td in effective_target_dirs:
                     )
                     suite_hint = (
                         f"expose `test_suite(name = \"host_tests\", "
-                        f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS, "
+                        f"tests = [\":{ut_nm}\"], "
                         f"visibility = [\"//{anc_s[0]}:__pkg__\"])` as the first "
                         f"target in '{bazel_rel}' and add `\"//{td}:host_tests\"` to "
                         f"the aggregation `test_suite()` `//{anc_s[0]}:{anc_s[1]}` in '{anc_s[0]}/BUILD.bazel'"
                         if anc_s
                         else (
                             f"expose `test_suite(name = \"host_tests\", "
-                            f"tests = [\":{ut_nm}\"], target_compatible_with = HOST_OS_CONSTRAINTS)` "
+                            f"tests = [\":{ut_nm}\"])` "
                             f"as the first target in '{bazel_rel}' (omitting `visibility` until "
                             f"the aggregation package is known; do not guess an aggregation "
                             f"directory) and report the resulting unexported-test finding in "
@@ -7200,11 +7200,6 @@ for td in effective_target_dirs:
                 })
                 continue
         missing_anc_area = pref_area if anc_suite_info is None else None
-        compat_expr = (
-            '["@platforms//os:fuchsia"]'
-            if param == "target_tests"
-            else "HOST_OS_CONSTRAINTS"
-        )
         if twin and SENTINEL_RE.search(gn_src):
             # GN already builds this test (bazel2gn output): it is reached through GN as today.
             # Exporting it too would run the same test twice when GN runs it on host.
@@ -7266,10 +7261,6 @@ for td in effective_target_dirs:
             "tests = [" + ", ".join(f'":{n}"' for n in same_kind_tests) + "]"
         )
         pkg_suite_attrs = [f'name = "{pkg_suite_name}"', pkg_suite_tests_attr]
-        if kind == "host":
-            pkg_suite_attrs.append(
-                "target_compatible_with = HOST_OS_CONSTRAINTS"
-            )
         pkg_suite_decl_no_vis = ", ".join(pkg_suite_attrs)
 
         def _pkg_suite_decl(vis_pkgs):
@@ -7347,12 +7338,6 @@ for td in effective_target_dirs:
                 anc_pkg, anc_suite = missing_anc_area
                 anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
                 req_vis = ancestor_suite_visibility(anc_pkg)
-                compat_load_note = (
-                    ' (loading `HOST_OS_CONSTRAINTS` from '
-                    '`//build/bazel/platforms:constraints.bzl`)'
-                    if param == "host_tests"
-                    else ""
-                )
                 msg_text = (
                     f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is not exported "
                     f"through an aggregation `test_suite()` in '{anc_pkg}/BUILD.bazel' and "
@@ -7364,9 +7349,8 @@ for td in effective_target_dirs:
                     f"as the first target in '{bazel_rel}' (keeping `:{t_name}` "
                     f"package-private), create or update "
                     f"`test_suite(name = \"{anc_suite}\", "
-                    f"target_compatible_with = {compat_expr}, "
                     f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
-                    f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, and wire "
+                    f"'{anc_pkg}/BUILD.bazel', and wire "
                     f"`\"//{anc_pkg}:{anc_suite}\"` into "
                     f"`bazel_test_suite(\"{anc_gn_suite}\") {{ {param} = "
                     f"[ \"//{anc_pkg}:{anc_suite}\" ] }}` (and `\":{anc_gn_suite}\"` into "
@@ -7567,12 +7551,6 @@ for td in effective_target_dirs:
             anc_gn_suite = existing_wired_gn_suite_name(anc_pkg) or "bazel_tests"
             local_suite_name = next(e[1] for e in entries if e[0] == gn_rel)
             req_vis = ancestor_suite_visibility(anc_pkg)
-            compat_load_note = (
-                ' (loading `HOST_OS_CONSTRAINTS` from '
-                '`//build/bazel/platforms:constraints.bzl`)'
-                if param == "host_tests"
-                else ""
-            )
             msg_text = (
                 f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is exported "
                 f"via a per-package `bazel_test_suite` in '{gn_rel}' instead of "
@@ -7585,9 +7563,8 @@ for td in effective_target_dirs:
                 f"as the first target in '{bazel_rel}' (omitting `visibility` on "
                 f"`:{t_name}`), create or update "
                 f"`test_suite(name = \"{anc_suite}\", "
-                f"target_compatible_with = {compat_expr}, "
                 f"tests = [\"//{td}:{pkg_suite_name}\"])` in "
-                f"'{anc_pkg}/BUILD.bazel'{compat_load_note}, wire "
+                f"'{anc_pkg}/BUILD.bazel', wire "
                 f"`\"//{anc_pkg}:{anc_suite}\"` into "
                 f"`bazel_test_suite(\"{anc_gn_suite}\") {{ {param} = "
                 f"[ \"//{anc_pkg}:{anc_suite}\" ] }}` (and `\":{anc_gn_suite}\"` into "
@@ -7740,7 +7717,6 @@ for td in effective_target_dirs:
                             canon_pkg, "host_tests"
                         )
                         gn_param = "host_tests"
-                        compat_expr = "HOST_OS_CONSTRAINTS"
                     else:
                         canon_pkg, other_pkg = best_h, best_t
                         other_suite = next(
@@ -7751,7 +7727,6 @@ for td in effective_target_dirs:
                             canon_pkg, "target_tests"
                         )
                         gn_param = "target_tests"
-                        compat_expr = '["@platforms//os:fuchsia"]'
                     canon_bz = (
                         f"{canon_pkg}/BUILD.bazel" if canon_pkg else "BUILD.bazel"
                     )
@@ -7771,7 +7746,6 @@ for td in effective_target_dirs:
                         f"`\"//{td}:{moved_suite}\"` from `test_suite(name = \"{other_suite}\")` "
                         f"in '{other_bz}', create or update "
                         f"`test_suite(name = \"{canon_suite_default}\", "
-                        f"target_compatible_with = {compat_expr}, "
                         f"tests = [\"//{td}:{moved_suite}\"])` in '{canon_bz}', wire "
                         f"`\"{canon_label}:{canon_suite_default}\"` into "
                         f"`bazel_test_suite(\"{canon_gn_suite}\") {{ {gn_param} = "

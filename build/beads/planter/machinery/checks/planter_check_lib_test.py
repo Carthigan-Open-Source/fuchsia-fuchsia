@@ -1483,7 +1483,6 @@ rustc_library(
 
                 test_suite(
                     name = "host_tests",
-                    target_compatible_with = HOST_OS_CONSTRAINTS,
                     tests = [":iob_host_test"],
                     visibility = ["//sdk:__pkg__"],
                 )
@@ -1888,6 +1887,40 @@ rustc_library(
                 )
                 """,
             )
+            write(
+                "src/area/dual/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [],
+                )
+
+                host_rustc_test(
+                    name = "dual_host_test",
+                )
+
+                rustc_test(
+                    name = "dual_device_test",
+                )
+                """,
+            )
+            write(
+                "src/hostarea/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":hostarea_test"],
+                )
+
+                host_rustc_test(
+                    name = "hostarea_test",
+                )
+                """,
+            )
             subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
             subprocess.run(
                 ["git", "-C", tmpdir, "commit", "-q", "-m", "init"], check=True
@@ -2237,6 +2270,70 @@ rustc_library(
                 ],
                 [],
             )
+
+            # 9. In a package with both host and device tests, a suite that
+            # lists only host tests isn't treated as a host suite, so omitting
+            # the device test is still flagged.
+            write(
+                "src/area/dual/BUILD.bazel",
+                """
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test", "rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [":dual_host_test"],
+                )
+
+                host_rustc_test(
+                    name = "dual_host_test",
+                )
+
+                rustc_test(
+                    name = "dual_device_test",
+                )
+                """,
+            )
+            f9 = [
+                f
+                for f in run_layout_check("src/area/dual")
+                if f.get("category") == "implicit_test_suite"
+            ]
+            self.assertEqual(len(f9), 1)
+            self.assertIn('":dual_device_test"', f9[0]["message"])
+
+            # 10. A suite that only lists host tests counts as a host suite
+            # even without HOST_OS_CONSTRAINTS, so adding a Fuchsia-only
+            # target to it is flagged.
+            write(
+                "src/hostarea/BUILD.bazel",
+                """
+                load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+                load("//build/bazel/rules/rust:defs.bzl", "host_rustc_test")
+
+                test_suite(
+                    name = "tests",
+                    tests = [
+                        ":device_pkg",
+                        ":hostarea_test",
+                    ],
+                )
+
+                host_rustc_test(
+                    name = "hostarea_test",
+                )
+
+                fx_package(
+                    name = "device_pkg",
+                )
+                """,
+            )
+            f10 = [
+                f
+                for f in run_layout_check("src/hostarea")
+                if f.get("category") == "fuchsia_target_in_host_test_suite"
+            ]
+            self.assertEqual(len(f10), 1)
+            self.assertIn("`:device_pkg`", f10[0]["message"])
 
     def test_stacked_parent_commit_format_and_active_prereq_rebase_guard(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))

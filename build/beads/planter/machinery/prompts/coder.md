@@ -189,8 +189,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
     `libraries` -> `deps`, `test_data_deps` -> `test_data`, `extra_args` -> `test_args`,
     `main_callable`; omit default `main = "<name>.py"`, `main_callable = "unittest.main"`, and
     `target_compatible_with`, and do NOT add `# @bazel2gn:skip` since `bazel2gn` ignores
-    `host_py_test`), wired into `test_suite(name = "host_tests", target_compatible_with =
-    HOST_OS_CONSTRAINTS, tests = [...])` and the area aggregation `test_suite()` (e.g.
+    `host_py_test`), wired into `test_suite(name = "host_tests", tests = [...])` and the area aggregation `test_suite()` (e.g.
     `//scripts:host_tests`).
 - **FIDL & structured config**: Use `fidl_library` (exposes
   `:<lib>_rust{,_flex,_fdomain,_fdomain_flex,_next}` at the same labels as GN),
@@ -365,8 +364,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **Exporting to CQ**: In every `BUILD.bazel` that defines test targets, define a package
   `test_suite(name = "tests" | "host_tests", tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])`
   as the **first** target in `BUILD.bazel`, always listing explicit test targets in `tests = [...]`
-  (never omit `tests` or set `tests = []`; add `target_compatible_with = HOST_OS_CONSTRAINTS` on
-  `"host_tests"`; never annotate the `test_suite` with `# @bazel2gn:skip`, since `bazel2gn`
+  (never omit `tests` or set `tests = []`; never set `target_compatible_with` on a `test_suite()`,
+  only on its leaf tests; never annotate the `test_suite` with `# @bazel2gn:skip`, since `bazel2gn`
   ignores `test_suite()`). If modifying an existing `test_suite()` that had an empty (or omitted)
   `tests` attribute, add all existing test targets in the package to `tests = [...]` in addition to
   any targets being added (or in the case of removal, start from the existing test targets in the

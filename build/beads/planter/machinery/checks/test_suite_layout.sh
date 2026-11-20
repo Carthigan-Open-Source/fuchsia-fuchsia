@@ -399,6 +399,25 @@ def parse_bazel_file_info(src_text, rel_path=""):
                 info["host_tests"].add(ut_target)
     info["target_tests"] -= wrapped_local_targets
     info["host_tests"] -= wrapped_local_targets
+    # Suites no longer carry HOST_OS_CONSTRAINTS, so also treat a suite as a
+    # host suite when it only lists host tests. Skip this in packages that also
+    # define device tests, where a suite listing only host tests is more
+    # likely a device suite that's missing its device tests.
+    for s_name, (_, tests_val) in info["suites"].items():
+        if (
+            not info["suite_host"].get(s_name)
+            and tests_val
+            and not info["target_tests"]
+        ):
+            if all(
+                (lbl.startswith(":") and lbl[1:] in info["host_tests"])
+                or (":" not in lbl and "/" not in lbl and lbl in info["host_tests"])
+                or lbl.endswith(":host_tests")
+                for lbl in tests_val
+            ):
+                info["suite_host"][s_name] = True
+        if info["suite_host"].get(s_name) and s_name in info["group_refs"]:
+            info["host_group_refs"][s_name] = info["group_refs"][s_name]
     return info
 
 
@@ -1310,7 +1329,11 @@ def check_host_compatible_test_suite(bz_rel):
     for s_name, (lineno, members) in cur_suites.items():
         if not members:
             continue
-        is_host_suite = pkg_info["suite_host"].get(s_name, False)
+        # Also consult the base revision: adding a Fuchsia-only target makes
+        # the current suite no longer look like a host suite.
+        is_host_suite = pkg_info["suite_host"].get(
+            s_name, False
+        ) or base_bazel_info_of(pkg_dir)["suite_host"].get(s_name, False)
         host_caller = hb_targets.get((pkg_dir, s_name))
         if not is_host_suite and not host_caller:
             continue
@@ -1328,7 +1351,7 @@ def check_host_compatible_test_suite(bz_rel):
             host_reason = (
                 f"is built in the host configuration by `{host_caller}`"
                 if host_caller
-                else "is constrained to the host platform (`HOST_OS_CONSTRAINTS`)"
+                else "is a host `test_suite()`"
             )
             anc_info = find_covering_ancestor_suite(pkg_dir, "target_tests")
             if not anc_info and sp[0] != pkg_dir:
