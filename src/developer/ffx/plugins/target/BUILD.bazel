@@ -51,6 +51,10 @@ ffx_tool(
     srcs = ["src/main.rs"],
     binary_name = "ffx-target",
     edition = "2024",
+    visibility = [
+        "//src/connectivity/network/testing/conformance/emulator:__pkg__",
+        "//src/developer/ffx/tests/connection:__pkg__",
+    ],
     deps = [
         ":ffx_target_suite",
         "//src/lib/fuchsia-async",
