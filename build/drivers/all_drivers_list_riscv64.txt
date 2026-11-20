@@ -1,1 +1,0 @@
-//src/devices/board/drivers/virt:virt-driver

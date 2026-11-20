@@ -9,7 +9,7 @@ import("//build/board.gni")
 import("//build/compiled_action.gni")
 import("//build/config/build_api_module.gni")
 import("//build/config/compiler.gni")
-import("//build/drivers/check_included_drivers.gni")
+import("//build/drivers/assert_driver_components.gni")
 import("//build/images/args.gni")
 import("//build/info/info.gni")
 import("//build/prebuilt/cipd_prebuilt.gni")
@@ -1940,9 +1940,9 @@ build_api_module("rust_target_mapping") {
   deps = [ "//:default" ]
 }
 
-# Check that all of the drivers included in the image and packages.
-# are components and in the all-drivers-list
-check_included_drivers("drivers-check") {
+# Check that all of the drivers included in the image and packages are used
+# through driver components.
+assert_driver_components("drivers-check") {
   testonly = true
   deps = [
     "//build/images",

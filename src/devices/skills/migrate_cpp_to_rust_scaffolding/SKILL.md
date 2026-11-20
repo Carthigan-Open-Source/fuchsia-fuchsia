@@ -3,12 +3,12 @@ name: migrate-cpp-to-rust-scaffolding
 description: >
   Scaffold (do not implement) the conversion of a Fuchsia C++ driver to Rust
   by generating the coexisting -rust target, src/lib.rs boilerplate, the
-  meta/*-rust.cml manifest, BUILD.gn driver/test groups, and the
-  all_drivers_list.txt entry via scaffold_migration.py. Use when starting a
-  C++-to-Rust migration and wanting the initial setup, build wiring, and
-  optional C++/Rust hot-swap feature flag automated. Only scaffolds -- don't
-  use for the actual logic port or manual code conversion (use migrate-cpp-to-
-  rust-driver), or for drivers already migrated.
+  meta/*-rust.cml manifest, and BUILD.gn driver/test groups via
+  scaffold_migration.py. Use when starting a C++-to-Rust migration and wanting
+  the initial setup, build wiring, and optional C++/Rust hot-swap feature flag
+  automated. Only scaffolds -- don't use for the actual logic port or manual
+  code conversion (use migrate-cpp-to- rust-driver), or for drivers already
+  migrated.
 ---
 
 # Scaffolding for Converting a C++ Driver to Rust
@@ -26,8 +26,7 @@ Based on the migration goals:
 ## Automated Steps
 
 Use the provided script to automate the creation of the Rust target (derived
-from `tools/create` templates), boilerplate files, and adding the driver to
-[all_drivers_list.txt](/build/drivers/all_drivers_list.txt).
+from `tools/create` templates) and boilerplate files.
 
 ### Use the Scaffolding Script
 
@@ -63,9 +62,7 @@ The script performs the following actions:
     directory's tests.
 7.  Updates the parent directory's `drivers` group to include the child
     directory's `drivers` group.
-8.  Adds the driver component label to
-    [all_drivers_list.txt](/build/drivers/all_drivers_list.txt).
-9.  Runs `fx format-code` on all created or modified files in the driver
+8.  Runs `fx format-code` on all created or modified files in the driver
     directory.
 
 ## Post-Scaffolding Steps
@@ -123,10 +120,9 @@ if (use_my_driver_rust) {
 
 ### Step B: Keep Binary Target Names Static
 
-To satisfy `all_drivers_list.txt` validation, keep the `fuchsia_cc_driver` and
-`fuchsia_rust_driver` target names static (e.g., `my-driver` and
-`my-driver-rust-lib`), but use the parameterized `cpp_output_name` and
-`rust_output_name` to control the actual binary filename.
+Keep the `fuchsia_cc_driver` and `fuchsia_rust_driver` target names static
+(e.g., `my-driver` and `my-driver-rust-lib`), but use the parameterized
+`cpp_output_name` and `rust_output_name` to control the actual binary filename.
 
 ### Step C: Use 4 Manifests
 

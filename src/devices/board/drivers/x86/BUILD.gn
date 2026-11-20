@@ -121,7 +121,7 @@ if (current_cpu == "x64") {
   # Provide a placeholder for @gn_targets//src/devices/board/drivers/x86:package
   # so unconfigured Bazel queries (e.g. genquery on //build/images/guest) can
   # resolve all select() branches without pulling the x86 board driver into
-  # non-x64 builds and failing check_included_drivers.
+  # non-x64 builds.
   generated_file("package") {
     outputs = [ "$target_out_dir/package" ]
     contents = ""

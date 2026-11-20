@@ -34,8 +34,7 @@ scratch, use the **`migrate-cpp-to-rust-scaffolding`** skill to automate the
 initial setup.
 
 This sets up a coexisting Rust driver target (e.g., `my-driver-rust`),
-boilerplate source code, Component Manifest (`.cml`), and integration into
-`all_drivers_list.txt`.
+boilerplate source code, and Component Manifest (`.cml`).
 
 Refer to the `migrate-cpp-to-rust-scaffolding` skill for:
 

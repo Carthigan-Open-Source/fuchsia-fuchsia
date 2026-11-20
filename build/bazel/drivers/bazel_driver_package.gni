@@ -84,7 +84,7 @@ template("bazel_driver_package") {
     ]
 
     metadata = {
-      # Used by the check_included_drivers template.
+      # Used by the assert_driver_components template.
       fuchsia_driver_labels =
           [ get_label_info(":$target_name", "label_no_toolchain") ]
     }

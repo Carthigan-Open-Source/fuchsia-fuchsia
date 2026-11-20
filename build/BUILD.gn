@@ -168,7 +168,6 @@ if (is_host) {
       "dist/convert_manifest_to_fini.py",
       "dist/distribution-manifest-copy.py",
       "drivers/assert_driver_components.py",
-      "drivers/check_included_drivers.py",
       "drivers/create_driver_manifest.py",
       "fidl/gen_ir_root_out.py",
       "fidl/gen_response_file.py",
