@@ -503,6 +503,83 @@ configs: {
             ["tests/end_to_end/wlan/base_functional_test.py"],
         )
 
+        wlan_simplify_skill = (
+            "src/connectivity/wlan/.agents/skills/"
+            "wlan-code-simplification/SKILL.md"
+        )
+        wlan_simplify_files = [
+            "sdk/fidl/fuchsia.wlan.device.service/service.fidl",
+            "src/connectivity/wlan/BUILD.bazel",
+            "src/connectivity/wlan/.agents/skills/wlan-e2e-test-promotion/"
+            "scripts/promote_e2e_tests.py",
+            "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm/mac.c",
+            "src/connectivity/wlan/drivers/wlansoftmac/rust_driver/src/lib.rs",
+            "src/connectivity/wlan/lib/sme/src/lib.rs",
+            "src/connectivity/wlan/tests/core/BUILD.gn",
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/connectivity/wlan/wlancfg/meta/wlancfg.cml",
+            "src/connectivity/wlan/wlancfg/src/main.rs",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/"
+            "netstack/netstack.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/"
+            "wlan/wlan_policy/wlan_policy.py",
+            "src/testing/end_to_end/mobly_base_tests/fuchsia_wlan_base_test/"
+            "__init__.py",
+            "src/testing/end_to_end/mobly_controller/legacy_access_point/"
+            "access_point.py",
+            "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
+            "__init__.py",
+        ]
+        wlan_simplify_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, wlan_simplify_files, root, project="fuchsia"
+            )
+        }
+        self.assertEqual(
+            wlan_simplify_resolved.get(wlan_simplify_skill),
+            [
+                "src/connectivity/wlan/drivers/wlansoftmac/rust_driver/src/"
+                "lib.rs",
+                "src/connectivity/wlan/lib/sme/src/lib.rs",
+                "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+                "src/connectivity/wlan/wlancfg/src/main.rs",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/"
+                "connectivity/wlan/wlan_policy/wlan_policy.py",
+                "src/testing/end_to_end/mobly_base_tests/"
+                "fuchsia_wlan_base_test/__init__.py",
+                "src/testing/end_to_end/mobly_controller/legacy_access_point/"
+                "access_point.py",
+                "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
+                "__init__.py",
+            ],
+        )
+        self.assertFalse(
+            os.path.islink(os.path.join(root, wlan_simplify_skill)),
+            msg=f"CRACS skill path must not be a symlink: {wlan_simplify_skill}",
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(root, wlan_simplify_skill)),
+            msg=f"missing resolved skill: {wlan_simplify_skill}",
+        )
+        vendor_wlan_simplify_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                [
+                    "drivers/wlan/broadcom/bcmdhd/src/driver.cc",
+                    "tests/end_to_end/wlan/BUILD.gn",
+                    "tests/end_to_end/wlan/base_functional_test.py",
+                ],
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertEqual(
+            vendor_wlan_simplify_resolved.get(wlan_simplify_skill),
+            ["tests/end_to_end/wlan/base_functional_test.py"],
+        )
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [

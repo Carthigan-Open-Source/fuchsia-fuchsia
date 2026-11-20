@@ -356,6 +356,25 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-wlan-code-simplification"
+  display_name: "Fuchsia WLAN Code Simplification"
+  description: "WLAN Rust and Python simplification suggestions: WLAN crate, test helper, and affordance reuse, state shape, and focused tests."
+  tags: "code-review-agent"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-code-simplification"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/.*\\.rs"
+    path_regex: "src/connectivity/wlan/tests/.*\\.py"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*\\.py"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*\\.py"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/wlan/.*\\.py"
+  }
+}
+
+configs: {
   id: "fuchsia-devicetree-visitor"
   display_name: "Fuchsia Devicetree Visitor"
   description: "Devicetree visitor C++ implementation and guidelines."
