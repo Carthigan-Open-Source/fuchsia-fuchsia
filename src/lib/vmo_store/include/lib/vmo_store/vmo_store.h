@@ -69,7 +69,8 @@ class VmoStoreBase {
   // Returns the number of registered VMOs.
   size_t count() const { return impl_.count(); }
   // Returns `true` if the backing store is full.
-  // Stores that grow automatically will never report that they're full.
+  // Stores that grow automatically only report that they're full once every key is in use, which
+  // `Reserve` can't resolve.
   bool is_full() const { return impl_.is_full(); }
 
  protected:

@@ -9,6 +9,7 @@
 #include <lib/vmo_store/growable_slab.h>
 #include <lib/vmo_store/stored_vmo.h>
 
+#include <limits>
 #include <random>
 
 #include <fbl/alloc_checker.h>
@@ -42,8 +43,8 @@ class AbstractStorage {
   // Returns the number of registered `StoredVmo`s in this store.
   virtual size_t count() const = 0;
 
-  // Implement `is_full` for types that will not automatically grow so users can be notified that
-  // the container needs to grow.
+  // Implement `is_full` for types that can run out of space so users can be notified that the
+  // container needs to grow or, for types that grow automatically, that every key is in use.
   virtual bool is_full() const { return false; }
 };
 
@@ -152,6 +153,9 @@ class HashTableStorage : public AbstractStorage<_Key, _Meta> {
   }
 
   std::optional<Key> Push(Item&& vmo) override {
+    if (is_full()) {
+      return std::nullopt;
+    }
     Key key = static_cast<Key>(rnd_distro_(rnd_));
     auto search = table_.find(key);
     while (search != table_.end()) {
@@ -183,7 +187,8 @@ class HashTableStorage : public AbstractStorage<_Key, _Meta> {
 
   inline size_t count() const override { return table_.size(); }
 
-  inline bool is_full() const override { return false; }
+  // Full once every `Key` value is in use. Unlike `SlabStorage`, `Reserve` can't resolve this.
+  inline bool is_full() const override { return table_.size() > std::numeric_limits<Key>::max(); }
 
  private:
   // Note: std::uniform_int_distribution does not support byte-sized types.

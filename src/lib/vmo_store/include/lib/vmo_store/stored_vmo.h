@@ -10,6 +10,7 @@
 #include <lib/stdcompat/span.h>
 #include <lib/zx/vmo.h>
 
+#include <type_traits>
 #include <utility>
 
 #include <fbl/alloc_checker.h>
@@ -49,13 +50,14 @@ class VmoOwner {
 template <typename Meta>
 class StoredVmo {
  public:
-  template <typename = std::enable_if<std::is_void<Meta>::value>>
+  template <typename M = Meta, typename = std::enable_if_t<std::is_void_v<M>>>
   explicit StoredVmo(zx::vmo vmo) : vmo_(std::move(vmo)) {}
 
-  template <typename M = Meta, typename = std::enable_if<!std::is_void<Meta>::value>>
+  template <typename M = Meta,
+            typename = std::enable_if_t<!std::is_void_v<Meta> && std::is_convertible_v<M&&, Meta>>>
   StoredVmo(zx::vmo vmo, M meta) : vmo_(std::move(vmo)), meta_(std::move(meta)) {}
 
-  template <typename M = Meta, typename = std::enable_if<!std::is_void<Meta>::value>>
+  template <typename M = Meta, typename = std::enable_if_t<!std::is_void_v<M>>>
   M& meta() {
     return meta_.value;
   }
@@ -96,6 +98,7 @@ class StoredVmo {
     fbl::AllocChecker ac;
     pinned_region_index_.reset(new (&ac) uint64_t[pinned_.region_count()]);
     if (!ac.check()) {
+      pinned_.Unpin();
       return ZX_ERR_NO_MEMORY;
     }
     uint64_t offset = 0;
