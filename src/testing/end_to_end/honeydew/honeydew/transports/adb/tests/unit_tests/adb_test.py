@@ -533,7 +533,7 @@ class AdbTests(unittest.TestCase):
             )
             mock_cache.assert_called_once_with()
 
-        self.assertFalse(self.adb_obj.is_root)
+        self.assertFalse(self.adb_obj._is_root)
         self.assertFalse(self.adb_obj._rooted_by_context)
         self.assertEqual(self.adb_obj._root_ref_count, 0)
 
@@ -1753,7 +1753,7 @@ class AdbTests(unittest.TestCase):
             timeout=10.0,
         )
         mock_server.restart.assert_called_once()
-        self.assertTrue(self.adb_obj.is_root)
+        self.assertTrue(self.adb_obj._is_root)
         self.assertEqual(self.adb_obj._cached_adbd_pid, "8765")
         self.mock_usb.before_disconnect.assert_called_once_with()
         self.mock_usb.after_connect.assert_called_once_with()
@@ -1904,7 +1904,7 @@ class AdbTests(unittest.TestCase):
 
     @mock.patch(
         "time.time",
-        side_effect=[100.0, 102.0, 104.0, 110.0, 112.0, 115.0],
+        side_effect=[100.0, 102.0, 104.0, 105.0, 105.0, 110.0, 112.0, 115.0],
         autospec=True,
     )
     @mock.patch.object(adb.Adb, "_connect_tcp", autospec=True)
@@ -1917,6 +1917,10 @@ class AdbTests(unittest.TestCase):
     ) -> None:
         """Test root and unroot reconnect over TCP before wait-for-device."""
         self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        # Report adbd as root (UID 0) when root() verifies it.
+        mock_run.side_effect = lambda _, cmd, **kwargs: (
+            "0" if cmd[0] == "exec-out" else ""
+        )
 
         self.adb_obj.root(timeout=10.0)
         self.adb_obj.unroot(timeout=10.0)
@@ -1941,6 +1945,12 @@ class AdbTests(unittest.TestCase):
                     timeout=6.0 / adb._DEFAULT_RUN_ATTEMPTS,
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                     log_devices_on_failure=True,
+                ),
+                mock.call(
+                    self.adb_obj,
+                    ["exec-out", "id", "-u"],
+                    timeout=5.0,
+                    attempts=1,
                 ),
                 mock.call(
                     self.adb_obj,
@@ -1995,17 +2005,223 @@ class AdbTests(unittest.TestCase):
         mock_temp_dir.cleanup.assert_called_once()
         self.assertIsNone(self.adb_obj._temp_vendor_keys_dir)
 
-    def test_is_root_default(self) -> None:
-        """Test is_root returns False by default."""
-        self.assertFalse(self.adb_obj.is_root)
+    def test_cached_root_state_default(self) -> None:
+        """Test the cached root state is False by default."""
+        self.assertFalse(self.adb_obj._is_root)
 
-    @mock.patch("time.time", side_effect=[100.0, 103.0], autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_updates_cached_state(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Test verify_root queries adbd's UID via exec-out and updates _is_root."""
+        for output, expected in (("0\n", True), ("2000\n", False)):
+            with self.subTest(output=output):
+                mock_run.reset_mock()
+                mock_run.return_value = output
+                self.adb_obj._is_root = not expected
+
+                self.assertEqual(
+                    self.adb_obj.verify_root(timeout=5.0), expected
+                )
+
+                self.assertEqual(self.adb_obj._is_root, expected)
+                mock_run.assert_called_once_with(
+                    self.adb_obj,
+                    ["exec-out", "id", "-u"],
+                    timeout=5.0,
+                    attempts=1,
+                )
+
+        mock_run.reset_mock()
+        mock_run.return_value = "0\n"
+        self.assertTrue(self.adb_obj.verify_root(timeout=None))
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["exec-out", "id", "-u"],
+            timeout=None,
+            attempts=1,
+        )
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch(
+        "time.time",
+        side_effect=[100.0, 101.8, 102.0, 200.0, 201.8, 202.0],
+        autospec=True,
+    )
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_retries_once(
+        self, mock_run: mock.Mock, mock_time: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root retries once on command error or empty output, within remaining timeout."""
+        for first_failure in (adb_errors.AdbCommandError("closed"), ""):
+            with self.subTest(first_failure=first_failure):
+                mock_run.reset_mock()
+                mock_sleep.reset_mock()
+                mock_run.side_effect = [first_failure, "0"]
+
+                self.assertTrue(self.adb_obj.verify_root(timeout=5.0))
+
+                self.assertEqual(
+                    mock_run.call_args_list[1].kwargs["timeout"], 3.0
+                )
+                mock_sleep.assert_called_once_with(
+                    adb._ROOT_CHECK_RETRY_DELAY_SECS
+                )
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch("time.time", side_effect=[100.0, 105.0], autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_timeout_expired_before_retry_sleep(
+        self, mock_run: mock.Mock, mock_time: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root checks remaining budget before sleeping on retry."""
+        mock_run.side_effect = adb_errors.AdbCommandError("closed")
+
+        with self.assertRaises(adb_errors.AdbTimeoutError):
+            self.adb_obj.verify_root(timeout=5.0)
+
+        mock_run.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch("time.time", side_effect=[100.0, 104.9], autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_raises_original_error_without_budget_to_retry(
+        self, mock_run: mock.Mock, mock_time: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root re-raises the original error if the budget can't cover the retry delay."""
+        mock_run.side_effect = adb_errors.AdbCommandError("closed")
+
+        with self.assertRaisesRegex(adb_errors.AdbCommandError, "closed"):
+            self.adb_obj.verify_root(timeout=5.0)
+
+        mock_run.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_does_not_retry_unauthorized(
+        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root re-raises AdbUnauthorizedError without retrying."""
+        mock_run.side_effect = adb_errors.AdbUnauthorizedError("unauthorized")
+
+        with self.assertRaises(adb_errors.AdbUnauthorizedError):
+            self.adb_obj.verify_root(timeout=0.01)
+
+        mock_run.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_raises_after_retry(
+        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root raises if the retry also fails."""
+        mock_run.side_effect = adb_errors.AdbCommandError("offline")
+
+        with self.assertRaises(adb_errors.AdbCommandError):
+            self.adb_obj.verify_root()
+
+        self.assertEqual(mock_run.call_count, 2)
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb.Adb, "run", return_value="oops", autospec=True)
+    def test_verify_root_raises_on_unexpected_output(
+        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root retries once and raises AdbCommandError on non-integer output."""
+        with self.assertRaisesRegex(adb_errors.AdbCommandError, "oops"):
+            self.adb_obj.verify_root()
+
+        self.assertEqual(mock_run.call_count, 2)
+        mock_sleep.assert_called_once_with(adb._ROOT_CHECK_RETRY_DELAY_SECS)
+
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_is_rootable(self, mock_run: mock.Mock) -> None:
+        """Test is_rootable checks ro.debuggable via exec-out, parsing the last line."""
+        for value, expected in (
+            ("1\n", True),
+            ("0\n", False),
+            ("\n", False),
+            ("* daemon started successfully\n1\n", True),
+            ("* daemon started successfully\n0\n", False),
+        ):
+            with self.subTest(value=value):
+                mock_run.return_value = value
+                self.assertEqual(self.adb_obj.is_rootable(), expected)
+
+        mock_run.assert_called_with(
+            self.adb_obj,
+            ["exec-out", "getprop", "ro.debuggable"],
+            timeout=adb._ROOT_CHECK_TIMEOUT_SECS,
+            attempts=1,
+        )
+
+        self.adb_obj.is_rootable(timeout=2.0)
+        mock_run.assert_called_with(
+            self.adb_obj,
+            ["exec-out", "getprop", "ro.debuggable"],
+            timeout=2.0,
+            attempts=1,
+        )
+
+        self.adb_obj.is_rootable(timeout=None)
+        mock_run.assert_called_with(
+            self.adb_obj,
+            ["exec-out", "getprop", "ro.debuggable"],
+            timeout=None,
+            attempts=1,
+        )
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_does_not_retry_timeout(
+        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root fails fast on a timeout instead of retrying."""
+        mock_run.side_effect = adb_errors.AdbTimeoutError("timed out")
+
+        with self.assertRaises(adb_errors.AdbTimeoutError):
+            self.adb_obj.verify_root()
+
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["exec-out", "id", "-u"],
+            timeout=adb._ROOT_CHECK_TIMEOUT_SECS,
+            attempts=1,
+        )
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_verify_root_parses_last_line(
+        self, mock_run: mock.Mock, mock_sleep: mock.Mock
+    ) -> None:
+        """Test verify_root ignores adb messages before the UID, and empty output."""
+        mock_run.return_value = (
+            "* daemon not running; starting now at tcp:5037\n"
+            "* daemon started successfully\n"
+            "0\n"
+        )
+        self.assertTrue(self.adb_obj.verify_root())
+
+        mock_run.return_value = "  \n"
+        with self.assertRaises(adb_errors.AdbCommandError):
+            self.adb_obj.verify_root()
+
+    @mock.patch(
+        "time.time", side_effect=[100.0, 103.0, 104.0, 104.0], autospec=True
+    )
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_root(self, mock_run: mock.Mock, mock_time: mock.Mock) -> None:
-        """Test root runs root and wait-for-device commands, deducting elapsed timeout."""
+        """Test root runs root and wait-for-device, then verifies root with the remaining timeout."""
+        mock_run.side_effect = ["", "", "0\n"]
+
         self.adb_obj.root(timeout=10.0)
 
-        mock_run.assert_has_calls(
+        self.assertEqual(
+            mock_run.call_args_list,
             [
                 mock.call(
                     self.adb_obj,
@@ -2020,28 +2236,120 @@ class AdbTests(unittest.TestCase):
                     attempts=adb._DEFAULT_RUN_ATTEMPTS,
                     log_devices_on_failure=True,
                 ),
-            ]
+                mock.call(
+                    self.adb_obj,
+                    ["exec-out", "id", "-u"],
+                    timeout=6.0,
+                    attempts=1,
+                ),
+            ],
         )
-        self.assertTrue(self.adb_obj.is_root)
+        self.assertTrue(self.adb_obj._is_root)
         self.mock_usb.before_disconnect.assert_called_once_with()
         self.mock_usb.after_connect.assert_called_once_with()
 
     @mock.patch(
-        "time.time", side_effect=[100.0, 103.0, 200.0, 204.0], autospec=True
+        "time.time",
+        side_effect=[100.0, 103.0, 104.0, 104.0, 200.0, 204.0],
+        autospec=True,
     )
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_root_without_usb(
         self, mock_run: mock.Mock, mock_time: mock.Mock
     ) -> None:
         """Test root and unroot succeed when usb is None."""
+        mock_run.side_effect = ["", "", "0\n", "", ""]
         self.adb_obj._usb = None
         self.adb_obj.root(timeout=10.0)
-        self.assertTrue(self.adb_obj.is_root)
+        self.assertTrue(self.adb_obj._is_root)
 
         self.adb_obj.unroot(timeout=10.0)
-        self.assertFalse(self.adb_obj.is_root)
+        self.assertFalse(self.adb_obj._is_root)
         self.mock_usb.before_disconnect.assert_not_called()
         self.mock_usb.after_connect.assert_not_called()
+
+    @mock.patch.object(adb.Adb, "is_rootable", autospec=True)
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_root_raises_when_root_not_granted(
+        self, mock_run: mock.Mock, mock_is_rootable: mock.Mock
+    ) -> None:
+        """Test root raises if adbd is not root afterwards, reporting output and is_rootable()."""
+        for root_out, is_rootable, expected_regex in (
+            (
+                "adbd cannot run as root in production builds\n",
+                False,
+                r"did not make adbd run as root.*cannot run as root.*`ro\.debuggable` is not 1",
+            ),
+            (
+                "",
+                True,
+                "did not make adbd run as root.*although the build is debuggable",
+            ),
+            (
+                "",
+                adb_errors.AdbCommandError("offline"),
+                "did not make adbd run as root.*could not check",
+            ),
+        ):
+            with self.subTest(expected_regex=expected_regex):
+                mock_run.reset_mock()
+                mock_is_rootable.reset_mock()
+                self.mock_usb.reset_mock()
+                mock_run.side_effect = [root_out, "", "2000\n"]
+                # Returns the value, or raises it if it is an exception.
+                mock_is_rootable.side_effect = [is_rootable]
+
+                with self.assertRaisesRegex(
+                    adb_errors.AdbCommandError, expected_regex
+                ):
+                    self.adb_obj.root()
+
+                self.assertEqual(
+                    mock_run.call_args_list[-1],
+                    mock.call(
+                        self.adb_obj,
+                        ["exec-out", "id", "-u"],
+                        timeout=None,
+                        attempts=1,
+                    ),
+                )
+                mock_is_rootable.assert_called_once_with(
+                    self.adb_obj, timeout=adb._ROOT_CHECK_TIMEOUT_SECS
+                )
+                self.assertFalse(self.adb_obj._is_root)
+                self.mock_usb.before_disconnect.assert_called_once_with()
+                self.mock_usb.after_connect.assert_not_called()
+
+    @mock.patch.object(
+        adb.Adb, "is_rootable", return_value=False, autospec=True
+    )
+    @mock.patch.object(adb.Adb, "run", autospec=True)
+    def test_root_caps_is_rootable_timeout_to_remaining_budget(
+        self,
+        mock_run: mock.Mock,
+        mock_is_rootable: mock.Mock,
+    ) -> None:
+        """Test root passes the remaining timeout, capped at 10s, to is_rootable on failure."""
+        for timeout, last_time, expected_check_timeout in (
+            (4.0, 102.5, 1.5),
+            (30.0, 115.0, adb._ROOT_CHECK_TIMEOUT_SECS),
+        ):
+            with self.subTest(timeout=timeout):
+                mock_run.reset_mock()
+                mock_is_rootable.reset_mock()
+                mock_run.side_effect = ["", "", "2000\n"]
+
+                with mock.patch(
+                    "time.time",
+                    side_effect=[100.0, 101.0, 102.0, 102.0, last_time],
+                    autospec=True,
+                ):
+                    with self.assertRaises(adb_errors.AdbCommandError):
+                        self.adb_obj.root(timeout=timeout)
+
+                mock_is_rootable.assert_called_once_with(
+                    self.adb_obj, timeout=expected_check_timeout
+                )
 
     @mock.patch("time.time", side_effect=[100.0, 110.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -2058,7 +2366,7 @@ class AdbTests(unittest.TestCase):
             timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
-        self.assertFalse(self.adb_obj.is_root)
+        self.assertFalse(self.adb_obj._is_root)
         self.mock_usb.before_disconnect.assert_called_once_with()
         # The reconnect hook only runs on success, so it cannot mask the
         # original `adb root` failure.
@@ -2089,7 +2397,7 @@ class AdbTests(unittest.TestCase):
                 ),
             ]
         )
-        self.assertFalse(self.adb_obj.is_root)
+        self.assertFalse(self.adb_obj._is_root)
         self.mock_usb.before_disconnect.assert_called_once_with()
         self.mock_usb.after_connect.assert_called_once_with()
 
@@ -2110,23 +2418,32 @@ class AdbTests(unittest.TestCase):
             timeout=10.0 / adb._DEFAULT_RUN_ATTEMPTS,
             attempts=adb._DEFAULT_RUN_ATTEMPTS,
         )
-        self.assertTrue(self.adb_obj.is_root)
+        self.assertTrue(self.adb_obj._is_root)
         self.mock_usb.before_disconnect.assert_called_once_with()
         # The reconnect hook only runs on success, so it cannot mask the
         # original `adb unroot` failure.
         self.mock_usb.after_connect.assert_not_called()
 
+    @mock.patch("time.time", side_effect=[100.0, 102.0], autospec=True)
+    @mock.patch.object(
+        adb.Adb, "verify_root", return_value=False, autospec=True
+    )
     @mock.patch.object(adb.Adb, "unroot", autospec=True)
     @mock.patch.object(adb.Adb, "root", autospec=True)
     def test_use_adb_root_when_not_root(
-        self, mock_root: mock.Mock, mock_unroot: mock.Mock
+        self,
+        mock_root: mock.Mock,
+        mock_unroot: mock.Mock,
+        mock_verify_root: mock.Mock,
+        mock_time: mock.Mock,
     ) -> None:
-        """Test use_adb_root roots on enter and unroots on exit when not root initially."""
-        self.assertFalse(self.adb_obj.is_root)
+        """Test use_adb_root ignores stale _is_root, roots with remaining time, and unroots on exit."""
+        self.adb_obj._is_root = True
 
         with self.adb_obj.use_adb_root(timeout=5.0):
+            mock_verify_root.assert_called_once_with(self.adb_obj, timeout=5.0)
             mock_root.assert_called_once_with(
-                self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
+                self.adb_obj, timeout=3.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
             )
             mock_unroot.assert_not_called()
 
@@ -2134,28 +2451,86 @@ class AdbTests(unittest.TestCase):
             self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
         )
 
+    @mock.patch(
+        "time.time",
+        side_effect=[100.0, 101.0, 200.0, 300.0, 400.0],
+        autospec=True,
+    )
+    @mock.patch.object(adb.Adb, "verify_root", autospec=True)
+    @mock.patch.object(adb.Adb, "unroot", autospec=True)
+    @mock.patch.object(adb.Adb, "root", autospec=True)
+    def test_use_adb_root_falls_through_on_verify_command_error(
+        self,
+        mock_root: mock.Mock,
+        mock_unroot: mock.Mock,
+        mock_verify_root: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test use_adb_root falls through to root() only on AdbCommandError when attempts > 1."""
+        mock_verify_root.side_effect = adb_errors.AdbCommandError("closed")
+
+        with self.adb_obj.use_adb_root(timeout=5.0, attempts=2):
+            mock_root.assert_called_once_with(
+                self.adb_obj, timeout=4.0, attempts=2
+            )
+
+        mock_unroot.assert_called_once_with(
+            self.adb_obj, timeout=5.0, attempts=2
+        )
+
+        mock_root.reset_mock()
+        with self.assertRaises(adb_errors.AdbCommandError):
+            with self.adb_obj.use_adb_root(timeout=5.0, attempts=1):
+                pass
+        mock_root.assert_not_called()
+
+        mock_verify_root.side_effect = adb_errors.AdbUnauthorizedError(
+            "unauthorized"
+        )
+        with self.assertRaises(adb_errors.AdbUnauthorizedError):
+            with self.adb_obj.use_adb_root(timeout=5.0, attempts=2):
+                pass
+        mock_root.assert_not_called()
+
+        mock_verify_root.side_effect = adb_errors.AdbTimeoutError("timed out")
+        with self.assertRaises(adb_errors.AdbTimeoutError):
+            with self.adb_obj.use_adb_root(timeout=5.0, attempts=2):
+                pass
+        mock_root.assert_not_called()
+
+    @mock.patch.object(adb.Adb, "verify_root", return_value=True, autospec=True)
     @mock.patch.object(adb.Adb, "unroot", autospec=True)
     @mock.patch.object(adb.Adb, "root", autospec=True)
     def test_use_adb_root_when_already_root(
-        self, mock_root: mock.Mock, mock_unroot: mock.Mock
+        self,
+        mock_root: mock.Mock,
+        mock_unroot: mock.Mock,
+        mock_verify_root: mock.Mock,
     ) -> None:
-        """Test use_adb_root does not root or unroot when already root."""
-        self.adb_obj._is_root = True
-
+        """Test use_adb_root does not root or unroot when adbd is already root."""
         with self.adb_obj.use_adb_root(timeout=5.0):
+            mock_verify_root.assert_called_once_with(self.adb_obj, timeout=5.0)
             mock_root.assert_not_called()
             mock_unroot.assert_not_called()
 
         mock_root.assert_not_called()
         mock_unroot.assert_not_called()
 
+    @mock.patch("time.time", return_value=100.0, autospec=True)
+    @mock.patch.object(
+        adb.Adb, "verify_root", return_value=False, autospec=True
+    )
     @mock.patch.object(adb.Adb, "unroot", autospec=True)
     @mock.patch.object(adb.Adb, "root", autospec=True)
     def test_use_adb_root_async_context(
-        self, mock_root: mock.Mock, mock_unroot: mock.Mock
+        self,
+        mock_root: mock.Mock,
+        mock_unroot: mock.Mock,
+        mock_verify_root: mock.Mock,
+        mock_time: mock.Mock,
     ) -> None:
         """Test use_adb_root works as an async context manager."""
-        self.assertFalse(self.adb_obj.is_root)
+        self.assertFalse(self.adb_obj._is_root)
 
         async def run_async() -> None:
             async with self.adb_obj.use_adb_root(timeout=5.0):
@@ -2171,57 +2546,46 @@ class AdbTests(unittest.TestCase):
             self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
         )
 
+    @mock.patch("time.time", return_value=100.0, autospec=True)
+    @mock.patch.object(
+        adb.Adb, "verify_root", return_value=False, autospec=True
+    )
     @mock.patch.object(adb.Adb, "unroot", autospec=True)
     @mock.patch.object(adb.Adb, "root", autospec=True)
     def test_use_adb_root_concurrent_overlapping(
-        self, mock_root: mock.Mock, mock_unroot: mock.Mock
+        self,
+        mock_root: mock.Mock,
+        mock_unroot: mock.Mock,
+        mock_verify_root: mock.Mock,
+        mock_time: mock.Mock,
     ) -> None:
         """Test overlapping use_adb_root contexts only unroot when last task exits."""
-        self.assertFalse(self.adb_obj.is_root)
-
-        def side_effect_root(
-            inst: adb.Adb,
-            timeout: float | None = None,
-            attempts: int = adb._DEFAULT_RUN_ATTEMPTS,
-        ) -> None:
-            inst._is_root = True
-
-        def side_effect_unroot(
-            inst: adb.Adb,
-            timeout: float | None = None,
-            attempts: int = adb._DEFAULT_RUN_ATTEMPTS,
-        ) -> None:
-            inst._is_root = False
-
-        mock_root.side_effect = side_effect_root
-        mock_unroot.side_effect = side_effect_unroot
-
         ctx_a = self.adb_obj.use_adb_root(timeout=5.0)
         ctx_b = self.adb_obj.use_adb_root(timeout=5.0)
 
-        # Task A enters -> roots device (depth 1)
+        # Task A enters -> verifies once and roots device (depth 1)
         ctx_a.__enter__()
+        mock_verify_root.assert_called_once_with(self.adb_obj, timeout=5.0)
         mock_root.assert_called_once_with(
             self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
         )
         mock_unroot.assert_not_called()
 
-        # Task B enters while A is active -> does not re-root (depth 2)
+        # Task B enters while A is active -> does not re-verify or re-root (depth 2)
         ctx_b.__enter__()
+        mock_verify_root.assert_called_once()
         mock_root.assert_called_once()
         mock_unroot.assert_not_called()
 
         # Task A exits first -> must NOT unroot because Task B is still active (depth 1)
         ctx_a.__exit__(None, None, None)
         mock_unroot.assert_not_called()
-        self.assertTrue(self.adb_obj.is_root)
 
         # Task B exits -> unroots device as depth returns to 0
         ctx_b.__exit__(None, None, None)
         mock_unroot.assert_called_once_with(
             self.adb_obj, timeout=5.0, attempts=adb._DEFAULT_RUN_ATTEMPTS
         )
-        self.assertFalse(self.adb_obj.is_root)
 
     @mock.patch.object(adb.Adb, "su_unroot", autospec=True)
     @mock.patch.object(adb.Adb, "su_root", autospec=True)

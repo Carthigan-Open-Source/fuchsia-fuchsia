@@ -42,6 +42,12 @@ _DEFAULT_RUN_ATTEMPTS: int = 3
 
 _COLLECT_ADB_DEVICES_TIMEOUT_SECS: float = 10.0
 
+# Timeout and retry delay for querying adbd's UID in `Adb.verify_root()`. The
+# single retry absorbs a transient connection drop (matches Mobly's
+# `is_adb_root`).
+_ROOT_CHECK_TIMEOUT_SECS: float = 10.0
+_ROOT_CHECK_RETRY_DELAY_SECS: float = 0.2
+
 # Serializes `adb forward` and `adb reverse` calls across all Adb instances in
 # this process. The ADB server has known concurrency issues when it creates or
 # removes socket bindings from several threads at once (matches Mobly's
@@ -278,6 +284,18 @@ def is_tcp_serial(serial_number: str | None) -> bool:
     return ":" not in host
 
 
+def _parse_is_root_uid(device_name: str, output: str) -> bool:
+    # The output also contains stderr, e.g. adb daemon startup messages, so
+    # only parse the last line.
+    lines = output.strip().splitlines()
+    try:
+        return int(lines[-1] if lines else "") == 0
+    except ValueError as err:
+        raise adb_errors.AdbCommandError(
+            f"Unexpected `id -u` output on {device_name}: {output!r}"
+        ) from err
+
+
 class _AdbRootContextManager(
     contextlib.AbstractContextManager[None],
     contextlib.AbstractAsyncContextManager[None],
@@ -299,13 +317,34 @@ class _AdbRootContextManager(
     def __enter__(self) -> None:
         with self._adb._root_lock:
             if self._adb._root_ref_count == 0:
-                if not self._adb.is_root:
-                    self._adb.root(
-                        timeout=self._timeout, attempts=self._attempts
+                start_time: float = time.time()
+                # Query the device directly; `_is_root` is only a best-effort
+                # cache and can be stale if adbd restarted without root.
+                try:
+                    self._adb._rooted_by_context = not self._adb.verify_root(
+                        timeout=self._timeout
+                    )
+                except adb_errors.AdbUnauthorizedError:
+                    raise
+                except adb_errors.AdbCommandError as err:
+                    if self._attempts <= 1:
+                        raise
+                    _LOGGER.debug(
+                        "Failed to verify root state on %s in `use_adb_root`, "
+                        "falling through to `root()`: %s",
+                        self._adb._device_name,
+                        err,
                     )
                     self._adb._rooted_by_context = True
-                else:
-                    self._adb._rooted_by_context = False
+                if self._adb._rooted_by_context:
+                    self._adb.root(
+                        timeout=self._adb._get_remaining_timeout(
+                            start_time=start_time,
+                            timeout=self._timeout,
+                            operation="use_adb_root",
+                        ),
+                        attempts=self._attempts,
+                    )
             self._adb._root_ref_count += 1
 
     def __exit__(
@@ -1219,14 +1258,107 @@ class Adb(transport.Transport):
             raise
 
     @property
-    def is_root(self) -> bool:
-        """Whether the ADB daemon on the device is currently running as root."""
-        return self._is_root
-
-    @property
     def is_su_root(self) -> bool:
         """Whether su_root mode is currently enabled on the ADB transport."""
         return self._is_su_root
+
+    def is_rootable(
+        self, timeout: float | None = _ROOT_CHECK_TIMEOUT_SECS
+    ) -> bool:
+        """Checks whether adbd on the device can run as root.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the check. Defaults to
+                _ROOT_CHECK_TIMEOUT_SECS; pass None for no time limit.
+
+        Returns:
+            True if `ro.debuggable` is 1, False otherwise.
+
+        Raises:
+            AdbUnauthorizedError: If the device is unauthorized.
+            AdbCommandError: If the property cannot be read.
+            AdbTimeoutError: If reading the property times out.
+        """
+        # Use `exec-out` rather than `getprop` (`adb shell`): `su_root` mode
+        # rewrites `shell` commands to `shell su root ...`, which fails on
+        # non-debuggable builds where `su` is absent.
+        cmd = ["exec-out", "getprop", "ro.debuggable"]
+        output = self.run(cmd, timeout=timeout, attempts=1)
+        lines = output.strip().splitlines()
+        return (lines[-1].strip() if lines else "") == "1"
+
+    def verify_root(
+        self, timeout: float | None = _ROOT_CHECK_TIMEOUT_SECS
+    ) -> bool:
+        """Checks on the device whether adbd runs as root.
+
+        Queries adbd's UID with `id -u`, retrying once on a command error
+        without triggering full ADB server recovery (which could mutate root
+        state using the stale `_is_root` flag).
+
+        Args:
+            timeout: Maximum time in seconds for the check, including the retry.
+               Defaults to _ROOT_CHECK_TIMEOUT_SECS; pass None for no time
+               limit.
+
+        Returns:
+            True if adbd runs as root (UID 0), False otherwise.
+
+        Raises:
+            AdbUnauthorizedError: If the device is unauthorized.
+            AdbCommandError: If the query fails twice or returns a non-integer.
+            AdbTimeoutError: If the check times out.
+        """
+        # Use `exec-out` rather than `shell`: su_root mode rewrites `shell`
+        # commands to `shell su root ...`, which would report UID 0 even when
+        # adbd itself is not running as root.
+        cmd = ["exec-out", "id", "-u"]
+        start_time: float = time.time()
+        try:
+            self._is_root = _parse_is_root_uid(
+                self._device_name,
+                self.run(cmd, timeout=timeout, attempts=1),
+            )
+        except adb_errors.AdbUnauthorizedError:
+            raise
+        except adb_errors.AdbCommandError as err:
+            # Retry command or empty/truncated `exec-out` errors once directly
+            # (`attempts=1`); `run(attempts=2)` invokes `_recover_adb_server()`,
+            # which kills adbd and restores root from the potentially stale
+            # `_is_root` flag.
+            _LOGGER.debug(
+                "Querying adbd UID on %s failed, retrying once: %s",
+                self._device_name,
+                err,
+            )
+            remaining_timeout = self._get_remaining_timeout(
+                start_time=start_time,
+                timeout=timeout,
+                operation="verify_root",
+            )
+            if (
+                remaining_timeout is not None
+                and remaining_timeout <= _ROOT_CHECK_RETRY_DELAY_SECS
+            ):
+                # Not enough budget left to retry; keep the original error.
+                raise
+            time.sleep(_ROOT_CHECK_RETRY_DELAY_SECS)
+            self._is_root = _parse_is_root_uid(
+                self._device_name,
+                self.run(
+                    cmd,
+                    timeout=self._get_remaining_timeout(
+                        start_time=start_time,
+                        timeout=timeout,
+                        operation="verify_root",
+                    ),
+                    attempts=1,
+                ),
+            )
+        _LOGGER.debug(
+            "adbd on %s runs as root: %s", self._device_name, self._is_root
+        )
+        return self._is_root
 
     def root(
         self,
@@ -1242,7 +1374,8 @@ class Adb(transport.Transport):
 
         Raises:
             AdbTimeoutError: If the command times out.
-            AdbCommandError: If the command fails.
+            AdbCommandError: If the command fails, or adbd is not running as
+                root afterwards (e.g. on a production build).
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
         attempts = self._attempts if attempts is None else attempts
@@ -1253,11 +1386,11 @@ class Adb(transport.Transport):
         # USB affordance so FFX treats the drop as intentional.
         if self._usb is not None:
             self._usb.before_disconnect()
-        self.run(
+        root_output = self.run(
             ["root"],
             timeout=timeout / attempts if timeout is not None else None,
             attempts=attempts,
-        )
+        ).strip()
         remaining_timeout: float | None = self._get_remaining_timeout(
             start_time=start_time, timeout=timeout, operation="root"
         )
@@ -1279,7 +1412,34 @@ class Adb(transport.Transport):
             attempts=attempts,
             log_devices_on_failure=True,
         )
-        self._is_root = True
+        remaining_timeout = self._get_remaining_timeout(
+            start_time=start_time, timeout=timeout, operation="root"
+        )
+        # `adb root` can exit successfully without granting root (e.g. "adbd
+        # cannot run as root in production builds"), so check the device.
+        if not self.verify_root(timeout=remaining_timeout):
+            reason = "adbd is still not root although the build is debuggable"
+            try:
+                check_timeout = self._get_remaining_timeout(
+                    start_time=start_time,
+                    timeout=timeout,
+                    operation="root",
+                )
+                if (
+                    check_timeout is None
+                    or check_timeout > _ROOT_CHECK_TIMEOUT_SECS
+                ):
+                    check_timeout = _ROOT_CHECK_TIMEOUT_SECS
+                if not self.is_rootable(timeout=check_timeout):
+                    reason = (
+                        "`ro.debuggable` is not 1 (e.g. a production build)"
+                    )
+            except adb_errors.AdbError as err:
+                reason = f"could not check `ro.debuggable`: {err}"
+            raise adb_errors.AdbCommandError(
+                f"`adb root` did not make adbd run as root on "
+                f"{self._device_name} (output: {root_output!r}): {reason}"
+            )
         # `adb root` terminates the running adbd process and spawns a new adbd
         # process as root (UID 0) with a new PID; update the cached PID.
         self._cache_adbd_pid()
