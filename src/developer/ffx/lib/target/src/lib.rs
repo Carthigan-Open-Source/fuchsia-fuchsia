@@ -93,6 +93,9 @@ pub enum KnockCriticalError {
     Custom(String),
 }
 
+/// A failure to reach a target that may succeed if retried, for example because the target is
+/// rebooting. Callers that wait for a target, such as `ffx target wait`, retry on these errors
+/// and give up on any other error, so an error that should be retried belongs here.
 #[derive(Debug, Error)]
 pub enum KnockNonCriticalError {
     #[error("Target not found: {target}")]
@@ -101,6 +104,15 @@ pub enum KnockNonCriticalError {
     RcsKnockFailed { detail: String },
     #[error("Timeout: {detail}")]
     Timeout { detail: String },
+    #[error(
+        "Cannot reach '{query}' at {target_spec} (the target may be rebooting, in fastboot, or at a new address that is not registered yet)"
+    )]
+    RegisteredTargetUnreachable {
+        query: String,
+        target_spec: String,
+        #[source]
+        source: Box<KnockNonCriticalError>,
+    },
     #[error("Other non-critical error: {0}")]
     Custom(String),
 }

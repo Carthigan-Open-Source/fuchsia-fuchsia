@@ -1063,7 +1063,8 @@ impl Resolution {
         // next attempt.
         *conn_guard = ConnectionState::Failed;
 
-        let conn_res = self.connect_new(context).await;
+        let conn_res =
+            self.connect_new(context).await.map_err(|err| self.explain_unreachable(err, context));
         match &conn_res {
             Ok(conn) => {
                 self.from_cache.store(false, Ordering::Relaxed);
@@ -1078,6 +1079,30 @@ impl Resolution {
             }
         }
         conn_res
+    }
+
+    // Names the query and the address it was registered at when a strict-mode target can't be
+    // reached, since the transport's error shows neither and a stale registry entry is a likely
+    // cause.
+    fn explain_unreachable(
+        &self,
+        err: crate::FfxTargetCrateError,
+        context: &EnvironmentContext,
+    ) -> crate::FfxTargetCrateError {
+        match (err, &self.expected_query) {
+            (
+                crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(source)),
+                Some(query),
+            ) if context.is_strict() => crate::KnockError::NonCritical(
+                crate::KnockNonCriticalError::RegisteredTargetUnreachable {
+                    query: query.to_string(),
+                    target_spec: self.target_spec(),
+                    source: Box::new(source),
+                },
+            )
+            .into(),
+            (err, _) => err,
+        }
     }
 
     // Checks that the target reached by `conn` is the one that `query` asked for, so that an
@@ -2441,7 +2466,6 @@ mod test {
             assert_eq!(resolution.expected_query, want, "{query:?}");
         }
     }
-
     #[fuchsia::test]
     async fn test_match_target_infos_to_resolutions_narrows_unannotated_serial() {
         let (sa, _) = get_addr_and_spec();
@@ -2468,5 +2492,65 @@ mod test {
             resolutions[0].expected_query,
             Some(TargetInfoQuery::NodenameOrId("SER123".into()))
         );
+    }
+
+    fn unreachable_error() -> crate::FfxTargetCrateError {
+        crate::KnockError::NonCritical(crate::KnockNonCriticalError::RcsKnockFailed {
+            detail: "timeout".into(),
+        })
+        .into()
+    }
+
+    #[fuchsia::test]
+    async fn test_explain_unreachable_names_the_registered_query_in_strict_mode() {
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        let mut resolution = Resolution::mock(|| unreachable!());
+        resolution.expected_query = Some(TargetInfoQuery::try_from("id:SER123").unwrap());
+
+        let err = resolution.explain_unreachable(unreachable_error(), &strict_ctx);
+        // Callers that wait for a rebooting target retry on non-critical knock errors.
+        assert!(
+            matches!(
+                &err,
+                crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(
+                    crate::KnockNonCriticalError::RegisteredTargetUnreachable { query, .. }
+                )) if query == "id:SER123"
+            ),
+            "{err:?}"
+        );
+        let err = err.into_command_error();
+        assert!(err.to_string().contains("Cannot reach 'id:SER123' at mock_target"), "{err}");
+        assert!(err.downcast_non_fatal().is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn test_explain_unreachable_keeps_other_errors() {
+        let env = ffx_config::test_init().unwrap();
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        let mut symbolic = Resolution::mock(|| unreachable!());
+        symbolic.expected_query = Some(TargetInfoQuery::try_from("id:SER123").unwrap());
+        let direct = Resolution::mock(|| unreachable!());
+
+        for (resolution, err, context) in [
+            // Non-strict symbolic queries are not resolved from the registry.
+            (&symbolic, unreachable_error(), &env.context),
+            // Direct addresses were not looked up, so there is nothing to explain.
+            (&direct, unreachable_error(), &strict_ctx),
+            // Only failures to reach the target are explained.
+            (&symbolic, crate::error::TargetResolutionError::UsbDisabled.into(), &strict_ctx),
+        ] {
+            let err = resolution.explain_unreachable(err, context);
+            assert!(
+                !matches!(
+                    err,
+                    crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(
+                        crate::KnockNonCriticalError::RegisteredTargetUnreachable { .. }
+                    ))
+                ),
+                "{err:?}"
+            );
+        }
     }
 }
