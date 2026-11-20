@@ -51,9 +51,8 @@ struct VState {
 
 impl SignalStackFrame {
     pub fn new(
-        task: &Task,
         arch_width: ArchWidth,
-        registers: &mut RegisterState<RegisterStorageEnum>,
+        registers: &RegisterState<RegisterStorageEnum>,
         extended_pstate: &ArchExtendedPstateStorage,
         signal_state: &SignalState,
         siginfo: &SignalInfo,
@@ -84,10 +83,6 @@ impl SignalStackFrame {
             },
             ..Default::default()
         };
-
-        let vdso_sigreturn_offset = task.kernel().vdso.sigreturn_offset;
-        let sigreturn_addr = task.mm()?.vdso_base().ptr() as u64 + vdso_sigreturn_offset;
-        registers.ra = sigreturn_addr;
 
         let v_registers_addr = stack_pointer.ptr()
             + memoffset::offset_of!(SignalStackFrame, v_state)
@@ -134,6 +129,19 @@ impl SignalStackFrame {
     pub fn get_signal_mask(&self, _is_arch32: bool) -> SigSet {
         self.context.uc_sigmask.into()
     }
+}
+
+pub fn sigreturn_address(task: &Task, _arch_width: ArchWidth) -> Result<u64, Errno> {
+    let vdso_sigreturn_offset = task.kernel().vdso.sigreturn_offset;
+    Ok(task.mm()?.vdso_base().ptr() as u64 + vdso_sigreturn_offset)
+}
+
+pub fn set_sigreturn_register(
+    _arch_width: ArchWidth,
+    registers: &mut RegisterState<RegisterStorageEnum>,
+    sigreturn_addr: u64,
+) {
+    registers.ra = sigreturn_addr;
 }
 
 pub fn restore_registers(
@@ -238,7 +246,6 @@ fn extended_pstate_to_riscv_fpregs(
 mod tests {
     use super::*;
     use crate::testing::spawn_kernel_and_run;
-    use starnix_uapi::signals::SIGUSR1;
     use std::sync::Arc;
 
     #[::fuchsia::test]
@@ -255,29 +262,23 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_signal_stack_frame_populates_sigreturn_without_mm_lock() {
+    async fn test_sigreturn_address_without_mm_lock() {
         spawn_kernel_and_run(async |current_task| {
             let mm = Arc::clone(current_task.mm().expect("task has mm"));
             let vdso_base = UserAddress::from_ptr(0x1234_0000);
             mm.set_vdso_base(vdso_base);
 
-            // Hold `mm.state` exclusively to prove `SignalStackFrame::new` reads `vdso_base`
-            // without acquiring the mm lock.
+            // Hold `mm.state` exclusively to prove `sigreturn_address` reads `vdso_base` without
+            // acquiring the mm lock.
             let _state_write_guard = mm.state.write();
 
-            let signal_state = SignalState::default();
-            let siginfo = SignalInfo::kernel(SIGUSR1);
-            let _frame = SignalStackFrame::new(
-                &current_task.task,
+            let sigreturn_addr = sigreturn_address(&current_task.task, ArchWidth::Arch64)
+                .expect("sigreturn_address should succeed");
+            set_sigreturn_register(
                 ArchWidth::Arch64,
                 &mut current_task.thread_state.registers,
-                &current_task.thread_state.extended_pstate,
-                &signal_state,
-                &siginfo,
-                sigaction_t::default(),
-                UserAddress::default(),
-            )
-            .expect("SignalStackFrame::new should succeed");
+                sigreturn_addr,
+            );
 
             let expected = vdso_base.ptr() as u64 + current_task.kernel().vdso.sigreturn_offset;
             assert_eq!(current_task.thread_state.registers.ra, expected);
