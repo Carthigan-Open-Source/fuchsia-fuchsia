@@ -634,8 +634,7 @@ fn file_lacking_executable_memory(mapping: &Mapping) -> Option<(&FileHandle, &Ar
 }
 
 /// Whether the files of the mappings that `mprotect()` may need to make executable provide
-/// executable memory, which excludes files with a custom `mmap()`, like binder or io_uring files,
-/// whose memory is shared with Starnix or other processes.
+/// executable memory.
 ///
 /// Probing a file may make a synchronous FIDL call (e.g. for remote files), so it is done without
 /// holding the memory manager's lock (see `MemoryManager::protect()`).
@@ -669,14 +668,13 @@ impl ExecutableMemoryProbes {
     /// Probes `files`. Must not be called while holding the memory manager's lock.
     fn probe(&mut self, current_task: &CurrentTask, files: Vec<FileHandle>) {
         for file in files {
-            let provides_executable_memory = file.ops().can_map_executable()
-                && file
-                    .get_memory(
-                        current_task,
-                        /* length = */ None,
-                        ProtectionFlags::READ | ProtectionFlags::EXEC,
-                    )
-                    .is_ok();
+            let provides_executable_memory = file
+                .get_memory(
+                    current_task,
+                    /* length = */ None,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                )
+                .is_ok();
             self.0.push((file, provides_executable_memory));
         }
     }

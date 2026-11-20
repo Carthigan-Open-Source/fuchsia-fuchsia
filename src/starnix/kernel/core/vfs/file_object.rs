@@ -265,7 +265,7 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     ///
     /// Files whose `mmap()` maps memory that can't be executable, e.g. memory shared with Starnix,
     /// must return `false`, so that `PROT_EXEC` isn't implied when mapping them (e.g. by the
-    /// `READ_IMPLIES_EXEC` personality).
+    /// `READ_IMPLIES_EXEC` personality) and `me` isn't reported in `/proc/[pid]/smaps`.
     fn can_map_executable(&self) -> bool {
         true
     }
@@ -1840,7 +1840,7 @@ impl FileObject {
 
     pub fn max_access_for_memory_mapping(&self) -> Access {
         let mut access = Access::EXIST;
-        if self.can_exec() {
+        if self.can_exec() && self.ops().can_map_executable() {
             access |= Access::EXEC;
         }
         let flags = self.flags.load(Ordering::Relaxed);

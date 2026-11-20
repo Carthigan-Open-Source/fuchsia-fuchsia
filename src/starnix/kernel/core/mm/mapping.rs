@@ -199,9 +199,9 @@ impl Mapping {
     }
 
     /// Returns whether this mapping is allowed to be executable, as reported by `me` in
-    /// `/proc/[pid]/smaps`. For file mappings, this is false if the file is on a `noexec` mount
-    /// or is sealed against execution. Security checks (see `security::file_mprotect()`) may still
-    /// deny making the mapping executable.
+    /// `/proc/[pid]/smaps`. For file mappings, this is false if the file is on a `noexec` mount,
+    /// is sealed against execution, or cannot be mapped executable. Security checks (see
+    /// `security::file_mprotect()`) may still deny making the mapping executable.
     pub fn may_exec(&self) -> bool {
         self.max_access().contains(Access::EXEC)
     }

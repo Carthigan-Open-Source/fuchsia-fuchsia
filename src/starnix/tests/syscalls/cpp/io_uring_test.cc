@@ -142,6 +142,34 @@ TEST(IoUringTest, RegisterBuffersEmptyError) {
   EXPECT_EQ(errno, EINVAL);
 }
 
+TEST(IoUringTest, RingMappingOmitsMayExec) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(6, 16)) {
+    // Prior to Linux 6.16, anonymous-inode mappings such as `io_uring` rings reported `me` in
+    // `proc_pid_smaps(5)`. Starnix never maps ring memory executable and matches Linux 6.16+.
+    GTEST_SKIP() << "io_uring ring mappings report `me` prior to Linux 6.16.";
+  }
+  struct io_uring_params params = {};
+  fbl::unique_fd ring_fd(io_uring_setup(1, &params));
+  if (!ring_fd.is_valid() && (errno == EPERM || errno == ENOSYS)) {
+    GTEST_SKIP() << "io_uring_setup unavailable: " << strerror(errno);
+  }
+  ASSERT_TRUE(ring_fd.is_valid()) << "io_uring_setup failed: " << strerror(errno);
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto ring_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd.get(), IORING_OFF_SQ_RING));
+
+  std::string smaps;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+  auto mapping =
+      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(ring_map.mapping()), smaps);
+  ASSERT_NE(mapping, std::nullopt);
+  EXPECT_FALSE(mapping->ContainsFlag("me"));
+
+  EXPECT_THAT(mprotect(ring_map.mapping(), page_size, PROT_READ | PROT_EXEC),
+              SyscallFailsWithErrno(EACCES));
+}
+
 // With io_uring_disabled set to 1, only members of io_uring_group (or tasks with CAP_SYS_ADMIN)
 // can create io_uring instances. Membership is determined by the filesystem GID and the
 // supplementary groups, not by the effective GID.
