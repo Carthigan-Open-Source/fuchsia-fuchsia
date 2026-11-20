@@ -15,6 +15,7 @@ with different levels of traffic, suspend mode, scanning, and firmware power sav
 
 import asyncio
 import logging
+import struct
 from datetime import timedelta
 from typing import Any, List
 
@@ -43,7 +44,21 @@ from openwrt_access_point.lib.access_point_config_mapper import (
     AccessPointConfigMapper as ConfigMapper,
 )
 from wlan_test_utils import odpm_utils
-from wlanix_testing import SupplicantStaIfaceCallbackServer
+from wlanix_testing import (
+    NL80211_ATTR_IFINDEX,
+    NL80211_ATTR_SCAN_FREQUENCIES,
+    NL80211_ATTR_SCHED_SCAN_MATCH,
+    NL80211_CMD_NEW_SCAN_RESULTS,
+    NL80211_CMD_STOP_SCHED_SCAN,
+    NL80211_CMD_TRIGGER_SCAN,
+    Nl80211MulticastServer,
+    SupplicantStaIfaceCallbackServer,
+    build_nla,
+)
+from wlanix_testing.sched_scan_utils import (
+    build_match_set,
+    build_start_sched_scan_payload,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +75,7 @@ BUDGET_WLAN_TX_W = 50.0
 DURATION_ACTIVE_IDLE_SEC = 30
 DURATION_SUSPEND_SEC = 45
 DURATION_WLAN_TX_SEC = 30
+NUM_CONTINUOUS_SCANS = 5
 
 # Advanced timings
 # Time to wait for wlanix association to complete
@@ -133,7 +149,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     ) -> None:
         """Helper to extract mean power from ODPM results and assert against budget."""
         for r in metrics_results:
-            if getattr(r, "label", None) == "PowerAverage_wlan":
+            if getattr(r, "label", None) in ("Power", "PowerAverage_wlan"):
                 power_result = r
                 break
         else:
@@ -564,6 +580,152 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         )
 
         self._assert_power_budget(results, BUDGET_SUSPEND_W)
+
+    async def _run_continuous_scans(
+        self, num_scans: int = NUM_CONTINUOUS_SCANS
+    ) -> None:
+        iface_index = await self.iface.get_iface_index()
+        payload = [
+            NL80211_CMD_TRIGGER_SCAN,
+            0x01,
+            0x00,
+            0x00,
+            *list(
+                build_nla(NL80211_ATTR_IFINDEX, struct.pack("<I", iface_index))
+            ),
+        ]
+
+        client, server = self.dut.fuchsia_controller.channel_create()
+        async with Nl80211MulticastServer(client, server) as ctx:
+            scan_queue = ctx.message_queue
+            self.nl80211_proxy.get_multicast(
+                group="scan", multicast=ctx.callback_channel.take()
+            )
+
+            for i in range(num_scans):
+                _LOGGER.info(f"Triggering continuous scan {i+1}/{num_scans}")
+                (
+                    await self.nl80211_proxy.message(
+                        message=fidl_wlanix.Nl80211Message(
+                            message=fidl_wlanix.Message(payload=payload)
+                        )
+                    )
+                ).unwrap()
+
+                # Wait for scan results
+                try:
+                    while True:
+                        msg = await asyncio.wait_for(
+                            scan_queue.get(), timeout=15.0
+                        )
+                        if msg.message and msg.message.payload:
+                            if (
+                                msg.message.payload[0]
+                                == NL80211_CMD_NEW_SCAN_RESULTS
+                            ):
+                                break
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("Timeout waiting for scan results")
+                await asyncio.sleep(1.0)  # Small delay before next scan
+
+    async def test_passive_scan_power(self) -> None:
+        """Measure power impact of continuous passive scanning.
+
+        Currently, Wlanix treats all NL80211_CMD_TRIGGER_SCAN commands as
+        passive scans by default.
+        TODO(b/579560662): Explicitly pass NL80211_SCAN_FLAG_PASSIVE in the
+        payload, and create test_active_scan_power, once Wlanix supports
+        parsing scan flags.
+        """
+        self._set_display_power(power_on=False)
+
+        await odpm_utils.start_trace(self.dut.tracing)
+        _LOGGER.info(
+            "ODPM trace started, waiting for steady state power measurement..."
+        )
+
+        await self._run_continuous_scans(num_scans=NUM_CONTINUOUS_SCANS)
+
+        results = await odpm_utils.stop_trace_and_save_metrics(
+            tracing=self.dut.tracing,
+            test_case_path=self.current_test_info.output_path,
+            test_name=self.current_test_info.name,
+            rail=odpm_utils.ODPM_WLAN_RAIL,
+        )
+        self._assert_power_budget(results, BUDGET_ACTIVE_IDLE_W)
+
+    async def test_pno_scan_power(self) -> None:
+        """Measure power impact of Preferred Network Offload (Scheduled) scanning."""
+        self._set_display_power(power_on=False)
+
+        iface_index = await self.iface.get_iface_index()
+
+        # Simulate an optimized Android PNO scan targeting specific 2.4GHz channels (1, 6, 11)
+        frequencies = [2412, 2437, 2462]
+        nested_freqs_payload = b""
+        for i, freq in enumerate(frequencies):
+            nested_freqs_payload += build_nla(i, struct.pack("<I", freq))
+
+        freqs_attr = build_nla(
+            NL80211_ATTR_SCAN_FREQUENCIES, nested_freqs_payload
+        )
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set("dummy_pno_ssid")
+        )
+
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+            interval_ms=3000,
+            freqs_attr=freqs_attr,
+        )
+
+        # Start PNO scan
+        (
+            await self.nl80211_proxy.message(
+                message=fidl_wlanix.Nl80211Message(
+                    message=fidl_wlanix.Message(payload=payload)
+                )
+            )
+        ).unwrap()
+
+        await odpm_utils.start_trace(self.dut.tracing)
+        _LOGGER.info(
+            "ODPM trace started, waiting for steady state power measurement..."
+        )
+
+        try:
+            # Let it idle with PNO running
+            await asyncio.sleep(DURATION_ACTIVE_IDLE_SEC)
+
+            results = await odpm_utils.stop_trace_and_save_metrics(
+                tracing=self.dut.tracing,
+                test_case_path=self.current_test_info.output_path,
+                test_name=self.current_test_info.name,
+                rail=odpm_utils.ODPM_WLAN_RAIL,
+            )
+        finally:
+            # Stop PNO scan
+            stop_payload = [
+                NL80211_CMD_STOP_SCHED_SCAN,
+                0x01,
+                0x00,
+                0x00,
+                *list(
+                    build_nla(
+                        NL80211_ATTR_IFINDEX, struct.pack("<I", iface_index)
+                    )
+                ),
+            ]
+            (
+                await self.nl80211_proxy.message(
+                    message=fidl_wlanix.Nl80211Message(
+                        message=fidl_wlanix.Message(payload=stop_payload)
+                    )
+                )
+            ).unwrap()
+
+        self._assert_power_budget(results, BUDGET_ACTIVE_IDLE_W)
 
 
 if __name__ == "__main__":
