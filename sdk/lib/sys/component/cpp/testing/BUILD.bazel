@@ -2,9 +2,24 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+# GN's group("cpp") above the bazel2gn sentinel also pulls in
+# realm_builder_server_component transitively. In Bazel, `aspect_hints` enforces
+# the manifest shard and requires dependent `fx_package()` targets to list
+# `//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component`
+# in `components`.
+# @bazel2gn:skip
+fx_cc_library(
+    name = "cpp",
+    aspect_hints = ["//src/lib/fuchsia-component-test:includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":cpp_library"],
+)
 
 idk_cc_source_library(
     name = "cpp_library",
