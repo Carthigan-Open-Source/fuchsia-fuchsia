@@ -13,7 +13,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
     name = "network_service",
-    testonly = True,
     srcs = [
         "endpoint.cc",
         "endpoint_manager.cc",

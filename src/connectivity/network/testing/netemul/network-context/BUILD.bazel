@@ -26,7 +26,6 @@ test_suite(
 
 fx_cc_binary(
     name = "bin",
-    testonly = True,
     srcs = ["main.cc"],
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
@@ -42,14 +41,12 @@ fx_cc_binary(
 
 fx_packaged_binary(
     name = "bin_packaged",
-    testonly = True,
     binary = ":bin",
     binary_name = "network_context",
 )
 
 fx_component_manifest(
     name = "network-context_manifest",
-    testonly = True,
     component_name = "network-context",
     includes = ["//sdk/lib/syslog:client.shard"],
     manifest = "meta/network-context.cml",
@@ -57,7 +54,6 @@ fx_component_manifest(
 
 fx_component(
     name = "network-context",
-    testonly = True,
     compiled_manifest = ":network-context_manifest",
     deps = [":bin_packaged"],
 )
@@ -65,7 +61,6 @@ fx_component(
 fx_package(
     name = "package",
     package_name = "network-context",
-    testonly = True,
     components = [":network-context"],
     visibility = ["//src/connectivity/network/testing/netemul/service:__pkg__"],
 )

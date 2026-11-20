@@ -5,7 +5,6 @@
 import("//build/bazel/bazel_fuchsia_package.gni")
 
 bazel_fuchsia_package("package") {
-  testonly = true
   package_name = "netemul-sandbox"
   bazel_config = "fuchsia_platform"
 }

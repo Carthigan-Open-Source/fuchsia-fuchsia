@@ -27,7 +27,6 @@ test_suite(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = ["src/main.rs"],
     binary_name = "netemul_sandbox",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
@@ -53,7 +52,7 @@ rustc_binary(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
-        "//src/lib/fuchsia-component-test:lib",
+        "//src/lib/fuchsia-component-test:fuchsia-component-test-lib",
         "//src/lib/fuchsia-fs",
         "//src/lib/fuchsia-sync",
         "//src/storage/lib/vfs/rust:vfs",
@@ -87,14 +86,12 @@ rustc_test(
 
 fx_packaged_binary(
     name = "bin_packaged",
-    testonly = True,
     binary = ":bin",
     binary_name = "netemul_sandbox",
 )
 
 fx_component_manifest(
     name = "netemul-sandbox_manifest",
-    testonly = True,
     component_name = "netemul-sandbox",
     includes = ["//src/connectivity/network/testing/netemul/service/meta:common.shard"],
     manifest = "//src/connectivity/network/testing/netemul/service/meta:netemul-sandbox.cml",
@@ -102,7 +99,6 @@ fx_component_manifest(
 
 fx_component(
     name = "netemul-sandbox",
-    testonly = True,
     compiled_manifest = ":netemul-sandbox_manifest",
     deps = [":bin_packaged"],
 )
@@ -110,7 +106,6 @@ fx_component(
 fx_package(
     name = "package",
     package_name = "netemul-sandbox",
-    testonly = True,
     components = [
         ":netemul-sandbox",
         "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",

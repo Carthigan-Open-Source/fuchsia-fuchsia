@@ -8,7 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fidl_library(
     name = "network",
-    testonly = True,
     srcs = ["network.fidl"],
     enable_hlcpp = True,
     library_name = "fuchsia.netemul.network",

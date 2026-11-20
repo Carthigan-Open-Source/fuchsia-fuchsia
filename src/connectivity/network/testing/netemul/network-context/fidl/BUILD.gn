@@ -28,7 +28,6 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("network") {
-  testonly = true
   sources = [ "network.fidl" ]
   enable_hlcpp = true
   name = "fuchsia.netemul.network"

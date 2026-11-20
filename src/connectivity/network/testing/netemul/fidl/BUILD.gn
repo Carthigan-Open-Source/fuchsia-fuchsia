@@ -28,7 +28,6 @@
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.netemul") {
-  testonly = true
   sources = [
     "configurable_netstack.fidl",
     "netemul.fidl",
