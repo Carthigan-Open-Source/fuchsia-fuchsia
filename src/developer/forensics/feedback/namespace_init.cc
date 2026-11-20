@@ -51,6 +51,21 @@ void MoveFile(const std::string& from, const std::string& to) {
   }
 }
 
+void MoveFileWithFallback(const std::string& from, const std::string& legacy_from,
+                          const std::string& to) {
+  if (files::IsFile(from)) {
+    MoveFile(from, to);
+
+    // Delete any stale legacy file so it is not orphaned.
+    if (!files::DeletePath(legacy_from, /*recursive=*/false)) {
+      FX_LOGS(ERROR) << "Failed to delete " << legacy_from;
+    }
+    return;
+  }
+
+  MoveFile(/*from=*/legacy_from, to);
+}
+
 bool TestAndSetNotAFdr(const std::string& not_a_fdr_file) {
   if (files::IsFile(not_a_fdr_file)) {
     return true;

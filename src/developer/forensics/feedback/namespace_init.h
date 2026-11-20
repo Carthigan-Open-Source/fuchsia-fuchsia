@@ -24,6 +24,11 @@ bool TestAndSetNotAFdr(const std::string& not_a_fdr_file = kNotAFdrFile);
 // Moves the file to |to| from |from|.
 void MoveFile(const std::string& from, const std::string& to);
 
+// Moves the file at |from| to |to|, falling back to moving |legacy_from| if |from| does not exist.
+// Deletes |legacy_from| if |from| exists.
+void MoveFileWithFallback(const std::string& from, const std::string& legacy_from,
+                          const std::string& to);
+
 // Feedback data
 //
 // Decompress and concatenate the logs from the previous boot in |dir| and store them at

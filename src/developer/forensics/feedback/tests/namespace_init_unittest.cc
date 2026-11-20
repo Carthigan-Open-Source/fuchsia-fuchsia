@@ -107,6 +107,104 @@ TEST_F(NamespaceInitTest, MoveFile) {
   EXPECT_EQ(ReadFile(to), "reboot_reason");
 }
 
+TEST_F(NamespaceInitTest, MoveFileWithFallbackOnlyCurrentExists) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = MakeFilepath(RootdDir(), "to.txt");
+
+  WriteFile(from, "current_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  EXPECT_FALSE(files::IsFile(from));
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  ASSERT_TRUE(files::IsFile(to));
+  EXPECT_EQ(ReadFile(to), "current_content");
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackOnlyLegacyExists) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = MakeFilepath(RootdDir(), "to.txt");
+
+  WriteFile(legacy_from, "legacy_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  EXPECT_FALSE(files::IsFile(from));
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  ASSERT_TRUE(files::IsFile(to));
+  EXPECT_EQ(ReadFile(to), "legacy_content");
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackBothExistPrefersCurrentAndDeletesLegacy) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = MakeFilepath(RootdDir(), "to.txt");
+
+  WriteFile(from, "current_content");
+  WriteFile(legacy_from, "legacy_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  EXPECT_FALSE(files::IsFile(from));
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  ASSERT_TRUE(files::IsFile(to));
+  EXPECT_EQ(ReadFile(to), "current_content");
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackNeitherExists) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = MakeFilepath(RootdDir(), "to.txt");
+
+  MoveFileWithFallback(from, legacy_from, to);
+
+  EXPECT_FALSE(files::IsFile(from));
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  EXPECT_FALSE(files::IsFile(to));
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackWriteFailsOnlyCurrentExists) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = "/bad_path/to.txt";
+
+  WriteFile(from, "current_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  ASSERT_TRUE(files::IsFile(from));
+  EXPECT_EQ(ReadFile(from), "current_content");
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  EXPECT_FALSE(files::IsFile(to));
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackWriteFailsOnlyLegacyExists) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = "/bad_path/to.txt";
+
+  WriteFile(legacy_from, "legacy_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  EXPECT_FALSE(files::IsFile(from));
+  ASSERT_TRUE(files::IsFile(legacy_from));
+  EXPECT_EQ(ReadFile(legacy_from), "legacy_content");
+  EXPECT_FALSE(files::IsFile(to));
+}
+
+TEST_F(NamespaceInitTest, MoveFileWithFallbackWriteFailsBothExist) {
+  const std::string from = MakeFilepath(RootdDir(), "from.txt");
+  const std::string legacy_from = MakeFilepath(RootdDir(), "legacy_from.txt");
+  const std::string to = "/bad_path/to.txt";
+
+  WriteFile(from, "current_content");
+  WriteFile(legacy_from, "legacy_content");
+  MoveFileWithFallback(from, legacy_from, to);
+
+  ASSERT_TRUE(files::IsFile(from));
+  EXPECT_EQ(ReadFile(from), "current_content");
+  EXPECT_FALSE(files::IsFile(legacy_from));
+  EXPECT_FALSE(files::IsFile(to));
+}
+
 TEST_F(NamespaceInitTest, MoveAndRecordBootId) {
   const std::string to = MakeFilepath(RootdDir(), "to.txt");
   const std::string from = MakeFilepath(RootdDir(), "from.txt");

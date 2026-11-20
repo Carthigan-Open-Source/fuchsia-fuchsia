@@ -87,8 +87,9 @@ TEST_F(UtcTimeProviderTest, Check_ReadsPreviousBootUtcBootDifference) {
   ASSERT_TRUE(previous_utc_boot_difference.has_value());
   EXPECT_EQ(previous_utc_boot_difference.value().get(), 1234);
 
-  ASSERT_TRUE(files::DeletePath("/cache/curren_utc_monotonic_difference.txt", /*recursive=*/true));
-  ASSERT_TRUE(files::DeletePath("/tmp/curren_utc_monotonic_difference.txt", /*recursive=*/true));
+  ASSERT_TRUE(files::DeletePath(feedback_data::kCurrentUtcBootDifferencePath, /*recursive=*/false));
+  ASSERT_TRUE(
+      files::DeletePath(feedback_data::kPreviousUtcBootDifferencePath, /*recursive=*/false));
 }
 
 TEST_F(UtcTimeProviderTest, Check_WritesPreviousBootUtcBootDifference) {
@@ -107,8 +108,9 @@ TEST_F(UtcTimeProviderTest, Check_WritesPreviousBootUtcBootDifference) {
 
   EXPECT_EQ(content, std::to_string(utc_boot_difference.value().get()));
 
-  ASSERT_TRUE(files::DeletePath("/cache/curren_utc_monotonic_difference.txt", /*recursive=*/true));
-  ASSERT_TRUE(files::DeletePath("/tmp/curren_utc_monotonic_difference.txt", /*recursive=*/true));
+  ASSERT_TRUE(files::DeletePath(feedback_data::kCurrentUtcBootDifferencePath, /*recursive=*/false));
+  ASSERT_TRUE(
+      files::DeletePath(feedback_data::kPreviousUtcBootDifferencePath, /*recursive=*/false));
 }
 
 TEST_F(UtcTimeProviderTest, Check_NotReadyOnClockStarted) {

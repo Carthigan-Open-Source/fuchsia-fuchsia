@@ -95,8 +95,9 @@ int main() {
     MoveFile(/*from=*/kLegacyCurrentGracefulRebootReasonFile,
              /*to=*/kLegacyPreviousGracefulRebootReasonFile);
     MoveFile(/*from=*/kCurrentGracefulShutdownInfoFile, /*to=*/kPreviousGracefulShutdownInfoFile);
-    MoveFile(/*from=*/feedback_data::kCurrentUtcBootDifferencePath,
-             /*to=*/feedback_data::kPreviousUtcBootDifferencePath);
+    MoveFileWithFallback(/*from=*/feedback_data::kCurrentUtcBootDifferencePath,
+                         /*legacy_from=*/feedback_data::kLegacyCurrentUtcBootDifferencePath,
+                         /*to=*/feedback_data::kPreviousUtcBootDifferencePath);
     files::DeletePath(kLegacyBuildVersionPath, /*recursive=*/false);
     files::DeletePath(kLegacyDiskBackedLogsMetadataPath, /*recursive=*/false);
     files::DeletePath(kLegacySystemTimePath, /*recursive=*/false);
