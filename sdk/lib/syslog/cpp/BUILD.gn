@@ -133,6 +133,7 @@ if (is_fuchsia) {
       "//sdk/lib/fdio",
     ]
     public_deps = [ "//src/zircon/lib/zircon" ]
+    bazel_target = ":backend_fuchsia_globals_gn_outputs"
   }
 }
 
