@@ -302,7 +302,7 @@
              internal="true"/>
     <!--   Broadcom bluetooth firmware -->
     <package name="fuchsia_internal/firmware/bluetooth/broadcom"
-             version="version:022"
+             version="version:023"
              path="prebuilt/connectivity/bluetooth/firmware/broadcom"
              platforms="linux-amd64,linux-arm64"
              internal="true"/>
