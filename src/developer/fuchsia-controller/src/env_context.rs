@@ -11,8 +11,8 @@ use errors::ffx_error;
 use fdomain_client::HandleBased;
 use fdomain_client::fidl::Proxy;
 use fdomain_fuchsia_device::ControllerMarker;
-use ffx_config::EnvironmentContext;
 use ffx_config::environment::ExecutableKind;
+use ffx_config::{ConfigError, ConfigLevel, EnvironmentContext};
 use ffx_target::connection::Connection;
 use rcs;
 use serde_json::{Map, Value};
@@ -122,15 +122,69 @@ async fn new_device_connection(
     resolution.get_connection(ctx).await.map_err(anyhow::Error::from)
 }
 
-// Checks that a strict context has the settings that strict mode can't default, so that a
-// missing one is reported when the context is created rather than at the first connection.
-fn check_strict_config(context: &EnvironmentContext) -> Result<()> {
-    if let Err(e) = context.get_shared_data_path() {
-        anyhow::bail!("A strict context requires `shared_data` in its config: {e}");
+// Validates runtime configuration for a strict context so invalid or missing
+// settings fail at context creation rather than on first connection.
+fn check_strict_config(context: &EnvironmentContext, target_spec: &TargetInfoQuery) -> Result<()> {
+    // Reject empty or malformed runtime path settings even when the target does
+    // not need the registry (an empty `shared_data` would expand `$SHARED_DATA`
+    // to the filesystem root).
+    for key in ["shared_data", ffx_config::keys::REGISTERED_TARGETS_CONFIG] {
+        match context.query(key).level(Some(ConfigLevel::Runtime)).build().get::<PathBuf>(context) {
+            Ok(path) if path.as_os_str().is_empty() => {
+                anyhow::bail!("A strict context requires a non-empty `{key}` path");
+            }
+            Ok(_) | Err(ConfigError::KeyNotFound | ConfigError::NoValueSet(_)) => {}
+            Err(e) => {
+                anyhow::bail!("Invalid `{key}` in strict context config: {e}");
+            }
+        }
     }
-    let keys: Vec<PathBuf> = context.get(ffx_config::keys::SSH_PRIVATE_KEY).unwrap_or_default();
-    if !keys.iter().any(|key| !key.as_os_str().is_empty()) {
-        anyhow::bail!("A strict context requires `ssh.priv` in its config");
+
+    // Symbolic target queries (nodenames and `id:<serial>`) resolve from the
+    // target registry (`target.registered_targets`, defaulting to
+    // `$SHARED_DATA/targets.json`). Explicit transport addresses and local
+    // contexts (`TargetInfoQuery::First`) do not consult the registry.
+    let needs_registry =
+        !matches!(target_spec, TargetInfoQuery::First) && target_spec.get_target_addr().is_none();
+    if needs_registry {
+        ffx_target::targets_file_path(context).map_err(|e| {
+            anyhow::anyhow!(
+                "A strict context with a symbolic target requires `shared_data` or \
+                 `target.registered_targets` in its config: {e}"
+            )
+        })?;
+    }
+
+    // Validate `ssh.priv` if present in runtime config. Non-SSH transports,
+    // symbolic targets (which may resolve to a non-SSH transport), and local
+    // contexts do not require `ssh.priv` at creation time.
+    let has_ssh_keys = match context
+        .query(ffx_config::keys::SSH_PRIVATE_KEY)
+        .level(Some(ConfigLevel::Runtime))
+        .build()
+        .get::<Vec<PathBuf>>(context)
+    {
+        Ok(keys) => {
+            if keys.iter().any(|key| key.as_os_str().is_empty()) {
+                anyhow::bail!("A strict context cannot have an empty path in `ssh.priv`");
+            }
+            !keys.is_empty()
+        }
+        Err(ConfigError::KeyNotFound | ConfigError::NoValueSet(_)) => false,
+        Err(e) => {
+            anyhow::bail!("Invalid `ssh.priv` in strict context config: {e}");
+        }
+    };
+
+    // An explicit IP address (`TargetInfoQuery::Addr`) always connects via SSH.
+    // Strict mode cannot expand the default `ssh.priv` macros (`$FUCHSIA_SSH_KEY`,
+    // `$HOME/.ssh/fuchsia_ed25519`), and `ffx_ssh` requires at least one key
+    // path even when `ssh.auth-sock` is set, so require a non-empty `ssh.priv`
+    // at runtime.
+    if matches!(target_spec, TargetInfoQuery::Addr(_)) && !has_ssh_keys {
+        anyhow::bail!(
+            "A strict context with an address target requires a non-empty `ssh.priv` in its config"
+        );
     }
     Ok(())
 }
@@ -194,14 +248,14 @@ impl EnvContext {
                 .map_err(fxe)?
             }
         };
+        let target_spec: TargetInfoQuery =
+            TargetInfoQuery::try_from(ffx_target::get_target_specifier(&context)?)?;
         if is_strict {
-            check_strict_config(&context)?;
+            check_strict_config(&context, &target_spec)?;
         }
         logging::init_logging(&context);
         logging::LOG_SINK.add_log_output(&context)?;
         log::info!("Logging setup for EnvContext instance: {}", logging::log_id(&context));
-        let target_spec: TargetInfoQuery =
-            TargetInfoQuery::try_from(ffx_target::get_target_specifier(&context)?)?;
 
         let device_connection = if matches!(target_spec, TargetInfoQuery::First) {
             log::info!("No target specified. Creating local/testing FDomain.");
@@ -557,20 +611,117 @@ mod tests {
 
         assert!(env_ctx.context.is_strict());
         assert_eq!(env_ctx.target_spec, TargetInfoQuery::Id("SERIAL-A".to_string()));
+        assert!(!shared_data.path().join("cache").exists());
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_strict_context_accepts_valid_configs() {
+        let shared_data = tempfile::tempdir().unwrap();
+        let shared_data_str = shared_data.path().to_str().unwrap();
+        let targets_file = shared_data.path().join("targets.json");
+        let targets_file_str = targets_file.to_str().unwrap();
+
+        for config in [
+            // Direct `target.registered_targets` without `shared_data`.
+            json!({
+                "target.registered_targets": targets_file_str,
+                "target.default": "fuchsia-emulator",
+            }),
+            // Empty `ssh.priv` list (used by Honeydew when no local SSH keys exist).
+            json!({
+                "shared_data": shared_data_str,
+                "ssh.priv": [],
+                "target.default": "fuchsia-emulator",
+            }),
+            // Scalar string `ssh.priv`.
+            json!({
+                "shared_data": shared_data_str,
+                "ssh.priv": "/keys/fuchsia_ed25519",
+                "target.default": "id:SERIAL-A",
+            }),
+            // Explicit IP address target requires a non-empty `ssh.priv`, but
+            // does not require `shared_data`.
+            json!({
+                "target.default": "127.0.0.1:8022",
+                "ssh.priv": ["/keys/fuchsia_ed25519"],
+            }),
+            // Explicit non-SSH transport address needs neither `shared_data` nor `ssh.priv`.
+            json!({"target.default": "usb:cid:42"}),
+            // Local/testing context with no target.
+            json!({}),
+        ] {
+            let env_ctx = EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict)
+                .unwrap_or_else(|e| panic!("expected strict config {config} to succeed: {e}"));
+            assert!(env_ctx.context.is_strict());
+        }
     }
 
     #[test]
-    fn test_strict_context_requires_settings() {
+    fn test_strict_context_rejects_invalid_settings() {
         let shared_data = tempfile::tempdir().unwrap();
-        let shared_data = shared_data.path().to_str().unwrap();
-        for (config, missing) in [
-            (json!({"ssh.priv": ["/keys/fuchsia_ed25519"]}), "shared_data"),
-            (json!({"shared_data": shared_data}), "ssh.priv"),
-            (json!({"shared_data": shared_data, "ssh.priv": []}), "ssh.priv"),
+        let shared_data_str = shared_data.path().to_str().unwrap();
+        for (config, expected_substring) in [
+            // Symbolic target without `shared_data` or `target.registered_targets`.
+            (json!({"target.default": "id:SERIAL-A"}), "shared_data"),
+            (json!({"target.default": "fuchsia-emulator"}), "shared_data"),
+            // IP address target missing non-empty `ssh.priv`.
+            (json!({"target.default": "127.0.0.1:8022"}), "ssh.priv"),
+            (json!({"target.default": "127.0.0.1:8022", "ssh.priv": []}), "ssh.priv"),
+            (
+                json!({
+                    "target.default": "127.0.0.1:8022",
+                    "ssh.priv": [],
+                    "ssh.auth-sock": "/tmp/agent.sock",
+                }),
+                "ssh.priv",
+            ),
+            // Empty or wrong-typed `shared_data`.
+            (json!({"shared_data": ""}), "shared_data"),
+            (json!({"shared_data": 123}), "shared_data"),
+            // Empty or wrong-typed `target.registered_targets`.
+            (json!({"target.registered_targets": ""}), "target.registered_targets"),
+            (json!({"target.registered_targets": 123}), "target.registered_targets"),
+            // Empty path entries or wrong type in `ssh.priv`.
+            (json!({"shared_data": shared_data_str, "ssh.priv": ""}), "ssh.priv"),
+            (json!({"shared_data": shared_data_str, "ssh.priv": [""]}), "ssh.priv"),
+            (json!({"shared_data": shared_data_str, "ssh.priv": 123}), "ssh.priv"),
+            // Empty, wrong-typed, or unexpandable `log.dir`.
+            (json!({"log.dir": ""}), "log.dir"),
+            (json!({"log.dir": 123}), "log.dir"),
+            (json!({"log.dir": "$HOME/logs"}), "HOME"),
+            (json!({"log.dir": "$SHARED_DATA/logs"}), "log.dir"),
+            // Disallowed variable expansion in strict mode.
+            (json!({"shared_data": shared_data_str, "ssh.priv": ["$HOME/key"]}), "HOME"),
         ] {
             let err = EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict)
                 .unwrap_err();
-            assert!(err.to_string().contains(missing), "{config}: {err}");
+            assert!(err.to_string().contains(expected_substring), "{config}: {err}");
         }
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_strict_context_resolves_registered_target() {
+        let shared_data = tempfile::tempdir().unwrap();
+        let targets_json = json!([
+            {
+                "nodename": "test-node",
+                "id": "SERIAL-A",
+                "address": "127.0.0.1:8022",
+            }
+        ]);
+        std::fs::write(shared_data.path().join("targets.json"), targets_json.to_string()).unwrap();
+        let config = json!({
+            "shared_data": shared_data.path().to_str().unwrap(),
+            "target.default": "id:SERIAL-A",
+        });
+
+        let env_ctx =
+            EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict).unwrap();
+        let resolution =
+            ffx_target::resolve_target_address(&env_ctx.target_spec, false, &env_ctx.context)
+                .await
+                .unwrap();
+
+        assert_eq!(resolution.addr().unwrap().to_string(), "127.0.0.1:8022");
     }
 }
