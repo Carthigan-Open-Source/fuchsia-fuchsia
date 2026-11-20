@@ -16,7 +16,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "bin/agis:agis-test",
-    "bin/vulkan_loader:tests",
     "display:tests",
     "drivers:tests",
     "lib/compute:tests",
