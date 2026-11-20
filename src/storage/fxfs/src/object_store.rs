@@ -1258,7 +1258,8 @@ impl ObjectStore {
 
         ensure!(size <= MAX_FILE_SIZE, FxfsError::Inconsistent);
 
-        if track_overwrite_extents {
+        if track_overwrite_extents && size > 0 {
+            let cutoff = store.block_size.align_up(size).ok_or(FxfsError::Inconsistent)?;
             let layer_set = store.tree.layer_set();
             let mut merger = layer_set.merger();
             let mut iter = merger
@@ -1283,6 +1284,9 @@ impl ObjectStore {
                         value,
                         ..
                     }) if *object_id == obj_id => {
+                        if extent.start >= cutoff {
+                            break;
+                        }
                         match value {
                             ObjectValue::Extent(ExtentValue::None)
                             | ObjectValue::Extent(ExtentValue::Some {
@@ -1300,7 +1304,8 @@ impl ObjectStore {
                             | ObjectValue::Extent(ExtentValue::Some {
                                 mode: ExtentMode::Overwrite,
                                 ..
-                            }) => overwrite_ranges.push(extent.clone().into()),
+                            }) => overwrite_ranges
+                                .push(extent.start..std::cmp::min(extent.end, cutoff)),
                             _ => bail!(
                                 anyhow!(FxfsError::Inconsistent)
                                     .context("open_object: Expected extent")
@@ -1746,9 +1751,50 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Deletes extents for attribute `attribute_id` in object `object_id`.  Also see the comments
-    /// for TrimMode and TrimResult. Should hold a lock on the attribute, and the object as it
-    /// performs a read-modify-write on the sizes.
+    /// Returns true if `(object_id, attribute_id)` has any overwrite extent in `iter` with
+    /// `extent.start < upper_bound` (if `Some`).
+    async fn iter_has_overwrite_extent(
+        mut iter: impl LayerIterator<ObjectKey, ObjectValue>,
+        object_id: u64,
+        attribute_id: AttributeId,
+        upper_bound: Option<u64>,
+    ) -> Result<bool, Error> {
+        while let Some(ItemRef {
+            key:
+                ObjectKey {
+                    object_id: key_object_id,
+                    data:
+                        ObjectKeyData::Attribute(extent_attribute_id, AttributeKey::Extent(extent)),
+                },
+            value,
+            ..
+        }) = iter.get()
+        {
+            if *key_object_id != object_id
+                || *extent_attribute_id != attribute_id
+                || upper_bound.is_some_and(|bound| extent.start >= bound)
+            {
+                break;
+            }
+            if matches!(
+                value,
+                ObjectValue::Extent(ExtentValue::Some {
+                    mode: ExtentMode::Overwrite | ExtentMode::OverwritePartial(_),
+                    ..
+                })
+            ) {
+                return Ok(true);
+            }
+            iter.advance().await?;
+        }
+        Ok(false)
+    }
+
+    /// Deletes extents for attribute `attribute_id` in object `object_id`, clearing
+    /// `has_overwrite_extents` on the attribute if this batch deletes its last overwrite extent
+    /// (unless the object or attribute itself is being tombstoned in this transaction).  Also see
+    /// the comments for TrimMode and TrimResult.  Should hold a lock on the attribute, and the
+    /// object as it performs a read-modify-write on the sizes.
     pub async fn trim_some(
         &self,
         transaction: &mut Transaction<'_>,
@@ -1819,6 +1865,8 @@ impl ObjectStore {
         let allocator = self.allocator();
         let mut result = TrimResult::Done(None);
         let mut deallocated = 0;
+        let mut trimmed_overwrite_extent = false;
+        let mut straddled_overwrite_extent = false;
         let block_size = self.block_size;
 
         while let Some(item_ref) = iter.get() {
@@ -1836,7 +1884,7 @@ impl ObjectStore {
                 }
                 if let (
                     AttributeKey::Extent(extent),
-                    ObjectValue::Extent(ExtentValue::Some { device_offset, .. }),
+                    ObjectValue::Extent(ExtentValue::Some { device_offset, mode, .. }),
                 ) = (attribute_key, item_ref.value)
                 {
                     let start = std::cmp::max(extent.start, aligned_offset);
@@ -1850,6 +1898,12 @@ impl ObjectStore {
                     ensure!(block_size.is_aligned(&device_range), FxfsError::Inconsistent);
                     allocator.deallocate(transaction, self.store_object_id, device_range).await?;
                     deallocated += len;
+                    if matches!(mode, ExtentMode::Overwrite | ExtentMode::OverwritePartial(_)) {
+                        trimmed_overwrite_extent = true;
+                        if extent.start < aligned_offset {
+                            straddled_overwrite_extent = true;
+                        }
+                    }
                     // Stop if the transaction is getting too big.
                     if transaction.mutations().len() >= TRANSACTION_MUTATION_THRESHOLD {
                         result = TrimResult::Incomplete;
@@ -1887,6 +1941,61 @@ impl ObjectStore {
                         ObjectValue::None,
                     ),
                 );
+            } else if trimmed_overwrite_extent {
+                // Keep `has_overwrite_extents` consistent with on-disk extents after each batch:
+                // clear it in the exact transaction that deletes the last overwrite extent.
+                let mut has_remaining_overwrite_extents = straddled_overwrite_extent;
+                if !has_remaining_overwrite_extents && matches!(result, TrimResult::Incomplete) {
+                    iter.advance().await?;
+                    has_remaining_overwrite_extents =
+                        Self::iter_has_overwrite_extent(iter, object_id, attribute_id, None)
+                            .await?;
+                } else {
+                    drop(iter);
+                }
+                if !has_remaining_overwrite_extents && aligned_offset > 0 {
+                    let prefix_iter = merger
+                        .query(Query::FullRange(&ObjectKey::from_extent(
+                            object_id,
+                            attribute_id,
+                            Extent::search_key_from_offset(0),
+                        )))
+                        .await?;
+                    has_remaining_overwrite_extents = Self::iter_has_overwrite_extent(
+                        prefix_iter,
+                        object_id,
+                        attribute_id,
+                        Some(aligned_offset),
+                    )
+                    .await?;
+                }
+                if !has_remaining_overwrite_extents {
+                    let attr_key =
+                        ObjectKey::attribute(object_id, attribute_id, AttributeKey::Attribute);
+                    let updated = transaction.update_object_mutation_value(
+                        self.store_object_id,
+                        attr_key.clone(),
+                        |value| {
+                            if let ObjectValue::Attribute { has_overwrite_extents, .. } = value {
+                                *has_overwrite_extents = false;
+                            }
+                        },
+                    );
+                    if !updated {
+                        let mut item =
+                            self.tree.find(&attr_key).await?.ok_or(FxfsError::Inconsistent)?;
+                        if let ObjectValue::Attribute { has_overwrite_extents, .. } =
+                            &mut item.value
+                            && *has_overwrite_extents
+                        {
+                            *has_overwrite_extents = false;
+                            transaction.add(
+                                self.store_object_id,
+                                Mutation::replace_or_insert_object(item.key, item.value),
+                            );
+                        }
+                    }
+                }
             }
             if deallocated > 0 {
                 let mut mutation = self.txn_get_object_mutation(transaction, object_id).await?;

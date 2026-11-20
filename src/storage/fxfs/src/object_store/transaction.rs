@@ -1452,6 +1452,30 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Updates the value of an existing object mutation within the transaction in place while
+    /// preserving its operation and associated object. Returns `true` if a matching mutation was
+    /// found and updated.
+    pub fn update_object_mutation_value(
+        &mut self,
+        store_object_id: u64,
+        key: ObjectKey,
+        f: impl FnOnce(&mut ObjectValue),
+    ) -> bool {
+        let probe = TxnMutation {
+            object_id: store_object_id,
+            mutation: Mutation::insert_object(key, ObjectValue::None),
+            associated_object: AssocObj::None,
+        };
+        let Some(mut txn_mutation) = self.mutations.take(&probe) else {
+            return false;
+        };
+        if let Mutation::ObjectStore(mutation) = &mut txn_mutation.mutation {
+            f(&mut mutation.item.value);
+        }
+        self.mutations.insert(txn_mutation);
+        true
+    }
+
     /// Marks this transaction as having reached the commit point so `Drop` will not invoke
     /// `on_abort` if the commit future is cancelled before returning.
     pub(crate) fn mark_committed(&mut self) {
@@ -2151,13 +2175,17 @@ impl<'a> From<&'a LockManager> for LockManagerRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssocObj, AttributeId, LockKey, LockKeys, LockManager, LockState, Mutation,
-        ObjectMutationIterator, Options, ReservationOptions, Transaction,
-        TransactionConcurrencyLimiter, TransactionSink, TxnMutation,
+        AssocObj, AssociatedObject, AttributeId, LockKey, LockKeys, LockManager, LockState,
+        Mutation, ObjectItem, ObjectManager, ObjectMutationIterator, ObjectStoreMutation, Options,
+        ReservationOptions, Transaction, TransactionConcurrencyLimiter, TransactionSink,
+        TxnMutation,
     };
     use crate::filesystem::FxFilesystem;
     use crate::object_store::allocator::{Reservation, ReservationOwner};
-    use crate::object_store::{BytesAndNodes, ObjectKey, ObjectValue};
+    use crate::object_store::volume::root_volume;
+    use crate::object_store::{
+        AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectKey, ObjectValue,
+    };
     use anyhow::Error;
     use async_trait::async_trait;
     use fuchsia_async as fasync;
@@ -3217,5 +3245,94 @@ mod tests {
             assert!(txn.commit().await.is_err());
             assert_eq!(sink.drops.load(Ordering::Relaxed), 8);
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_update_object_mutation_value_preserves_assoc_obj() {
+        struct Recorder {
+            called: AtomicBool,
+            saw_cleared_flag: AtomicBool,
+        }
+
+        impl AssociatedObject for Recorder {
+            fn will_apply_mutation(
+                &self,
+                mutation: &Mutation,
+                _object_id: u64,
+                _manager: &ObjectManager,
+            ) {
+                self.called.store(true, Ordering::Relaxed);
+                if let Mutation::ObjectStore(ObjectStoreMutation {
+                    item:
+                        ObjectItem {
+                            value:
+                                ObjectValue::Attribute { size: 4096, has_overwrite_extents: false },
+                            ..
+                        },
+                    ..
+                }) = mutation
+                {
+                    self.saw_cleared_flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume("test", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+
+        let attr_key = ObjectKey::attribute(1000, AttributeId::DATA, AttributeKey::Attribute);
+        let recorder =
+            Recorder { called: AtomicBool::new(false), saw_cleared_flag: AtomicBool::new(false) };
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object_attribute(
+                    store.store_object_id(),
+                    1000,
+                    AttributeId::DATA
+                )],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        assert!(!transaction.update_object_mutation_value(
+            store.store_object_id(),
+            attr_key.clone(),
+            |_| panic!("should not be called when mutation is absent"),
+        ));
+
+        transaction.add_with_object(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                attr_key.clone(),
+                ObjectValue::attribute(4096, true),
+            ),
+            AssocObj::Borrowed(&recorder),
+        );
+
+        assert!(transaction.update_object_mutation_value(
+            store.store_object_id(),
+            attr_key.clone(),
+            |value| {
+                if let ObjectValue::Attribute { has_overwrite_extents, .. } = value {
+                    *has_overwrite_extents = false;
+                }
+            },
+        ));
+
+        transaction.commit().await.expect("commit failed");
+
+        assert!(recorder.called.load(Ordering::Relaxed));
+        assert!(recorder.saw_cleared_flag.load(Ordering::Relaxed));
+        let item = store.tree().find(&attr_key).await.expect("find failed").expect("missing attr");
+        assert_eq!(item.value, ObjectValue::attribute(4096, false));
+
+        fs.close().await.expect("close failed");
     }
 }

@@ -3560,7 +3560,7 @@ mod tests {
                 )
                 .await
                 .expect("multi_write_with_preallocation");
-            object.txn_update_size(&mut txn, range.end, None).await.expect("update_size");
+            object.txn_update_size(&mut txn, range.end).await.expect("update_size");
             txn.commit().await.expect("commit");
         }
         assert!(hold.is_empty());

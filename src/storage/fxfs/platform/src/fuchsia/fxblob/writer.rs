@@ -294,7 +294,7 @@ impl DeliveryBlobWriter {
             )
             .await
             .context("Failed to write data to object handle.")?;
-        handle.txn_update_size(&mut transaction, new_persisted, None).await?;
+        handle.txn_update_size(&mut transaction, new_persisted).await?;
         transaction.commit().await.context("Failed to commit transaction.")?;
 
         self.prealloc_remaining = self.prealloc_remaining.saturating_sub(aligned_len as u64);
