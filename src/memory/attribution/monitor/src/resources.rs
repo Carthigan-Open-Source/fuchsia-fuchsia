@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::attribution_client::AttributionState;
-use attribution_processing::{PrincipalDescription, ZXName};
+use attribution_processing::{PrincipalDescription, Resource, ZXName};
 use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_memory_attribution_plugin as fplugin;
 use fuchsia_trace::duration;
@@ -28,8 +28,8 @@ fn into_zx_name(name: &zx::Name) -> Result<&ZXName, zx::Status> {
 }
 
 impl NameTableBuilder {
-    fn intern(&mut self, resource_name: &ZXName) -> Result<u64, zx::Status> {
-        Ok(self.builder.intern(resource_name).try_into().map_err(|_| fidl::Status::OUT_OF_RANGE)?)
+    fn intern(&mut self, resource_name: &ZXName) -> usize {
+        self.builder.intern(resource_name)
     }
 
     pub fn build(self) -> Vec<ZXName> {
@@ -37,18 +37,41 @@ impl NameTableBuilder {
     }
 }
 
-/// Set of jobs, processes, and VMOs, indexed by KOIDs.
+/// Set of jobs, processes, and VMOs collected from the kernel.
 #[derive(Default)]
 pub struct KernelResources {
-    /// Map of resource Koid to resource definition.
-    pub resources: HashMap<zx::Koid, fplugin::Resource>,
+    pub resources: Vec<Resource>,
     pub resource_names: Vec<ZXName>,
+}
+
+/// Deduplicate collected resources by KOID while storing them densely in a `Vec`.
+#[derive(Default)]
+struct ResourceSetBuilder {
+    resources: Vec<Resource>,
+    seen_koids: HashSet<zx::Koid>,
+}
+
+impl ResourceSetBuilder {
+    /// Store the resource if newly seen.
+    fn insert_with(
+        &mut self,
+        koid: zx_types::zx_koid_t,
+        make_entry: impl FnOnce() -> (usize, fplugin::ResourceType),
+    ) {
+        if self.seen_koids.insert(zx::Koid::from_raw(koid)) {
+            let (name_index, resource_type) = make_entry();
+            self.resources.push(Resource { koid, name_index, resource_type });
+        }
+    }
+
+    fn build(self) -> Vec<Resource> {
+        self.resources
+    }
 }
 
 #[derive(Default)]
 struct KernelResourcesBuilder {
-    /// Map of resource Koid to resource definition.
-    resources: HashMap<zx::Koid, fplugin::Resource>,
+    resources: ResourceSetBuilder,
     /// Map of resource name to unique identifier.
     ///
     /// Many different resources often share the same name. In order to minimize the space taken by
@@ -59,52 +82,30 @@ struct KernelResourcesBuilder {
 
 impl KernelResourcesBuilder {
     fn build(self) -> KernelResources {
-        KernelResources { resources: self.resources, resource_names: self.resource_names.build() }
-    }
-
-    fn on_job(
-        &mut self,
-        job_koid: zx_types::zx_koid_t,
-        job_name: &ZXName,
-        job: fplugin::Job,
-    ) -> Result<(), zx::Status> {
-        let name_index = self.resource_names.intern(job_name)?;
-        self.resources.insert(
-            zx::Koid::from_raw(job_koid),
-            fplugin::Resource {
-                koid: Some(job_koid),
-                name_index: Some(name_index),
-                resource_type: Some(fplugin::ResourceType::Job(job)),
-                ..Default::default()
-            },
-        );
-        Ok(())
-    }
-
-    fn on_vmo(
-        &mut self,
-        vmo_koid: zx_types::zx_koid_t,
-        vmo_name: &ZXName,
-        vmo: fplugin::Vmo,
-    ) -> Result<(), zx::Status> {
-        let vmo_koid = zx::Koid::from_raw(vmo_koid);
-        // No need to copy the VMO info if we have already seen it.
-        if self.resources.contains_key(&vmo_koid) {
-            return Ok(());
+        KernelResources {
+            resources: self.resources.build(),
+            resource_names: self.resource_names.build(),
         }
-        let name_index = self.resource_names.intern(vmo_name)?;
-        self.resources.insert(
-            vmo_koid,
-            fplugin::Resource {
-                koid: Some(vmo_koid.raw_koid()),
-                name_index: Some(name_index),
-                // TODO(https://fxbug.dev/393078902): also take into account the fractional
-                // part.
-                resource_type: Some(fplugin::ResourceType::Vmo(vmo)),
-                ..Default::default()
-            },
-        );
-        Ok(())
+    }
+
+    fn insert_resource(
+        &mut self,
+        koid: zx_types::zx_koid_t,
+        name: &ZXName,
+        resource_type: fplugin::ResourceType,
+    ) {
+        let resource_names = &mut self.resource_names;
+        self.resources.insert_with(koid, || (resource_names.intern(name), resource_type));
+    }
+
+    fn on_job(&mut self, job_koid: zx_types::zx_koid_t, job_name: &ZXName, job: fplugin::Job) {
+        self.insert_resource(job_koid, job_name, fplugin::ResourceType::Job(job));
+    }
+
+    fn on_vmo(&mut self, vmo_koid: zx_types::zx_koid_t, vmo_name: &ZXName, vmo: fplugin::Vmo) {
+        // TODO(https://fxbug.dev/393078902): also take into account the fractional
+        // part.
+        self.insert_resource(vmo_koid, vmo_name, fplugin::ResourceType::Vmo(vmo));
     }
 
     fn on_process(
@@ -112,19 +113,8 @@ impl KernelResourcesBuilder {
         process_koid: zx_types::zx_koid_t,
         process_name: &ZXName,
         process: fplugin::Process,
-    ) -> Result<(), zx::Status> {
-        let process_koid = zx::Koid::from_raw(process_koid);
-        let process_name_index = self.resource_names.intern(process_name)?;
-        self.resources.insert(
-            process_koid,
-            fplugin::Resource {
-                koid: Some(process_koid.raw_koid()),
-                name_index: Some(process_name_index),
-                resource_type: Some(fplugin::ResourceType::Process(process)),
-                ..Default::default()
-            },
-        );
-        Ok(())
+    ) {
+        self.insert_resource(process_koid, process_name, fplugin::ResourceType::Process(process));
     }
 }
 
@@ -521,7 +511,7 @@ impl KernelResourcesExplorer {
                 processes: Some(child_process_koids.iter().map(zx::Koid::raw_koid).collect()),
                 ..Default::default()
             },
-        )?;
+        );
         Ok(())
     }
 
@@ -576,7 +566,7 @@ impl KernelResourcesExplorer {
                         flags: Some(vmo_info.flags.bits()),
                         ..Default::default()
                     },
-                )?;
+                );
             }
             cache.max_vmos = cache.max_vmos.max(available);
             Some(vmo_koids.iter().map(zx::Koid::raw_koid).collect())
@@ -627,7 +617,7 @@ impl KernelResourcesExplorer {
             process_koid.raw_koid(),
             into_zx_name(&process_name)?,
             fplugin::Process { vmos: vmo_koids, mappings: process_maps, ..Default::default() },
-        )?;
+        );
         Ok(())
     }
 }
@@ -995,26 +985,24 @@ pub mod tests {
             .explore_root_job(root_job.as_ref(), &attribution_state, &None)
             .expect("Failed to gather resources");
 
-        if let fplugin::ResourceType::Process(proc11) = kernel_resoures
+        if let fplugin::ResourceType::Process(proc11) = &kernel_resoures
             .resources
-            .get(&zx::Koid::from_raw(11))
+            .iter()
+            .find(|r| r.koid == 11)
             .unwrap_or_else(|| panic!("Unable to find proc11 in {:?}", kernel_resoures.resources))
             .resource_type
-            .as_ref()
-            .expect("No resource type")
         {
             assert_eq!(proc11.vmos.as_ref().expect("No VMOs").len(), 2);
         } else {
             unreachable!("Not a process");
         }
 
-        if let fplugin::ResourceType::Process(proc31) = kernel_resoures
+        if let fplugin::ResourceType::Process(proc31) = &kernel_resoures
             .resources
-            .get(&zx::Koid::from_raw(31))
+            .iter()
+            .find(|r| r.koid == 31)
             .expect("Unable to find proc31")
             .resource_type
-            .as_ref()
-            .expect("No resource type")
         {
             assert_eq!(proc31.mappings.as_ref().expect("No mappings").len(), 1);
         } else {
@@ -1126,7 +1114,7 @@ pub mod tests {
         let res1 =
             explorer.explore_root_job(&job1, &attribution_state, &None).expect("Capture 1 failed");
         if let Some(fplugin::ResourceType::Process(p)) =
-            res1.resources.get(&zx::Koid::from_raw(11)).and_then(|r| r.resource_type.as_ref())
+            res1.resources.iter().find(|r| r.koid == 11).map(|r| &r.resource_type)
         {
             assert_eq!(p.vmos.as_ref().unwrap().len(), 100);
             assert_eq!(p.mappings.as_ref().unwrap().len(), 150);
@@ -1160,5 +1148,21 @@ pub mod tests {
         explorer.explore_root_job(&job4, &attribution_state, &None).expect("Capture 4 failed");
         assert_eq!(*proc4.vmos_buffer_lengths.lock(), vec![64]);
         assert_eq!(*proc4.maps_buffer_lengths.lock(), vec![64]);
+    }
+
+    #[test]
+    fn test_resource_set_builder_dedup() {
+        let mut set = ResourceSetBuilder::default();
+
+        set.insert_with(42, || (0, fplugin::ResourceType::Vmo(fplugin::Vmo::default())));
+        assert_eq!(set.seen_koids.len(), 1);
+        assert_eq!(set.resources.len(), 1);
+
+        // Duplicate KOID skips `make_entry` and leaves the existing resource untouched.
+        set.insert_with(42, || panic!("duplicate KOID should not invoke make_entry"));
+        let built = set.build();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].koid, 42);
+        assert_eq!(built[0].name_index, 0);
     }
 }

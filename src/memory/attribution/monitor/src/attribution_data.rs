@@ -118,7 +118,7 @@ impl AttributionDataProvider for AttributionDataProviderImpl {
 
         Ok(AttributionData {
             principals_vec: principals,
-            resources_vec: kernel_resources.resources.into_values().map(|r| r.into()).collect(),
+            resources_vec: kernel_resources.resources,
             resource_names: kernel_resources.resource_names,
             attributions,
         })
