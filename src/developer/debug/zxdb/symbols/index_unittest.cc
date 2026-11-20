@@ -464,11 +464,11 @@ TEST(Index, OutOfBoundsLineTableFileId) {
   // Valid 1-based file indices are in [1, FileNames.size()], so FileNames.size() + 1 is the exact
   // boundary one past the end of the file table.
   llvm::DWARFDebugLine::Row boundary_row = modified_table.Rows.back();
-  boundary_row.File = static_cast<uint32_t>(modified_table.Prologue.FileNames.size() + 1);
+  boundary_row.File = static_cast<uint16_t>(modified_table.Prologue.FileNames.size() + 1);
   modified_table.Rows.push_back(boundary_row);
 
   llvm::DWARFDebugLine::Row past_end_row = modified_table.Rows.back();
-  past_end_row.File = static_cast<uint32_t>(modified_table.Prologue.FileNames.size() + 2);
+  past_end_row.File = static_cast<uint16_t>(modified_table.Prologue.FileNames.size() + 2);
   modified_table.Rows.push_back(past_end_row);
 
   auto wrapped_unit = fxl::MakeRefCounted<LineTableOverrideUnit>(unit0, std::move(modified_table));

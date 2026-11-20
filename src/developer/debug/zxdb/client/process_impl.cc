@@ -617,7 +617,7 @@ void ProcessImpl::LoadTLSHelpers() {
       }));
 
   for (const auto& region : regions) {
-    ReadMemory(region.addr, region.size,
+    ReadMemory(region.addr, static_cast<uint32_t>(region.size),
                [target = region.target, weak_this = GetWeakPtr(), finish](const Err& err,
                                                                           MemoryDump dump) {
                  if (weak_this && !err.has_error() && dump.AllValid()) {

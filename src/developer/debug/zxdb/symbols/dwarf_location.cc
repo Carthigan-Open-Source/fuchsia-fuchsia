@@ -129,7 +129,7 @@ VariableLocation DecodeDwarf5LocationReference(llvm::DWARFUnit* unit,
       // .debug_loclists section of the unit's location list table. The getLoclistOffset() call
       // combines the list_index and the unit's table offset, and reads the resulting offset to get
       // the the byte offset of the location list we want relative to the .debug_loclists section.
-      auto list_offset_or = unit->getLoclistOffset(list_index);
+      auto list_offset_or = unit->getLoclistOffset(static_cast<uint32_t>(list_index));
       if (!list_offset_or)
         return VariableLocation();
 
@@ -150,7 +150,7 @@ VariableLocation DecodeDwarf5LocationReference(llvm::DWARFUnit* unit,
   // Callback that converts an index into the .debug_addr table into the corresponding address.
   fit::function<std::optional<TargetPointer>(uint64_t)> index_to_addr =
       [unit](uint64_t index) -> std::optional<TargetPointer> {
-    auto sectioned_addr_or = unit->getAddrOffsetSectionItem(index);
+    auto sectioned_addr_or = unit->getAddrOffsetSectionItem(static_cast<uint32_t>(index));
     if (!sectioned_addr_or)
       return std::nullopt;
 

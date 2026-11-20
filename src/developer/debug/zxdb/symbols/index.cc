@@ -448,7 +448,7 @@ void UnitIndexer::AddEntryToIndex(uint32_t index_me, IndexNode* root) {
       AddStandaloneEntryToIndex(index_me, root);
       return;
     }
-    cur = unit_.GetIndexForLLVMDie(die);
+    cur = static_cast<uint32_t>(unit_.GetIndexForLLVMDie(die));
 
     if (indexable_[index_me].name().empty()) {
       // When there's no name, take the name from the declaration.
@@ -605,7 +605,7 @@ bool UnitIndexer::GetAbstractOriginIndex(uint32_t source, uint32_t* abstract_ori
   if (ao.getDwarfUnit() != unit_.GetLLVMUnit())
     return false;  // Different compilation unit.
 
-  *abstract_origin_index = unit_.GetIndexForLLVMDie(ao);
+  *abstract_origin_index = static_cast<uint32_t>(unit_.GetIndexForLLVMDie(ao));
   return true;
 }
 
@@ -632,8 +632,8 @@ void RecursiveFindExact(const IndexNode* node, const Identifier& input, size_t i
 }  // namespace
 
 void Index::CreateIndex(DwarfBinary& binary, int32_t dwo_index, bool force_slow_path) {
-  size_t unit_count = binary.GetNormalUnitCount();
-  for (size_t i = 0; i < unit_count; i++) {
+  uint32_t unit_count = binary.GetNormalUnitCount();
+  for (uint32_t i = 0; i < unit_count; i++) {
     UnitIndex unit_index(false, i);
     if (auto unit_ref_ptr = binary.GetUnitAtIndex(unit_index))
       IndexCompileUnit(*unit_ref_ptr, dwo_index, unit_index, force_slow_path);
@@ -642,8 +642,8 @@ void Index::CreateIndex(DwarfBinary& binary, int32_t dwo_index, bool force_slow_
   // Index any DWO units. .dwo files store their units in a separate DWARF section. Normally there
   // will either be many normal units and no DWO units, or no normal units and exactly one DWO unit.
   // But this loops over all of both for generality.
-  size_t dwo_unit_count = binary.GetDWOUnitCount();
-  for (size_t i = 0; i < dwo_unit_count; i++) {
+  uint32_t dwo_unit_count = binary.GetDWOUnitCount();
+  for (uint32_t i = 0; i < dwo_unit_count; i++) {
     UnitIndex unit_index(true, i);
     if (auto unit_ref_ptr = binary.GetUnitAtIndex(unit_index))
       IndexCompileUnit(*unit_ref_ptr, dwo_index, unit_index, force_slow_path);

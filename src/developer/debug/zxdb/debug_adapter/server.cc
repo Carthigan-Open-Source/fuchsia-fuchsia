@@ -244,7 +244,7 @@ DebugAdapterServer::~DebugAdapterServer() {
   if (background_thread_) {
     background_thread_exit_ = true;
     // Write to exit_pipe_ to unblock poll().
-    int ret;
+    ssize_t ret;
     do {
       int val = 1;
       ret = write(exit_pipe_[1].get(), &val, sizeof(val));

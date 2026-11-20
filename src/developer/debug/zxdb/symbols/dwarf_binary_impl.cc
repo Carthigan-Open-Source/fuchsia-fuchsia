@@ -248,12 +248,12 @@ const std::map<std::string, uint64_t> DwarfBinaryImpl::GetPLTSymbols() const {
 
 uint32_t DwarfBinaryImpl::GetNormalUnitCount() const {
   auto unit_range = context_->normal_units();
-  return unit_range.end() - unit_range.begin();
+  return static_cast<uint32_t>(unit_range.end() - unit_range.begin());
 }
 
 uint32_t DwarfBinaryImpl::GetDWOUnitCount() const {
   auto unit_range = context_->dwo_units();
-  return unit_range.end() - unit_range.begin();
+  return static_cast<uint32_t>(unit_range.end() - unit_range.begin());
 }
 
 fxl::RefPtr<DwarfUnit> DwarfBinaryImpl::GetUnitAtIndex(UnitIndex i) {

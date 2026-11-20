@@ -345,7 +345,7 @@ bool Parser::DoNounIndexState() {
     return Fail("Invalid index \"" + token_str() + "\" for \"" + NounToString(noun_) + "\".");
   }
 
-  command_->SetNoun(noun_, noun_index);
+  command_->SetNoun(noun_, static_cast<int>(noun_index));
   return Consume(Parser::kNounState);
 }
 
