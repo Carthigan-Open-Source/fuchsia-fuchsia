@@ -446,7 +446,7 @@
     <project name="third_party/rapidjson"
              path="third_party/rapidjson"
              remote="https://fuchsia.googlesource.com/third_party/rapidjson"
-             revision="a8bf9c8352dc5791585438a2909624489eaf981c"
+             revision="05bdf9409b8086e3a0efd208b648e4662be00f5d"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/re2"
              path="third_party/re2/src"
