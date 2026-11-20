@@ -2811,6 +2811,125 @@ class RemoteActionConstructionTests(unittest.TestCase):
             ),
             "jen/project/include/foo.h",
         )
+        self.assertEqual(
+            action._relativize_remote_deps(
+                str(action.remote_exec_root / "project" / "include" / "foo.h")
+            ),
+            "../../project/include/foo.h",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                action._relativize_remote_deps("/usr/include/stdio.h"),
+                "/usr/include/stdio.h",
+            )
+
+    def test_relativize_reclient_canonical_paths(self) -> None:
+        exec_root = Path("/exec/root")
+        working_dir = exec_root / "out" / "default"
+        action = self._make_remote_action(
+            command=["cat"],
+            options=["--canonicalize_working_dir=true"],
+            exec_root=exec_root,
+            working_dir=working_dir,
+        )
+        # Dynamic sandbox prefix before set_by_reclient.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "/worker/sandbox/123/set_by_reclient/a/gen/foo.h"
+            ),
+            "gen/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_deps(
+                "/worker/sandbox/123/set_by_reclient/a/gen/foo.h"
+            ),
+            "gen/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "/worker/sandbox/set_by_reclient/a/../../tools/fidl/askama.toml"
+            ),
+            "../../tools/fidl/askama.toml",
+        )
+        # Nested set_by_reclient uses the canonical working dir from the left.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "/worker/set_by_reclient/nested/set_by_reclient/a/gen/foo.h"
+            ),
+            "gen/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "/worker/sandbox/123/set_by_reclient/a/obj/set_by_reclient/foo.h"
+            ),
+            "obj/set_by_reclient/foo.h",
+        )
+        # Literal set_by_reclient directory in the workspace falls back to
+        # remote_exec_root relativization.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                f"{action.remote_exec_root}/src/set_by_reclient/foo.h"
+            ),
+            "../../src/set_by_reclient/foo.h",
+        )
+        # Relative paths anchored at set_by_reclient.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "set_by_reclient/a/gen/foo.h"
+            ),
+            "gen/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "../../set_by_reclient/a/gen/foo.h"
+            ),
+            "gen/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "set_by_reclient/a/obj/set_by_reclient/foo.h"
+            ),
+            "obj/set_by_reclient/foo.h",
+        )
+        # Literal subdirectory named set_by_reclient under working_dir is untouched.
+        self.assertEqual(
+            action._relativize_remote_or_local_deps("set_by_reclient/foo.h"),
+            "set_by_reclient/foo.h",
+        )
+        self.assertEqual(
+            action._relativize_remote_or_local_deps(
+                "obj/set_by_reclient/a/foo.h"
+            ),
+            "obj/set_by_reclient/a/foo.h",
+        )
+        # Paths escaping above the remote exec root via '..' are not rewritten,
+        # even when lexically prefixed by remote_exec_root.
+        for escaping in (
+            "/worker/sandbox/set_by_reclient/a/../../../usr/include/stdio.h",
+            f"{action.remote_exec_root}/set_by_reclient/a/../../../usr/include/stdio.h",
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    action._relativize_remote_or_local_deps(escaping),
+                    escaping,
+                )
+                self.assertEqual(
+                    action._relativize_remote_deps(escaping),
+                    escaping,
+                )
+        # Disabled when --canonicalize_working_dir=false.
+        non_canonical_action = self._make_remote_action(
+            command=["cat"],
+            options=["--canonicalize_working_dir=false"],
+            exec_root=exec_root,
+            working_dir=working_dir,
+        )
+        self.assertEqual(
+            non_canonical_action._relativize_remote_or_local_deps(
+                "set_by_reclient/a/gen/foo.h"
+            ),
+            "set_by_reclient/a/gen/foo.h",
+        )
 
     def test_remote_fail_no_retry(self) -> None:
         command = ["echo", "hello"]

@@ -20,6 +20,7 @@ import functools
 import hashlib
 import multiprocessing
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -2444,6 +2445,23 @@ exec "${{cmd[@]}}"
         with cl_utils.timer_cm("RemoteAction.run()"):
             return self.run()
 
+    def _try_relativize_remote_dep(self, p: Path) -> Path | None:
+        """Attempts to relativize a remote depfile path to the working directory."""
+        if self.canonicalize_working_dir:
+            if (
+                rel_canonical := reclient.relativize_canonical_path(
+                    p, self.build_subdir
+                )
+            ) is not None:
+                return rel_canonical
+
+        if p.is_absolute():
+            norm_p = Path(posixpath.normpath(str(p)))
+            if self.remote_exec_root in norm_p.parents:
+                return cl_utils.relpath(norm_p, start=self.remote_working_dir)
+
+        return None
+
     def _relativize_local_deps(self, path: str) -> str:
         p = Path(path)
         if p.is_absolute():
@@ -2455,35 +2473,29 @@ exec "${{cmd[@]}}"
 
     def _relativize_remote_deps(self, path: str) -> str:
         p = Path(path)
-        if p.is_absolute():
-            new_path = str(cl_utils.relpath(p, start=self.remote_working_dir))
+        if (rel_remote := self._try_relativize_remote_dep(p)) is not None:
+            new_path = str(rel_remote)
             self.vmsg(f"transformed dep path: {path} -> {new_path}")
             return new_path
+
+        if p.is_absolute():
+            msg(f"Unable to relativize path: {path}")
 
         return path
 
     def _relativize_remote_or_local_deps(self, path: str) -> str:
-        """Relativize absolute paths (in depfiles).
+        """Relativize remote or local paths in depfiles.
 
         Use this variant when it is uncertain whether or not a depfile
         came from remote or local execution.
         """
         p = Path(path)
-        if p.is_absolute():
-            if self.exec_root in p.parents:
-                new_path = str(cl_utils.relpath(p, start=self.working_dir))
-            elif self.remote_exec_root in p.parents:
-                new_path = str(
-                    cl_utils.relpath(p, start=self.remote_working_dir)
-                )
-            else:
-                msg(f"Unable to relativize path: {path}")
-                return path
-
+        if p.is_absolute() and self.exec_root in p.parents:
+            new_path = str(cl_utils.relpath(p, start=self.working_dir))
             self.vmsg(f"transformed dep path: {path} -> {new_path}")
             return new_path
 
-        return path
+        return self._relativize_remote_deps(path)
 
     def _filtered_outputs_for_comparison(
         self,
