@@ -16,8 +16,7 @@ use crate::object_store::extent_record::{
 };
 use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{
-    AttributeKey, ExtendedAttributeValue, ObjectItem, ObjectKey, ObjectKeyData, ObjectKind,
-    ObjectValue, Timestamp,
+    AttributeKey, ExtendedAttributeValue, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
 };
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, Mutation, ObjectStoreMutation, Options, ReadGuard,
@@ -25,7 +24,7 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::{
     AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, HandleOwner, LocalHandleOwner,
-    ObjectStoreTrait, TrimMode, TrimResult, VOLUME_DATA_KEY_ID,
+    ObjectStoreTrait, SymlinkTarget, TrimMode, TrimResult, VOLUME_DATA_KEY_ID, resolve_symlink,
 };
 use crate::range::RangeExt;
 use anyhow::{Context, Error, anyhow, bail, ensure};
@@ -454,6 +453,9 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
     /// Looks up the extended attribute `name`, returning `None` if it doesn't exist. Values that
     /// are too large to be stored inline are stored in an attribute (in the Fxfs sense), which the
     /// caller has to read separately (e.g. with `read_attr`).
+    ///
+    /// This does not prevent TOCTOU races; the caller is responsible for holding appropriate locks
+    /// to ensure the extended attribute is not modified or removed after it has been queried.
     pub async fn lookup_extended_attribute(
         &self,
         name: Vec<u8>,
@@ -2365,23 +2367,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
     /// Returns the link of a symlink object.
     pub async fn read_symlink(&self) -> Result<Vec<u8>, Error> {
-        let store = self.store();
-        match store.tree.find(&ObjectKey::object(self.object_id)).await? {
-            None | Some(ObjectItem { value: ObjectValue::None, .. }) => bail!(FxfsError::NotFound),
-            Some(ObjectItem {
-                value: ObjectValue::Object { kind: ObjectKind::EncryptedSymlink { link, .. }, .. },
-                ..
-            }) => store.read_encrypted_symlink(self.object_id, link.into_vec()).await,
-            Some(ObjectItem {
-                value: ObjectValue::Object { kind: ObjectKind::Symlink { link, .. }, .. },
-                ..
-            }) => Ok(link.into_vec()),
-            Some(ObjectItem {
-                value: ObjectValue::Object { kind: ObjectKind::NonInlineSymlink { .. }, .. },
-                ..
-            }) => self.read_non_inline_symlink().await,
-            Some(item) => Err(anyhow!(FxfsError::Inconsistent)
-                .context(format!("Unexpected item in symlink lookup: {item:?}"))),
+        match resolve_symlink(self.store(), self.object_id).await? {
+            SymlinkTarget::Inline(link) => Ok(link),
+            SymlinkTarget::Encrypted(link) => self.read_encrypted_symlink(link).await,
+            SymlinkTarget::NonInline => self.read_non_inline_symlink().await,
         }
     }
 

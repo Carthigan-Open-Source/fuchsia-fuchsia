@@ -2081,7 +2081,8 @@ mod tests {
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
         AttributeId, HandleOptions, LockKey, NewChildStoreOptions, ObjectDescriptor, ObjectKind,
-        ObjectStore, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
+        ObjectStore, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions, SymlinkTarget,
+        resolve_symlink,
     };
     use anyhow::Error;
     use assert_matches::assert_matches;
@@ -2225,6 +2226,10 @@ mod tests {
             ObjectValue::Object { kind: ObjectKind::EncryptedSymlink { link, .. }, .. } => link,
             _ => panic!("Unexpected value {value:?}"),
         };
+        assert_eq!(
+            resolve_symlink(&*store, symlink_object_id).await?,
+            SymlinkTarget::Encrypted(raw_link.to_vec())
+        );
         let symlink_target = store.read_symlink(symlink_object_id).await?;
         // Locked symlinks always have hash_code of zero.
         let expected_symlink_target: String =
@@ -3654,6 +3659,47 @@ mod tests {
 
         let link = store.read_symlink(symlink_id).await.expect("read_symlink failed");
         assert_eq!(&link, b"link");
+        fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_resolve_symlink() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let store = fs.root_store();
+        let dir = Directory::create(&mut transaction, &store, None).await.expect("create failed");
+
+        let long_target = vec![b'x'; MAX_INLINE_SYMLINK_SIZE + 1];
+        let inline_id = dir
+            .create_symlink(&mut transaction, b"link", "inline")
+            .await
+            .expect("create_symlink failed");
+        let non_inline_id = dir
+            .create_symlink(&mut transaction, &long_target, "non_inline")
+            .await
+            .expect("create_symlink failed");
+        transaction.commit().await.expect("commit failed");
+
+        assert_eq!(
+            resolve_symlink(&*store, inline_id).await.expect("resolve_symlink failed"),
+            SymlinkTarget::Inline(b"link".to_vec())
+        );
+        assert_eq!(
+            resolve_symlink(&*store, non_inline_id).await.expect("resolve_symlink failed"),
+            SymlinkTarget::NonInline
+        );
+
+        let err = resolve_symlink(&*store, dir.object_id()).await.expect_err("resolve should fail");
+        assert_eq!(err.downcast::<FxfsError>().expect("wrong error"), FxfsError::Inconsistent);
+        let err =
+            resolve_symlink(&*store, non_inline_id + 1000).await.expect_err("resolve should fail");
+        assert_eq!(err.downcast::<FxfsError>().expect("wrong error"), FxfsError::NotFound);
+
         fs.close().await.expect("Close failed");
     }
 

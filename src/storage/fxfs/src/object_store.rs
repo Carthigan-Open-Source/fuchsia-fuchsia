@@ -602,6 +602,50 @@ impl Drop for ReservedId<'_> {
     }
 }
 
+/// Where a symlink's target is stored, as returned by `resolve_symlink`.
+#[derive(Debug, PartialEq)]
+pub enum SymlinkTarget {
+    /// The target, stored in the object record.
+    Inline(Vec<u8>),
+    /// The fscrypt-encrypted target, stored in the object record. `read_encrypted_symlink`
+    /// decrypts it.
+    Encrypted(Vec<u8>),
+    /// The target is too long to store in the object record, so it's stored (possibly encrypted)
+    /// in the symlink's data attribute.
+    NonInline,
+}
+
+/// Reads the object record of symlink `object_id` and returns where its target is stored. This
+/// only reads the tree, so it works for any store.
+///
+/// This does not prevent TOCTOU races; the caller is responsible for holding appropriate locks to
+/// ensure the symlink is not modified or removed after it has been queried.
+///
+/// Returns `FxfsError::NotFound` if the object doesn't exist or has been deleted, and
+/// `FxfsError::Inconsistent` if it isn't a symlink.
+pub async fn resolve_symlink(
+    store: &impl ObjectStoreTrait,
+    object_id: u64,
+) -> Result<SymlinkTarget, Error> {
+    match store.tree().find(&ObjectKey::object(object_id)).await? {
+        None | Some(Item { value: ObjectValue::None, .. }) => bail!(FxfsError::NotFound),
+        Some(Item {
+            value: ObjectValue::Object { kind: ObjectKind::EncryptedSymlink { link, .. }, .. },
+            ..
+        }) => Ok(SymlinkTarget::Encrypted(link.into_vec())),
+        Some(Item {
+            value: ObjectValue::Object { kind: ObjectKind::Symlink { link, .. }, .. },
+            ..
+        }) => Ok(SymlinkTarget::Inline(link.into_vec())),
+        Some(Item {
+            value: ObjectValue::Object { kind: ObjectKind::NonInlineSymlink { .. }, .. },
+            ..
+        }) => Ok(SymlinkTarget::NonInline),
+        Some(item) => Err(anyhow!(FxfsError::Inconsistent)
+            .context(format!("Unexpected item in symlink lookup: {item:?}"))),
+    }
+}
+
 #[async_trait]
 pub trait ObjectStoreTrait: Send + Sync + 'static {
     /// Returns the object ID of this store within its parent store.
@@ -2781,20 +2825,10 @@ impl ObjectStore {
 
     /// Returns the link of a symlink object.
     pub async fn read_symlink(&self, object_id: u64) -> Result<Vec<u8>, Error> {
-        match self.tree.find(&ObjectKey::object(object_id)).await? {
-            None | Some(Item { value: ObjectValue::None, .. }) => bail!(FxfsError::NotFound),
-            Some(Item {
-                value: ObjectValue::Object { kind: ObjectKind::EncryptedSymlink { link, .. }, .. },
-                ..
-            }) => self.read_encrypted_symlink(object_id, link.into_vec()).await,
-            Some(Item {
-                value: ObjectValue::Object { kind: ObjectKind::Symlink { link, .. }, .. },
-                ..
-            }) => Ok(link.into_vec()),
-            Some(Item {
-                value: ObjectValue::Object { kind: ObjectKind::NonInlineSymlink { .. }, .. },
-                ..
-            }) => {
+        match resolve_symlink(self, object_id).await? {
+            SymlinkTarget::Inline(link) => Ok(link),
+            SymlinkTarget::Encrypted(link) => self.read_encrypted_symlink(object_id, link).await,
+            SymlinkTarget::NonInline => {
                 let store = self
                     .filesystem()
                     .ensure_local()
@@ -2810,8 +2844,6 @@ impl ObjectStore {
                 );
                 handle.read_non_inline_symlink().await
             }
-            Some(item) => Err(anyhow!(FxfsError::Inconsistent)
-                .context(format!("Unexpected item in symlink lookup: {item:?}"))),
         }
     }
 
