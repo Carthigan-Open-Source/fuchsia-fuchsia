@@ -626,7 +626,7 @@ zx::result<> Dwc3::LoadMetadata(fdf::PDev& pdev) {
     return zx::ok();
   }
 
-  std::optional config = dwc3_metadata::Dwc3Metadata::Parse(*dict);
+  std::optional config = dwc3_metadata::Config::Parse(*dict);
   ZX_ASSERT(config.has_value());
 
   if (config->interrupt_moderation_us.has_value()) {
