@@ -70,13 +70,10 @@ cd "${FUCHSIA_DIR}" || exit $?
 
 # In an internal checkout, internal sources live in a git repository at
 # //vendor/google, managed directly with git by the developer. Everything about
-# its dependencies is declared by the manifest inside that repository.
-# TODO(https://fxbug.dev/575842598): Import this from manifests/platform_internal
-# instead once it imports //vendor/google.
+# its dependencies is declared by the manifests inside that repository.
 declare -r vendor_google_path="vendor/google"
-declare -r vendor_google_manifest="${vendor_google_path}/manifests/platform_internal"
 vendor_google=false
-if [[ -e "${vendor_google_path}/.git" && -f "${vendor_google_manifest}" ]]; then
+if [[ -e "${vendor_google_path}/.git" ]]; then
   vendor_google=true
 fi
 
@@ -129,6 +126,24 @@ fail_internal_packages_missing() {
   exit 1
 }
 
+# Runs a platform hook relative to FUCHSIA_DIR with `.jiri_root/bin` prepended
+# to PATH, matching Jiri's hook execution environment (notably
+# `add_symlink_to_bin.sh` checks `command -v jiri` on PATH). Output is
+# suppressed on success and printed to stderr on failure.
+run_hook() {
+  local -r hook="$1"
+  local output
+  local rc=0
+  output="$(PATH="${FUCHSIA_DIR}/.jiri_root/bin:${PATH}" "${FUCHSIA_DIR}/${hook}" 2>&1)" || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    fx-error "Hook ${hook} failed (exit code ${rc}):"
+    if [[ -n "${output}" ]]; then
+      printf '%s\n' "${output}" >&2
+    fi
+    return "${rc}"
+  fi
+}
+
 if [[ "${force}" == false && -f "${manifest_state_file}" && "$(<"${manifest_state_file}")" == "${manifest_state}" ]]; then
   exit 0
 fi
@@ -153,58 +168,40 @@ if [[ ! -x "${jiri_bin}" ]]; then
 fi
 "${jiri_bin}" init \
   -analytics-opt=false \
-  -rewrite-sso-to-https=true \
   -keep-git-hooks=true \
   "${FUCHSIA_DIR}" || exit $?
 
-head_rev="$(git rev-parse HEAD)" || exit $?
 cobalt_rev="$(git rev-parse HEAD:third_party/cobalt)" || exit $?
 cobalt_config_rev="$(git rev-parse HEAD:third_party/cobalt_config)" || exit $?
 
-# Write Jiri's per-repository project metadata (.git/jiri/metadata.v2) so Jiri
-# recognizes the existing root git clone as the "fuchsia" project declared in
-# manifests/platform instead of attempting to clone it into FUCHSIA_DIR, and
-# write .git/JIRI_HEAD (which `jiri update` skips when `no-update` is true) for
-# hooks and tools that reference JIRI_HEAD.
-mkdir -p "${FUCHSIA_DIR}/.git/jiri"
-cat > "${FUCHSIA_DIR}/.git/jiri/metadata.v2" <<EOF
-<project name="fuchsia" path="." remote="https://fuchsia.googlesource.com/fuchsia" revision="${head_rev}"/>
-EOF
-echo "${head_rev}" > "${FUCHSIA_DIR}/.git/JIRI_HEAD"
-
-# Configure Jiri not to fetch or reset the root "fuchsia" git repository during
-# `jiri update`, since the developer manages the root repository directly with
-# git (e.g. local branches or `git checkout`).
-"${jiri_bin}" project-config -no-update=true || exit $?
-
-vendor_google_import=""
+# Import dependency manifests directly rather than `manifests/platform` (or
+# `vendor/google/manifests/platform_internal`), which declare `fuchsia` and
+# `vendor/google` themselves as Jiri `<project>`s. Keeping both repos out of
+# Jiri lets the developer manage them purely with git without registering
+# no-update Jiri project metadata.
+# LINT.IfChange(platform_imports)
+imports=(
+  "manifests/third_party/all"
+  "manifests/prebuilts"
+)
+# LINT.ThenChange(//manifests/platform:platform_imports)
 if [[ "${vendor_google}" == true ]]; then
-  # As for fuchsia.git above, register the existing vendor/google clone as a
-  # Jiri project. The imported manifest declares vendor/google itself as a
-  # project, and without this metadata Jiri tries to create it and fails
-  # because the directory already exists. Configuring it as no-update keeps
-  # Jiri from resetting it. Jiri keeps project metadata in the common git dir,
-  # which also handles submodules/worktrees.
-  vendor_google_git_dir="$(git -C "${vendor_google_path}" rev-parse --path-format=absolute --git-common-dir)" || exit $?
-  vendor_google_rev="$(git -C "${vendor_google_path}" rev-parse HEAD)" || exit $?
-  vendor_google_remote="$(git -C "${vendor_google_path}" remote get-url origin)" || exit $?
-  mkdir -p "${vendor_google_git_dir}/jiri"
-  printf '<project name="%s" path="%s" remote="%s" revision="%s"/>\n' \
-    "${vendor_google_path}" "${vendor_google_path}" "${vendor_google_remote}" "${vendor_google_rev}" \
-    > "${vendor_google_git_dir}/jiri/metadata.v2"
-  echo "${vendor_google_rev}" > "${vendor_google_git_dir}/JIRI_HEAD"
-  (cd "${vendor_google_path}" && "${jiri_bin}" project-config -no-update=true) || exit $?
-  vendor_google_import="    <localimport file=\"${vendor_google_manifest}\"/>"
+  imports+=(
+    "vendor/google/manifests/third_party/all"
+    "vendor/google/manifests/prebuilts"
+  )
 fi
 
-# Generate the top-level .jiri_manifest importing manifests/platform and
+# Generate the top-level .jiri_manifest importing the dependency manifests and
 # pinning third_party/cobalt and third_party/cobalt_config to the revisions
 # recorded in the current fuchsia.git commit's gitlinks.
-cat > "${FUCHSIA_DIR}/.jiri_manifest" <<EOF
-<manifest>
-  <imports>
-    <localimport file="manifests/platform"/>
-${vendor_google_import}
+{
+  echo "<manifest>"
+  echo "  <imports>"
+  for import_file in "${imports[@]}"; do
+    printf '    <localimport file="%s"/>\n' "${import_file}"
+  done
+  cat <<EOF
   </imports>
   <projects>
     <project name="cobalt"
@@ -220,6 +217,7 @@ ${vendor_google_import}
   </projects>
 </manifest>
 EOF
+} > "${FUCHSIA_DIR}/.jiri_manifest" || exit $?
 
 # Fail early if CIPD is already bootstrapped and the user is not logged in. On
 # the very first sync, Jiri bootstraps cipd during `jiri update`, so the check
@@ -230,9 +228,36 @@ fi
 
 "${jiri_bin}" update || exit $?
 
-# Check before recording the manifest state, so that the next fx command
-# retries the sync.
+# Check before updating JIRI_HEAD, running hooks, or recording manifest state,
+# so that missing internal packages fail with a clear message and the next fx
+# command retries the sync.
 if [[ "${vendor_google}" == true ]] && cipd_packages_skipped; then
   fail_internal_packages_missing
 fi
+
+# Update JIRI_HEAD directly via git, since `jiri update` skips repos that are
+# not declared as Jiri projects. Hooks (e.g. create_jiri_hook_files.sh) and
+# tools reference JIRI_HEAD.
+git update-ref JIRI_HEAD HEAD || exit $?
+if [[ "${vendor_google}" == true ]]; then
+  git -C "${vendor_google_path}" update-ref JIRI_HEAD HEAD || exit $?
+fi
+
+# Run the hooks from `manifests/platform` directly, since Jiri only runs hooks
+# whose `project` attribute is an imported `<project>`.
+# LINT.IfChange(platform_hooks)
+declare -ra platform_hooks=(
+  "scripts/devshell/lib/add_symlink_to_bin.sh"
+  "sdk/ctf/build/internal/create_ctf_releases_gni.sh"
+  "build/info/create_jiri_hook_files.sh"
+  "tools/build/scripts/generate_prebuilt_versions.sh"
+  "tools/build/scripts/extract_protobuf_py3_wheel.sh"
+  "tools/build/scripts/extract_pydantic_core_wheel.sh"
+  "tools/build/scripts/extract_pathspec_wheel.sh"
+)
+# LINT.ThenChange(//manifests/platform:platform_hooks)
+for hook in "${platform_hooks[@]}"; do
+  run_hook "${hook}" || exit $?
+done
+
 echo "${manifest_state}" > "${manifest_state_file}"
