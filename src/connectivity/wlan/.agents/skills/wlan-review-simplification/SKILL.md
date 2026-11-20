@@ -51,6 +51,13 @@ Flag new hand-rolled code when an existing crate already does the job:
 
 ## Rust layer and state shape
 
+- **Replaced abstractions:** When a diff removes or bypasses a call to an
+  in-tree wrapper, helper, or test harness and replaces it with lower-level
+  code, read the replaced implementation. If the new code duplicates
+  boilerplate, filtering, or validation the replaced abstraction already owns
+  just to observe or customize one step, suggest extending or parameterizing the
+  in-tree abstraction instead of re-implementing it inline (do not suggest
+  modifying third-party crates or stable SDK boundaries).
 - **Shared logic in lib:** When new 802.11, channel, security, or credential
   logic is copied into both `wlancfg` and `wlanix`, or added to one while an
   equivalent exists in `src/connectivity/wlan/lib/`, suggest one shared helper
@@ -97,9 +104,14 @@ Flag new hand-rolled code when an existing crate already does the job:
 - **Base-test teardown:** Flag per-test cleanup that repeats what
   `FuchsiaWlanBaseTest` already does in `teardown_test` or `teardown_class`
   (`reset_attenuators()`, OpenWrt, AP, and iPerf log downloads).
-- **Unneeded setup:** Flag new setup steps or device settings that the test's
-  assertions do not depend on, and move setup shared by every test in a class
-  into `setup_test` or `setup_class`.
+- **Unneeded setup:** Trace every new device setting, flag, or fixture to the
+  subsystem layer and assertion in that test that depends on it (for example, do
+  not copy data-path or connectivity-policy settings into a test that only
+  checks radio state or scanning). Do not excuse unneeded setup merely because a
+  sibling test in the same file includes it -- compare across sibling tests in
+  the suite or directory to confirm whether the setting is actually required for
+  the new test's scope. Move setup shared by every test in a class into
+  `setup_test` or `setup_class`.
 - **Parameterize repeated cases:** When new `test_*` methods differ only in
   arguments, suggest Mobly `generate_tests` from `pre_run` with a readable
   `name_func` (as in `ConnectToApTest`). If `BUILD.gn` lists individual
@@ -115,3 +127,5 @@ Flag new hand-rolled code when an existing crate already does the job:
   reflects different layers or semantics.
 - Catching `TimeoutError` to raise `signals.TestFailure`, which keeps Mobly
   failure attribution; only the repeated block is a helper candidate.
+- Removing an over-engineered or unnecessary wrapper when the replacement is
+  strictly simpler and does not duplicate the wrapper's internal logic.

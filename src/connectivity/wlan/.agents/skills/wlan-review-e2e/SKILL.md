@@ -33,6 +33,19 @@ tests and controllers (`openwrt_access_point`, `legacy_access_point`,
   fallbacks or suppress unexpected errors (including ignoring non-zero exit
   codes in chained shell commands); if anything unexpected happens during a test
   run, let it fail loudly instead of masking the problem.
+- **Verify outcomes, not just command dispatch:** Core test steps must assert a
+  completion result or downstream state change, not rely on a `0` exit code from
+  an async or fire-and-forget CLI, shell, or RPC call. Check whether wrappers
+  discard output or status, and search sibling tests and helpers
+  (`tests/utils/`, `utils/`, `*_testing/` via `git grep` or `rg`) for
+  non-failing commands; if an out-of-tree command's failure behavior is
+  unverifiable in-tree, ask (`suggestion`, category `question`) the author to
+  confirm it fails on error. Enforce this (and readiness polling below) on new
+  tests even when older siblings omit them.
+- **Fresh post-fault assertions:** When a test repeats a query or operation
+  after a fault (such as a restart or suspend/resume), verify the assertion
+  observes fresh post-fault state rather than passing on cached or stale
+  pre-fault state.
 
 ## Test tiering, suite isolation, and scheduling
 
@@ -68,3 +81,20 @@ tests and controllers (`openwrt_access_point`, `legacy_access_point`,
   completion and poll device status until the expected state is observed before
   scanning or connecting, rather than relying on fixed sleeps or assuming
   asynchronous commands have completed.
+- **Fault-recovery isolation:** In tests verifying recovery or state persistence
+  across a fault or lifecycle transition (component restart, crash,
+  suspend/resume, link loss, or reboot), assert that the expected post-recovery
+  behavior succeeds before performing any manual disable/enable, reset, or
+  reconfiguration step that could re-initialize the subsystem and mask a broken
+  automatic recovery path (unless manual recovery is explicitly what is under
+  test).
+
+## Test documentation
+
+- In multi-step tests (such as recovery flows, suspend/resume, or state
+  transitions), verify that non-obvious pre-fault preconditions (for example, an
+  action run before a restart without an assertion of its own to prime internal
+  state, handles, or subscriptions) and distinct test phases have a brief inline
+  comment explaining why they are there, and that milestone logs accurately
+  describe what is being verified. Do not ask for comments that merely restate
+  obvious lines.

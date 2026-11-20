@@ -30,9 +30,11 @@ report nothing when reviewing uncommitted working-copy edits. Attach findings to
   sufficiently explained in the message itself, ask for the relevant reference
   (such as `Bug:`, `Fixed:`, or a doc link). Do not require a `Bug:` line when
   the message already provides complete, self-contained context.
-- **Multi-step and cross-repo changes:** When a commit lands only part of a
-  feature or requires a paired `fuchsia.git` and `vendor/google` change, flag it
-  if it neither states its partial scope nor links the tracking bug or companion
+- **Multi-step and companion changes:** When a commit lands only part of a
+  feature or relies on another change (same-repo or cross-repo) for its stated
+  effect, flag it if that dependency is not already visible in the commit stack
+  (local ancestors or Gerrit relation chain, when available) and the message
+  neither states its partial scope nor links the tracking bug or companion
   change (`Depends-on:` or `Change-Id`).
 
 ## Alignment with the diff
@@ -42,8 +44,11 @@ report nothing when reviewing uncommitted working-copy edits. Attach findings to
   commit message omits. Pay close attention to commits claiming "no behavior
   change" or "pure refactor" that change runtime behavior.
 - **Unbacked or inaccurate claims:** Flag claims in the commit message (fixed
-  edge cases, updated callers, preserved invariants, or newly added tests) that
-  are missing from or contradicted by the diff.
+  edge cases, updated callers, deferred work, resource savings, preserved
+  invariants, or newly added tests) that are missing from or contradicted by the
+  diff or by direct callers/consumers in the repository. When a message claims a
+  runtime effect that depends on how callers invoke or configure the changed
+  code, check immediate callers in the tree before accepting the claim.
 
 ## Do not flag
 
