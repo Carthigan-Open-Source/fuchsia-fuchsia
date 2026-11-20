@@ -14,10 +14,12 @@ namespace ufs {
 ufs_mock_device::UfsMockDevice *TestUfs::mock_device_;
 bool TestUfs::supports_power_down_suspend_ = false;
 bool TestUfs::supports_runtime_power_management_ = false;
+HostControllerCallback TestUfs::startup_host_controller_callback_;
 
 void UfsTest::InitMockDevice() {
   TestUfs::SetSupportsPowerDownSuspend(false);
   TestUfs::SetSupportsRuntimePowerManagement(false);
+  TestUfs::SetStartupHostControllerCallback(nullptr);
   std::unique_ptr<zx::interrupt> irq = std::make_unique<zx::interrupt>();
   driver_test().RunInEnvironmentTypeContext([&](Environment &env) {
     env.pci_server().CreateBar(0, RegisterMap::kRegisterSize, /*is_mmio=*/true);
@@ -106,6 +108,7 @@ void UfsTest::TearDown() {
   }
   TestUfs::SetSupportsPowerDownSuspend(false);
   TestUfs::SetSupportsRuntimePowerManagement(false);
+  TestUfs::SetStartupHostControllerCallback(nullptr);
   mock_device_.GetRegisterMmioProcessor().Reset();
   mock_device_.GetUicCmdProcessor().Reset();
   mock_device_.GetTransferRequestProcessor().Reset();

@@ -885,6 +885,19 @@ zx_status_t Ufs::Init() {
     properties_.write_kib = inspect_node_.CreateUint("block.write.kib", 0);
     properties_.flush_kib = inspect_node_.CreateUint("block.flush.kib", 0);
     properties_.trim_kib = inspect_node_.CreateUint("block.trim.kib", 0);
+    // Create inspect_node_ status and error counters before InitController() arms irq_handler_ so
+    // Isr() never races with property creation or drops early error counts.
+    properties_.power_suspended = inspect_node_.CreateBool("power_suspended", false);
+    properties_.runtime_sleeping = inspect_node_.CreateBool("runtime_sleeping", false);
+    properties_.link_idle = inspect_node_.CreateBool("link_idle", false);
+    properties_.suspend_failures = inspect_node_.CreateUint("suspend_failures", 0);
+    properties_.resume_failures = inspect_node_.CreateUint("resume_failures", 0);
+    properties_.runtime_sleep_count = inspect_node_.CreateUint("runtime_sleep_count", 0);
+    properties_.link_idle_count = inspect_node_.CreateUint("link_idle_count", 0);
+    properties_.link_vote_error_count = inspect_node_.CreateUint("link_vote_error_count", 0);
+    properties_.auto_hibern8_error_count = inspect_node_.CreateUint("auto_hibern8_error_count", 0);
+    properties_.uic_error_count = inspect_node_.CreateUint("uic_error_count", 0);
+    properties_.fatal_error_count = inspect_node_.CreateUint("fatal_error_count", 0);
     PopulateVersionInspect(&inspect_node_);
     PopulateCapabilitiesInspect(&inspect_node_);
   }
@@ -1029,28 +1042,6 @@ zx::result<> Ufs::InitController() {
     }
   }
 
-  // Create and post IRQ worker
-  {
-    auto irq_dispatcher = fdf::SynchronizedDispatcher::Create(
-        fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "ufs-irq-worker",
-        [this](fdf_dispatcher_t*) { OnDispatcherShutdown(); }, kIrqDispatcherRole);
-    if (irq_dispatcher.is_error()) {
-      fdf::error("Failed to create IRQ dispatcher: {}",
-                 zx_status_get_string(irq_dispatcher.status_value()));
-      return zx::error(irq_dispatcher.status_value());
-    }
-    irq_worker_dispatcher_ = *std::move(irq_dispatcher);
-
-    irq_handler_.set_object(irq_.get());
-    zx_status_t status = irq_handler_.Begin(irq_worker_dispatcher_.async_dispatcher());
-    if (status != ZX_OK) {
-      fdf::error("Failed to begin IRQ wait: {}", zx_status_get_string(status));
-      return zx::error(status);
-    }
-  }
-
-  auto cancel_irq = fit::defer([this] { irq_handler_.Cancel(); });
-
   // Notify platform UFS that we are going to init the UFS host controller.
   if (zx::result<> result = Notify(NotifyEvent::kInit, 0); result.is_error()) {
     return result.take_error();
@@ -1135,7 +1126,27 @@ zx::result<> Ufs::InitController() {
     exception_event_dispatcher_ = *std::move(ee_dispatcher);
   }
 
-  cancel_irq.cancel();
+  // Arm the IRQ handler last so a pending interrupt at startup cannot run Isr() before the request
+  // processors, device manager, and worker dispatchers exist.
+  {
+    auto irq_dispatcher = fdf::SynchronizedDispatcher::Create(
+        fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "ufs-irq-worker",
+        [this](fdf_dispatcher_t*) { OnDispatcherShutdown(); }, kIrqDispatcherRole);
+    if (irq_dispatcher.is_error()) {
+      fdf::error("Failed to create IRQ dispatcher: {}",
+                 zx_status_get_string(irq_dispatcher.status_value()));
+      return zx::error(irq_dispatcher.status_value());
+    }
+    irq_worker_dispatcher_ = *std::move(irq_dispatcher);
+
+    irq_handler_.set_object(irq_.get());
+    zx_status_t status = irq_handler_.Begin(irq_worker_dispatcher_.async_dispatcher());
+    if (status != ZX_OK) {
+      fdf::error("Failed to begin IRQ wait: {}", zx_status_get_string(status));
+      return zx::error(status);
+    }
+  }
+
   return zx::ok();
 }
 
@@ -1240,17 +1251,6 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
       return result.take_error();
     }
   }
-  properties_.power_suspended = inspect_node_.CreateBool("power_suspended", false);
-  properties_.runtime_sleeping = inspect_node_.CreateBool("runtime_sleeping", false);
-  properties_.link_idle = inspect_node_.CreateBool("link_idle", false);
-  properties_.suspend_failures = inspect_node_.CreateUint("suspend_failures", 0);
-  properties_.resume_failures = inspect_node_.CreateUint("resume_failures", 0);
-  properties_.runtime_sleep_count = inspect_node_.CreateUint("runtime_sleep_count", 0);
-  properties_.link_idle_count = inspect_node_.CreateUint("link_idle_count", 0);
-  properties_.link_vote_error_count = inspect_node_.CreateUint("link_vote_error_count", 0);
-  properties_.auto_hibern8_error_count = inspect_node_.CreateUint("auto_hibern8_error_count", 0);
-  properties_.uic_error_count = inspect_node_.CreateUint("uic_error_count", 0);
-  properties_.fatal_error_count = inspect_node_.CreateUint("fatal_error_count", 0);
 
   zx::result<uint32_t> result = device_manager_->GetBootLunEnabled();
   if (result.is_error()) {

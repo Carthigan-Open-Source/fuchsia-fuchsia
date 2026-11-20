@@ -152,7 +152,11 @@ class FakePowerBroker {
 
 class TestUfs : public UfsPci {
  public:
-  explicit TestUfs() : UfsPci() {}
+  explicit TestUfs() : UfsPci() {
+    if (startup_host_controller_callback_) {
+      SetHostControllerCallback(std::move(startup_host_controller_callback_));
+    }
+  }
   ~TestUfs() override = default;
 
   inspect::ComponentInspector& GetInspector() { return *component_inspector_; }
@@ -167,6 +171,9 @@ class TestUfs : public UfsPci {
   }
   static void SetSupportsRuntimePowerManagement(bool supports) {
     supports_runtime_power_management_ = supports;
+  }
+  static void SetStartupHostControllerCallback(HostControllerCallback callback) {
+    startup_host_controller_callback_ = std::move(callback);
   }
 
   // Marks |slot| as holding a programmed inline encryption key, bypassing the inline encryption
@@ -188,6 +195,7 @@ class TestUfs : public UfsPci {
   static ufs_mock_device::UfsMockDevice* mock_device_;
   static bool supports_power_down_suspend_;
   static bool supports_runtime_power_management_;
+  static HostControllerCallback startup_host_controller_callback_;
 };
 
 class Environment : public fdf_testing::Environment {
@@ -318,7 +326,7 @@ class UfsTest : public ::testing::Test {
 
  protected:
   fdf_testing::ForegroundDriverTest<TestConfig> driver_test_;
-  TestConfig::DriverType* dut_;
+  TestConfig::DriverType* dut_ = nullptr;
   bool driver_stopped_ = false;
 };
 

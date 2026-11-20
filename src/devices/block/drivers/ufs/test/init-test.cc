@@ -670,4 +670,95 @@ TEST_F(InitTest, UniproTimingQuirksHibern8TimeSetFailureFailsInit) {
   EXPECT_TRUE(StartDriverExpectingResult(mock_device_, driver_test()).is_error());
 }
 
+TEST_F(InitTest, PendingInterruptAtStartupDoesNotCrashIsr) {
+  // Leave UE, UTRCS, and UTMRCS latched and the virtual IRQ already pending before Start(),
+  // matching a stale interrupt left over across a driver restart.
+  InterruptStatusReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_uic_error(true)
+      .set_utp_transfer_request_completion_status(true)
+      .set_utp_task_management_request_completion_status(true)
+      .WriteTo(mock_device_.GetRegisters());
+  mock_device_.TriggerInterrupt();
+
+  auto utmrc_cleared = std::make_shared<libsync::Completion>();
+  auto kinit_wait_status = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
+  auto pre_link_wait_status = std::make_shared<std::atomic<zx_status_t>>(ZX_ERR_TIMED_OUT);
+  mock_device_.GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kIS, [utmrc_cleared](UfsMockDevice& mock_device, uint32_t value) {
+        RegisterMmioProcessor::DefaultISHandler(mock_device, value);
+        if (InterruptStatusReg::Get()
+                .FromValue(value)
+                .utp_task_management_request_completion_status()) {
+          utmrc_cleared->Signal();
+        }
+      });
+
+  // Pause briefly in NotifyEvent::kInit, which runs before the request processors are created. If
+  // irq_handler_.Begin() ran earlier, the pending IRQ invokes Isr() while both processors are null.
+  // Wait for the stale ISR to finish clearing kIS in NotifyEvent::kPreLinkStartup so it does not
+  // race with SendLinkStartUp()'s unlocked FakeRegisters kIS read-modify-writes.
+  TestUfs::SetStartupHostControllerCallback(
+      [utmrc_cleared, kinit_wait_status, pre_link_wait_status](NotifyEvent event,
+                                                               uint64_t data) -> zx::result<> {
+        if (event == NotifyEvent::kInit) {
+          kinit_wait_status->store(utmrc_cleared->Wait(zx::msec(50)));
+        } else if (event == NotifyEvent::kPreLinkStartup) {
+          pre_link_wait_status->store(utmrc_cleared->Wait(zx::sec(5)));
+        }
+        return Ufs::NotifyEventCallback(event, data);
+      });
+  auto clear_callback = fit::defer([this] {
+    TestUfs::SetStartupHostControllerCallback(nullptr);
+    if (dut_ != nullptr) {
+      dut_->SetHostControllerCallback(Ufs::NotifyEventCallback);
+    }
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(kinit_wait_status->load(), ZX_ERR_TIMED_OUT);
+  EXPECT_OK(pre_link_wait_status->load());
+  EXPECT_FALSE(InterruptStatusReg::Get()
+                   .ReadFrom(mock_device_.GetRegisters())
+                   .utp_task_management_request_completion_status());
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* ufs_node = hierarchy.value().GetByPath({"ufs"});
+  ASSERT_NE(ufs_node, nullptr);
+  EXPECT_EQ(ufs_node->node().get_property<inspect::UintPropertyValue>("uic_error_count")->value(),
+            1u);
+}
+
+TEST_F(InitTest, FailedInitControllerWithPendingInterruptDoesNotCrash) {
+  InterruptStatusReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_utp_transfer_request_completion_status(true)
+      .WriteTo(mock_device_.GetRegisters());
+  mock_device_.TriggerInterrupt();
+
+  auto is_read = std::make_shared<libsync::Completion>();
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kIS, [is_read](UfsMockDevice& mock_device) {
+        is_read->Signal();
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kIS);
+      });
+
+  TestUfs::SetStartupHostControllerCallback(
+      [is_read](NotifyEvent event, uint64_t data) -> zx::result<> {
+        if (event == NotifyEvent::kInit) {
+          static_cast<void>(is_read->Wait(zx::msec(50)));
+          return zx::error(ZX_ERR_IO);
+        }
+        return Ufs::NotifyEventCallback(event, data);
+      });
+  auto clear_callback = fit::defer([] { TestUfs::SetStartupHostControllerCallback(nullptr); });
+
+  zx::result<> result = StartDriverExpectingResult(mock_device_, driver_test());
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.status_value(), ZX_ERR_IO);
+  EXPECT_FALSE(is_read->signaled());
+}
+
 }  // namespace ufs
