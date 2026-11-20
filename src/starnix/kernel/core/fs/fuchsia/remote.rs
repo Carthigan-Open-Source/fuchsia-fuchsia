@@ -1034,6 +1034,10 @@ impl FileSystemOps for RemoteNullFs {
         true
     }
 
+    fn has_bdi(&self) -> bool {
+        false
+    }
+
     fn rename(
         &self,
         _fs: &FileSystem,

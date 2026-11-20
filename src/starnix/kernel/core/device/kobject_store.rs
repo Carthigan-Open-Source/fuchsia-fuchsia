@@ -50,21 +50,9 @@ impl KObjectStore {
 
         // Generic Linux device and class registrations.
         register_cpu_devices(kernel);
+        let _ = self.bdi_class();
+        let _ = self.net_class();
         let _ = self.power_supply_class();
-
-        // TODO(https://fxbug.dev/452096300): Register backing_dev_info devices from actual
-        // superblocks instead of a hardcoded 0:80 stub.
-        registry
-            .add_numberless_device(
-                "0:80".into(),
-                /* parent = */ None,
-                self.get_or_create_class("bdi".into()),
-                |device, dir| {
-                    build_device_directory(device, dir);
-                    add_stub_attributes(dir, &["max_ratio", "read_ahead_kb"]);
-                },
-            )
-            .expect("can add bdi 0:80");
 
         // TODO(https://fxbug.dev/452096300): Replace hardcoded board/SoC stub devices with dynamic
         // device configuration.
@@ -161,6 +149,11 @@ impl KObjectStore {
                 .expect("can create soc device")
             })
             .clone()
+    }
+
+    /// Device class used for backing device info (`bdi`) devices (`/sys/class/bdi`).
+    pub fn bdi_class(&self) -> Class {
+        self.get_or_create_class("bdi".into())
     }
 
     /// Device class used for block devices.

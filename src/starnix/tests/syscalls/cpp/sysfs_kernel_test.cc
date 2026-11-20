@@ -84,6 +84,87 @@ TEST(SysfsHierarchyTest, DeviceSubsystemSymlinks) {
   EXPECT_THAT(access("/sys/devices/virtual/subsystem", F_OK), SyscallFailsWithErrno(ENOENT));
 }
 
+TEST(SysfsHierarchyTest, DefaultClassesAndCpuDevices) {
+  EXPECT_THAT(access("/sys/class/bdi", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/class/net", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/class/power_supply", F_OK), SyscallSucceeds());
+
+  EXPECT_THAT(access("/sys/devices/system/cpu/uevent", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/devices/system/cpu/online", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/devices/system/cpu/possible", F_OK), SyscallSucceeds());
+  if (test_helper::IsStarnix()) {
+    EXPECT_THAT(access("/sys/devices/system/cpu/cpufreq", F_OK), SyscallSucceeds());
+  }
+  EXPECT_THAT(access("/sys/devices/system/cpu/cpu0/uevent", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/devices/system/cpu/cpu0/topology", F_OK), SyscallSucceeds());
+  EXPECT_THAT(access("/sys/bus/cpu/devices/cpu0", F_OK), SyscallSucceeds());
+
+  EXPECT_EQ(ReadSymlink("/sys/devices/system/cpu/cpu0/subsystem"), "../../../../bus/cpu");
+  EXPECT_EQ(ReadSymlink("/sys/bus/cpu/devices/cpu0"), "../../../devices/system/cpu/cpu0");
+}
+
+TEST(SysfsHierarchyTest, BdiLifecycleOnMountAndUnmount) {
+  auto root_mount_info = test_helper::ReadMountInfoLine("/");
+  ASSERT_TRUE(root_mount_info.has_value());
+  std::string root_bdi = root_mount_info->major_minor;
+  if (test_helper::IsStarnix() || access(("/sys/class/bdi/" + root_bdi).c_str(), F_OK) == 0) {
+    EXPECT_THAT(access(("/sys/class/bdi/" + root_bdi + "/read_ahead_kb").c_str(), F_OK),
+                SyscallSucceeds());
+    EXPECT_THAT(access(("/sys/class/bdi/" + root_bdi + "/max_ratio").c_str(), F_OK),
+                SyscallSucceeds());
+    EXPECT_EQ(ReadSymlink("/sys/class/bdi/" + root_bdi), "../../devices/virtual/bdi/" + root_bdi);
+    EXPECT_EQ(ReadSymlink("/sys/devices/virtual/bdi/" + root_bdi + "/subsystem"),
+              "../../../../class/bdi");
+  }
+
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Requires CAP_SYS_ADMIN to mount filesystems";
+  }
+
+  test_helper::ScopedTempDir temp_dir;
+  auto tmpfs_mount_result =
+      test_helper::ScopedMount::Mount("tmpfs", temp_dir.path(), "tmpfs", MS_NODEV, nullptr);
+  ASSERT_THAT(tmpfs_mount_result, SyscallResultIsOk());
+  test_helper::ScopedMount tmpfs_mount = std::move(tmpfs_mount_result.value());
+
+  // tmpfs uses a no-op backing_dev_info and does not register an entry under /sys/class/bdi.
+  auto tmpfs_mount_info = test_helper::ReadMountInfoLine(temp_dir.path());
+  ASSERT_TRUE(tmpfs_mount_info.has_value());
+  std::string tmpfs_bdi_path = "/sys/class/bdi/" + tmpfs_mount_info->major_minor;
+  EXPECT_THAT(access(tmpfs_bdi_path.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+
+  fbl::unique_fd fuse_fd(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+  if (!fuse_fd.is_valid() && !test_helper::IsStarnix() && (errno == ENOENT || errno == ENODEV)) {
+    GTEST_SKIP() << "/dev/fuse is not available";
+  }
+  ASSERT_TRUE(fuse_fd.is_valid()) << strerror(errno);
+
+  std::string fuse_dir = temp_dir.path() + "/fuse";
+  std::string options =
+      "fd=" + std::to_string(fuse_fd.get()) + ",rootmode=40000,user_id=0,group_id=0";
+  auto fuse_mount_result = test_helper::ScopedMount::CreateDirAndMount(
+      "fuse", fuse_dir, "fuse", MS_NODEV | MS_NOSUID, options.c_str());
+  ASSERT_THAT(fuse_mount_result, SyscallResultIsOk());
+  test_helper::ScopedMount fuse_mount = std::move(fuse_mount_result.value());
+  fuse_fd.reset();
+
+  auto fuse_mount_info = test_helper::ReadMountInfoLine(fuse_dir);
+  ASSERT_TRUE(fuse_mount_info.has_value());
+  std::string bdi_name = fuse_mount_info->major_minor;
+  std::string class_bdi_path = "/sys/class/bdi/" + bdi_name;
+  std::string virtual_bdi_path = "/sys/devices/virtual/bdi/" + bdi_name;
+
+  EXPECT_THAT(access((class_bdi_path + "/read_ahead_kb").c_str(), F_OK), SyscallSucceeds());
+  EXPECT_THAT(access((class_bdi_path + "/max_ratio").c_str(), F_OK), SyscallSucceeds());
+  EXPECT_EQ(ReadSymlink(class_bdi_path), "../../devices/virtual/bdi/" + bdi_name);
+  EXPECT_EQ(ReadSymlink(virtual_bdi_path + "/subsystem"), "../../../../class/bdi");
+
+  fuse_mount.Unmount();
+
+  EXPECT_THAT(access(class_bdi_path.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(access(virtual_bdi_path.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+}
+
 class TracefsTest : public ::testing::Test {
  protected:
   void SetUp() override {

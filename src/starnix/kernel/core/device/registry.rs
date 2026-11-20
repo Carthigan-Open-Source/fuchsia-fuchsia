@@ -12,6 +12,7 @@ use crate::fs::devtmpfs::{
 use crate::fs::sysfs::build_device_directory;
 use crate::task::{CurrentTask, Kernel, register_delayed_release};
 use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
+use crate::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use crate::vfs::{FileOps, FsStr, FsString, NamespaceNode};
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -634,6 +635,41 @@ impl DeviceRegistry {
         }
         self.dispatch_uevent(UEventAction::Add, device.clone());
         Ok(device)
+    }
+
+    /// Adds a backing device info (`bdi`) class device for `dev_id`
+    /// (`/sys/class/bdi/<major>:<minor>`) to the device registry and dispatches
+    /// [`UEventAction::Add`].
+    ///
+    /// Returns `EEXIST` if a `bdi` device for `dev_id` is already registered. The returned
+    /// [`Device`] can be removed with [`Self::remove_device`] or
+    /// [`Self::remove_device_with_kernel`].
+    pub fn add_bdi_device(&self, dev_id: DeviceId) -> Result<Device, Errno> {
+        let name = dev_id.to_string();
+        self.add_numberless_device(
+            name.as_str().into(),
+            /* parent = */ None,
+            self.objects.bdi_class(),
+            |device, dir| {
+                build_device_directory(device, dir);
+                dir.entry(
+                    "max_ratio",
+                    StubBytesFile::new_node_with_data(
+                        bug_ref!("https://fxbug.dev/452096300"),
+                        b"100\n",
+                    ),
+                    mode!(IFREG, 0o644),
+                );
+                dir.entry(
+                    "read_ahead_kb",
+                    StubBytesFile::new_node_with_data(
+                        bug_ref!("https://fxbug.dev/322906857"),
+                        b"128\n",
+                    ),
+                    mode!(IFREG, 0o644),
+                );
+            },
+        )
     }
 
     /// Adds a network device to the device registry and dispatches [`UEventAction::Add`].

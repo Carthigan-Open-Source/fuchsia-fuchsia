@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::device::kobject::Device;
 use crate::security;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::fs_args::MountParams;
@@ -63,6 +64,9 @@ pub struct FileSystem {
     /// The device ID of this filesystem. Returned in the st_dev field when stating an inode in
     /// this filesystem.
     pub dev_id: DeviceId,
+
+    /// Backing device info (`bdi`) class device registered under `/sys/class/bdi/<dev_id>`, if any.
+    bdi_device: Option<Device>,
 
     /// A file-system global mutex to serialize rename operations.
     ///
@@ -186,12 +190,17 @@ impl FileSystem {
         let mount_options = security::sb_eat_lsm_opts(&kernel, &mut options.params)?;
         let security_state = security::file_system_init_security(&mount_options, &ops)?;
 
+        let dev_id = kernel.device_registry.next_anonymous_dev_id();
+        let bdi_device =
+            ops.has_bdi().then(|| kernel.device_registry.add_bdi_device(dev_id)).transpose()?;
+
         let file_system = Arc::new(FileSystem {
             kernel: kernel.weak_self.clone(),
             root: OnceLock::new(),
             ops: Box::new(ops),
             options,
-            dev_id: kernel.device_registry.next_anonymous_dev_id(),
+            dev_id,
+            bdi_device,
             rename_mutex: match fs_lockdep_type {
                 FsLockDepType::Normal => {
                     DynamicLockDepMutex::new::<FsRename>(FileSystemRenameToken::default())
@@ -637,6 +646,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
         false
     }
 
+    /// Returns whether this filesystem registers a backing device info (`bdi`) entry under
+    /// `/sys/class/bdi/<major>:<minor>`.
+    fn has_bdi(&self) -> bool {
+        self.is_storage_backed()
+    }
+
     /// Whether this file system uses external node IDs.
     ///
     /// If this is true, then the file system is responsible for assigning node IDs to its nodes.
@@ -730,6 +745,11 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
 
 impl Drop for FileSystem {
     fn drop(&mut self) {
+        if let Some(bdi_device) = self.bdi_device.take()
+            && let Some(kernel) = self.kernel.upgrade()
+        {
+            kernel.device_registry.remove_device_with_kernel(&kernel, bdi_device);
+        }
         self.ops.unmount();
     }
 }

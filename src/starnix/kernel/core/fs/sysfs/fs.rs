@@ -65,9 +65,7 @@ impl SysFs {
 
         dir.subdir("block", dir_mode, empty_dir);
         dir.subdir("bus", dir_mode, empty_dir);
-        dir.subdir("class", dir_mode, |dir| {
-            dir.subdir("net", dir_mode, empty_dir);
-        });
+
         dir.subdir("dev", dir_mode, |dir| {
             dir.subdir("char", dir_mode, empty_dir);
             dir.subdir("block", dir_mode, empty_dir);
@@ -236,28 +234,6 @@ mod tests {
             assert!(root.lookup("bus/soc/devices/soc0".into()).is_some());
             assert!(root.lookup("devices/soc0/revision".into()).is_some());
             assert!(root.lookup("devices/soc0/uevent".into()).is_some());
-
-            // Backing device info and power supply class.
-            assert!(root.lookup("class/bdi/0:80".into()).is_some());
-            assert!(root.lookup("devices/virtual/bdi/0:80/read_ahead_kb".into()).is_some());
-            assert!(root.lookup("class/power_supply".into()).is_some());
-            assert!(root.lookup("class/power_supply/battery".into()).is_none());
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn sysfs_registers_cpu_devices() {
-        spawn_kernel_and_run(async |current_task| {
-            let root = &current_task.kernel().device_registry.objects.root;
-
-            assert!(root.lookup("devices/system/cpu/uevent".into()).is_some());
-            assert!(root.lookup("devices/system/cpu/online".into()).is_some());
-            assert!(root.lookup("devices/system/cpu/possible".into()).is_some());
-            assert!(root.lookup("devices/system/cpu/cpufreq".into()).is_some());
-            assert!(root.lookup("devices/system/cpu/cpu0/uevent".into()).is_some());
-            assert!(root.lookup("devices/system/cpu/cpu0/topology".into()).is_some());
-            assert!(root.lookup("bus/cpu/devices/cpu0".into()).is_some());
         })
         .await;
     }
