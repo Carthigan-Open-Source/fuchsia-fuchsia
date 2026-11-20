@@ -117,7 +117,7 @@ impl SignalStackFrame {
         } else {
             task.kernel().vdso.sigreturn_offset
         };
-        let sigreturn_addr = task.mm()?.state.read().vdso_base.ptr() as u64 + vdso_sigreturn_offset;
+        let sigreturn_addr = task.mm()?.vdso_base().ptr() as u64 + vdso_sigreturn_offset;
         registers.r[30] = sigreturn_addr;
         if arch_width.is_arch32() {
             registers.r[14] = registers.r[30];
@@ -467,6 +467,7 @@ mod tests {
     use crate::testing::spawn_kernel_and_run;
     use extended_pstate::ExtendedPstateState;
     use starnix_uapi::signals::SIGUSR1;
+    use std::sync::Arc;
 
     fn sample_qregs() -> [u128; 32] {
         let mut qregs = [0u128; 32];
@@ -1286,5 +1287,36 @@ mod tests {
             get_pstate_extended_data(&ArchExtendedPstateStorage::State64(Box::new(sve_pstate)))
                 .expect("get_pstate_extended_data");
         assert_eq!(parse_pstate_extended_data(&sve_data, &mut restored32), error!(EINVAL));
+    }
+
+    #[::fuchsia::test]
+    async fn test_signal_stack_frame_populates_sigreturn_without_mm_lock() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = Arc::clone(current_task.mm().expect("task has mm"));
+            let vdso_base = UserAddress::from_ptr(0x1234_0000);
+            mm.set_vdso_base(vdso_base);
+
+            // Hold `mm.state` exclusively to prove `SignalStackFrame::new` reads `vdso_base`
+            // without acquiring the mm lock.
+            let _state_write_guard = mm.state.write();
+
+            let signal_state = SignalState::default();
+            let siginfo = SignalInfo::kernel(SIGUSR1);
+            let _frame = SignalStackFrame::new(
+                &current_task.task,
+                ArchWidth::Arch64,
+                &mut current_task.thread_state.registers,
+                &current_task.thread_state.extended_pstate,
+                &signal_state,
+                &siginfo,
+                sigaction_t::default(),
+                UserAddress::default(),
+            )
+            .expect("SignalStackFrame::new should succeed");
+
+            let expected = vdso_base.ptr() as u64 + current_task.kernel().vdso.sigreturn_offset;
+            assert_eq!(current_task.thread_state.registers.r[30], expected);
+        })
+        .await;
     }
 }

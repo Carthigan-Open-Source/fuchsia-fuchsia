@@ -769,6 +769,7 @@ pub fn load_executable(
         MappingOptions::DONT_SPLIT,
         MappingName::Vdso,
     )?;
+    mm.set_vdso_base(vdso_base_address);
 
     let auxv = {
         let creds = current_task.current_creds();
@@ -847,8 +848,6 @@ pub fn load_executable(
     mm_state.argv_end = stack.argv_end;
     mm_state.environ_start = stack.environ_start;
     mm_state.environ_end = stack.environ_end;
-
-    mm_state.vdso_base = vdso_base_address;
 
     let ptr_size: usize =
         if main_elf.arch_width.is_arch32() { size_of::<u32>() } else { size_of::<*const u8>() };

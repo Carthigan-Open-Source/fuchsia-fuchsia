@@ -246,6 +246,7 @@ impl TryFrom<i32> for DumpPolicy {
 }
 
 static_assertions::const_assert!(AtomicCell::<DumpPolicy>::is_lock_free());
+static_assertions::const_assert!(AtomicCell::<UserAddress>::is_lock_free());
 
 // Supported types of membarriers.
 pub enum MembarrierType {
@@ -432,9 +433,6 @@ pub struct MemoryManagerForkableState {
     pub argv_end: UserAddress,
     pub environ_start: UserAddress,
     pub environ_end: UserAddress,
-
-    /// vDSO location
-    pub vdso_base: UserAddress,
 
     /// Randomized regions:
     pub mmap_top: UserAddress,
@@ -4724,6 +4722,14 @@ pub struct MemoryManager {
     /// Whether this address space is dumpable.
     pub dumpable: AtomicCell<DumpPolicy>,
 
+    /// The address at which the vDSO is mapped.
+    ///
+    /// This is set when the executable is loaded and copied by `fork()`. It is kept out of
+    /// `MemoryManagerState` because every signal delivery reads it (to set the `sigreturn`
+    /// trampoline on arm64 and riscv64), and those reads must not wait for the state lock while
+    /// other threads map or unmap memory.
+    vdso_base: AtomicCell<UserAddress>,
+
     /// Maximum valid user address for this vmar.
     pub maximum_valid_user_address: UserAddress,
 
@@ -4928,6 +4934,7 @@ impl MemoryManager {
             }
             .into(),
             dumpable: AtomicCell::new(DumpPolicy::User),
+            vdso_base: AtomicCell::new(UserAddress::default()),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -5236,6 +5243,7 @@ impl MemoryManager {
             mapping_context: MappingContext { user_vmar, user_vmar_info, private_anonymous },
             state: target_state.into(),
             dumpable: AtomicCell::new(dumpable),
+            vdso_base: AtomicCell::new(source_mm.vdso_base.load()),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -5323,6 +5331,16 @@ impl MemoryManager {
     }
     pub fn executable_node(&self) -> Option<NamespaceNode> {
         self.state.read().executable_node.clone()
+    }
+
+    /// Returns the address at which the vDSO is mapped, without locking the state.
+    pub fn vdso_base(&self) -> UserAddress {
+        self.vdso_base.load()
+    }
+
+    /// Records the address at which the vDSO is mapped. Called when the executable is loaded.
+    pub fn set_vdso_base(&self, vdso_base: UserAddress) {
+        self.vdso_base.store(vdso_base);
     }
 
     #[track_caller]
@@ -11543,6 +11561,44 @@ mod tests {
             assert_eq!(priv_maps.len(), 1);
             assert_eq!(priv_maps[0].base, base3.ptr());
             assert_eq!(priv_maps[0].size, 2 * page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_vdso_base() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = Arc::clone(current_task.mm().expect("task has mm"));
+            assert_eq!(mm.vdso_base(), UserAddress::default());
+
+            let vdso_base = UserAddress::from_ptr(0x1234_0000);
+            mm.set_vdso_base(vdso_base);
+            {
+                // Reading `vdso_base` must not acquire `mm.state`.
+                let _state_write_guard = mm.state.write();
+                assert_eq!(mm.vdso_base(), vdso_base);
+            }
+
+            // `snapshot_of()` (fork) inherits `vdso_base` into an independent cell.
+            {
+                let child_task = current_task.clone_task_for_test(0, None);
+                let child_mm = child_task.mm().expect("child task has mm");
+                assert_eq!(child_mm.vdso_base(), vdso_base);
+                child_mm.set_vdso_base(UserAddress::from_ptr(0x5678_0000));
+                assert_eq!(mm.vdso_base(), vdso_base);
+            }
+
+            // `MemoryManager::exec()` resets `vdso_base` in the new address space.
+            let node = current_task.lookup_path_from_root("/".into()).unwrap();
+            let new_mm = MemoryManager::exec(
+                current_task.thread_group().root_vmar.unowned(),
+                current_task.running_state().mm.upgrade(),
+                node,
+                ArchWidth::Arch64,
+            )
+            .expect("failed to exec memory manager");
+            assert_eq!(new_mm.vdso_base(), UserAddress::default());
+            current_task.set_mm_for_test(new_mm);
         })
         .await;
     }
