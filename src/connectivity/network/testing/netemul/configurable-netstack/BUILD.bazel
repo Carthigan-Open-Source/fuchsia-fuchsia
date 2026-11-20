@@ -98,10 +98,7 @@ fx_package(
     testonly = True,
     components = [":component"],
     subpackages = ["//src/connectivity/network/netstack3:package-debug"],
-    visibility = [
-        "//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__",
-        "//src/connectivity/network/tests/getifaddrs:__pkg__",
-    ],
+    visibility = ["//src/connectivity/network:__subpackages__"],
 )
 
 fx_unittest_package(

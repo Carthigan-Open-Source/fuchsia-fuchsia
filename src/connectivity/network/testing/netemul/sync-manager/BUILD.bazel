@@ -63,7 +63,7 @@ fx_package(
     name = "sync-manager",
     testonly = True,
     components = [":component"],
-    visibility = ["//src/connectivity/network/testing/netemul/configurable-netstack/tests:__pkg__"],
+    visibility = ["//src/connectivity/network:__subpackages__"],
 )
 
 fx_component_manifest(

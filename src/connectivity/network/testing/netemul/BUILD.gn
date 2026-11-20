@@ -5,7 +5,6 @@
 group("tests") {
   testonly = true
   deps = [
-    "doc:tests",
     "runner:tests",
     "sync-manager:tests",
   ]
