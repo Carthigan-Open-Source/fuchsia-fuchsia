@@ -115,6 +115,7 @@ cc_test_executable("log_format_unittest_exe") {
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:log_message",
     "//src/developer/forensics/utils:logs",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",

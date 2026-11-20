@@ -480,8 +480,8 @@ TEST_F(WriterTest, FlushAndReadLogs) {
 )");
   ASSERT_TRUE(logs.first_timestamp.has_value());
   ASSERT_TRUE(logs.last_timestamp.has_value());
-  EXPECT_EQ(*logs.first_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(100)).get()));
-  EXPECT_EQ(*logs.last_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(200)).get()));
+  EXPECT_EQ(*logs.first_timestamp, kLogMessageBaseTimestamp + zx::msec(100));
+  EXPECT_EQ(*logs.last_timestamp, kLogMessageBaseTimestamp + zx::msec(200));
 }
 
 TEST_F(WriterTest, FlushAndReadLogsEmptyLogs) {

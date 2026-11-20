@@ -302,8 +302,7 @@ TEST_F(NamespaceInitTest, CreatePreviousLogsFile) {
   std::string log_file = MakeFilepath(RootdDir(), "log.system.previous_boot.txt");
   EXPECT_EQ(CreatePreviousLogsFile(&cobalt, /*max_decompressed_size=*/StorageSize::Kilobytes(128),
                                    logs_dir, log_file),
-            // BuildLogMessage()'s timestamp.
-            zx::time_boot(zx::sec(15604).get()));
+            kLogMessageBaseTimestamp);
 
   RunLoopUntilIdle();
 

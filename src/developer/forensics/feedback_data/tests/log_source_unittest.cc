@@ -9,6 +9,7 @@
 #include <lib/syslog/cpp/log_level.h>
 #include <lib/zx/time.h>
 
+#include <format>
 #include <memory>
 #include <vector>
 
@@ -19,7 +20,6 @@
 #include "src/developer/forensics/testing/stubs/diagnostics_archive.h"
 #include "src/developer/forensics/testing/stubs/diagnostics_batch_iterator.h"
 #include "src/developer/forensics/testing/unit_test_fixture.h"
-#include "src/lib/fxl/strings/string_printf.h"
 
 namespace forensics::feedback_data {
 namespace {
@@ -33,29 +33,27 @@ LogSink::MessageOr BuildOutputLogMessage(const std::string& text) {
 }
 
 std::string BuildInputLogMessage(const std::string& text) {
-  constexpr char fmt[] = R"JSON(
+  const zx::time_boot timestamp = kLogMessageBaseTimestamp + kTimestamp;
+  return std::format(R"JSON(
 [
-  {
-    "metadata": {
-      "timestamp": %zu,
+  {{
+    "metadata": {{
+      "timestamp": {},
       "severity": "INFO",
-      "pid": 7559,
-      "tid": 7687
-    },
-    "payload": {
-      "root": {
-      "message": {
-        "value": "%s"
-        }
-      }
-    }
-  }
+      "pid": {},
+      "tid": {}
+    }},
+    "payload": {{
+      "root": {{
+      "message": {{
+        "value": "{}"
+        }}
+      }}
+    }}
+  }}
 ]
-)JSON";
-
-  // Use the same timestamp as the message that BuildOutputLogMessage() expects.
-  const zx::time_boot timestamp = BuildOutputLogMessage(text).value().time();
-  return fxl::StringPrintf(fmt, timestamp.get(), text.c_str());
+)JSON",
+                     timestamp.get(), kLogMessageProcessId, kLogMessageThreadId, text);
 }
 
 bool operator==(const std::vector<LogSink::MessageOr>& lhs,

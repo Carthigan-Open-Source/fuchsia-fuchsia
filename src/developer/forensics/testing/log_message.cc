@@ -9,13 +9,6 @@
 #include <cstdint>
 
 namespace forensics {
-namespace {
-
-constexpr zx::time_boot kLogMessageBaseTimestamp = zx::time_boot(zx::sec(15604).to_nsecs());
-constexpr uint64_t kLogMessageProcessId = 7559;
-constexpr uint64_t kLogMessageThreadId = 7687;
-
-}  // namespace
 
 fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
                                            const zx::duration timestamp_offset,

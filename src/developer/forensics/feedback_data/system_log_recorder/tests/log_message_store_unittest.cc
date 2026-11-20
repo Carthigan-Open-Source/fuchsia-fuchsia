@@ -689,8 +689,7 @@ TEST_F(LogMessageStoreTest, ResetClearsBuffer) {
 }
 
 TEST_F(LogMessageStoreTest, IgnoresMessagesAtOrBeforeTimestamp) {
-  const zx::time_boot kIgnoreBeforeTimestamp =
-      zx::time_boot((zx::sec(15604) + zx::sec(1)).to_nsecs());
+  const zx::time_boot kIgnoreBeforeTimestamp = kLogMessageBaseTimestamp + zx::sec(1);
   SimpleRedactor redactor(/*count_calls=*/true);
   LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, &redactor, MakeIdentityEncoder(),
                         kIgnoreBeforeTimestamp);
@@ -712,8 +711,7 @@ TEST_F(LogMessageStoreTest, IgnoresMessagesAtOrBeforeTimestamp) {
 }
 
 TEST_F(LogMessageStoreTest, ResetClearsIgnoreBeforeTimestamp) {
-  const zx::time_boot kIgnoreBeforeTimestamp =
-      zx::time_boot((zx::sec(15604) + zx::sec(1)).to_nsecs());
+  const zx::time_boot kIgnoreBeforeTimestamp = kLogMessageBaseTimestamp + zx::sec(1);
   LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, GetIdentityRedactor(),
                         MakeIdentityEncoder(), kIgnoreBeforeTimestamp);
 

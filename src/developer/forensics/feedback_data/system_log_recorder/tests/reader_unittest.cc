@@ -186,8 +186,8 @@ message
   EXPECT_FALSE(result->is_at_capacity);
   EXPECT_EQ(result->deduplicated_message_count, 7u);
   EXPECT_EQ(result->message_count, 9u);
-  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
-  EXPECT_EQ(result->last_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(5)).to_nsecs()));
+  EXPECT_EQ(result->first_timestamp, kLogMessageBaseTimestamp);
+  EXPECT_EQ(result->last_timestamp, kLogMessageBaseTimestamp + zx::msec(5));
 }
 
 TEST(ReaderTest, SortsMessagesDifferentTimestampLength) {
@@ -307,8 +307,8 @@ TEST(ReaderTest, SortsMessagesMultipleFiles) {
   EXPECT_FALSE(result->is_at_capacity);
   EXPECT_EQ(result->deduplicated_message_count, 7u);
   EXPECT_EQ(result->message_count, 9u);
-  EXPECT_EQ(result->first_timestamp, zx::time_boot(zx::sec(15604).to_nsecs()));
-  EXPECT_EQ(result->last_timestamp, zx::time_boot((zx::sec(15604) + zx::msec(5)).to_nsecs()));
+  EXPECT_EQ(result->first_timestamp, kLogMessageBaseTimestamp);
+  EXPECT_EQ(result->last_timestamp, kLogMessageBaseTimestamp + zx::msec(5));
 }
 
 TEST(ReaderTest, PreservesSingleLineLog) {

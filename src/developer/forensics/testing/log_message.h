@@ -8,15 +8,20 @@
 #include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/zx/time.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace forensics {
 
+inline constexpr zx::time_boot kLogMessageBaseTimestamp = zx::time_boot(zx::sec(15604).to_nsecs());
+inline constexpr uint64_t kLogMessageProcessId = 7559;
+inline constexpr uint64_t kLogMessageThreadId = 7687;
+
 // Returns a LogMessage with the given severity, message and optional tags.
 //
-// The process and thread ids are constants. The timestamp is a constant plus the optionally
-// provided offset.
+// The process and thread ids are set to |kLogMessageProcessId| and |kLogMessageThreadId|. The
+// timestamp is |kLogMessageBaseTimestamp| plus the optionally provided offset.
 fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::string& text,
                                            const zx::duration timestamp_offset = zx::duration(0),
                                            const std::vector<std::string>& tags = {});
