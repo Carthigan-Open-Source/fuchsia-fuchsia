@@ -338,6 +338,32 @@
                 "request_key04",
                 "request_key05",
                 "request_key06",
+
+                // TODO(https://fxbug.dev/588314397): Missing /proc/sys/fs/protected_regular.
+                "open16",
+
+                // TODO(https://fxbug.dev/588315892): New LTP tests failing due to unsupported
+                // kernel configs or missing sysfs/procfs/device entries.
+                "swapon04",
+                "sys_bdi01",
+                "sys_block_size01",
+                "sys_clockevents01",
+                "sys_clocksource01",
+                "sys_cpu_smt01",
+                "sys_cpu_topology02",
+                "sys_kernel01",
+                "sys_mm_swap01",
+                "sys_net01",
+                "sys_net02",
+                "sys_net03",
+                "sys_net04",
+                "sys_rtc01",
+                "sys_thp01",
+                "sys_wakeup01",
+
+                // TODO(https://fxbug.dev/588318985): Starnix merges adjacent anonymous private
+                // VMAs across fork().
+                "vma01",
             ],
         },
         {
