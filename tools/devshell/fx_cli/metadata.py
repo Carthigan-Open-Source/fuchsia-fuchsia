@@ -7,9 +7,11 @@
 import contextlib
 import dataclasses
 import importlib
+import os
 import pathlib
 import re
 import types
+from collections.abc import Mapping
 from importlib import resources
 
 data: types.ModuleType | None
@@ -19,6 +21,19 @@ except ImportError:
     data = None
 
 _FEATURE_SPEC_LINE_RE = re.compile(r'^"([^"|]+)\|(enabled|disabled)\|(.*)"$')
+
+
+def _normalize_build_dir(
+    fuchsia_dir: pathlib.Path, raw: str
+) -> pathlib.Path | None:
+    """Normalize a build directory path matching vars.sh:_fx-normalize-build-dir."""
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if cleaned.startswith("//"):
+        return fuchsia_dir / cleaned.lstrip("/")
+    candidate = pathlib.Path(cleaned)
+    return candidate if candidate.is_absolute() else fuchsia_dir / candidate
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,3 +137,33 @@ def load_optional_features_meta(
         )
         for name, (default_en, desc_lines) in grouped.items()
     )
+
+
+def resolve_build_dir(
+    fuchsia_dir: pathlib.Path,
+    build_dir_override: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> pathlib.Path | None:
+    """Resolve the active Fuchsia build directory without invoking bash."""
+    env_map = os.environ if env is None else env
+    for raw in (
+        build_dir_override,
+        env_map.get("_FX_BUILD_DIR"),
+        env_map.get("FUCHSIA_BUILD_DIR"),
+    ):
+        if (
+            raw is not None
+            and (normalized := _normalize_build_dir(fuchsia_dir, raw))
+            is not None
+        ):
+            return normalized
+    fx_build_dir_file = fuchsia_dir / ".fx-build-dir"
+    if fx_build_dir_file.is_file():
+        try:
+            lines = fx_build_dir_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if lines:
+            return _normalize_build_dir(fuchsia_dir, lines[0])
+    return None

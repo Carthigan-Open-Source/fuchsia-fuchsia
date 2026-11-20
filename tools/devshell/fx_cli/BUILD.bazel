@@ -72,6 +72,7 @@ host_py_test(
         "builder.py",
         "builder_test.py",
         "registry.py",
+        "test_utils.py",
     ],
     imports = ["."],
     main = "builder_test.py",
@@ -87,6 +88,7 @@ host_py_test(
         "metadata.py",
         "metrics.py",
         "metrics_test.py",
+        "test_utils.py",
     ],
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
@@ -135,6 +137,7 @@ host_py_test(
         "metadata.py",
         "metrics.py",
         "registry.py",
+        "test_utils.py",
     ],
     data = [
         "//scripts:fx",

@@ -23,6 +23,7 @@ from unittest import mock
 
 import metadata
 import metrics
+import test_utils
 
 _GA4_QUERY_FRAGMENT = (
     "\x61\x70\x69\x5f\x73\x65\x63\x72\x65\x74="
@@ -1102,6 +1103,24 @@ class MetricsTest(unittest.TestCase):
             )
         self.assertEqual(ev_stat["params"]["args_json_size"], 0)
 
+    def test_resolve_build_dir_normalization(self) -> None:
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "//out/from_file/\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            metrics._resolve_build_dir(
+                self.fuchsia_dir, {"_FX_BUILD_DIR": "///out/custom///"}
+            ),
+            self.fuchsia_dir / "out" / "custom",
+        )
+        self.assertEqual(
+            metrics._resolve_build_dir(
+                self.fuchsia_dir,
+                {"_FX_BUILD_DIR": "//", "FUCHSIA_BUILD_DIR": "   "},
+            ),
+            self.fuchsia_dir / "out" / "from_file",
+        )
+
     def test_build_user_properties_and_abfs_cog_flags(self) -> None:
         abfs_ws = self.root_dir / "abfs_ws"
         abfs_fuchsia = abfs_ws / "fuchsia"
@@ -1551,7 +1570,7 @@ class MetricsTest(unittest.TestCase):
             0,
             "false",
             "false",
-            env=env_map,
+            env=test_utils.isolated_python_env(env_map),
         )
         self.assertEqual(ev_actions["params"]["target_count"], 7)
         self.assertEqual(ev_actions["params"]["is_clean_build"], 0)

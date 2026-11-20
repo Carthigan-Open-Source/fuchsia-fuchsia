@@ -152,8 +152,10 @@ def _apply_global_env(
     fuchsia_dir: pathlib.Path, parsed: GlobalArgs, argv: Sequence[str]
 ) -> None:
     os.environ["FUCHSIA_DIR"] = str(fuchsia_dir)
-    if "FUCHSIA_OUT_DIR" not in os.environ:
+    if not os.environ.get("FUCHSIA_OUT_DIR"):
         os.environ["FUCHSIA_OUT_DIR"] = str(fuchsia_dir / "out")
+    os.environ.pop("PYTHONHOME", None)
+    os.environ.pop("PYTHONSAFEPATH", None)
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     if existing_pythonpath:
         if str(fuchsia_dir) not in existing_pythonpath.split(":"):
@@ -178,22 +180,19 @@ def _apply_global_env(
 
     if parsed.build_dir is not None:
         os.environ.pop("FUCHSIA_BUILD_DIR", None)
-        bdir_clean = parsed.build_dir.rstrip("/") or parsed.build_dir
+        bdir_clean = parsed.build_dir.rstrip("/")
         if bdir_clean.startswith("//"):
-            os.environ["_FX_BUILD_DIR"] = f"{fuchsia_dir}/{bdir_clean[2:]}"
+            os.environ[
+                "_FX_BUILD_DIR"
+            ] = f"{fuchsia_dir}/{bdir_clean.lstrip('/')}"
         else:
             os.environ["_FX_BUILD_DIR"] = bdir_clean
             os.environ["FUCHSIA_BUILD_DIR_FROM_FX"] = bdir_clean
 
     if not os.environ.get("PYTHONPYCACHEPREFIX"):
-        resolved_bdir = fx_builtins.resolve_build_dir(
-            fuchsia_dir, parsed.build_dir
-        )
-        if resolved_bdir is not None and resolved_bdir.is_dir():
-            pycache_base = str(resolved_bdir)
-        else:
-            pycache_base = os.environ["FUCHSIA_OUT_DIR"]
-        os.environ["PYTHONPYCACHEPREFIX"] = f"{pycache_base}/__pycache__"
+        os.environ[
+            "PYTHONPYCACHEPREFIX"
+        ] = f"{os.environ['FUCHSIA_OUT_DIR']}/_build_caches/__pycache__"
 
     if parsed.target_device is not None:
         os.environ.pop("FUCHSIA_DEVICE_ADDR", None)
@@ -854,11 +853,7 @@ def main(
         print(msg, file=err)
         return 1
 
-    synthesized_pycache = os.environ.pop("_FX_SYNTHESIZED_PYCACHE", "") == "1"
     orig_env = dict(os.environ)
-    if synthesized_pycache:
-        orig_env.pop("PYTHONPYCACHEPREFIX", None)
-        os.environ.pop("PYTHONPYCACHEPREFIX", None)
     _apply_global_env(fuchsia_dir, parsed, raw_argv)
 
     if parsed.command_name == "fx-reentry":

@@ -28,6 +28,7 @@ if (is_host) {
       "__init__.py",
       "builder.py",
       "registry.py",
+      "test_utils.py",
     ]
     libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
   }
@@ -77,6 +78,7 @@ if (is_host) {
       "metadata.py",
       "metrics.py",
       "registry.py",
+      "test_utils.py",
     ]
     libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
     data_package_name = "data"
@@ -95,6 +97,7 @@ if (is_host) {
       "__init__.py",
       "metadata.py",
       "metrics.py",
+      "test_utils.py",
     ]
     data_package_name = "data"
     data_sources = [

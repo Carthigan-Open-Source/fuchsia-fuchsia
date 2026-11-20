@@ -20,6 +20,7 @@ from typing import Self, TextIO
 from unittest import mock
 
 import builder
+import test_utils
 from build.scripts import lock_utils
 
 
@@ -2131,7 +2132,7 @@ class BuilderHelpersTest(_BuilderTestBase):
                 script_to_run = extract_dir / "builder.py"
             completed = subprocess.run(
                 [sys.executable, "-S", str(script_to_run), "--help"],
-                env={"PYTHONSAFEPATH": "1"},
+                env=test_utils.isolated_python_env({"PYTHONSAFEPATH": "1"}),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -2160,7 +2161,7 @@ class BuilderHelpersTest(_BuilderTestBase):
             )
             completed = subprocess.run(
                 [sys.executable, "-S", str(staged_builder_py), "--help"],
-                env={"PYTHONSAFEPATH": "1"},
+                env=test_utils.isolated_python_env({"PYTHONSAFEPATH": "1"}),
                 capture_output=True,
                 text=True,
                 check=False,

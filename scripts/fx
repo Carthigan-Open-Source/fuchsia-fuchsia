@@ -322,29 +322,14 @@ elif [[ "${FX_PYTHON_CLI:-0}" != "0" ]]; then
       { [[ -d "${_fuchsia_out_dir}" ]] || mkdir -p "${_fuchsia_out_dir}"; } 2>/dev/null &&
         setfattr -n casfs.exclude -v 1 "${_fuchsia_out_dir}" 2>/dev/null || true
     fi
-    if [[ "${PYTHONHOME:-}" == *"/_fx_host_tools/"* ]]; then
-      unset PYTHONHOME PYTHONPATH PYTHONSAFEPATH
+    # Clear inherited Python runtime overrides before launching vendored Python
+    # so the Python front door runs cleanly even when fx is invoked from an
+    # external Python environment (e.g. a Bazel py_test or virtualenv).
+    if [[ "${PYTHONHOME:-}:${PYTHONPATH:-}" == *"/_fx_host_tools/"* ]]; then
+      unset PYTHONPATH
     fi
-    unset _FX_SYNTHESIZED_PYCACHE
-    if [[ -z "${PYTHONPYCACHEPREFIX:-}" ]]; then
-      if [[ -f "${fuchsia_dir}/.fx-build-dir" ]]; then
-        _fx_build_dir="$(<"${fuchsia_dir}/.fx-build-dir")"
-        if [[ "${_fx_build_dir}" == //* ]]; then
-          _fx_build_dir="${fuchsia_dir}/${_fx_build_dir#//}"
-        elif [[ "${_fx_build_dir:0:1}" != "/" ]]; then
-          _fx_build_dir="${fuchsia_dir}/${_fx_build_dir}"
-        fi
-        if [[ -d "${_fx_build_dir}" ]]; then
-          export PYTHONPYCACHEPREFIX="${_fx_build_dir}/__pycache__"
-        else
-          export PYTHONPYCACHEPREFIX="${_fuchsia_out_dir}/__pycache__"
-        fi
-        unset _fx_build_dir
-      else
-        export PYTHONPYCACHEPREFIX="${_fuchsia_out_dir}/__pycache__"
-      fi
-      export _FX_SYNTHESIZED_PYCACHE=1
-    fi
+    unset PYTHONHOME PYTHONSAFEPATH
+    export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${_fuchsia_out_dir}/_build_caches/__pycache__}"
     unset _fuchsia_out_dir
     export FUCHSIA_DIR="${fuchsia_dir}"
     export _FX_START_TIME_MICROS="${start_time}"

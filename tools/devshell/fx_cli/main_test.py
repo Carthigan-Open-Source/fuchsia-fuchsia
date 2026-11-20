@@ -17,11 +17,12 @@ import tempfile
 import time
 import unittest
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, TextIO
 from unittest import mock
 
 import main as fx_main
+import test_utils
 
 
 def _bound_arg(mock_fn: mock.MagicMock, index: int, name: str) -> Any:
@@ -72,34 +73,19 @@ def _locate_scripts_fx() -> pathlib.Path | None:
     return None
 
 
-def _isolated_python_env(
-    extra_env: Mapping[str, str],
-    *,
-    executable: str = sys.executable,
-    version_info: tuple[int, int] = (
-        sys.version_info.major,
-        sys.version_info.minor,
-    ),
-) -> dict[str, str]:
-    """Build a minimal env for running sys.executable without workspace PYTHONPATH.
+def _python_launcher(executable: str = sys.executable) -> str:
+    """Return a Python executable safe to run after PYTHONHOME is unset.
 
-    Under Bazel host_py_test, sys.executable points to the compact
-    @prebuilt_python interpreter (`python<X>.<Y>-real`) whose stdlib lives in a
-    sibling `lib_python<X>.<Y>.zip`. Pass only PYTHONHOME and that stdlib zip so
-    CPython can start on isolated Swarming shards without exposing workspace or
-    runfiles paths on sys.path.
+    Under Bazel host_py_test, sys.executable is @prebuilt_python's
+    `python<X>.<Y>-real`, which relies on its sibling `python3` launcher script
+    to restore PYTHONHOME and `lib_python<X>.<Y>.zip` when callers like
+    `scripts/fx` unset ambient PYTHONHOME.
     """
-    env = dict(extra_env)
-    # Do not call .resolve(): python<X>.<Y>-real is a symlink pointing outside
-    # the compact runtime directory.
     py_path = pathlib.Path(executable).absolute()
-    stdlib_zip = (
-        py_path.parent / f"lib_python{version_info[0]}.{version_info[1]}.zip"
-    )
-    if py_path.name.endswith("-real") and stdlib_zip.is_file():
-        env["PYTHONHOME"] = str(py_path.parent)
-        env["PYTHONPATH"] = str(stdlib_zip)
-    return env
+    launcher = py_path.parent / "python3"
+    if py_path.name.endswith("-real") and launcher.is_file():
+        return str(launcher)
+    return executable
 
 
 class MainTest(unittest.TestCase):
@@ -1274,7 +1260,8 @@ class MainTest(unittest.TestCase):
         self.assertIn("ran:sync", res_on.stdout)
         self.assertIn(f"PATH={scripts_dir}:", res_on.stdout)
         self.assertIn(
-            f"PYCACHE={self.fuchsia_dir}/out/__pycache__", res_on.stdout
+            f"PYCACHE={self.fuchsia_dir}/out/_build_caches/__pycache__",
+            res_on.stdout,
         )
         self.assertIn("ran:python-main:-S", res_on.stdout)
         self.assertIn("main.py get-src-dir", res_on.stdout)
@@ -1287,7 +1274,8 @@ class MainTest(unittest.TestCase):
         self.assertGreater(len(fx_bash_ver_lines[0]), len("FX_BASH_VER="))
         self.assertIn("EXPORTED_BASH_VER=\n", res_on.stdout)
 
-        # //out/... in .fx-build-dir resolves under fuchsia_dir for PYTHONPYCACHEPREFIX
+        # Even with an existing build directory in .fx-build-dir, PYTHONPYCACHEPREFIX
+        # stays under $FUCHSIA_OUT_DIR/_build_caches/__pycache__ (independent of build dir).
         from_file_dir = self.fuchsia_dir / "out" / "from_file"
         from_file_dir.mkdir(parents=True, exist_ok=True)
         (self.fuchsia_dir / ".fx-build-dir").write_text(
@@ -1302,9 +1290,176 @@ class MainTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_ds.returncode, 0, msg=res_ds.stderr)
-        self.assertIn(f"PYCACHE={from_file_dir}/__pycache__", res_ds.stdout)
+        self.assertIn(
+            f"PYCACHE={self.fuchsia_dir}/out/_build_caches/__pycache__",
+            res_ds.stdout,
+        )
 
-    def test_scripts_fx_legacy_fallback_sync_and_synthesized_pycache(
+        # Custom FUCHSIA_OUT_DIR places the cache under $FUCHSIA_OUT_DIR/_build_caches.
+        custom_out = self.fuchsia_dir / "custom_out"
+        res_custom_out = subprocess.run(
+            [str(fx_copy), "get-src-dir"],
+            cwd=str(self.fuchsia_dir),
+            env=env_on | {"FUCHSIA_OUT_DIR": str(custom_out)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_custom_out.returncode, 0, msg=res_custom_out.stderr
+        )
+        self.assertIn(
+            f"PYCACHE={custom_out}/_build_caches/__pycache__",
+            res_custom_out.stdout,
+        )
+
+    def test_scripts_fx_real_python_does_not_create_build_dir_pycache(
+        self,
+    ) -> None:
+        fx_copy = self._setup_scripts_fx_sandbox(
+            vars_sh_script="exit 0\n",
+            py3_script=f'#!/bin/bash\nexec "{_python_launcher()}" "$@"\n',
+        )
+        cli_dir = self.fuchsia_dir / "tools" / "devshell" / "fx_cli"
+        (cli_dir / "_helper_mod.py").write_text(
+            "VALUE = 42\n", encoding="utf-8"
+        )
+        (cli_dir / "main.py").write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(cli_dir)!r})\n"
+            "import _helper_mod\n"
+            "print(_helper_mod.VALUE)\n",
+            encoding="utf-8",
+        )
+        # Simulate post-`fx clean` build directory (exists with args.gn only).
+        build_dir = self.fuchsia_dir / "out" / "cleaned"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.gn").write_text("", encoding="utf-8")
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/cleaned\n", encoding="utf-8"
+        )
+
+        run_env = os.environ | {
+            "_FX_TEST_FUCHSIA_DIR": str(self.fuchsia_dir),
+            "FX_PYTHON_CLI": "1",
+        }
+        run_env.pop("PYTHONPYCACHEPREFIX", None)
+        run_env.pop("PYTHONDONTWRITEBYTECODE", None)
+        run_env.pop("FUCHSIA_OUT_DIR", None)
+
+        res = subprocess.run(
+            [str(fx_copy), "get-src-dir"],
+            cwd=str(self.fuchsia_dir),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("42", res.stdout)
+        self.assertFalse((build_dir / "__pycache__").exists())
+        self.assertTrue(
+            (
+                self.fuchsia_dir / "out" / "_build_caches" / "__pycache__"
+            ).is_dir()
+        )
+
+    def test_scripts_fx_clears_ambient_pythonhome_and_pythonsafepath(
+        self,
+    ) -> None:
+        fx_copy = self._setup_scripts_fx_sandbox(
+            vars_sh_script="exit 0\n",
+            py3_script=(
+                "#!/bin/bash\n"
+                'echo "PYTHONHOME=${PYTHONHOME-<UNSET>}"\n'
+                'echo "PYTHONSAFEPATH=${PYTHONSAFEPATH-<UNSET>}"\n'
+                'echo "PYTHONPATH=${PYTHONPATH-<UNSET>}"\n'
+            ),
+        )
+        run_env = os.environ | {
+            "_FX_TEST_FUCHSIA_DIR": str(self.fuchsia_dir),
+            "FX_PYTHON_CLI": "1",
+            "PYTHONHOME": str(self.fuchsia_dir / "nonexistent/prebuilt_python"),
+            "PYTHONSAFEPATH": "1",
+            "PYTHONPATH": "/caller/pythonpath",
+        }
+
+        res = subprocess.run(
+            [str(fx_copy), "get-src-dir"],
+            cwd=str(self.fuchsia_dir),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("PYTHONHOME=<UNSET>", res.stdout)
+        self.assertIn("PYTHONSAFEPATH=<UNSET>", res.stdout)
+        self.assertIn("PYTHONPATH=/caller/pythonpath", res.stdout)
+
+        # Staged /_fx_host_tools/ PYTHONHOME clears PYTHONPATH as well.
+        staged_home_env = run_env | {
+            "PYTHONHOME": str(
+                self.fuchsia_dir / "out/_fx_host_tools/foo/runtime"
+            ),
+            "PYTHONPATH": "/caller/pythonpath",
+        }
+        res_staged_home = subprocess.run(
+            [str(fx_copy), "get-src-dir"],
+            cwd=str(self.fuchsia_dir),
+            env=staged_home_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_staged_home.returncode, 0, msg=res_staged_home.stderr
+        )
+        self.assertIn("PYTHONHOME=<UNSET>", res_staged_home.stdout)
+        self.assertIn("PYTHONSAFEPATH=<UNSET>", res_staged_home.stdout)
+        self.assertIn("PYTHONPATH=<UNSET>", res_staged_home.stdout)
+
+        # Staged /_fx_host_tools/ PYTHONPATH is cleared even when PYTHONHOME is unset.
+        staged_path_env = run_env | {
+            "PYTHONPATH": str(
+                self.fuchsia_dir / "out/_fx_host_tools/foo/runtime/lib"
+            ),
+        }
+        staged_path_env.pop("PYTHONHOME", None)
+        res_staged_path = subprocess.run(
+            [str(fx_copy), "get-src-dir"],
+            cwd=str(self.fuchsia_dir),
+            env=staged_path_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res_staged_path.returncode, 0, msg=res_staged_path.stderr
+        )
+        self.assertIn("PYTHONHOME=<UNSET>", res_staged_path.stdout)
+        self.assertIn("PYTHONSAFEPATH=<UNSET>", res_staged_path.stdout)
+        self.assertIn("PYTHONPATH=<UNSET>", res_staged_path.stdout)
+
+        # Also verify _apply_global_env clears inherited PYTHONHOME and
+        # PYTHONSAFEPATH when main.py is invoked directly.
+        parsed = fx_main.parse_global_args(["get-src-dir"])
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PYTHONHOME": "/nonexistent/python",
+                "PYTHONSAFEPATH": "1",
+            },
+            clear=True,
+        ):
+            fx_main._apply_global_env(self.fuchsia_dir, parsed, ["get-src-dir"])
+            self.assertNotIn("PYTHONHOME", os.environ)
+            self.assertNotIn("PYTHONSAFEPATH", os.environ)
+            self.assertEqual(
+                os.environ.get("PYTHONPATH"), str(self.fuchsia_dir)
+            )
+
+    def test_scripts_fx_legacy_fallback_sync_and_pycache(
         self,
     ) -> None:
         fx_copy = self._setup_scripts_fx_sandbox(
@@ -1318,14 +1473,10 @@ class MainTest(unittest.TestCase):
                 "#!/bin/bash\n"
                 'echo "PY3_ARG1=$1"\n'
                 'echo "PY3_ARG2=$2"\n'
-                'echo "PY3_SYNTH=${_FX_SYNTHESIZED_PYCACHE-}"\n'
+                'echo "PY3_SYNTH=${_FX_SYNTHESIZED_PYCACHE-<unset>}"\n'
                 'echo "PY3_PYCACHE=${PYTHONPYCACHEPREFIX-}"\n'
                 'echo "PY3_START=${_FX_START_TIME_MICROS-}"\n'
                 'if [[ "${3:-}" == "unregistered-cmd" ]]; then\n'
-                '  if [[ "${_FX_SYNTHESIZED_PYCACHE:-}" == "1" ]]; then\n'
-                "    unset PYTHONPYCACHEPREFIX\n"
-                "  fi\n"
-                "  unset _FX_SYNTHESIZED_PYCACHE\n"
                 "  export _FX_LEGACY_FALLBACK=1\n"
                 "  shift 2\n"
                 '  exec "${_FX_TEST_FUCHSIA_DIR}/scripts/fx" "$@"\n'
@@ -1343,8 +1494,12 @@ class MainTest(unittest.TestCase):
         ):
             base_env.pop(var, None)
 
-        # Case A: legacy fallback runs sync once, synthesizes pycache, strips it before
-        # fallback, and forwards start_time.
+        expected_default_pycache = (
+            f"{self.fuchsia_dir}/out/_build_caches/__pycache__"
+        )
+
+        # Case A: legacy fallback runs sync once, sets shared _build_caches
+        # pycache without _FX_SYNTHESIZED_PYCACHE, and forwards start_time.
         env_a = base_env | {"FX_PYTHON_CLI": "1"}
         res_a = subprocess.run(
             [str(fx_copy), "unregistered-cmd"],
@@ -1366,8 +1521,9 @@ class MainTest(unittest.TestCase):
             ),
             lines_a,
         )
-        self.assertIn("PY3_SYNTH=1", lines_a)
-        self.assertIn("LEGACY_PYCACHE=<unset>", lines_a)
+        self.assertIn("PY3_SYNTH=<unset>", lines_a)
+        self.assertIn(f"PY3_PYCACHE={expected_default_pycache}", lines_a)
+        self.assertIn(f"LEGACY_PYCACHE={expected_default_pycache}", lines_a)
         py3_start = next(
             (
                 line.split("=", 1)[1]
@@ -1387,11 +1543,10 @@ class MainTest(unittest.TestCase):
         self.assertTrue(bool(legacy_start), lines_a)
         self.assertEqual(py3_start, legacy_start)
 
-        # Case B: caller-supplied PYTHONPYCACHEPREFIX clears stale _FX_SYNTHESIZED_PYCACHE.
+        # Case B: caller-supplied PYTHONPYCACHEPREFIX is preserved.
         env_b = base_env | {
             "FX_PYTHON_CLI": "1",
             "PYTHONPYCACHEPREFIX": "/caller/custom/pycache",
-            "_FX_SYNTHESIZED_PYCACHE": "1",
         }
         res_b = subprocess.run(
             [str(fx_copy), "get-src-dir"],
@@ -1404,7 +1559,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(res_b.returncode, 0, msg=res_b.stderr)
         lines_b = res_b.stdout.splitlines()
         self.assertIn("PY3_PYCACHE=/caller/custom/pycache", lines_b)
-        self.assertIn("PY3_SYNTH=", lines_b)
+        self.assertIn("PY3_SYNTH=<unset>", lines_b)
 
     def test_apply_global_env_clears_ambient_fuchsia_build_dir_on_dir_flag(
         self,
@@ -1735,31 +1890,54 @@ class MainTest(unittest.TestCase):
         (self.fuchsia_dir / ".fx-build-dir").write_text(
             "//out/from_file\n", encoding="utf-8"
         )
+        expected_pycache = f"{self.fuchsia_dir}/out/_build_caches/__pycache__"
         os.environ.pop("PYTHONPYCACHEPREFIX", None)
+        os.environ.pop("FUCHSIA_OUT_DIR", None)
         parsed = fx_main.parse_global_args(
             ["get-src-dir"], fuchsia_dir=self.fuchsia_dir
         )
         fx_main._apply_global_env(self.fuchsia_dir, parsed, ["get-src-dir"])
         self.assertEqual(
-            os.environ.get("PYTHONPYCACHEPREFIX"),
-            f"{from_file}/__pycache__",
+            os.environ.get("PYTHONPYCACHEPREFIX"), expected_pycache
         )
 
         custom_dir = self.fuchsia_dir / "out" / "custom_ds"
         custom_dir.mkdir(parents=True, exist_ok=True)
         os.environ.pop("PYTHONPYCACHEPREFIX", None)
+        os.environ.pop("FUCHSIA_OUT_DIR", None)
         parsed2 = fx_main.parse_global_args(
-            ["--dir", "//out/custom_ds", "get-src-dir"],
+            ["--dir", "///out/custom_ds///", "get-src-dir"],
             fuchsia_dir=self.fuchsia_dir,
         )
         fx_main._apply_global_env(
             self.fuchsia_dir,
             parsed2,
-            ["--dir", "//out/custom_ds", "get-src-dir"],
+            ["--dir", "///out/custom_ds///", "get-src-dir"],
         )
+        self.assertEqual(os.environ.get("_FX_BUILD_DIR"), str(custom_dir))
+        self.assertEqual(
+            os.environ.get("PYTHONPYCACHEPREFIX"), expected_pycache
+        )
+
+        # Custom FUCHSIA_OUT_DIR is honored for PYTHONPYCACHEPREFIX.
+        custom_out = self.fuchsia_dir / "custom_out_env"
+        os.environ.pop("PYTHONPYCACHEPREFIX", None)
+        os.environ["FUCHSIA_OUT_DIR"] = str(custom_out)
+        fx_main._apply_global_env(self.fuchsia_dir, parsed, ["get-src-dir"])
         self.assertEqual(
             os.environ.get("PYTHONPYCACHEPREFIX"),
-            f"{custom_dir}/__pycache__",
+            f"{custom_out}/_build_caches/__pycache__",
+        )
+
+        # Empty FUCHSIA_OUT_DIR falls back to $FUCHSIA_DIR/out (matching vars.sh).
+        os.environ.pop("PYTHONPYCACHEPREFIX", None)
+        os.environ["FUCHSIA_OUT_DIR"] = ""
+        fx_main._apply_global_env(self.fuchsia_dir, parsed, ["get-src-dir"])
+        self.assertEqual(
+            os.environ.get("FUCHSIA_OUT_DIR"), str(self.fuchsia_dir / "out")
+        )
+        self.assertEqual(
+            os.environ.get("PYTHONPYCACHEPREFIX"), expected_pycache
         )
 
     @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
@@ -1974,7 +2152,7 @@ class MainTest(unittest.TestCase):
                 captured_env.get("PATH"), f"{scripts_dir}:/usr/bin"
             )
 
-    def test_synthesized_pycache_recomputed_and_stripped_on_fallback(
+    def test_pycache_prefix_uses_build_caches_and_preserves_custom_override(
         self,
     ) -> None:
         from_file = self.fuchsia_dir / "out" / "from_file"
@@ -1986,16 +2164,9 @@ class MainTest(unittest.TestCase):
             "//out/from_file\n", encoding="utf-8"
         )
         base_env = {"PATH": os.environ.get("PATH", "")}
+        expected_pycache = f"{self.fuchsia_dir}/out/_build_caches/__pycache__"
 
-        with mock.patch.dict(
-            os.environ,
-            base_env
-            | {
-                "PYTHONPYCACHEPREFIX": f"{from_file}/__pycache__",
-                "_FX_SYNTHESIZED_PYCACHE": "1",
-            },
-            clear=True,
-        ):
+        with mock.patch.dict(os.environ, base_env, clear=True):
             rc = fx_main.main(
                 ["--dir", "out/other", "my-reg-cmd"],
                 fuchsia_dir=self.fuchsia_dir,
@@ -2004,19 +2175,12 @@ class MainTest(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual(
-                os.environ.get("PYTHONPYCACHEPREFIX"),
-                f"{other_dir}/__pycache__",
+                os.environ.get("PYTHONPYCACHEPREFIX"), expected_pycache
             )
-            self.assertNotIn("_FX_SYNTHESIZED_PYCACHE", os.environ)
 
         with mock.patch.dict(
             os.environ,
-            base_env
-            | {
-                "PYTHONPYCACHEPREFIX": f"{from_file}/__pycache__",
-                "_FX_SYNTHESIZED_PYCACHE": "1",
-                "FUCHSIA_BUILD_DIR": str(env_dir),
-            },
+            base_env | {"FUCHSIA_BUILD_DIR": str(env_dir)},
             clear=True,
         ):
             rc = fx_main.main(
@@ -2027,10 +2191,8 @@ class MainTest(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual(
-                os.environ.get("PYTHONPYCACHEPREFIX"),
-                f"{env_dir}/__pycache__",
+                os.environ.get("PYTHONPYCACHEPREFIX"), expected_pycache
             )
-            self.assertNotIn("_FX_SYNTHESIZED_PYCACHE", os.environ)
 
         captured_env: dict[str, str] = {}
 
@@ -2038,13 +2200,11 @@ class MainTest(unittest.TestCase):
             captured_env.update(os.environ)
             return 0
 
+        # When scripts/fx sets the shared default PYTHONPYCACHEPREFIX, legacy
+        # fallback preserves it verbatim (matching vars.sh).
         with mock.patch.dict(
             os.environ,
-            base_env
-            | {
-                "PYTHONPYCACHEPREFIX": f"{from_file}/__pycache__",
-                "_FX_SYNTHESIZED_PYCACHE": "1",
-            },
+            base_env | {"PYTHONPYCACHEPREFIX": expected_pycache},
             clear=True,
         ):
             with mock.patch.object(
@@ -2061,10 +2221,11 @@ class MainTest(unittest.TestCase):
                     stderr=io.StringIO(),
                 )
             self.assertEqual(rc, 0)
-            self.assertNotIn("PYTHONPYCACHEPREFIX", captured_env)
-            self.assertNotIn("_FX_SYNTHESIZED_PYCACHE", captured_env)
+            self.assertEqual(
+                captured_env.get("PYTHONPYCACHEPREFIX"), expected_pycache
+            )
 
-        # Caller-supplied PYTHONPYCACHEPREFIX without _FX_SYNTHESIZED_PYCACHE is preserved.
+        # Caller-supplied PYTHONPYCACHEPREFIX is preserved on direct and legacy paths.
         with mock.patch.dict(
             os.environ,
             base_env | {"PYTHONPYCACHEPREFIX": "/caller/custom/pycache"},
@@ -2235,7 +2396,7 @@ class MainTest(unittest.TestCase):
                 script_to_run = extract_dir / "main.py"
             completed = subprocess.run(
                 [sys.executable, "-S", str(script_to_run), "get-src-dir"],
-                env=_isolated_python_env(
+                env=test_utils.isolated_python_env(
                     {
                         "FUCHSIA_DIR": str(fuchsia_dir),
                         "PYTHONSAFEPATH": "1",
@@ -2264,8 +2425,10 @@ class MainTest(unittest.TestCase):
             compact_py.symlink_to(regular_py)
             stdlib_zip = compact_dir / "lib_python3.14.zip"
             stdlib_zip.write_text("", encoding="utf-8")
+            compact_launcher = compact_dir / "python3"
+            compact_launcher.write_text("#!/bin/bash\n", encoding="utf-8")
 
-            compact_env = _isolated_python_env(
+            compact_env = test_utils.isolated_python_env(
                 base_env,
                 executable=str(compact_py),
                 version_info=(3, 14),
@@ -2274,13 +2437,17 @@ class MainTest(unittest.TestCase):
             self.assertEqual(compact_env["PYTHONSAFEPATH"], "1")
             self.assertEqual(compact_env["PYTHONHOME"], str(compact_dir))
             self.assertEqual(compact_env["PYTHONPATH"], str(stdlib_zip))
+            self.assertEqual(
+                _python_launcher(str(compact_py)), str(compact_launcher)
+            )
 
-            regular_env = _isolated_python_env(
+            regular_env = test_utils.isolated_python_env(
                 base_env,
                 executable=str(regular_py),
                 version_info=(3, 14),
             )
             self.assertEqual(regular_env, base_env)
+            self.assertEqual(_python_launcher(str(regular_py)), str(regular_py))
 
     @mock.patch.object(
         fx_main.metrics,

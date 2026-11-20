@@ -463,24 +463,7 @@ def _is_invoked_by_agent(
 def _resolve_build_dir(
     fuchsia_dir: pathlib.Path, env_map: Mapping[str, str]
 ) -> pathlib.Path | None:
-    raw = (
-        env_map.get("_FX_BUILD_DIR", "") or env_map.get("FUCHSIA_BUILD_DIR", "")
-    ).strip()
-    if not raw:
-        bdir_file = fuchsia_dir / ".fx-build-dir"
-        if bdir_file.is_file():
-            try:
-                bdir_text = bdir_file.read_text(encoding="utf-8")
-            except OSError:
-                bdir_text = ""
-            if bdir_text:
-                raw = bdir_text.splitlines()[0].strip()
-    if not raw:
-        return None
-    if raw.startswith("//"):
-        raw = raw[2:]
-    candidate = pathlib.Path(raw)
-    return candidate if candidate.is_absolute() else fuchsia_dir / candidate
+    return metadata.resolve_build_dir(fuchsia_dir, env=env_map)
 
 
 def _find_built_ffx(

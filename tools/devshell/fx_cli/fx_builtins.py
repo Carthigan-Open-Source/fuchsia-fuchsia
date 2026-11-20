@@ -91,6 +91,7 @@ _find_lib_file = metadata.find_lib_file
 _read_lib_text = metadata.read_lib_text
 load_agent_env_vars = metadata.load_agent_env_vars
 load_optional_features_meta = metadata.load_optional_features_meta
+resolve_build_dir = metadata.resolve_build_dir
 
 
 @dataclasses.dataclass(frozen=True)
@@ -254,36 +255,6 @@ def compute_prebuilt_all_paths(fuchsia_dir: pathlib.Path) -> str:
                 fallback_text, fuchsia_dir, host_platform
             )
     return parsed
-
-
-def resolve_build_dir(
-    fuchsia_dir: pathlib.Path, build_dir_override: str | None = None
-) -> pathlib.Path | None:
-    """Resolve the active Fuchsia build directory without invoking bash."""
-    raw = (
-        build_dir_override or os.environ.get("_FX_BUILD_DIR", "") or ""
-    ).strip()
-    if not raw:
-        raw = os.environ.get("FUCHSIA_BUILD_DIR", "").strip()
-    if not raw:
-        fx_build_dir_file = fuchsia_dir / ".fx-build-dir"
-        if fx_build_dir_file.is_file():
-            try:
-                lines = fx_build_dir_file.read_text(
-                    encoding="utf-8"
-                ).splitlines()
-                if lines:
-                    raw = lines[0].strip()
-            except OSError:
-                raw = ""
-    if not raw:
-        return None
-    if raw.startswith("//"):
-        raw = raw[2:]
-    candidate = pathlib.Path(raw)
-    if not candidate.is_absolute():
-        candidate = fuchsia_dir / candidate
-    return candidate
 
 
 @builtin("get-src-dir")

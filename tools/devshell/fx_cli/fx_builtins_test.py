@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 import fx_builtins
+import metadata
 
 
 class BuiltinsTest(unittest.TestCase):
@@ -133,6 +134,93 @@ class BuiltinsTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(stdout_buf.getvalue().strip(), str(override_dir))
+
+    def test_normalize_and_resolve_build_dir(self) -> None:
+        self.assertFalse(hasattr(fx_builtins, "normalize_build_dir"))
+        self.assertEqual(
+            metadata._normalize_build_dir(self.fuchsia_dir, "///out/custom///"),
+            self.fuchsia_dir / "out" / "custom",
+        )
+        self.assertEqual(
+            metadata._normalize_build_dir(
+                self.fuchsia_dir, "  //out/foo//bar/  "
+            ),
+            self.fuchsia_dir / "out" / "foo" / "bar",
+        )
+        self.assertEqual(
+            metadata._normalize_build_dir(
+                self.fuchsia_dir, "out//nested///dir/"
+            ),
+            self.fuchsia_dir / "out" / "nested" / "dir",
+        )
+        self.assertEqual(
+            metadata._normalize_build_dir(self.fuchsia_dir, "/abs//path///"),
+            pathlib.Path("/abs/path"),
+        )
+        for empty_raw in ("", "   ", "/", "//", "///", "  //  "):
+            self.assertIsNone(
+                metadata._normalize_build_dir(self.fuchsia_dir, empty_raw),
+                msg=f"expected None for {empty_raw!r}",
+            )
+
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "  ///out/from_file///  \n", encoding="utf-8"
+        )
+        # Invalid/empty higher-priority candidates fall through to the next source.
+        self.assertEqual(
+            fx_builtins.resolve_build_dir(
+                self.fuchsia_dir,
+                build_dir_override="   ",
+                env={"_FX_BUILD_DIR": "//", "FUCHSIA_BUILD_DIR": "/"},
+            ),
+            self.fuchsia_dir / "out" / "from_file",
+        )
+        self.assertEqual(
+            fx_builtins.resolve_build_dir(
+                self.fuchsia_dir,
+                build_dir_override="///",
+                env={
+                    "_FX_BUILD_DIR": "  ",
+                    "FUCHSIA_BUILD_DIR": "///out/from_env///",
+                },
+            ),
+            self.fuchsia_dir / "out" / "from_env",
+        )
+        self.assertEqual(
+            fx_builtins.resolve_build_dir(
+                self.fuchsia_dir,
+                build_dir_override="///out/override///",
+                env={"_FX_BUILD_DIR": "out/ignored"},
+            ),
+            self.fuchsia_dir / "out" / "override",
+        )
+
+        # In-memory candidates resolve lazily without touching .fx-build-dir,
+        # and a non-UTF-8 .fx-build-dir returns None cleanly on fallback.
+        (self.fuchsia_dir / ".fx-build-dir").write_bytes(b"\xff\xfe\n")
+        with mock.patch.object(
+            pathlib.Path,
+            "is_file",
+            side_effect=AssertionError("unexpected .fx-build-dir stat"),
+        ):
+            self.assertEqual(
+                fx_builtins.resolve_build_dir(
+                    self.fuchsia_dir,
+                    build_dir_override="out/override",
+                    env={},
+                ),
+                self.fuchsia_dir / "out" / "override",
+            )
+            self.assertEqual(
+                fx_builtins.resolve_build_dir(
+                    self.fuchsia_dir,
+                    env={"FUCHSIA_BUILD_DIR": "out/from_env"},
+                ),
+                self.fuchsia_dir / "out" / "from_env",
+            )
+        self.assertIsNone(
+            fx_builtins.resolve_build_dir(self.fuchsia_dir, env={})
+        )
 
     def test_registry_builtin_dispatch(self) -> None:
         stdout_buf = io.StringIO()
