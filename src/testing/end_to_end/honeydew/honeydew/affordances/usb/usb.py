@@ -48,8 +48,6 @@ class USB(affordance.Affordance):
         serial: Optional Serial transport implementation used for out-of-band
             USB diagnostics.
         power_hub: Optional UsbPowerHub auxiliary device implementation.
-        power_hub_port: Optional port on the USB power hub where the
-            Fuchsia device is connected.
     """
 
     def __init__(
@@ -62,7 +60,6 @@ class USB(affordance.Affordance):
         health_check: affordances_capable.HealthCheckCapable,
         serial: serial_transport.Serial | None = None,
         power_hub: usb_power_hub_interface.UsbPowerHub | None = None,
-        power_hub_port: int | None = None,
     ) -> None:
         self._device_name: str = device_name
         self._ffx: ffx_transport.FFX = ffx
@@ -80,7 +77,6 @@ class USB(affordance.Affordance):
         )
         self._serial: serial_transport.Serial | None = serial
         self._power_hub: usb_power_hub_interface.UsbPowerHub | None = power_hub
-        self._power_hub_port: int | None = power_hub_port
         self._before_disconnect_fns: list[Callable[[], None]] = []
         self._after_connect_fns: list[Callable[[], None]] = []
 
@@ -99,25 +95,22 @@ class USB(affordance.Affordance):
         """USB power hub controlling this device, if one has been set."""
         return self._power_hub
 
-    @property
-    def power_hub_port(self) -> int | None:
-        """Port on the USB power hub where this device is connected, if any."""
-        return self._power_hub_port
-
     def set_power_hub(
         self,
         power_hub: usb_power_hub_interface.UsbPowerHub,
-        port: int | None = None,
     ) -> None:
         """Set USB power hub for device.
 
+        Note: This is normally populated automatically when accessing
+        `FuchsiaDevice.usb` via `UsbPowerHub.from_config()` and does not need to
+        be called manually. Call this only to override the auto-configured
+        implementation or inject a custom/dynamically constructed instance at
+        runtime (e.g., a test-specific fallback when no hub is configured).
+
         Args:
             power_hub: Implementation of UsbPowerHub interface.
-            port (int | None): If required by USB power hub hardware, port on
-                USB power hub hardware where this fuchsia device is connected.
         """
         self._power_hub = power_hub
-        self._power_hub_port = port
 
     # TODO(b/582408121): Decide between making USB methods (`disconnect()`,
     # `connect()`, `before_disconnect()`, `after_connect()`, and
@@ -189,7 +182,7 @@ class USB(affordance.Affordance):
         start_time: float = time.monotonic()
         self.before_disconnect()
         try:
-            self._power_hub.power_off(self._power_hub_port)
+            self._power_hub.power_off()
             remaining_timeout: float | None = self._get_remaining_timeout(
                 start_time=start_time, timeout=timeout, operation="disconnect"
             )
@@ -232,7 +225,7 @@ class USB(affordance.Affordance):
         _LOGGER.info("Connecting USB to %s...", self._device_name)
         start_time: float = time.monotonic()
         try:
-            self._power_hub.power_on(self._power_hub_port)
+            self._power_hub.power_on()
             remaining_timeout: float | None = self._get_remaining_timeout(
                 start_time=start_time, timeout=timeout, operation="connect"
             )

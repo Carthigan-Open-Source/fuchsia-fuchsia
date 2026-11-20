@@ -52,13 +52,6 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             or []
         )
-        for ap in self.access_points:
-            switch, outlet = self._lookup_power_switch_from_config(
-                device_config=ap.config,
-                device_name=ap.nodename,
-            )
-            if switch is not None:
-                ap.set_power_switch(power_switch=switch, outlet=outlet)
         self.openwrt_aps = (
             await self.register_controller(
                 openwrt_access_point,
@@ -150,13 +143,9 @@ class FuchsiaWlanBaseTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def teardown_class(self) -> None:
         for ap in self.access_points:
-            switch, outlet = self._lookup_power_switch_from_config(
-                device_config=ap.config,
-                device_name=ap.nodename,
-            )
-            if switch is not None:
+            if ap.power_switch is not None:
                 try:
-                    switch.power_on(outlet=outlet)
+                    ap.power_switch.power_on()
                 except Exception as e:
                     logging.warning(
                         f"Failed to power on power switch for {ap.identifier}: {e}"

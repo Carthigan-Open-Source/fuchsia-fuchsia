@@ -112,9 +112,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         )
         if self._usb_power_hub is not None:
             _LOGGER.info("Teardown Safety Invariant: Ensuring USB power is ON.")
-            await asyncio.to_thread(
-                self._usb_power_hub.power_on, port=self._usb_port
-            )
+            await asyncio.to_thread(self._usb_power_hub.power_on)
 
         try:
             await asyncio.wait_for(
@@ -290,7 +288,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         pre_boot_id = await self.dut.boot_id()
         self.dut.usb.before_disconnect()
         power_hub = self.require_usb_power_hub()
-        await asyncio.to_thread(power_hub.power_off, port=self._usb_port)
+        await asyncio.to_thread(power_hub.power_off)
         _LOGGER.info("Waiting for DUT to go offline...")
         try:
             await asyncio.to_thread(self.dut.wait_for_offline)
@@ -300,7 +298,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                 )
                 await asyncio.sleep(disconnect_duration)
         finally:
-            await asyncio.to_thread(power_hub.power_on, port=self._usb_port)
+            await asyncio.to_thread(power_hub.power_on)
             _LOGGER.info("Waiting for DUT to reconnect...")
             try:
                 await asyncio.wait_for(

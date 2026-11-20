@@ -18,19 +18,17 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 async def _cycle_vbus_power(
     usb_power_hub: usb_power_hub.UsbPowerHub,
-    usb_port: int | None = None,
     off_duration_sec: float = 2.0,
 ) -> None:
     """Cycles VBUS power on the USB power hub to trigger a fresh attach edge."""
-    usb_power_hub.power_off(port=usb_port)
+    usb_power_hub.power_off()
     await asyncio.sleep(off_duration_sec)
-    usb_power_hub.power_on(port=usb_port)
+    usb_power_hub.power_on()
 
 
 async def reboot_to_fastboot_mode(
     dut: fuchsia_device.FuchsiaDevice,
     usb_power_hub: usb_power_hub.UsbPowerHub | None = None,
-    usb_port: int | None = None,
     timeout_sec: int = 30,
 ) -> None:
     """Reboots the DUT to bootloader/fastboot mode.
@@ -38,7 +36,6 @@ async def reboot_to_fastboot_mode(
     Args:
         dut: Honeydew FuchsiaDevice instance.
         usb_power_hub: Optional USB Power Hub fixture.
-        usb_port: Optional port number on the USB power hub.
         timeout_sec: Timeout in seconds applied per stage, not as a total
             budget. In the worst case (initial FIDL wait timeout followed by
             VBUS rescue wait timeout), this function can wait up to
@@ -47,7 +44,7 @@ async def reboot_to_fastboot_mode(
     """
     # Ensure USB power is turned ON before rebooting so bootloader sees VBUS
     if usb_power_hub:
-        usb_power_hub.power_on(port=usb_port)
+        usb_power_hub.power_on()
 
     try:
         if dut.fastboot.is_in_fastboot_mode():
@@ -102,7 +99,7 @@ async def reboot_to_fastboot_mode(
             "ShouldForceEnableUsb: 1 stall). Cycling VBUS to rescue...",
             timeout_sec,
         )
-        await _cycle_vbus_power(usb_power_hub, usb_port)
+        await _cycle_vbus_power(usb_power_hub)
         dut.fastboot.wait_for_fastboot_mode(timeout=float(timeout_sec))
 
 
@@ -143,7 +140,6 @@ async def _boot_from_fastboot_to_fuchsia(
 async def recover_to_fuchsia_mode(
     dut: fuchsia_device.FuchsiaDevice,
     usb_power_hub: usb_power_hub.UsbPowerHub | None = None,
-    usb_port: int | None = None,
     timeout_sec: int = 120,
 ) -> None:
     """Ensures DUT is rebooted out of Fastboot and restored back to Fuchsia.
@@ -151,7 +147,6 @@ async def recover_to_fuchsia_mode(
     Args:
         dut: Honeydew FuchsiaDevice instance.
         usb_power_hub: Optional USB Power Hub fixture.
-        usb_port: Optional port number on the USB power hub.
         timeout_sec: Timeout in seconds applied per stage, not as a total
             budget. In the worst case where _boot_from_fastboot_to_fuchsia(...,
             CONTINUE) fails, this triggers an additional VBUS power-cycle
@@ -161,7 +156,7 @@ async def recover_to_fuchsia_mode(
     """
     _LOGGER.info("Ensuring device is booted back to Fuchsia...")
     if usb_power_hub:
-        usb_power_hub.power_on(port=usb_port)
+        usb_power_hub.power_on()
 
     # Allow 2s settling delay for USB enumeration and endpoints to stabilize.
     # TODO(http://b/572759803): Remove this VBUS power-cycle rescue block
@@ -179,7 +174,7 @@ async def recover_to_fuchsia_mode(
                     "Device not seen in fastboot. Cycling VBUS to rescue "
                     "potential UEFI stall..."
                 )
-                await _cycle_vbus_power(usb_power_hub, usb_port)
+                await _cycle_vbus_power(usb_power_hub)
                 try:
                     dut.fastboot.wait_for_fastboot_mode(timeout=5.0)
                 except errors.HoneydewTimeoutError as e:
@@ -211,7 +206,7 @@ async def recover_to_fuchsia_mode(
             # DUT warm-reset back into an unenumerated Fastboot state, cycling
             # VBUS re-enumerates USB before issuing the fallback `reboot`.
             if usb_power_hub:
-                await _cycle_vbus_power(usb_power_hub, usb_port)
+                await _cycle_vbus_power(usb_power_hub)
                 await asyncio.sleep(2)
             await _boot_from_fastboot_to_fuchsia(
                 dut, fastboot_types.BootToFuchsiaMethod.REBOOT, timeout_sec

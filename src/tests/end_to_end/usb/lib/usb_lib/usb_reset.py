@@ -21,11 +21,8 @@ class UsbResetCapable(abc.ABC):
     """
 
     @abc.abstractmethod
-    def reset(self, port: int | None = None) -> None:
+    def reset(self) -> None:
         """Resets the USB link of the device.
-
-        Args:
-            port: The USB port of the device, if the hub needs it.
 
         Raises:
             usb_power_hub.UsbPowerHubError: In case of failure.
@@ -34,7 +31,6 @@ class UsbResetCapable(abc.ABC):
 
 def reset_usb_link(
     hub: usb_power_hub.UsbPowerHub,
-    port: int | None = None,
     off_duration_sec: float = 0,
 ) -> None:
     """Resets the USB link of the device behind the hub.
@@ -44,20 +40,19 @@ def reset_usb_link(
 
     Args:
         hub: The USB power hub of the device.
-        port: The USB port of the device, if the hub needs it.
         off_duration_sec: How long the port stays off in the power cycle
             fallback. Not used by hubs that support `reset()`.
     """
     if isinstance(hub, UsbResetCapable):
-        hub.reset(port=port)
+        hub.reset()
         return
     _LOGGER.info(
         "%s cannot reset the USB link; power cycling it instead.",
         type(hub).__name__,
     )
-    hub.power_off(port=port)
+    hub.power_off()
     try:
         if off_duration_sec > 0:
             time.sleep(off_duration_sec)
     finally:
-        hub.power_on(port=port)
+        hub.power_on()

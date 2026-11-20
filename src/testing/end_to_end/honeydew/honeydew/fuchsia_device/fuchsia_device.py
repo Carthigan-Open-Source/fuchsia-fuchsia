@@ -73,6 +73,9 @@ from honeydew.affordances.virtual_audio import audio
 from honeydew.auxiliary_devices.power_switch import (
     power_switch as power_switch_interface,
 )
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub as usb_power_hub_interface,
+)
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.transports.ffx import ffx as ffx_transport
@@ -156,6 +159,20 @@ class FuchsiaDevice(
                         },
                         ...
                     },
+                    "auxiliary_devices": {
+                        <auxiliary_device_name>: {
+                            "hardware": {
+                                <key>: <value>,
+                                ...
+                            },
+                            "implementation": {
+                                "module": <module_path>,
+                                "class": <class_name>,
+                            },
+                            ...
+                        },
+                        ...
+                    },
                 }
             Example:
                 {
@@ -167,6 +184,18 @@ class FuchsiaDevice(
                     "affordances": {
                         "tracing": {
                             "implementation": "ffx",
+                        },
+                    },
+                    "auxiliary_devices": {
+                        "power_switch": {
+                            "hardware": {
+                                "pdu_host": "10.0.0.1",
+                                "outlet": 1,
+                            },
+                            "implementation": {
+                                "module": "honeydew.auxiliary_devices.power_switch.power_switch_using_pdu",
+                                "class": "PowerSwitchUsingPdu",
+                            },
                         },
                     },
                 }
@@ -210,8 +239,9 @@ class FuchsiaDevice(
         self._config: dict[str, Any] | None = config
         self._created_context = False
 
-        self._power_switch: power_switch_interface.PowerSwitch | None = None
-        self._power_switch_outlet: int | None = None
+        self._power_switch = power_switch_interface.PowerSwitch.from_config(
+            device_config=self._config,
+        )
 
         self._health_check_leg_statuses: list[str] = []
         self._current_health_check_leg: str | None = None
@@ -787,6 +817,9 @@ class FuchsiaDevice(
         serial: serial_transport.Serial | None = (
             self.serial if self._device_info.serial_socket is not None else None
         )
+        power_hub = usb_power_hub_interface.UsbPowerHub.from_config(
+            device_config=self._config,
+        )
         return usb_affordance.USB(
             device_name=self.device_name,
             ffx=self.ffx,
@@ -795,6 +828,7 @@ class FuchsiaDevice(
             device_address_change=self,
             health_check=self,
             serial=serial,
+            power_hub=power_hub,
         )
 
     # List all the public methods
@@ -1012,25 +1046,32 @@ class FuchsiaDevice(
             if inspect.isawaitable(res):
                 await res
 
+    @property
+    def power_switch(self) -> power_switch_interface.PowerSwitch | None:
+        """Power switch controlling this device, if one has been set."""
+        return self._power_switch
+
     def set_power_switch(
         self,
         power_switch: power_switch_interface.PowerSwitch,
-        outlet: int | None = None,
     ) -> None:
         """Set power switch for device.
 
+        Note: This is normally populated automatically during `__init__()` via
+        `PowerSwitch.from_config()` and does not need to be called manually.
+        Call this only to override the auto-configured implementation or inject a
+        custom/test instance at runtime.
+
         Args:
             power_switch: Implementation of PowerSwitch interface.
-            outlet (int | None): If required by power switch hardware, outlet on
-                power switch hardware where this fuchsia device is connected.
         """
         self._power_switch = power_switch
-        self._power_switch_outlet = outlet
 
     async def power_cycle(self) -> None:
         """Power cycle (power off, wait for delay, power on) the device.
 
-        Requires power switch to be set using `set_power_switch`.
+        Requires a configured power switch (populated automatically from device
+        config or set via `set_power_switch()`).
 
         Raises:
             NotSupportedError: If power switch is not set.
@@ -1061,11 +1102,11 @@ class FuchsiaDevice(
 
         _LOGGER.info("Powering off %s...", self.device_name)
         self.ffx.notify_intentional_disconnect()
-        self._power_switch.power_off(self._power_switch_outlet)
+        self._power_switch.power_off()
         self.wait_for_offline()
 
         _LOGGER.info("Powering on %s...", self.device_name)
-        self._power_switch.power_on(self._power_switch_outlet)
+        self._power_switch.power_on()
         await self.wait_for_online()
 
         await self.on_device_boot()
@@ -1109,10 +1150,12 @@ class FuchsiaDevice(
     async def suspend(self) -> None:
         """Suspend the device by disconnecting USB power.
 
-        Requires USB power hub to be set using `usb.set_power_hub()`. This
-        will run all registered on_device_suspend_fns before disconnecting USB
-        power. Note that this does not guarantee the device actually
-        suspends, just that it will have the opportunity to.
+        Requires a configured USB power hub (populated automatically on
+        `FuchsiaDevice.usb` from device config or set via
+        `usb.set_power_hub()`). This will run all registered
+        on_device_suspend_fns before disconnecting USB power. Note that this does
+        not guarantee the device actually suspends, just that it will have the
+        opportunity to.
 
         Raises:
             NotSupportedError: If USB power hub not set.
@@ -1131,9 +1174,10 @@ class FuchsiaDevice(
     async def resume(self) -> None:
         """Resume the device by reconnecting USB power.
 
-        Requires USB power hub to be set using `usb.set_power_hub()`. This
-        will run all registered on_device_resume_fns after reconnecting USB
-        power.
+        Requires a configured USB power hub (populated automatically on
+        `FuchsiaDevice.usb` from device config or set via
+        `usb.set_power_hub()`). This will run all registered
+        on_device_resume_fns after reconnecting USB power.
 
         Raises:
             NotSupportedError: If USB power hub not set.

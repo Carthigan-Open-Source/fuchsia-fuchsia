@@ -1032,16 +1032,30 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
 
     def test_usb(self) -> None:
         """Test case to make sure fuchsia_device supports usb affordance."""
-        self.assertIsInstance(self.fd_fc_obj.usb, usb_affordance.USB)
-        self.assertIs(self.fd_fc_obj.usb._ffx, self.fd_fc_obj.ffx)
-        self.assertIs(
-            self.fd_fc_obj.usb._fuchsia_controller,
-            self.fd_fc_obj.fuchsia_controller,
+        mock_power_hub = mock.MagicMock(
+            spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.assertIs(self.fd_fc_obj.usb._reboot_affordance, self.fd_fc_obj)
-        self.assertIs(self.fd_fc_obj.usb._device_address_change, self.fd_fc_obj)
-        self.assertIs(self.fd_fc_obj.usb._health_check, self.fd_fc_obj)
-        self.assertIs(self.fd_fc_obj.usb._serial, self.fd_fc_obj.serial)
+        with mock.patch.object(
+            usb_power_hub_interface.UsbPowerHub,
+            "from_config",
+            return_value=mock_power_hub,
+        ) as mock_from_config:
+            self.assertIsInstance(self.fd_fc_obj.usb, usb_affordance.USB)
+            mock_from_config.assert_called_once_with(
+                device_config=self.fd_fc_obj._config,
+            )
+            self.assertIs(self.fd_fc_obj.usb._ffx, self.fd_fc_obj.ffx)
+            self.assertIs(
+                self.fd_fc_obj.usb._fuchsia_controller,
+                self.fd_fc_obj.fuchsia_controller,
+            )
+            self.assertIs(self.fd_fc_obj.usb._reboot_affordance, self.fd_fc_obj)
+            self.assertIs(
+                self.fd_fc_obj.usb._device_address_change, self.fd_fc_obj
+            )
+            self.assertIs(self.fd_fc_obj.usb._health_check, self.fd_fc_obj)
+            self.assertIs(self.fd_fc_obj.usb._serial, self.fd_fc_obj.serial)
+            self.assertIs(self.fd_fc_obj.usb.power_hub, mock_power_hub)
 
     def test_usb_without_serial_socket(self) -> None:
         """Test case for FuchsiaDevice.usb without serial_socket."""
@@ -1780,9 +1794,8 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     def test_set_power_switch(self) -> None:
         """Testcase for FuchsiaDevice.set_power_switch()"""
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
-        self.fd_fc_obj.set_power_switch(power_switch=power_switch, outlet=5)
-        self.assertEqual(self.fd_fc_obj._power_switch, power_switch)
-        self.assertEqual(self.fd_fc_obj._power_switch_outlet, 5)
+        self.fd_fc_obj.set_power_switch(power_switch=power_switch)
+        self.assertEqual(self.fd_fc_obj.power_switch, power_switch)
 
     async def test_power_cycle_not_supported_error(self) -> None:
         """Testcase for FuchsiaDevice.power_cycle() raising NotSupportedError."""
@@ -1825,12 +1838,12 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Testcase for FuchsiaDevice.power_cycle()"""
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
-        self.fd_fc_obj.set_power_switch(power_switch=power_switch, outlet=5)
+        self.fd_fc_obj.set_power_switch(power_switch=power_switch)
         await self.fd_fc_obj.power_cycle()
 
         self.assertEqual(mock_log_message_to_device.call_count, 2)
-        power_switch.power_off.assert_called_with(5)
-        power_switch.power_on.assert_called_with(5)
+        power_switch.power_off.assert_called_with()
+        power_switch.power_on.assert_called_with()
         mock_ffx_notify_intentional_disconnect.assert_called()
         mock_wait_for_offline.assert_called()
         mock_wait_for_online.assert_called()
@@ -1876,11 +1889,11 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             None,
         ]
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
-        self.fd_fc_obj.set_power_switch(power_switch=power_switch, outlet=5)
+        self.fd_fc_obj.set_power_switch(power_switch=power_switch)
         await self.fd_fc_obj.power_cycle()
 
-        power_switch.power_off.assert_called_with(5)
-        power_switch.power_on.assert_called_with(5)
+        power_switch.power_off.assert_called_with()
+        power_switch.power_on.assert_called_with()
         mock_ffx_notify_intentional_disconnect.assert_called()
         mock_wait_for_offline.assert_called()
         mock_wait_for_online.assert_called()
@@ -1899,7 +1912,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         """Test power_cycle() propagates unexpected exceptions (e.g. Mobly
         signals) raised while logging the message to the device."""
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
-        self.fd_fc_obj.set_power_switch(power_switch=power_switch, outlet=5)
+        self.fd_fc_obj.set_power_switch(power_switch=power_switch)
 
         with self.assertRaises(signals.TestAbortAll):
             await self.fd_fc_obj.power_cycle()
@@ -1967,6 +1980,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         unused_mock_boot_id: mock.Mock,
     ) -> None:
         """Testcase for FuchsiaDevice.suspend() raising NotSupportedError."""
+        self.fd_fc_obj.usb._power_hub = None
         with self.assertRaises(errors.NotSupportedError):
             await self.fd_fc_obj.suspend()
 
@@ -1990,7 +2004,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub)
         await self.fd_fc_obj.suspend()
 
         mock_boot_id.assert_called()
@@ -2016,7 +2030,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub)
         self.fd_fc_obj._pre_suspend_boot_id = "1"
         await self.fd_fc_obj.resume()
 
@@ -2043,7 +2057,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_usb_power_hub = mock.MagicMock(
             spec=usb_power_hub_interface.UsbPowerHub
         )
-        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub, port=1)
+        self.fd_fc_obj.usb.set_power_hub(power_hub=mock_usb_power_hub)
         self.fd_fc_obj._pre_suspend_boot_id = "1"
         with self.assertRaises(errors.FuchsiaDeviceError):
             await self.fd_fc_obj.resume()

@@ -90,11 +90,8 @@ class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
         usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
     """
 
-    def power_off(self, port: int | None = None) -> None:
+    def power_off(self) -> None:
         """Deauthorizes (virtually unplugs) the USB device.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: In case of failure.
@@ -105,11 +102,8 @@ class DmcVirtualUsbPowerHub(_DmcVirtualUsbPowerHubBase):
             "Successfully virtually unplugged USB device of %s.", self._name
         )
 
-    def power_on(self, port: int | None = None) -> None:
+    def power_on(self) -> None:
         """Authorizes (virtually plugs in) the USB device.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: In case of failure.
@@ -152,11 +146,8 @@ class DmcVirtualUsbResetPowerHub(
         usb_power_hub.UsbPowerHubError: If `DMC_PATH` is not set.
     """
 
-    def reset(self, port: int | None = None) -> None:
+    def reset(self) -> None:
         """Resets the USB link of the device.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: In case of failure.
@@ -165,11 +156,8 @@ class DmcVirtualUsbResetPowerHub(
         self._run_dmc("reset-usb-device")
         _LOGGER.info("Successfully reset USB device of %s.", self._name)
 
-    def power_off(self, port: int | None = None) -> None:
+    def power_off(self) -> None:
         """Not supported, as a USB reset has no "off" phase.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: Always.
@@ -178,12 +166,8 @@ class DmcVirtualUsbResetPowerHub(
             f"{type(self).__name__} cannot power off the USB link; use reset()."
         )
 
-    def power_on(self, port: int | None = None) -> None:
-        """No-op, as this hub never leaves the USB link down.
-
-        Args:
-            port: None. Not used by this implementation.
-        """
+    def power_on(self) -> None:
+        """No-op, as this hub never leaves the USB link down."""
         _LOGGER.debug(
             "USB device of %s is never left disconnected by %s; nothing to do.",
             self._name,

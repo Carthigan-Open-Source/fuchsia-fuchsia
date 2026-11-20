@@ -619,12 +619,11 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                 await asyncio.to_thread(
                     usb_lib.reset_usb_link,
                     power_hub,
-                    self._usb_port,
                     disconnect_duration,
                 )
                 await asyncio.to_thread(self._restart_host_adb_server)
             else:
-                power_hub.power_off(port=self._usb_port)
+                power_hub.power_off()
                 _LOGGER.info("Waiting for the device to go offline...")
                 await asyncio.to_thread(self.dut.wait_for_offline)
                 _LOGGER.info("Device is successfully offline.")
@@ -637,7 +636,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                     await asyncio.sleep(disconnect_duration)
         finally:
             if disconnect_method == _DISCONNECT_METHOD_POWER_CYCLE:
-                power_hub.power_on(port=self._usb_port)
+                power_hub.power_on()
             _LOGGER.info("Waiting for the device to go online...")
             try:
                 await asyncio.wait_for(

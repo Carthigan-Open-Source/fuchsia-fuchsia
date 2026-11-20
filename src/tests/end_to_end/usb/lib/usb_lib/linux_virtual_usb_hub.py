@@ -228,14 +228,11 @@ class LinuxVirtualUsbAuthorizePowerHub(_LinuxVirtualUsbPowerHubBase):
     def _host_write_path(self) -> str:
         return f"{_SYSFS_USB_DEVICES_DIR}/{self._usb_bus_id}/authorized"
 
-    def power_off(self, port: int | None = None) -> None:
+    def power_off(self) -> None:
         """Deauthorizes (virtually unplugs) the USB device.
 
         The bus ID is looked up again before each unplug. `power_on()` reuses
         the bus ID resolved here.
-
-        Args:
-            port: None. Not used by this implementation.
         """
         self._refresh_usb_bus_id()
         _LOGGER.info("Virtually unplugging USB device %s...", self._usb_bus_id)
@@ -244,12 +241,8 @@ class LinuxVirtualUsbAuthorizePowerHub(_LinuxVirtualUsbPowerHubBase):
             "Successfully virtually unplugged USB device %s.", self._usb_bus_id
         )
 
-    def power_on(self, port: int | None = None) -> None:
-        """Authorizes (virtually plugs in) the USB device.
-
-        Args:
-            port: None. Not used by this implementation.
-        """
+    def power_on(self) -> None:
+        """Authorizes (virtually plugs in) the USB device."""
         _LOGGER.info("Virtually plugging in USB device %s...", self._usb_bus_id)
         self._write_authorized("1")
         _LOGGER.info(
@@ -290,14 +283,11 @@ class LinuxVirtualUsbResetPowerHub(
     def _host_write_path(self) -> str:
         return self._usb_device_node()
 
-    def reset(self, port: int | None = None) -> None:
+    def reset(self) -> None:
         """Resets the USB link of the device.
 
         The bus ID and the device node are looked up again before each
         reset, as the device number changes whenever the device re-enumerates.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: In case of failure.
@@ -319,11 +309,8 @@ class LinuxVirtualUsbResetPowerHub(
             "; it is being re-enumerated" if reenumerated else "",
         )
 
-    def power_off(self, port: int | None = None) -> None:
+    def power_off(self) -> None:
         """Not supported, as a USB reset has no "off" phase.
-
-        Args:
-            port: None. Not used by this implementation.
 
         Raises:
             usb_power_hub.UsbPowerHubError: Always.
@@ -332,12 +319,8 @@ class LinuxVirtualUsbResetPowerHub(
             f"{type(self).__name__} cannot power off the USB link; use reset()."
         )
 
-    def power_on(self, port: int | None = None) -> None:
-        """No-op, as this hub never leaves the USB link down.
-
-        Args:
-            port: None. Not used by this implementation.
-        """
+    def power_on(self) -> None:
+        """No-op, as this hub never leaves the USB link down."""
         _LOGGER.debug(
             "USB device %s is never left disconnected by %s; nothing to do.",
             self._usb_bus_id,

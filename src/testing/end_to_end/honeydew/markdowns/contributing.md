@@ -30,9 +30,21 @@ Honeydew organizes host-side interaction code into three categories:
   [ADB](../honeydew/transports/adb/).
 * **Auxiliary devices**
   ([honeydew/auxiliary_devices/](../honeydew/auxiliary_devices/)) encapsulate
-  external host-connected lab hardware used alongside a target device during
-  testing, such as [PowerSwitch](../honeydew/auxiliary_devices/power_switch/)
-  and [UsbPowerHub](../honeydew/auxiliary_devices/usb_power_hub/).
+  external host-connected lab hardware owned 1:1 by a target or peer device
+  (such as `FuchsiaDevice` or `AccessPoint`), invoked by Honeydew methods,
+  transports, or affordances, and controlled via DMC in Fuchsia infra using the
+  parent device's nodename, such as
+  [PowerSwitch](../honeydew/auxiliary_devices/power_switch/) and
+  [UsbPowerHub](../honeydew/auxiliary_devices/usb_power_hub/).
+  * *(Independent peer devices orchestrated directly by tests and advertised as
+    standalone Botanist targets - such as `AccessPoint` - belong in
+    [mobly_controller/](../../mobly_controller/) rather than
+    `honeydew/auxiliary_devices/`.)*
+  * Because each auxiliary device Python instance is owned 1:1 by a single
+    parent device, per-device connection details (such as `outlet` or `port`)
+    are passed to `__init__()` via `hardware`, while operational
+    methods (such as `power_on()` and `power_off()`) take zero port/outlet
+    arguments.
 
 All three follow the exact same package layout, single- vs. multi-implementation
 ABC rules, test layout, and `BUILD.gn` wiring. The only differences between them
@@ -43,8 +55,8 @@ are summarized below:
 | **Directory** | `honeydew/affordances/<name>/` | `honeydew/transports/<name>/` | `honeydew/auxiliary_devices/<name>/` |
 | **Base class** | [Affordance](../honeydew/affordances/affordance.py) (or `AsyncLazyReady` for async FIDL affordances) | [Transport](../honeydew/transports/transport.py) | `abc.ABC` (when `<Name>` ABC exists) or standalone class |
 | **`verify_supported()`** | Required (called in `__init__()`) | Required (called in `__init__()`) | Not applicable (external lab hardware) |
-| **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | Setter (`set_<name>()`) and optional property on `FuchsiaDevice`, populated by [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py) |
-| **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Resolved in [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py) (`_lookup_power_switch()`, `_lookup_usb_power_hub()`) from Mobly testbed config (`<name>_impl` + `<name>_hw`) or infra `DMC_PATH` |
+| **How `FuchsiaDevice` exposes it** | `@properties.Affordance` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@properties.Transport` property on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) or [device_classes](../honeydew/device_classes/) | `@property def <name>` and `set_<name>()` on [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py) (or [USB](../honeydew/affordances/usb/usb.py) for `UsbPowerHub`), initialized automatically via `<Name>.from_config()` (`set_<name>()` is only needed for runtime overrides or dynamic fallback injection) |
+| **Multi-impl selection** | `honeydew_config` (`config["affordances"]["<name>"]["implementation"]`) on `FuchsiaDevice`, or overridden in [device_classes](../honeydew/device_classes/) | Selected on `FuchsiaDevice` or overridden in [device_classes](../honeydew/device_classes/) | Strictly config-driven via `<Name>.from_config(device_config)` reading `config["auxiliary_devices"]["<name>"]` (populated by [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when `DMC_PATH` is set in infra, or forwarded from Mobly testbed `auxiliary_devices.<name>` by [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)) |
 | **1-impl examples** | [hello_world](../honeydew/affordances/hello_world/), [rtc](../honeydew/affordances/rtc/), [tracing](../honeydew/affordances/tracing/) | [serial](../honeydew/transports/serial/), [adb](../honeydew/transports/adb/) | Single-implementation lab hardware module `<name>.py` |
 | **Multi-impl / cross-repo examples** | [hello_fuchsia](../honeydew/affordances/hello_fuchsia/), [system_power_state_controller](../honeydew/affordances/power/system_power_state_controller/) | [ffx](../honeydew/transports/ffx/) (`FfxImpl`, `FFXWithMonitor`) | [power_switch](../honeydew/auxiliary_devices/power_switch/), [usb_power_hub](../honeydew/auxiliary_devices/usb_power_hub/) |
 
@@ -83,15 +95,32 @@ contracts via an ABC whenever multiple implementations exist:
        property in a device subclass under
        [device_classes](../honeydew/device_classes/).
   4. **For auxiliary devices**:
-     * Auxiliary devices represent external testbed hardware rather than
-       `FuchsiaDevice` capabilities, so they do **not** use `honeydew_config` or
-       `types.Implementation`.
-     * Instead, [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py)
-       (via `_lookup_power_switch()`, `_lookup_usb_power_hub()`, etc.) resolves
-       which concrete implementation to instantiate based on the Mobly testbed
-       config (`<name>_impl` specifying `module` and `class` + `<name>_hw`
-       keyword arguments for local testbeds) or the `DMC_PATH` environment
-       variable in infra, and attaches it via `device.set_<name>()`.
+     * Auxiliary devices can have implementations across `honeydew`, `ghoneydew`,
+       or external test packages (one DMC-based implementation for Fuchsia infra
+       and multiple hardware implementations for local testbeds), so instead of
+       a closed `types.Implementation` enum, they define a strictly config-driven
+       `<Name>.from_config(device_config) -> <Name> | None` factory classmethod
+       on the auxiliary device ABC (invoked in `FuchsiaDevice` or the owning
+       affordance, such as `USB` for `UsbPowerHub`).
+     * `from_config(device_config)` delegates to
+       `create_device_from_config()` in
+       [config.py](../honeydew/auxiliary_devices/config.py), reading
+       `device_config["auxiliary_devices"]["<name>"]` (`implementation`
+       `{"module": ..., "class": ...}` and optional `hardware` keyword
+       arguments, defaulting to `{}` when omitted or `None`), dynamically
+       importing and validating that the class is a concrete subclass of
+       `<Name>`, and instantiating it with `**hardware`. It returns `None` when
+       the auxiliary device entry is absent or empty, and raises the domain
+       error class (`<Name>Error`) on malformed configs, import/lookup failures,
+       invalid subclass types, or constructor `TypeError`s.
+     * `config["auxiliary_devices"]["<name>"]` is populated by
+       [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py)
+       in Fuchsia infra when `DMC_PATH` is set (selecting `<Name>UsingDmc` with
+       `hardware: {"device_name": nodename}`), or forwarded from top-level
+       `auxiliary_devices.<name>` (`hardware` + `implementation`) in the Mobly
+       testbed YAML by
+       [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)
+       for local runs.
 
 ### Transitioning Between Single and Multiple Implementations
 
@@ -114,13 +143,22 @@ contracts via an ABC whenever multiple implementations exist:
        read `config["affordances"]["<name>"]["implementation"]` and return the
        selected concrete class (or override the property in
        [device_classes](../honeydew/device_classes/)).
-     * **For an auxiliary device**, update `_lookup_<name>()` in
-       [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py) if
-       a new environment fallback is needed. When adding a new local testbed
-       implementation that users select via `<name>_impl` (`module` + `class`)
-       and `<name>_hw` in their Mobly testbed YAML, no changes to
-       `FuchsiaDevice` or `FuchsiaBaseTest` are needed because `_lookup_<name>()`
-       dynamically imports the configured module and class.
+     * **For an auxiliary device**, define
+       `<Name>.from_config(device_config) -> <Name> | None` on the ABC in
+       `<name>.py` delegating to `create_device_from_config()` in
+       [config.py](../honeydew/auxiliary_devices/config.py) to resolve
+       `implementation` (`module` + `class`) and optional `hardware` (default
+       `{}`) from `device_config["auxiliary_devices"]["<name>"]`
+       (forwarded from Mobly testbed YAML `auxiliary_devices` by
+       [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)),
+       and (if a DMC implementation `<Name>UsingDmc` exists for Fuchsia infra)
+       populate it in
+       [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when
+       `DMC_PATH` is set. When adding a new local testbed implementation that
+       users select via `auxiliary_devices.<name>` (`implementation` +
+       `hardware`) in their Mobly testbed YAML (or
+       `config["auxiliary_devices"]["<name>"]`), no changes to `FuchsiaDevice`,
+       `from_config()`, `mobly_controller`, or `mobly_driver` are needed.
   5. **Cross-repo 2nd implementation (`1` in `honeydew` + `1` in `ghoneydew`)**:
      * In `honeydew`: define the ABC `class <Name>` in `<name>.py`, implement
        the `honeydew` concrete class in `<name>_using_<impl>.py`, and add
@@ -263,25 +301,37 @@ examples):
       `-> <name>.<Name>`.
     * **Auxiliary device**:
       * If adding a **new implementation of an existing auxiliary device** (such
-        as a new `PowerSwitch` or `UsbPowerHub` implementation), no changes to
-        `FuchsiaDevice` or `FuchsiaBaseTest` are needed because
-        `_lookup_<name>()` in
-        [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py)
-        dynamically imports `<name>_impl["module"]` and `<name>_impl["class"]`
-        and passes `**<name>_hw` from the Mobly testbed YAML (only update
-        `_lookup_<name>()` if the new implementation is an automatic environment
-        fallback in infra like `DMC_PATH`).
-      * If creating a **new category of auxiliary device**, add
-        `self._<name>: <name>.<Name> | None = None`, a `set_<name>()` setter,
-        and any helper methods or properties on
-        [FuchsiaDevice](../honeydew/fuchsia_device/fuchsia_device.py), and add a
-        `_lookup_<name>()` helper in
-        [FuchsiaBaseTest](../../mobly_base_tests/fuchsia_base_test/__init__.py)
-        (with unit tests in
-        [fuchsia_base_test_test.py](../../mobly_base_tests/fuchsia_base_test/tests/fuchsia_base_test_test.py))
-        that resolves the implementation from the Mobly testbed controller
-        config (`<name>_impl` + `<name>_hw`) or infra environment (`DMC_PATH`)
-        and attaches it via `device.set_<name>()` in `setup_class()`.
+        as a new `PowerSwitch` or `UsbPowerHub` implementation), accept any
+        per-device connection details (such as `outlet` or `port`) in
+        `__init__()` so operational methods remain zero-argument. No changes to
+        `FuchsiaDevice`, `<Name>.from_config()`, or `mobly_controller` are
+        needed because `<Name>.from_config(device_config)` delegates via
+        [config.py](../honeydew/auxiliary_devices/config.py) to resolve
+        `implementation["module"]` / `implementation["class"]` and `**hardware`
+        (optional, defaulting to `{}`) directly from
+        `config["auxiliary_devices"]["<name>"]` (forwarded from
+        `auxiliary_devices.<name>` in the Mobly testbed YAML by
+        [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py),
+        or populated by
+        [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) for
+        infra DMC implementations when `DMC_PATH` is set).
+      * If creating a **new category of auxiliary device**, define
+        `<Name>.from_config(device_config) -> <Name> | None` on `<name>.<Name>`
+        delegating to `create_device_from_config()` in
+        [config.py](../honeydew/auxiliary_devices/config.py) to read
+        `device_config["auxiliary_devices"]["<name>"]` (`implementation`
+        `module` + `class`, optional `hardware` kwargs, and `error_cls`),
+        initialize `self._<name>` via
+        `<Name>.from_config(device_config=self._config)` in
+        `FuchsiaDevice.__init__()` (or the owning affordance, such as `USB` for
+        `UsbPowerHub`) along with `@property def <name>` and `set_<name>()`
+        (only needed when callers override the auto-configured instance or
+        inject a dynamic fallback at runtime), and (if controlled via DMC in
+        Fuchsia infra) populate `<Name>UsingDmc` in
+        [mobly_driver/driver/infra.py](../../mobly_driver/mobly_driver/driver/infra.py) when
+        `DMC_PATH` is set (top-level `auxiliary_devices.<name>` entries in the
+        Mobly testbed YAML are automatically forwarded by
+        [mobly_controller/fuchsia_device.py](../../mobly_controller/fuchsia_device.py)).
 
 You can also refer to:
 * [hello_world](../honeydew/affordances/hello_world/) as a complete end-to-end

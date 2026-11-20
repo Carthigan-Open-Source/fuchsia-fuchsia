@@ -46,18 +46,16 @@ class _ManualUsbPowerHub(usb_power_hub.UsbPowerHub):
         super().__init__()
         self._device_name = device_name
 
-    def power_off(self, port: int | None = None) -> None:
+    def power_off(self) -> None:
         """Logs instructions for the user to unplug the USB cable."""
-        del port
         _LOGGER.info(
             "[ACTION REQUIRED] Please UNPLUG the USB cable from %s now so the "
             "device can suspend (waiting for device to go offline)...",
             self._device_name,
         )
 
-    def power_on(self, port: int | None = None) -> None:
+    def power_on(self) -> None:
         """Logs instructions for the user to replug the USB cable."""
-        del port
         _LOGGER.info(
             "[ACTION REQUIRED] Please PLUG the USB cable back into %s now to "
             "resume the device (waiting for device to come back online)...",

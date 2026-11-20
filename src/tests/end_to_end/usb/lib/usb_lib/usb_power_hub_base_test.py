@@ -5,6 +5,7 @@
 
 import logging
 import typing
+from collections.abc import Mapping
 
 import fuchsia_base_test
 from honeydew import errors
@@ -25,13 +26,12 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
         USB_POWER_HUB_REQUIRED: If True, failure to acquire the USB power hub fixture
             or power on the port will abort the test class (signals.TestAbortClass).
             If False, failures are logged as warnings and the test proceeds with
-            both _usb_power_hub and _usb_port set to None.
+            _usb_power_hub set to None.
     """
 
     USB_POWER_HUB_REQUIRED: bool = True
 
     _usb_power_hub: usb_power_hub.UsbPowerHub | None = None
-    _usb_port: int | None = None
 
     def require_usb_power_hub(self) -> usb_power_hub.UsbPowerHub:
         """Returns the bound hub, raising if it was not acquired."""
@@ -43,12 +43,12 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
 
     def _lookup_usb_power_hub(
         self, fx_device: fuchsia_device.FuchsiaDevice
-    ) -> tuple[usb_power_hub.UsbPowerHub | None, int | None]:
-        """Returns the USB power hub and port to use for the given device.
+    ) -> usb_power_hub.UsbPowerHub | None:
+        """Returns the USB power hub to use for the given device.
 
         Selected in this order:
-          1. The hub described by `usb_power_hub_hw` + `usb_power_hub_impl`
-             in the testbed config, when both are present.
+          1. The hub described by `auxiliary_devices.usb_power_hub` (`hardware`
+             + `implementation`) in the testbed config, when present.
           2. The host side virtual hub, when the `use_virtual_usb_hub` param
              is set. It needs no testbed config nor physical hub. The
              `virtual_usb_hub_mode` param picks how it virtually disconnects
@@ -64,80 +64,75 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
           3. DMC, for devices power cycled in infra.
 
         Returns:
-            The USB power hub and its port, or `(None, None)` if none apply.
+            The USB power hub, or `None` if none apply.
 
         Raises:
             ValueError: If `virtual_usb_hub_mode` is not supported.
         """
-        mode = self.user_params.get("virtual_usb_hub_mode", "authorize")
+        user_params = getattr(self, "user_params", {})
+        mode = user_params.get("virtual_usb_hub_mode", "authorize")
         if mode not in ("authorize", "reset"):
             raise ValueError(
                 f"Unsupported virtual_usb_hub_mode {mode!r}; expected "
                 "'authorize' or 'reset'."
             )
-        device_config: dict[str, object] = self._get_device_config(
-            controller_type="FuchsiaDevice",
-            identifier_key="name",
-            identifier_value=fx_device.device_name,
-        )
-        if not (
-            device_config.get("usb_power_hub_hw")
-            and device_config.get("usb_power_hub_impl")
-        ) and self.user_params.get("use_virtual_usb_hub"):
-            if common.is_infra():
-                if mode == "authorize":
-                    return (
-                        dmc_virtual_usb_hub.DmcVirtualUsbPowerHub(
-                            device_name=fx_device.device_name
-                        ),
-                        None,
-                    )
-                return (
-                    dmc_virtual_usb_hub.DmcVirtualUsbResetPowerHub(
-                        device_name=fx_device.device_name
-                    ),
-                    None,
-                )
-            virtual_hub_cls: type[
-                linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub
-                | linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub
-            ]
-            if mode == "authorize":
-                virtual_hub_cls = (
-                    linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub
-                )
-            else:
-                virtual_hub_cls = (
-                    linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub
-                )
-            # Disambiguates discovery when more than one Fuchsia USB device is
-            # attached to the same host.
-            target_serial = typing.cast(
-                str | None, device_config.get("device_serial", None)
+        if user_params.get("use_virtual_usb_hub"):
+            device_config: dict[str, object] = self._get_device_config(
+                controller_type="FuchsiaDevice",
+                identifier_key="name",
+                identifier_value=fx_device.device_name,
             )
-            return (
-                virtual_hub_cls(
+            aux_devices = device_config.get("auxiliary_devices")
+            has_physical_hub = isinstance(aux_devices, Mapping) and bool(
+                aux_devices.get("usb_power_hub")
+            )
+            if not has_physical_hub:
+                if common.is_infra():
+                    if mode == "authorize":
+                        return dmc_virtual_usb_hub.DmcVirtualUsbPowerHub(
+                            device_name=fx_device.device_name
+                        )
+                    return dmc_virtual_usb_hub.DmcVirtualUsbResetPowerHub(
+                        device_name=fx_device.device_name
+                    )
+                virtual_hub_cls: type[
+                    linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub
+                    | linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub
+                ]
+                if mode == "authorize":
+                    virtual_hub_cls = (
+                        linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub
+                    )
+                else:
+                    virtual_hub_cls = (
+                        linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub
+                    )
+                # Disambiguates discovery when more than one Fuchsia USB device is
+                # attached to the same host.
+                target_serial = typing.cast(
+                    str | None, device_config.get("device_serial", None)
+                )
+                return virtual_hub_cls(
                     target_serial=target_serial,
                     # Retry settings for the bus ID lookup before each virtual
                     # disconnect.
-                    bus_id_lookup_attempts=self.user_params.get(
+                    bus_id_lookup_attempts=user_params.get(
                         "bus_id_lookup_attempts",
                         linux_virtual_usb_hub.DEFAULT_BUS_ID_LOOKUP_ATTEMPTS,
                     ),
-                    bus_id_lookup_timeout_sec=self.user_params.get(
+                    bus_id_lookup_timeout_sec=user_params.get(
                         "bus_id_lookup_timeout_sec",
                         linux_virtual_usb_hub.DEFAULT_BUS_ID_LOOKUP_TIMEOUT_SEC,
                     ),
-                ),
-                None,
-            )
-        return super()._lookup_usb_power_hub(fx_device)
+                )
+        return fx_device.usb.power_hub
 
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
-        hub: usb_power_hub.UsbPowerHub | None = self.dut.usb.power_hub
-        port: int | None = self.dut.usb.power_hub_port
+        hub = self._lookup_usb_power_hub(self.dut)
+        if hub is not None and hub is not self.dut.usb.power_hub:
+            self.dut.usb.set_power_hub(power_hub=hub)
         if hub is None:
             if self.USB_POWER_HUB_REQUIRED:
                 raise signals.TestAbortClass(
@@ -148,15 +143,10 @@ class UsbPowerHubBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                 self.dut.device_name,
             )
             self._usb_power_hub = None
-            self._usb_port = None
         else:
             self._usb_power_hub = hub
-            self._usb_port = port
-            self._usb_power_hub.power_on(port=self._usb_port)
-            _LOGGER.info(
-                "Successfully bound USB Power Hub fixture on port %s",
-                self._usb_port,
-            )
+            self._usb_power_hub.power_on()
+            _LOGGER.info("Successfully bound USB Power Hub fixture.")
 
         await self.dut.wait_for_online()
         self.dut.usb.after_connect()

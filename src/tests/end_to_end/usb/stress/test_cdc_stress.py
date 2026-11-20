@@ -650,7 +650,6 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
         assert (
             hub is not None
         ), f"USB power hub is not configured for {self.dut.device_name}."
-        port: int | None = self.dut.usb.power_hub_port
 
         num_iterations = int(self.user_params.get("power_iterations", 3))
         disconnect_duration = int(
@@ -678,11 +677,8 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             try:
                 # Cut physical VBUS power via hardware USB hub
                 self.dut.ffx.notify_intentional_disconnect()
-                hub.power_off(port=port)
-                _LOGGER.info(
-                    "Powered off USB port %s. Waiting for offline...",
-                    port,
-                )
+                hub.power_off()
+                _LOGGER.info("Powered off USB port. Waiting for offline...")
                 await asyncio.to_thread(self.dut.wait_for_offline)
 
                 if disconnect_duration > 0:
@@ -692,11 +688,9 @@ class CdcStressTest(fuchsia_base_test.FuchsiaBaseTest):
             finally:
                 # Restore VBUS power and verify CDC Ethernet network
                 # re-enumeration
-                hub.power_on(port=port)
+                hub.power_on()
                 _LOGGER.info(
-                    "Powered on USB port %s. Waiting for CDC network "
-                    "recovery...",
-                    port,
+                    "Powered on USB port. Waiting for CDC network recovery..."
                 )
                 await self._wait_for_online_bounded(
                     timeout_sec=_POWER_RECOVERY_TIMEOUT_SEC,

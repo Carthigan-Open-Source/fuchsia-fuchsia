@@ -425,11 +425,10 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
                 "usb_test_mode_selector", UsbTestModeSelector.TEST_SE0_NAK
             )
         )
-        power_port = self.dut.usb.power_hub_port
 
         def _power_cycle_port() -> None:
-            power_hub.power_off(port=power_port)
-            power_hub.power_on(port=power_port)
+            power_hub.power_off()
+            power_hub.power_on()
 
         _LOGGER.info(
             "Executing EP0 Test Mode (selector=%#x) on %s...",

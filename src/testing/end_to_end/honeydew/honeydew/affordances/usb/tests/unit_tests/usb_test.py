@@ -21,7 +21,6 @@ from honeydew.transports.serial import errors as serial_errors
 from honeydew.transports.serial import serial as serial_transport
 
 _DEVICE_NAME: str = "fuchsia-emulator"
-_USB_PORT: int = 2
 
 
 class UsbTests(unittest.TestCase):
@@ -58,7 +57,6 @@ class UsbTests(unittest.TestCase):
             health_check=self.mock_health_check,
             serial=self.mock_serial,
             power_hub=self.mock_power_hub,
-            power_hub_port=_USB_PORT,
         )
 
     def test_verify_supported_called_in_init(self) -> None:
@@ -77,7 +75,7 @@ class UsbTests(unittest.TestCase):
         mock_verify_supported.assert_called_once()
 
     def test_set_power_hub(self) -> None:
-        """Verifies set_power_hub() updates power_hub and power_hub_port."""
+        """Verifies set_power_hub() updates power_hub."""
         usb_without_hub = usb.USB(
             device_name=_DEVICE_NAME,
             ffx=self.mock_ffx,
@@ -87,14 +85,10 @@ class UsbTests(unittest.TestCase):
             health_check=self.mock_health_check,
         )
         self.assertIsNone(usb_without_hub.power_hub)
-        self.assertIsNone(usb_without_hub.power_hub_port)
 
-        usb_without_hub.set_power_hub(
-            power_hub=self.mock_power_hub, port=_USB_PORT
-        )
+        usb_without_hub.set_power_hub(power_hub=self.mock_power_hub)
 
         self.assertIs(usb_without_hub.power_hub, self.mock_power_hub)
-        self.assertEqual(usb_without_hub.power_hub_port, _USB_PORT)
 
     def test_disconnect_success(self) -> None:
         """Verifies disconnect() calls before_disconnect(), power_off(), and wait_for_offline() in order."""
@@ -105,8 +99,8 @@ class UsbTests(unittest.TestCase):
         self.usb_obj.register_for_before_disconnect(
             lambda: call_order.append("before_disconnect")
         )
-        self.mock_power_hub.power_off.side_effect = (
-            lambda port: call_order.append(f"power_off:{port}")
+        self.mock_power_hub.power_off.side_effect = lambda: call_order.append(
+            "power_off"
         )
         self.mock_reboot_affordance.wait_for_offline.side_effect = (
             lambda timeout=None: call_order.append("wait_for_offline")
@@ -120,12 +114,12 @@ class UsbTests(unittest.TestCase):
             [
                 "notify_intentional_disconnect",
                 "before_disconnect",
-                f"power_off:{_USB_PORT}",
+                "power_off",
                 "wait_for_offline",
             ],
         )
         self.mock_ffx.notify_intentional_disconnect.assert_called_once()
-        self.mock_power_hub.power_off.assert_called_once_with(_USB_PORT)
+        self.mock_power_hub.power_off.assert_called_once_with()
         self.mock_reboot_affordance.wait_for_offline.assert_called_once_with(
             timeout=55.0
         )
@@ -180,8 +174,8 @@ class UsbTests(unittest.TestCase):
         """Verifies connect() calls power_on(), wait_for_rcs_connection(), resolve_device_address(), and after_connect() when address is not static."""
         self.mock_reboot_affordance.is_static_address = False
         call_order: list[str] = []
-        self.mock_power_hub.power_on.side_effect = (
-            lambda port: call_order.append(f"power_on:{port}")
+        self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
+            "power_on"
         )
         self.mock_ffx.wait_for_rcs_connection.side_effect = (
             lambda include_target_name, timeout=None: call_order.append(
@@ -201,13 +195,13 @@ class UsbTests(unittest.TestCase):
         self.assertEqual(
             call_order,
             [
-                f"power_on:{_USB_PORT}",
+                "power_on",
                 "wait_for_rcs_connection:True:58.0",
                 "resolve_device_address",
                 "after_connect",
             ],
         )
-        self.mock_power_hub.power_on.assert_called_once_with(_USB_PORT)
+        self.mock_power_hub.power_on.assert_called_once_with()
         self.mock_ffx.wait_for_rcs_connection.assert_called_once_with(
             include_target_name=True, timeout=58.0
         )
@@ -219,8 +213,8 @@ class UsbTests(unittest.TestCase):
         """Verifies connect() calls power_on(), wait_for_rcs_connection(), create_context(), health_check(), and after_connect() when address is static."""
         self.mock_reboot_affordance.is_static_address = True
         call_order: list[str] = []
-        self.mock_power_hub.power_on.side_effect = (
-            lambda port: call_order.append(f"power_on:{port}")
+        self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
+            "power_on"
         )
         self.mock_ffx.wait_for_rcs_connection.side_effect = (
             lambda include_target_name, timeout=None: call_order.append(
@@ -243,14 +237,14 @@ class UsbTests(unittest.TestCase):
         self.assertEqual(
             call_order,
             [
-                f"power_on:{_USB_PORT}",
+                "power_on",
                 "wait_for_rcs_connection:False:56.0",
                 "create_context",
                 "health_check",
                 "after_connect",
             ],
         )
-        self.mock_power_hub.power_on.assert_called_once_with(_USB_PORT)
+        self.mock_power_hub.power_on.assert_called_once_with()
         self.mock_ffx.wait_for_rcs_connection.assert_called_once_with(
             include_target_name=False, timeout=56.0
         )
