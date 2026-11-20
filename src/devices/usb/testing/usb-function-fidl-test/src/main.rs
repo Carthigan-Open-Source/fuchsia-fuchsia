@@ -198,7 +198,7 @@ async fn run_fidl_test() -> Result<()> {
                 .filter(|ep| !default_iface_endpoints.contains(ep))
                 .collect();
 
-            verify_set_interface_lifecycle(
+            let initial_rx_depths = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
                 alt_iface.interface_num,
@@ -207,6 +207,31 @@ async fn run_fidl_test() -> Result<()> {
                 &to_disable_on_activate,
             )
             .await;
+            verify_set_interface_lifecycle(
+                &mock,
+                &interface_proxy,
+                alt_iface.interface_num,
+                0,
+                &default_iface_endpoints,
+                &to_disable_on_reset,
+            )
+            .await;
+            let requeued_rx_depths = verify_set_interface_lifecycle(
+                &mock,
+                &interface_proxy,
+                alt_iface.interface_num,
+                alt_iface.alt_setting,
+                &alt_iface.endpoints,
+                &to_disable_on_activate,
+            )
+            .await;
+            // Re-enabling the alternate setting after a disable must re-queue each OUT endpoint
+            // back to its original RX depth.
+            assert_eq!(
+                requeued_rx_depths, initial_rx_depths,
+                "RX queue depth changed after SetInterface({}, 0) -> SetInterface({}, {})",
+                alt_iface.interface_num, alt_iface.interface_num, alt_iface.alt_setting
+            );
             verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,

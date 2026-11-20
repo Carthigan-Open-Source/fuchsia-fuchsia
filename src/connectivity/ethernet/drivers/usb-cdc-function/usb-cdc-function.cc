@@ -612,7 +612,7 @@ struct UsbCdcFunction::SetConfiguredSharedState
             if (self_shared->self->set_configured_state_ == self_shared) {
               self_shared->self->set_configured_state_.reset();
             }
-            completer.Reply(zx::ok());
+            completer.Reply(zx::make_result(status));
           });
     } else {
       // Host-initiated soft reset (true -> true):
@@ -929,7 +929,9 @@ struct UsbCdcFunction::SetInterfaceSharedState
                   fdf::error("Failed to disable endpoint {}: {}", ep_addr,
                              result.error_value().FormatDescription());
                   if (disable_state->status == ZX_OK) {
-                    disable_state->status = ZX_ERR_INTERNAL;
+                    disable_state->status = result.error_value().is_framework_error()
+                                                ? result.error_value().framework_error().status()
+                                                : result.error_value().domain_error();
                   }
                 }
               }
@@ -1979,7 +1981,9 @@ void UsbCdcFunction::DisableAllEndpoints(fit::callback<void(zx_status_t)> callba
               fdf::error("Failed to disable endpoint {}: {}", ep_addr,
                          result.error_value().FormatDescription());
               if (state->status == ZX_OK) {
-                state->status = ZX_ERR_INTERNAL;
+                state->status = result.error_value().is_framework_error()
+                                    ? result.error_value().framework_error().status()
+                                    : result.error_value().domain_error();
               }
             }
           }

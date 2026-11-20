@@ -1777,58 +1777,6 @@ TEST_F(UsbCdcTest, RxDiscardedWhenOffline) {
   cleanup_client.call();
 }
 
-// Validates that setting alternate setting 0 disables the data plane and drains all bulk endpoint
-// requests. Requires asynchronous SetInterface alt setting transition support.
-TEST_F(UsbCdcTest, SetInterfaceAltSettingZero) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-
-  {
-    ASSERT_TRUE(function_client_.is_valid());
-    fidl::Result result = function_client_->SetInterface({{
-        .interface = kDataInterface,
-        .alt_setting = 0,
-    }});
-    ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-  }
-
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_FALSE(driver.online()); });
-
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t out_pending = 0;
-        size_t in_pending = 0;
-        driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-          out_pending = env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count();
-          in_pending = env.fake_usb_fidl_.fake_endpoint(kBulkInEp).pending_request_count();
-        });
-        return out_pending == 0 && in_pending == 0;
-      },
-      zx::sec(5)));
-
-  {
-    fidl::Result result = function_client_->SetInterface({{
-        .interface = kDataInterface,
-        .alt_setting = 1,
-    }});
-    ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-  }
-
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t out_pending = 0;
-        driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-          out_pending = env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count();
-        });
-        return out_pending == UsbCdcFunction::kRxDepth;
-      },
-      zx::sec(5)));
-}
-
 TEST_F(UsbCdcTest, SetInterfaceAltSettingZeroWithBufferedRxCompletions) {
   StartNetworkDevice();
   ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());

@@ -585,14 +585,15 @@ void UsbFastbootFunction::CheckTeardownComplete() {
     return;
   }
 
+  zx_status_t disable_status = ZX_OK;
   if (endpoints_enabled_) {
-    DisableEndpoints();
+    disable_status = DisableEndpoints();
   }
 
   if (set_configured_completer_.has_value()) {
     auto completer = std::move(*set_configured_completer_);
     set_configured_completer_.reset();
-    completer.Reply(zx::ok());
+    completer.Reply(zx::make_result(disable_status));
   }
 
   if (stop_completer_.has_value()) {

@@ -309,6 +309,7 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
+  zx_status_t disable_endpoints_status_ = ZX_OK;
   bool pending_reconfigure_ = false;
   bool reset_usb_on_stop_ = false;
   bool usb_disconnect_observed_ = false;

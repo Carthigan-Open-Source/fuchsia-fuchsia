@@ -8,7 +8,7 @@ use crate::mock::{MockEvent, MockUsbFunction};
 pub use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use zx::Status;
 
 const USB_DT_INTERFACE: u8 = 4;
@@ -270,106 +270,194 @@ pub fn parse_usb_descriptors(config_desc: &[u8]) -> ParsedUsbConfig {
     ParsedUsbConfig { interfaces }
 }
 
-/// Verifies SetConfigured(true) configures endpoints and SetConfigured(false) disables them.
-/// Also asserts the sequencing of calls.
+/// Verifies SetConfigured(true) configures endpoints and SetConfigured(false) disables them across
+/// all standard USB speeds (Full, High, Super, EnhancedSuper), asserting call sequencing.
 pub async fn verify_set_configured_lifecycle(
     mock: &mock::MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     expected_endpoints: &[u8],
 ) {
-    // 1. Configure
-    let start_idx = {
-        let mut state = mock.state.lock();
-        let idx = state.events.len();
-        state.events.push(MockEvent::SetConfiguredSend { configured: true });
-        idx
-    };
-    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_ok());
-    {
-        let mut state = mock.state.lock();
-        state.events.push(MockEvent::SetConfiguredReply { configured: true });
-    }
+    let mut configs_by_speed: HashMap<
+        u8,
+        Vec<(fusb_descriptor::UsbSpeed, fusb_function::EndpointConfiguration)>,
+    > = HashMap::new();
+    for speed in [
+        fusb_descriptor::UsbSpeed::Full,
+        fusb_descriptor::UsbSpeed::High,
+        fusb_descriptor::UsbSpeed::Super,
+        fusb_descriptor::UsbSpeed::EnhancedSuper,
+    ] {
+        // 1. Configure
+        let start_idx = {
+            let mut state = mock.state.lock();
+            let idx = state.events.len();
+            state.events.push(MockEvent::SetConfiguredSend { configured: true });
+            idx
+        };
+        let result = proxy.set_configured(true, speed).await;
+        assert!(result.is_ok(), "SetConfigured(true, {:?}) FIDL call failed", speed);
+        assert!(result.unwrap().is_ok(), "SetConfigured(true, {:?}) failed", speed);
+        {
+            let mut state = mock.state.lock();
+            state.events.push(MockEvent::SetConfiguredReply { configured: true });
+            for addr in expected_endpoints {
+                let config = state.configured_endpoints.get(addr).unwrap_or_else(|| {
+                    panic!("Endpoint 0x{:02x} not configured at {:?}", addr, speed)
+                });
+                configs_by_speed.entry(*addr).or_default().push((speed, config.clone()));
+            }
+        }
 
-    // 2. Deconfigure
-    {
-        let mut state = mock.state.lock();
-        state.events.push(MockEvent::SetConfiguredSend { configured: false });
-    }
-    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_ok());
-    {
-        let mut state = mock.state.lock();
-        state.events.push(MockEvent::SetConfiguredReply { configured: false });
-    }
+        // 2. Deconfigure
+        {
+            let mut state = mock.state.lock();
+            state.events.push(MockEvent::SetConfiguredSend { configured: false });
+        }
+        let result = proxy.set_configured(false, speed).await;
+        assert!(result.is_ok(), "SetConfigured(false, {:?}) FIDL call failed", speed);
+        assert!(result.unwrap().is_ok(), "SetConfigured(false, {:?}) failed", speed);
+        {
+            let mut state = mock.state.lock();
+            state.events.push(MockEvent::SetConfiguredReply { configured: false });
+        }
 
-    // Verify ordering within this lifecycle step
-    let state = mock.state.lock();
-    let events = &state.events[start_idx..];
+        // Verify ordering within this lifecycle step
+        let state = mock.state.lock();
+        let events = &state.events[start_idx..];
 
-    // Verify SetConfigured(true) ordering
-    let send_true_idx = events
-        .iter()
-        .position(|e| matches!(e, MockEvent::SetConfiguredSend { configured: true }))
-        .unwrap();
-    let reply_true_idx = events
-        .iter()
-        .position(|e| matches!(e, MockEvent::SetConfiguredReply { configured: true }))
-        .unwrap();
-
-    for addr in expected_endpoints {
-        let ep_cfg_idx = events[send_true_idx..reply_true_idx]
+        // Verify SetConfigured(true) ordering
+        let send_true_idx = events
             .iter()
-            .position(|e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr))
-            .map(|i| i + send_true_idx);
-        assert!(
-            ep_cfg_idx.is_some(),
-            "Endpoint 0x{:02x} was not configured between SetConfigured(true) send and reply",
-            addr
-        );
-    }
+            .position(|e| matches!(e, MockEvent::SetConfiguredSend { configured: true }))
+            .unwrap();
+        let reply_true_idx = events
+            .iter()
+            .position(|e| matches!(e, MockEvent::SetConfiguredReply { configured: true }))
+            .unwrap();
 
-    // Verify SetConfigured(false) ordering
-    let send_false_idx = events
-        .iter()
-        .position(|e| matches!(e, MockEvent::SetConfiguredSend { configured: false }))
-        .unwrap();
-    let reply_false_idx = events
-        .iter()
-        .position(|e| matches!(e, MockEvent::SetConfiguredReply { configured: false }))
-        .unwrap();
-
-    let has_deconfigure =
-        events[send_false_idx..reply_false_idx].iter().any(|e| matches!(e, MockEvent::Deconfigure));
-    if !has_deconfigure {
         for addr in expected_endpoints {
-            let ep_dis_idx = events[send_false_idx..reply_false_idx]
+            let ep_cfg_idx = events[send_true_idx..reply_true_idx]
                 .iter()
                 .position(
-                    |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr),
+                    |e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr),
                 )
-                .map(|i| i + send_false_idx);
+                .map(|i| i + send_true_idx);
             assert!(
-                ep_dis_idx.is_some(),
-                "Endpoint 0x{:02x} was not disabled between SetConfigured(false) send and reply",
-                addr
+                ep_cfg_idx.is_some(),
+                "Endpoint 0x{:02x} was not configured between SetConfigured(true, {:?}) send and reply",
+                addr,
+                speed
+            );
+        }
+
+        // Verify SetConfigured(false) ordering
+        let send_false_idx = events
+            .iter()
+            .position(|e| matches!(e, MockEvent::SetConfiguredSend { configured: false }))
+            .unwrap();
+        let reply_false_idx = events
+            .iter()
+            .position(|e| matches!(e, MockEvent::SetConfiguredReply { configured: false }))
+            .unwrap();
+
+        let has_deconfigure = events[send_false_idx..reply_false_idx]
+            .iter()
+            .any(|e| matches!(e, MockEvent::Deconfigure));
+        if !has_deconfigure {
+            for addr in expected_endpoints {
+                let ep_dis_idx = events[send_false_idx..reply_false_idx]
+                    .iter()
+                    .position(
+                        |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr),
+                    )
+                    .map(|i| i + send_false_idx);
+                assert!(
+                    ep_dis_idx.is_some(),
+                    "Endpoint 0x{:02x} was not disabled between SetConfigured(false, {:?}) send and reply",
+                    addr,
+                    speed
+                );
+            }
+        }
+
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "Endpoints remained configured after SetConfigured(false, {:?}): {:?}",
+            speed,
+            state.configured_endpoints.keys()
+        );
+        for (addr, ep) in &state.endpoints {
+            assert!(
+                ep.state.lock().requests.is_empty(),
+                "Endpoint 0x{:02x} still has pending requests after SetConfigured(false, {:?})",
+                addr,
+                speed
             );
         }
     }
 
-    assert!(
-        state.configured_endpoints.is_empty(),
-        "Endpoints remained configured after SetConfigured(false): {:?}",
-        state.configured_endpoints.keys()
-    );
-    for (addr, ep) in &state.endpoints {
-        assert!(
-            ep.state.lock().requests.is_empty(),
-            "Endpoint 0x{:02x} still has pending requests after SetConfigured(false)",
-            addr
-        );
+    verify_endpoint_configuration_per_speed(&configs_by_speed);
+}
+
+/// Verifies the EndpointConfiguration each driver passed to ConfigureEndpoint at each speed.
+///
+/// Every endpoint needs a descriptor with a non-zero wMaxPacketSize, and a SuperSpeed companion
+/// descriptor is only valid at Super/EnhancedSuper. Drivers that adapt wMaxPacketSize to the
+/// negotiated speed (today usb-zero-function) must also use the 1024-byte SuperSpeed bulk packet
+/// size and provide a companion descriptor at Super/EnhancedSuper. Drivers that copy a static
+/// 512-byte descriptor at every speed and never set a companion are accepted as-is.
+fn verify_endpoint_configuration_per_speed(
+    configs_by_speed: &HashMap<
+        u8,
+        Vec<(fusb_descriptor::UsbSpeed, fusb_function::EndpointConfiguration)>,
+    >,
+) {
+    use fusb_descriptor::UsbSpeed;
+    const USB_ENDPOINT_TYPE_MASK: u8 = 0x03;
+    const USB_ENDPOINT_BULK: u8 = 0x02;
+
+    for (addr, configs) in configs_by_speed {
+        let mps_at = |wanted: UsbSpeed| {
+            configs
+                .iter()
+                .find(|(speed, _)| *speed == wanted)
+                .and_then(|(_, config)| config.descriptor.as_ref().map(|d| d.w_max_packet_size))
+        };
+        let speed_aware = mps_at(UsbSpeed::Full) != mps_at(UsbSpeed::Super);
+
+        for (speed, config) in configs {
+            let descriptor = config.descriptor.as_ref().unwrap_or_else(|| {
+                panic!("Endpoint 0x{:02x} configured without a descriptor at {:?}", addr, speed)
+            });
+            assert_ne!(
+                descriptor.w_max_packet_size, 0,
+                "Endpoint 0x{:02x} configured with wMaxPacketSize 0 at {:?}",
+                addr, speed
+            );
+            let is_super = matches!(speed, UsbSpeed::Super | UsbSpeed::EnhancedSuper);
+            if !is_super {
+                assert!(
+                    config.super_speed_companion.is_none(),
+                    "Endpoint 0x{:02x} has a SuperSpeed companion descriptor at {:?}",
+                    addr,
+                    speed
+                );
+            } else if speed_aware {
+                assert!(
+                    config.super_speed_companion.is_some(),
+                    "Speed-aware endpoint 0x{:02x} missing SuperSpeed companion descriptor at {:?}",
+                    addr,
+                    speed
+                );
+                if descriptor.bm_attributes & USB_ENDPOINT_TYPE_MASK == USB_ENDPOINT_BULK {
+                    assert_eq!(
+                        descriptor.w_max_packet_size, 1024,
+                        "Speed-aware bulk endpoint 0x{:02x} wMaxPacketSize at {:?}",
+                        addr, speed
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -545,7 +633,7 @@ pub async fn verify_set_configured_idempotency_and_reconfigure(
 }
 
 /// Verifies ConfigureEndpoint error propagation, partial-failure rollback, recovery on retry,
-/// and DisableEndpoint disconnect-error tolerance (IO_NOT_PRESENT / PEER_CLOSED).
+/// and DisableEndpoint disconnect/non-disconnect error handling.
 pub async fn verify_endpoint_error_handling_and_rollback(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
@@ -561,11 +649,20 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         let mut state = mock.state.lock();
         state.fail_configure_endpoint_nth = Some((1, Status::NO_RESOURCES));
     }
-    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
+    let first_err = Status::err_from_raw(
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) FIDL call failed")
+            .expect_err("SetConfigured(true) succeeded despite 1st ConfigureEndpoint failure"),
+    );
+    // Most drivers propagate the ConfigureEndpoint status verbatim. usb-cdc-function and the
+    // virtual-bus-tester FidlTestFunction intentionally report any ConfigureEndpoint domain error
+    // as INTERNAL.
     assert!(
-        result.unwrap().is_err(),
-        "SetConfigured(true) succeeded despite 1st ConfigureEndpoint failure"
+        first_err == Status::NO_RESOURCES || first_err == Status::INTERNAL,
+        "Expected NO_RESOURCES or INTERNAL on ConfigureEndpoint failure, got {:?}",
+        first_err
     );
     {
         let state = mock.state.lock();
@@ -583,12 +680,11 @@ pub async fn verify_endpoint_error_handling_and_rollback(
             state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
             state.events.len()
         };
-        let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-        assert!(result.is_ok());
-        assert!(
-            result.unwrap().is_err(),
-            "SetConfigured(true) succeeded despite 2nd ConfigureEndpoint failure"
-        );
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) FIDL call failed")
+            .expect_err("SetConfigured(true) succeeded despite 2nd ConfigureEndpoint failure");
         {
             let state = mock.state.lock();
             assert!(
@@ -610,9 +706,11 @@ pub async fn verify_endpoint_error_handling_and_rollback(
             state.fail_configure_endpoint_nth = Some((2, Status::IO_NOT_PRESENT));
             state.fail_disable_endpoint_status = Some(Status::PEER_CLOSED);
         }
-        let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_err());
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) FIDL call failed")
+            .expect_err("SetConfigured(true) succeeded despite rollback failure");
         {
             let mut state = mock.state.lock();
             state.fail_disable_endpoint_status = None;
@@ -625,12 +723,11 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         state.fail_configure_endpoint_nth = None;
         state.fail_disable_endpoint_status = None;
     }
-    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
-    assert!(
-        result.unwrap().is_ok(),
-        "SetConfigured(true) retry failed after clearing ConfigureEndpoint error"
-    );
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .expect("SetConfigured(true) retry failed after clearing ConfigureEndpoint error");
     {
         let state = mock.state.lock();
         for addr in default_endpoints {
@@ -648,35 +745,176 @@ pub async fn verify_endpoint_error_handling_and_rollback(
         let mut state = mock.state.lock();
         state.fail_disable_endpoint_status = Some(Status::IO_NOT_PRESENT);
     }
-    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok(), "FIDL channel closed on DisableEndpoint(IO_NOT_PRESENT)");
-    assert!(
-        result.unwrap().is_ok(),
-        "SetConfigured(false) did not tolerate DisableEndpoint(IO_NOT_PRESENT)"
-    );
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("FIDL channel closed on DisableEndpoint(IO_NOT_PRESENT)")
+        .expect("SetConfigured(false) did not tolerate DisableEndpoint(IO_NOT_PRESENT)");
     {
         let mut state = mock.state.lock();
         state.fail_disable_endpoint_status = None;
     }
 
     // Reconfigure and verify PEER_CLOSED on DisableEndpoint is also tolerated.
-    let result = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_ok());
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .expect("SetConfigured(true) failed");
     {
         let mut state = mock.state.lock();
         state.fail_disable_endpoint_status = Some(Status::PEER_CLOSED);
     }
-    let result = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High).await;
-    assert!(result.is_ok(), "FIDL channel closed on DisableEndpoint(PEER_CLOSED)");
-    assert!(
-        result.unwrap().is_ok(),
-        "SetConfigured(false) did not tolerate DisableEndpoint(PEER_CLOSED)"
-    );
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("FIDL channel closed on DisableEndpoint(PEER_CLOSED)")
+        .expect("SetConfigured(false) did not tolerate DisableEndpoint(PEER_CLOSED)");
     {
         let mut state = mock.state.lock();
         state.fail_disable_endpoint_status = None;
     }
+
+    // 5. Non-disconnect DisableEndpoint errors (IO, BAD_STATE, INTERNAL) during
+    // SetConfigured(false) must still disable all remaining endpoints without skipping any,
+    // keep the FIDL channel open, propagate the first injected error, and allow clean
+    // reconfiguration afterward.
+    for err_status in [Status::IO, Status::BAD_STATE, Status::INTERNAL] {
+        proxy
+            .set_configured(true, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("SetConfigured(true) FIDL call failed")
+            .expect("SetConfigured(true) failed");
+        let start_events_len = {
+            let mut state = mock.state.lock();
+            state.fail_disable_endpoint_status = Some(err_status);
+            state.events.len()
+        };
+        let actual_err = Status::err_from_raw(
+            proxy
+                .set_configured(false, fusb_descriptor::UsbSpeed::High)
+                .await
+                .expect("FIDL channel closed on DisableEndpoint error injection")
+                .expect_err("SetConfigured(false) succeeded despite DisableEndpoint error"),
+        );
+        assert_eq!(
+            actual_err, err_status,
+            "Unexpected error status from SetConfigured(false) when DisableEndpoint returned {:?}",
+            err_status
+        );
+        {
+            let mut state = mock.state.lock();
+            state.fail_disable_endpoint_status = None;
+            let events = &state.events[start_events_len..];
+            let has_deconfigure = events.iter().any(|e| matches!(e, MockEvent::Deconfigure));
+            if !has_deconfigure {
+                for addr in default_endpoints {
+                    assert!(
+                        events.iter().any(
+                            |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr)
+                        ),
+                        "Endpoint 0x{:02x} was skipped when DisableEndpoint returned {:?}",
+                        addr,
+                        err_status
+                    );
+                }
+            }
+            assert!(
+                state.configured_endpoints.is_empty(),
+                "Endpoints left configured after DisableEndpoint({:?})",
+                err_status
+            );
+        }
+    }
+
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .expect("SetConfigured(true) failed");
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(false) FIDL call failed")
+        .expect("SetConfigured(false) failed");
+}
+
+/// Configures the function driver (`SetConfigured(true)` + alternate interface settings +
+/// `CDC_SEND_ENCAPSULATED_COMMAND` control kick when needed) so active endpoints have queued
+/// requests. Returns `(active_endpoints, endpoints_with_queued_requests)`.
+pub async fn configure_and_activate_endpoints(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) -> (HashSet<u8>, HashSet<u8>) {
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(true) failed");
+    activate_configured_endpoints(mock, proxy, parsed_config).await
+}
+
+/// Activates alternate interface settings on an already-configured function driver and sends a
+/// 1-byte `CDC_SEND_ENCAPSULATED_COMMAND` control kick if no endpoint has queued requests yet.
+pub async fn activate_configured_endpoints(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) -> (HashSet<u8>, HashSet<u8>) {
+    let alt_interfaces: Vec<_> = parsed_config
+        .interfaces
+        .iter()
+        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
+        .cloned()
+        .collect();
+    for alt_iface in &alt_interfaces {
+        proxy
+            .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+            .await
+            .expect("SetInterface FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface failed");
+    }
+    fasync::Timer::new(std::time::Duration::from_millis(15)).await;
+
+    let has_queued_requests =
+        |state: &crate::mock::MockUsbFunctionState, active: &HashSet<u8>| -> HashSet<u8> {
+            state
+                .endpoints
+                .iter()
+                .filter(|(addr, ep)| active.contains(addr) && !ep.state.lock().requests.is_empty())
+                .map(|(&addr, _)| addr)
+                .collect()
+        };
+
+    let need_control_kick = {
+        let state = mock.state.lock();
+        let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+        assert!(!active.is_empty(), "Expected active endpoints after configuration");
+        has_queued_requests(&state, &active).is_empty()
+    };
+
+    if need_control_kick {
+        // Drivers like rndis-function only queue endpoint requests once host control activity
+        // arrives; send a 1-byte CDC/RNDIS SEND_ENCAPSULATED_COMMAND to trigger an in-flight
+        // notification request if supported.
+        let setup = fusb_descriptor::UsbSetup {
+            bm_request_type: 0x21,
+            b_request: 0x00,
+            w_value: 0,
+            w_index: 0,
+            w_length: 1,
+        };
+        let _ = proxy.control(&setup, &[0]).await;
+        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+    }
+
+    let state = mock.state.lock();
+    let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
+    let with_reqs = has_queued_requests(&state, &active);
+    (active, with_reqs)
 }
 
 /// Verifies Endpoint.CancelAll error tolerance (IO_NOT_PRESENT) and delayed CancelAll / in-flight
@@ -686,77 +924,12 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
     parsed_config: &ParsedUsbConfig,
 ) {
-    let alt_interfaces: Vec<_> = parsed_config
-        .interfaces
-        .iter()
-        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
-        .cloned()
-        .collect();
-
-    let configure_and_activate = || async {
-        proxy
-            .set_configured(true, fusb_descriptor::UsbSpeed::High)
-            .await
-            .expect("SetConfigured(true) FIDL call failed")
-            .map_err(Status::err_from_raw)
-            .expect("SetConfigured(true) failed");
-        for alt_iface in &alt_interfaces {
-            proxy
-                .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
-                .await
-                .expect("SetInterface FIDL call failed")
-                .map_err(Status::err_from_raw)
-                .expect("SetInterface failed");
-        }
-        fasync::Timer::new(std::time::Duration::from_millis(20)).await;
-
-        let has_queued_requests = |state: &crate::mock::MockUsbFunctionState,
-                                   active: &HashSet<u8>|
-         -> HashSet<u8> {
-            state
-                .endpoints
-                .iter()
-                .filter(|(addr, ep)| active.contains(addr) && !ep.state.lock().requests.is_empty())
-                .map(|(&addr, _)| addr)
-                .collect()
-        };
-
-        let need_control_kick = {
-            let state = mock.state.lock();
-            let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
-            assert!(!active.is_empty(), "Expected active endpoints before deconfiguration");
-            has_queued_requests(&state, &active).is_empty()
-        };
-
-        if need_control_kick {
-            // Drivers like rndis-function only queue endpoint requests once host control activity
-            // arrives; send a 1-byte CDC/RNDIS SEND_ENCAPSULATED_COMMAND to trigger an in-flight
-            // notification request if supported.
-            let setup = fusb_descriptor::UsbSetup {
-                bm_request_type: 0x21,
-                b_request: 0x00,
-                w_value: 0,
-                w_index: 0,
-                w_length: 1,
-            };
-            let _ = proxy.control(&setup, &[0]).await;
-            fasync::Timer::new(std::time::Duration::from_millis(10)).await;
-        }
-
-        let (active_endpoints, expected_cancel_endpoints) = {
-            let state = mock.state.lock();
-            let active: HashSet<u8> = state.configured_endpoints.keys().copied().collect();
-            let with_reqs = has_queued_requests(&state, &active);
-            (active, with_reqs)
-        };
-        (active_endpoints, expected_cancel_endpoints)
-    };
-
     // Configure the function (and activate alternate settings if present) so endpoints are active
     // and RX requests are queued, then inject IO_NOT_PRESENT on CancelAll during
     // SetConfigured(false) and verify the driver tolerates it cleanly and cancels active
     // endpoints before replying.
-    let (active_endpoints, expected_cancel_endpoints) = configure_and_activate().await;
+    let (active_endpoints, expected_cancel_endpoints) =
+        configure_and_activate_endpoints(mock, proxy, parsed_config).await;
     let uncfg_send_idx = {
         let mut state = mock.state.lock();
         state.fail_cancel_all_status = Some(Status::IO_NOT_PRESENT);
@@ -806,7 +979,7 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
 
     // Reconfigure, hold CancelAll completion in MockEndpoint, and verify SetConfigured(false)
     // drains cleanly once held CancelAll calls are released.
-    let _ = configure_and_activate().await;
+    let _ = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
     let hold_start_idx = {
         let mut state = mock.state.lock();
         state.hold_cancel_all = true;
@@ -837,7 +1010,8 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
         .expect("SetConfigured(false) with held CancelAll failed");
 }
 
-/// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying.
+/// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying,
+/// and returns the queued request depth on each newly configured OUT endpoint.
 pub async fn verify_set_interface_lifecycle(
     mock: &MockUsbFunction,
     proxy: &fusb_function::UsbFunctionInterfaceProxy,
@@ -845,13 +1019,19 @@ pub async fn verify_set_interface_lifecycle(
     alt_setting: u8,
     endpoints_to_configure: &[u8],
     endpoints_to_disable: &[u8],
-) {
+) -> HashMap<u8, usize> {
     // 1. SetInterface
-    let start_idx = {
+    let (start_idx, endpoints_with_requests_before) = {
         let mut state = mock.state.lock();
+        let with_reqs: HashSet<u8> = state
+            .endpoints
+            .iter()
+            .filter(|(_, ep)| !ep.state.lock().requests.is_empty())
+            .map(|(&addr, _)| addr)
+            .collect();
         let idx = state.events.len();
         state.events.push(MockEvent::SetInterfaceSend { interface, alt_setting });
-        idx
+        (idx, with_reqs)
     };
     let result = proxy.set_interface(interface, alt_setting).await;
     assert!(result.is_ok());
@@ -863,55 +1043,155 @@ pub async fn verify_set_interface_lifecycle(
     }
 
     // Verify ordering within this SetInterface call
+    {
+        let state = mock.state.lock();
+        let events = &state.events[start_idx..];
+
+        let send_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    MockEvent::SetInterfaceSend { interface: i, alt_setting: a }
+                    if *i == interface && *a == alt_setting
+                )
+            })
+            .unwrap();
+        let reply_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    MockEvent::SetInterfaceReply { interface: i, alt_setting: a }
+                    if *i == interface && *a == alt_setting
+                )
+            })
+            .unwrap();
+
+        for addr in endpoints_to_configure {
+            let ep_cfg_idx = events[send_idx..reply_idx]
+                .iter()
+                .position(
+                    |e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr),
+                )
+                .map(|i| i + send_idx);
+            assert!(
+                ep_cfg_idx.is_some(),
+                "Endpoint 0x{:02x} was not configured between SetInterface({}, {}) send and reply",
+                addr,
+                interface,
+                alt_setting
+            );
+            assert!(
+                state.configured_endpoints.contains_key(addr),
+                "Endpoint 0x{:02x} not in configured_endpoints after SetInterface({}, {})",
+                addr,
+                interface,
+                alt_setting
+            );
+        }
+
+        for addr in endpoints_to_disable {
+            let ep_dis_idx = events[send_idx..reply_idx]
+                .iter()
+                .position(
+                    |e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr),
+                )
+                .map(|i| i + send_idx);
+            assert!(
+                ep_dis_idx.is_some(),
+                "Endpoint 0x{:02x} was not disabled between SetInterface({}, {}) send and reply",
+                addr,
+                interface,
+                alt_setting
+            );
+            let dis_idx = ep_dis_idx.unwrap();
+            let ep_cancel_idx = events[send_idx..reply_idx]
+                .iter()
+                .position(|e| matches!(e, MockEvent::CancelAll { ep_addr } if ep_addr == addr))
+                .map(|i| i + send_idx);
+            if endpoints_with_requests_before.contains(addr) {
+                assert!(
+                    ep_cancel_idx.is_some(),
+                    "Endpoint 0x{:02x} with in-flight requests did not receive CancelAll during SetInterface({}, {})",
+                    addr,
+                    interface,
+                    alt_setting
+                );
+            }
+            if let Some(c_idx) = ep_cancel_idx {
+                assert!(
+                    c_idx < dis_idx,
+                    "Endpoint 0x{:02x} DisableEndpoint (idx {}) occurred before CancelAll (idx {}) during SetInterface({}, {})",
+                    addr,
+                    dis_idx,
+                    c_idx,
+                    interface,
+                    alt_setting
+                );
+            }
+            assert!(
+                !state.configured_endpoints.contains_key(addr),
+                "Endpoint 0x{:02x} still in configured_endpoints after SetInterface({}, {})",
+                addr,
+                interface,
+                alt_setting
+            );
+            if let Some(ep) = state.endpoints.get(addr) {
+                assert!(
+                    ep.state.lock().requests.is_empty(),
+                    "Endpoint 0x{:02x} still has pending requests after SetInterface({}, {}) disabled it",
+                    addr,
+                    interface,
+                    alt_setting
+                );
+            }
+        }
+    }
+
+    let configured_out_eps: Vec<u8> =
+        endpoints_to_configure.iter().copied().filter(|addr| (*addr & 0x80) == 0).collect();
+    if !configured_out_eps.is_empty() {
+        // Intentionally unbounded: the test framework timeout bounds a stuck driver, while the
+        // periodic log below names the endpoints that never reached full RX depth.
+        let mut polls: u64 = 0;
+        loop {
+            let pending: Vec<(u8, usize, usize)> = {
+                let state = mock.state.lock();
+                configured_out_eps
+                    .iter()
+                    .filter_map(|addr| {
+                        let (queued, vmos) = state.endpoints.get(addr).map_or((0, 0), |ep| {
+                            let ep_state = ep.state.lock();
+                            (ep_state.requests.len(), ep_state.vmos.len())
+                        });
+                        let full = queued > 0 && (vmos == 0 || queued == vmos);
+                        (!full).then_some((*addr, queued, vmos))
+                    })
+                    .collect()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            polls += 1;
+            if polls.is_multiple_of(200) {
+                log::warn!(
+                    "Still waiting for RX requests after SetInterface({}, {}); \
+                     (endpoint, queued, registered VMOs): {:02x?}",
+                    interface,
+                    alt_setting,
+                    pending
+                );
+            }
+            fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     let state = mock.state.lock();
-    let events = &state.events[start_idx..];
-
-    let send_idx = events
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                MockEvent::SetInterfaceSend { interface: i, alt_setting: a }
-                if *i == interface && *a == alt_setting
-            )
+    configured_out_eps
+        .into_iter()
+        .filter_map(|addr| {
+            state.endpoints.get(&addr).map(|ep| (addr, ep.state.lock().requests.len()))
         })
-        .unwrap();
-    let reply_idx = events
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                MockEvent::SetInterfaceReply { interface: i, alt_setting: a }
-                if *i == interface && *a == alt_setting
-            )
-        })
-        .unwrap();
-
-    for addr in endpoints_to_configure {
-        let ep_cfg_idx = events[send_idx..reply_idx]
-            .iter()
-            .position(|e| matches!(e, MockEvent::ConfigureEndpoint { ep_addr } if ep_addr == addr))
-            .map(|i| i + send_idx);
-        assert!(
-            ep_cfg_idx.is_some(),
-            "Endpoint 0x{:02x} was not configured between SetInterface({}, {}) send and reply",
-            addr,
-            interface,
-            alt_setting
-        );
-    }
-
-    for addr in endpoints_to_disable {
-        let ep_dis_idx = events[send_idx..reply_idx]
-            .iter()
-            .position(|e| matches!(e, MockEvent::DisableEndpoint { ep_addr } if ep_addr == addr))
-            .map(|i| i + send_idx);
-        assert!(
-            ep_dis_idx.is_some(),
-            "Endpoint 0x{:02x} was not disabled between SetInterface({}, {}) send and reply",
-            addr,
-            interface,
-            alt_setting
-        );
-    }
+        .collect()
 }

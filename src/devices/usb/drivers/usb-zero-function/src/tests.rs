@@ -1927,60 +1927,6 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 }
 
 #[fuchsia::test]
-async fn test_set_configured_superspeed() {
-    let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
-    let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
-    let (ep_in_c, ep_in_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
-    let (ep_out_c, ep_out_s) = create_endpoints::<fusb_endpoint::EndpointMarker>();
-
-    let scope = Arc::new(fasync::Scope::new_with_name("test_superspeed"));
-    scope.spawn_local(run_mock_function(func_s.into_stream()));
-    scope.spawn_local(run_mock_endpoint(
-        ep_in_s.into_stream(),
-        Default::default(),
-        mpsc::unbounded().1,
-        mpsc::unbounded().0,
-        scope.clone(),
-    ));
-    scope.spawn_local(run_mock_endpoint(
-        ep_out_s.into_stream(),
-        Default::default(),
-        mpsc::unbounded().1,
-        mpsc::unbounded().0,
-        scope.clone(),
-    ));
-
-    let f_p = func_c.into_proxy();
-    let ep_i = ep_in_c.into_proxy();
-    let ep_o = ep_out_c.into_proxy();
-    scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_eps(ep_i, ep_o), 0, TestMode::SourceSink)
-            .handle_requests(iface_s.into_stream())
-            .await;
-    });
-
-    let proxy = iface_c.into_proxy();
-
-    // Test configuring with SuperSpeed (exercises SuperSpeed companion descriptor creation)
-    assert_eq!(proxy.set_configured(true, fusb_descriptor::UsbSpeed::Super).await.unwrap(), Ok(()));
-
-    // Deconfigure
-    assert_eq!(
-        proxy.set_configured(false, fusb_descriptor::UsbSpeed::Super).await.unwrap(),
-        Ok(())
-    );
-
-    // Test configuring with EnhancedSuper
-    assert_eq!(
-        proxy.set_configured(true, fusb_descriptor::UsbSpeed::EnhancedSuper).await.unwrap(),
-        Ok(())
-    );
-
-    // Deconfigure
-    assert_eq!(proxy.set_configured(false, fusb_descriptor::UsbSpeed::Full).await.unwrap(), Ok(()));
-}
-
-#[fuchsia::test]
 async fn test_loopback_scatter_gather() {
     let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
     let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();

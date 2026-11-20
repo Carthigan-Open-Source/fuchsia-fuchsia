@@ -415,6 +415,10 @@ fn validate_vendor_out_request(
     u8::try_from(setup.w_value).map_err(|_| Status::INVALID_ARGS)
 }
 
+fn is_expected_disconnect_status(status: Status) -> bool {
+    matches!(status, Status::PEER_CLOSED | Status::CANCELED | Status::IO_NOT_PRESENT)
+}
+
 async fn configure_ep(
     function_client: &fusb_function::UsbFunctionProxy,
     ep_addr: u8,
@@ -496,7 +500,7 @@ impl UsbZeroFunctionDevice {
         Ok(())
     }
 
-    async fn cleanup_endpoints(&mut self) {
+    async fn cleanup_endpoints(&mut self) -> Result<(), Status> {
         let mut had_tasks = false;
         for pipe in self.pipes_mut() {
             if let Some((read_task, write_task)) = pipe.tasks.take() {
@@ -511,9 +515,11 @@ impl UsbZeroFunctionDevice {
         if was_active {
             for pipe in self.pipes() {
                 for (ep_addr, ep) in pipe.endpoints() {
-                    // ZX_ERR_IO_NOT_PRESENT and closed channels are expected on disconnect/teardown.
+                    // Disconnect and teardown statuses are expected when peripheral/DCI tears down.
                     match ep.cancel_all().await {
-                        Ok(Ok(())) | Ok(Err(zx::sys::ZX_ERR_IO_NOT_PRESENT)) => {}
+                        Ok(Ok(())) => {}
+                        Ok(Err(raw))
+                            if is_expected_disconnect_status(Status::err_from_raw(raw)) => {}
                         Err(err) if err.is_closed() => {}
                         Ok(Err(raw)) => {
                             warn!(
@@ -532,20 +538,21 @@ impl UsbZeroFunctionDevice {
                 }
             }
         }
+        let mut disable_err: Option<Status> = None;
         for ep_addr in self.interface_endpoint_addrs() {
-            // ZX_ERR_IO_NOT_PRESENT and closed channels are expected on disconnect/teardown.
+            // Disconnect and teardown statuses are expected when peripheral/DCI tears down.
             match self.function_client.disable_endpoint(ep_addr).await {
-                Ok(Ok(())) | Ok(Err(zx::sys::ZX_ERR_IO_NOT_PRESENT)) => {}
+                Ok(Ok(())) => {}
+                Ok(Err(raw)) if is_expected_disconnect_status(Status::err_from_raw(raw)) => {}
                 Err(err) if err.is_closed() => {}
                 Ok(Err(raw)) => {
-                    warn!(
-                        "Failed to disable endpoint {:#x}: {:?}",
-                        ep_addr,
-                        Status::err_from_raw(raw)
-                    );
+                    let status = Status::err_from_raw(raw);
+                    warn!("Failed to disable endpoint {:#x}: {:?}", ep_addr, status);
+                    disable_err.get_or_insert(status);
                 }
                 Err(err) => {
                     warn!("FIDL error disabling endpoint {:#x}: {:?}", ep_addr, err);
+                    disable_err.get_or_insert(Status::INTERNAL);
                 }
             }
         }
@@ -577,6 +584,7 @@ impl UsbZeroFunctionDevice {
         }
         self.stalled_endpoints.clear();
         self.control_loopback_buf.clear();
+        disable_err.map_or(Ok(()), Err)
     }
 
     async fn set_endpoint_stall(&mut self, ep_addr: u8) -> Result<(), Status> {
@@ -639,10 +647,10 @@ impl UsbZeroFunctionDevice {
         configured: bool,
         speed: fusb_descriptor::UsbSpeed,
     ) -> Result<(), Status> {
-        self.cleanup_endpoints().await;
+        let disable_res = self.cleanup_endpoints().await;
         self.speed = if configured { Some(speed) } else { None };
         if !configured {
-            return Ok(());
+            return disable_res;
         }
 
         self.activate_endpoints(speed).await?;
@@ -685,7 +693,7 @@ impl UsbZeroFunctionDevice {
         }
 
         if let Some(e) = start_err {
-            self.cleanup_endpoints().await;
+            let _ = self.cleanup_endpoints().await;
             return Err(e);
         }
         Ok(())
@@ -755,7 +763,7 @@ impl UsbZeroFunctionDevice {
                 {
                     return Err(Status::INVALID_ARGS);
                 }
-                self.cleanup_endpoints().await;
+                let _ = self.cleanup_endpoints().await;
                 self.function_client
                     .deconfigure()
                     .await
@@ -1070,7 +1078,7 @@ impl UsbZeroFunctionDevice {
             }
         }
         if self.is_configured || self.pipes().iter().any(|p| p.is_active()) {
-            self.cleanup_endpoints().await;
+            let _ = self.cleanup_endpoints().await;
         }
         info!("handle_requests exiting");
     }

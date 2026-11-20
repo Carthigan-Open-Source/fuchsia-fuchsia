@@ -260,24 +260,31 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
 
   // Disconnect USB by disabling endpoints if previously online.
   // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
+  zx_status_t disable_status = ZX_OK;
   if (was_online) {
     zxlogf(INFO, "Disconnecting from USB by disabling endpoints");
     for (const uint8_t ep_addr : {bulk_out_addr(), bulk_in_addr()}) {
       fidl::Result result = function_->DisableEndpoint({ep_addr});
       if (result.is_error()) {
-        if (result.error_value().is_domain_error() &&
-            (result.error_value().domain_error() == ZX_ERR_IO_NOT_PRESENT ||
-             result.error_value().domain_error() == ZX_ERR_BAD_STATE)) {
+        const zx_status_t error = result.error_value().is_framework_error()
+                                      ? result.error_value().framework_error().status()
+                                      : result.error_value().domain_error();
+        if (error == ZX_ERR_PEER_CLOSED || error == ZX_ERR_CANCELED ||
+            error == ZX_ERR_IO_NOT_PRESENT) {
           zxlogf(INFO, "DisableEndpoint on 0x%x: hardware endpoint is inactive during teardown",
                  ep_addr);
         } else {
           zxlogf(WARNING, "Failed to disable endpoint 0x%x: %s", ep_addr,
                  result.error_value().FormatDescription().c_str());
+          if (disable_status == ZX_OK) {
+            disable_status = error;
+          }
         }
       }
     }
     RecordEvent("DisableEndpoints complete");
   }
+  disable_endpoints_status_ = disable_status;
 
   CheckUsbStopComplete();
 }
@@ -971,12 +978,14 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   // `ZX_ERR_PEER_CLOSED` even during driver unbind.
   // TODO(b/417808660): Replace logs with Inspect once the bug is fixed.
   zxlogf(INFO, "Calling stop_completers_ and set_configured_completers_");
+  const zx_status_t set_configured_status = disable_endpoints_status_;
+  disable_endpoints_status_ = ZX_OK;
   while (!stop_completers_.empty()) {
     stop_completers_.back().Reply(zx::ok());
     stop_completers_.pop_back();
   }
   while (!set_configured_completers_.empty()) {
-    set_configured_completers_.back().Reply(zx::ok());
+    set_configured_completers_.back().Reply(zx::make_result(set_configured_status));
     set_configured_completers_.pop_back();
   }
 

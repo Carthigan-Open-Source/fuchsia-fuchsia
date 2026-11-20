@@ -182,16 +182,25 @@ void FidlTestFunction::SetConfigured(SetConfiguredRequest& request,
 
   } else {
     configured_ = false;
-    fidl::Result result = function_->DisableEndpoint({descriptor_.bulk_out.b_endpoint_address});
-    if (result.is_error()) {
-      fdf::error("DisableEndpoint bulk_out failed {}",
-                 result.error_value().FormatDescription().c_str());
+    zx_status_t status = ZX_OK;
+    for (const uint8_t ep_addr :
+         {descriptor_.bulk_out.b_endpoint_address, descriptor_.bulk_in.b_endpoint_address}) {
+      fidl::Result result = function_->DisableEndpoint({ep_addr});
+      if (result.is_error()) {
+        const zx_status_t err = result.error_value().is_framework_error()
+                                    ? result.error_value().framework_error().status()
+                                    : result.error_value().domain_error();
+        if (err != ZX_ERR_PEER_CLOSED && err != ZX_ERR_CANCELED && err != ZX_ERR_IO_NOT_PRESENT) {
+          fdf::error("DisableEndpoint 0x{:02x} failed {}", ep_addr,
+                     result.error_value().FormatDescription().c_str());
+          if (status == ZX_OK) {
+            status = err;
+          }
+        }
+      }
     }
-    result = function_->DisableEndpoint({descriptor_.bulk_in.b_endpoint_address});
-    if (result.is_error()) {
-      fdf::error("DisableEndpoint bulk_in failed {}",
-                 result.error_value().FormatDescription().c_str());
-    }
+    completer.Reply(zx::make_result(status));
+    return;
   }
   completer.Reply(zx::ok());
 }

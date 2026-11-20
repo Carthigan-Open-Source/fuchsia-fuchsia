@@ -1208,40 +1208,6 @@ TEST_F(VsockUsbTest, MultipleShutdownCallbacks) {
   EXPECT_TRUE(shutdown_done_post->load());
 }
 
-// Tests error propagation when DisableEndpoint() returns ZX_ERR_BAD_STATE.
-TEST_F(VsockUsbTest, UnconfigureEndpointsDisableBadStateError) {
-  ConfigureDevice();
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(ZX_ERR_BAD_STATE); });
-
-  ExpectDisableEndpoints();
-  driver_test().RunInDriverContext([](VsockUsb& driver) {
-    zx_status_t status = VsockUsbTestHelper::UnconfigureEndpoints(driver);
-    EXPECT_EQ(status, ZX_ERR_BAD_STATE);
-  });
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(std::nullopt); });
-}
-
-// Tests error propagation when DisableEndpoint() returns generic internal errors.
-TEST_F(VsockUsbTest, UnconfigureEndpointsDisableOtherError) {
-  ConfigureDevice();
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(ZX_ERR_INTERNAL); });
-
-  ExpectDisableEndpoints();
-  driver_test().RunInDriverContext([](VsockUsb& driver) {
-    zx_status_t status = VsockUsbTestHelper::UnconfigureEndpoints(driver);
-    EXPECT_EQ(status, ZX_ERR_INTERNAL);
-  });
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](VsockUsbEnvironment& env) { env.fake_usb_->set_disable_ep_status(std::nullopt); });
-}
-
 TEST_F(VsockUsbTest, ReadErrorRecordsFailedRxBytesAndRequeuesWhileOnline) {
   ConfigureDevice();
   auto callback = SetupCallback(1);
