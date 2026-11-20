@@ -201,7 +201,6 @@ _internal_source_sets_list = [
   "//sdk/lib/driver/devicetree/visitors/drivers/mali-gpu:mali-gpu-visitor_visitor",
   "//sdk/lib/driver/devicetree/visitors/drivers/mmc/sdmmc:sdmmc-visitor_visitor",
   "//sdk/lib/driver/devicetree/visitors/drivers/power/power-domain:power-domain-visitor_visitor",
-  "//sdk/lib/driver/devicetree/visitors/drivers/power/power-element:power-element-visitor_visitor",
   "//sdk/lib/driver/devicetree/visitors/drivers/pwm-controllers/pwm-init:pwm-init-visitor_visitor",
   "//sdk/lib/driver/devicetree/visitors/drivers/pwm-controllers/pwm:pwm-visitor_visitor",
   "//sdk/lib/driver/devicetree/visitors/drivers/registers:registers-visitor_visitor",

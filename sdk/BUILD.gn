@@ -939,7 +939,6 @@ if (current_toolchain == default_toolchain) {
       "//sdk/lib/driver/devicetree/visitors/drivers/mali-gpu:mali-gpu-visitor_visitor_sdk",
       "//sdk/lib/driver/devicetree/visitors/drivers/mmc/sdmmc:sdmmc-visitor_visitor_sdk",
       "//sdk/lib/driver/devicetree/visitors/drivers/power/power-domain:power-domain-visitor_visitor_sdk",
-      "//sdk/lib/driver/devicetree/visitors/drivers/power/power-element:power-element-visitor_visitor_sdk",
       "//sdk/lib/driver/devicetree/visitors/drivers/pwm-controllers/pwm:pwm-visitor_visitor_sdk",
       "//sdk/lib/driver/devicetree/visitors/drivers/pwm-controllers/pwm-init:pwm-init-visitor_visitor_sdk",
       "//sdk/lib/driver/devicetree/visitors/drivers/registers:registers-visitor_visitor_sdk",
