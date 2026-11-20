@@ -43,8 +43,8 @@ On the right side, there are arguments included in the page fault event.
 |----------|----|----|-------|
 | **R**ead/**W**rite | **U**ser/**G**uest/**S**ystem | **I**nstruction/**D**ata | **N**ot Present/ **P**resent
 
-See the source code for [fault.h][fault-h]
+See the source code for [fault.rs][fault-rs]
 
 [fuchsia-tracing]: /docs/development/tracing/README.md
 [ffx-trace]: /reference/tools/sdk/ffx.md#ffx_trace
-[fault-h]: /zircon/kernel/vm/include/vm/fault.h
+[fault-rs]: /zircon/kernel/vm/fault.rs

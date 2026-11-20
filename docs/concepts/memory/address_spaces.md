@@ -82,7 +82,7 @@ spaces, including:
 
 It does this by managing relationships amongst VMARs, VM Mappings, VMOs, and
 hardware page tables. See also the
-[VMM source code](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/vm/vmm.cc?q=vmm&ss=fuchsia%2Ffuchsia).
+[VMM source code](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/vm/vmm.rs?q=vmm&ss=fuchsia%2Ffuchsia).
 
 When a process starts off, its entire address space is represented as one VMAR.
 As different portions of the address space are mapped, the VMAR hierarchy tree
