@@ -193,6 +193,7 @@ if (is_host) {
     library_deps = [
       ":bazel_action_file_copy_utils",
       ":bazel_action_utils",
+      ":bazel_build_events",
       ":bazel_label_mapper",
       ":bazel_rust_analyzer_utils",
       ":bazel_source_path_mapper",
