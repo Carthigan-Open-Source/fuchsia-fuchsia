@@ -4,7 +4,7 @@
 
 use crate::file::RemoteFile;
 use crate::{NodeKind, RemoteObjectStore};
-use anyhow::Error;
+use anyhow::{Error, ensure};
 use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
@@ -86,5 +86,14 @@ impl RemoteDirectory {
                 verity_enabled: false,
             }
         ))
+    }
+
+    pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
+        ensure!(!self.directory.is_deleted(), FxfsError::Deleted);
+        RemoteObjectStore::get_extended_attribute(self.directory.handle(), name)
+    }
+
+    pub fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        block_on(self.directory.list_extended_attributes())
     }
 }

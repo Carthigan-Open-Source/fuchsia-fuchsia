@@ -118,4 +118,12 @@ impl RemoteFile {
             _ => Err(FxfsError::Inconsistent.into()),
         }
     }
+
+    pub fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
+        RemoteObjectStore::get_extended_attribute(&self.handle, name)
+    }
+
+    pub fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        block_on(self.handle.list_extended_attributes())
+    }
 }

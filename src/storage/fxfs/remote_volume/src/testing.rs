@@ -15,7 +15,8 @@ use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
-    Directory, NewChildStoreOptions, ObjectStore, SetExtendedAttributeMode, StoreOptions,
+    Directory, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions, ObjectStore, SetExtendedAttributeMode,
+    StoreOptions,
 };
 use fxfs_crypto::Crypt;
 use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
@@ -34,12 +35,19 @@ pub const FILE_UID: u32 = 1000;
 pub const FILE_GID: u32 = 2000;
 pub const FILE_RDEV: u64 = 42;
 pub const FILE_SELINUX_CONTEXT: &[u8] = b"u:object_r:file_test:s0";
+pub const FILE_XATTR_NAME: &[u8] = b"user.file";
+pub const FILE_XATTR_VALUE: &[u8] = b"file xattr value";
+/// An xattr on [`FILE_PATH`] that is too large to be stored inline.
+pub const LARGE_XATTR_NAME: &[u8] = b"user.large";
+pub const LARGE_XATTR_VALUE: &[u8] = &[0xab; MAX_INLINE_XATTR_SIZE + 1];
 pub const EMPTY_FILE_PATH: &str = "empty";
 pub const SUBDIR_PATH: &str = "dir";
 pub const SUBDIR_MODE: u32 = 0o040750;
 pub const SUBDIR_UID: u32 = 1002;
 pub const SUBDIR_GID: u32 = 1003;
 pub const SUBDIR_SELINUX_CONTEXT: &[u8] = b"u:object_r:dir_test:s0";
+pub const SUBDIR_XATTR_NAME: &[u8] = b"user.dir";
+pub const SUBDIR_XATTR_VALUE: &[u8] = b"dir xattr value";
 pub const NESTED_FILE_PATH: &str = "dir/nested";
 pub const NESTED_FILE_CONTENTS: &[u8] = b"nested contents";
 pub const SYMLINK_PATH: &str = "symlink";
@@ -116,13 +124,15 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
     let mut buf = file.allocate_buffer(FILE_CONTENTS.len()).await;
     buf.as_mut_ptr_slice().copy_from_slice(FILE_CONTENTS);
     file.write_or_append(Some(0), buf.as_ref()).await.expect("write file failed");
-    file.set_extended_attribute(
-        fio::SELINUX_CONTEXT_NAME.into(),
-        FILE_SELINUX_CONTEXT.to_vec(),
-        SetExtendedAttributeMode::Set,
-    )
-    .await
-    .expect("set file selinux context failed");
+    for (name, value) in [
+        (fio::SELINUX_CONTEXT_NAME.as_bytes(), FILE_SELINUX_CONTEXT),
+        (FILE_XATTR_NAME, FILE_XATTR_VALUE),
+        (LARGE_XATTR_NAME, LARGE_XATTR_VALUE),
+    ] {
+        file.set_extended_attribute(name.to_vec(), value.to_vec(), SetExtendedAttributeMode::Set)
+            .await
+            .expect("set file xattr failed");
+    }
 
     let mut buf = verity_file.allocate_buffer(VERITY_FILE_CONTENTS.len()).await;
     buf.as_mut_ptr_slice().copy_from_slice(VERITY_FILE_CONTENTS);
@@ -137,14 +147,15 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         .expect("enable_verity failed");
 
     subdir.set_casefold(true).await.expect("set_casefold failed");
-    subdir
-        .set_extended_attribute(
-            fio::SELINUX_CONTEXT_NAME.into(),
-            SUBDIR_SELINUX_CONTEXT.to_vec(),
-            SetExtendedAttributeMode::Set,
-        )
-        .await
-        .expect("set dir selinux context failed");
+    for (name, value) in [
+        (fio::SELINUX_CONTEXT_NAME.as_bytes(), SUBDIR_SELINUX_CONTEXT),
+        (SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE),
+    ] {
+        subdir
+            .set_extended_attribute(name.to_vec(), value.to_vec(), SetExtendedAttributeMode::Set)
+            .await
+            .expect("set dir xattr failed");
+    }
     let mut transaction = store
         .filesystem()
         .new_transaction(

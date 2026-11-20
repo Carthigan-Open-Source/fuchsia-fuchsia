@@ -28,7 +28,8 @@ use fxfs::object_store::transaction::{
     self, LockKeys, LockManager, Transaction, TransactionConcurrencyLimiter, TransactionSink,
 };
 use fxfs::object_store::{
-    HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue, StoreObjectHandle,
+    ExtendedAttributeValue, HandleOwner, ObjectKey, ObjectStoreTrait, ObjectValue,
+    StoreObjectHandle,
 };
 use fxfs_crypto::CipherHolder;
 use fxfs_platform::fuchsia::layer_pager::VmoLayerObject;
@@ -277,6 +278,24 @@ impl RemoteObjectStore {
         tree.set_layers(layers);
         Ok(Arc::new(Self { filesystem, store_object_id, tree, _remote_volume: remote_volume }))
     }
+
+    /// Looks up an extended attribute on `handle`. Inline values are returned from the local tree;
+    /// out-of-line values stored in an attribute currently return `FxfsError::NotSupported`.
+    fn get_extended_attribute(
+        handle: &StoreObjectHandle<Self>,
+        name: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        // TODO(https://fxbug.dev/570053552): Take a read lock on the object via `LockManager` to
+        // prevent concurrent modification to the attribute.
+        match block_on(handle.lookup_extended_attribute(name))?.ok_or(FxfsError::NotFound)? {
+            ExtendedAttributeValue::Inline(value) => Ok(value),
+            ExtendedAttributeValue::AttributeId(_) => {
+                // TODO(https://fxbug.dev/570053552): This requires disk access, so we will need a
+                // fallback mechanism to get the data from fxfs.
+                Err(FxfsError::NotSupported.into())
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteObjectStore {
@@ -354,6 +373,20 @@ impl NodeKind {
         match self {
             Self::Directory(dir) => dir.get_attributes(query),
             Self::File(file) => file.get_attributes(query),
+        }
+    }
+
+    fn get_extended_attribute(&self, name: Vec<u8>) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Directory(dir) => dir.get_extended_attribute(name),
+            Self::File(file) => file.get_extended_attribute(name),
+        }
+    }
+
+    fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Error> {
+        match self {
+            Self::Directory(dir) => dir.list_extended_attributes(),
+            Self::File(file) => file.list_extended_attributes(),
         }
     }
 
@@ -591,9 +624,8 @@ impl SyncIo for LocalFxIo {
         Err(zx::Status::NOT_SUPPORTED)
     }
 
-    fn xattr_get(&self, _name: &[u8]) -> Result<Vec<u8>, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement xattr_get.
-        Err(zx::Status::NOT_SUPPORTED)
+    fn xattr_get(&self, name: &[u8]) -> Result<Vec<u8>, zx::Status> {
+        self.kind.get_extended_attribute(name.to_vec()).map_err(map_to_status)
     }
 
     fn xattr_set(
@@ -612,8 +644,7 @@ impl SyncIo for LocalFxIo {
     }
 
     fn xattr_list(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement xattr_list.
-        Err(zx::Status::NOT_SUPPORTED)
+        self.kind.list_extended_attributes().map_err(map_to_status)
     }
 
     fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
@@ -658,9 +689,10 @@ mod tests {
     use super::LocalFxIo;
     use crate::testing::{
         EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
-        FILE_SELINUX_CONTEXT, FILE_UID, MountedVolume, NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE,
-        SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SYMLINK_PATH, TestVolume,
-        VERITY_FILE_PATH,
+        FILE_SELINUX_CONTEXT, FILE_UID, FILE_XATTR_NAME, FILE_XATTR_VALUE, LARGE_XATTR_NAME,
+        MountedVolume, NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH,
+        SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_PATH,
+        TestVolume, VERITY_FILE_PATH,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
@@ -910,6 +942,11 @@ mod tests {
             Err(zx::Status::NOT_SUPPORTED)
         );
         assert_eq!(file.xattr_remove(b"name"), Err(zx::Status::NOT_SUPPORTED));
+        assert_eq!(
+            root.xattr_set(b"name", b"value", XattrSetMode::Set),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(root.xattr_remove(b"name"), Err(zx::Status::NOT_SUPPORTED));
     }
 
     #[fuchsia::test]
@@ -1358,6 +1395,11 @@ mod tests {
                     "{path}: {query:?}"
                 );
             }
+            assert_eq!(
+                opened.io().xattr_get(fio::SELINUX_CONTEXT_NAME.as_bytes()),
+                Err(zx::Status::NOT_SUPPORTED),
+                "{path}"
+            );
         }
     }
 
@@ -1536,6 +1578,84 @@ mod tests {
         assert_eq!(immutable.verity_enabled, Some(false));
         assert_eq!(immutable.options, None);
         assert_eq!(immutable.root_hash, None);
+    }
+
+    /// Returns the node's xattr names, sorted so tests don't depend on the order of the records.
+    fn xattr_names(io: &LocalFxIo) -> Vec<Vec<u8>> {
+        let mut names = io.xattr_list().expect("xattr_list failed");
+        names.sort();
+        names
+    }
+
+    #[fuchsia::test]
+    fn xattr_get_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        assert_eq!(file.io().xattr_get(FILE_XATTR_NAME), Ok(FILE_XATTR_VALUE.to_vec()));
+        assert_eq!(
+            file.io().xattr_get(fio::SELINUX_CONTEXT_NAME.as_bytes()),
+            Ok(FILE_SELINUX_CONTEXT.to_vec())
+        );
+        for name in [b"user.missing".as_slice(), SUBDIR_XATTR_NAME] {
+            assert_eq!(file.io().xattr_get(name), Err(zx::Status::NOT_FOUND), "{name:?}");
+        }
+    }
+
+    // TODO(https://fxbug.dev/570053552): Flip this once the FIDL fallback exists.
+    #[fuchsia::test]
+    fn xattr_get_out_of_line_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        assert_eq!(file.io().xattr_get(LARGE_XATTR_NAME), Err(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[fuchsia::test]
+    fn xattr_get_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let directory = open(&root, SUBDIR_PATH).expect("open failed");
+        assert_eq!(directory.io().xattr_get(SUBDIR_XATTR_NAME), Ok(SUBDIR_XATTR_VALUE.to_vec()));
+        assert_eq!(
+            directory.io().xattr_get(fio::SELINUX_CONTEXT_NAME.as_bytes()),
+            Ok(SUBDIR_SELINUX_CONTEXT.to_vec())
+        );
+        for name in [b"user.missing".as_slice(), FILE_XATTR_NAME] {
+            assert_eq!(directory.io().xattr_get(name), Err(zx::Status::NOT_FOUND), "{name:?}");
+        }
+        // The root has no xattrs.
+        assert_eq!(root.xattr_get(SUBDIR_XATTR_NAME), Err(zx::Status::NOT_FOUND));
+    }
+
+    #[fuchsia::test]
+    fn xattr_list_file() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let file = open(&root, FILE_PATH).expect("open failed");
+        // Out-of-line xattrs are listed even though their values can't be read yet.
+        let mut expected = vec![
+            fio::SELINUX_CONTEXT_NAME.as_bytes().to_vec(),
+            FILE_XATTR_NAME.to_vec(),
+            LARGE_XATTR_NAME.to_vec(),
+        ];
+        expected.sort();
+        assert_eq!(xattr_names(file.io()), expected);
+
+        let empty_file = open(&root, EMPTY_FILE_PATH).expect("open failed");
+        assert_eq!(xattr_names(empty_file.io()), Vec::<Vec<u8>>::new());
+    }
+
+    #[fuchsia::test]
+    fn xattr_list_directory() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let directory = open(&root, SUBDIR_PATH).expect("open failed");
+        let mut expected =
+            vec![fio::SELINUX_CONTEXT_NAME.as_bytes().to_vec(), SUBDIR_XATTR_NAME.to_vec()];
+        expected.sort();
+        assert_eq!(xattr_names(directory.io()), expected);
+        assert_eq!(xattr_names(&root), Vec::<Vec<u8>>::new());
     }
 
     #[fuchsia::test]
