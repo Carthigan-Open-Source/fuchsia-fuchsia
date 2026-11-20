@@ -22,6 +22,7 @@ rustc_library(
         "src/directory.rs",
         "src/file.rs",
         "src/lib.rs",
+        "src/symlink.rs",
         "src/testing.rs",
     ],
     edition = "2024",

@@ -15,8 +15,8 @@ use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
-    Directory, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions, ObjectStore, SetExtendedAttributeMode,
-    StoreOptions,
+    Directory, HandleOptions, MAX_INLINE_SYMLINK_SIZE, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions,
+    ObjectStore, SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
 };
 use fxfs_crypto::Crypt;
 use fxfs_platform::fuchsia::volume::MemoryPressureConfig;
@@ -51,6 +51,16 @@ pub const SUBDIR_XATTR_VALUE: &[u8] = b"dir xattr value";
 pub const NESTED_FILE_PATH: &str = "dir/nested";
 pub const NESTED_FILE_CONTENTS: &[u8] = b"nested contents";
 pub const SYMLINK_PATH: &str = "symlink";
+pub const SYMLINK_TARGET: &[u8] = FILE_PATH.as_bytes();
+pub const SYMLINK_MODE: u32 = 0o120777;
+pub const SYMLINK_UID: u32 = 1004;
+pub const SYMLINK_GID: u32 = 1005;
+pub const SYMLINK_SELINUX_CONTEXT: &[u8] = b"u:object_r:symlink_test:s0";
+pub const SYMLINK_XATTR_NAME: &[u8] = b"user.symlink";
+pub const SYMLINK_XATTR_VALUE: &[u8] = b"symlink xattr value";
+/// A symlink whose target is too long to be stored inline.
+pub const LONG_SYMLINK_PATH: &str = "long_symlink";
+pub const LONG_SYMLINK_TARGET: &[u8] = &[b'a'; MAX_INLINE_SYMLINK_SIZE + 1];
 pub const VERITY_FILE_PATH: &str = "verity";
 pub const VERITY_FILE_CONTENTS: &[u8] = b"verified contents";
 
@@ -61,6 +71,8 @@ struct FixtureIds {
     subdir_object_id: u64,
     nested_file_object_id: u64,
     verity_file_object_id: u64,
+    symlink_object_id: u64,
+    long_symlink_object_id: u64,
 }
 
 async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
@@ -111,10 +123,28 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         )
         .await
         .expect("update_attributes on dir failed");
-    root_dir
-        .create_symlink(&mut transaction, FILE_PATH.as_bytes(), SYMLINK_PATH)
+    let symlink_object_id = root_dir
+        .create_symlink(&mut transaction, SYMLINK_TARGET, SYMLINK_PATH)
         .await
         .expect("create symlink failed");
+    store
+        .update_attributes(
+            &mut transaction,
+            symlink_object_id,
+            Some(&fio::MutableNodeAttributes {
+                mode: Some(SYMLINK_MODE),
+                uid: Some(SYMLINK_UID),
+                gid: Some(SYMLINK_GID),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await
+        .expect("update_attributes on symlink failed");
+    let long_symlink_object_id = root_dir
+        .create_symlink(&mut transaction, LONG_SYMLINK_TARGET, LONG_SYMLINK_PATH)
+        .await
+        .expect("create long symlink failed");
     let verity_file = root_dir
         .create_child_file(&mut transaction, VERITY_FILE_PATH)
         .await
@@ -156,6 +186,22 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
             .await
             .expect("set dir xattr failed");
     }
+    let symlink = StoreObjectHandle::new(
+        store.clone(),
+        symlink_object_id,
+        /* permanent_keys: */ false,
+        HandleOptions::default(),
+        /* trace: */ false,
+    );
+    for (name, value) in [
+        (fio::SELINUX_CONTEXT_NAME.as_bytes(), SYMLINK_SELINUX_CONTEXT),
+        (SYMLINK_XATTR_NAME, SYMLINK_XATTR_VALUE),
+    ] {
+        symlink
+            .set_extended_attribute(name.to_vec(), value.to_vec(), SetExtendedAttributeMode::Set)
+            .await
+            .expect("set symlink xattr failed");
+    }
     let mut transaction = store
         .filesystem()
         .new_transaction(
@@ -184,6 +230,8 @@ async fn populate_test_store(store: &Arc<ObjectStore>) -> FixtureIds {
         subdir_object_id: subdir.object_id(),
         nested_file_object_id: nested_file.object_id(),
         verity_file_object_id: verity_file.object_id(),
+        symlink_object_id,
+        long_symlink_object_id,
     }
 }
 
@@ -355,5 +403,15 @@ impl TestVolume {
     /// The object ID of [`VERITY_FILE_PATH`].
     pub fn verity_file_object_id(&self) -> u64 {
         self.ids.verity_file_object_id
+    }
+
+    /// The object ID of [`SYMLINK_PATH`].
+    pub fn symlink_object_id(&self) -> u64 {
+        self.ids.symlink_object_id
+    }
+
+    /// The object ID of [`LONG_SYMLINK_PATH`].
+    pub fn long_symlink_object_id(&self) -> u64 {
+        self.ids.long_symlink_object_id
     }
 }

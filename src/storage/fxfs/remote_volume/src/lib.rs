@@ -44,11 +44,13 @@ use vfs::{CreationMode, ProtocolsExt};
 
 mod directory;
 mod file;
+mod symlink;
 #[cfg(test)]
 mod testing;
 
 use crate::directory::RemoteDirectory;
 use crate::file::RemoteFile;
+use crate::symlink::RemoteSymlink;
 
 /// `open` flags that create or truncate a node, or that ask for the right to modify it. They all
 /// return `zx::Status::NOT_SUPPORTED` because remote volumes are read-only for now.
@@ -356,7 +358,7 @@ impl HandleOwner for RemoteObjectStore {
 enum NodeKind {
     Directory(Arc<RemoteDirectory>),
     File(Arc<RemoteFile>),
-    // TODO(https://fxbug.dev/570053552): Add symlinks.
+    Symlink(Arc<RemoteSymlink>),
 }
 
 impl NodeKind {
@@ -373,6 +375,7 @@ impl NodeKind {
         match self {
             Self::Directory(dir) => dir.get_attributes(query),
             Self::File(file) => file.get_attributes(query),
+            Self::Symlink(symlink) => symlink.get_attributes(query),
         }
     }
 
@@ -380,6 +383,7 @@ impl NodeKind {
         match self {
             Self::Directory(dir) => dir.get_extended_attribute(name),
             Self::File(file) => file.get_extended_attribute(name),
+            Self::Symlink(symlink) => symlink.get_extended_attribute(name),
         }
     }
 
@@ -387,6 +391,7 @@ impl NodeKind {
         match self {
             Self::Directory(dir) => dir.list_extended_attributes(),
             Self::File(file) => file.list_extended_attributes(),
+            Self::Symlink(symlink) => symlink.list_extended_attributes(),
         }
     }
 
@@ -394,18 +399,13 @@ impl NodeKind {
         match self {
             Self::Directory(_) => fio::DirentType::Directory,
             Self::File(_) => fio::DirentType::File,
+            Self::Symlink(_) => fio::DirentType::Symlink,
         }
     }
 }
 
 /// Opens `path` relative to `directory`, making the checks fuchsia.io's `Directory.Open` makes.
-/// Returns the node, and its attributes if `query` asks for any.
-fn open_node(
-    directory: &NodeKind,
-    path: &str,
-    flags: fio::Flags,
-    query: fio::NodeAttributesQuery,
-) -> Result<(NodeKind, Option<fio::NodeAttributes2>), zx::Status> {
+fn open_node(directory: &NodeKind, path: &str, flags: fio::Flags) -> Result<NodeKind, zx::Status> {
     if flags.intersects(MUTATING_OPEN_FLAGS) {
         return Err(zx::Status::NOT_SUPPORTED);
     }
@@ -432,36 +432,60 @@ fn open_node(
                 }
                 protocols.to_file_options()?;
             }
+            NodeKind::Symlink(_) => {
+                protocols.to_symlink_options()?;
+            }
         }
     }
-    let attributes = if query.is_empty() {
-        None
-    } else {
-        Some(kind.get_attributes(query).map_err(map_to_status)?)
-    };
-    Ok((kind, attributes))
+    Ok(kind)
 }
 
-/// Hands `kind` to `factory` as the kind of object it is (or as a node reference when
-/// `flags.is_node()` is set).
+fn optional_attributes(
+    kind: &NodeKind,
+    query: fio::NodeAttributesQuery,
+) -> Result<Option<fio::NodeAttributes2>, zx::Status> {
+    if query.is_empty() {
+        Ok(None)
+    } else {
+        kind.get_attributes(query).map(Some).map_err(map_to_status)
+    }
+}
+
+/// Fetches any requested attributes (and the target for non-node symlink opens) and hands `kind`
+/// to `factory` as the kind of object it is (or as a node reference when `flags.is_node()` is set).
 fn create_with_factory<F: Factory<LocalFxIo>>(
     factory: F,
     kind: NodeKind,
     flags: fio::Flags,
-    attributes: Option<fio::NodeAttributes2>,
-) -> F::Result {
+    query: fio::NodeAttributesQuery,
+) -> Result<F::Result, zx::Status> {
     if flags.is_node() {
-        return factory
-            .create_node(LocalFxIo { kind }, fio::NodeInfo { attributes, ..Default::default() });
+        let attributes = optional_attributes(&kind, query)?;
+        return Ok(factory
+            .create_node(LocalFxIo { kind }, fio::NodeInfo { attributes, ..Default::default() }));
     }
-    match &kind {
-        NodeKind::Directory(_) => factory.create_directory(
-            LocalFxIo { kind },
-            fio::DirectoryInfo { attributes, ..Default::default() },
-        ),
-        NodeKind::File(_) => factory
-            .create_file(LocalFxIo { kind }, fio::FileInfo { attributes, ..Default::default() }),
-    }
+    Ok(match &kind {
+        NodeKind::Directory(_) => {
+            let attributes = optional_attributes(&kind, query)?;
+            factory.create_directory(
+                LocalFxIo { kind },
+                fio::DirectoryInfo { attributes, ..Default::default() },
+            )
+        }
+        NodeKind::File(_) => {
+            let attributes = optional_attributes(&kind, query)?;
+            factory
+                .create_file(LocalFxIo { kind }, fio::FileInfo { attributes, ..Default::default() })
+        }
+        NodeKind::Symlink(symlink) => {
+            let (target, attributes) =
+                symlink.read_target_and_attributes(query).map_err(map_to_status)?;
+            factory.create_symlink(
+                LocalFxIo { kind },
+                fio::SymlinkInfo { target: Some(target), attributes, ..Default::default() },
+            )
+        }
+    })
 }
 
 /// A handle to a node in a `Volume`. Implements `SyncIo`.
@@ -502,8 +526,8 @@ impl SyncIo for LocalFxIo {
         if create_attributes.is_some() && flags.creation_mode() == CreationMode::Never {
             return Err(zx::Status::INVALID_ARGS);
         }
-        let (kind, attributes) = open_node(&self.kind, path, flags, query)?;
-        Ok(create_with_factory(factory, kind, flags, attributes))
+        let kind = open_node(&self.kind, path, flags)?;
+        create_with_factory(factory, kind, flags, query)
     }
 
     fn open_pipelined<F: Factory<Self>>(
@@ -526,14 +550,13 @@ impl SyncIo for LocalFxIo {
             if index + 1 < paths.len() {
                 flags |= fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PROTOCOL_SYMLINK;
             }
-            match open_node(&kind, path, flags, query) {
-                Ok((child, attributes)) => {
-                    results.push(Ok(create_with_factory(
-                        factory_fn(),
-                        child.clone(),
-                        flags,
-                        attributes,
-                    )));
+            let opened = open_node(&kind, path, flags).and_then(|child| {
+                let result = create_with_factory(factory_fn(), child.clone(), flags, query)?;
+                Ok((child, result))
+            });
+            match opened {
+                Ok((child, result)) => {
+                    results.push(Ok(result));
                     kind = child;
                 }
                 Err(status) => {
@@ -690,9 +713,11 @@ mod tests {
     use crate::testing::{
         EMPTY_FILE_PATH, FILE_CONTENTS, FILE_GID, FILE_MODE, FILE_PATH, FILE_RDEV,
         FILE_SELINUX_CONTEXT, FILE_UID, FILE_XATTR_NAME, FILE_XATTR_VALUE, LARGE_XATTR_NAME,
-        MountedVolume, NESTED_FILE_PATH, SUBDIR_GID, SUBDIR_MODE, SUBDIR_PATH,
-        SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME, SUBDIR_XATTR_VALUE, SYMLINK_PATH,
-        TestVolume, VERITY_FILE_PATH,
+        LONG_SYMLINK_PATH, LONG_SYMLINK_TARGET, MountedVolume, NESTED_FILE_PATH, SUBDIR_GID,
+        SUBDIR_MODE, SUBDIR_PATH, SUBDIR_SELINUX_CONTEXT, SUBDIR_UID, SUBDIR_XATTR_NAME,
+        SUBDIR_XATTR_VALUE, SYMLINK_GID, SYMLINK_MODE, SYMLINK_PATH, SYMLINK_SELINUX_CONTEXT,
+        SYMLINK_TARGET, SYMLINK_UID, SYMLINK_XATTR_NAME, SYMLINK_XATTR_VALUE, TestVolume,
+        VERITY_FILE_PATH,
     };
     use fidl_fuchsia_io as fio;
     use futures::executor::block_on;
@@ -702,8 +727,10 @@ mod tests {
         self, LockKey, LockKeys, Options, TransactionSink, lock_keys,
     };
     use fxfs::object_store::{
-        Directory, FscryptDirInfo, FscryptPolicyFlags, MAX_INLINE_XATTR_SIZE, ObjectKey,
-        ObjectKind, ObjectStoreTrait, ObjectValue, PosixAttributes, SetExtendedAttributeMode,
+        AttributeId, AttributeKey, Directory, FSCRYPT_KEY_ID, FscryptDirInfo, FscryptPolicyFlags,
+        HandleOptions, MAX_INLINE_XATTR_SIZE, Mutation, ObjectKey, ObjectKind, ObjectStoreTrait,
+        ObjectValue, PosixAttributes, SetExtendedAttributeMode, StoreObjectHandle,
+        VOLUME_DATA_KEY_ID,
     };
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
@@ -729,12 +756,16 @@ mod tests {
         Node(LocalFxIo, Option<fio::NodeAttributes2>),
         Directory(LocalFxIo, Option<fio::NodeAttributes2>),
         File(LocalFxIo, Option<fio::NodeAttributes2>),
+        Symlink(LocalFxIo, fio::SymlinkInfo),
     }
 
     impl Opened {
         fn io(&self) -> &LocalFxIo {
             match self {
-                Self::Node(io, _) | Self::Directory(io, _) | Self::File(io, _) => io,
+                Self::Node(io, _)
+                | Self::Directory(io, _)
+                | Self::File(io, _)
+                | Self::Symlink(io, _) => io,
             }
         }
 
@@ -743,6 +774,7 @@ mod tests {
                 Self::Node(_, attributes)
                 | Self::Directory(_, attributes)
                 | Self::File(_, attributes) => attributes.as_ref(),
+                Self::Symlink(_, info) => info.attributes.as_ref(),
             }
         }
 
@@ -759,6 +791,19 @@ mod tests {
         fn expect_file(self) -> Self {
             assert!(matches!(self, Self::File(..)), "expected a file, got {self:?}");
             self
+        }
+
+        fn expect_symlink(self) -> Self {
+            assert!(matches!(self, Self::Symlink(..)), "expected a symlink, got {self:?}");
+            self
+        }
+
+        /// The target, if this is a symlink.
+        fn target(&self) -> Option<&[u8]> {
+            match self {
+                Self::Symlink(_, info) => info.target.as_deref(),
+                _ => None,
+            }
         }
     }
 
@@ -779,8 +824,8 @@ mod tests {
             Opened::File(io, info.attributes)
         }
 
-        fn create_symlink(self, _io: LocalFxIo, info: fio::SymlinkInfo) -> Opened {
-            panic!("unexpected symlink: {info:?}");
+        fn create_symlink(self, io: LocalFxIo, info: fio::SymlinkInfo) -> Opened {
+            Opened::Symlink(io, info)
         }
     }
 
@@ -840,6 +885,48 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    fn symlink_attributes(
+        id: u64,
+        target_len: usize,
+        posix_attributes: Option<PosixAttributes>,
+    ) -> fio::NodeAttributes2 {
+        fio::NodeAttributes2 {
+            mutable_attributes: fio::MutableNodeAttributes {
+                mode: posix_attributes.map(|a| a.mode),
+                uid: posix_attributes.map(|a| a.uid),
+                gid: posix_attributes.map(|a| a.gid),
+                ..Default::default()
+            },
+            immutable_attributes: fio::ImmutableNodeAttributes {
+                protocols: Some(fio::NodeProtocolKinds::SYMLINK),
+                abilities: Some(fio::Operations::GET_ATTRIBUTES),
+                content_size: Some(target_len as u64),
+                link_count: Some(1),
+                id: Some(id),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The attributes of [`SYMLINK_PATH`].
+    fn short_symlink_attributes(test_volume: &TestVolume) -> fio::NodeAttributes2 {
+        symlink_attributes(
+            test_volume.symlink_object_id(),
+            SYMLINK_TARGET.len(),
+            Some(PosixAttributes {
+                mode: SYMLINK_MODE,
+                uid: SYMLINK_UID,
+                gid: SYMLINK_GID,
+                rdev: 0,
+            }),
+        )
+    }
+
+    /// The attributes of [`LONG_SYMLINK_PATH`].
+    fn long_symlink_attributes(test_volume: &TestVolume) -> fio::NodeAttributes2 {
+        symlink_attributes(test_volume.long_symlink_object_id(), LONG_SYMLINK_TARGET.len(), None)
     }
 
     #[fuchsia::test]
@@ -947,6 +1034,12 @@ mod tests {
             Err(zx::Status::NOT_SUPPORTED)
         );
         assert_eq!(root.xattr_remove(b"name"), Err(zx::Status::NOT_SUPPORTED));
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        assert_eq!(
+            symlink.io().xattr_set(b"name", b"value", XattrSetMode::Set),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(symlink.io().xattr_remove(b"name"), Err(zx::Status::NOT_SUPPORTED));
     }
 
     #[fuchsia::test]
@@ -1184,12 +1277,105 @@ mod tests {
         );
     }
 
-    // TODO(https://fxbug.dev/570053552): Flip this once symlink nodes exist.
     #[fuchsia::test]
-    fn open_symlink_not_supported() {
+    fn open_symlink() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
-        assert_eq!(open(&root, SYMLINK_PATH).err(), Some(zx::Status::NOT_SUPPORTED));
+        let expected = short_symlink_attributes(&test_volume);
+        for flags in [fio::PERM_READABLE, fio::PERM_READABLE | fio::Flags::PROTOCOL_SYMLINK] {
+            let opened =
+                open_with_flags(&root, SYMLINK_PATH, flags).expect("open failed").expect_symlink();
+            assert_eq!(opened.target(), Some(SYMLINK_TARGET), "{flags:?}");
+            assert_eq!(opened.attributes(), Some(&expected), "{flags:?}");
+        }
+        let opened = root
+            .open(
+                SYMLINK_PATH,
+                fio::PERM_READABLE,
+                None,
+                fio::NodeAttributesQuery::empty(),
+                TestFactory,
+            )
+            .expect("open without query failed")
+            .expect_symlink();
+        assert_eq!(opened.target(), Some(SYMLINK_TARGET));
+        assert_eq!(opened.attributes(), None);
+    }
+
+    // TODO(https://fxbug.dev/570053552): Flip this once the FIDL fallback exists.
+    #[fuchsia::test]
+    fn open_long_symlink_not_supported() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        assert_eq!(open(&root, LONG_SYMLINK_PATH).err(), Some(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[fuchsia::test]
+    fn open_symlink_as_node() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        // Opening a node doesn't read the target, so it works for long symlinks too.
+        for (path, expected) in [
+            (SYMLINK_PATH, short_symlink_attributes(&test_volume)),
+            (LONG_SYMLINK_PATH, long_symlink_attributes(&test_volume)),
+        ] {
+            let opened = open_with_flags(&root, path, fio::Flags::PROTOCOL_NODE)
+                .expect("open failed")
+                .expect_node();
+            assert_eq!(opened.attributes(), Some(&expected), "{path}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn open_symlink_checks_protocol() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let open_symlink = |flags| open_with_flags(&root, SYMLINK_PATH, flags);
+
+        open_symlink(
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_SYMLINK | fio::Flags::PROTOCOL_DIRECTORY,
+        )
+        .expect("open failed")
+        .expect_symlink();
+
+        // Like `FxDirectory`, a symlink that doesn't match the protocol fails with WRONG_TYPE, even
+        // when a directory or file is asked for.
+        for flags in [
+            fio::Flags::PROTOCOL_DIRECTORY,
+            fio::Flags::PROTOCOL_FILE,
+            fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PROTOCOL_FILE,
+            fio::Flags::PROTOCOL_SERVICE,
+        ] {
+            assert_eq!(
+                open_symlink(fio::PERM_READABLE | flags).err(),
+                Some(zx::Status::WRONG_TYPE),
+                "{flags:?}"
+            );
+        }
+        // Symlink connections need the right to get attributes.
+        assert_eq!(
+            open_symlink(fio::Flags::PROTOCOL_SYMLINK).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+    }
+
+    #[fuchsia::test]
+    fn open_through_symlink_returns_not_dir() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        // fuchsia.io doesn't follow symlinks, so a symlink in a path is like any other
+        // non-directory, whether or not its target can be read.
+        for path in [SYMLINK_PATH, LONG_SYMLINK_PATH] {
+            assert_eq!(
+                open(&root, &format!("{path}/x")).err(),
+                Some(zx::Status::NOT_DIR),
+                "{path}"
+            );
+        }
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        for path in [".", "x"] {
+            assert_eq!(open(symlink.io(), path).err(), Some(zx::Status::NOT_DIR), "{path}");
+        }
     }
 
     #[fuchsia::test]
@@ -1302,6 +1488,7 @@ mod tests {
         const LARGE_FILE_PATH: &str = "large_selinux_file";
         const REUSED_FILE_PATH: &str = "reused_selinux_file";
         const LARGE_DIR_PATH: &str = "large_selinux_dir";
+        const LARGE_SYMLINK_PATH: &str = "large_selinux_symlink";
         const LARGE_CONTEXT: &[u8] = &[b'a'; MAX_INLINE_XATTR_SIZE + 1];
         const SHORT_CONTEXT: &[u8] = b"u:object_r:short_test:s0";
 
@@ -1328,6 +1515,10 @@ mod tests {
                 .create_child_dir(&mut transaction, LARGE_DIR_PATH)
                 .await
                 .expect("create large dir failed");
+            let large_symlink_id = root_dir
+                .create_symlink(&mut transaction, LARGE_FILE_PATH.as_bytes(), LARGE_SYMLINK_PATH)
+                .await
+                .expect("create large symlink failed");
             transaction.commit().await.expect("commit failed");
 
             large_file
@@ -1366,12 +1557,28 @@ mod tests {
                 )
                 .await
                 .expect("set large dir selinux context failed");
+
+            let large_symlink = StoreObjectHandle::new(
+                store.clone(),
+                large_symlink_id,
+                /* permanent_keys: */ false,
+                HandleOptions::default(),
+                /* trace: */ false,
+            );
+            large_symlink
+                .set_extended_attribute(
+                    fio::SELINUX_CONTEXT_NAME.into(),
+                    LARGE_CONTEXT.to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set large symlink selinux context failed");
         });
 
         let root = mounted.volume().root();
         // TODO(https://fxbug.dev/570053552): Flip these to expect `UseExtendedAttributes` once
         // `xattr_get` has a FIDL fallback for out-of-line extended attributes.
-        for path in [LARGE_FILE_PATH, REUSED_FILE_PATH, LARGE_DIR_PATH] {
+        for path in [LARGE_FILE_PATH, REUSED_FILE_PATH, LARGE_DIR_PATH, LARGE_SYMLINK_PATH] {
             assert_eq!(
                 root.open(
                     path,
@@ -1580,6 +1787,258 @@ mod tests {
         assert_eq!(immutable.root_hash, None);
     }
 
+    #[fuchsia::test]
+    fn attr_get_symlink() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        let expected = short_symlink_attributes(&test_volume);
+        assert_eq!(
+            symlink.io().attr_get(BASIC_ATTRIBUTES),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+        let (mutable, immutable) =
+            symlink.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
+        assert_eq!(mutable.rdev, Some(0));
+        // The target is in the object record, so nothing is allocated.
+        assert_eq!(immutable.storage_size, Some(0));
+        assert!(mutable.creation_time.unwrap() > 0);
+        assert!(mutable.modification_time.unwrap() > 0);
+        // Fxfs doesn't set the access or change time when it creates a symlink.
+        assert_eq!(mutable.access_time, Some(0));
+        assert_eq!(immutable.change_time, Some(0));
+        // Symlinks don't report casefold.
+        assert_eq!(mutable.casefold, None);
+        assert_eq!(mutable.encryption_policy, None);
+        assert_eq!(
+            mutable.selinux_context,
+            Some(fio::SelinuxContext::Data(SYMLINK_SELINUX_CONTEXT.to_vec()))
+        );
+        assert_eq!(immutable.verity_enabled, Some(false));
+        assert_eq!(immutable.options, None);
+        assert_eq!(immutable.root_hash, None);
+
+        // A long target's length is the size of the data attribute, which is in the tree.
+        let long_symlink = open_with_flags(&root, LONG_SYMLINK_PATH, fio::Flags::PROTOCOL_NODE)
+            .expect("open failed");
+        let expected = long_symlink_attributes(&test_volume);
+        assert_eq!(
+            long_symlink.io().attr_get(BASIC_ATTRIBUTES),
+            Ok((expected.mutable_attributes, expected.immutable_attributes))
+        );
+        let (_, immutable) = long_symlink.io().attr_get(OTHER_ATTRIBUTES).expect("attr_get failed");
+        assert!(immutable.storage_size.unwrap() >= LONG_SYMLINK_TARGET.len() as u64);
+    }
+
+    #[fuchsia::test]
+    fn attr_get_non_inline_symlink_missing_data_returns_inconsistent() {
+        const MISSING_DATA_SYMLINK_PATH: &str = "missing_data_symlink";
+
+        let (mounted, ()) = MountedVolume::start(None, |store| async move {
+            let root_id = store.root_directory_object_id();
+            let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+            let mut transaction = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let symlink_id = root_dir
+                .create_symlink(&mut transaction, LONG_SYMLINK_TARGET, MISSING_DATA_SYMLINK_PATH)
+                .await
+                .expect("create symlink failed");
+            transaction.commit().await.expect("commit failed");
+
+            let mut transaction = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), symlink_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::attribute(symlink_id, AttributeId::DATA, AttributeKey::Attribute),
+                    ObjectValue::None,
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+        });
+
+        let root = mounted.volume().root();
+        // Opening as a symlink fails fast with NOT_SUPPORTED before querying AttributeId::DATA.
+        assert_eq!(
+            root.open(
+                MISSING_DATA_SYMLINK_PATH,
+                fio::PERM_READABLE,
+                None,
+                fio::NodeAttributesQuery::CONTENT_SIZE,
+                TestFactory,
+            )
+            .err(),
+            Some(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            root.open(
+                MISSING_DATA_SYMLINK_PATH,
+                fio::Flags::PROTOCOL_NODE,
+                None,
+                fio::NodeAttributesQuery::CONTENT_SIZE,
+                TestFactory,
+            )
+            .err(),
+            Some(zx::Status::IO_DATA_INTEGRITY)
+        );
+        let opened = root
+            .open(
+                MISSING_DATA_SYMLINK_PATH,
+                fio::Flags::PROTOCOL_NODE,
+                None,
+                fio::NodeAttributesQuery::empty(),
+                TestFactory,
+            )
+            .expect("open node without query failed");
+        assert_eq!(
+            opened.io().attr_get(fio::NodeAttributesQuery::CONTENT_SIZE).err(),
+            Some(zx::Status::IO_DATA_INTEGRITY)
+        );
+    }
+
+    #[fuchsia::test]
+    fn attr_get_encrypted_symlinks() {
+        const ROOT_LONG_SYMLINK_PATH: &str = "root_long_symlink";
+        const ENCRYPTED_DIR_PATH: &str = "encrypted";
+        const WRAPPING_KEY_ID: [u8; 16] = u128::to_le_bytes(2);
+        const WRAPPING_KEY_BYTES: [u8; 32] = [0x11; 32];
+
+        let crypt = Arc::new(new_insecure_crypt());
+        crypt
+            .add_wrapping_key(WRAPPING_KEY_ID, WRAPPING_KEY_BYTES)
+            .expect("add_wrapping_key failed");
+
+        let (mounted, (root_long_id, fscrypt_short_id, fscrypt_long_id)) =
+            MountedVolume::start(Some(crypt as Arc<dyn Crypt>), |store| async move {
+                let root_id = store.root_directory_object_id();
+                let root_dir = Directory::open(&store, root_id).await.expect("open root failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), root_id)],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let root_long_id = root_dir
+                    .create_symlink(&mut transaction, LONG_SYMLINK_TARGET, ROOT_LONG_SYMLINK_PATH)
+                    .await
+                    .expect("create root long symlink failed");
+                let encrypted_dir = root_dir
+                    .create_child_dir(&mut transaction, ENCRYPTED_DIR_PATH)
+                    .await
+                    .expect("create encrypted dir failed");
+                transaction.commit().await.expect("commit failed");
+
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                encrypted_dir
+                    .set_wrapping_key(&mut transaction, WRAPPING_KEY_ID)
+                    .await
+                    .expect("set_wrapping_key failed");
+                transaction.commit().await.expect("commit failed");
+
+                // Reopen so the handle sees the updated `DirType::Encrypted` from the store.
+                let encrypted_dir = Directory::open(&store, encrypted_dir.object_id())
+                    .await
+                    .expect("reopen encrypted dir failed");
+                let mut transaction = store
+                    .filesystem()
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            store.store_object_id(),
+                            encrypted_dir.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let fscrypt_short_id = encrypted_dir
+                    .create_symlink(&mut transaction, SYMLINK_TARGET, "short")
+                    .await
+                    .expect("create fscrypt short symlink failed");
+                let fscrypt_long_id = encrypted_dir
+                    .create_symlink(&mut transaction, LONG_SYMLINK_TARGET, "long")
+                    .await
+                    .expect("create fscrypt long symlink failed");
+                transaction.commit().await.expect("commit failed");
+
+                (root_long_id, fscrypt_short_id, fscrypt_long_id)
+            });
+
+        // A long symlink in the unencrypted root directory has an `ObjectKey::keys` record with
+        // `VOLUME_DATA_KEY_ID` (and not `FSCRYPT_KEY_ID`), so `content_size` reports its exact
+        // plaintext target length.
+        let store = &mounted.volume().store;
+        match block_on(store.tree().find_value(&ObjectKey::keys(root_long_id)))
+            .expect("find keys failed")
+        {
+            Some(ObjectValue::Keys(keys)) => {
+                assert!(keys.get(VOLUME_DATA_KEY_ID).is_some());
+                assert!(keys.get(FSCRYPT_KEY_ID).is_none());
+            }
+            other => panic!("unexpected keys value: {other:?}"),
+        }
+        let root = mounted.volume().root();
+        assert_eq!(open(&root, ROOT_LONG_SYMLINK_PATH).err(), Some(zx::Status::NOT_SUPPORTED));
+        let root_long = open_with_flags(&root, ROOT_LONG_SYMLINK_PATH, fio::Flags::PROTOCOL_NODE)
+            .expect("open node failed")
+            .expect_node();
+        assert_eq!(
+            root_long.attributes(),
+            Some(&symlink_attributes(root_long_id, LONG_SYMLINK_TARGET.len(), None))
+        );
+
+        // Short (`EncryptedSymlink`) and long (`NonInlineSymlink` with `FSCRYPT_KEY_ID`) symlinks
+        // in an fscrypt directory report `NotSupported` for target and `CONTENT_SIZE`.
+        for id in [fscrypt_short_id, fscrypt_long_id] {
+            match block_on(store.tree().find_value(&ObjectKey::keys(id))).expect("find keys failed")
+            {
+                Some(ObjectValue::Keys(keys)) => {
+                    assert!(keys.get(FSCRYPT_KEY_ID).is_some(), "{id}");
+                }
+                other => panic!("unexpected keys value for {id}: {other:?}"),
+            }
+            let symlink = super::RemoteSymlink::new(store.clone(), id);
+            let err = symlink.target().expect_err("fscrypt symlink target should fail");
+            assert!(FxfsError::NotSupported.matches(&err), "{id}: {err:?}");
+            let err = symlink
+                .read_target_and_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                .expect_err("fscrypt symlink read_target_and_attributes should fail");
+            assert!(FxfsError::NotSupported.matches(&err), "{id}: {err:?}");
+            let err = symlink
+                .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                .expect_err("fscrypt symlink content_size should fail");
+            assert!(FxfsError::NotSupported.matches(&err), "{id}: {err:?}");
+            let attrs = symlink
+                .get_attributes(fio::NodeAttributesQuery::ID | fio::NodeAttributesQuery::PROTOCOLS)
+                .expect("get_attributes failed");
+            assert_eq!(attrs.immutable_attributes.id, Some(id));
+            assert_eq!(attrs.immutable_attributes.protocols, Some(fio::NodeProtocolKinds::SYMLINK));
+        }
+    }
+
     /// Returns the node's xattr names, sorted so tests don't depend on the order of the records.
     fn xattr_names(io: &LocalFxIo) -> Vec<Vec<u8>> {
         let mut names = io.xattr_list().expect("xattr_list failed");
@@ -1659,6 +2118,36 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn xattr_get_symlink() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        assert_eq!(symlink.io().xattr_get(SYMLINK_XATTR_NAME), Ok(SYMLINK_XATTR_VALUE.to_vec()));
+        assert_eq!(
+            symlink.io().xattr_get(fio::SELINUX_CONTEXT_NAME.as_bytes()),
+            Ok(SYMLINK_SELINUX_CONTEXT.to_vec())
+        );
+        for name in [b"user.missing".as_slice(), FILE_XATTR_NAME] {
+            assert_eq!(symlink.io().xattr_get(name), Err(zx::Status::NOT_FOUND), "{name:?}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn xattr_list_symlink() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let symlink = open(&root, SYMLINK_PATH).expect("open failed");
+        let mut expected =
+            vec![fio::SELINUX_CONTEXT_NAME.as_bytes().to_vec(), SYMLINK_XATTR_NAME.to_vec()];
+        expected.sort();
+        assert_eq!(xattr_names(symlink.io()), expected);
+
+        let long_symlink = open_with_flags(&root, LONG_SYMLINK_PATH, fio::Flags::PROTOCOL_NODE)
+            .expect("open failed");
+        assert_eq!(xattr_names(long_symlink.io()), Vec::<Vec<u8>>::new());
+    }
+
+    #[fuchsia::test]
     fn open_pipelined() {
         let test_volume = TestVolume::new();
         let root = test_volume.volume().root();
@@ -1731,8 +2220,16 @@ mod tests {
             "unexpected results: {results:?}"
         );
 
-        // TODO(https://fxbug.dev/570053552): Update once symlinks are supported.
+        // A symlink in the middle is opened as a symlink, so the caller can follow it, and nothing
+        // after it is opened.
         let results = open_pipelined(&[SYMLINK_PATH, "x"]);
+        let [Ok(symlink), Err(zx::Status::NOT_DIR)] = &results[..] else {
+            panic!("unexpected results: {results:?}");
+        };
+        assert_eq!(symlink.target(), Some(SYMLINK_TARGET));
+
+        // TODO(https://fxbug.dev/570053552): Flip this once the FIDL fallback exists.
+        let results = open_pipelined(&[LONG_SYMLINK_PATH, "x"]);
         assert!(
             matches!(&results[..], [Err(zx::Status::NOT_SUPPORTED)]),
             "unexpected results: {results:?}"

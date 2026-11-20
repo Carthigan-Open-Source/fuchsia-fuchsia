@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::file::RemoteFile;
+use crate::symlink::RemoteSymlink;
 use crate::{NodeKind, RemoteObjectStore};
 use anyhow::{Error, ensure};
 use fidl_fuchsia_io as fio;
@@ -38,8 +39,7 @@ impl RemoteDirectory {
             ObjectDescriptor::Directory => Ok(NodeKind::Directory(Self::open(store, object_id)?)),
             ObjectDescriptor::File => Ok(NodeKind::File(RemoteFile::new(store.clone(), object_id))),
             ObjectDescriptor::Symlink => {
-                // TODO(https://fxbug.dev/570053552): Support symlinks.
-                Err(FxfsError::NotSupported.into())
+                Ok(NodeKind::Symlink(RemoteSymlink::new(store.clone(), object_id)))
             }
             ObjectDescriptor::Volume => Err(FxfsError::Inconsistent.into()),
         }
