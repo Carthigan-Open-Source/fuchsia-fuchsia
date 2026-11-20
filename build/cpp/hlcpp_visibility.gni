@@ -165,8 +165,6 @@ hlcpp_visibility = [
   "//src/media/audio/tools/vol:*",
   "//src/media/audio/tools/wav_player:*",
   "//src/media/audio/tools/wav_recorder:*",
-  "//src/media/codec/codecs/vaapi:*",
-  "//src/media/codec/codecs/vaapi/test:*",
   "//src/media/codec/examples/encode_camera:*",
   "//src/media/codec/examples/encode_file:*",
   "//src/media/codec/examples/use_media_decoder:*",
