@@ -44,7 +44,6 @@ fuchsia_package_resource_collection(
         "@internal_sdk//pkg/devicetree-mali-gpu-visitor",
         "@internal_sdk//pkg/devicetree-performance-domain-visitor",
         "@internal_sdk//pkg/devicetree-power-domain-visitor",
-        "@internal_sdk//pkg/devicetree-power-element-visitor",
         "@internal_sdk//pkg/devicetree-pwm-init-visitor",
         "@internal_sdk//pkg/devicetree-pwm-visitor",
         "@internal_sdk//pkg/devicetree-registers-visitor",
