@@ -1,5 +1,5 @@
 ---
-name: wlan-stack-review
+name: wlan-review-stack
 description: >
   Reviews Fuchsia WLAN stack and in-tree driver code for layer boundaries,
   FullMAC and SoftMAC parity, PII redaction, wake-lease lifetimes, and 802.11

@@ -1,5 +1,5 @@
 ---
-name: wlan-code-simplification
+name: wlan-review-simplification
 description: >
   Reviews Fuchsia WLAN Rust and Python changes for crate and test helper
   reuse, layer boundaries, tighter state types, and concise tests. Use when

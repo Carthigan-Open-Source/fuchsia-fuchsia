@@ -309,11 +309,11 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-wlan-api-review"
+  id: "fuchsia-wlan-review-api"
   display_name: "Fuchsia WLAN FIDL API Review"
   description: "WLAN FIDL API review guidelines and layer stability boundaries."
   tags: "code-review-agent"
-  skills: "src/connectivity/wlan/.agents/skills/wlan-api-review"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-api"
   include_filters: {
     project: "fuchsia"
     path_regex: "sdk/fidl/fuchsia\\.wlan\\..*\\.fidl"
@@ -323,11 +323,11 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-wlan-stack-review"
+  id: "fuchsia-wlan-review-stack"
   display_name: "Fuchsia WLAN Stack & In-Tree Driver Review"
   description: "WLAN stack and driver code review guidelines."
   tags: "code-review-agent"
-  skills: "src/connectivity/wlan/.agents/skills/wlan-stack-review"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-stack"
   include_filters: {
     project: "fuchsia"
     path_regex: "src/connectivity/wlan/.*\\.(rs|c|cc|h|cml|bazel|bzl|gn|gni)"
@@ -338,11 +338,11 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-wlan-e2e-review"
+  id: "fuchsia-wlan-review-e2e"
   display_name: "Fuchsia WLAN E2E & Honeydew Review"
   description: "WLAN end-to-end test and Honeydew affordance code review guidelines."
   tags: "code-review-agent"
-  skills: "src/connectivity/wlan/.agents/skills/wlan-e2e-code-review"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-e2e"
   include_filters: {
     project: "fuchsia"
     path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni)"
@@ -356,11 +356,11 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-wlan-code-simplification"
+  id: "fuchsia-wlan-review-simplification"
   display_name: "Fuchsia WLAN Code Simplification"
   description: "WLAN Rust and Python simplification suggestions: WLAN crate, test helper, and affordance reuse, state shape, and focused tests."
   tags: "code-review-agent"
-  skills: "src/connectivity/wlan/.agents/skills/wlan-code-simplification"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-simplification"
   include_filters: {
     project: "fuchsia"
     path_regex: "src/connectivity/wlan/.*\\.rs"
@@ -375,11 +375,11 @@ configs: {
 }
 
 configs: {
-  id: "fuchsia-wlan-commit-message-review"
+  id: "fuchsia-wlan-review-commit-message"
   display_name: "Fuchsia WLAN Commit Message Review"
   description: "WLAN commit message intent, supporting context links, and diff alignment."
   tags: "code-review-agent"
-  skills: "src/connectivity/wlan/.agents/skills/wlan-commit-message-review"
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-commit-message"
   include_filters: {
     project: "fuchsia"
     path_regex: "sdk/fidl/fuchsia\\.wlan\\..*"

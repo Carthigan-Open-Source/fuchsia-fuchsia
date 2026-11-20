@@ -451,7 +451,7 @@ configs: {
         }
         self.assertEqual(
             wlan_resolved.get(
-                "src/connectivity/wlan/.agents/skills/wlan-api-review/SKILL.md"
+                "src/connectivity/wlan/.agents/skills/wlan-review-api/SKILL.md"
             ),
             [
                 "sdk/fidl/fuchsia.wlan.device.service/service.fidl",
@@ -461,7 +461,7 @@ configs: {
         self.assertEqual(
             wlan_resolved.get(
                 "src/connectivity/wlan/.agents/skills/"
-                "wlan-stack-review/SKILL.md"
+                "wlan-review-stack/SKILL.md"
             ),
             [
                 "src/connectivity/wlan/BUILD.bazel",
@@ -472,8 +472,7 @@ configs: {
         )
         self.assertEqual(
             wlan_resolved.get(
-                "src/connectivity/wlan/.agents/skills/"
-                "wlan-e2e-code-review/SKILL.md"
+                "src/connectivity/wlan/.agents/skills/wlan-review-e2e/SKILL.md"
             ),
             [
                 "src/connectivity/wlan/tests/core/BUILD.gn",
@@ -497,15 +496,14 @@ configs: {
         }
         self.assertEqual(
             vendor_wlan_resolved.get(
-                "src/connectivity/wlan/.agents/skills/"
-                "wlan-e2e-code-review/SKILL.md"
+                "src/connectivity/wlan/.agents/skills/wlan-review-e2e/SKILL.md"
             ),
             ["tests/end_to_end/wlan/base_functional_test.py"],
         )
 
         wlan_simplify_skill = (
             "src/connectivity/wlan/.agents/skills/"
-            "wlan-code-simplification/SKILL.md"
+            "wlan-review-simplification/SKILL.md"
         )
         wlan_simplify_files = [
             "sdk/fidl/fuchsia.wlan.device.service/service.fidl",
@@ -582,7 +580,7 @@ configs: {
 
         wlan_commit_msg_skill = (
             "src/connectivity/wlan/.agents/skills/"
-            "wlan-commit-message-review/SKILL.md"
+            "wlan-review-commit-message/SKILL.md"
         )
         self.assertEqual(
             wlan_simplify_resolved.get(wlan_commit_msg_skill),

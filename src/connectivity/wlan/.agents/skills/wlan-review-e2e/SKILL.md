@@ -1,5 +1,5 @@
 ---
-name: wlan-e2e-code-review
+name: wlan-review-e2e
 description: >
   Performs code review of Fuchsia WLAN Lacewing end-to-end tests, Mobly AP
   controllers, and Honeydew WLAN affordances for fail-loudly fidelity and RF

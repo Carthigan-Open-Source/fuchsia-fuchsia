@@ -1,5 +1,5 @@
 ---
-name: wlan-commit-message-review
+name: wlan-review-commit-message
 description: >
   Reviews WLAN commit messages for clear intent, supporting context links, and
   alignment with the diff. Use when reviewing committed changes or Gerrit CLs
