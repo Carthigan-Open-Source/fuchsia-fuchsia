@@ -165,15 +165,13 @@ class ConnectionStressTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
 
         def test_name(test: TestParams) -> str:
-            band = test.phy_mode.channel.band.lower()
             if test.expect_associated:
-                return f"test_{test.phy_mode.legacy_profile}_{band}"
+                return f"test_{test.phy_mode}"
+            band = test.phy_mode.channel.band.lower()
             if test.ap_ssid != test.dut_ssid:
-                return f"test_{test.phy_mode.legacy_profile}_{band}_wrong_ssid"
+                return f"test_wrong_ssid_{band}"
             if test.ap_password != test.dut_password:
-                return (
-                    f"test_{test.phy_mode.legacy_profile}_{band}_wrong_password"
-                )
+                return f"test_wrong_password_{band}"
             raise TypeError(f"Unknown name for {test}")
 
         self.generate_tests(
