@@ -26,6 +26,7 @@ test_suite(
         "//src/storage/fxfs/test:tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
         "//src/storage/lib/blob_metadata:tests",
+        "//src/storage/lib/blob_writer:tests",
         "//src/storage/lib/block_server:tests",
         "//src/storage/lib/buffer/test:tests",
         "//src/storage/lib/fscrypt:tests",
