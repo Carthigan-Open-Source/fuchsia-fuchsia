@@ -404,7 +404,7 @@ impl Driver for CqhciDriver {
         Ok(driver)
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         info!("cqhci driver stopping");
         #[cfg(test)]
         SHUTTING_DOWN_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);

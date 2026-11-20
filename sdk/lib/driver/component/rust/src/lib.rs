@@ -59,9 +59,16 @@ pub trait Driver: Sized + 'static {
     /// This will be called when the driver has been asked to stop, and should do any
     /// asynchronous cleanup necessary before the driver is fully shut down.
     ///
+    /// The driver is passed by value: health checks still in flight have been cancelled by the
+    /// time this is called, so nothing else holds a reference to the driver, and it is dropped
+    /// when the returned future completes. This lets the driver move resources out of itself
+    /// during teardown without interior mutability.
+    ///
     /// Note: The driver will not be considered fully stopped until the node client end bound in
     /// [`Driver::start`] has been closed.
-    fn stop(&self) -> impl Future<Output = ()>;
+    fn stop(self) -> impl Future<Output = ()> {
+        async {}
+    }
 
     /// Called when the driver has been asked to suspend.
     ///

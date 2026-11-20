@@ -61,6 +61,11 @@ from adding more to it unless explicit clean up specifically required for your
 driver's functionality, such as performing graceful hardware shutdowns or
 unpinning DMA.
 
+`stop()` takes the driver by value, and the driver is dropped when it returns.
+Move any resources that need an orderly shutdown, such as tasks or hardware
+handles, out of `self` in `stop()` rather than keeping them behind a `Cell`,
+`RefCell` or mutex just so that they can be taken out during shutdown.
+
 If a driver controls when it should be shut down, it should store the
 [Node][node-struct] object as something that can be dropped, like in an
 `Option<Node>` or potentially behind a mutex if necessary. Dropping the `Node`

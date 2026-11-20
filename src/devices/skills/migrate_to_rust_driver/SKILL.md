@@ -90,7 +90,7 @@ impl Driver for MyDriver {
         Ok(MyDriver { node })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         // Cleanup resources
     }
 }

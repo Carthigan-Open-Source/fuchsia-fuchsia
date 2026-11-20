@@ -87,7 +87,7 @@ impl Driver for MsdArmMaliCsf {
         Ok(Self { device_client, _node: node })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         log::info!("Stopping driver");
         self.device_client.device_task_sender.send(Box::new(move |state| {
             state.borrow_mut().should_shutdown = true;

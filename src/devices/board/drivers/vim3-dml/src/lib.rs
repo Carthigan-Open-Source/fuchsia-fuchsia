@@ -90,7 +90,7 @@ impl Driver for Vim3DmlDriver {
         Ok(Self { _node: node, _pbus: pbus })
     }
 
-    async fn stop(&self) {}
+    async fn stop(self) {}
 }
 
 #[cfg(test)]

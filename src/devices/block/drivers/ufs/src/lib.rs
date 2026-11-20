@@ -1269,7 +1269,7 @@ impl Driver for UfsDriver {
         }
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         // Shut down in order:
         // 1. Shut down the power worker so suspend and resume transitions stop, and lock `power`
         //    for the rest of teardown.

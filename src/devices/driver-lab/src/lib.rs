@@ -223,7 +223,7 @@ impl Driver for LabProxy {
         Ok(Self { _node: node, _scope: scope, state, irq_cancellers: Mutex::new(irq_cancellers) })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         if let Ok(mut cancellers) = self.irq_cancellers.lock() {
             for irq in cancellers.drain(..) {
                 let _ = irq.destroy();

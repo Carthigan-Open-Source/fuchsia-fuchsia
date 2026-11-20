@@ -340,7 +340,7 @@ impl Driver for GvnicDriver {
         Ok(Self { inner, _node: node, scope })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         self.scope.clone().cancel().await;
         if let Err(err) = self.reset_card().await {
             error!("Failed to reset card on stop: {err:?}");

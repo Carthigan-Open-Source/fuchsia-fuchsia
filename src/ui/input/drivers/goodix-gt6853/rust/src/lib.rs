@@ -178,7 +178,7 @@ impl Driver for GoodixGt6853Driver {
         })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         log::info!("Stopping goodix_gt6853 driver");
         let controller_task = self.controller_task.take();
         if let Some(task) = controller_task {

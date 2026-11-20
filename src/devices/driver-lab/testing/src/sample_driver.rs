@@ -229,7 +229,7 @@ impl Driver for LabSampleDriver {
         })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         if let Some(irq) = self.irq_canceller.take() {
             let _ = irq.destroy();
         }

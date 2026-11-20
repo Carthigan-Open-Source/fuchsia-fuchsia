@@ -96,7 +96,7 @@ impl Driver for WlanifDriver {
         Ok(Self { _node: node, mlme_handle: Mutex::new(Some(mlme_handle)), stop_called })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         info!("wlanif driver stopping...");
         *self.stop_called.lock() = true;
         if let Some(handle) = self.mlme_handle.lock().as_mut() {

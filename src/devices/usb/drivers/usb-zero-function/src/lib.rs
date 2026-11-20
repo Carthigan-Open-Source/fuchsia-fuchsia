@@ -399,7 +399,7 @@ impl Driver for UsbZeroFunction {
         Ok(UsbZeroFunction { _node: node, _scope: scope })
     }
 
-    async fn stop(&self) {}
+    async fn stop(self) {}
 }
 
 fn validate_vendor_out_request(

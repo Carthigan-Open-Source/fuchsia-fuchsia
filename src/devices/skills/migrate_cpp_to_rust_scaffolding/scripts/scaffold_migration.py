@@ -99,7 +99,7 @@ impl Driver for %s {
         Ok(%s { _node: node })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
     }
 }
 """ % (

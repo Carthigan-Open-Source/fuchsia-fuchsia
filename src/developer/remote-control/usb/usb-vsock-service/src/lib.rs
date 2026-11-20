@@ -417,7 +417,7 @@ impl Driver for UsbVsockServiceDriver {
         Ok(Self { _scope: scope, _node: node })
     }
 
-    async fn stop(&self) {}
+    async fn stop(self) {}
 }
 
 async fn run_connection(

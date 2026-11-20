@@ -334,7 +334,13 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         if self.server.is_some() {
             log::debug!("driver stopping");
             match self.take_driver() {
-                Some(driver) => driver.stop().await,
+                Some(driver) => {
+                    // Health checks were cancelled above, and they hold the only other
+                    // references to the driver, so it can be handed to `stop` by value.
+                    let driver = Rc::into_inner(driver)
+                        .expect("no other references to the driver remain when it is stopped");
+                    driver.stop().await;
+                }
                 None => warn!("received stop message without a running driver"),
             }
         }
@@ -447,7 +453,7 @@ mod tests {
             println!("driver start message: {start_args:?}");
             Ok(Self::default())
         }
-        async fn stop(&self) {
+        async fn stop(self) {
             println!("driver stop message");
         }
         async fn system_suspend(&self) -> Result<(), DriverError> {
@@ -531,7 +537,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Ok(Self)
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
     }
 
     #[test]
@@ -579,7 +585,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Err(anyhow::anyhow!(Status::INVALID_ARGS).into())
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
     }
 
     #[test]
@@ -627,7 +633,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Err(anyhow::anyhow!("some generic error").into())
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
     }
 
     #[test]
@@ -754,7 +760,7 @@ mod tests {
             futures::future::ready(()).await;
             Ok(Self { state })
         }
-        async fn stop(&self) {
+        async fn stop(self) {
             futures::future::ready(()).await;
             self.state.set(self.state.get() + 1);
         }
@@ -841,7 +847,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Ok(Self)
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
 
         async fn health_check(&self, request: HealthCheckRequest) -> HealthCheckResult {
             if request == HealthCheckRequest::Deep {
@@ -898,7 +904,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Ok(Self)
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
 
         async fn health_check(&self, _request: HealthCheckRequest) -> HealthCheckResult {
             if let Some(tx) = HUNG_HEALTH_CHECK_STARTED.lock().take() {
@@ -939,7 +945,7 @@ mod tests {
         async fn start(_context: DriverContext) -> Result<Self, DriverError> {
             Ok(Self)
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
 
         async fn health_check(&self, _request: HealthCheckRequest) -> HealthCheckResult {
             futures::future::pending().await
@@ -986,7 +992,7 @@ mod tests {
             *ALERTING_DRIVER_LATCH.lock() = Some(context.health_alert_latch());
             Ok(Self)
         }
-        async fn stop(&self) {}
+        async fn stop(self) {}
     }
 
     #[test]

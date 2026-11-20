@@ -215,7 +215,7 @@ impl Driver for DwSpiDriver {
         })
     }
 
-    async fn stop(&self) {
+    async fn stop(self) {
         if let Err(e) = self.device.stop().await {
             warn!("Failed to power off on stop: {e}");
         }
