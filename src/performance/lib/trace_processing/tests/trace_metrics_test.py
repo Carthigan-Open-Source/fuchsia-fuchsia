@@ -6,7 +6,6 @@
 
 import inspect as py_inspect
 import json
-import os
 import pathlib
 import tempfile
 import typing
@@ -14,11 +13,9 @@ import unittest
 from collections.abc import Collection
 from unittest import mock
 
-import trace_processing.metrics.app_render as app_render_metrics
+import test_utils
 import trace_processing.metrics.cpu as cpu_metrics
-import trace_processing.metrics.fps as fps_metrics
 import trace_processing.metrics.input_latency as input_latency_metrics
-import trace_processing.metrics.scenic as scenic_metrics
 from parameterized import param, parameterized
 from reporting import metrics
 from tp_shell import PerfettoTraceProcessor
@@ -26,24 +23,12 @@ from trace_processing import (
     trace_importing,
     trace_metrics,
     trace_model,
-    trace_time,
     trace_utils,
 )
 
 # Boilerplate-busting constants:
 U = metrics.Unit
 TCR = metrics.TestCaseResult
-
-
-def _runtime_dep_path(filename: str) -> str:
-    """Returns the path of a test data file in the runtime_deps directory."""
-    # A second dirname is required to account for the .pyz archive which
-    # contains the test and a third one since data is a sibling of the test.
-    runtime_deps_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-        "runtime_deps",
-    )
-    return os.path.join(runtime_deps_path, filename)
 
 
 def _process_synthetic_trace(
@@ -126,126 +111,6 @@ _METRICS_TEST_PARAMS = [
             durations=[1000000000, 1100000000],
         ),
     ),
-    param(
-        "fps",
-        processor=fps_metrics.FpsMetricsProcessor(aggregates_only=False),
-        model_file="fps_metric.json",
-        expected_results=[
-            TCR(
-                label="Fps",
-                unit=U.framesPerSecond,
-                values=[10000000.0, 5000000.0],
-            )
-        ],
-    ),
-    param(
-        "fps_aggregates",
-        processor=fps_metrics.FpsMetricsProcessor(aggregates_only=True),
-        model_file="fps_metric.json",
-        expected_results=trace_utils.standard_metrics_set(
-            [10000000.0, 5000000.0],
-            "Fps",
-            U.framesPerSecond,
-        ),
-    ),
-    param(
-        "scenic",
-        processor=scenic_metrics.ScenicMetricsProcessor(aggregates_only=False),
-        model_file="scenic_metric.json",
-        expected_results=[
-            TCR(
-                label="RenderCpu",
-                unit=U.milliseconds,
-                values=[0.09, 0.08],
-            ),
-            TCR(
-                label="RenderTotal",
-                unit=U.milliseconds,
-                values=[0.11, 0.112],
-            ),
-        ],
-    ),
-    param(
-        "scenic_aggregates",
-        processor=scenic_metrics.ScenicMetricsProcessor(aggregates_only=True),
-        model_file="scenic_metric.json",
-        expected_results=(
-            trace_utils.standard_metrics_set(
-                [0.09, 0.08],
-                "RenderCpu",
-                U.milliseconds,
-            )
-            + trace_utils.standard_metrics_set(
-                [0.11, 0.112],
-                "RenderTotal",
-                U.milliseconds,
-            )
-        ),
-    ),
-    param(
-        "scenic_no_render_total",
-        processor=scenic_metrics.ScenicMetricsProcessor(
-            aggregates_only=False, include_render_total=False
-        ),
-        model_file="scenic_metric.json",
-        expected_results=[
-            TCR(
-                label="RenderCpu",
-                unit=U.milliseconds,
-                values=[0.09, 0.08],
-            ),
-        ],
-    ),
-    param(
-        "app_render",
-        processor=app_render_metrics.AppRenderLatencyMetricsProcessor(
-            "flatland-view-provider-example",
-            aggregates_only=False,
-        ),
-        model_file="app_render_metric.json",
-        expected_results=[
-            TCR(
-                label="AppRenderVsyncLatency",
-                unit=U.milliseconds,
-                values=[0.004, 0.002, 0.001, 0.006, 0.008],
-            ),
-            TCR(
-                label="AppFps",
-                unit=U.framesPerSecond,
-                values=[
-                    125000.0,
-                    111111.11111111111,
-                    66666.66666666667,
-                    83333.33333333333,
-                ],
-            ),
-        ],
-    ),
-    param(
-        "app_render_aggregates",
-        processor=app_render_metrics.AppRenderLatencyMetricsProcessor(
-            "flatland-view-provider-example",
-            aggregates_only=True,
-        ),
-        model_file="app_render_metric.json",
-        expected_results=(
-            trace_utils.standard_metrics_set(
-                [0.004, 0.002, 0.001, 0.006, 0.008],
-                "AppRenderVsyncLatency",
-                U.milliseconds,
-            )
-            + trace_utils.standard_metrics_set(
-                [
-                    125000.0,
-                    111111.11111111111,
-                    66666.66666666667,
-                    83333.33333333333,
-                ],
-                "AppFps",
-                U.framesPerSecond,
-            )
-        ),
-    ),
 ]
 
 
@@ -254,12 +119,12 @@ class MetricProcessorsTest(unittest.TestCase):
 
     def _load_model(self, model_file_name: str) -> trace_model.Model:
         return trace_importing.create_model_from_file_path(
-            _runtime_dep_path(model_file_name)
+            test_utils.runtime_dep_path(model_file_name)
         )
 
     def _load_fxt_model(self, fxt_file: str) -> trace_model.Model:
         return trace_importing.create_model_from_trace_file_path(
-            _runtime_dep_path(fxt_file),
+            test_utils.runtime_dep_path(fxt_file),
             without_json_conversion=True,
         )
 
@@ -325,67 +190,6 @@ class MetricProcessorsTest(unittest.TestCase):
         self.assertEqual(docs["doc"], "TEST")
         self.assertEqual(docs["code_path"], py_inspect.getfile(self.__class__))
 
-    def test_get_thread_running_durations(self) -> None:
-        def make_switch(
-            start_us: int, incoming_tid: int, outgoing_tid: int
-        ) -> trace_model.ContextSwitch:
-            return trace_model.ContextSwitch(
-                start=trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(start_us)
-                ),
-                incoming_tid=incoming_tid,
-                outgoing_tid=outgoing_tid,
-                incoming_prio=10,
-                outgoing_prio=10,
-                outgoing_state=trace_model.ThreadState.ZX_THREAD_STATE_RUNNING,
-                args={},
-            )
-
-        scheduling_records = {
-            0: [
-                make_switch(1000, 10, 0),
-                make_switch(3000, 20, 10),
-                make_switch(5000, 10, 20),
-                make_switch(6000, 0, 10),
-            ]
-        }
-
-        windows = [
-            (
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(2000)
-                ),
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(7000)
-                ),
-            ),
-            (
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(1500)
-                ),
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(4000)
-                ),
-            ),
-            (
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(800)
-                ),
-                trace_time.TimePoint.from_epoch_delta(
-                    trace_time.TimeDelta.from_microseconds(1200)
-                ),
-            ),
-        ]
-
-        durations = scenic_metrics._get_thread_running_durations(
-            trace_model.Model([], scheduling_records), tid=10, windows=windows
-        )
-
-        self.assertEqual(len(durations), 3)
-        self.assertEqual(durations[0].to_microseconds(), 2000)
-        self.assertEqual(durations[1].to_microseconds(), 1500)
-        self.assertEqual(durations[2].to_microseconds(), 200)
-
 
 class InputLatencyMetricsProcessorTest(unittest.TestCase):
     """Tests for SQL-based InputLatencyMetricsProcessor."""
@@ -424,7 +228,7 @@ class InputLatencyMetricsProcessorTest(unittest.TestCase):
         processor = input_latency_metrics.InputLatencyMetricsProcessor(
             aggregates_only=aggregates_only
         )
-        fxt_path = _runtime_dep_path("input_latency_metric.fxt")
+        fxt_path = test_utils.runtime_dep_path("input_latency_metric.fxt")
         with mock.patch.object(
             PerfettoTraceProcessor,
             "run_query",
@@ -450,7 +254,7 @@ class InputLatencyMetricsProcessorTest(unittest.TestCase):
         processor = input_latency_metrics.InputLatencyMetricsProcessor(
             aggregates_only=False
         )
-        fxt_path = _runtime_dep_path("cpu_metric.fxt")
+        fxt_path = test_utils.runtime_dep_path("cpu_metric.fxt")
         self.assertEqual(list(processor.process_metrics_with_fxt(fxt_path)), [])
 
     def test_legacy_model_methods_return_empty(self) -> None:
@@ -464,7 +268,7 @@ class InputLatencyMetricsProcessorTest(unittest.TestCase):
 
     def test_flow_vsync_query_mapping_on_fxt(self) -> None:
         """Directly asserts _FLOW_VSYNC_QUERY maps each filtered input slice to its flow OnVsync."""
-        fxt_path = _runtime_dep_path("input_latency_metric.fxt")
+        fxt_path = test_utils.runtime_dep_path("input_latency_metric.fxt")
         with PerfettoTraceProcessor(trace_path=fxt_path) as tp:
             input_rows = tp.run_query(input_latency_metrics._INPUT_EVENTS_QUERY)
             flow_rows = tp.run_query(input_latency_metrics._FLOW_VSYNC_QUERY)
@@ -487,7 +291,7 @@ class InputLatencyMetricsProcessorTest(unittest.TestCase):
 
     def test_fallback_vsync_query_on_fxt(self) -> None:
         """Directly asserts _FALLBACK_VSYNC_QUERY returns ordered OnVsync timestamps on FXT."""
-        fxt_path = _runtime_dep_path("input_latency_metric.fxt")
+        fxt_path = test_utils.runtime_dep_path("input_latency_metric.fxt")
         with PerfettoTraceProcessor(trace_path=fxt_path) as tp:
             rows = tp.run_query(input_latency_metrics._FALLBACK_VSYNC_QUERY)
 

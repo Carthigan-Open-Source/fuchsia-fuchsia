@@ -4,6 +4,7 @@
 # found in the LICENSE file.
 """Utilities for trace model tests."""
 
+import os
 import unittest
 from collections.abc import Mapping, Sequence
 
@@ -12,6 +13,17 @@ import trace_processing.trace_time as trace_time
 
 TEST_MODEL_BEGIN_TIME_IN_US: float = 697503138.0
 TEST_MODEL_END_TIME_IN_US: float = 698607465.375
+
+
+def runtime_dep_path(filename: str) -> str:
+    """Returns the path of a test data file in the runtime_deps directory."""
+    # A second dirname is required to account for the .pyz archive which
+    # contains the test and a third one since data is a sibling of the test.
+    runtime_deps_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+        "runtime_deps",
+    )
+    return os.path.join(runtime_deps_path, filename)
 
 
 def get_test_model(is_fxt: bool = False) -> trace_model.Model:
