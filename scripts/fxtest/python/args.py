@@ -191,6 +191,14 @@ class Flags:
             raise FlagError("--agent-output is incompatible with --style")
         if self.device and self.host:
             raise FlagError("--device is incompatible with --host")
+        if self.host and (self.e2e or self.only_e2e):
+            raise FlagError(
+                "--host excludes E2E tests; omit --host when passing --e2e or --only-e2e"
+            )
+        if self.device and (self.e2e or self.only_e2e):
+            raise FlagError(
+                "--device excludes E2E tests; omit --device when passing --e2e or --only-e2e"
+            )
         if self.status_delay < 0.005:
             raise FlagError("--status-delay must be at least 0.005 (5ms)")
         if self.timeout and self.timeout < 0:
@@ -583,14 +591,14 @@ def parse_args(
         "--host",
         action="store_true",
         default=False,
-        help="Only run host tests. The opposite of `--device`",
+        help="Only run host tests (excludes E2E tests). The opposite of `--device`",
     )
     selection.add_argument(
         "-d",
         "--device",
         action="store_true",
         default=False,
-        help="Only run device tests. The opposite of `--host`",
+        help="Only run device tests (excludes E2E tests). The opposite of `--host`",
     )
     selection.add_argument(
         "--exact",

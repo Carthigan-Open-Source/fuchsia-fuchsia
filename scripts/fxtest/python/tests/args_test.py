@@ -66,6 +66,22 @@ class TestArgs(unittest.TestCase):
                 ["--device", "--host"],
             ),
             (
+                "cannot combine --host with --e2e",
+                ["--host", "--e2e"],
+            ),
+            (
+                "cannot combine --host with --only-e2e",
+                ["--host", "--only-e2e"],
+            ),
+            (
+                "cannot combine --device with --e2e",
+                ["--device", "--e2e"],
+            ),
+            (
+                "cannot combine --device with --only-e2e",
+                ["--device", "--only-e2e"],
+            ),
+            (
                 "cannot exceed maximum status frequency",
                 ["--status-delay", ".00001"],
             ),

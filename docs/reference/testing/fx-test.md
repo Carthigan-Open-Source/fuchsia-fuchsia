@@ -294,8 +294,9 @@ modification. Test rebuilding works as follows (with overrides listed inline).
 The following options affect which tests are selected by `fx test` and how
 selections are applied.
 
-**`--host`** and **`--device`** select only host or device tests
-respectively. This is a global setting and they cannot be combined.
+**`--host`** and **`--device`** select only pure host or on-device tests
+respectively (excluding E2E tests). This is a global setting and they cannot be
+combined with each other or with `--e2e` / `--only-e2e`.
 
 **`--[no-]e2e`** controls whether to run end-to-end (E2E) tests.
 E2E tests are not run by default because they have the potential
