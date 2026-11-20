@@ -177,7 +177,7 @@ impl Modules {
             "goog_chip_info" => goog_chip_info_device_init(kernel)?,
             // Note: `google_odpm` and `hvdcp_opti` both statically register `iio:device0`;
             // `Modules::validate` rejects enabling both simultaneously.
-            "google_odpm" => odpm_device_init(kernel),
+            "google_odpm" => odpm_device_init(kernel)?,
             // The virtgralloc0 device allows vulkan_selector to indicate to gralloc whether
             // swiftshader or magma will be used. This is separate from the magma module because
             // the policy choice whether to use magma or swiftshader is in vulkan_selector, and it
