@@ -164,8 +164,7 @@ impl<M: Mmio> ControllerState<M> {
         enable.write(self.mmio_mut());
     }
 
-    /// Disables auto-hibernate on hardware (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`,
-    /// <https://fxbug.dev/572020288>).
+    /// Disables auto-hibernate on hardware (`AHIT = 0`, `IE.UHESE = 0`, `IE.UHXSE = 0`).
     fn disable_ah8(&mut self) {
         self.set_ah8_interrupts(false);
         AutoHibernateIdleTimerReg::from_raw(0).write(self.mmio_mut());
@@ -739,8 +738,7 @@ impl<M: Mmio> UfsController<M> {
         .await?
     }
 
-    /// Keeps hardware auto-hibernate disabled for the lifetime of the returned guard
-    /// (<https://fxbug.dev/572020288>).
+    /// Keeps hardware auto-hibernate disabled for the lifetime of the returned guard.
     ///
     /// Used around multi-command DME sequences such as gear changes so auto-hibernate is not
     /// restored between back-to-back commands:
@@ -1172,8 +1170,8 @@ impl<M: Mmio> UfsController<M> {
     }
 }
 
-/// Scope guard that inhibits auto-hibernate (`AHIT`, <https://fxbug.dev/572020288>). Used to
-/// prevent hibernate during multi-command UIC sequences such as gear changes.
+/// Scope guard that inhibits auto-hibernate (`AHIT`). Used to prevent hibernate during
+/// multi-command UIC sequences such as gear changes.
 #[must_use = "dropping the guard immediately re-enables Auto-Hibernate"]
 pub struct AutoHibernateHoldGuard<'a, M: Mmio> {
     controller: &'a UfsController<M>,

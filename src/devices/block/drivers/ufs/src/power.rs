@@ -440,7 +440,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         // SLC-to-triple-level cell (TLC) migration does not block entry or draw sleep current.
         // The driver owns `fWBBufferFlushEn`, as it owns `fBackgroundOpsEn`: nothing sets it again
         // on resume, so a client's change through a flag query holds only until the next suspend.
-        // TODO(https://fxbug.dev/586693162): Decide whether clients may write this flag.
+        // TODO(https://fxbug.dev/588007694): Decide whether clients may write this flag.
         if self.flags.wb_flush_enabled() {
             let lun = self.write_booster_buffer_lun;
             if let Err(e) =
@@ -458,7 +458,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         } else {
             self.inner.manager.flags.set(fufs::FlagType::BackgroundOpsEn, false);
         }
-        // TODO(https://fxbug.dev/567641541): Exit auto-hibernate explicitly before clearing AHIT if
+        // TODO(https://fxbug.dev/588008151): Exit auto-hibernate explicitly before clearing AHIT if
         // a controller needs it; matches the C++ driver today.
         processor.controller().disable_auto_hibernate();
         processor.controller().wait_uic_command_ready(HIBERNATE_TIMEOUT).await

@@ -2359,11 +2359,11 @@ zx::result<> Ufs::RestoreCryptoState() {
     return zx::ok();
   }
 
-  // TODO(https://fxbug.dev/568465123): CRYPTOCFG has been rewritten above, but HCE = 0 also clears
+  // TODO(https://fxbug.dev/588007498): CRYPTOCFG has been rewritten above, but HCE = 0 also clears
   // the key material in the host controller's key table, and that must be re-pushed by the
   // platform inline encryption provider (the driver never holds the keys) before encrypted I/O
   // can resume. Until a provider-side key restore is plumbed through the PHY protocol (part of
-  // https://fxbug.dev/527952709), fail the resume rather than let encrypted I/O silently proceed
+  // https://fxbug.dev/588007497), fail the resume rather than let encrypted I/O silently proceed
   // with an empty key table. DeviceManager::SuspendPower() falls back to Sleep when keys are
   // programmed, so normal suspend/resume avoids reaching this.
   fdf::error("Cannot restore {} inline encryption key(s) after a host controller reset",

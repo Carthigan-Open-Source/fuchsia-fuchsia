@@ -214,7 +214,6 @@ TEST_F(PowerTest, PowerSuspendResume) {
   ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() { sleep_complete.Wait(); }));
 
-  // TODO(https://fxbug.dev/42075643): Check if suspend is enabled with inspect
   ASSERT_FALSE(dut_->IsResumed());
   UfsPowerMode power_mode = UfsPowerMode::kSleep;
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), power_mode);

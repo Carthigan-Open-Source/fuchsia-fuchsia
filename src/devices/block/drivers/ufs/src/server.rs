@@ -340,9 +340,8 @@ impl<M: Mmio> UfsServer<M> {
                 data,
                 responder,
             } => {
-                // Microcode download (FFU) and vendor modes are refused.
-                // TODO(https://fxbug.dev/555277260): Route FFU through a separate privileged
-                // capability.
+                // Microcode download (FFU) and vendor modes are refused; UFS firmware updates are
+                // applied by the bootloader.
                 let result = if mode != fscsi::WriteBufferMode::Data {
                     error!(mode = mode.into_primitive(); "WriteBuffer refusing unsupported mode");
                     Err(zx::Status::ACCESS_DENIED)

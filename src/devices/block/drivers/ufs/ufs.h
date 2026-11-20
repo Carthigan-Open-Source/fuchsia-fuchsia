@@ -215,7 +215,6 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
  public:
   static constexpr char kDriverName[] = "ufs";
   // Levels of the framework-provided power element (fuchsia.hardware.power/FrameworkElementLevels).
-  // TODO(https://fxbug.dev/42075643): We need to add sleep(low-power) level
   static constexpr fuchsia_power_broker::PowerLevel kPowerLevelOff = 0;
   static constexpr fuchsia_power_broker::PowerLevel kPowerLevelOn = 1;
 

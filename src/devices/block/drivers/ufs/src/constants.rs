@@ -11,7 +11,7 @@
 pub const AUTO_HIBERNATE_TIMER_US: u32 = 2000;
 /// Tag identifying the UFS bandwidth vote on the `fuchsia.hardware.interconnect` path.
 pub const INTERCONNECT_TAG_UFS: u32 = u32::from_be_bytes(*b"UFS ");
-// TODO(https://fxbug.dev/578184694): Scale the active interconnect bandwidth vote from the
+// TODO(https://fxbug.dev/588007813): Scale the active interconnect bandwidth vote from the
 // negotiated UniPro gear/lane rate instead of voting a fixed static ceiling.
 /// Average bandwidth voted on the interconnect path while the device is `Active`.
 pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 2_000_000_000;

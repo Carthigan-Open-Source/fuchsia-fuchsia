@@ -14,7 +14,7 @@ use zx::{self, Bti, BtiOptions, CachePolicy, Pmt, VmarFlags, Vmo};
 /// Dropping the buffer unmaps it but does not unpin it: if the controller might still access the
 /// memory, closing the PMT handle makes the kernel quarantine the pages instead of freeing them.
 /// Call [`ContiguousDmaBuffer::unpin`] once the controller is known to be quiesced.
-// TODO(https://fxbug.dev/567641541): Move to a library in //src/storage/lib and share with cqhci.
+// TODO(https://fxbug.dev/588008151): Move to a library in //src/storage/lib and share with cqhci.
 pub struct ContiguousDmaBuffer {
     /// Retained to keep the contiguous VMO handle alive alongside the root-VMAR mapping.
     _vmo: Vmo,

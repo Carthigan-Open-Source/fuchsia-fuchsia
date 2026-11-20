@@ -1208,7 +1208,7 @@ zx::result<> DeviceManager::SuspendPower() {
     fdf::info("A power-on write-protected LU is present; using Sleep instead of PowerDown suspend");
     power_down_blocked_ = true;
   }
-  // TODO(https://fxbug.dev/568465123): PowerDown collapses the host controller power domain, which
+  // TODO(https://fxbug.dev/588007498): PowerDown collapses the host controller power domain, which
   // discards programmed inline encryption keys. Until key restore is wired through the inline
   // encryption provider on resume, stay in Sleep (link hibernate, controller powered) whenever keys
   // are live so that encrypted I/O continues to work after resume.
@@ -1881,8 +1881,6 @@ zx::result<> DeviceManager::InitUfsPowerMode(inspect::Node &controller_node,
   current_power_mode_ = target_power_mode;
   current_power_condition_ = GetPowerModeInfo(current_power_mode_).power_condition;
   current_link_state_ = GetPowerModeInfo(current_power_mode_).link_state;
-
-  // TODO(https://fxbug.dev/42075643): Enable auto hibernate
 
   properties_.b_current_power_mode =
       attributes_node.CreateUint("bCurrentPowerMode", static_cast<uint8_t>(current_power_mode_));

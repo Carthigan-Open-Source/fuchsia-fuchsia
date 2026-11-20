@@ -214,7 +214,7 @@ impl<M: Mmio + Send + Sync + 'static> LunIo<M> {
     ) {
         let unmap_params;
         let prepared = match operation {
-            // TODO(https://fxbug.dev/527952709): Support inline crypto in the Rust UFS driver.
+            // TODO(https://fxbug.dev/588007497): Support inline crypto in the Rust UFS driver.
             Operation::Read {
                 options: block_protocol::ReadOptions { inline_crypto, .. }, ..
             }
