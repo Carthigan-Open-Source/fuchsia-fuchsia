@@ -445,7 +445,9 @@ fn maybe_network_type_from_transport_type(
     value: TransportType,
 ) -> Option<fnp_properties::NetworkType> {
     match value {
-        TransportType::Ethernet => Some(fnp_properties::NetworkType::Ethernet),
+        // Treat USB the same as Ethernet since both represent wired connections
+        // to the device.
+        TransportType::Ethernet | TransportType::Usb => Some(fnp_properties::NetworkType::Ethernet),
         TransportType::Wifi => Some(fnp_properties::NetworkType::Wifi),
         TransportType::Bluetooth => Some(fnp_properties::NetworkType::Bluetooth),
         TransportType::Cellular => Some(fnp_properties::NetworkType::Cellular),
@@ -453,7 +455,6 @@ fn maybe_network_type_from_transport_type(
         | TransportType::WifiAware
         | TransportType::Lowpan
         | TransportType::Test
-        | TransportType::Usb
         | TransportType::Thread
         | TransportType::Satellite => {
             log_warn!("Known NetworkType {value:?} is not currently supported");
@@ -766,6 +767,8 @@ mod tests {
         "bluetooth")]
     #[test_case(vec![TransportType::Ethernet], fnp_properties::NetworkType::Ethernet;
         "ethernet")]
+    #[test_case(vec![TransportType::Usb], fnp_properties::NetworkType::Ethernet;
+        "usb")]
     #[test_case(
         vec![
             TransportType::Wifi,
@@ -779,17 +782,16 @@ mod tests {
             TransportType::WifiAware,
             TransportType::Vpn,
             TransportType::Test,
-            TransportType::Usb,
             TransportType::Thread,
             TransportType::Satellite,
         ],
         fnp_properties::NetworkType::Unknown; "none_applicable")]
     #[test_case(
         vec![
-            TransportType::Usb,
+            TransportType::Test,
             TransportType::Wifi,
         ],
-        fnp_properties::NetworkType::Wifi; "supported_transport_after_usb")]
+        fnp_properties::NetworkType::Wifi; "supported_transport_after_unsupported")]
     #[::fuchsia::test]
     fn test_consolidate_transport_types_to_network_type(
         transports: Vec<TransportType>,
