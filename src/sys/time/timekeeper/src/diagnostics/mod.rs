@@ -40,7 +40,6 @@ pub enum Event {
     /// An attempt was made to initialize and read from the real time clock.
     InitializeRtc { outcome: InitializeRtcOutcome, time: Option<UtcInstant> },
     /// The initial state of the userspace UTC clock at startup (whether it was started).
-    #[allow(dead_code)]
     StartupClockState { started: bool },
     /// A time source failed, relaunch will be attempted.
     TimeSourceFailed { role: Role, error: TimeSourceError },
