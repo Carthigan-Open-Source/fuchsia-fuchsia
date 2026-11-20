@@ -547,7 +547,8 @@ class Dwc3 : public fdf::DriverBase2,
   void CmdEpSetConfig(const Endpoint& ep, bool modify);
   void CmdEpTransferConfig(const Endpoint& ep);
   void CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys);
-  void CmdEpUpdateTransfer(const Endpoint& ep);
+  // Returns false if the command was not issued, timed out or was rejected by the controller.
+  bool CmdEpUpdateTransfer(const Endpoint& ep);
   // These methods are safe to call with the core powered down.
   bool CmdEpEndTransfer(const Endpoint& ep, bool cmd_ioc = true);
   bool CmdEpEndTransfer(const Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc);

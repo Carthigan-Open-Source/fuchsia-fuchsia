@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
@@ -73,9 +74,9 @@ void Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type, zx_
   trb->ptr_high = static_cast<uint32_t>(buffer >> 32);
   trb->status = TRB_BUFSIZ(static_cast<uint32_t>(length));
 
-  // std::memory_order_release enforces compiler memory ordering for uncached
-  // memory, preventing TRB_HWO from being committed to RAM before the payload.
-  std::atomic_thread_fence(std::memory_order_release);
+  // Order the TRB pointer and status writes before the TRB_HWO write as observed by the controller
+  // (system domain), so it never fetches a TRB it owns with stale contents.
+  WriteDataMemoryBarrier();
   trb->control = type | TRB_LST | TRB_IOC | TRB_HWO;
   zx_paddr_t trb_phys = fifo.Write(trb, 1);
 
@@ -416,9 +417,10 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
     uep.fifo.Write(second_trb, total_trbs - 1);
   }
 
-  // Safely grant hardware ownership to the primary TRB spanning the release
-  // fence.
-  std::atomic_thread_fence(std::memory_order_release);
+  // Grant hardware ownership of the first TRB last: order all of this request's TRB writes before
+  // the first TRB's TRB_HWO write as observed by the controller (system domain), so it never
+  // follows the chain into TRBs whose contents are not yet visible to it.
+  WriteDataMemoryBarrier();
   first_trb->control = first_trb_control;
   zx_paddr_t first_trb_phys = uep.fifo.Write(first_trb, 1);
 
@@ -511,8 +513,8 @@ void Dwc3::UserEpQueueNextOngoing(UserEndpoint& uep, bool start_transfer) {
                uep.server->active_reqs.size());
     CmdEpStartTransfer(uep.ep, first_trb_phys);
     uep.ep.transfer_state = Endpoint::TransferState::kStartingOngoing;
-  } else {
-    CmdEpUpdateTransfer(uep.ep);
+  } else if (!CmdEpUpdateTransfer(uep.ep)) {
+    uep.ep.command_failures++;
   }
 }
 

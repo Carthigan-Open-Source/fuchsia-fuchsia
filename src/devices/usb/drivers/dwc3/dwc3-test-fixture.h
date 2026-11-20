@@ -128,6 +128,9 @@ class Dwc3TestHelper {
   static void CmdEpStartTransfer(Dwc3& drv, Dwc3::Endpoint& ep, zx_paddr_t trb_phys) {
     drv.CmdEpStartTransfer(ep, trb_phys);
   }
+  static bool CmdEpUpdateTransfer(Dwc3& drv, Dwc3::Endpoint& ep) {
+    return drv.CmdEpUpdateTransfer(ep);
+  }
   static bool CmdEpEndTransfer(Dwc3& drv, Dwc3::Endpoint& ep, bool cmd_ioc = true) {
     return drv.CmdEpEndTransfer(ep, cmd_ioc);
   }
@@ -387,6 +390,7 @@ class Dwc3TestHelper {
   static void HandleResetEvent(Dwc3& drv) { drv.HandleResetEvent(); }
   static uint8_t GetEp0TestMode(const Dwc3& drv) { return drv.ep0_.test_mode; }
   static uint64_t GetConnectFailures(const Dwc3& drv) { return drv.metrics_.connect_failures(); }
+  static uint64_t GetCmdActTimeouts(const Dwc3& drv) { return drv.metrics_.cmd_act_timeouts(); }
 
   static bool IsSharedFifoEmpty(Dwc3& drv) { return drv.ep0_.shared_fifo.IsEmpty(); }
 

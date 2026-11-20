@@ -273,6 +273,98 @@ class Dwc3EndpointsTestBase : public TestFixture<true> {
     WaitForActiveCount(ep_num, 1u);
   }
 
+  // What the controller would observe at the DEPUPDXFER doorbells of one endpoint.
+  struct UpdateTransferProbe {
+    std::atomic<uint32_t> update_writes{0};
+    std::atomic<uint32_t> last_update_cmd{0};
+    std::atomic<uint32_t> busy_reads_remaining{0};
+    std::atomic<uint32_t> depcmd_reads_after_update{0};
+    std::atomic<uint32_t> depcmdpar_writes{0};
+    // The endpoint's ring, and its slots [trb_start, trb_start + trbs_at_doorbell.size()) as read
+    // at the last DEPUPDXFER write. Only accessed on the driver dispatcher.
+    TrbFifo* fifo = nullptr;
+    size_t trb_start = 0;
+    std::vector<dwc3_trb_t> trbs_at_doorbell;
+  };
+
+  // Returns `count` TRBs of `fifo` starting at ring slot `start`, following the wrap from the last
+  // slot before the link TRB back to slot 0.
+  static std::vector<dwc3_trb_t> ReadRingTrbs(TrbFifo& fifo, size_t start, size_t count) {
+    dwc3_trb_t* const base = fifo.current_read() - fifo.ReadOffset();
+    std::vector<dwc3_trb_t> trbs;
+    trbs.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+      trbs.push_back(base[(start + i) % fifo.TotalSlots()]);
+    }
+    return trbs;
+  }
+
+  // Checks that every TRB snapshotted at the DEPUPDXFER doorbell was already owned by the
+  // controller and fully written, i.e. matches what the driver left in the ring afterwards.
+  static void ExpectTrbsCommittedAtDoorbell(const UpdateTransferProbe& probe, TrbFifo& fifo) {
+    const std::vector<dwc3_trb_t> final_trbs =
+        ReadRingTrbs(fifo, probe.trb_start, probe.trbs_at_doorbell.size());
+    for (size_t i = 0; i < final_trbs.size(); i++) {
+      const dwc3_trb_t& at_doorbell = probe.trbs_at_doorbell[i];
+      EXPECT_NE(at_doorbell.control & TRB_HWO, 0u) << "TRB " << i;
+      EXPECT_EQ(at_doorbell.ptr_low, final_trbs[i].ptr_low) << "TRB " << i;
+      EXPECT_EQ(at_doorbell.ptr_high, final_trbs[i].ptr_high) << "TRB " << i;
+      EXPECT_EQ(at_doorbell.status, final_trbs[i].status) << "TRB " << i;
+      EXPECT_EQ(at_doorbell.control, final_trbs[i].control) << "TRB " << i;
+    }
+  }
+
+  // Makes DEPCMD(ep_num) hold CMDACT for `cmdact_busy_reads` reads after each command written with
+  // CMDACT=1, counts DEPCMDPARn writes, and snapshots the `trb_count` ring slots starting at the
+  // endpoint's current write position whenever DEPUPDXFER is written. The returned guard restores
+  // the default register callbacks.
+  [[nodiscard]] auto InstallUpdateTransferProbe(uint8_t ep_num, size_t trb_count,
+                                                uint32_t cmdact_busy_reads,
+                                                std::shared_ptr<UpdateTransferProbe> probe) {
+    dut_.RunInDriverContext([ep_num, &probe](Dwc3& drv) {
+      probe->fifo = &GetUserEndpoint(drv, ep_num).fifo;
+      probe->trb_start = probe->fifo->WriteOffset();
+    });
+    dut_.RunInEnvironmentTypeContext(
+        [ep_num, trb_count, cmdact_busy_reads, probe](Environment& env) {
+          auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+          depcmd.SetWriteCallback([ep_num, trb_count, cmdact_busy_reads, probe](uint64_t val_raw) {
+            auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+            if (cmd.CMDTYP() == DEPCMD::DEPUPDXFER) {
+              // DEPCMD is written from the driver dispatcher, so the ring can be read here.
+              probe->trbs_at_doorbell = ReadRingTrbs(*probe->fifo, probe->trb_start, trb_count);
+              probe->last_update_cmd.store(cmd.reg_value());
+              probe->update_writes.fetch_add(1);
+            }
+            probe->busy_reads_remaining.store(cmd.CMDACT() ? cmdact_busy_reads : 0);
+          });
+          depcmd.SetReadCallback([ep_num, probe]() -> uint32_t {
+            if (probe->update_writes.load() > 0) {
+              probe->depcmd_reads_after_update.fetch_add(1);
+            }
+            if (probe->busy_reads_remaining.load() > 0) {
+              probe->busy_reads_remaining.fetch_sub(1);
+              return DEPCMD::Get(ep_num).FromValue(0).set_CMDACT(1).reg_value();
+            }
+            return 0;
+          });
+          for (uint32_t addr : {DEPCMDPAR0::Get(ep_num).addr(), DEPCMDPAR1::Get(ep_num).addr(),
+                                DEPCMDPAR2::Get(ep_num).addr()}) {
+            env.reg_region()[addr].SetWriteCallback(
+                [probe](uint64_t) { probe->depcmdpar_writes.fetch_add(1); });
+          }
+        });
+    return fit::defer([this, ep_num]() {
+      dut_.RunInEnvironmentTypeContext([ep_num](Environment& env) {
+        for (uint32_t addr : {DEPCMD::Get(ep_num).addr(), DEPCMDPAR0::Get(ep_num).addr(),
+                              DEPCMDPAR1::Get(ep_num).addr(), DEPCMDPAR2::Get(ep_num).addr()}) {
+          env.reg_region()[addr].SetWriteCallback([](uint64_t) {});
+          env.reg_region()[addr].SetReadCallback([]() -> uint32_t { return 0; });
+        }
+      });
+    });
+  }
+
   async::Loop client_loop_{&kAsyncLoopConfigNeverAttachToThread};
   fidl::WireSyncClient<fdci::UsbDci> dci_;
 
@@ -4348,6 +4440,8 @@ TEST_P(Dwc3EndpointsTest, OngoingBulk_MultiRequestStreamingAndTransferInProgress
 
 // Tests that when active requests in an ongoing Bulk transfer drain to 0, subsequent requests
 // are queued and updated via CmdEpUpdateTransfer without resetting to kIdle or re-starting.
+// Because this driver relies on XferNotReady, Update Transfer must be issued as an acknowledged
+// command (CMDACT=1) without parameters and polled until the controller clears CMDACT.
 TEST_P(Dwc3EndpointsTest, OngoingBulk_ActiveQueueDrainThenRequeueWithUpdateTransfer) {
   const bool enqueue_many = GetParam();
   if (!enqueue_many) {
@@ -4389,23 +4483,33 @@ TEST_P(Dwc3EndpointsTest, OngoingBulk_ActiveQueueDrainThenRequeueWithUpdateTrans
     EXPECT_TRUE(uep.server->queued_reqs.empty());
   });
 
-  auto update_transfer_called = std::make_shared<std::atomic<bool>>(false);
-  auto cleanup_callbacks = DeferClearDepcmdCallbacks(ep_num);
-
-  dut_.RunInEnvironmentTypeContext([ep_num, update_transfer_called](Environment& env) {
-    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
-    depcmd.SetWriteCallback([ep_num, update_transfer_called](uint64_t val_raw) {
-      uint32_t val = static_cast<uint32_t>(val_raw);
-      if (DEPCMD::Get(ep_num).FromValue(val).CMDTYP() == DEPCMD::DEPUPDXFER) {
-        update_transfer_called->store(true);
-      }
-    });
-  });
+  // Model the controller holding CMDACT set for a few reads after an acknowledged command.
+  constexpr uint32_t kCmdActBusyReads = 3;
+  auto probe = std::make_shared<UpdateTransferProbe>();
+  auto cleanup_probe = InstallUpdateTransferProbe(ep_num, /*trb_count=*/1, kCmdActBusyReads, probe);
 
   // Re-queue new request while endpoint is still active.
   QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
   WaitForActiveCount(ep_num, 1u);
-  EXPECT_TRUE(update_transfer_called->load());
+
+  ASSERT_EQ(probe->update_writes.load(), 1u);
+  auto update_cmd = DEPCMD::Get(ep_num).FromValue(probe->last_update_cmd.load());
+  EXPECT_EQ(update_cmd.CMDACT(), 1u);
+  EXPECT_EQ(update_cmd.CMDIOC(), 0u);
+  EXPECT_EQ(update_cmd.COMMANDPARAM(), kResourceId);
+  // The driver polled DEPCMD until CMDACT cleared, and wrote no command parameters anywhere in the
+  // requeue.
+  EXPECT_EQ(probe->busy_reads_remaining.load(), 0u);
+  EXPECT_GT(probe->depcmd_reads_after_update.load(), kCmdActBusyReads);
+  EXPECT_EQ(probe->depcmdpar_writes.load(), 0u);
+
+  // The request's TRB was fully written and owned by the controller when the doorbell was written.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    ASSERT_EQ(probe->trbs_at_doorbell.size(), 1u);
+    EXPECT_EQ(TRB_BUFSIZ(probe->trbs_at_doorbell[0].status), 512u);
+    ExpectTrbsCommittedAtDoorbell(*probe, uep.fifo);
+  });
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     auto& uep = GetUserEndpoint(drv, ep_num);
@@ -4434,6 +4538,276 @@ TEST_P(Dwc3EndpointsTest, OngoingBulk_ActiveQueueDrainThenRequeueWithUpdateTrans
     EXPECT_TRUE(uep.server->active_reqs.empty());
     EXPECT_TRUE(uep.server->queued_reqs.empty());
   });
+}
+
+// A scatter-gather IN request with a trailing ZLP occupies several TRBs that straddle the end of
+// the ring. When the DEPUPDXFER doorbell is written, every one of them, on both sides of the link
+// TRB, must already be fully written and owned by the controller.
+TEST_F(Dwc3EndpointsTestBase, OngoingBulk_UpdateTransferDoorbellSeesCommittedTrbsAcrossWrap) {
+  SetEnableEnqueueManyTrbs(true);
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x82;  // IN endpoint, so a short_bit request gets a trailing ZLP.
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1u);
+
+  // Park the empty ring two slots before the link TRB, so the next four TRBs use the last two slots
+  // and then wrap to slots 0 and 1.
+  size_t total_slots = 0;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    total_slots = uep.fifo.TotalSlots();
+    ASSERT_LT(uep.fifo.WriteOffset(), total_slots - 2);
+    Dwc3TestHelper::AdvanceFifo(uep.fifo, total_slots - 2 - uep.fifo.WriteOffset());
+    ASSERT_EQ(uep.fifo.GetActiveCount(), 0u);
+    ASSERT_EQ(uep.fifo.WriteOffset(), total_slots - 2);
+  });
+
+  // Three 512-byte regions plus the ZLP for a short_bit transfer of a max-packet multiple.
+  constexpr size_t kRequestTrbs = 4;
+  auto probe = std::make_shared<UpdateTransferProbe>();
+  auto cleanup_probe =
+      InstallUpdateTransferProbe(ep_num, kRequestTrbs, /*cmdact_busy_reads=*/1, probe);
+  ASSERT_EQ(probe->trb_start, total_slots - 2);
+
+  std::vector<frequest::BufferRegion> regions;
+  for (uint64_t offset : {0ul, 1024ul, 2048ul}) {
+    frequest::BufferRegion region;
+    region.buffer(frequest::Buffer::WithVmoId(1));
+    region.offset(offset);
+    region.size(512);
+    regions.push_back(std::move(region));
+  }
+  frequest::Request req;
+  req.data(std::move(regions));
+  req.defer_completion(false);
+  req.information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo{}));
+  req.short_(true);
+  std::vector<frequest::Request> reqs;
+  reqs.push_back(std::move(req));
+  ASSERT_TRUE(ep_client_->QueueRequests({std::move(reqs)}).is_ok());
+  WaitForActiveCount(ep_num, 1u);
+
+  ASSERT_EQ(probe->update_writes.load(), 1u);
+  EXPECT_EQ(probe->depcmdpar_writes.load(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.GetActiveCount(), kRequestTrbs);
+    EXPECT_EQ(uep.fifo.WriteOffset(), kRequestTrbs - 2);
+
+    const std::vector<dwc3_trb_t>& trbs = probe->trbs_at_doorbell;
+    ASSERT_EQ(trbs.size(), kRequestTrbs);
+    const uint32_t data_control = TRB_TRBCTL_NORMAL | TRB_CHN | TRB_HWO;
+    const uint32_t zlp_control = TRB_TRBCTL_NORMAL | TRB_IOC | TRB_HWO;
+    for (size_t i = 0; i + 1 < kRequestTrbs; i++) {
+      EXPECT_EQ(trbs[i].control, data_control) << "TRB " << i;
+      EXPECT_EQ(TRB_BUFSIZ(trbs[i].status), 512u) << "TRB " << i;
+    }
+    EXPECT_EQ(trbs[kRequestTrbs - 1].control, zlp_control);
+    EXPECT_EQ(TRB_BUFSIZ(trbs[kRequestTrbs - 1].status), 0u);
+    ExpectTrbsCommittedAtDoorbell(*probe, uep.fifo);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].transfer_size, 1536u);
+}
+
+// Until DEPEVT_CMD_CMPLT for the StartTransfer supplies the transfer resource ID, a request queued
+// behind the starting transfer must wait: Update Transfer has no valid resource ID to target yet.
+TEST_P(Dwc3EndpointsTest, OngoingBulk_NoUpdateTransferUntilTransferStarted) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Ongoing transfers are only applicable for enqueue_many mode.";
+  }
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+
+  auto probe = std::make_shared<UpdateTransferProbe>();
+  auto cleanup_probe =
+      InstallUpdateTransferProbe(ep_num, /*trb_count=*/1, /*cmdact_busy_reads=*/1, probe);
+
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+  dut_.runtime().RunUntilIdle();
+
+  EXPECT_EQ(probe->update_writes.load(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kStartingOngoing);
+    EXPECT_EQ(uep.ep.rsrc_id, Endpoint::kInvalidResourceId);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
+
+  // The transfer started: the queued request is armed and kicked with the new resource ID.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForActiveCount(ep_num, 2u);
+
+  ASSERT_EQ(probe->update_writes.load(), 1u);
+  EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(probe->last_update_cmd.load()).COMMANDPARAM(),
+            kResourceId);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kActiveOngoing);
+    ExpectTrbsCommittedAtDoorbell(*probe, uep.fifo);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2u);
+  EXPECT_OK(completions[0].status);
+  EXPECT_OK(completions[1].status);
+}
+
+// An Update Transfer whose CMDACT never clears is counted as a command failure, and later kicks
+// must not overwrite DEPCMD while that command may still be executing. A bus reset then ends the
+// transfer, returns the requests and leaves the endpoint usable again.
+TEST_P(Dwc3EndpointsTest, OngoingBulk_UpdateTransferTimeoutIsCountedAndNotOverwritten) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Ongoing transfers are only applicable for enqueue_many mode.";
+  }
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1u);
+
+  const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
+      [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
+
+  // Make DEPCMD(ep_num) read back whatever was last written, so CMDACT stays set after the Update
+  // Transfer and WaitForCmdAct() times out.
+  auto depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto update_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto end_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep_depcmd_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_ep_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  auto install_depcmd = [&](bool cmdact_stuck) {
+    dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck, depcmd_writes, update_writes,
+                                      end_writes, ep_depcmd_val](Environment& env) {
+      auto& ep_depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+      if (cmdact_stuck) {
+        ep_depcmd.SetReadCallback([ep_depcmd_val]() -> uint64_t { return ep_depcmd_val->load(); });
+      } else {
+        ep_depcmd.SetReadCallback([]() -> uint64_t { return 0; });
+      }
+      ep_depcmd.SetWriteCallback(
+          [ep_num, depcmd_writes, update_writes, end_writes, ep_depcmd_val](uint64_t val) {
+            ep_depcmd_val->store(static_cast<uint32_t>(val));
+            depcmd_writes->fetch_add(1);
+            const uint32_t cmd_type =
+                DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val)).CMDTYP();
+            if (cmd_type == DEPCMD::DEPUPDXFER) {
+              update_writes->fetch_add(1);
+            } else if (cmd_type == DEPCMD::DEPENDXFER) {
+              end_writes->fetch_add(1);
+            }
+          });
+    });
+  };
+  install_depcmd(/*cmdact_stuck=*/true);
+
+  // The kick times out: it is counted on the endpoint and in the CMDACT timeout metric.
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1u);
+  EXPECT_EQ(update_writes->load(), 1u);
+  EXPECT_EQ(depcmd_writes->load(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.command_failures, 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kActiveOngoing);
+  });
+
+  // CMDACT is still set, so the next kick is not written to DEPCMD; it fails without another wait.
+  QueueRequest(1, 1024, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 2u);
+  EXPECT_EQ(depcmd_writes->load(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.command_failures, 2u);
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
+  });
+
+  // A bus reset ends the transfer in software and returns both requests.
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleResetEvent(drv); });
+  dut_.runtime().RunUntilIdle();
+  EXPECT_EQ(end_writes->load(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, ep_num));
+  });
+  std::vector<CompletionResult> reset_completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(reset_completions.size(), 2u);
+  EXPECT_EQ(reset_completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(reset_completions[1].status, ZX_ERR_IO_NOT_PRESENT);
+
+  // Commands complete normally again; after re-configuration, kicks succeed and are not counted.
+  install_depcmd(/*cmdact_stuck=*/false);
+  ASSERT_NO_FATAL_FAILURE(ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512));
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 2u);
+  EXPECT_EQ(update_writes->load(), 2u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_EQ(GetUserEndpoint(drv, ep_num).ep.command_failures, 2u); });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2u);
+  EXPECT_OK(completions[0].status);
+  EXPECT_OK(completions[1].status);
 }
 
 // Verifies that StopController halts active transfers and disables DALEPENA while the controller is

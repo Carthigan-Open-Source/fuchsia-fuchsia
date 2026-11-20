@@ -296,6 +296,136 @@ TEST_F(Dwc3CommandsTest, CmdEpEndTransferNoIoc) {
   EXPECT_EQ(cmd.HIPRI_FORCERM(), 1u);
 }
 
+// Update Transfer is issued as an acknowledged command without parameters, polled until the
+// controller clears CMDACT, and keeps the USB 2.0 PHY clock ungated while it executes.
+TEST_F(Dwc3CommandsTest, CmdEpUpdateTransfer) {
+  constexpr uint32_t kCmdActBusyReads = 3;
+  const uint32_t initial_phycfg =
+      GUSB2PHYCFG::Get(0).FromValue(0).set_SUSPENDUSB20(1).set_ENBLSLPM(1).reg_value();
+  auto phycfg_val = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
+  auto phycfg_during_cmd = std::make_shared<std::atomic<uint32_t>>(initial_phycfg);
+  auto depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto busy_reads_remaining = std::make_shared<std::atomic<uint32_t>>(0);
+  auto reads_after_write = std::make_shared<std::atomic<uint32_t>>(0);
+  auto par_writes = std::make_shared<std::atomic<uint32_t>>(0);
+
+  dut_.RunInEnvironmentTypeContext([this, phycfg_val, phycfg_during_cmd, depcmd_writes,
+                                    busy_reads_remaining, reads_after_write,
+                                    par_writes](Environment& env) {
+    auto& phycfg = env.reg_region()[GUSB2PHYCFG::Get(0).addr()];
+    phycfg.SetReadCallback([phycfg_val]() -> uint64_t { return phycfg_val->load(); });
+    phycfg.SetWriteCallback(
+        [phycfg_val](uint64_t val_raw) { phycfg_val->store(static_cast<uint32_t>(val_raw)); });
+
+    auto& depcmd = env.reg_region()[DEPCMD::Get(2).addr()];
+    depcmd.SetReadCallback([depcmd_writes, busy_reads_remaining, reads_after_write]() -> uint32_t {
+      if (depcmd_writes->load() > 0) {
+        reads_after_write->fetch_add(1);
+      }
+      if (busy_reads_remaining->load() > 0) {
+        busy_reads_remaining->fetch_sub(1);
+        return DEPCMD::Get(2).FromValue(0).set_CMDACT(1).reg_value();
+      }
+      return 0;
+    });
+    depcmd.SetWriteCallback([this, phycfg_val, phycfg_during_cmd, depcmd_writes,
+                             busy_reads_remaining](uint64_t val_raw) {
+      const uint32_t val = static_cast<uint32_t>(val_raw);
+      last_depcmd_raw_.store(val);
+      phycfg_during_cmd->store(phycfg_val->load());
+      depcmd_writes->fetch_add(1);
+      busy_reads_remaining->store(DEPCMD::Get(2).FromValue(val).CMDACT() ? kCmdActBusyReads : 0);
+    });
+
+    for (uint32_t addr :
+         {DEPCMDPAR0::Get(2).addr(), DEPCMDPAR1::Get(2).addr(), DEPCMDPAR2::Get(2).addr()}) {
+      env.reg_region()[addr].SetWriteCallback([par_writes](uint64_t) { par_writes->fetch_add(1); });
+    }
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.rsrc_id = 5;
+    EXPECT_TRUE(Dwc3TestHelper::CmdEpUpdateTransfer(drv, uep->ep));
+  });
+
+  ASSERT_EQ(depcmd_writes->load(), 1u);
+  const auto cmd = DEPCMD::Get(2).FromValue(last_depcmd_raw_.load());
+  EXPECT_EQ(cmd.CMDTYP(), DEPCMD::DEPUPDXFER);
+  EXPECT_EQ(cmd.CMDACT(), 1u);
+  EXPECT_EQ(cmd.CMDIOC(), 0u);
+  EXPECT_EQ(cmd.COMMANDPARAM(), 5u);
+  EXPECT_EQ(par_writes->load(), 0u);
+  // Polled DEPCMD until CMDACT cleared.
+  EXPECT_EQ(busy_reads_remaining->load(), 0u);
+  EXPECT_GT(reads_after_write->load(), kCmdActBusyReads);
+  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).SUSPENDUSB20(), 0u);
+  EXPECT_EQ(GUSB2PHYCFG::Get(0).FromValue(phycfg_during_cmd->load()).ENBLSLPM(), 0u);
+  EXPECT_EQ(phycfg_val->load(), initial_phycfg);
+}
+
+// With CMDIOC=0 there is no command complete event, so a rejection is only visible in
+// DEPCMD.CMDSTATUS once CMDACT clears.
+TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferRejected) {
+  constexpr uint32_t kNoResource = 1;
+  dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(2).addr()];
+    depcmd.SetReadCallback([this]() -> uint32_t { return depcmd_val_.load(); });
+    depcmd.SetWriteCallback([this](uint64_t val_raw) {
+      cmd_written_.store(true);
+      depcmd_val_.store(DEPCMD::Get(2)
+                            .FromValue(static_cast<uint32_t>(val_raw))
+                            .set_CMDACT(0)
+                            .set_CMDSTATUS(kNoResource)
+                            .reg_value());
+    });
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.rsrc_id = 5;
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpUpdateTransfer(drv, uep->ep));
+  });
+
+  EXPECT_TRUE(cmd_written_.load());
+}
+
+// A previous command whose CMDACT never cleared may still be executing; Update Transfer must not
+// overwrite it.
+TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferPreviousCommandActive) {
+  depcmd_val_.store(DEPCMD::Get(2).FromValue(0).set_CMDACT(1).reg_value());
+  MockDepCmd(2, &cmd_written_);
+
+  uint64_t timeouts_before = 0;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.rsrc_id = 5;
+    timeouts_before = Dwc3TestHelper::GetCmdActTimeouts(drv);
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpUpdateTransfer(drv, uep->ep));
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before);
+  });
+
+  EXPECT_FALSE(cmd_written_.load());
+}
+
+TEST_F(Dwc3CommandsTest, CmdEpUpdateTransferTimeout) {
+  MockDepCmd(2, &cmd_written_, /*timeout=*/true);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.rsrc_id = 5;
+    const uint64_t timeouts_before = Dwc3TestHelper::GetCmdActTimeouts(drv);
+    EXPECT_FALSE(Dwc3TestHelper::CmdEpUpdateTransfer(drv, uep->ep));
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
+  });
+
+  EXPECT_TRUE(cmd_written_.load());
+}
+
 TEST_F(Dwc3CommandsTest, CmdEpSetStall) {
   MockDepCmd(2, &cmd_written_);
 
