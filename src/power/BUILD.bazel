@@ -19,6 +19,7 @@ test_suite(
     tests = [
         "//src/power/broker:tests",
         "//src/power/broker/client:tests",
+        "//src/power/broker/testing:tests",
         "//src/power/broker/tests/integration:tests",
         "//src/power/cpu-manager/energy_model_config/parser:energy-model-config-parser-tests",
         "//src/power/metrics-logger:tests",
