@@ -65,8 +65,7 @@ class BacktraceWorker {
             zx_koid_t target_koid) {
     if (in_flight_.exchange(true, std::memory_order_acq_rel)) {
       const std::string process_name = fsl::GetObjectName(process.get());
-      fprintf(stdout,
-              "crashsvc: skipping backtrace request for process \"%s\" (dump already in flight)\n",
+      fprintf(stdout, "crashsvc: skipping dump of process \"%s\" (dump already in flight)\n",
               process_name.c_str());
       return;
     }
@@ -175,6 +174,38 @@ void HandOffException(
     backtrace_worker.Dump(std::move(exception), std::move(process), std::move(thread), target,
                           target_koid);
     return;
+  }
+
+  // A spin detection report from the kernel is a request to show where the thread was executing,
+  // not a crash: print the thread and let it continue.
+  if (info.type == ZX_EXCP_POLICY_ERROR) {
+    zx_exception_report_t report = {};
+    if (thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &report, sizeof(report), nullptr,
+                        nullptr) == ZX_OK &&
+        report.context.synth_code == ZX_EXCP_POLICY_CODE_SPIN_DETECTION) {
+      // Mark the exception as handled first, so that the thread resumes when |exception| is
+      // released, including when |backtrace_worker| drops the dump because one is in flight.
+      const uint32_t state = ZX_EXCEPTION_STATE_HANDLED;
+      if (const zx_status_t status =
+              exception.set_property(ZX_PROP_EXCEPTION_STATE, &state, sizeof(state));
+          status != ZX_OK) {
+        // The thread cannot be resumed, so releasing |exception| terminates its process. Fall
+        // through and handle this as the crash it is about to become.
+        LogError("failed to resume from spin detection report", info, status);
+      } else {
+        fprintf(stdout,
+                "crashsvc: kernel reported thread \"%s\" in process \"%s\" for keeping CPU %u busy "
+                "while other threads on it did not run; printing it and resuming\n",
+                fsl::GetObjectName(thread.get()).c_str(), fsl::GetObjectName(process.get()).c_str(),
+                report.context.synth_data);
+        // Print on |backtrace_worker| so that a slow unwind does not block the exception loop.
+        // The thread stays in the exception until the dump is done; other threads in its process
+        // run.
+        backtrace_worker.Dump(std::move(exception), std::move(process), std::move(thread),
+                              BacktraceTarget::kCurrentThread, ZX_KOID_INVALID);
+        return;
+      }
+    }
   }
 
   // Dump the crash info to the logs whether we have a FIDL handler or not.

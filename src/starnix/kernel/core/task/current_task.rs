@@ -1614,6 +1614,19 @@ impl CurrentTask {
                 log_error!("Received unexpected task lifecycle exception");
                 ExceptionResult::Signal(SignalInfo::kernel(SIGSYS))
             }
+            zx::ExceptionType::PolicyError(zx::PolicyCode::SpinDetection { cpu }) => {
+                // A diagnostic from the Zircon scheduler and not an error in the task: the
+                // thread kept a CPU busy while other threads on it did not run. Resume it.
+                // The syscall loop requests a backtrace of the thread.
+                let registers = &self.thread_state.registers;
+                log_warn!(
+                    cpu;
+                    "Zircon reported this thread for keeping a CPU busy (pc {:#x}, sp {:#x})",
+                    registers.instruction_pointer_register(),
+                    registers.stack_pointer_register()
+                );
+                ExceptionResult::Handled
+            }
             zx::ExceptionType::PolicyError(policy_code) => {
                 log_error!(policy_code:?; "Received Zircon policy error exception");
                 ExceptionResult::Signal(SignalInfo::kernel(SIGSYS))
