@@ -55,6 +55,10 @@ REMEDIATION_BY_RULE = {
         "Replace \"//visibility:public\" with the visibility find_rdeps recommends\n"
         "(per_target_recommended_visibility); test entry points need no visibility."
     ),
+    "bazel_test_suite_target_compatible_with": (
+        "Remove target_compatible_with from the test_suite() and set it on its leaf\n"
+        "tests instead (host_*_test macros already default to HOST_OS_CONSTRAINTS)."
+    ),
 }
 DEFAULT_REMEDIATION = (
     "Fix the reported Bazel lint finding in the file (the same rule fails CQ\n"

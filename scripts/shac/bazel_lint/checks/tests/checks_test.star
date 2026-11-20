@@ -13,6 +13,7 @@ load("./package_default_visibility_test.star", "run_package_default_visibility_t
 load("./repository_paths_test.star", "run_repository_paths_tests")
 load("./root_package_labels_test.star", "run_root_package_labels_tests")
 load("./target_visibility_test.star", "run_target_visibility_tests")
+load("./test_suite_target_compatible_with_test.star", "run_test_suite_target_compatible_with_tests")
 load("./vendor_paths_test.star", "run_vendor_paths_tests")
 load("./visibility_for_public_by_default_types_test.star", "run_visibility_for_public_by_default_types_tests")
 
@@ -29,6 +30,7 @@ def test_bazel_lint_checks():
     run_repository_paths_tests()
     run_root_package_labels_tests()
     run_target_visibility_tests()
+    run_test_suite_target_compatible_with_tests()
     run_vendor_paths_tests()
     run_visibility_for_public_by_default_types_tests()
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
