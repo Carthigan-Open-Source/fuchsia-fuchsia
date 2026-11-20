@@ -78,12 +78,13 @@ impl InputDeviceRegistry {
         Ok(())
     }
 
-    /// Registers an input device client by delegating to [`DirectInputManager::add_device`].
+    /// Registers an input device client by delegating to
+    /// [`DirectInputManager::add_device_client_end`].
     pub async fn register_device(
         &self,
         device_client_end: ClientEnd<fir::InputDeviceMarker>,
     ) -> Result<u32, Errno> {
-        self.direct_input.add_device(device_client_end.into_proxy(), None).await
+        self.direct_input.add_device_client_end(device_client_end, None).await
     }
 
     /// Removes and unregisters an injected device.

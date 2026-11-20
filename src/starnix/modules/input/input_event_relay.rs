@@ -99,7 +99,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-const INPUT_RELAY_ROLE_NAME: &str = "fuchsia.starnix.kthread.input_relay";
+pub(crate) const INPUT_RELAY_ROLE_NAME: &str = "fuchsia.starnix.kthread.input_relay";
 
 #[derive(Clone, Copy)]
 pub enum EventProxyMode {
