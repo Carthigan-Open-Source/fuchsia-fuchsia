@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.247"
+version = "2.1.248"
 dependencies = [
  "psl-types",
  "rspec",
