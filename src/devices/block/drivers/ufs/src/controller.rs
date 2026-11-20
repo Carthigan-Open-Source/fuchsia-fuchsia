@@ -17,7 +17,7 @@ use crate::constants::{
     LINK_STARTUP_RETRY_DELAY, PA_PWRMODE, UIC_DATA_LINK_LAYER_PA_INIT_ERROR,
     UIC_PHY_ADAPTER_LAYER_LINE_RESET,
 };
-use crate::power::PowerHeld;
+use crate::power::{PowerGuard, PowerHooks};
 use crate::registers::{
     AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
     HostUicErrorCodeDataLinkLayerReg, HostUicErrorCodeDmeReg, HostUicErrorCodeNetworkLayerReg,
@@ -408,25 +408,6 @@ impl<M: Mmio> UfsController<M> {
         &self.interrupt_gate
     }
 
-    /// Masks interrupts if reachable, waits until all in-flight interrupt passes exit, and
-    /// returns the observed register access state.
-    pub fn pause_interrupts_for_power_off(&self, _held: &mut PowerHeld) -> RegisterAccess {
-        let access = {
-            let mut state = self.state.lock();
-            if state.access.is_reachable() {
-                state.disable_interrupts();
-            }
-            state.access
-        };
-        self.interrupt_gate.pause();
-        access
-    }
-
-    /// Returns the controller's current register access state while the power state is held.
-    pub fn access(&self, _held: &PowerHeld) -> RegisterAccess {
-        self.state.lock().access
-    }
-
     /// Records static controller version and capability nodes and lazy error counters under
     /// `ufs_node`.
     pub fn record_inspect(self: &Arc<Self>, ufs_node: &InspectNode)
@@ -538,90 +519,10 @@ impl<M: Mmio> UfsController<M> {
         f(&mut self.state.lock().mmio)
     }
 
-    /// Runs `f` on the register block and marks the host controller powered off under one lock.
-    ///
-    /// Transitions to [`RegisterAccess::Off`] if `HCE == 0`, or [`RegisterAccess::OffUnconfirmed`]
-    /// until [`Self::disable_host_controller`] confirms it has stopped.
-    pub fn power_off_after(&self, _held: &mut PowerHeld, f: impl FnOnce(&mut M)) {
-        let mut state = self.state.lock();
-        debug_assert!(
-            state.access.is_reachable(),
-            "power_off_after called while register access is {:?}",
-            state.access
-        );
-        f(&mut state.mmio);
-        state.access = if HostControllerEnableReg::read(&state.mmio).host_controller_enable() {
-            RegisterAccess::OffUnconfirmed
-        } else {
-            RegisterAccess::Off
-        };
-    }
-
-    /// Marks the host controller unreachable and unquiesced without touching MMIO.
-    ///
-    /// Used during teardown when waking the PHY fails: `quiesce` will quarantine live DMA buffers
-    /// instead of reading or writing unclocked controller registers.
-    pub fn mark_unreachable_unquiesced(&self, _held: &mut PowerHeld) {
-        self.state.lock().access = RegisterAccess::OffUnconfirmed;
-    }
-
-    /// Masks controller interrupts, pauses the interrupt thread, and blocks register access until
-    /// [`Self::allow_register_access`], for while the PHY is in `HibernateSleep`.
-    pub fn block_register_access(&self, _held: &mut PowerHeld) {
-        {
-            let mut state = self.state.lock();
-            if state.access.is_reachable() {
-                state.disable_interrupts();
-            }
-        }
-        self.interrupt_gate.pause();
-        let mut state = self.state.lock();
-        // Callers hold `PowerGuard`, and the PHY sends DME requests only while its `Init` or
-        // `PrePowerModeChange` call is in progress, so no UIC command is in flight.
-        debug_assert!(!state.uic_busy, "register access blocked during a UIC command");
-        if state.access.is_reachable() {
-            state.access = RegisterAccess::Blocked;
-        }
-    }
-
-    /// Allows register access again once the PHY is `Active`, restores `IE` if
-    /// [`Self::block_register_access`] masked it, and resumes the interrupt thread.
-    pub fn allow_register_access(&self, _held: &mut PowerHeld) {
-        let reachable = {
-            let mut state = self.state.lock();
-            if state.access == RegisterAccess::Blocked {
-                state.access = RegisterAccess::Reachable;
-                state.enable_interrupts();
-            }
-            state.access.is_reachable()
-        };
-        if reachable {
-            self.interrupt_gate.resume();
-        }
-    }
-
-    /// Clears the `HibernateSleep` register-access block without unmasking interrupts.
-    ///
-    /// Used before stopping or resetting the controller (`reset_hardware`, `prepare_phy_for_stop`),
-    /// where `IE` must stay masked so status bits latched in sleep do not fire on the interrupt
-    /// thread before `HCE` is cleared.
-    pub fn allow_register_access_for_reset(&self, _held: &mut PowerHeld) {
-        let mut state = self.state.lock();
-        if state.access == RegisterAccess::Blocked {
-            state.access = RegisterAccess::Reachable;
-        }
-    }
-
     /// Disables all controller interrupts.
     #[cfg(test)]
     pub fn disable_interrupts(&self) {
         self.state.lock().disable_interrupts();
-    }
-
-    /// Enables standard controller interrupts and resumes the interrupt thread.
-    pub fn enable_interrupts(&self, _held: &mut PowerHeld) {
-        self.state.lock().enable_interrupts();
-        self.interrupt_gate.resume();
     }
 
     /// Reads and clears the active interrupt status bits it handles, logging error sources and
@@ -926,7 +827,7 @@ impl<M: Mmio> UfsController<M> {
     /// Resets and enables the host controller (`HCE`).
     ///
     /// Clears any powered-off or auto-hibernate state, masks interrupts, pulses `HCE` low first if
-    /// the controller is already enabled, and waits for `HCE` to assert. Takes no [`PowerHeld`]
+    /// the controller is already enabled, and waits for `HCE` to assert. Not on [`PowerGuard`]
     /// because bring-up calls it before `PowerControl` exists.
     ///
     /// # Errors
@@ -954,7 +855,7 @@ impl<M: Mmio> UfsController<M> {
 
     /// Masks interrupts, disables the host controller (`HCE = 0`), and waits for it to stop.
     ///
-    /// Once this returns `Ok`, the controller performs no more DMA. Takes no [`PowerHeld`]: callers
+    /// Once this returns `Ok`, the controller performs no more DMA. Not on [`PowerGuard`]: callers
     /// run under `PowerControl`, except the two bring-up failure paths that run before
     /// `PowerControl` exists.
     ///
@@ -1300,6 +1201,111 @@ impl<M: Mmio> Drop for UicBusyGuard<'_, M> {
     }
 }
 
+impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
+    /// Masks interrupts if reachable, waits until all in-flight interrupt passes exit, and
+    /// returns the observed register access state.
+    pub fn pause_interrupts_for_power_off(&mut self) -> RegisterAccess {
+        let controller = self.controller();
+        let access = {
+            let mut state = controller.state.lock();
+            if state.access.is_reachable() {
+                state.disable_interrupts();
+            }
+            state.access
+        };
+        controller.interrupt_gate.pause();
+        access
+    }
+
+    /// Returns the controller's current register access state while the power state is held.
+    pub fn register_access(&self) -> RegisterAccess {
+        self.controller().state.lock().access
+    }
+
+    /// Runs `f` on the register block and marks the host controller powered off under one lock.
+    ///
+    /// Transitions to [`RegisterAccess::Off`] if `HCE == 0`, or [`RegisterAccess::OffUnconfirmed`]
+    /// until [`UfsController::disable_host_controller`] confirms it has stopped.
+    pub fn power_off_after(&mut self, f: impl FnOnce(&mut M)) {
+        let mut state = self.controller().state.lock();
+        debug_assert!(
+            state.access.is_reachable(),
+            "power_off_after called while register access is {:?}",
+            state.access
+        );
+        f(&mut state.mmio);
+        state.access = if HostControllerEnableReg::read(&state.mmio).host_controller_enable() {
+            RegisterAccess::OffUnconfirmed
+        } else {
+            RegisterAccess::Off
+        };
+    }
+
+    /// Marks the host controller unreachable and unquiesced without touching MMIO.
+    ///
+    /// Used during teardown when waking the PHY fails: `quiesce` will quarantine live DMA buffers
+    /// instead of reading or writing unclocked controller registers.
+    pub fn mark_unreachable_unquiesced(&mut self) {
+        self.controller().state.lock().access = RegisterAccess::OffUnconfirmed;
+    }
+
+    /// Masks controller interrupts, pauses the interrupt thread, and blocks register access until
+    /// [`Self::allow_register_access`], for while the PHY is in `HibernateSleep`.
+    pub fn block_register_access(&mut self) {
+        let controller = self.controller();
+        {
+            let mut state = controller.state.lock();
+            if state.access.is_reachable() {
+                state.disable_interrupts();
+            }
+        }
+        controller.interrupt_gate.pause();
+        let mut state = controller.state.lock();
+        // Callers hold `PowerGuard`, and the PHY sends DME requests only while its `Init` or
+        // `PrePowerModeChange` call is in progress, so no UIC command is in flight.
+        debug_assert!(!state.uic_busy, "register access blocked during a UIC command");
+        if state.access.is_reachable() {
+            state.access = RegisterAccess::Blocked;
+        }
+    }
+
+    /// Allows register access again once the PHY is `Active`, restores `IE` if
+    /// [`Self::block_register_access`] masked it, and resumes the interrupt thread.
+    pub fn allow_register_access(&mut self) {
+        let controller = self.controller();
+        let reachable = {
+            let mut state = controller.state.lock();
+            if state.access == RegisterAccess::Blocked {
+                state.access = RegisterAccess::Reachable;
+                state.enable_interrupts();
+            }
+            state.access.is_reachable()
+        };
+        if reachable {
+            controller.interrupt_gate.resume();
+        }
+    }
+
+    /// Clears the `HibernateSleep` register-access block without unmasking interrupts.
+    ///
+    /// Used before stopping or resetting the controller (`reset_hardware`, `prepare_phy_for_stop`),
+    /// where `IE` must stay masked so status bits latched in sleep do not fire on the interrupt
+    /// thread before `HCE` is cleared.
+    pub fn allow_register_access_for_reset(&mut self) {
+        let mut state = self.controller().state.lock();
+        if state.access == RegisterAccess::Blocked {
+            state.access = RegisterAccess::Reachable;
+        }
+    }
+
+    /// Enables standard controller interrupts and resumes the interrupt thread.
+    pub fn enable_interrupts(&mut self) {
+        let controller = self.controller();
+        controller.state.lock().enable_interrupts();
+        controller.interrupt_gate.resume();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,7 +1421,7 @@ mod tests {
         regs.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
         assert!(controller.capabilities().auto_hibernation_support());
 
-        controller.enable_interrupts(p.held_mut());
+        p.enable_interrupts();
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
         assert!(!ie.uic_hibernate_enter_status_enable());
         assert!(!ie.uic_hibernate_exit_status_enable());
@@ -1472,7 +1478,7 @@ mod tests {
         regs.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
         assert!(controller.capabilities().auto_hibernation_support());
 
-        controller.enable_interrupts(p.held_mut());
+        p.enable_interrupts();
         controller.configure_auto_hibernate(2000);
         let expected_ahit = controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0);
         assert_ne!(expected_ahit, 0);
@@ -1537,7 +1543,7 @@ mod tests {
         let mut p = power.lock().await;
         let mut regs = uic_hardware(&vmo, 0);
         regs.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
-        controller.enable_interrupts(p.held_mut());
+        p.enable_interrupts();
         controller.configure_auto_hibernate(2000);
         let inspector = Inspector::default();
         controller.record_inspect(inspector.root());

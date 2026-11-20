@@ -783,7 +783,7 @@ mod tests {
         // 2. PowerDown: client queries and WriteBuffer wait on client IO admission while the
         //    controller is powered off rather than failing immediately.
         guard.set_state(PowerState::PowerDown, false);
-        assert_eq!(processor.stop_for_power_down(guard.held_mut()).await, Ok(()));
+        assert_eq!(guard.stop_for_power_down().await, Ok(()));
         assert_eq!(guard.register_access(), RegisterAccess::Off);
 
         let boot_attr =
@@ -801,7 +801,7 @@ mod tests {
         assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
 
         assert_eq!(processor.controller().reset_and_enable().await, Ok(()));
-        assert_eq!(processor.reinit_after_power_down(guard.held_mut()), Ok(()));
+        assert_eq!(guard.reinit_after_power_down(), Ok(()));
         guard.set_state(PowerState::Active, false);
         pd_fut.await;
 

@@ -48,17 +48,12 @@ use crate::constants::{
     HIBERNATE_TIMEOUT, HIGHEST_ACTIVE_ICC_LEVEL, POWER_STEP_STALL_REPEAT, POWER_STEP_STALL_WARN,
     UFS_DEVICE_WLUN,
 };
-use crate::controller::RegisterAccess;
+use crate::controller::UfsController;
 use crate::device_manager::{DeviceManager, UfsPowerMode};
 use crate::inspect::{LinkState, record_elapsed_us};
 use crate::query::{Attribute, Flag};
 use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
 use crate::transfer_request_processor::TransferRequestProcessor;
-
-/// Guarantees the caller holds a [`PowerGuard`] with exclusive power-transition ownership. Created
-/// only inside `power` by [`PowerControl::lock`]. Dropping it is a no-op. The private field
-/// prevents construction outside this module.
-pub struct PowerHeld(());
 
 /// Mutually exclusive device, link, and PHY power state managed by [`PowerControl`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +279,6 @@ impl<M: Mmio, H: PowerHooks> PowerControl<M, H> {
             inner: self.inner.lock().await,
             processor: &self.processor,
             phy: self.phy.as_ref(),
-            held: PowerHeld(()),
         }
     }
 }
@@ -297,7 +291,6 @@ pub struct PowerGuard<'a, M: Mmio, H: PowerHooks> {
     inner: AsyncMutexGuard<'a, PowerInner<H>>,
     pub processor: &'a TransferRequestProcessor<M>,
     phy: Option<&'a fufs_phy::UfsPhyProxy>,
-    held: PowerHeld,
 }
 
 impl<M: Mmio, H: PowerHooks> Deref for PowerGuard<'_, M, H> {
@@ -338,12 +331,7 @@ impl<'a, M: Mmio, H: PowerHooks> DerefMut for IoGuard<'_, 'a, M, H> {
 
 impl<M: Mmio, H: PowerHooks> Drop for IoGuard<'_, '_, M, H> {
     fn drop(&mut self) {
-        let mut reqs = self.guard.processor.requests();
-        let cur = reqs.power();
-        let settled = DevicePowerState::settled(cur.mode, cur.needs_reset);
-        if settled != cur {
-            reqs.set_power(&mut self.guard.held, settled);
-        }
+        self.guard.update_power(|cur| DevicePowerState::settled(cur.mode, cur.needs_reset));
     }
 }
 
@@ -370,8 +358,12 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         &mut self.inner.hooks
     }
 
-    pub fn held_mut(&mut self) -> &mut PowerHeld {
-        &mut self.held
+    pub fn processor(&self) -> &'a TransferRequestProcessor<M> {
+        self.processor
+    }
+
+    pub fn controller(&self) -> &'a UfsController<M> {
+        self.processor.controller()
     }
 
     async fn drop_bus_bandwidth(&mut self) -> Result<(), UfsError> {
@@ -396,10 +388,6 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         self.processor.requests().power()
     }
 
-    pub fn register_access(&self) -> RegisterAccess {
-        self.processor.controller().access(&self.held)
-    }
-
     /// Records the settled [`DevicePowerState`] and updates power-state Inspect properties.
     pub fn set_state(&mut self, mode: PowerState, needs_reset: bool) {
         self.record_state(DevicePowerState::settled(mode, needs_reset));
@@ -407,7 +395,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
 
     fn record_state(&mut self, state: DevicePowerState) {
         self.inner.manager.sync_power_inspect(state.mode);
-        let prev = self.processor.requests().set_power(&mut self.held, state).mode;
+        let prev = self.update_power(|_| state).mode;
         debug_assert!(
             is_valid_transition(prev, state.mode),
             "invalid power state transition: {prev:?} -> {:?}",
@@ -418,11 +406,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// Pauses client IO admission and returns an [`IoGuard`] that restores settled admission on
     /// drop.
     fn pause_client_io(&mut self) -> IoGuard<'_, 'a, M, H> {
-        {
-            let mut reqs = self.processor.requests();
-            let cur = reqs.power();
-            reqs.set_power(&mut self.held, DevicePowerState { io_paused: true, ..cur });
-        }
+        self.update_power(|cur| DevicePowerState { io_paused: true, ..cur });
         IoGuard { guard: self }
     }
 
@@ -445,7 +429,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// 4. Disable hardware auto-hibernate, and wait for UIC command readiness so any in-flight
     ///    auto-hibernate transition settles.
     async fn prepare_low_power_entry(&mut self) -> Result<(), UfsError> {
-        if self.processor.is_admin_slot_timed_out(&self.held) {
+        if self.is_admin_slot_timed_out() {
             warn!("Cannot suspend while the admin command slot is quarantined");
             return Err(UfsError::Timeout);
         }
@@ -493,7 +477,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         self.prepare_low_power_entry().await?;
         self.send_start_stop_unit(StartStopPowerCondition::Sleep).await?;
         self.processor.controller().hibernate_enter(HIBERNATE_TIMEOUT).await?;
-        self.processor.controller().block_register_access(&mut self.held);
+        self.block_register_access();
         self.set_phy_power_state(
             fufs_phy::PowerState::HibernateSleep,
             PowerStep::PhyHibernateSleep,
@@ -516,7 +500,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         self.prepare_low_power_entry().await?;
         self.send_start_stop_unit(StartStopPowerCondition::PowerDown).await?;
         self.processor.controller().hibernate_enter(HIBERNATE_TIMEOUT).await?;
-        self.processor.stop_for_power_down(&mut self.held).await?;
+        self.stop_for_power_down().await?;
         // Drop the bus vote even if the PHY call fails, so a failed suspend does not keep it.
         let phy_res = self
             .set_phy_power_state(fufs_phy::PowerState::PowerDown, PowerStep::PhyPowerDown)
@@ -621,7 +605,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         if !self.register_access().is_reachable() {
             return;
         }
-        if let Err(e) = self.processor.stop_for_power_down(&mut self.held).await {
+        if let Err(e) = self.stop_for_power_down().await {
             warn!(err:% = e; "Failed to stop host controller after failed suspend");
         }
     }
@@ -701,7 +685,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     async fn exit_sleep(&mut self) -> Result<(), UfsError> {
         self.restore_bus_bandwidth().await?;
         self.set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive).await?;
-        self.processor.controller().allow_register_access(&mut self.held);
+        self.allow_register_access();
         self.processor.controller().hibernate_exit(HIBERNATE_TIMEOUT).await?;
         self.send_start_stop_unit(StartStopPowerCondition::Active).await
     }
@@ -719,16 +703,16 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     async fn reset_hardware(&mut self) -> Result<(), UfsError> {
         self.restore_bus_bandwidth().await?;
         self.set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive).await?;
-        self.processor.controller().allow_register_access_for_reset(&mut self.held);
+        self.allow_register_access_for_reset();
         if !self.register_access().is_off() {
-            self.processor.stop_for_power_down(&mut self.held).await?;
+            self.stop_for_power_down().await?;
         }
         self.inner.manager.flags.clear_volatile_for_power_down();
         let bring_up = async {
             self.processor.controller().reset_and_enable().await?;
             self.init_phy().await?;
             self.processor.controller().link_startup().await?;
-            self.processor.reinit_after_power_down(&mut self.held)?;
+            self.reinit_after_power_down()?;
             self.processor.send_nop_out().await?;
             self.inner.manager.device_init(self.processor).await?;
             // UFS 4.0 section 7.1.5 and Table 7.2 move the device to `UFS-Sleep` after a reset
@@ -743,7 +727,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         if bring_up.is_err() {
             // Leave the host controller disabled (`HCE = 0`, `Off` / `OffUnconfirmed`) so it does
             // not sit enabled with an unconfigured link or device.
-            let _ = self.processor.stop_for_power_down(&mut self.held).await;
+            let _ = self.stop_for_power_down().await;
         }
         bring_up
     }
@@ -1583,7 +1567,7 @@ mod tests {
             assert!(!p.power().io_paused);
             assert_eq!(crate::testing::slot_state(&processor, ADMIN_SLOT), SlotState::Free);
 
-            let _ = processor.quiesce(p.held_mut()).await;
+            let _ = p.quiesce().await;
             scope.cancel().await;
             hardware.join().unwrap();
         }
@@ -1627,7 +1611,7 @@ mod tests {
             }
         });
 
-        let _ = processor.quiesce(p.held_mut()).await;
+        let _ = p.quiesce().await;
     }
 
     #[fuchsia::test]
@@ -1655,7 +1639,7 @@ mod tests {
         mgr.drain_inflight_timeout = zx::MonotonicDuration::from_millis(5);
         let power = PowerControl::new(mgr, Arc::clone(&processor), None, TestPowerHooks::default());
         let mut p = power.lock().await;
-        assert!(processor.is_admin_slot_timed_out(p.held_mut()));
+        assert!(p.is_admin_slot_timed_out());
 
         // START STOP UNIT needs the admin slot, so suspend fails before clearing AHIT and marks
         // the hardware for a reset.
@@ -1679,7 +1663,7 @@ mod tests {
         assert_eq!(p.power().mode, PowerState::Active);
         assert!(!p.power().io_paused);
         assert_eq!(crate::testing::slot_state(&processor, ADMIN_SLOT), SlotState::Free);
-        assert!(!processor.is_admin_slot_timed_out(p.held_mut()));
+        assert!(!p.is_admin_slot_timed_out());
     }
 
     #[fuchsia::test]

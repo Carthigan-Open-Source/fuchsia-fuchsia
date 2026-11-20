@@ -64,7 +64,7 @@ pub fn create_test_processor() -> (zx::Vmo, Arc<TestProcessor>) {
 }
 
 /// Creates a [`PowerControl`] backed by `processor` with default test quirks and no PHY/hooks, so
-/// unit tests can acquire real [`crate::power::PowerHeld`] proofs via [`PowerControl::lock`].
+/// unit tests can acquire real [`crate::power::PowerGuard`] handles via [`PowerControl::lock`].
 pub fn test_power(processor: &Arc<TestProcessor>) -> PowerControl<FakeMmio, ()> {
     PowerControl::new(DeviceManager::new(HostQuirks::default()), Arc::clone(processor), None, ())
 }

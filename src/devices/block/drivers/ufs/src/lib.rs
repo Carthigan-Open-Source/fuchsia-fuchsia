@@ -48,8 +48,8 @@
 //! off them in its own way:
 //!
 //! - `RegisterAccess` (`Reachable`, `Blocked`, `Off`, `OffUnconfirmed`) lives under the
-//!   controller lock. The register accessors assert `Reachable` in debug builds. The functions
-//!   that block or restore access for a power transition take a `PowerHeld` proof.
+//!   controller lock. The register accessors assert `Reachable` in debug builds. The operations
+//!   that block or restore access for a power transition live on `PowerGuard`.
 //! - Client requests: a transition pauses client IO and drains in-flight transfers before it
 //!   touches the hardware (`IoGuard`). A request that arrives meanwhile waits. It is never
 //!   failed because of a power transition: a failed write makes the filesystem read-only.
@@ -68,9 +68,8 @@
 //! # Guards and Proofs
 //!
 //! - `PowerControl::lock()` returns a `PowerGuard`: the right to run a power transition or to
-//!   rely on the power state. One holder at a time. It carries a `PowerHeld`: functions that
-//!   block, restore, or power off register access, or that change the recorded power state,
-//!   take it as a parameter.
+//!   rely on the power state. One holder at a time. Operations that block, restore, or power off
+//!   register access, plus power-state updates, live on `PowerGuard`.
 //! - `PowerGuard::pause_client_io()` returns an `IoGuard`: client IO is paused while it lives,
 //!   and dropping it sets admission to what the recorded state calls for. Operations that require
 //!   client IO to be paused live on it.
@@ -977,15 +976,14 @@ impl UfsDriver {
             let _ = power.restore_bus_bandwidth().await;
             let wake_res =
                 power.set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive).await;
-            let processor = power.processor;
             match wake_res {
-                Ok(()) => processor.controller().allow_register_access_for_reset(power.held_mut()),
+                Ok(()) => power.allow_register_access_for_reset(),
                 Err(err) => {
                     error!(
                         err:%;
                         "Failed to wake PHY before controller teardown; quarantining DMA memory"
                     );
-                    processor.controller().mark_unreachable_unquiesced(power.held_mut());
+                    power.mark_unreachable_unquiesced();
                 }
             }
         }
@@ -1068,7 +1066,7 @@ impl UfsDriver {
         let mut interrupt_workers = InterruptWorkers::default();
         let result = async {
             check_step("Transfer request processor init", processor.init())?;
-            controller.enable_interrupts(guard.held_mut());
+            guard.enable_interrupts();
             interrupt_workers = spawn_interrupt_thread(interrupt, Arc::clone(&processor))?;
             let processor_for_timeout = Arc::clone(&processor);
             scope.spawn(async move { processor_for_timeout.run_io_timeout_task().await });
@@ -1090,7 +1088,7 @@ impl UfsDriver {
                 interrupt_workers.stop().await;
                 // Stop DMA before cancelling background tasks and releasing the processor's
                 // buffers.
-                let _ = processor.quiesce(guard.held_mut()).await;
+                let _ = guard.quiesce().await;
                 drop(guard);
                 scope.cancel().await;
                 return Err(err);
@@ -1304,7 +1302,7 @@ impl Driver for UfsDriver {
             warn!(err:?; "Timed out draining in-flight UFS requests before quiesce");
         }
         Self::prepare_phy_for_stop(&mut power).await;
-        if let Err(e) = self.processor.quiesce(power.held_mut()).await {
+        if let Err(e) = power.quiesce().await {
             error!(err:? = e; "Failed to quiesce UFS controller");
         }
         // Join any session whose active slot was wedged until `quiesce()` failed it.
@@ -1714,7 +1712,7 @@ mod tests {
         let mut guard = power.lock().await;
 
         // Simulate HibernateSleep blocking MMIO while a completion interrupt arrives concurrently.
-        processor.controller().block_register_access(guard.held_mut());
+        guard.block_register_access();
         phy_powered.store(false, Ordering::Release);
 
         utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
@@ -1737,7 +1735,7 @@ mod tests {
         // Waking from HibernateSleep must unpark the worker and deliver the pending completion
         // without needing a second interrupt trigger.
         phy_powered.store(true, Ordering::Release);
-        processor.controller().allow_register_access(guard.held_mut());
+        guard.allow_register_access();
         assert_eq!(rx.await.unwrap().io_status(), Ok(()));
         assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
         workers.stop().await;
@@ -1788,7 +1786,7 @@ mod tests {
 
         let power = crate::testing::test_power(&processor);
         let mut guard = power.lock().await;
-        assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+        assert_eq!(guard.quiesce().await, Ok(()));
         workers.stop().await;
     }
 
@@ -1849,7 +1847,7 @@ mod tests {
         // The power worker has shut down, so no later transition can run.
         assert_eq!(worker.resume().await, Err(zx::Status::IO));
         let mut guard = guard;
-        assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+        assert_eq!(guard.quiesce().await, Ok(()));
         drop(guard);
         scope.cancel().await;
     }
@@ -1882,7 +1880,7 @@ mod tests {
 
         let power = crate::testing::test_power(&processor);
         let mut guard = power.lock().await;
-        assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+        assert_eq!(guard.quiesce().await, Ok(()));
         assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
         assert!(!slot_pinned(&processor, 0));
         assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));
@@ -1930,14 +1928,14 @@ mod tests {
             (),
         );
         let mut guard = power.lock().await;
-        processor.controller().block_register_access(guard.held_mut());
+        guard.block_register_access();
         assert_eq!(
             ufshci_proxy.dme_get(0x1571, 0).await.unwrap(),
             Err(zx::Status::BAD_STATE.into_raw())
         );
-        processor.controller().allow_register_access(guard.held_mut());
+        guard.allow_register_access();
 
-        processor.controller().power_off_after(guard.held_mut(), |_| {});
+        guard.power_off_after(|_| {});
         assert_eq!(
             ufshci_proxy.dme_get(0x1571, 0).await.unwrap(),
             Err(zx::Status::BAD_STATE.into_raw())
@@ -1978,7 +1976,7 @@ mod tests {
             "DME_GET did not claim uic_busy before completion"
         );
 
-        controller.mark_unreachable_unquiesced(guard.held_mut());
+        guard.mark_unreachable_unquiesced();
         phy_powered.store(false, Ordering::Release);
         assert_eq!(dme_fut.await.unwrap(), Err(zx::Status::BAD_STATE.into_raw()));
         assert_eq!(controller.with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
@@ -2120,7 +2118,7 @@ mod tests {
             );
             let mut guard = power.lock().await;
             // Suspend blocks register access before the PHY powers down, as `enter_sleep` does.
-            processor.controller().block_register_access(guard.held_mut());
+            guard.block_register_access();
             phy_powered.store(false, Ordering::Release);
             guard.set_state(PowerState::SystemSleep, false);
             UfsDriver::prepare_phy_for_stop(&mut guard).await;
@@ -2128,7 +2126,7 @@ mod tests {
             // `prepare_phy_for_stop` must keep interrupts masked so status bits latched across
             // sleep cannot fire on the interrupt thread before `quiesce` disables `HCE`.
             assert_eq!(InterruptEnableReg::read(&utp.regs).0, 0);
-            assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+            assert_eq!(guard.quiesce().await, Ok(()));
             assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
             assert!(!HostControllerEnableReg::read(&utp.regs).host_controller_enable());
             assert_eq!(processor.quarantined_pmt_count(), 0);
@@ -2186,11 +2184,11 @@ mod tests {
                 (),
             );
             let mut guard = power.lock().await;
-            processor.controller().block_register_access(guard.held_mut());
+            guard.block_register_access();
             phy_powered.store(false, Ordering::Release);
             guard.set_state(PowerState::SystemSleep, false);
             UfsDriver::prepare_phy_for_stop(&mut guard).await;
-            assert_eq!(processor.quiesce(guard.held_mut()).await, Err(UfsError::Timeout));
+            assert_eq!(guard.quiesce().await, Err(UfsError::Timeout));
             assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
             assert!(!slot_pinned(&processor, 0));
             assert_eq!(processor.quarantined_pmt_count(), 1);
@@ -2216,12 +2214,10 @@ mod tests {
                 (),
             );
             let mut guard = power.lock().await;
-            processor.controller().power_off_after(guard.held_mut(), |m| {
-                HostControllerEnableReg::from_raw(0).write(m)
-            });
+            guard.power_off_after(|m| HostControllerEnableReg::from_raw(0).write(m));
             guard.set_state(PowerState::PowerDown, false);
             UfsDriver::prepare_phy_for_stop(&mut guard).await;
-            assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+            assert_eq!(guard.quiesce().await, Ok(()));
             drop(guard);
             drop(power);
             phy_task.await;
@@ -2253,12 +2249,10 @@ mod tests {
                 (),
             );
             let mut guard = power.lock().await;
-            processor.controller().power_off_after(guard.held_mut(), |m| {
-                HostControllerEnableReg::from_raw(0).write(m)
-            });
+            guard.power_off_after(|m| HostControllerEnableReg::from_raw(0).write(m));
             guard.set_state(PowerState::SystemSleep, false);
             UfsDriver::prepare_phy_for_stop(&mut guard).await;
-            assert_eq!(processor.quiesce(guard.held_mut()).await, Ok(()));
+            assert_eq!(guard.quiesce().await, Ok(()));
             assert!(!slot_pinned(&processor, 0));
             assert_eq!(processor.quarantined_pmt_count(), 0);
             assert_eq!(rx.await.unwrap().io_status(), Err(zx::Status::IO));

@@ -10,8 +10,8 @@
 //! owns the one [`RequestList`] behind its `request_list` mutex (lock 3 in the order at the top
 //! of `lib.rs`). It makes every slot, mask, and deadline change, and it programs the list
 //! registers and the doorbell through [`UfsController`](crate::controller::UfsController).
-//! [`PowerGuard`](crate::power::PowerGuard) records the power state through
-//! [`Requests`](crate::transfer_request_processor::Requests), the locked view of this list.
+//! [`PowerGuard`](crate::power::PowerGuard) records the power state with
+//! [`PowerGuard::update_power`](crate::power::PowerGuard::update_power), under the same mutex.
 //!
 //! Contents:
 //!
@@ -37,7 +37,7 @@ use crate::constants::{
 };
 use crate::dma_buffer::ContiguousDmaBuffer;
 use crate::inspect::BlockIoOp;
-use crate::power::{DevicePowerState, PowerHeld};
+use crate::power::DevicePowerState;
 use crate::transfer_request_processor::{IoCompletion, ReadBack};
 use static_assertions::const_assert_eq;
 use std::mem::size_of;
@@ -277,7 +277,7 @@ impl RequestSlot {
 /// UTRL DMA buffer plus per-slot state.
 ///
 /// Dropping the list never unpins: pages the controller might still access are quarantined by
-/// the kernel. See [`crate::transfer_request_processor::TransferRequestProcessor::quiesce`].
+/// the kernel. See [`crate::power::PowerGuard::quiesce`].
 #[derive(Debug)]
 pub struct RequestList {
     /// UTP Transfer Request List (`UTRL`) DMA buffer of [`TransferRequestDescriptor`]s.
@@ -428,7 +428,7 @@ impl RequestList {
     }
 
     /// Records the driver's power state.
-    pub fn set_power(&mut self, _held: &mut PowerHeld, power: DevicePowerState) {
+    pub fn set_power(&mut self, power: DevicePowerState) {
         self.power = power;
     }
 

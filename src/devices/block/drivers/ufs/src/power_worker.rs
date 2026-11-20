@@ -368,7 +368,7 @@ mod tests {
         drop(rpmb_proxy);
         {
             let mut guard = power.lock().await;
-            let _ = processor.quiesce(guard.held_mut()).await;
+            let _ = guard.quiesce().await;
         }
         assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
         scope.cancel().await;
