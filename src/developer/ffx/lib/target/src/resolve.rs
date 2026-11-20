@@ -2369,9 +2369,10 @@ mod test {
     async fn test_get_connection_times_out_when_identify_host_stalls() {
         let env =
             ffx_config::test_env().runtime_config(CONFIG_TARGET_SSH_TIMEOUT, 10).build().unwrap();
-        let (_, res, calls) =
+        // The timeout also covers opening the RCS proxy, so on a slow or loaded host it may fire
+        // before the fake receives IdentifyHost. Only check what holds either way.
+        let (_, res, _) =
             connect_to_fake_rcs(&env.context, Some("id:SER123"), FakeIdentify::Stall).await;
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let err = res.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:?}");
         assert!(err.into_command_error().downcast_non_fatal().is_ok());
