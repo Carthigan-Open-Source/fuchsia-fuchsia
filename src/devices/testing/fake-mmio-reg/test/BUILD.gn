@@ -27,26 +27,24 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-cc_test_executable("fake-mmio-reg-test-bin") {
-  sources = [ "fake-mmio-reg-test.cc" ]
-  if (is_fuchsia) {
+if (is_fuchsia) {
+  cc_test_executable("fake-mmio-reg-test-bin") {
+    sources = [ "fake-mmio-reg-test.cc" ]
     configs -= [ "//build/config/fuchsia:fdio_config" ]
-  } else {
-    configs -= []
+    output_name = "fake-mmio-reg-test"
+    deps = [
+      "//sdk/lib/driver/mmio/cpp",
+      "//sdk/lib/driver/mmio/testing/cpp",
+      "//sdk/lib/fdio",
+      "//sdk/lib/fit",
+      "//src/devices/testing/fake-mmio-reg",
+      "//src/lib/ddk",
+      "//zircon/system/ulib/zx",
+      "//zircon/system/ulib/zxtest",
+    ]
+    testonly = true
+    emit_tool_path = false
   }
-  output_name = "fake-mmio-reg-test"
-  deps = [
-    "//sdk/lib/driver/mmio/cpp",
-    "//sdk/lib/driver/mmio/testing/cpp",
-    "//sdk/lib/fdio",
-    "//sdk/lib/fit",
-    "//src/devices/testing/fake-mmio-reg",
-    "//src/lib/ddk",
-    "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxtest",
-  ]
-  testonly = true
-  emit_tool_path = false
 }
 
 fuchsia_unittest_package("fake-mmio-reg-test") {

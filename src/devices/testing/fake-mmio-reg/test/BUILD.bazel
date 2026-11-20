@@ -16,11 +16,9 @@ test_suite(
 fx_cc_test_binary(
     name = "fake-mmio-reg-test-bin",
     srcs = ["fake-mmio-reg-test.cc"],
-    disable_build_flags = select({
-        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
-        "//conditions:default": [],
-    }),
+    disable_build_flags = ["//build/config/fuchsia:fdio_config"],
     gn_output_name = "fake-mmio-reg-test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/driver/mmio/testing/cpp",
