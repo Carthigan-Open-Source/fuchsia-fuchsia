@@ -134,7 +134,7 @@ platform_artifacts = rule(
             cfg = "exec",
         ),
         "_tool": attr.label(
-            default = "@gn_targets//toolchain_host_x64/build/assembly/tools/assembly_config:assembly_config",
+            default = "//build/assembly/tools/assembly_config",
             executable = True,
             cfg = "exec",
         ),

@@ -12,7 +12,7 @@ load("@fuchsia_rules_common//assembly:providers.bzl", "FuchsiaProductConfigInfo"
 load("@fuchsia_rules_common//packages:providers.bzl", "FuchsiaPackageInfo")
 
 def _product_configuration_impl(ctx):
-    assembly_config_binary = ctx.attr._assembly_config[DefaultInfo].files.to_list()[0]
+    assembly_config_binary = ctx.executable._assembly_config
 
     return product_configuration_common_impl(
         ctx,
@@ -24,8 +24,8 @@ _product_configuration = rule(
     doc = """Generates a product configuration file for Fuchsia platform testing (in-tree) only.""",
     implementation = _product_configuration_impl,
     provides = [FuchsiaProductConfigInfo],
-    # Use the common attributes for product assembly, but add the following in-tree-only attributes
-    # and the file for the assembly_config binary from the GN portion of the build.
+    # Use the common attributes for product assembly, plus the in-tree-only
+    # attributes and the Bazel-built `assembly_config` host tool.
     attrs = PRODUCT_CONFIGURATION_COMMON_ATTRS | {
         "bootfs_files_package": attr.label(
             doc = "A package of files to include in the bootfs of the zbi.",
@@ -37,7 +37,9 @@ _product_configuration = rule(
             default = False,
         ),
         "_assembly_config": attr.label(
-            default = "@gn_targets//toolchain_host_x64/build/assembly/tools/assembly_config:assembly_config",
+            default = "//build/assembly/tools/assembly_config",
+            executable = True,
+            cfg = "exec",
         ),
     },
 )

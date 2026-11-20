@@ -18,6 +18,7 @@ test_suite(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":shac_test",
+        "//build/assembly/tools/assembly_config:host_tests",
         "//build/assembly/tools/generate_assembly_scrutiny_configs:host_tests",
         "//build/assembly/tools/mos_tool:host_tests",
         "//build/bazel/scripts:fetch_cipd_prebuilt_test",

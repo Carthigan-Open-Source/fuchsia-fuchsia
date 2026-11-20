@@ -34,7 +34,6 @@ import("//zircon/kernel/phys/qemu.gni")
 _AIB_TOOLS_DEPS = [
   # The tools need to build the AIBs and platform_artifacts containers
   "//build/assembly/tools/assembly:bazel_input($host_toolchain)",
-  "//build/assembly/tools/assembly_config:bazel_input($host_toolchain)",
 
   # Tools included by the AIBs.
   "//src/storage/bin/fvm:bazel_input($host_toolchain)",
