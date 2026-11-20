@@ -525,7 +525,6 @@
                 "MountTest.ReuseGroupIDs",
                 "MountTest.SlaveMaster",
                 "MountTest.TmpfsDirectoryAllocCheck",
-                "MountTest.TmpfsEmptySizeAllocCheck",
                 "MountTest.TmpfsHardLinkAllocCheck",
                 "MountTest.TmpfsSizeAllocationMultiplePages",
                 "MountTest.TmpfsSizeMmap",
