@@ -17,6 +17,7 @@ import unittest
 from typing import Any, Mapping, Sequence
 from unittest import mock
 
+from build.resultstore import rsclient
 from build.scripts import python_subprocess, top_build_wrap
 from build.tui import build_tui_wrap
 
@@ -203,9 +204,7 @@ class TopBuildWrapTest(unittest.TestCase):
         )
         env = context.execution_env()
         self.assertEqual(env["FOO"], "bar")
-        self.assertEqual(
-            env[build_tui_wrap.ENV_FX_INTERNAL_BAZEL_BESPROXY], "1"
-        )
+        self.assertEqual(env[rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY], "1")
         self.assertIn(str(self.tmp_path), env["PYTHONPATH"])
         self.assertIn(str(pathlib.Path(sys.executable).parent), env["PATH"])
 

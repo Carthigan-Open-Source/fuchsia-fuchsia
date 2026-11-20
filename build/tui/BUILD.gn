@@ -54,6 +54,7 @@ if (is_host) {
       ":*",
       "//build/scripts:*",
     ]
+    deps = [ "//build/resultstore:rsclient" ]
     enable_mypy = false
   }
 }

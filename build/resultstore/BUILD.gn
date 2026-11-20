@@ -10,12 +10,22 @@ group("tests") {
   deps = [
     ":related_invocations_test($host_toolchain)",
     ":rs_profile_test($host_toolchain)",
+    ":rsclient_test($host_toolchain)",
     ":rsninja_test($host_toolchain)",
     ":rsproxy_wrap_test($host_toolchain)",
   ]
 }
 
 if (is_host) {
+  python_library("rsclient") {
+    sources = [ "rsclient.py" ]
+  }
+
+  python_build_time_tests("rsclient_test") {
+    tests = [ "rsclient_test.py" ]
+    deps = [ ":rsclient" ]
+  }
+
   python_library("rsninja") {
     sources = [ "rsninja.py" ]
     library_deps = [
@@ -55,6 +65,7 @@ if (is_host) {
     sources = [ "rsproxy_wrap.py" ]
     library_deps = [
       ":rs_profile",
+      ":rsclient",
       "//build/auth:auth_env",
     ]
   }

@@ -24,6 +24,7 @@ BT_FILE_DEPS=(
     # TODO(b/567721959): Migrate devshell build tests to Python to avoid manual file dependency tracking.
     "build/scripts/service_profile.py"
     "build/tui/build_tui_wrap.py"
+    "build/resultstore/rsclient.py"
     "build/resultstore/rsproxy_wrap.py"
     "build/rbe/reproxy_wrap.py"
     "build/rbe/textpb.py"

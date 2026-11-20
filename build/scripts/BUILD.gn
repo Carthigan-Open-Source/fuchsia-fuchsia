@@ -169,7 +169,10 @@ if (is_host) {
 
   python_build_time_tests("top_build_wrap_test") {
     tests = [ "top_build_wrap_test.py" ]
-    deps = [ ":top_build_wrap_lib" ]
+    deps = [
+      ":top_build_wrap_lib",
+      "//build/resultstore:rsclient",
+    ]
   }
 
   python_build_time_tests("ninjatrace2json_test") {

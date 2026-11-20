@@ -18,7 +18,7 @@ _SCRIPT_DIR = _SCRIPT_PATH.parent
 _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent
 
 from build.auth import auth_env
-from build.resultstore import rs_profile
+from build.resultstore import rs_profile, rsclient
 
 LOGS_SUBDIR: str = "rsproxy_logs"
 INFO_LOG_NAME: str = "rsproxy.INFO"
@@ -36,9 +36,6 @@ _ENV_USE_APPLICATION_DEFAULT_CREDENTIALS = (
 _ENV_USE_GCE_CREDENTIALS = "RS_use_gce_credentials"
 _ENV_EXPERIMENTAL_CREDENTIALS_HELPER = "RS_experimental_credentials_helper"
 
-_PREBUILT_RSCLIENT_DIR = Path("prebuilt") / "rsclient"
-_RSPROXY_WRAP_SH = Path("bin/rsproxy-wrap.sh")
-_RSPROXY_BIN = Path("bin/rsproxy")
 _GCERTAUTH_CFG = _SCRIPT_DIR / "fuchsia-resultstore-gcertauth.cfg"
 _DEFAULT_CFG = _SCRIPT_DIR / "fuchsia-resultstore.cfg"
 
@@ -65,11 +62,6 @@ def _get_host_tag() -> str:
     elif arch.startswith(("armv8", "aarch64")):
         arch = "arm64"
     return f"{platform}-{arch}"
-
-
-def _rsclient_bin_dir(fuchsia_dir: Path, host_tag: str | None = None) -> Path:
-    tag = host_tag or _get_host_tag()
-    return fuchsia_dir / _PREBUILT_RSCLIENT_DIR / tag
 
 
 def _is_resultstore_enabled(env: Mapping[str, str]) -> bool:
@@ -135,9 +127,9 @@ def generate_rsproxy_prefix(
 ) -> Iterable[str]:
     """Yields command tokens for the rsproxy wrapper prefix up to and including '--'."""
     tag = host_tag or _get_host_tag()
-    bin_dir = _rsclient_bin_dir(fuchsia_dir, tag)
-    proxy_wrap = bin_dir / _RSPROXY_WRAP_SH
-    rsproxy_bin = bin_dir / _RSPROXY_BIN
+    bin_dir = rsclient.bin_dir(fuchsia_dir, tag)
+    proxy_wrap = bin_dir / rsclient.RSPROXY_WRAP_SH
+    rsproxy_bin = bin_dir / rsclient.RSPROXY_BIN
 
     resolved_auth = _resolve_auth_type(
         auth_type=auth_type,
