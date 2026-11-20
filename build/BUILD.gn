@@ -382,6 +382,7 @@ group("non_hermetic_deps") {
   visibility += [
     "//sdk/lib/async-default:async-default.build_id",
     "//sdk/lib/fdio:fdio.build_id",
+    "//sdk/lib/svc:svc.build_id",
     "//third_party/boringssl:crypto-shared.build_id",
   ]
 
