@@ -20,6 +20,7 @@ rustc_binary_host_tool(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/bazel/rules/packages:__pkg__",
+        "//src/starnix/containers/debian:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
