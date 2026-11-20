@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2008,7 +2009,10 @@ class FsCasefoldTest : public ::testing::TestWithParam<std::string_view> {
                                                                std::string(fs_type), 0, data);
       if (mount.is_error()) {
         int err = mount.error_value();
-        if (err == EINVAL || err == ENODEV || err == EOPNOTSUPP) {
+        // Linux kernels prior to 6.10 (or built without CONFIG_UNICODE) reject the tmpfs
+        // "casefold" mount option with EINVAL; Starnix always supports it and must not skip.
+        bool tmpfs_on_starnix = (fs_type == "tmpfs") && test_helper::IsStarnix();
+        if (!tmpfs_on_starnix && (err == EINVAL || err == ENODEV || err == EOPNOTSUPP)) {
           GTEST_SKIP() << "Mount " << fs_type << " failed: " << strerror(err);
         }
         FAIL() << "Mount " << fs_type << " failed: " << strerror(err);
@@ -2473,7 +2477,94 @@ TEST_P(FsCasefoldTest, UnicodeLookupGivenNameExceedingNameMaxMatchesNormalizedNa
   // Looking up via the 300-byte NFD name succeeds in Linux casefold filesystems because
   // the given name normalizes to the 200-byte NFC name on disk.
   EXPECT_THAT(access(nfd_path.c_str(), F_OK), SyscallSucceeds());
-  EXPECT_THAT(open(nfd_path.c_str(), O_RDONLY), SyscallSucceeds());
+  fbl::unique_fd nfd_fd(open(nfd_path.c_str(), O_RDONLY));
+  EXPECT_THAT(nfd_fd.get(), SyscallSucceeds());
+  EXPECT_THAT(fbl::unique_fd(open(nfd_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666)).get(),
+              SyscallFailsWithErrno(EEXIST));
+}
+
+TEST_P(FsCasefoldTest, UnmatchedNameExceedingNameMaxFailsWithEnametoolong) {
+  std::string existing_path = foo_mixed();
+  fbl::unique_fd fd(open(existing_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  std::string unmatched_long_path = path(std::string(NAME_MAX + 1, 'a'));
+  EXPECT_THAT(access(unmatched_long_path.c_str(), F_OK), SyscallFailsWithErrno(ENAMETOOLONG));
+  EXPECT_THAT(fbl::unique_fd(open(unmatched_long_path.c_str(), O_WRONLY | O_CREAT, 0666)).get(),
+              SyscallFailsWithErrno(ENAMETOOLONG));
+  EXPECT_THAT(rename(existing_path.c_str(), unmatched_long_path.c_str()),
+              SyscallFailsWithErrno(ENAMETOOLONG));
+}
+
+TEST_P(FsCasefoldTest, SetCasefoldRequiresInodeOwnerOrCapFowner) {
+  if (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+      !test_helper::HasCapability(CAP_CHOWN) || !test_helper::HasCapability(CAP_FOWNER)) {
+    GTEST_SKIP() << "Need CAP_SETUID, CAP_SETGID, CAP_CHOWN, and CAP_FOWNER";
+  }
+
+  constexpr uid_t kOwnerUid = 65534;
+  constexpr gid_t kOwnerGid = 65534;
+  constexpr uid_t kCapFownerUid = 65533;
+  constexpr gid_t kCapFownerGid = 65533;
+  constexpr uint32_t kCasefoldFlag = FS_CASEFOLD_FL;
+
+  ASSERT_THAT(chmod(base_dir().c_str(), 0755), SyscallSucceeds());
+  fbl::unique_fd base_fd(open(base_dir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(base_fd.get(), SyscallSucceeds());
+
+  std::string root_dir = base_dir() + "/root_owned_dir";
+  std::string user_dir = base_dir() + "/user_owned_dir";
+  ASSERT_THAT(mkdir(root_dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(user_dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(chown(user_dir.c_str(), kOwnerUid, kOwnerGid), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(kOwnerGid, kOwnerGid, kOwnerGid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kOwnerUid, kOwnerUid, kOwnerUid), SyscallSucceeds());
+    test_helper::DropAllCapabilities();
+
+    fbl::unique_fd root_dir_fd(openat(base_fd.get(), "root_owned_dir", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(root_dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(root_dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    // Non-owner without CAP_FOWNER fails with EPERM even when leaving flags unchanged.
+    EXPECT_THAT(ioctl(root_dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallFailsWithErrno(EPERM));
+    uint32_t casefold_flags = flags | kCasefoldFlag;
+    EXPECT_THAT(ioctl(root_dir_fd.get(), FS_IOC_SETFLAGS, &casefold_flags),
+                SyscallFailsWithErrno(EPERM));
+
+    fbl::unique_fd user_dir_fd(openat(base_fd.get(), "user_owned_dir", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(user_dir_fd.get(), SyscallSucceeds());
+    flags = 0;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    flags |= kCasefoldFlag;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallSucceeds());
+    uint32_t updated_flags = 0;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_GETFLAGS, &updated_flags), SyscallSucceeds());
+    EXPECT_NE(updated_flags & kCasefoldFlag, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Non-root process with only CAP_FOWNER in its effective set can clear FS_CASEFOLD_FL on a
+  // directory owned by another UID.
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallSucceeds());
+    ASSERT_THAT(setresgid(kCapFownerGid, kCapFownerGid, kCapFownerGid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(kCapFownerUid, kCapFownerUid, kCapFownerUid), SyscallSucceeds());
+    test_helper::SetCapabilityEffective(CAP_FOWNER);
+
+    fbl::unique_fd user_dir_fd(openat(base_fd.get(), "user_owned_dir", O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(user_dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    flags &= ~kCasefoldFlag;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallSucceeds());
+    uint32_t updated_flags = 0;
+    ASSERT_THAT(ioctl(user_dir_fd.get(), FS_IOC_GETFLAGS, &updated_flags), SyscallSucceeds());
+    EXPECT_EQ(updated_flags & kCasefoldFlag, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_P(FsCasefoldTest, UnicodeCanonicalEquivalenceWithMultiByteExpansion) {

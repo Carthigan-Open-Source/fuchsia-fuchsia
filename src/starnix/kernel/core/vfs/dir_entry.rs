@@ -22,7 +22,7 @@ use starnix_sync::{
     DirEntryChildrenLevel, DirEntryChildrenRecursiveLevel, DynamicLockDepRwLock,
     FuseDirEntryChildrenLevel, LockDepGuard, LockDepWriteGuard, allow_subclass,
 };
-use starnix_uapi::auth::FsCred;
+use starnix_uapi::auth::{CAP_FOWNER, FsCred};
 use starnix_uapi::errors::{ENOENT, Errno};
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
@@ -258,12 +258,24 @@ impl DirEntry {
     ///
     /// # Errors
     ///
+    /// * [`EPERM`]: If the caller neither owns the inode nor has `CAP_FOWNER`.
     /// * [`ENOTDIR`]: If this entry is not a directory.
     /// * [`ENOTSUP`]: If enabling casefolding on a filesystem without casefold support.
     /// * [`ENOTEMPTY`]: If the directory is not empty.
     /// * Propagates errors from [`FsNode::update_attributes`].
     pub fn set_casefold(&self, current_task: &CurrentTask, casefold: bool) -> Result<(), Errno> {
-        if self.node.info().casefold == casefold {
+        // From `ioctl_iflags(2)`:
+        //   In order to change the inode flags of a file using the FS_IOC_SETFLAGS
+        //   operation, the effective user ID of the caller must match the owner of
+        //   the file, or the caller must have the CAP_FOWNER capability.
+        let (uid, current_casefold) = {
+            let info = self.node.info();
+            (info.uid, info.casefold)
+        };
+        if uid != current_task.current_creds().fsuid {
+            security::check_task_capable(current_task, CAP_FOWNER)?;
+        }
+        if current_casefold == casefold {
             return Ok(());
         }
         if !self.node.is_dir() {
@@ -283,6 +295,9 @@ impl DirEntry {
         }
 
         self.node.update_attributes(current_task, /* force = */ false, |info| {
+            if info.uid != current_task.current_creds().fsuid {
+                security::check_task_capable(current_task, CAP_FOWNER)?;
+            }
             info.casefold = casefold;
             Ok(())
         })?;
@@ -517,9 +532,6 @@ impl DirEntry {
             return error!(EEXIST);
         }
         // TODO: Do we need to check name for embedded NUL characters?
-        if name.len() > NAME_MAX as usize {
-            return error!(ENAMETOOLONG);
-        }
         if name.contains(&path::SEPARATOR) {
             return error!(EINVAL);
         }
@@ -752,6 +764,14 @@ impl DirEntry {
                 return error!(EEXIST);
             }
             return error!(EBUSY);
+        }
+
+        // Destination entry names must fit within `NAME_MAX` (for `RENAME_EXCHANGE`, `old_basename`
+        // also becomes a destination entry name).
+        if new_basename.len() > NAME_MAX as usize
+            || (flags.contains(RenameFlags::EXCHANGE) && old_basename.len() > NAME_MAX as usize)
+        {
+            return error!(ENAMETOOLONG);
         }
 
         // If the names and parents are the same, then there's nothing to do
@@ -1591,6 +1611,9 @@ impl<'a> DirEntryLockedChildren<'a> {
             // Do not cache a child in a locked or no-key directory.
             child.record_dcache_use(|| self.entry.can_cache_children(current_task));
             return Ok((child, CreationStatus::Existed));
+        }
+        if name.len() > NAME_MAX as usize {
+            return error!(ENAMETOOLONG);
         }
 
         let parent_unlocked_before =

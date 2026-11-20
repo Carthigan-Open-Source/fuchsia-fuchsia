@@ -37,7 +37,7 @@ use starnix_uapi::mount_flags::{
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::vfs::{FdEvents, ResolveFlags};
-use starnix_uapi::{NAME_MAX, errno, error};
+use starnix_uapi::{errno, error};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1823,12 +1823,6 @@ impl NamespaceNode {
         context: &mut LookupContext,
         mut basenames: &[&FsStr],
     ) -> Result<NamespaceNode, Errno> {
-        for name in basenames {
-            if name.len() > NAME_MAX as usize {
-                return error!(ENAMETOOLONG);
-            }
-        }
-
         let mut current_namespace_node = scopeguard::guard(self.clone(), |node| {
             confirm_fs_syscall_trace_if(|| node.entry.node.fs().is_storage_backed());
         });
