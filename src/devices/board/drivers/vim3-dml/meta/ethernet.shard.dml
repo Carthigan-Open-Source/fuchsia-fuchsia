@@ -62,7 +62,7 @@
             to: "#ethernet-phy-ff634000",
             constraints: {
                 pin: 14,
-                name: "INTERRUPT",
+                name: "gpio-int",
             },
         },
         {

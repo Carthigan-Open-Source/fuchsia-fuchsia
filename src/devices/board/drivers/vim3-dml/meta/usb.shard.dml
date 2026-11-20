@@ -209,6 +209,12 @@
             constraints: { did: 31 },
         },
         {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            from: "#clock-controller-ff63c000",
+            to: "#usb-phy-ffe09000",
+        },
+        {
             name: "pin-states-0",
             service: "fuchsia.hardware.pin.PinStatesService",
             from: "#gpio-controller-ff634400",

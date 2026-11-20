@@ -208,7 +208,9 @@ fn get_emmc_metadata() -> anyhow::Result<Vec<u8>> {
     let metadata = fidl_fuchsia_hardware_sdmmc::SdmmcMetadata {
         max_frequency: Some(120_000_000),
         speed_capabilities: Some(fidl_fuchsia_hardware_sdmmc::SdmmcHostPrefs::DISABLE_HS400),
+        removable: Some(false),
         use_fidl: Some(true),
+        instance_identifier: Some("mmc@ffe07000".to_string()),
         ..Default::default()
     };
     fidl::persist(&metadata).context("Failed to serialize eMMC metadata")
@@ -219,6 +221,7 @@ fn get_sdcard_metadata() -> anyhow::Result<Vec<u8>> {
         max_frequency: Some(50_000_000),
         removable: Some(true),
         use_fidl: Some(false),
+        instance_identifier: Some("mmc@ffe05000".to_string()),
         ..Default::default()
     };
     fidl::persist(&metadata).context("Failed to serialize SD card metadata")
@@ -229,6 +232,7 @@ fn get_sdio_metadata() -> anyhow::Result<Vec<u8>> {
         max_frequency: Some(100_000_000),
         removable: Some(true),
         use_fidl: Some(false),
+        instance_identifier: Some("mmc@ffe03000".to_string()),
         ..Default::default()
     };
     fidl::persist(&metadata).context("Failed to serialize SDIO metadata")
@@ -238,8 +242,8 @@ fn get_empty_i2c_metadata() -> anyhow::Result<Vec<u8>> {
     let dictionary = fdr::Dictionary {
         entries: Some(vec![
             fdr::DictionaryEntry {
-                key: "controller_id".to_string(),
-                value: fdr::DictionaryValue::Int64(2),
+                key: "provider".to_string(),
+                value: fdr::DictionaryValue::Int64(1),
             },
             fdr::DictionaryEntry {
                 key: "channels._count".to_string(),
