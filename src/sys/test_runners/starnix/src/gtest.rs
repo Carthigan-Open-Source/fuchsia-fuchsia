@@ -57,12 +57,17 @@ pub async fn get_cases_list_for_gtests(
     let read_content = parser::read_file(&output_dir, &output_file_name)
         .await
         .context("reading tests from output file.")?;
-    let tests = parser::parse_test_cases(read_content).context("parsing test cases")?;
+    parse_gtest_cases(read_content)
+}
+
+/// Parses serialized gTest case-list output into `ftest::Case` entries.
+pub(crate) fn parse_gtest_cases(contents: String) -> Result<Vec<ftest::Case>, Error> {
+    let tests = parser::parse_test_cases(contents).context("parsing test cases")?;
     Ok(tests
-        .iter()
+        .into_iter()
         .map(|TestCaseInfo { name, enabled }| ftest::Case {
-            name: Some(name.clone()),
-            enabled: Some(*enabled),
+            name: Some(name),
+            enabled: Some(enabled),
             ..Default::default()
         })
         .collect())

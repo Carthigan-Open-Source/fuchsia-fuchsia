@@ -332,15 +332,22 @@ impl DebianGuest {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
-    use fidl::endpoints::create_proxy_and_stream;
+    use fidl::endpoints::{ServerEnd, create_proxy_and_stream};
     use fidl_fuchsia_virtualization_guest_interaction::InteractiveGuestRequest;
     use fuchsia_async as fasync;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Simulates a mock guest command starting cleanly and exiting with the given code.
+    pub(crate) fn send_command_exit(listener: ServerEnd<CommandListenerMarker>, return_code: i32) {
+        let (_stream, control_handle) = listener.into_stream_and_control_handle();
+        control_handle.send_on_started(zx::sys::ZX_OK).expect("send OnStarted");
+        control_handle.send_on_terminated(zx::sys::ZX_OK, return_code).expect("send OnTerminated");
+    }
+
     /// Mock `InteractiveGuest` server paired with a pre-bootstrapped `DebianGuest` for unit tests.
     pub(crate) struct MockDebianGuest {
-        pub(crate) guest: DebianGuest,
+        pub(crate) guest: Arc<DebianGuest>,
         put_file_count: Arc<AtomicUsize>,
         scope: fasync::Scope,
     }
@@ -353,6 +360,20 @@ pub(crate) mod test_helpers {
         pub(crate) fn with_put_file_handler(
             mut handler: impl FnMut(String, usize) -> zx::sys::zx_status_t + 'static,
         ) -> Self {
+            let mut attempt = 0;
+            Self::with_request_handler(move |request| match request {
+                InteractiveGuestRequest::PutFile { remote_path, responder, .. } => {
+                    let status = handler(remote_path, attempt);
+                    attempt += 1;
+                    responder.send(status).expect("send PutFile response");
+                }
+                other => panic!("Unexpected InteractiveGuest request: {:?}", other),
+            })
+        }
+
+        pub(crate) fn with_request_handler(
+            mut handler: impl FnMut(InteractiveGuestRequest) + 'static,
+        ) -> Self {
             let scope = fasync::Scope::new();
             let put_file_count = Arc::new(AtomicUsize::new(0));
             let put_file_count_server = put_file_count.clone();
@@ -360,18 +381,18 @@ pub(crate) mod test_helpers {
                 create_proxy_and_stream::<InteractiveGuestMarker>();
             let _server_task = scope.spawn_local(async move {
                 while let Some(request) = guest_stream.try_next().await.expect("guest stream") {
-                    match request {
-                        InteractiveGuestRequest::PutFile { remote_path, responder, .. } => {
-                            let attempt = put_file_count_server.fetch_add(1, Ordering::SeqCst);
-                            let status = handler(remote_path, attempt);
-                            responder.send(status).expect("send PutFile response");
-                        }
-                        other => panic!("Unexpected InteractiveGuest request: {:?}", other),
+                    if matches!(request, InteractiveGuestRequest::PutFile { .. }) {
+                        put_file_count_server.fetch_add(1, Ordering::SeqCst);
                     }
+                    handler(request);
                 }
             });
 
-            Self { guest: DebianGuest::with_test_proxy(guest_proxy), put_file_count, scope }
+            Self {
+                guest: Arc::new(DebianGuest::with_test_proxy(guest_proxy)),
+                put_file_count,
+                scope,
+            }
         }
 
         pub(crate) fn put_file_count(&self) -> usize {

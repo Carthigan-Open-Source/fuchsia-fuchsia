@@ -177,26 +177,29 @@ runtime. Key things to understand related to the runtime:
 
 #### C++ Syscall Tests (`syscall_gtest`)
 
-*   C++ syscall tests are identified in their CML by the `test_type: "syscall_gtest"`
-    program tag in `[syscalls_gtest.cml][syscalls-gtest-cml]`.
-*   The Starnix test runner looks for this tag when handling suite requests, and
-    branches the logic accordingly to handle these tests. The core handling
-    logic can be found in `[syscalls_gtest.rs][syscalls-gtest-rs]`, the main entry point
-    being `run_syscall_gtests`.
+*   C++ syscall tests are identified in their CML by the
+    `test_type: "syscall_gtest"` program tag in
+    `[syscalls_gtest.cml][syscalls-gtest-cml]`.
+*   When handling suite requests, [`test_suite.rs`][test-suite-rs] resolves the
+    `test_type` and `test_target_kernel` tags up front and routes both test-case
+    enumeration and execution for Linux VM suites directly to
+    [`syscalls_gtest.rs`][syscalls-gtest-rs] without connecting to a Starnix
+    container.
 
 #### Rust Syscall Tests (`syscall_libtest`)
 
-*   Rust syscall tests are identified in their CML by the `test_type: "syscall_libtest"`
-    program tag in `[syscalls_libtest.shard.cml][syscalls-libtest-shard-cml]`.
-*   The Starnix test runner looks for this tag when handling suite requests, and
-    branches the logic accordingly to handle these tests. The core handling
-    logic can be found in `[syscalls_libtest.rs][syscalls-libtest-rs]`, the main entry point
-    being `run_syscall_libtests`.
+*   Rust syscall tests are identified in their CML by the
+    `test_type: "syscall_libtest"` program tag in
+    `[syscalls_libtest.shard.cml][syscalls-libtest-shard-cml]`.
+*   When handling suite requests, [`test_suite.rs`][test-suite-rs] resolves the
+    `test_type` and `test_target_kernel` tags up front and routes both test-case
+    enumeration and execution for Linux VM suites directly to
+    [`syscalls_libtest.rs`][syscalls-libtest-rs] without connecting to a Starnix
+    container.
 *   Tests are defined using the `rust_syscall_test` GN template in
     `[rust_syscall_test.gni][rust-syscall-test-gni]` within
-    `[//src/starnix/tests/syscalls/rust/BUILD.gn][rust-syscalls-build-gn]` to generate
-    both Starnix and Linux VM test components.
-
+    `[//src/starnix/tests/syscalls/rust/BUILD.gn][rust-syscalls-build-gn]` to
+    generate both Starnix and Linux VM test components.
 
 While there is much more to the runtime than just these core points, maintaining
 it all as documentation would be arduous. Hopefully these core pieces of the
@@ -311,6 +314,7 @@ per the [Debian guest README][debian-guest-readme].
 [rust-syscalls-build-gn]: /src/starnix/tests/syscalls/rust/BUILD.gn
 [syscalls-gtest-rs]: /src/sys/test_runners/starnix/src/syscalls_gtest.rs
 [syscalls-libtest-rs]: /src/sys/test_runners/starnix/src/syscalls_libtest.rs
+[test-suite-rs]: /src/sys/test_runners/starnix/src/test_suite.rs
 [syscalls-gtest-cml]: /src/starnix/tests/syscalls/cpp/meta/syscalls_gtest.cml
 [virtualization-get-started]: /docs/development/virtualization/get_started.md
 [debian-guest-readme]: /src/virtualization/packages/debian_guest/debos/README.md

@@ -40,7 +40,6 @@ pub enum TestType {
     Gunit,
     SeLinux,
     SingleTest,
-    SyscallGtest,
     SyscallLibtest,
     VtsBinary,
 }
@@ -418,9 +417,7 @@ pub fn start_top_level_report(
 
 pub fn format_arg(test_type: TestType, test_arg: &str) -> String {
     match test_type {
-        TestType::Gtest | TestType::GtestXmlOutput | TestType::SyscallGtest => {
-            format!("--gtest_{}", test_arg)
-        }
+        TestType::Gtest | TestType::GtestXmlOutput => format!("--gtest_{}", test_arg),
         TestType::Gunit => format!("--gunit_{}", test_arg),
         _ => panic!("unexpected test type"),
     }
@@ -587,67 +584,92 @@ async fn open_guest_syscall_test_binary(
 }
 
 #[cfg(test)]
+pub(crate) struct TestPackageDir {
+    path: PathBuf,
+}
+
+#[cfg(test)]
+impl TestPackageDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        let path = PathBuf::from(format!("/tmp/{}-{}", prefix, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create temp pkg dir");
+        Self { path }
+    }
+
+    pub(crate) fn with_guest_binary(binary_rel_path: &str) -> Self {
+        let pkg = Self::new("test-guest-pkg");
+        pkg.write_file(SYSCALL_TEST_DEPS_ROMFS_PATH, b"mock romfs");
+        pkg.write_file(binary_rel_path, b"mock binary");
+        pkg.write_file(
+            PACKAGE_META_CONTENTS_PATH,
+            format!(
+                "{binary_rel_path}=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+            ),
+        );
+        pkg
+    }
+
+    pub(crate) fn write_file(&self, rel_path: &str, contents: impl AsRef<[u8]>) {
+        let full_path = self.path.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        std::fs::write(full_path, contents).expect("write fixture file");
+    }
+
+    pub(crate) fn remove_file(&self, rel_path: &str) {
+        std::fs::remove_file(self.path.join(rel_path)).expect("remove fixture file");
+    }
+
+    pub(crate) fn open_proxy(&self) -> fio::DirectoryProxy {
+        directory::open_in_namespace(
+            self.path.to_str().expect("valid UTF-8 temp path"),
+            fio::PERM_READABLE,
+        )
+        .expect("open temp pkg dir")
+    }
+
+    pub(crate) fn start_info(
+        &self,
+        resolved_url: &str,
+        binary: &str,
+        extra_program_entries: &[(&str, &str)],
+    ) -> frunner::ComponentStartInfo {
+        let pkg_client = self.open_proxy().into_client_end().expect("pkg dir client end");
+        let mut entries = vec![fdata::DictionaryEntry {
+            key: "binary".to_string(),
+            value: Some(Box::new(fdata::DictionaryValue::Str(binary.to_string()))),
+        }];
+        for (key, value) in extra_program_entries {
+            entries.push(fdata::DictionaryEntry {
+                key: (*key).to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::Str((*value).to_string()))),
+            });
+        }
+        frunner::ComponentStartInfo {
+            resolved_url: Some(resolved_url.to_string()),
+            program: Some(fdata::Dictionary { entries: Some(entries), ..Default::default() }),
+            ns: Some(vec![ComponentNamespaceEntry {
+                path: Some("/pkg".to_string()),
+                directory: Some(pkg_client),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPackageDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::debian_guest::test_helpers::MockDebianGuest;
-
-    struct TestPackageDir {
-        path: PathBuf,
-    }
-
-    impl TestPackageDir {
-        fn new(prefix: &str) -> Self {
-            let path = PathBuf::from(format!("/tmp/{}-{}", prefix, uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&path).expect("create temp pkg dir");
-            Self { path }
-        }
-
-        fn write_file(&self, rel_path: &str, contents: impl AsRef<[u8]>) {
-            let full_path = self.path.join(rel_path);
-            if let Some(parent) = full_path.parent() {
-                std::fs::create_dir_all(parent).expect("create parent dirs");
-            }
-            std::fs::write(full_path, contents).expect("write fixture file");
-        }
-
-        fn remove_file(&self, rel_path: &str) {
-            std::fs::remove_file(self.path.join(rel_path)).expect("remove fixture file");
-        }
-
-        fn open_proxy(&self) -> fio::DirectoryProxy {
-            fuchsia_fs::directory::open_in_namespace(
-                self.path.to_str().expect("valid UTF-8 temp path"),
-                fio::PERM_READABLE,
-            )
-            .expect("open temp pkg dir")
-        }
-
-        fn start_info(&self, url: &str, binary: &str) -> frunner::ComponentStartInfo {
-            let pkg_client = self.open_proxy().into_client_end().expect("pkg dir client end");
-            frunner::ComponentStartInfo {
-                resolved_url: Some(url.to_string()),
-                program: Some(fdata::Dictionary {
-                    entries: Some(vec![fdata::DictionaryEntry {
-                        key: "binary".to_string(),
-                        value: Some(Box::new(fdata::DictionaryValue::Str(binary.to_string()))),
-                    }]),
-                    ..Default::default()
-                }),
-                ns: Some(vec![ComponentNamespaceEntry {
-                    path: Some("/pkg".to_string()),
-                    directory: Some(pkg_client),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }
-        }
-    }
-
-    impl Drop for TestPackageDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[fuchsia::test]
     async fn test_get_syscall_data_mount_missing_romfs_errs() {
@@ -681,7 +703,7 @@ mod tests {
 
         // An unbootstrapped guest requires the dependency ROMFS to configure its data mount.
         let unbootstrapped_guest = DebianGuest::new("unbootstrapped_test_guest".to_string());
-        let mut unbootstrapped_start_info = pkg.start_info(first_url, BINARY_PATH);
+        let mut unbootstrapped_start_info = pkg.start_info(first_url, BINARY_PATH, &[]);
         assert!(
             prepare_guest_syscall_test(&mut unbootstrapped_start_info, &unbootstrapped_guest)
                 .await
@@ -695,7 +717,7 @@ mod tests {
             zx::sys::ZX_OK
         });
 
-        let mut first_start_info = pkg.start_info(first_url, BINARY_PATH);
+        let mut first_start_info = pkg.start_info(first_url, BINARY_PATH, &[]);
         let first_path = prepare_guest_syscall_test(&mut first_start_info, &mock.guest)
             .await
             .expect("first chunk prepares guest binary");
@@ -717,7 +739,7 @@ mod tests {
             ),
         );
         pkg.remove_file(BINARY_PATH);
-        let mut second_start_info = pkg.start_info(first_url, BINARY_PATH);
+        let mut second_start_info = pkg.start_info(first_url, BINARY_PATH, &[]);
         let second_path = prepare_guest_syscall_test(&mut second_start_info, &mock.guest)
             .await
             .expect("second chunk reuses staged binary");
@@ -734,7 +756,7 @@ mod tests {
                  {BINARY_PATH}=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
             ),
         );
-        let mut rebuilt_start_info = pkg.start_info(first_url, BINARY_PATH);
+        let mut rebuilt_start_info = pkg.start_info(first_url, BINARY_PATH, &[]);
         let rebuilt_path = prepare_guest_syscall_test(&mut rebuilt_start_info, &mock.guest)
             .await
             .expect("rebuilt binary is re-pushed");
@@ -744,7 +766,7 @@ mod tests {
         // A distinct component with an identical executable basename gets an isolated guest path
         // and stages its own binary rather than colliding with the first component.
         let mut distinct_start_info =
-            pkg.start_info("fuchsia-pkg://fuchsia.com/pkg_b#meta/foo.cm", BINARY_PATH);
+            pkg.start_info("fuchsia-pkg://fuchsia.com/pkg_b#meta/foo.cm", BINARY_PATH, &[]);
         let distinct_path = prepare_guest_syscall_test(&mut distinct_start_info, &mock.guest)
             .await
             .expect("distinct component stages its own binary");
@@ -770,13 +792,13 @@ mod tests {
 
         // Without `meta/contents`, the runner falls back to pushing unconditionally on every call.
         pkg.remove_file(PACKAGE_META_CONTENTS_PATH);
-        let mut unhashed_first = pkg.start_info(first_url, BINARY_PATH);
+        let mut unhashed_first = pkg.start_info(first_url, BINARY_PATH, &[]);
         prepare_guest_syscall_test(&mut unhashed_first, &mock.guest)
             .await
             .expect("first missing meta/contents push succeeds");
         assert_eq!(mock.put_file_count(), 4);
 
-        let mut unhashed_second = pkg.start_info(first_url, BINARY_PATH);
+        let mut unhashed_second = pkg.start_info(first_url, BINARY_PATH, &[]);
         prepare_guest_syscall_test(&mut unhashed_second, &mock.guest)
             .await
             .expect("second missing meta/contents push is not cached");
