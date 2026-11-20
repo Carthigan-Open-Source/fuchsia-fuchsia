@@ -21,8 +21,8 @@ manifest automatically). See `formation/BUILD.gn`. List it in `BUILD.gn`.
 
 ## Limitations
 
-* `ot-rcp-fuchsia` does not read frames from the medium yet
-  ([fxbug.dev/569784945](https://fxbug.dev/569784945)), so nodes cannot hear each other: only
-  single-node scenarios work.
+* `ot-rcp-fuchsia` does not generate or process IEEE 802.15.4 acknowledgments yet
+  ([fxbug.dev/569784945](https://fxbug.dev/569784945)), so unicast transmissions fail with `NO_ACK`:
+  only single-node scenarios work.
 * Some capabilities lowpan-ot-driver uses are left unrouted; see `DRIVER_PROTOCOLS_FROM_NETSTACK`
   in `common/src/node.rs`.

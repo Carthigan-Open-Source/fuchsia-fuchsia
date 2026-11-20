@@ -11,12 +11,41 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include <openthread/platform/radio.h>
 
 namespace ot_rcp {
 
-// The simulated medium as the radio sees it: where its frames go.
+// A frame on the simulated medium.
+struct MediumFrame {
+  uint8_t channel;
+  // The PSDU, including the Frame Check Sequence. Only valid during the call it is passed to.
+  std::span<const uint8_t> psdu;
+};
+
+// A frame the simulated medium delivered to this node.
+struct ReceivedFrame {
+  MediumFrame frame;
+  // What this node observes of the frame.
+  int8_t rssi_dbm;
+  uint8_t lqi;
+};
+
+// Receives the frames the simulated medium delivers to this node.
+class RadioReceiver {
+ public:
+  virtual ~RadioReceiver() = default;
+
+  virtual void HandleReceivedFrame(const ReceivedFrame& received) = 0;
+};
+
+// The simulated medium as the radio sees it: where its frames go and where received frames come
+// from.
+//
+// Limitation: the radio does not report its state or channel to the medium, so the medium
+// delivers every frame to every Thread node attached to it, and the radio drops the frames it would
+// not hear.
 class RadioMedium {
  public:
   // Invoked exactly once, when the medium has taken the frame. Never runs before `Transmit`
@@ -25,24 +54,28 @@ class RadioMedium {
 
   virtual ~RadioMedium() = default;
 
-  // `psdu` holds `length` bytes including the Frame Check Sequence; `tx_power_dbm` is the radio's
-  // configured transmit power. The radio transmits one frame at a time: it does not call this again
-  // before `done` has run.
-  virtual void Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length, int8_t tx_power_dbm,
-                        DoneFn done) = 0;
+  // `tx_power_dbm` is the radio's configured transmit power. The radio transmits one frame at a
+  // time: it does not call this again before `done` has run.
+  virtual void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) = 0;
+
+  // Sets who gets the frames delivered to this node from now on. Frames are delivered only while
+  // a receiver is set; it may be null only while the radio is being replaced, which must happen
+  // without returning to the loop in between.
+  virtual void SetReceiver(RadioReceiver* receiver) = 0;
 };
 
 // Stub IEEE 802.15.4 radio for ot-rcp-fuchsia.
 //
-// The radio keeps a Disabled/Sleep/Receive/Transmit state machine. Transmitted frames are handed
-// to the RadioMedium, and TxDone is reported once the medium says the frame is out. Nothing is ever
-// received, and no hardware capabilities are reported.
+// The radio keeps a Disabled/Sleep/Receive/Transmit state machine. Transmitted frames are handed to
+// the RadioMedium, and TxDone is reported once the medium says the frame is out. Frames the medium
+// delivers reach OpenThread only while the radio is in Receive on their channel; acknowledgments
+// are dropped, since nothing waits for them yet. No hardware capabilities are reported.
 //
 // One instance is owned by the Platform (see platform.h) and is reached through
 // `Platform::Get().radio()`; the otPlatRadio* entry points in ot_radio_platform.cc forward to it.
 // Destroying it cancels an in-flight transmission; the power-on configuration is restored simply
 // by constructing a new one.
-class Radio {
+class Radio : public RadioReceiver {
  public:
   // Settings the host changes over Spinel (PROP_PHY_TX_POWER, PROP_PHY_CCA_THRESHOLD, ...), with
   // their power-on defaults. The defaults match OpenThread's simulation platform.
@@ -63,9 +96,11 @@ class Radio {
     int8_t receive_sensitivity = -100;  // dBm
   };
 
-  // `medium` carries what the radio transmits and must outlive the radio. It is borrowed, since
-  // the radio is re-created on every reset, while the node stays attached to the medium.
+  // `medium` carries what the radio transmits and receives, and must outlive the radio. It is
+  // borrowed, since the radio is re-created on every reset, while the node stays attached to the
+  // medium. The radio is `medium`'s receiver until it is destroyed.
   Radio(async_dispatcher_t* dispatcher, RadioMedium& medium);
+  ~Radio() override;
 
   Radio(const Radio&) = delete;
   Radio& operator=(const Radio&) = delete;
@@ -82,11 +117,17 @@ class Radio {
   // the transmit task or for the medium.
   otError Disable();
   otError Sleep();
-  otError Receive(uint8_t channel);
+  // Moves to Receive on `channel`, reporting received frames to `instance` until disabled or
+  // switched again. After a transmission the radio receives on the channel it transmitted on.
+  otError Receive(otInstance* instance, uint8_t channel);
 
   // Transmission.
   otRadioFrame* GetTransmitBuffer() { return &tx_frame_; }
   otError Transmit(otInstance* instance, otRadioFrame* frame);
+
+  // RadioReceiver. Reports the frame with otPlatRadioReceiveDone() if the radio is in Receive on
+  // the frame's channel and the frame is not an acknowledgment; drops it otherwise.
+  void HandleReceivedFrame(const ReceivedFrame& received) override;
 
   // Environment.
   int8_t GetRssi() const { return environment_.rssi; }
@@ -122,6 +163,11 @@ class Radio {
   RadioMedium& medium_;
   Config config_;
   Environment environment_;
+  uint8_t receive_channel_ = 0;
+  // Instance received frames are reported to; set by Receive() and cleared by Disable().
+  otInstance* instance_ = nullptr;
+  otRadioFrame rx_frame_ = {};
+  uint8_t rx_psdu_[OT_RADIO_FRAME_MAX_SIZE] = {};
   otRadioFrame tx_frame_ = {};
   uint8_t tx_psdu_[OT_RADIO_FRAME_MAX_SIZE] = {};
   // Instance to report completion to; non-null only while a transmission is in flight.

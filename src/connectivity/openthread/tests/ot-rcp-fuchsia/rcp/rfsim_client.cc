@@ -6,6 +6,7 @@
 
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/assert.h>
 
 #include <utility>
 #include <vector>
@@ -44,14 +45,39 @@ void RfsimClient::Attach(async_dispatcher_t* dispatcher, uint32_t node_id,
       });
 }
 
-void RfsimClient::Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length,
-                           int8_t tx_power_dbm, DoneFn done) {
+void RfsimClient::SetReceiver(RadioReceiver* receiver) {
+  receiver_ = receiver;
+  if (receiver_ != nullptr && !receiving_) {
+    receiving_ = true;
+    Receive();
+  }
+}
+
+void RfsimClient::Receive() {
+  ZX_ASSERT(radio_.has_value());
+  (*radio_)->Receive().Then([this](fidl::Result<rfsim::Radio::Receive>& result) {
+    FX_CHECK(result.is_ok()) << "Radio.Receive(node " << node_id_
+                             << ") failed: " << result.error_value().FormatDescription();
+    // The receiver is only ever null while the radio is being replaced, which does not return to
+    // the loop.
+    ZX_ASSERT_MSG(receiver_ != nullptr, "node %u received a frame with no receiver", node_id_);
+    const rfsim::Frame& frame = result->frame();
+    receiver_->HandleReceivedFrame({
+        .frame = {.channel = frame.channel(), .psdu = frame.psdu()},
+        .rssi_dbm = result->rssi_dbm(),
+        .lqi = result->lqi(),
+    });
+    Receive();
+  });
+}
+
+void RfsimClient::Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) {
   FX_CHECK(!transmit_pending_) << "Radio.Transmit called while one is outstanding";
   transmit_pending_ = true;
   (*radio_)
       ->Transmit({{
-          .channel = channel,
-          .psdu = std::vector<uint8_t>(psdu, psdu + length),
+          .channel = frame.channel,
+          .psdu = std::vector<uint8_t>(frame.psdu.begin(), frame.psdu.end()),
           .tx_power_dbm = tx_power_dbm,
       }})
       .Then([this, done = std::move(done)](fidl::Result<rfsim::Radio::Transmit>& result) mutable {

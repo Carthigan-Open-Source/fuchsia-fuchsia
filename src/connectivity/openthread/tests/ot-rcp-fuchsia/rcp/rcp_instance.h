@@ -30,7 +30,7 @@ class RcpInstance {
   using RcpToHostFn = fit::function<bool(const uint8_t* frame, uint16_t length)>;
 
   // Creates the platform on `dispatcher` for `node_id`. The OpenThread instance is not started
-  // until the first Reset(). `radio_medium` carries what the radio transmits.
+  // until the first Reset(). `radio_medium` carries what the radio transmits and receives.
   RcpInstance(async_dispatcher_t* dispatcher, uint32_t node_id, RcpToHostFn rcp_to_host,
               std::unique_ptr<RadioMedium> radio_medium);
   ~RcpInstance();

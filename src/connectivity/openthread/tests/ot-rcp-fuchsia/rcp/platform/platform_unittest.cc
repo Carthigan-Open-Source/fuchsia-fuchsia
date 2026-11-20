@@ -97,11 +97,11 @@ class UnusedMedium : public RadioMedium {
  public:
   explicit UnusedMedium(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
 
-  void Transmit(uint8_t channel, const uint8_t* psdu, uint8_t length, int8_t tx_power_dbm,
-                DoneFn done) override {
+  void Transmit(const MediumFrame& frame, int8_t tx_power_dbm, DoneFn done) override {
     ADD_FAILURE() << "unexpected transmission";
     EXPECT_EQ(async::PostTask(dispatcher_, [done = std::move(done)]() mutable { done(); }), ZX_OK);
   }
+  void SetReceiver(RadioReceiver* receiver) override {}
 
  private:
   async_dispatcher_t* const dispatcher_;

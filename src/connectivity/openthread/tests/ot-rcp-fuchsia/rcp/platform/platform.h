@@ -32,7 +32,7 @@ class Platform {
   // The live Platform. Asserts that one exists.
   static Platform& Get();
 
-  // `radio_medium` carries what the radio transmits and must outlive the platform.
+  // `radio_medium` carries what the radio transmits and receives, and must outlive the platform.
   Platform(async_dispatcher_t* dispatcher, uint32_t node_id, RadioMedium& radio_medium);
   ~Platform();
   Platform(const Platform&) = delete;

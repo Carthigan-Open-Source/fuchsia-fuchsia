@@ -33,7 +33,7 @@ class SpinelDeviceServer : public fidl::Server<fuchsia_lowpan_spinel::DeviceSetu
   };
 
   // `node_id` selects the RCP's EUI-64 and log tag. `radio_medium` carries the radio's
-  // transmissions.
+  // transmissions and receptions.
   SpinelDeviceServer(async_dispatcher_t* dispatcher, uint32_t node_id,
                      std::unique_ptr<RadioMedium> radio_medium);
   SpinelDeviceServer(async_dispatcher_t* dispatcher, uint32_t node_id, FlowControl flow_control,

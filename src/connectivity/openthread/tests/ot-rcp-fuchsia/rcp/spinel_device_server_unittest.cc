@@ -18,6 +18,7 @@
 #include <fidl/fuchsia.lowpan.spinel/cpp/fidl.h>
 #include <fidl/test.lowpan.rfsim/cpp/fidl.h>
 #include <lib/fidl/cpp/client.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
@@ -78,8 +79,8 @@ constexpr uint8_t kTransmitCount = 2;
 
 uint64_t ExpectedEui64(uint32_t node_id) { return Platform::kEui64Base | node_id; }
 
-// The far end of the RCP's Radio channel: accepts Attach and records every Transmit, replying at
-// once as the real medium does. Nothing is ever delivered, so Receive stays pending.
+// The far end of the RCP's Radio channel: accepts Attach, records every Transmit (replying at once
+// as the real medium does), and delivers the frames the test injects to the pending Receive.
 class FakeMedium : public fidl::Server<rfsim::Medium> {
  public:
   // A frame some node passed to `Radio.Transmit`.
@@ -106,6 +107,17 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
   const std::vector<uint32_t>& attached_node_ids() const { return attached_node_ids_; }
   // Every transmission, oldest first.
   const std::vector<Transmission>& transmissions() const { return transmissions_; }
+  // How many `Radio.Receive` calls are outstanding.
+  size_t pending_receives() const {
+    return static_cast<size_t>(std::count_if(radios_.begin(), radios_.end(),
+                                             [](const auto& radio) { return radio->receiving(); }));
+  }
+
+  // Replies to the first attached node's pending `Receive` with `frame`. Returns false if no
+  // `Receive` is pending.
+  bool Deliver(rfsim::Frame frame, int8_t rssi_dbm, uint8_t lqi) {
+    return !radios_.empty() && radios_.front()->Deliver(std::move(frame), rssi_dbm, lqi);
+  }
 
  private:
   class Radio : public fidl::Server<rfsim::Radio> {
@@ -128,7 +140,20 @@ class FakeMedium : public fidl::Server<rfsim::Medium> {
       completer.Reply();
     }
     void Receive(ReceiveCompleter::Sync& completer) override {
+      EXPECT_FALSE(pending_receive_.has_value()) << "second outstanding Radio.Receive";
       pending_receive_ = completer.ToAsync();
+    }
+
+    bool receiving() const { return pending_receive_.has_value(); }
+
+    bool Deliver(rfsim::Frame frame, int8_t rssi_dbm, uint8_t lqi) {
+      if (!pending_receive_.has_value()) {
+        return false;
+      }
+      ReceiveCompleter::Async completer = std::move(*pending_receive_);
+      pending_receive_.reset();
+      completer.Reply({{.frame = std::move(frame), .rssi_dbm = rssi_dbm, .lqi = lqi}});
+      return true;
     }
 
    private:
@@ -300,6 +325,10 @@ class SpinelDeviceServerTest : public MockSpinelHostFixture {
   // Everything the medium has recorded so far, oldest first.
   const std::vector<FakeMedium::Transmission>& transmissions() const {
     return medium_->transmissions();
+  }
+  FakeMedium& medium() {
+    ZX_ASSERT(medium_.has_value());
+    return *medium_;
   }
 
  private:
@@ -830,6 +859,69 @@ TEST_F(SpinelDeviceServerTest, UnicastAckRequestedTransmitIsRetriedOnMedium) {
     EXPECT_EQ(tx.frame.psdu(), psdu);
   }
 
+  ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
+  ExpectHealthy(host);
+}
+
+// A frame the medium delivers on the channel the RCP receives on reaches the host as an
+// unsolicited STREAM_RAW, with the RSSI the medium decided; frames on another channel and
+// acknowledgments do not.
+TEST_F(SpinelDeviceServerTest, ReceivedFrameReachesHost) {
+  constexpr uint16_t kPanId = 0xface;
+  constexpr uint16_t kShortAddress = 0x0002;
+  constexpr uint16_t kPeerShortAddress = 0x0005;
+  constexpr uint8_t kChannel = OT_RADIO_2P4GHZ_OQPSK_CHANNEL_MIN + 4;
+  constexpr int8_t kRssi = -60;
+  constexpr uint8_t kLqi = 200;
+
+  MockSpinelHost host;
+  ASSERT_NO_FATAL_FAILURE(StartBindAndOpen(host));
+  ASSERT_NO_FATAL_FAILURE(WaitForAttach());
+  ASSERT_NO_FATAL_FAILURE(EnableRawLink(host, kPanId, kShortAddress, kChannel));
+
+  auto deliver = [&](uint8_t channel, std::vector<uint8_t> psdu) {
+    RunLoopUntil([&] { return medium().pending_receives() == 1 || HasFatalFailure(); });
+    ASSERT_TRUE(
+        medium().Deliver(rfsim::Frame{{.channel = channel, .psdu = std::move(psdu)}}, kRssi, kLqi));
+  };
+  auto is_received_frame = [](const SpinelFrame& f) {
+    return f.IsPropValueIs(SPINEL_PROP_STREAM_RAW) && f.tid() == 0;
+  };
+
+  // Dropped by the RCP: another channel, and an acknowledgment (frame type 2, sequence 1, FCS).
+  ASSERT_NO_FATAL_FAILURE(
+      deliver(kChannel + 1, BroadcastDataFrame(kPanId, kPeerShortAddress, /*seq=*/1)));
+  ASSERT_NO_FATAL_FAILURE(deliver(kChannel, {0x02, 0x00, 0x01, 0x00, 0x00}));
+  // Received.
+  const std::vector<uint8_t> psdu = BroadcastDataFrame(kPanId, kPeerShortAddress, /*seq=*/2);
+  ASSERT_NO_FATAL_FAILURE(deliver(kChannel, psdu));
+
+  std::optional<SpinelFrame> received = WaitForFrame(host, is_received_frame);
+  ASSERT_TRUE(received.has_value());
+  const uint8_t* data = nullptr;
+  spinel_size_t data_len = 0;
+  int8_t rssi = 0;
+  int8_t noise_floor = 0;
+  uint16_t flags = 0;
+  uint8_t rx_channel = 0;
+  uint8_t lqi = 0;
+  uint64_t timestamp = 0;
+  ASSERT_GT(spinel_datatype_unpack(
+                received->payload().data(), static_cast<spinel_size_t>(received->payload().size()),
+                SPINEL_DATATYPE_DATA_WLEN_S SPINEL_DATATYPE_INT8_S SPINEL_DATATYPE_INT8_S
+                    SPINEL_DATATYPE_UINT16_S SPINEL_DATATYPE_STRUCT_S(
+                        SPINEL_DATATYPE_UINT8_S SPINEL_DATATYPE_UINT8_S SPINEL_DATATYPE_UINT64_S),
+                &data, &data_len, &rssi, &noise_floor, &flags, &rx_channel, &lqi, &timestamp),
+            0);
+  EXPECT_EQ(std::vector<uint8_t>(data, data + data_len), psdu);
+  EXPECT_EQ(rssi, kRssi);
+  EXPECT_EQ(rx_channel, kChannel);
+  EXPECT_EQ(lqi, kLqi);
+
+  RunLoopUntilIdle();
+  EXPECT_FALSE(host.TakeFrame(is_received_frame).has_value())
+      << "only the frame on the receive channel may reach the host";
+  EXPECT_EQ(medium().pending_receives(), 1u);
   ASSERT_NO_FATAL_FAILURE(ExpectResponsive(host));
   ExpectHealthy(host);
 }
