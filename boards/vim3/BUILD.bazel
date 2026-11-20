@@ -113,6 +113,7 @@ _COMMON_BOARD_INPUT_BUNDLES = [
 
 fuchsia_board_configuration(
     name = "vim3",
+    arch = "arm64",
     board_input_bundle_sets = [
         ":vim3_bibs",
     ],
@@ -131,6 +132,7 @@ fuchsia_board_configuration(
 
 fuchsia_board_configuration(
     name = "reduced_perf_variation",
+    arch = "arm64",
     board_input_bundle_sets = [
         ":vim3_bibs",
     ],
@@ -155,6 +157,7 @@ fuchsia_board_configuration(
 
 fuchsia_board_configuration(
     name = "vim3_recovery",
+    arch = "arm64",
     board_input_bundle_sets = [
         ":vim3_base_bibs",
     ],

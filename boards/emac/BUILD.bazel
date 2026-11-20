@@ -45,6 +45,7 @@ fuchsia_board_input_bundle(
 
 fuchsia_board_configuration(
     name = "emac",
+    arch = "arm64",
     board_input_bundles = [
         ":board_driver",
         ":main_bundle",
