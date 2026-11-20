@@ -57,7 +57,7 @@ fuchsia_test_component("debug-dash-launcher-test-component") {
   cm_label = ":debug-dash-launcher-test-manifest"
   deps = [
     ":test_bin",
-    "//src/zircon/bin/zxsh:sh",
+    "//src/developer/zxsh:sh",
   ]
 }
 

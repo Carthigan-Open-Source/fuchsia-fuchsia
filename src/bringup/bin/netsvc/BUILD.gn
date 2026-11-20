@@ -41,7 +41,7 @@ executable("netsvc") {
   ]
 
   # netsvc launches /boot/bin/sh for netruncmd.
-  data_deps = [ "//src/zircon/bin/zxsh:bin" ]
+  data_deps = [ "//src/developer/zxsh:bin" ]
 }
 
 source_set("args") {

@@ -74,7 +74,7 @@ fuchsia_component("developer-console-test-support") {
   cm_label = ":developer-console-test-support-manifest"
   deps = [
     ":developer_console_integration_test_support_bin",
-    "//src/zircon/bin/zxsh:sh",
+    "//src/developer/zxsh:sh",
   ]
 }
 

@@ -11,9 +11,9 @@ import("//build/components.gni")
 fuchsia_package("debug-dash-launcher") {
   deps = [
     ":component",
+    "//src/developer/zxsh:sh",
     "//src/diagnostics/iquery:inspect_bin",
     "//src/diagnostics/log_listener:bin",
-    "//src/zircon/bin/zxsh:sh",
     "//third_party/sbase:bins",
   ]
   # This package is added by product assembly into non-eng builds only.

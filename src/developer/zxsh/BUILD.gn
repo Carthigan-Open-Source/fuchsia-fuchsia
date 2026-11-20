@@ -145,7 +145,6 @@ rustc_binary("bin") {
   visibility = [
     ":*",
     "//src/bringup/bin/netsvc:*",
-    "//src/zircon/bin/zxsh:*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",

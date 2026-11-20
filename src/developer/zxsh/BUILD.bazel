@@ -122,10 +122,7 @@ rustc_binary(
     build_flags = [":optimize-for-size"],
     crate_name = "zxsh",
     edition = "2024",
-    visibility = [
-        "//src/bringup/bin/netsvc:__pkg__",
-        "//src/zircon/bin/zxsh:__pkg__",
-    ],
+    visibility = ["//src/bringup/bin/netsvc:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
         "//sdk/fidl/fuchsia.hardware.pty:fuchsia.hardware.pty_rust",
@@ -150,7 +147,6 @@ fx_packaged_binary(
         "//src/developer/console/test:__pkg__",
         "//src/lib/process:__pkg__",
         "//src/sys/tools/debug-dash-launcher/integration_test:__pkg__",
-        "//src/zircon/bin/zxsh:__pkg__",
     ],
 )
 
@@ -207,5 +203,4 @@ fx_package(
 fx_test(
     name = "zxsh_tests",
     package = ":zxsh_tests_package",
-    visibility = ["//src/zircon/bin/zxsh:__pkg__"],
 )

@@ -65,7 +65,7 @@ fx_test_component(
     compiled_manifest = ":debug-dash-launcher-test-manifest",
     deps = [
         ":test_bin_packaged_bin",
-        "//src/zircon/bin/zxsh:sh",
+        "//src/developer/zxsh:sh",
     ],
 )
 

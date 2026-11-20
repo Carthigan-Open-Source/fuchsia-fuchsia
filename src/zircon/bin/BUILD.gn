@@ -8,6 +8,5 @@ group("tests") {
     "hwstress:tests",
     "kcounter:tests",
     "role_manager:tests",
-    "zxsh:tests",
   ]
 }

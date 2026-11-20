@@ -82,7 +82,7 @@ fx_component(
     compiled_manifest = ":developer-console-test-support-manifest",
     deps = [
         ":developer_console_integration_test_support_bin_packaged",
-        "//src/zircon/bin/zxsh:sh",
+        "//src/developer/zxsh:sh",
     ],
 )
 

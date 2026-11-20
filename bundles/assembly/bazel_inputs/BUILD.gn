@@ -278,9 +278,9 @@ fuchsia_package("embeddable_userdebug.bootfs_files_package") {
     "//src/bringup/bin/dlog:bootfs",
     "//src/bringup/bin/waitfor:bootfs",
     "//src/developer/forensics/crasher/cpp:bootfs",
+    "//src/developer/zxsh:bootfs",
     "//src/zircon/bin/kcounter:bootfs",
   ]
-  deps += [ "//src/zircon/bin/zxsh:bootfs" ]
 }
 
 export_fuchsia_package_to_bazel(
