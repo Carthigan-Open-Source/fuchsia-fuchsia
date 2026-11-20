@@ -18,6 +18,8 @@
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
+#include <lib/inspect/component/cpp/component.h>
+#include <lib/inspect/cpp/inspect.h>
 #include <lib/zx/event.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/port.h>
@@ -113,6 +115,8 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   // Whether the controller is currently runtime powered (power domain, clocks and the interrupt
   // controller vote are held).
   bool powered() const { return powered_; }
+
+  const inspect::Inspector& inspector_for_testing() const { return inspector_.value().inspector(); }
 
  private:
   bool HasLatchedCondition(std::string_view reason_code) const;
@@ -260,6 +264,7 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   // Selects the given pin state if the board provides pin states. A missing "sleep" state is
   // expected and only requested once.
   zx::result<> SelectPinState(std::string_view state);
+  void InitInspect();
 
   virtual zx::result<fdf::MmioBuffer> MapMmio(fdf::PDev& pdev);
 
@@ -289,7 +294,8 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   fdf_metadata::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata> metadata_server_;
   bool send_restart_ = false;
   // Runtime PM state below is only accessed on the driver's default (synchronized) dispatcher:
-  // Transact(), the autosuspend task, SystemSuspend()/SystemResume() and Stop() all run there.
+  // Transact(), the autosuspend task, SystemSuspend()/SystemResume(), Stop() and the lazy Inspect
+  // callback (the inspector is served on that dispatcher) all run there.
   // True while this driver holds its power domain, clock and interrupt controller votes. The
   // provider keeps a single reference count per resource, so votes are only ever taken or released
   // when this changes.
@@ -317,9 +323,18 @@ class DwI2c : public fdf::DriverBase2, public fdf::WireServer<fuchsia_hardware_i
   uint64_t unclocked_read_count_ = 0;
   fdf::HealthAlertLatch health_latch_{*this};
 
-  // Runtime PM failure counters, exported to HealthCheck diagnostics.
+  // Runtime PM statistics, exported to Inspect and HealthCheck diagnostics.
+  uint64_t power_up_count_ = 0;
+  uint64_t power_down_count_ = 0;
   uint64_t power_up_failures_ = 0;
   uint64_t power_down_failures_ = 0;
+
+  std::optional<inspect::ComponentInspector> inspector_;
+  // Declared last so that destroying `runtime_pm_node_` unregisters its lazy callback (which
+  // captures `this` and reads the state above) before any other member is destroyed; the underlying
+  // `inspect::Inspector` root is shared with `DriverBase2::health_check_inspector_` and outlives
+  // `DwI2c` members.
+  inspect::LazyNode runtime_pm_node_;
 };
 
 }  // namespace dw_i2c

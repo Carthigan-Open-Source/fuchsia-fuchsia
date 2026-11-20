@@ -10,6 +10,8 @@
 #include <lib/driver/fake-powerdomain/cpp/fake-powerdomain.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fit/function.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
 
@@ -35,6 +37,7 @@ namespace dw_i2c {
 class TestDwI2c : public DwI2c {
  public:
   using DwI2c::health_latch;
+  using DwI2c::inspector_for_testing;
   using DwI2c::kAutosuspendDelay;
   using DwI2c::powered;
   using DwI2c::set_autosuspend_delay;
@@ -2361,6 +2364,108 @@ TEST_F(DwI2cRuntimePmTest, PowerUpFailureAndRollbackFailureLatchHealthConditions
     ASSERT_EQ(driver.health_latch().Snapshot().size(), 1u);
     EXPECT_EQ(driver.health_latch().Snapshot()[0].reason_code(), DwI2c::kReasonPowerReleaseFailed);
   });
+}
+
+TEST_F(DwI2cRuntimePmTest, InspectRuntimePm) {
+  resources_.serve_irq_controller = true;
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  struct RuntimePmValues {
+    bool powered;
+    bool irq_controller_vote;
+    uint64_t power_up_count;
+    uint64_t power_down_count;
+    uint64_t power_up_failures;
+    uint64_t power_down_failures;
+  };
+  auto get_bool = [](const inspect::Hierarchy& node,
+                     const std::string& name) -> std::optional<bool> {
+    const auto* property = node.node().get_property<inspect::BoolPropertyValue>(name);
+    if (property == nullptr) {
+      ADD_FAILURE() << "missing property " << name;
+      return std::nullopt;
+    }
+    return property->value();
+  };
+  auto get_uint = [](const inspect::Hierarchy& node,
+                     const std::string& name) -> std::optional<uint64_t> {
+    const auto* property = node.node().get_property<inspect::UintPropertyValue>(name);
+    if (property == nullptr) {
+      ADD_FAILURE() << "missing property " << name;
+      return std::nullopt;
+    }
+    return property->value();
+  };
+  // Returns std::nullopt (after recording a failure) if the node or a property is missing.
+  auto read_runtime_pm = [&]() -> std::optional<RuntimePmValues> {
+    // `runtime_pm` is a lazy node, so read through the Inspector rather than its VMO.
+    fpromise::result<inspect::Hierarchy> hierarchy;
+    driver_test_.RunInDriverContext([&](TestDwI2c& driver) {
+      hierarchy =
+          fpromise::run_single_threaded(inspect::ReadFromInspector(driver.inspector_for_testing()));
+    });
+    if (!hierarchy.is_ok()) {
+      ADD_FAILURE() << "failed to read inspect";
+      return std::nullopt;
+    }
+    const inspect::Hierarchy* node = hierarchy.value().GetByPath({"runtime_pm"});
+    if (node == nullptr) {
+      ADD_FAILURE() << "missing runtime_pm node";
+      return std::nullopt;
+    }
+    std::optional powered = get_bool(*node, "powered");
+    std::optional irq_controller_vote = get_bool(*node, "irq_controller_vote");
+    std::optional power_up_count = get_uint(*node, "power_up_count");
+    std::optional power_down_count = get_uint(*node, "power_down_count");
+    std::optional power_up_failures = get_uint(*node, "power_up_failures");
+    std::optional power_down_failures = get_uint(*node, "power_down_failures");
+    if (!powered || !irq_controller_vote || !power_up_count || !power_down_count ||
+        !power_up_failures || !power_down_failures) {
+      return std::nullopt;
+    }
+    return RuntimePmValues{
+        .powered = *powered,
+        .irq_controller_vote = *irq_controller_vote,
+        .power_up_count = *power_up_count,
+        .power_down_count = *power_down_count,
+        .power_up_failures = *power_up_failures,
+        .power_down_failures = *power_down_failures,
+    };
+  };
+
+  std::optional values = read_runtime_pm();
+  ASSERT_TRUE(values);
+  EXPECT_TRUE(values->powered);
+  EXPECT_TRUE(values->irq_controller_vote);
+  EXPECT_EQ(values->power_up_count, 1u);
+  EXPECT_EQ(values->power_down_count, 0u);
+
+  ForceRuntimeSuspend();
+  values = read_runtime_pm();
+  ASSERT_TRUE(values);
+  EXPECT_FALSE(values->powered);
+  EXPECT_FALSE(values->irq_controller_vote);
+  EXPECT_EQ(values->power_down_count, 1u);
+
+  RunInEnvironment(
+      [&] { resources_.irq_controller.set_enable_result(zx::error(ZX_ERR_BAD_STATE)); });
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_BAD_STATE);
+  values = read_runtime_pm();
+  ASSERT_TRUE(values);
+  EXPECT_EQ(values->power_up_failures, 1u);
+  EXPECT_EQ(values->power_up_count, 1u);
+  EXPECT_EQ(values->power_down_failures, 0u);
+
+  // A power-down whose release fails is counted.
+  RunInEnvironment([&] { resources_.irq_controller.set_enable_result(zx::ok()); });
+  EXPECT_STATUS(TransactWrite(), ZX_ERR_TIMED_OUT);
+  RunInEnvironment([&] { resources_.powerdomain.set_disable_result(zx::error(ZX_ERR_TIMED_OUT)); });
+  ForceRuntimeSuspend();
+  values = read_runtime_pm();
+  ASSERT_TRUE(values);
+  EXPECT_EQ(values->power_down_failures, 1u);
+  EXPECT_EQ(values->power_down_count, 2u);
+  RunInEnvironment([&] { resources_.powerdomain.set_disable_result(zx::ok()); });
 }
 
 // A board without a "sleep" pin state is only asked for it once, silently skipping the missing

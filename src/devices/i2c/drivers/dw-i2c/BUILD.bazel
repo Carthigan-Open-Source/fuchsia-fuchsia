@@ -51,6 +51,8 @@ fx_cc_library(
         "@fuchsia_sdk//pkg/driver_runtime",
         "@fuchsia_sdk//pkg/fit",
         "@fuchsia_sdk//pkg/hwreg",
+        "@fuchsia_sdk//pkg/inspect",
+        "@fuchsia_sdk//pkg/inspect_component_cpp",
         "@fuchsia_sdk//pkg/zx",
     ],
 )
@@ -95,6 +97,8 @@ fuchsia_cc_test(
         "@fuchsia_sdk//pkg/driver_fake_powerdomain_cpp",
         "@fuchsia_sdk//pkg/driver_testing_cpp",
         "@fuchsia_sdk//pkg/fit",
+        "@fuchsia_sdk//pkg/fit-promise",
+        "@fuchsia_sdk//pkg/inspect",
         "@fuchsia_sdk//pkg/zx",
         "@internal_sdk//pkg/fake-mmio-reg",
     ],

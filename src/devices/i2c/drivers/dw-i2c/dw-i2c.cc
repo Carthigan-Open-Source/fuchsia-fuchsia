@@ -727,6 +727,9 @@ void DwI2c::SetBitrate(SetBitrateRequestView request, fdf::Arena& arena,
 zx::result<fdf::MmioBuffer> DwI2c::MapMmio(fdf::PDev& pdev) { return pdev.MapMmio(0); }
 
 zx::result<> DwI2c::Start(fdf::DriverContext context) {
+  inspector_.emplace(context.CreateInspector(this));
+  InitInspect();
+
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
   zx::result pdev_client_end =
       incoming->Connect<fuchsia_hardware_platform_device::Service::Device>("pdev");
@@ -1049,6 +1052,7 @@ zx::result<> DwI2c::PowerUp() {
   }
 
   powered_ = true;
+  ++power_up_count_;
   // The controller was just reinitialized cleanly, which disproves an earlier power-up failure.
   health_latch_.Clear(kReasonResumeFailed);
   return zx::ok();
@@ -1112,10 +1116,27 @@ zx::result<> DwI2c::PowerDown() {
   powered_ = false;
   std::string_view failed_action;
   zx::result<> result = ReleaseResources(PowerStage::kReset, failed_action);
+  ++power_down_count_;
   if (result.is_error()) {
     RecordPowerReleaseFailure(failed_action);
   }
   return result;
+}
+
+void DwI2c::InitInspect() {
+  // Values are only computed when Inspect is read. The callback runs on the driver dispatcher,
+  // which serves the inspector.
+  runtime_pm_node_ = inspector_->root().CreateLazyNode("runtime_pm", [this] {
+    inspect::Inspector inspector;
+    inspect::Node& root = inspector.GetRoot();
+    root.RecordBool("powered", powered_);
+    root.RecordBool("irq_controller_vote", powered_ && irq_controller_domain_.is_valid());
+    root.RecordUint("power_up_count", power_up_count_);
+    root.RecordUint("power_down_count", power_down_count_);
+    root.RecordUint("power_up_failures", power_up_failures_);
+    root.RecordUint("power_down_failures", power_down_failures_);
+    return fpromise::make_ok_promise(std::move(inspector));
+  });
 }
 
 std::vector<HealthDiagnosticItem> DwI2c::BuildCommonDiagnostics() const {
