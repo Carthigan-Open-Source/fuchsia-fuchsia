@@ -2,18 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
 import("//build/dist/renamed_binary.gni")
 
 # Kept in BUILD.gn because //bundles/tools depends on
 # //src/memory/thrasher and bazel2gn does not translate non-test
 # fx_package() or resource().
-fuchsia_package("thrasher") {
-  deps = [
-    ":bin",
-    ":component",
-    ":thrasher_resources",
-  ]
+# (Bridged via bazel_fuchsia_package; thrasher_resources is synced below.)
+bazel_fuchsia_package("thrasher") {
+  bazel_config = "fuchsia_platform"
 }
 
 # GN copy of thrasher_tests, kept above the sentinel because bazel2gn cannot
@@ -61,11 +59,6 @@ resource("thrasher_test_dir_resource") {
   testonly = true
   sources = [ "test_dir/test_data" ]
   outputs = [ "data/test_dir/test_data" ]
-}
-
-resource("thrasher_resources") {
-  sources = [ "test_data" ]
-  outputs = [ "data/test_data" ]
 }
 
 group("tests") {
@@ -149,6 +142,11 @@ if (is_fuchsia) {
     cm_label = ":thrasher_manifest"
     deps = [ ":bin" ]
   }
+}
+
+resource("thrasher_resources") {
+  sources = [ "test_data" ]
+  outputs = [ "data/test_data" ]
 }
 if (is_fuchsia) {
   cc_test_executable("thrasher_test") {

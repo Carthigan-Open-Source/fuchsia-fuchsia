@@ -95,6 +95,18 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+resource(
+    name = "thrasher_resources",
+    src = "test_data",
+    dest = "data/test_data",
+)
+
+fx_package(
+    name = "thrasher",
+    components = [":component"],
+    resources = [":thrasher_resources"],
+)
+
 fx_cc_test_binary(
     name = "thrasher_test",
     srcs = ["tests.cc"],
