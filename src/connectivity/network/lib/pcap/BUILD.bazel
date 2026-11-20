@@ -13,7 +13,7 @@ test_suite(
     name = "tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":pcap-tests"],
-    visibility = ["//src/connectivity/network/lib:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 rustc_check_cfg_build_flags(

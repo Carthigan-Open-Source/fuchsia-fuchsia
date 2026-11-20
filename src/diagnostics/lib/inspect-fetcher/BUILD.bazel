@@ -11,7 +11,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":inspect-fetcher-test"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 rustc_library(

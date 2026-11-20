@@ -11,7 +11,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":network-device-mac-lib-test"],
-    visibility = ["//src/connectivity/network/drivers:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 _MAC_SRCS = [

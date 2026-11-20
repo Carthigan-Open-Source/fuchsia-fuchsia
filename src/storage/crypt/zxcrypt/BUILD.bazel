@@ -16,7 +16,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":zxcrypt-crypt-tests"],
-    visibility = ["//src/storage/crypt:__pkg__"],
+    visibility = ["//src/storage:__pkg__"],
 )
 
 rustc_library(

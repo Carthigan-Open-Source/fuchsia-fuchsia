@@ -12,7 +12,7 @@ test_suite(
     name = "tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":chunked-ringbuf-tests"],
-    visibility = ["//src/connectivity/network/lib:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 rustc_library(

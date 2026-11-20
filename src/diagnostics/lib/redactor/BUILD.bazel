@@ -13,14 +13,14 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":redactor-tests"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":redactor_host_test"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 rustc_library(
@@ -57,5 +57,4 @@ wrap_host_rust_test(
 fx_unittest_package(
     name = "redactor-tests",
     unit_tests = [":redactor_test"],
-    visibility = ["//src/diagnostics:__subpackages__"],
 )

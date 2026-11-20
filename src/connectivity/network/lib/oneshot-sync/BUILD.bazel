@@ -12,7 +12,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":oneshot-sync-tests"],
-    visibility = ["//src/connectivity/network/lib:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 rustc_library(

@@ -11,7 +11,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":redactor-client-tests"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 # Any component that formats sensitive network identifiers may call

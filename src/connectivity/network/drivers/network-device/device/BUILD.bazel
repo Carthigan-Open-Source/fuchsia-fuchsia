@@ -21,7 +21,7 @@ test_suite(
         ":network-device-lib-test",
         ":network-device-microbenchmarks",
     ],
-    visibility = ["//src/connectivity/network/drivers:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/42155349): Get rid of this target once std::shared_mutex

@@ -14,14 +14,14 @@ test_suite(
     name = "tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":sockaddr-tests"],
-    visibility = ["//src/connectivity/network/lib:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":sockaddr_host_test"],
-    visibility = ["//src/connectivity/network/lib:__pkg__"],
+    visibility = ["//src/connectivity/network:__pkg__"],
 )
 
 rustc_library(

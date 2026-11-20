@@ -21,7 +21,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":log-command-test"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 _COMMON_SRCS = [
@@ -163,5 +163,4 @@ fx_package(
 fx_test(
     name = "log-command-test",
     package = ":log-command-test-package",
-    visibility = ["//src/diagnostics:__pkg__"],
 )

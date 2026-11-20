@@ -23,14 +23,14 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "tests",
     tests = [":sampler-config-tests"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":sampler-config_host_test"],
-    visibility = ["//src/diagnostics/lib:__pkg__"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 rustc_library(
@@ -82,7 +82,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "sampler-config_host_test",
     binary_name = "sampler-config_test",
-    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 fx_packaged_binary(
@@ -119,5 +118,4 @@ fx_package(
 fx_test(
     name = "sampler-config-tests",
     package = ":sampler-config-tests-package",
-    visibility = ["//src/diagnostics:__pkg__"],
 )
