@@ -1720,8 +1720,10 @@ group("session_manager_disable_pkg_cache") {
   deps = []
 }
 
+# Kept empty because `group("platform_inputs")` depends on `:${aib}` for every
+# entry in `platform_aib_names`.
 group("gnss") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/location/gnss:gnss_service" ]
+  deps = []
 }
 
 group("resources") {
