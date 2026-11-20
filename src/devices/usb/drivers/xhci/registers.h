@@ -534,6 +534,8 @@ class CONFIG : public hwreg::RegisterBase<CONFIG, uint32_t> {
 // Section 5.4.8
 class PORTSC : public hwreg::RegisterBase<PORTSC, uint32_t> {
  public:
+  // Port config error change
+  DEF_BIT(23, CEC);
   // Port link change
   DEF_BIT(22, PLC);
   // Port reset change

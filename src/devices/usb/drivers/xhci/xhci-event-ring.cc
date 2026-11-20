@@ -195,9 +195,9 @@ zx_status_t EventRing::AddSegment(bool initialization) {
 fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint8_t port_id) {
   auto sc = PORTSC::Get(cap_length_, port_id).ReadFrom(mmio_);
   fdf::info(
-      "xhci: HandlePortStatusChangeEvent port={} PORTSC=0x{:08x} (CCS={} PED={} PR={} PLS={} Speed={} CSC={} PRC={})",
+      "xhci: HandlePortStatusChangeEvent port={} PORTSC=0x{:08x} (CCS={} PED={} PR={} PLS={} Speed={} CSC={} PRC={} PLC={} CEC={})",
       port_id, sc.reg_value(), sc.CCS(), sc.PED(), sc.PR(), static_cast<uint32_t>(sc.PLS()),
-      sc.PortSpeed(), sc.CSC(), sc.PRC());
+      sc.PortSpeed(), sc.CSC(), sc.PRC(), sc.PLC(), sc.CEC());
   std::optional<fpromise::promise<void, zx_status_t>> pending_enumeration;
   // Read status bits
   bool needs_enum = false;
@@ -217,7 +217,7 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
       if (!hci_->GetPortState(port_id).is_connected) {
         // USB 2.0 requires a port reset to advance to U0
         Usb2DeviceAttach(port_id);
-        sc.set_CSC(false);
+        sc.set_CSC(false).set_PLC(false).set_CEC(false);
         needs_enum = true;
         fdf::debug("Port {} is a USB 2 device and will be enumerated.", port_id);
       } else if (!hci_->GetPortState(port_id).link_active && sc.PR()) {
@@ -303,9 +303,19 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
   if (sc.CSC()) {
     // Connect status change
     hci_->GetPortState(port_id).retry = false;
+  }
+  // Per Intel xHCI 1.2 Specification Section 4.19.2 and Section 5.4.8 (Table 5-27,
+  // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+  // Port Status Change Event Generation (PSCEG) is the logical OR of all PORTSC change bits
+  // (CSC, PEC, WRC, OCC, PRC, PLC, CEC), and the controller only emits a Port Status Change Event
+  // TRB on a 0-to-1 transition of PSCEG. Clear PLC and CEC even when CSC is 0 so an uncleared
+  // link-state or config-error change bit cannot leave PSCEG asserted and suppress future port
+  // status change events.
+  if (sc.CSC() || sc.PLC() || sc.CEC()) {
     PORTSC::Get(cap_length_, port_id)
         .FromValue(0)
         .set_CCS(sc.CCS())
+        .set_CEC(sc.CEC())
         .set_PLC(sc.PLC())
         .set_PortSpeed(sc.PortSpeed())
         .set_PIC(sc.PIC())
@@ -313,6 +323,9 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
         .set_PP(sc.PP())
         .set_CSC(sc.CSC())
         .WriteTo(mmio_);
+    if (sc.CEC()) {
+      fdf::warn("Port {} config error change cleared.", static_cast<int>(port_id));
+    }
   }
   if (sc.PEC()) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE);
@@ -1148,6 +1161,7 @@ void EventRing::Usb2DeviceAttach(uint16_t port_id) {
   PORTSC::Get(cap_length_, port_id)
       .FromValue(0)
       .set_CCS(sc.CCS())
+      .set_CEC(sc.CEC())
       .set_PLC(sc.PLC())
       .set_PortSpeed(sc.PortSpeed())
       .set_PIC(sc.PIC())

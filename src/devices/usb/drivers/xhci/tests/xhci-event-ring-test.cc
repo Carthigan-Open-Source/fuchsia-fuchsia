@@ -95,6 +95,12 @@ class EventRingHarness : public ::testing::Test {
       if (sc.PRC()) {
         port_sc_.set_PRC(false);
       }
+      if (sc.PLC()) {
+        port_sc_.set_PLC(false);
+      }
+      if (sc.CEC()) {
+        port_sc_.set_CEC(false);
+      }
       if (port_sc_write_hook_) {
         (*port_sc_write_hook_)(sc);
       }
@@ -109,6 +115,12 @@ class EventRingHarness : public ::testing::Test {
       }
       if (sc.PRC()) {
         second_port_sc_.set_PRC(false);
+      }
+      if (sc.PLC()) {
+        second_port_sc_.set_PLC(false);
+      }
+      if (sc.CEC()) {
+        second_port_sc_.set_CEC(false);
       }
     });
     ASSERT_TRUE(driver_test()
@@ -1248,6 +1260,145 @@ TEST_F(EventRingHarness, ScheduleTaskIgnoresBadStateWhenNotRunning) {
   event_ring()->ScheduleTask(fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE));
   event_ring()->RunUntilIdle();
   EXPECT_TRUE(shutdown_called());
+}
+
+TEST_F(EventRingHarness, Ring0BringupClearsPortLinkChangeWithoutCsc) {
+  port_sc().set_CCS(false).set_CSC(false).set_PP(true).set_PLS(PORTSC::RxDetect).set_PLC(true);
+  std::optional<PORTSC> written_sc;
+  SetPortScWriteHook([&](const PORTSC& written) { written_sc = written; });
+
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  ASSERT_TRUE(written_sc.has_value());
+  EXPECT_EQ(port_sc_write_count(), 1UL);
+  EXPECT_TRUE(written_sc->PLC());
+  EXPECT_FALSE(written_sc->CEC());
+  EXPECT_FALSE(written_sc->CSC());
+  EXPECT_TRUE(written_sc->PP());
+  EXPECT_FALSE(written_sc->PED());
+  EXPECT_FALSE(written_sc->LWS());
+  EXPECT_FALSE(written_sc->PR());
+  EXPECT_FALSE(port_sc().PLC());
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, Ring0BringupClearsPortConfigErrorChangeWithoutCsc) {
+  port_sc().set_CCS(false).set_CSC(false).set_PP(true).set_PLS(PORTSC::RxDetect).set_CEC(true);
+  std::optional<PORTSC> written_sc;
+  SetPortScWriteHook([&](const PORTSC& written) { written_sc = written; });
+
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  ASSERT_TRUE(written_sc.has_value());
+  EXPECT_EQ(port_sc_write_count(), 1UL);
+  EXPECT_TRUE(written_sc->CEC());
+  EXPECT_FALSE(written_sc->PLC());
+  EXPECT_FALSE(written_sc->CSC());
+  EXPECT_TRUE(written_sc->PP());
+  EXPECT_FALSE(written_sc->PED());
+  EXPECT_FALSE(written_sc->LWS());
+  EXPECT_FALSE(written_sc->PR());
+  EXPECT_FALSE(port_sc().CEC());
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, HandlePortStatusChangeEventClearsPlcAndCecWithoutCsc) {
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(port_sc_write_count(), 0UL);
+
+  port_sc()
+      .set_CCS(false)
+      .set_CSC(false)
+      .set_PP(true)
+      .set_PLS(PORTSC::RxDetect)
+      .set_PLC(true)
+      .set_CEC(true);
+  InsertPortStatusChangeEvent();
+  Interrupt();
+
+  EXPECT_EQ(port_sc_write_count(), 1UL);
+  EXPECT_FALSE(port_sc().PLC());
+  EXPECT_FALSE(port_sc().CEC());
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, HandlePortStatusChangeEventClearsPlcAndCecOnEnabledPortWithoutDisabling) {
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  // Bring the port to an already-enumerated, connected, enabled U0 state.
+  ConnectDevice();
+  port_sc().set_PP(true);
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  ASSERT_TRUE(PortResetPending());
+  ASSERT_FALSE(HasCommand());
+
+  LinkUp();
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  ASSERT_TRUE(HasCommand());
+  auto cmd = GetCommand();
+  ASSERT_EQ(cmd->type, CommandType::EnumerateDevice);
+  cmd->completer.complete_ok(nullptr);
+  event_ring()->RunUntilIdle();
+  ASSERT_FALSE(HasCommand());
+  const size_t writes_before = port_sc_write_count();
+
+  // Trigger PLC and CEC without CSC while CCS=1, PED=1, PLS=U0.
+  port_sc()
+      .set_CCS(true)
+      .set_PED(true)
+      .set_PP(true)
+      .set_PLS(PORTSC::U0)
+      .set_CSC(false)
+      .set_PLC(true)
+      .set_CEC(true);
+  std::optional<PORTSC> written_sc;
+  SetPortScWriteHook([&](const PORTSC& written) { written_sc = written; });
+
+  InsertPortStatusChangeEvent();
+  Interrupt();
+
+  ASSERT_TRUE(written_sc.has_value());
+  EXPECT_EQ(port_sc_write_count(), writes_before + 1UL);
+  EXPECT_TRUE(written_sc->PLC());
+  EXPECT_TRUE(written_sc->CEC());
+  EXPECT_FALSE(written_sc->CSC());
+  EXPECT_TRUE(written_sc->PP());
+  // PED is RW1CS; writing 1 would disable the active port.
+  EXPECT_FALSE(written_sc->PED());
+  EXPECT_FALSE(written_sc->LWS());
+  EXPECT_FALSE(written_sc->PR());
+  EXPECT_FALSE(port_sc().PLC());
+  EXPECT_FALSE(port_sc().CEC());
+  EXPECT_TRUE(port_sc().PED());
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, Usb2AttachClearsCscPlcAndCecInSingleWrite) {
+  port_sc()
+      .set_CCS(true)
+      .set_PED(false)
+      .set_PR(false)
+      .set_PP(true)
+      .set_PLS(PORTSC::Polling)
+      .set_PortSpeed(3)
+      .set_CSC(true)
+      .set_PLC(true)
+      .set_CEC(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  EXPECT_TRUE(PortResetPending());
+  EXPECT_EQ(port_sc_write_count(), 1UL);
+  EXPECT_FALSE(port_sc().CSC());
+  EXPECT_FALSE(port_sc().PLC());
+  EXPECT_FALSE(port_sc().CEC());
+  EXPECT_FALSE(HasCommand());
 }
 
 }  // namespace
