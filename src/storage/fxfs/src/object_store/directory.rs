@@ -491,6 +491,88 @@ impl<S: HandleOwner> Directory<S> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.list_extended_attributes().await
     }
+
+    /// Returns an iterator that will return directory entries skipping deleted ones.  Example
+    /// usage:
+    ///
+    ///   let layer_set = dir.store().tree().layer_set();
+    ///   let mut merger = layer_set.merger();
+    ///   let mut iter = dir.iter(&mut merger).await?;
+    ///
+    pub async fn iter<'a, 'b>(
+        &self,
+        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
+    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
+        // It might be tempting to always use `ObjectKeyData::Child` here knowing that it should
+        // come earlier than any other directory entries, but directories can have extended
+        // attributes, and `ObjectKeyData::ExtendedAttribute` sorts after `ObjectKeyData::Child` but
+        // before `ObjectKeyData::EncryptedChild`.
+        self.iter_from_key(
+            merger,
+            &if self.dir_type().is_encrypted() {
+                // This will return ObjectKeyData::EncryptedCasefoldChild which sorts before
+                // ObjectKeyData::EncryptedChild, so this should work even if not an encrypted
+                // casefold directory.
+                ObjectKey::encrypted_child(self.object_id(), Vec::new(), Some(0))
+            } else {
+                ObjectKey::child(self.object_id(), "", self.dir_type())
+            },
+        )
+        .await
+    }
+
+    /// Like `iter`, but seeks from a specific key.
+    pub async fn iter_from_key<'a, 'b>(
+        &self,
+        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
+        key: &ObjectKey,
+    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
+        ensure!(!self.is_deleted(), FxfsError::Deleted);
+
+        DirectoryIterator::new(
+            self.object_id(),
+            merger.query(Query::FullRange(key)).await?,
+            if self.dir_type().is_encrypted() {
+                self.get_fscrypt_key().await?.into_cipher()
+            } else {
+                None
+            },
+        )
+        .await
+    }
+
+    /// Like "iter", but seeks from a specific filename (inclusive).  This should *not* be
+    /// used for encrypted entries, because it won't decrypt entries (and will panic on
+    /// a debug build).
+    ///
+    /// Example usage:
+    ///
+    ///   let layer_set = dir.store().tree().layer_set();
+    ///   let mut merger = layer_set.merger();
+    ///   let mut iter = dir.iter_from(&mut merger, "foo").await?;
+    ///
+    pub async fn iter_from<'a, 'b>(
+        &self,
+        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
+        from: &str,
+    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
+        debug_assert!(!self.dir_type().is_encrypted());
+
+        self.iter_from_key(merger, &ObjectKey::child(self.object_id(), from, self.dir_type())).await
+    }
+
+    /// Like "iter_from", but takes bytes which is expected to be a serialized ObjectKey.  This will
+    /// decrypt encrypted entries if the key is available.  This should *not* be used for
+    /// unencrypted directories.
+    pub async fn iter_from_bytes<'a, 'b>(
+        &self,
+        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
+        from: &[u8],
+    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
+        debug_assert!(self.dir_type().is_encrypted());
+
+        self.iter_from_key(merger, &bincode::deserialize(&from).unwrap()).await
+    }
 }
 
 #[fxfs_trace::trace]
@@ -1433,88 +1515,6 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn remove_extended_attribute(&self, name: Vec<u8>) -> Result<(), Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         self.handle.remove_extended_attribute(name).await
-    }
-
-    /// Returns an iterator that will return directory entries skipping deleted ones.  Example
-    /// usage:
-    ///
-    ///   let layer_set = dir.store().tree().layer_set();
-    ///   let mut merger = layer_set.merger();
-    ///   let mut iter = dir.iter(&mut merger).await?;
-    ///
-    pub async fn iter<'a, 'b>(
-        &self,
-        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
-    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
-        // It might be tempting to always use `ObjectKeyData::Child` here knowing that it should
-        // come earlier than any other directory entries, but directories can have extended
-        // attributes, and `ObjectKeyData::ExtendedAttribute` sorts after `ObjectKeyData::Child` but
-        // before `ObjectKeyData::EncryptedChild`.
-        self.iter_from_key(
-            merger,
-            &if self.dir_type().is_encrypted() {
-                // This will return ObjectKeyData::EncryptedCasefoldChild which sorts before
-                // ObjectKeyData::EncryptedChild, so this should work even if not an encrypted
-                // casefold directory.
-                ObjectKey::encrypted_child(self.object_id(), Vec::new(), Some(0))
-            } else {
-                ObjectKey::child(self.object_id(), "", self.dir_type())
-            },
-        )
-        .await
-    }
-
-    /// Like `iter`, but seeks from a specific key.
-    pub async fn iter_from_key<'a, 'b>(
-        &self,
-        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
-        key: &ObjectKey,
-    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
-
-        DirectoryIterator::new(
-            self.object_id(),
-            merger.query(Query::FullRange(key)).await?,
-            if self.dir_type().is_encrypted() {
-                self.get_fscrypt_key().await?.into_cipher()
-            } else {
-                None
-            },
-        )
-        .await
-    }
-
-    /// Like "iter", but seeks from a specific filename (inclusive).  This should *not* be
-    /// used for encrypted entries, because it won't decrypt entries (and will panic on
-    /// a debug build).
-    ///
-    /// Example usage:
-    ///
-    ///   let layer_set = dir.store().tree().layer_set();
-    ///   let mut merger = layer_set.merger();
-    ///   let mut iter = dir.iter_from(&mut merger, "foo").await?;
-    ///
-    pub async fn iter_from<'a, 'b>(
-        &self,
-        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
-        from: &str,
-    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
-        debug_assert!(!self.dir_type().is_encrypted());
-
-        self.iter_from_key(merger, &ObjectKey::child(self.object_id(), from, self.dir_type())).await
-    }
-
-    /// Like "iter_from", but takes bytes which is expected to be a serialized ObjectKey.  This will
-    /// decrypt encrypted entries if the key is available.  This should *not* be used for
-    /// unencrypted directories.
-    pub async fn iter_from_bytes<'a, 'b>(
-        &self,
-        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
-        from: &[u8],
-    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
-        debug_assert!(self.dir_type().is_encrypted());
-
-        self.iter_from_key(merger, &bincode::deserialize(&from).unwrap()).await
     }
 }
 
