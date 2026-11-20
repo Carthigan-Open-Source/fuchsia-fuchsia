@@ -40,12 +40,16 @@ executable("ufsutil") {
     "main.cc",
     "query.cc",
     "query.h",
+    "rpmb-frame.h",
+    "rpmb.cc",
+    "rpmb.h",
     "ufsutil.cc",
     "ufsutil.h",
     "uic.cc",
     "uic.h",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
@@ -61,6 +65,10 @@ cc_test_executable("ufsutil-test-bin") {
     "error-history.h",
     "query.cc",
     "query.h",
+    "rpmb-frame.h",
+    "rpmb-test.cc",
+    "rpmb.cc",
+    "rpmb.h",
     "ufsutil-test.cc",
     "ufsutil.cc",
     "ufsutil.h",
@@ -69,6 +77,7 @@ cc_test_executable("ufsutil-test-bin") {
   ]
   output_name = "ufsutil-test"
   deps = [
+    "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",

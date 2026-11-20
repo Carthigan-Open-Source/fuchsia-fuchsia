@@ -6,7 +6,9 @@
 #define SRC_DEVICES_BLOCK_BIN_UFSUTIL_COMMON_H_
 
 #include <cstdint>
+#include <cstdlib>
 #include <format>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -34,6 +36,19 @@ bool GetOptionAs(const std::unordered_map<uint32_t, OptionValue>& options, char 
     }
   }
   return true;
+}
+
+// Parses a decimal, octal (0 prefix) or hexadecimal (0x prefix) number that fits in 32 bits.
+inline std::optional<uint32_t> ParseStrToUint32(const char* str) {
+  char* endptr;
+  uint64_t ret = std::strtoul(str, &endptr, 0);
+  if (endptr == str || *endptr != '\0') {
+    return std::nullopt;
+  }
+  if (ret > UINT32_MAX) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(ret);
 }
 
 inline bool CheckRequiredOption(const std::unordered_map<uint32_t, OptionValue>& options, char opt,

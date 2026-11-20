@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string>
 
+#include "rpmb.h"
 #include "ufsutil.h"
 
 int main(int argc, char** argv) {
@@ -18,6 +19,17 @@ int main(int argc, char** argv) {
   }
 
   std::string path = argv[1];
+  if (ufsutil::IsRpmbCommand(argv[2])) {
+    zx::result rpmb = ufsutil::OpenRpmbDevice(path.c_str());
+    if (rpmb.is_error()) {
+      std::cerr << std::format("Failed to open device: {}\n", rpmb.status_string());
+      return EXIT_FAILURE;
+    }
+    zx::result<> status =
+        ufsutil::RunRpmb(std::move(rpmb.value()), argc, argv, std::cout, std::cerr);
+    return status.is_ok() ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+
   zx::result dev = ufsutil::OpenDevice(path.c_str());
   if (dev.is_error()) {
     std::cerr << std::format("Failed to open device: {}\n", dev.status_string());

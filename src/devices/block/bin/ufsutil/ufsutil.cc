@@ -20,6 +20,7 @@
 
 #include "error-history.h"
 #include "query.h"
+#include "rpmb.h"
 #include "uic.h"
 
 namespace ufsutil {
@@ -164,18 +165,6 @@ std::map<std::string, CommandDefinition> commandRegistry;
 
 void registerCommand(const std::string& cmd_name, const CommandDefinition& cmd) {
   commandRegistry[cmd_name] = cmd;
-}
-
-std::optional<uint32_t> ParseStrToUint32(const char* str) {
-  char* endptr;
-  uint64_t ret = std::strtoul(str, &endptr, 0);
-  if (endptr == str || *endptr != '\0') {
-    return std::nullopt;
-  }
-  if (ret > UINT32_MAX) {
-    return std::nullopt;
-  }
-  return static_cast<uint32_t>(ret);
 }
 
 zx::result<std::optional<ParsedCommand>> ParseCommand(int argc, char** argv, std::ostream& out,
@@ -349,6 +338,7 @@ void PrintUsage(std::ostream& out) {
   for (const auto& cmd : commandRegistry) {
     out << std::format("  {:<40}  {}", cmd.first, cmd.second.description);
   }
+  PrintRpmbUsage(out);
   out << "\nType 'ufsutil <device> <command> -h' for help on a specific command.\n"
          "\nSupported Specifiation: JEDEC UFS 3.1 (JESD220E)\n";
 }
