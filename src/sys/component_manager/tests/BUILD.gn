@@ -26,7 +26,6 @@ group("hermetic_tests") {
     "structured_config/client_integration/cpp_elf",
     "structured_config/client_integration/rust",
     "structured_config/parent_overrides:parent_overrides_integration_test",
-    "utc-time:tests",
   ]
 }
 

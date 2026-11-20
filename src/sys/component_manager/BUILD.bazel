@@ -600,6 +600,7 @@ test_suite(
         "//src/sys/component_manager/tests/stop_with_escrow:stop_with_escrow_integration_test",
         "//src/sys/component_manager/tests/storage:storage_integration_test",
         "//src/sys/component_manager/tests/structured_config/client_integration/rust:tests",
+        "//src/sys/component_manager/tests/utc-time:tests",
     ],
 )
 
