@@ -24,14 +24,15 @@ ffx trace start --categories "#default,kernel:vm"
 
 ## Understand a page fault event
 
-![page_fault.png](page_fault.png)
+![page_fault slice on a thread track in Perfetto.](page_fault.png)
 
 Page faults appear as slices in Perfetto.
 
 The details of the event are shown in the bottom panel of Perfetto when you click
 on the slice:
 
-![page_fault_details.png](page_fault_details.png)
+![Details panel for the page_fault slice: duration breakdown and the vaddr
+and flags arguments.](page_fault_details.png)
 
 The left part of the details displays the standard properties of any slice.
 On the right side, there are arguments included in the page fault event.
