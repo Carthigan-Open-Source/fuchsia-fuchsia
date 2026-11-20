@@ -17,6 +17,7 @@ test_suite(
         "//sdk/lib/fit/test:host_tests",
         "//sdk/lib/fuzzing/cpp:host_tests",
         "//sdk/lib/stdcompat/test:host_tests",
+        "//sdk/lib/syslog/cpp:host_tests",
         "//sdk/lib/zircon-assert/test:host_tests",
     ],
 )
@@ -85,6 +86,7 @@ test_suite(
         "//sdk/lib/stdcompat/test:tests",
         "//sdk/lib/sys/cpp/tests",
         "//sdk/lib/sys/service/cpp:tests",
+        "//sdk/lib/syslog/cpp:tests",
         "//sdk/lib/ui/scenic/cpp/tests",
         "//sdk/lib/zircon-assert/test:tests",
     ],
