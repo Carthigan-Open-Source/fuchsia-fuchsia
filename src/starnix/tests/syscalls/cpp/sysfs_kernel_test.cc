@@ -5,6 +5,7 @@
 #include <lib/fit/defer.h>
 #include <limits.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -139,6 +140,75 @@ TEST(SysfsHierarchyTest, DevicetreeNodes) {
     ASSERT_TRUE(files::ReadFileToString("/sys/firmware/devicetree/base/memory@80000000/name",
                                         &memory_name));
     EXPECT_EQ(memory_name, std::string("memory\0", 7));
+  }
+}
+
+TEST(SysfsHierarchyTest, MmDirectoryNodes) {
+  if (test_helper::IsStarnix()) {
+    std::vector<std::string> files;
+    ASSERT_TRUE(files::ReadDirContents("/sys/kernel/mm", &files));
+    EXPECT_THAT(files,
+                IsSupersetOf({"cma", "lru_gen", "pgsize_migration", "transparent_hugepage"}));
+
+    std::vector<std::string> cma_entries;
+    ASSERT_TRUE(files::ReadDirContents("/sys/kernel/mm/cma", &cma_entries));
+    EXPECT_THAT(cma_entries, testing::UnorderedElementsAre(".", ".."));
+  }
+
+  if (test_helper::IsStarnix() || access("/sys/kernel/mm/cma", F_OK) == 0) {
+    struct stat st{};
+    ASSERT_THAT(stat("/sys/kernel/mm/cma", &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    EXPECT_EQ(st.st_mode & 0777u, static_cast<mode_t>(0755));
+  }
+
+  struct EnabledNodeCase {
+    const char* path;
+    const char* pattern;
+    const char* starnix_expected;
+  };
+  for (const auto& [path, pattern, starnix_expected] : {
+           EnabledNodeCase{
+               "/sys/kernel/mm/transparent_hugepage/enabled",
+               R"(^(\[always\] madvise never|always \[madvise\] never|always madvise \[never\]))"
+               "\n$",
+               "always madvise [never]\n",
+           },
+           EnabledNodeCase{"/sys/kernel/mm/lru_gen/enabled", "^0x[0-9a-fA-F]+\n$", "0x0000\n"},
+           EnabledNodeCase{"/sys/kernel/mm/pgsize_migration/enabled", "^[01]\n$", "0\n"},
+       }) {
+    SCOPED_TRACE(path);
+    if (test_helper::IsStarnix() || access(path, F_OK) == 0) {
+      struct stat st{};
+      ASSERT_THAT(stat(path, &st), SyscallSucceeds());
+      EXPECT_TRUE(S_ISREG(st.st_mode));
+      EXPECT_EQ(st.st_mode & 0777u, static_cast<mode_t>(0644));
+
+      std::string enabled;
+      ASSERT_TRUE(files::ReadFileToString(path, &enabled));
+      EXPECT_THAT(enabled, ContainsRegex(pattern));
+      if (test_helper::IsStarnix()) {
+        EXPECT_EQ(enabled, starnix_expected);
+      }
+
+      if (test_helper::IsStarnix() ? geteuid() == 0 : access(path, W_OK) == 0) {
+        fbl::unique_fd fd(open(path, O_WRONLY | O_CLOEXEC));
+        ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+        if (!test_helper::IsStarnix() &&
+            std::string_view(path) == "/sys/kernel/mm/pgsize_migration/enabled" &&
+            sysconf(_SC_PAGESIZE) != 4096) {
+          // On non-4 KB Android GKI Linux kernels, `store_pgsize_migration_enabled` returns `n` as
+          // a no-op before parsing input.
+          EXPECT_THAT(write(fd.get(), "invalid\n", 8), SyscallSucceedsWithValue(8));
+        } else {
+          EXPECT_THAT(write(fd.get(), "invalid\n", 8), SyscallFailsWithErrno(EINVAL));
+        }
+
+        std::string after_write;
+        ASSERT_TRUE(files::ReadFileToString(path, &after_write));
+        EXPECT_EQ(after_write, enabled);
+      }
+    }
   }
 }
 
