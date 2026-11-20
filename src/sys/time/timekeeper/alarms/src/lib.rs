@@ -124,7 +124,7 @@ async fn request_stack_trace() {
 }
 
 /// Waits on a future, but if the future takes longer than `TIMEOUT_SECONDS`, we log a warning and
-/// a stack trace. A stack trace is requested at most once once for each call.
+/// request a driver stack trace. A stack trace is requested at most once for each call.
 macro_rules! log_long_op {
     ($fut:expr) => {{
         use futures::FutureExt;
@@ -146,8 +146,6 @@ macro_rules! log_long_op {
                     log::warn!("unexpected blocking: long-running async op at {}:{}. Report to `componentId:1408151`",
                         file!(), line!());
                     if !logged {
-                        #[cfg(all(target_os = "fuchsia", not(doc)))]
-                        ::debug::backtrace_request_all_threads();
                         fasync::Task::local(request_stack_trace()).detach();
                     }
                     logged = true;
