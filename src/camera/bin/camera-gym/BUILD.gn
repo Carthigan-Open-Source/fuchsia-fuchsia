@@ -171,7 +171,7 @@ cc_test_executable("camera_gym_test_bin") {
   testonly = true
   sources = [ "camera_gym_test.cc" ]
   deps = [
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/camera/bin/camera-gym:lib",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
@@ -188,7 +188,7 @@ cc_test_executable("stream_cycler_test_bin") {
   testonly = true
   sources = [ "stream_cycler_test.cc" ]
   deps = [
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/camera/bin/camera-gym:lib",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",

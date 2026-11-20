@@ -56,7 +56,7 @@ cc_test_executable("component_unittest_exe") {
 
   deps = [
     "//sdk/lib/sys/cpp",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/utils/component",
     "//src/lib/testing/loop_fixture",

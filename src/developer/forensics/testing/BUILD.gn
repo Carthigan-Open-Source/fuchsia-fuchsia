@@ -24,7 +24,7 @@ source_set("unit_test_fixture") {
   public_deps = [
     "//sdk/lib/inspect/testing/cpp",
     "//sdk/lib/sys/cpp",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//sdk/lib/syslog/cpp",
     "//sdk/lib/vfs/cpp",
     "//src/developer/forensics/testing/stubs:cobalt",

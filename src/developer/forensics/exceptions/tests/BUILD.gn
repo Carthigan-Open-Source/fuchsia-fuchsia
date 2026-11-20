@@ -48,7 +48,7 @@ cc_test_executable("exception_broker_config_test_exe") {
 
   deps = [
     "//sdk/lib/inspect/testing/cpp",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/developer/forensics/exceptions:lib",
     "//src/lib/fsl",
     "//src/lib/fxl",
@@ -94,7 +94,7 @@ cc_test_executable("exception_broker_unittest_exe") {
     "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/developer/forensics/exceptions:constants",
     "//src/developer/forensics/exceptions:lib",
     "//src/developer/forensics/exceptions/handler:lib",

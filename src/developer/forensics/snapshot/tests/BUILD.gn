@@ -34,7 +34,7 @@ cc_test_executable("snapshotter_unittest_exe") {
     "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/snapshot:snapshotter",
     "//src/developer/forensics/testing/stubs:data_provider",

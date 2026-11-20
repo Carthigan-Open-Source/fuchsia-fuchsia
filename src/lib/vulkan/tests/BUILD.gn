@@ -61,7 +61,7 @@ test("test_image_pipe_swapchain") {
   ]
   deps = [
     "//sdk/lib/fdio",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//sdk/lib/ui/scenic/cpp",
     "//src/lib/debug:backtrace-request",
     "//src/lib/fsl",
@@ -111,7 +111,7 @@ test("test_image_pipe_swapchain_hermetic") {
   deps = [
     ":test_swapchain_hermetic",
     ":test_swapchain_hermetic_display",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/lib/debug:backtrace-request",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",

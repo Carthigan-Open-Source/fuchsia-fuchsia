@@ -149,7 +149,7 @@ group("common_test_deps") {
   testonly = true
   public_deps = [
     "//sdk/lib/stdcompat",
-    "//sdk/lib/sys/cpp/testing:unit",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//sdk/lib/vfs/cpp",
     "//src/connectivity/weave/adaptation",
     "//src/lib/fxl/test:gtest_main",
