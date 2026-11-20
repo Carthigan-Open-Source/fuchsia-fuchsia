@@ -384,6 +384,7 @@ group("non_hermetic_deps") {
     "//sdk/lib/fdio:fdio.build_id",
     "//sdk/lib/svc:svc.build_id",
     "//sdk/lib/syslog/cpp:backend_fuchsia_globals.build_id",
+    "//sdk/lib/vfs/internal:vfs_internal.build_id",
     "//third_party/boringssl:crypto-shared.build_id",
   ]
 
