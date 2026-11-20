@@ -43,6 +43,7 @@ exports_files(
         "//examples/components/storage:__pkg__",
         "//examples/tests/rust:__pkg__",
         "//src/connectivity/bluetooth/core/bt-gap:__pkg__",
+        "//src/developer/zxsh:__pkg__",
         "//src/diagnostics/lib/sampler-config:__pkg__",
         "//src/diagnostics/log_listener:__pkg__",
         "//src/lib/files:__pkg__",
@@ -73,7 +74,6 @@ exports_files(
         "//src/sys/test_manager/debug_data_processor:__pkg__",
         "//src/sys/test_runners/gunit:__pkg__",
         "//src/virtualization/bin/vmm/device:__pkg__",
-        "//src/zircon/bin/zxsh:__pkg__",
         "//zircon/system/ulib/debugdata/test:__pkg__",
     ],
 )

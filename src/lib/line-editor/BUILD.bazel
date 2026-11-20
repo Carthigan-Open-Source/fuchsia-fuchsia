@@ -25,8 +25,8 @@ rustc_library(
     visibility = [
         "//src/connectivity/bluetooth/lib/bt-repl:__pkg__",
         "//src/connectivity/lowpan/tools/lowpanctl:__pkg__",
+        "//src/developer/zxsh:__pkg__",
         "//src/power/battery-manager/battery-cli:__pkg__",
-        "//src/zircon/bin/zxsh:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
