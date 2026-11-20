@@ -59,7 +59,6 @@ fuchsia_driver_component("address_space_driver") {
   dml_label = ":goldfish_address_space-dml"
   component_name = "goldfish_address_space"
   deps = [ ":address_space_driver-driver" ]
-  info = "meta/address_space_driver-info.json"
 }
 
 fuchsia_driver_package("goldfish_address_space") {

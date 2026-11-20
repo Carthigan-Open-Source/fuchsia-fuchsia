@@ -81,7 +81,6 @@ fuchsia_component_manifest("xhci-manifest") {
 }
 
 fuchsia_driver_component("xhci") {
-  info = "meta/xhci-info.json"
   cm_label = ":xhci-manifest"
   deps = [ ":xhci-driver" ]
 }

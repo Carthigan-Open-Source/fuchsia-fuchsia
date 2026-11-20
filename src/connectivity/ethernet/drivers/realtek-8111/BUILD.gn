@@ -46,7 +46,6 @@ if (current_cpu == "x64") {
     dml_label = ":realtek-8111-dml"
     component_name = "realtek-8111"
     deps = [ ":realtek-8111-driver" ]
-    info = "meta/realtek-8111-info.json"
   }
 
   fuchsia_driver_package("package") {

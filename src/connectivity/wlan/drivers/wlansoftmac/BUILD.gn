@@ -74,7 +74,6 @@ fuchsia_driver_component("wlansoftmac_driver") {
   dml_label = ":wlansoftmac-dml"
   component_name = "wlansoftmac"
   deps = [ ":wlansoftmac_driver-driver" ]
-  info = "meta/wlansoftmac.json"
 }
 
 fuchsia_driver_package("wlansoftmac") {

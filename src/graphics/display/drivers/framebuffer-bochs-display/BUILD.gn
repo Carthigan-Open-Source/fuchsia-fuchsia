@@ -50,7 +50,6 @@ fuchsia_driver_component("framebuffer-bochs-display") {
   dml_label = ":framebuffer-bochs-display-dml"
   component_name = "framebuffer-bochs-display"
   deps = [ ":driver" ]
-  info = "meta/framebuffer-bochs-display-info.json"
 }
 
 fuchsia_driver_package("package") {

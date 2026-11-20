@@ -107,7 +107,6 @@ fuchsia_component_manifest("dwc3-manifest") {
 }
 
 fuchsia_driver_component("dwc3") {
-  info = "meta/dwc3-info.json"
   cm_label = ":dwc3-manifest"
   deps = [
     ":dwc3-driver",

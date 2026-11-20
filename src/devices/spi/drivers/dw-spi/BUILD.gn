@@ -93,7 +93,6 @@ fuchsia_driver_component("dw-spi") {
     ":bind_rules",
     ":dw-spi-driver",
   ]
-  info = "meta/dw-spi-info.json"
 }
 
 fuchsia_driver_package("package") {

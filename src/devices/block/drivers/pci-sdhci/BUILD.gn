@@ -46,7 +46,6 @@ fuchsia_driver_component("pci-sdhci") {
     ":pci-sdhci-bind",
     ":pci-sdhci-driver",
   ]
-  info = "meta/pci-sdhci-info.json"
 }
 
 fuchsia_driver_package("package") {

@@ -109,7 +109,6 @@ fuchsia_structured_config_cpp_elf_lib("x86-config") {
 fuchsia_driver_component("platform-bus-x86") {
   cm_label = ":manifest"
   deps = [ ":platform-bus-x86-driver" ]
-  info = "meta/platform-bus-x86-info.json"
 }
 
 if (current_cpu == "x64") {

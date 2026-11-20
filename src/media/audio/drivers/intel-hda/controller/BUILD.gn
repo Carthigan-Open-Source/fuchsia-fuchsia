@@ -133,7 +133,6 @@ fuchsia_cc_driver("intel-hda-driver") {
 fuchsia_driver_component("intel-hda") {
   component_name = "intel-hda"
   deps = [ ":intel-hda-driver" ]
-  info = "meta/intel-hda-info.json"
   dml_label = ":intel-hda-dml"
 }
 

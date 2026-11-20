@@ -72,7 +72,6 @@ fuchsia_cc_driver("aml-ethernet-driver") {
 fuchsia_driver_component("aml-ethernet") {
   component_name = "aml-ethernet"
   deps = [ ":aml-ethernet-driver" ]
-  info = "meta/aml-ethernet-info.json"
   dml_label = ":aml-ethernet-dml"
 }
 

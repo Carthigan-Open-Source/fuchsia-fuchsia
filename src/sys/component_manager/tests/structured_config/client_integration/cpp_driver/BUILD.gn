@@ -43,7 +43,6 @@ fuchsia_driver_component("receiver_component") {
   testonly = true
   cm_label = ":receiver_manifest"
   deps = [ ":receiver_driver" ]
-  info = "receiver-info.json"
 }
 
 fuchsia_structured_config_cpp_elf_lib("receiver_config") {

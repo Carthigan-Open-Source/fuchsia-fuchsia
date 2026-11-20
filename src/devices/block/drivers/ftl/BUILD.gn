@@ -45,7 +45,6 @@ fuchsia_driver_component("ftl") {
   component_name = "ftl"
   dml_label = ":ftl-dml"
   deps = [ ":ftl-driver" ]
-  info = "meta/ftl-info.json"
 }
 
 fuchsia_driver_package("package") {

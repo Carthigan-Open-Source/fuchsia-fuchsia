@@ -60,7 +60,6 @@ fuchsia_driver_component("network-device") {
     ":network-device-driver",
     ":network-device_bind",
   ]
-  info = "meta/network-device-info.json"
 }
 
 fuchsia_driver_package("package") {

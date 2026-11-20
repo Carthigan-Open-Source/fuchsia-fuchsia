@@ -60,7 +60,6 @@ fuchsia_cc_driver("dwmac-driver") {
 fuchsia_driver_component("dwmac") {
   component_name = "dwmac"
   deps = [ ":dwmac-driver" ]
-  info = "meta/dwmac-info.json"
   dml_label = ":dwmac-dml"
 }
 

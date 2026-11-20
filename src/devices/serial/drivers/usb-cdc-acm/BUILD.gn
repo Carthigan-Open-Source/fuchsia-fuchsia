@@ -66,7 +66,6 @@ fuchsia_driver_component("usb-cdc-acm") {
     ":*",
     "//src/devices/serial:drivers",
   ]
-  info = "meta/usb-cdc-acm-info.json"
   component_name = "usb-cdc-acm"
   deps = [ ":usb-cdc-acm-driver" ]
   dml_label = ":usb-cdc-acm-dml"
@@ -115,7 +114,6 @@ fuchsia_cc_driver("fake-usb-cdc-acm-driver") {
 }
 
 fuchsia_driver_component("fake-usb-cdc-acm") {
-  info = "meta/fake-usb-cdc-acm-info.json"
   component_name = "fake-usb-cdc-acm"
   deps = [ ":fake-usb-cdc-acm-driver" ]
   dml_label = ":fake-usb-cdc-acm-dml"

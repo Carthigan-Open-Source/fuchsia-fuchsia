@@ -37,7 +37,6 @@ fuchsia_driver_component("integration-test") {
   testonly = true
   component_name = "integration-test"
   deps = [ ":integration-test-driver" ]
-  info = "meta/integration-test-info.json"
   manifest = "meta/integration-test.cml"
 }
 

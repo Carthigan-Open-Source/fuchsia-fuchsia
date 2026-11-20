@@ -55,7 +55,6 @@ fuchsia_cc_driver("fuchsia_driver") {
 }
 
 fuchsia_driver_component("driver") {
-  info = "meta/driver-info.json"
   component_name = "intel-spi-flash"
   manifest = "meta/intel-spi-flash.cml"
   deps = [ ":fuchsia_driver" ]

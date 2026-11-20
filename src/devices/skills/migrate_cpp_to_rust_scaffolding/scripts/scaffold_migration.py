@@ -200,10 +200,6 @@ impl Driver for %s {
         )
         gn_content = gn_content.replace('":bind"', f'"{args.bind_target}"')
         gn_content = gn_content.replace(
-            'info = "meta/{{snake_case PROJECT_NAME}}_info.json"',
-            f'info = "meta/{args.name}-info.json"',
-        )
-        gn_content = gn_content.replace(
             'fuchsia_unittest_package("{{snake_case PROJECT_NAME}}-unit-test-pkg")',
             f'fuchsia_unittest_package("{args.name}-rust-test-pkg")',
         )

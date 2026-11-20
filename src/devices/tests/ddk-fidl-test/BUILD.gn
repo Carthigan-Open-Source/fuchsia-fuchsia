@@ -36,7 +36,6 @@ fuchsia_cc_driver("fidl-wire-driver-driver") {
 fuchsia_driver_component("fidl-wire-driver") {
   component_name = "fidl-wire-driver"
   deps = [ ":fidl-wire-driver-driver" ]
-  info = "meta/fidl-wire-driver-info.json"
   manifest = "meta/fidl-wire-driver.cml"
 }
 
@@ -72,7 +71,6 @@ fuchsia_cc_driver("fidl-async-wire-driver-driver") {
 fuchsia_driver_component("fidl-async-wire-driver") {
   component_name = "fidl-async-wire-driver"
   deps = [ ":fidl-async-wire-driver-driver" ]
-  info = "meta/fidl-async-wire-driver-info.json"
   manifest = "meta/fidl-async-wire-driver.cml"
 }
 

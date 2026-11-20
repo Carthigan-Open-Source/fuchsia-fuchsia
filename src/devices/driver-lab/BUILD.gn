@@ -208,7 +208,6 @@ fuchsia_driver_component("component") {
     ":bind",
     ":driver",
   ]
-  info = "meta/lab_proxy_info.json"
 }
 
 fuchsia_driver_package("pkg") {

@@ -39,5 +39,4 @@ fuchsia_driver_component("fake-usb-peripheral") {
   testonly = true
   cm_label = ":fake-usb-peripheral-manifest"
   deps = [ ":fake-usb-peripheral-driver" ]
-  info = "meta/fake-usb-peripheral-info.json"
 }

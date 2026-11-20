@@ -61,7 +61,6 @@ fuchsia_cc_driver("aml-thermal-driver") {
 }
 
 fuchsia_driver_component("aml-thermal") {
-  info = "meta/aml-thermal-info.json"
   component_name = "aml-thermal"
   deps = [ ":aml-thermal-driver" ]
   manifest = "meta/aml-thermal.cml"

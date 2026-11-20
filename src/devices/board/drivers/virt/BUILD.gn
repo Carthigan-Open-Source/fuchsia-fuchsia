@@ -61,7 +61,6 @@ if (current_cpu == "arm64" || current_cpu == "riscv64") {
   fuchsia_driver_component("virt") {
     component_name = "virt"
     deps = [ ":virt-driver" ]
-    info = "meta/virt-info.json"
     manifest = "meta/virt.cml"
   }
 

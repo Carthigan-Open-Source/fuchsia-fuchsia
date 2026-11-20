@@ -16,6 +16,7 @@ description: >
 ## Goals and Strategy
 
 Based on the migration goals:
+
 - **Coexistence**: The C++ driver remains available while the Rust driver is
   developed.
 - **Naming**: To avoid collisions and allow building both, the Rust driver
@@ -40,6 +41,7 @@ Run the script from the Fuchsia root directory:
 ```
 
 Example:
+
 ```bash
 ./src/devices/skills/migrate_cpp_to_rust_scaffolding/scripts/scaffold_migration.py \
   --name my-driver \
@@ -48,6 +50,7 @@ Example:
 ```
 
 The script performs the following actions:
+
 1.  Creates `src/lib.rs` with basic driver registration (if it doesn't exist).
 2.  Creates `meta/<driver-name>-rust.cml` component manifest.
 3.  Appends the Rust driver, component, and test targets to `BUILD.gn` (using
@@ -70,26 +73,11 @@ The script performs the following actions:
 After running the script, perform the following manual steps to complete the
 setup:
 
-### 1. Add Driver Info
-
-The `fuchsia_driver_component` target requires an `info` field pointing to a
-JSON file containing driver metadata (e.g., `meta/component-info.json`). Add
-this field to the generated target in `BUILD.gn`. If the C++ driver already has
-an info file, reuse it.
-
-Example:
-```gn
-fuchsia_driver_component("my-driver-rust-component") {
-  ...
-  info = "meta/my-driver-info.json"
-}
-```
-
-### 2. Verify Build
+### 1. Verify Build
 
 Run `fx build` to ensure both drivers compile correctly.
 
-### 3. Add Tests
+### 2. Add Tests
 
 Add tests for the Rust driver and include them in CQ/CI.
 
@@ -143,6 +131,7 @@ To satisfy `all_drivers_list.txt` validation, keep the `fuchsia_cc_driver` and
 ### Step C: Use 4 Manifests
 
 Create 4 manifests to handle the binary name mapping:
+
 1.  `meta/my-driver.cml`: Points to `my-driver.so` (C++ active).
 2.  `meta/my-driver-cpp.cml`: Points to `my-driver-cpp.so` (C++ inactive).
 3.  `meta/my-driver-rust.cml`: Points to `my-driver-rust.so` (Rust inactive).

@@ -45,7 +45,6 @@ fuchsia_cc_driver("fuchsia_driver") {
 }
 
 fuchsia_driver_component("cr50-spi-driver") {
-  info = "meta/cr50-spi-driver-info.json"
   deps = [ ":fuchsia_driver" ]
   dml_label = ":cr50-spi-driver-dml"
 }

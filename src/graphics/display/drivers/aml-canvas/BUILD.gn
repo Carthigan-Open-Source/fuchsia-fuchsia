@@ -71,7 +71,6 @@ fuchsia_cc_driver("aml-canvas-driver") {
 fuchsia_driver_component("aml-canvas") {
   component_name = "aml-canvas"
   deps = [ ":aml-canvas-driver" ]
-  info = "meta/aml-canvas-info.json"
   dml_label = ":aml-canvas-dml"
 }
 

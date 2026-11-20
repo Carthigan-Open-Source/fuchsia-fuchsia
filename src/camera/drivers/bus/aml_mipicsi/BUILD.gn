@@ -74,7 +74,6 @@ fuchsia_driver_component("aml_mipicsi_driver") {
     ":aml_mipi_bind",
     ":aml_mipicsi_driver-driver",
   ]
-  info = "meta/aml_mipicsi_driver-info.json"
 }
 
 fuchsia_driver_package("driver_package") {

@@ -137,14 +137,12 @@ fuchsia_driver_component("ufs-pci") {
   component_name = "ufs-pci"
   dml_label = ":ufs-pci-dml"
   deps = [ ":ufs-pci-driver" ]
-  info = "meta/ufs-info.json"
 }
 
 fuchsia_driver_component("ufs-pdev") {
   component_name = "ufs-pdev"
   cm_label = ":ufs-pdev-manifest"
   deps = [ ":ufs-pdev-driver" ]
-  info = "meta/ufs-info.json"
 }
 
 fuchsia_structured_config_cpp_elf_lib("ufs-config") {
@@ -175,7 +173,6 @@ fuchsia_driver_component("ufs-rust-pci") {
     ":ufs-pci-bind",
     ":ufs_rust",
   ]
-  info = "meta/ufs-info.json"
 }
 
 fuchsia_driver_package("ufs-rust-pci-package") {
@@ -196,7 +193,6 @@ fuchsia_driver_component("ufs-rust-pdev") {
     ":ufs-pdev-bind",
     ":ufs_rust",
   ]
-  info = "meta/ufs-info.json"
 }
 
 # Both `ufs-rust-pdev` and `ufs-rust-pci` include `meta/ufs-rust.shard.cml`,

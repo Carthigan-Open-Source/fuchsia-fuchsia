@@ -60,7 +60,6 @@ fuchsia_driver_component("usb-cdc-ecm") {
   component_name = "usb-cdc-ecm"
   dml_label = ":usb-cdc-ecm-dml"
   deps = [ ":usb-cdc-ecm-driver" ]
-  info = "meta/usb-cdc-ecm-info.json"
 }
 
 fuchsia_driver_package("package") {

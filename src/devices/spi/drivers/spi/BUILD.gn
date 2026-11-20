@@ -88,7 +88,6 @@ fuchsia_driver_component("spi") {
     "//src/devices/bus/drivers/platform/test:*",
     "//src/devices/spi:drivers",
   ]
-  info = "meta/spi-info.json"
   component_name = "spi"
   dml_label = ":spi-dml"
   deps = [ ":spi-driver" ]

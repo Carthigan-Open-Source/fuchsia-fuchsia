@@ -66,7 +66,6 @@ fuchsia_cc_driver("igc-driver") {
 fuchsia_driver_component("igc") {
   component_name = "igc"
   deps = [ ":igc-driver" ]
-  info = "meta/igc-info.json"
   dml_label = ":igc-dml"
 }
 

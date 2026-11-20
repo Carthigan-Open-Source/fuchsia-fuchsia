@@ -82,7 +82,6 @@ fuchsia_driver_component("driver") {
     ":fuchsia_driver",
     ":imx227_bind",
   ]
-  info = "meta/driver-info.json"
 }
 
 fuchsia_driver_package("imx227") {

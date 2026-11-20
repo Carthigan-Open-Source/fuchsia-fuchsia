@@ -38,7 +38,6 @@ fuchsia_cc_driver("pl031-rtc-driver") {
 
 fuchsia_driver_component("pl031-rtc") {
   dml_label = ":pl031-rtc-dml"
-  info = "meta/pl031-rtc-info.json"
   component_name = "pl031-rtc"
   deps = [ ":pl031-rtc-driver" ]
 }

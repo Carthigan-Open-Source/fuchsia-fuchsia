@@ -59,7 +59,6 @@ fuchsia_driver_component("aml-cpu-legacy") {
   dml_label = ":aml-cpu-legacy-dml"
   component_name = "aml-cpu-legacy"
   deps = [ ":aml-cpu-legacy-driver" ]
-  info = "meta/aml-cpu-legacy-info.json"
 }
 
 fuchsia_driver_package("package") {

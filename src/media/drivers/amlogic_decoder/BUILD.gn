@@ -74,7 +74,6 @@ if (target_cpu == "arm64") {
   fuchsia_driver_component("amlogic_video_decoder-component") {
     component_name = "amlogic_video_decoder"
     deps = [ ":amlogic_video_decoder-driver" ]
-    info = "meta/amlogic_video_decoder-info.json"
     dml_label = ":amlogic_video_decoder-dml"
   }
 

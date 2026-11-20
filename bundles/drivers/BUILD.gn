@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/drivers/check_included_drivers.gni")
-import("//build/drivers/create_all_drivers_doc.gni")
 
 # Group including all drivers in the fuchsia repo except for templates.
 group("drivers-not-templates") {
@@ -40,10 +39,4 @@ check_included_drivers("drivers-build-only") {
     ":drivers-not-templates",
     "//tools/create/goldens/my-driver-cpp:component",
   ]
-}
-
-# Group including all drivers to extract documentation from.
-create_all_drivers_doc("create_all_drivers_doc") {
-  testonly = true
-  deps = [ ":drivers-not-templates" ]
 }

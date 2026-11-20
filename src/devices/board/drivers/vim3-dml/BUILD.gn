@@ -149,7 +149,6 @@ fuchsia_unittest_package("vim3-dml-unittests") {
 fuchsia_driver_component("component") {
   component_name = "vim3-dml"
   cm_label = ":gen-board-config_manifest"
-  info = "meta/vim3-dml-info.json"
   deps = [
     ":board-config",
     ":vim3-dml-bind",

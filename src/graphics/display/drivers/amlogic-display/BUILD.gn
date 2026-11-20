@@ -168,7 +168,6 @@ fuchsia_structured_config_cpp_elf_lib("structured-config") {
 
 fuchsia_driver_component("amlogic-display") {
   cm_label = ":amlogic-display-manifest"
-  info = "meta/amlogic-display-info.json"
   deps = [ ":amlogic-display-driver" ]
 }
 
