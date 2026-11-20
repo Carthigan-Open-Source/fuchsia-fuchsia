@@ -2596,16 +2596,12 @@ impl MemoryManagerState {
 
         let mut bytes_mapped_in_range = 0;
         let mut num_new_locked_bytes = 0;
-        let mut lazy_writable_addrs = SmallVec::<[UserAddress; 1]>::new();
         for (range, mapping) in self.mappings.range(start_addr..end_addr) {
             let clamped_start = std::cmp::max(range.start, start_addr);
             let clamped_end = std::cmp::min(range.end, end_addr);
             bytes_mapped_in_range += (clamped_end - clamped_start) as u64;
             if !mapping.flags().contains(MappingFlags::LOCKED) {
                 num_new_locked_bytes += (clamped_end - clamped_start) as u64;
-            }
-            if mapping.can_write() && Self::can_promote_lazy_private(mapping) {
-                lazy_writable_addrs.push(range.start);
             }
         }
 
@@ -2624,6 +2620,39 @@ impl MemoryManagerState {
             return Ok(());
         }
 
+        let kernel = current_task.kernel();
+        let failed_to_lock =
+            self.lock_range(context, kernel, start_addr..end_addr, released_mappings)?;
+
+        if !on_fault && !kernel.features.mlock_always_onfault {
+            self.populate_locked_range(context, start_addr..end_addr)?;
+        }
+
+        if failed_to_lock { error!(ENOMEM) } else { Ok(()) }
+    }
+
+    /// Locks the mappings in `range`, which must be non-empty, page-aligned, and fully mapped:
+    /// marks them `LOCKED`, materializes them in `user_vmar`, and pins their memory as configured
+    /// by `mlock_pin_flavor`. Neither checks `RLIMIT_MEMLOCK` nor populates the range.
+    ///
+    /// Returns whether `range` contains `PROT_NONE` mappings, which are locked, but can't be
+    /// populated.
+    fn lock_range(
+        &mut self,
+        context: &MappingContext,
+        kernel: &Kernel,
+        range: Range<UserAddress>,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<bool, Errno> {
+        let Range { start: start_addr, end: end_addr } = range;
+
+        let mut lazy_writable_addrs = SmallVec::<[UserAddress; 1]>::new();
+        for (range, mapping) in self.mappings.range(start_addr..end_addr) {
+            if mapping.can_write() && Self::can_promote_lazy_private(mapping) {
+                lazy_writable_addrs.push(range.start);
+            }
+        }
+
         // The first write to a writable `LAZY_PRIVATE_FILE` mapping moves it onto a copy-on-write
         // child of the file VMO, and the write paths can't move an mlock pin. Move these mappings
         // before locking them instead. Userspace can't observe the difference.
@@ -2637,7 +2666,7 @@ impl MemoryManagerState {
             }
             let (range, mapping) = (range.clone(), mapping.clone());
             let _ = self.promote_to_private_child(
-                Some(current_task.kernel()),
+                Some(kernel),
                 context,
                 range,
                 mapping,
@@ -2665,14 +2694,11 @@ impl MemoryManagerState {
             }
 
             if !mapping.flags().contains(MappingFlags::LOCKED) {
-                let shadow_mapping = match current_task.kernel().features.mlock_pin_flavor {
+                let shadow_mapping = match kernel.features.mlock_pin_flavor {
                     // Pin the memory by mapping the backing memory into the high priority vmar.
-                    MlockPinFlavor::ShadowProcess => Some(self.pin_in_mlock_shadow_process(
-                        current_task.kernel(),
-                        context,
-                        &range,
-                        &mapping,
-                    )?),
+                    MlockPinFlavor::ShadowProcess => {
+                        Some(self.pin_in_mlock_shadow_process(kernel, context, &range, &mapping)?)
+                    }
 
                     // Relying on VMAR-level operations means just flags are set per-mapping.
                     MlockPinFlavor::Noop | MlockPinFlavor::VmarAlwaysNeed => None,
@@ -2703,7 +2729,7 @@ impl MemoryManagerState {
         }
 
         // Apply the hint before populating, so that a populate failure does not skip it.
-        match current_task.kernel().features.mlock_pin_flavor {
+        match kernel.features.mlock_pin_flavor {
             MlockPinFlavor::VmarAlwaysNeed => {
                 context
                     .user_vmar
@@ -2714,66 +2740,74 @@ impl MemoryManagerState {
             MlockPinFlavor::Noop | MlockPinFlavor::ShadowProcess => (),
         }
 
-        if !on_fault && !current_task.kernel().features.mlock_always_onfault {
-            // Populate the range, as required by mlock(2). Private mappings that are writable in
-            // the VMAR are committed. Unmodified private file mappings are prefetched instead, as
-            // COMMIT would break copy-on-write without `set_cow_modified()`, and so are
-            // userfaultfd ranges, as COMMIT would fill missing pages behind its back. Other
-            // accessible mappings are prefetched. Populating stops at the first PROT_NONE mapping.
-            // Batch the same operation on the nearby ranges together.
-            let mut current_op: Option<(zx::VmarOp, UserAddress, usize)> = None;
+        Ok(failed_to_lock)
+    }
 
-            for (range, mapping) in self.mappings.range(start_addr..end_addr) {
-                let sub_start = std::cmp::max(range.start, start_addr);
-                let sub_end = std::cmp::min(range.end, end_addr);
-                debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
-                let sub_len = sub_end - sub_start;
+    /// Populates the locked `range`, as required by mlock(2). `range` must be page-aligned and
+    /// already materialized in `user_vmar` (e.g., by `lock_range()`). Populating stops at the
+    /// first `PROT_NONE` mapping.
+    fn populate_locked_range(
+        &self,
+        context: &MappingContext,
+        range: Range<UserAddress>,
+    ) -> Result<(), Errno> {
+        let Range { start: start_addr, end: end_addr } = range;
+        // Batch the same operation on the nearby ranges together.
+        let mut current_op: Option<(zx::VmarOp, UserAddress, usize)> = None;
 
-                // TODO(https://fxbug.dev/579404355): PREFETCH does not allocate non-pager-backed
-                // shared memory (shared anonymous, memfd, tmpfs). Consider also using COMMIT in
-                // those cases.
-                let new_op = if mapping.vmar_flags().contains(MappingFlags::WRITE)
-                    && !mapping.flags().intersects(MappingFlags::SHARED | MappingFlags::UFFD)
+        for (range, mapping) in self.mappings.range(start_addr..end_addr) {
+            let sub_start = std::cmp::max(range.start, start_addr);
+            let sub_end = std::cmp::min(range.end, end_addr);
+            debug_assert!(sub_start < sub_end, "mappings.range() yields intersecting ranges");
+            let sub_len = sub_end - sub_start;
+
+            // Private mappings that are writable in the VMAR are committed. Unmodified private
+            // file mappings are prefetched instead, as COMMIT would break copy-on-write without
+            // `set_cow_modified()`, and so are userfaultfd ranges, as COMMIT would fill missing
+            // pages behind its back. Other accessible mappings are prefetched.
+            // TODO(https://fxbug.dev/579404355): PREFETCH does not allocate non-pager-backed
+            // shared memory (shared anonymous, memfd, tmpfs). Consider also using COMMIT in
+            // those cases.
+            let new_op = if mapping.vmar_flags().contains(MappingFlags::WRITE)
+                && !mapping.flags().intersects(MappingFlags::SHARED | MappingFlags::UFFD)
+            {
+                zx::VmarOp::COMMIT
+            } else if mapping
+                .flags()
+                .intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXEC)
+            {
+                zx::VmarOp::PREFETCH
+            } else {
+                break;
+            };
+
+            match current_op {
+                Some((cur_op, cur_start, cur_len))
+                    if cur_op == new_op && cur_start.checked_add(cur_len) == Some(sub_start) =>
                 {
-                    zx::VmarOp::COMMIT
-                } else if mapping
-                    .flags()
-                    .intersects(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXEC)
-                {
-                    zx::VmarOp::PREFETCH
-                } else {
-                    break;
-                };
-
-                match current_op {
-                    Some((cur_op, cur_start, cur_len))
-                        if cur_op == new_op
-                            && cur_start.checked_add(cur_len) == Some(sub_start) =>
-                    {
-                        current_op = Some((cur_op, cur_start, cur_len + sub_len));
-                    }
-                    Some((cur_op, cur_start, cur_len)) => {
-                        context
-                            .user_vmar
-                            .op_range(cur_op, cur_start.ptr(), cur_len)
-                            .map_err(Self::mlock_op_range_status_to_errno)?;
-                        current_op = Some((new_op, sub_start, sub_len));
-                    }
-                    None => {
-                        current_op = Some((new_op, sub_start, sub_len));
-                    }
+                    current_op = Some((cur_op, cur_start, cur_len + sub_len));
                 }
-            }
-
-            if let Some((cur_op, cur_start, cur_len)) = current_op {
-                context
-                    .user_vmar
-                    .op_range(cur_op, cur_start.ptr(), cur_len)
-                    .map_err(Self::mlock_op_range_status_to_errno)?;
+                Some((cur_op, cur_start, cur_len)) => {
+                    context
+                        .user_vmar
+                        .op_range(cur_op, cur_start.ptr(), cur_len)
+                        .map_err(Self::mlock_op_range_status_to_errno)?;
+                    current_op = Some((new_op, sub_start, sub_len));
+                }
+                None => {
+                    current_op = Some((new_op, sub_start, sub_len));
+                }
             }
         }
 
-        if failed_to_lock { error!(ENOMEM) } else { Ok(()) }
+        if let Some((cur_op, cur_start, cur_len)) = current_op {
+            context
+                .user_vmar
+                .op_range(cur_op, cur_start.ptr(), cur_len)
+                .map_err(Self::mlock_op_range_status_to_errno)?;
+        }
+
+        Ok(())
     }
 
     fn mlock_op_range_status_to_errno(e: zx::Status) -> Errno {
