@@ -33,7 +33,7 @@ if (is_host) {
     tests = [ "build_utils_test.py" ]
     inputs = [ "//build/bazel/wrapper.bazel.sh" ]
     deps = [
-      ":bazel_invocation",
+      ":bazel_besproxy_wrap",
       ":build_utils",
     ]
   }
@@ -247,6 +247,21 @@ if (is_host) {
     deps = [ ":bazel_build_flags" ]
   }
 
+  python_library("bazel_besproxy_wrap") {
+    sources = [ "bazel_besproxy_wrap.py" ]
+    library_deps = [
+      ":bazel_invocation",
+      ":build_utils",
+      "//build/auth:auth_env",
+      "//build/resultstore:rsclient",
+    ]
+  }
+
+  python_build_time_tests("bazel_besproxy_wrap_test") {
+    tests = [ "bazel_besproxy_wrap_test.py" ]
+    deps = [ ":bazel_besproxy_wrap" ]
+  }
+
   python_build_time_tests("bazel_label_mapper_test") {
     tests = [ "bazel_label_mapper_test.py" ]
     deps = [ ":bazel_label_mapper" ]
@@ -316,6 +331,7 @@ group("tests") {
   deps = [
     ":bazel_action_file_copy_utils_test($host_toolchain)",
     ":bazel_action_utils_test($host_toolchain)",
+    ":bazel_besproxy_wrap_test($host_toolchain)",
     ":bazel_build_args_test($host_toolchain)",
     ":bazel_build_events_test($host_toolchain)",
     ":bazel_build_flags_test($host_toolchain)",

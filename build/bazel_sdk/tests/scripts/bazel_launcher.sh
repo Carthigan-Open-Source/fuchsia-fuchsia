@@ -268,6 +268,16 @@ if [[ "${FUCHSIA_BAZEL_PRINT_COMMANDS:-}" == "1" ]]; then
   echo >&2 "RUN_COMMAND: (cd ${_WORKSPACE_DIR@Q} && ${_FINAL_CMD[*]@Q})"
 fi
 
+# Delegate to bazel_besproxy_wrap.py, which intercepts the Build Event Stream
+# (BES) with besproxy when Buildminder is active, or transparently passes
+# through to the raw Bazel command when inactive.
+readonly _BAZEL_BESPROXY_WRAP="${_FUCHSIA_SOURCE_DIR}/build/bazel/scripts/bazel_besproxy_wrap.py"
+
 # Do not 'exec' here so that the shell process remains alive until the command
 # exits, ensuring that the EXIT trap triggers to clean up _INVOCATION_BAZELRC.
-cd "${_WORKSPACE_DIR}" && "${_FINAL_CMD[@]}"
+cd "${_WORKSPACE_DIR}" && env "PYTHONPATH=${_FUCHSIA_SOURCE_DIR}" \
+  "${_PYTHON_PREBUILT_DIR}/bin/python3" -S "${_BAZEL_BESPROXY_WRAP}" \
+  --fuchsia-dir="${_FUCHSIA_SOURCE_DIR}" \
+  --log-dir="${_OUTPUT_BASE}" \
+  -- \
+  "${_FINAL_CMD[@]}"

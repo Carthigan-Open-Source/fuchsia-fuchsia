@@ -17,6 +17,7 @@
     "build/bazel/module_extensions.bzl": 1,
     "build/bazel/rules/host_tests/host_shac_test.bzl": 1,
     "build/bazel/scripts/bazel_source_path_mapper.py": 1,
+    "build/bazel/scripts/bazel_besproxy_wrap.py": 1,
     "build/bazel/scripts/bazel_tool.py": 1,
     "build/bazel/scripts/build_utils.py": 4,
     "build/bazel/scripts/build_utils_test.py": 1,
