@@ -91,6 +91,13 @@ pub trait PartitionClient {
     }
 
     /// Flushes any buffered writes on this partition to persistent storage.
+    ///
+    /// Implementations must not hold unflushed write data exclusively in per-instance memory:
+    /// writes must either be dispatched to the underlying storage device (so flushing a freshly
+    /// opened [`PartitionClient`] persists them) or stored in board-level state owned by
+    /// [`BoardPartitions`] and persisted by [`BoardPartitions::flush`]. This allows callers such
+    /// as [`crate::partition_io::PartitionIo`] to evict broken sessions and retry flushes on a
+    /// newly opened client without losing buffered writes.
     async fn flush(&self) -> Result<(), zx::Status> {
         Ok(())
     }
@@ -938,13 +945,18 @@ pub(crate) mod tests {
     /// In-memory [`BoardPartitions`] for unit tests.
     pub(crate) struct FakeBoardPartitions {
         partitions: RefCell<HashMap<String, Option<FakePartitionClient>>>,
+        pub(crate) opens: Rc<Cell<u32>>,
         pub(crate) flushes: Rc<Cell<u32>>,
     }
 
     impl FakeBoardPartitions {
         /// Creates an empty [`FakeBoardPartitions`].
         pub(crate) fn new() -> Self {
-            Self { partitions: RefCell::new(HashMap::new()), flushes: Rc::new(Cell::new(0)) }
+            Self {
+                partitions: RefCell::new(HashMap::new()),
+                opens: Rc::new(Cell::new(0)),
+                flushes: Rc::new(Cell::new(0)),
+            }
         }
 
         /// Registers an in-memory partition named `name` filled with `fill`.
@@ -977,6 +989,7 @@ pub(crate) mod tests {
             partition_name: &str,
             _block_dir: &fidl_next::ClientEnd<fio::Directory>,
         ) -> Result<Box<dyn PartitionClient>, zx::Status> {
+            self.opens.set(self.opens.get() + 1);
             match self.partitions.borrow().get(partition_name) {
                 Some(Some(client)) => Ok(Box::new(client.clone())),
                 Some(None) => Err(zx::Status::NOT_FOUND),
