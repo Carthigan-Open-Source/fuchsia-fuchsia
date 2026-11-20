@@ -58,24 +58,73 @@ fuchsia_test_component("usb-function-fidl-test-component") {
 }
 
 template("fake_usb_peripheral_config") {
-  fuchsia_structured_config_values(target_name) {
-    cm_label = "//src/devices/usb/testing/usb-function-fidl-test/fake-usb-peripheral:fake-usb-peripheral-manifest"
-    component_name = "fake-usb-peripheral"
-    values = {
-      usb_class = invoker.usb_class
-      usb_subclass = invoker.usb_subclass
-      usb_protocol = invoker.usb_protocol
-      if (defined(invoker.usb_vid)) {
-        usb_vid = invoker.usb_vid
-      } else {
-        usb_vid = 0
-      }
-      if (defined(invoker.usb_pid)) {
-        usb_pid = invoker.usb_pid
-      } else {
-        usb_pid = 0
-      }
+  _usb_vid = 0
+  if (defined(invoker.usb_vid)) {
+    _usb_vid = invoker.usb_vid
+  }
+
+  _usb_pid = 0
+  if (defined(invoker.usb_pid)) {
+    _usb_pid = invoker.usb_pid
+  }
+
+  _cml_target = "${target_name}_cml"
+  _generated_cml = "${target_gen_dir}/${target_name}.cml"
+
+  generated_file(_cml_target) {
+    testonly = true
+    visibility = [ ":*" ]
+    outputs = [ _generated_cml ]
+    output_conversion = "json"
+    contents = {
+      capabilities = [
+        {
+          config = "fuchsia.usb.test.UsbClass"
+          type = "uint8"
+          value = invoker.usb_class
+        },
+        {
+          config = "fuchsia.usb.test.UsbSubclass"
+          type = "int16"
+          value = invoker.usb_subclass
+        },
+        {
+          config = "fuchsia.usb.test.UsbProtocol"
+          type = "int16"
+          value = invoker.usb_protocol
+        },
+        {
+          config = "fuchsia.usb.test.UsbVid"
+          type = "uint16"
+          value = _usb_vid
+        },
+        {
+          config = "fuchsia.usb.test.UsbPid"
+          type = "uint16"
+          value = _usb_pid
+        },
+      ]
+      expose = [
+        {
+          config = [
+            "fuchsia.usb.test.UsbClass",
+            "fuchsia.usb.test.UsbSubclass",
+            "fuchsia.usb.test.UsbProtocol",
+            "fuchsia.usb.test.UsbVid",
+            "fuchsia.usb.test.UsbPid",
+          ]
+          from = "self"
+        },
+      ]
     }
+  }
+
+  fuchsia_component(target_name) {
+    testonly = true
+    visibility = [ ":*" ]
+    component_name = "fake-usb-peripheral-config"
+    manifest = _generated_cml
+    manifest_deps = [ ":${_cml_target}" ]
   }
 }
 

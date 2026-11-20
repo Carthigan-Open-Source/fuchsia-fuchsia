@@ -87,23 +87,9 @@ fuchsia_test_component("usb-virtual-bus-tester-function-fidl-test-component") {
   deps = [ "//src/devices/usb/testing/usb-function-fidl-test:usb_function_fidl_test_bin" ]
 }
 
-fuchsia_structured_config_values(
-    "usb-virtual-bus-tester-peripheral-config-values") {
-  cm_label = "//src/devices/usb/testing/usb-function-fidl-test/fake-usb-peripheral:fake-usb-peripheral-manifest"
-  component_name = "fake-usb-peripheral"
-  values = {
-    usb_class = 255
-    usb_subclass = 0
-    usb_protocol = 0
-    usb_vid = 6353  # 0x18D1 (fuchsia.usb.test.BIND_USB_VID.TEST)
-    usb_pid = 2  # 0x0002 (fuchsia.usb.test.BIND_USB_PID.TEST)
-  }
-}
-
 fuchsia_test_package("usb-virtual-bus-tester-function-fidl-test") {
   test_components = [ ":usb-virtual-bus-tester-function-fidl-test-component" ]
   deps = [
-    ":usb-virtual-bus-tester-peripheral-config-values",
     "virtual-bus-tester-function",
     "//sdk/lib/driver_test_realm:driver_manager_test",
     "//sdk/lib/driver_test_realm:fake_resolver",

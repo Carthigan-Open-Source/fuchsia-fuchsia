@@ -47,6 +47,14 @@ async fn serve_usb_function(
     Ok(())
 }
 
+const PERIPHERAL_CONFIG_CAPABILITIES: [&str; 5] = [
+    "fuchsia.usb.test.UsbClass",
+    "fuchsia.usb.test.UsbSubclass",
+    "fuchsia.usb.test.UsbProtocol",
+    "fuchsia.usb.test.UsbVid",
+    "fuchsia.usb.test.UsbPid",
+];
+
 async fn run_fidl_test() -> Result<()> {
     // Setup mock UsbFunction
     let mock = Arc::new(MockUsbFunction::new());
@@ -73,9 +81,37 @@ async fn run_fidl_test() -> Result<()> {
         )
         .await?;
 
-    // Offer UsbFunctionService from provider to DTR
-    let offer = Capability::service::<fusb_function::UsbFunctionServiceMarker>().into();
-    let offers = vec![offer];
+    // Offer UsbFunctionService (and optional per-package peripheral config overrides) to DTR.
+    // Packages that do not bundle `fake-usb-peripheral-config.cm` rely on `fake-usb-peripheral`'s
+    // inline CML defaults.
+    let mut offers = vec![Capability::service::<fusb_function::UsbFunctionServiceMarker>().into()];
+    if std::path::Path::new("/pkg/meta/fake-usb-peripheral-config.cm").exists() {
+        let peripheral_config = builder
+            .add_child(
+                "peripheral_config",
+                "#meta/fake-usb-peripheral-config.cm",
+                ChildOptions::new(),
+            )
+            .await?;
+
+        let config_decl = builder.get_component_decl(&peripheral_config).await?;
+        let mut provider_decl = builder.get_component_decl(&provider).await?;
+        provider_decl.capabilities = provider_decl
+            .capabilities
+            .into_vec()
+            .into_iter()
+            .chain(config_decl.capabilities)
+            .collect();
+        provider_decl.exposes =
+            provider_decl.exposes.into_vec().into_iter().chain(config_decl.exposes).collect();
+        builder.replace_component_decl(&provider, provider_decl).await?;
+
+        offers.extend(
+            PERIPHERAL_CONFIG_CAPABILITIES
+                .into_iter()
+                .map(|cap| Capability::configuration(cap).into()),
+        );
+    }
 
     let dtr_args = fdt::RealmArgs {
         root_driver: Some("fuchsia-boot:///dtr#meta/test-parent-sys.cm".to_string()),
