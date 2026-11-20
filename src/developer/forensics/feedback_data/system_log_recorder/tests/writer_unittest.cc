@@ -48,7 +48,7 @@ class WriterTest : public UnitTestFixture {
     const int32_t severity, const std::string& text,
     const zx::duration timestamp_offset = zx::duration(0),
     const std::vector<std::string>& tags = {}) {
-  return ::fpromise::ok(testing::BuildLogMessage(severity, text, timestamp_offset, tags));
+  return ::fpromise::ok(forensics::BuildLogMessage(severity, text, timestamp_offset, tags));
 }
 
 // Only change "X" for one character. i.e. X -> 12 is not allowed.
@@ -100,7 +100,7 @@ TEST_F(WriterTest, VerifyFileOrdering) {
   // Set up the writer such that each file can fit 1 log message. When consuming a message the
   // end of block signal will be sent and a new empty file will be produced from file rotation.
   // From this behavior although we use 4 files, we only expect to retrieve the last 3 messages.
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize;
@@ -162,7 +162,7 @@ TEST_F(WriterTest, VerifyFileOrdering) {
 TEST_F(WriterTest, VerifyEncoderInput) {
   // Set up the writer such that each file can fit 2 log messages. We will then write 4 messages
   // and expect that the encoder receives 2 reset signals and encodes 2 log messages in each block.
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize * 2;
@@ -197,7 +197,7 @@ TEST_F(WriterTest, VerifyEncoderInput) {
 }
 
 TEST_F(WriterTest, WritesMessages) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   // Set up the writer such that each file can fit 2 log messages and the "!!! DROPPED..."
@@ -242,7 +242,7 @@ TEST_F(WriterTest, WritesMessages) {
 
 TEST_F(WriterTest, VerifyCompressionRatio) {
   // Generate 2x data when decoding. The decoder data output is not useful, just its size.
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   LogMessageStore store(kMaxLogLineSize * 4, kMaxLogLineSize * 4, GetIdentityRedactor(),
@@ -266,7 +266,7 @@ TEST_F(WriterTest, VerifyCompressionRatio) {
 }
 
 TEST_F(WriterTest, VerifyProductionEcoding) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   // Set up the writer such that one file contains 5 log messages.
@@ -301,7 +301,7 @@ TEST_F(WriterTest, VerifyProductionEcoding) {
 }
 
 TEST_F(WriterTest, FilesAlreadyPresent) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   {
@@ -350,7 +350,7 @@ TEST_F(WriterTest, FilesAlreadyPresent) {
 
 TEST_F(WriterTest, FailCreateDirectory) {
   // Don't set up kRootDirectory
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
 
   // Set up the writer such that each file can fit 2 log messages and the "!!! DROPPED..."
   // string.
@@ -389,7 +389,7 @@ TEST_F(WriterTest, FailCreateDirectory) {
 }
 
 TEST_F(WriterTest, DirectoryDisappears) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   // Set up the writer such that each file can fit 2 log messages and the "!!! DROPPED..."
@@ -428,7 +428,7 @@ TEST_F(WriterTest, DirectoryDisappears) {
 }
 
 TEST_F(WriterTest, IgnoreNonNumericFiles) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
   ASSERT_TRUE(files::CreateDirectory(kWriteDirectory));
 
@@ -449,7 +449,7 @@ TEST_F(WriterTest, IgnoreNonNumericFiles) {
 }
 
 TEST_F(WriterTest, FlushAndReadLogs) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize * 5;
@@ -485,7 +485,7 @@ TEST_F(WriterTest, FlushAndReadLogs) {
 }
 
 TEST_F(WriterTest, FlushAndReadLogsEmptyLogs) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize * 5;
@@ -505,7 +505,7 @@ TEST_F(WriterTest, FlushAndReadLogsEmptyLogs) {
 }
 
 TEST_F(WriterTest, FlushAndReadLogsDetectsCachePurgeOnLogsDirectoryDeletion) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize * 5;
@@ -530,7 +530,7 @@ TEST_F(WriterTest, FlushAndReadLogsDetectsCachePurgeOnLogsDirectoryDeletion) {
 }
 
 TEST_F(WriterTest, FlushAndReadLogsSufficientCoverageAfterMinFilesWritten) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const StorageSize kBlockSize = kMaxLogLineSize;
@@ -572,7 +572,7 @@ TEST_F(WriterTest, FlushAndReadLogsSufficientCoverageAfterMinFilesWritten) {
 }
 
 TEST_F(WriterTest, WriteReturnsCachePurgedWhenLogsDirectoryDeleted) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   LogMessageStore store(kMaxLogLineSize * 10, kMaxLogLineSize * 10, GetIdentityRedactor(),
@@ -591,7 +591,7 @@ TEST_F(WriterTest, WriteReturnsCachePurgedWhenLogsDirectoryDeleted) {
 }
 
 TEST_F(WriterTest, WriteReopensFileAfterPurge) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   LogMessageStore store(kMaxLogLineSize * 10, kMaxLogLineSize * 10, GetIdentityRedactor(),
@@ -616,7 +616,7 @@ TEST_F(WriterTest, WriteReopensFileAfterPurge) {
 }
 
 TEST_F(WriterTest, EvictsPreviousBootFilesOldestFirstBeforeCurrentBoot) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   // Use boot sequence numbers 2 and 10, and file numbers 5 and 10, so lexicographical order
@@ -697,7 +697,7 @@ TEST_F(WriterTest, EvictsPreviousBootFilesOldestFirstBeforeCurrentBoot) {
 }
 
 TEST_F(WriterTest, EvictsMultipleFilesInLoopWhenBudgetShrinks) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const std::string boot_0_dir = files::JoinPath(kPreviousLogsDirectory, "0");
@@ -737,7 +737,7 @@ TEST_F(WriterTest, EvictsMultipleFilesInLoopWhenBudgetShrinks) {
 }
 
 TEST_F(WriterTest, PreviousBootDeletedUnderneathWriter) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const std::string boot_0_dir = files::JoinPath(kPreviousLogsDirectory, "0");
@@ -784,7 +784,7 @@ TEST_F(WriterTest, PreviousBootDeletedUnderneathWriter) {
 }
 
 TEST_F(WriterTest, CurrentBootGetsWholeBudgetAfterPreviousBootsArePurged) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
   memfs_manager.Create(kRootDirectory);
 
   const std::string boot_0_dir = files::JoinPath(kPreviousLogsDirectory, "0");

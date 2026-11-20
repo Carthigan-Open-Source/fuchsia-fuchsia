@@ -77,7 +77,7 @@ TEST_F(StartupAnnotationsTest, Keys) {
 }
 
 TEST_F(StartupAnnotationsTest, Values_FilesPresent) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
 
   memfs_manager.Create("/boot/config/build_info");
   memfs_manager.Create("/config/build-info");
@@ -168,7 +168,7 @@ TEST_F(StartupAnnotationsTest, Values_FilesMissing) {
 }
 
 TEST_F(StartupAnnotationsTest, BackstopTime_Invalid) {
-  testing::ScopedMemFsManager memfs_manager;
+  ScopedMemFsManager memfs_manager;
 
   memfs_manager.Create("/boot/config/build_info");
 

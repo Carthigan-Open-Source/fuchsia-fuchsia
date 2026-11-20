@@ -30,7 +30,7 @@ using ConsumeResult = LogMessageStore::ConsumeResult;
     const int32_t severity, const std::string& text,
     const zx::duration timestamp_offset = zx::duration(0),
     const std::vector<std::string>& tags = {}) {
-  return ::fpromise::ok(testing::BuildLogMessage(severity, text, timestamp_offset, tags));
+  return ::fpromise::ok(forensics::BuildLogMessage(severity, text, timestamp_offset, tags));
 }
 
 // Only change "X" for one character. i.e. X -> 12 is not allowed.

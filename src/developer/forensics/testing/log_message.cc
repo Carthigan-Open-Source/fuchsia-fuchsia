@@ -9,7 +9,6 @@
 #include <cstdint>
 
 namespace forensics {
-namespace testing {
 namespace {
 
 constexpr zx::time_boot kLogMessageBaseTimestamp = zx::time_boot(zx::sec(15604).to_nsecs());
@@ -31,5 +30,4 @@ fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::st
   return msg;
 }
 
-}  // namespace testing
 }  // namespace forensics

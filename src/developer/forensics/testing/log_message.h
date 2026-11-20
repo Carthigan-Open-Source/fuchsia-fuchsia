@@ -12,7 +12,6 @@
 #include <vector>
 
 namespace forensics {
-namespace testing {
 
 // Returns a LogMessage with the given severity, message and optional tags.
 //
@@ -22,7 +21,6 @@ fuchsia_logger::LogMessage BuildLogMessage(const int32_t severity, const std::st
                                            const zx::duration timestamp_offset = zx::duration(0),
                                            const std::vector<std::string>& tags = {});
 
-}  // namespace testing
 }  // namespace forensics
 
 #endif  // SRC_DEVELOPER_FORENSICS_TESTING_LOG_MESSAGE_H_

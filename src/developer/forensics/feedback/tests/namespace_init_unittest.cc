@@ -23,7 +23,6 @@
 namespace forensics::feedback {
 namespace {
 
-using testing::BuildLogMessage;
 using ::testing::IsEmpty;
 using ::testing::TestParamInfo;
 using ::testing::UnorderedElementsAre;
