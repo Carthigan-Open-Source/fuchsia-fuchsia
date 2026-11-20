@@ -3674,7 +3674,7 @@ alias(
 )
 
 alias(
-    name = "zeroize-1.9.0",
+    name = "zeroize-1.9.1",
     actual = "//third_party/rust_crates/forks/zeroize:zeroize",
     tags = ["manual"],
     visibility = ["//third_party/rust_crates:zeroize_visibility"],
