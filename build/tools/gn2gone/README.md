@@ -31,6 +31,9 @@ gn2gone --fuchsia_dir "$FUCHSIA_DIR" scan [-v] [--json]
 gn2gone query //sdk/fidl/fuchsia.nand:fuchsia.nand
 gn2gone query //tools/lib/color
 
+# Find hand-written empty GN test groups and their static/dynamic callers.
+gn2gone empty-groups [--json]
+
 # Unsync READY directories (all of them, or the ones listed; --waves repeats
 # until no READY directories remain). Edits the working tree only; review,
 # then commit each repository yourself.
@@ -131,7 +134,8 @@ stripped annotation or attribute.
 
 ## Interface
 
-*   [`cmd/main.go`](./cmd/main.go): CLI with `scan`, `query` and `unsync`.
+*   [`cmd/main.go`](./cmd/main.go): CLI with `scan`, `query`, `empty-groups`,
+    and `unsync`.
     Flags: `--fuchsia_dir` (default `$FUCHSIA_DIR`), `--gn_bin` (default: the
     prebuilt under `--fuchsia_dir`), `--json`, `-v`, `--waves`, `--workers`,
     `--batch`.
@@ -148,6 +152,8 @@ stripped annotation or attribute.
     targets `bazel_test_suite()`s reach.
 *   [`scan.go`](./scan.go): `Index.Scan()`, `ScanAll()`, `Query()`;
     `DirReport`, `Reference`, `State`, `Mode`.
+*   [`emptygroups.go`](./emptygroups.go): `Index.EmptyGroups()`, `EmptyGroup`
+    (read-only discovery of hand-written empty test groups and their callers).
 *   [`unsync.go`](./unsync.go): `Index.PlanUnsync()`, `Plan.Apply()`, and
     `UnsyncWaves()`.
 
@@ -195,8 +201,8 @@ stripped annotation or attribute.
 
 ## Side Effects
 
-*   `scan` and `query` only read files. They exit non-zero if any GN file
-    fails to parse. They start `gn` subprocesses
+*   `scan`, `query`, and `empty-groups` only read files. They exit non-zero if
+    any GN file fails to parse. They start `gn` subprocesses
     (`--workers` at a time) and read `BUILD.bazel` files for test wiring.
 *   `unsync` deletes or rewrites `BUILD.gn` files, removes lines from parent
     test groups, strips `@bazel2gn:` annotations and GN-only macro attributes

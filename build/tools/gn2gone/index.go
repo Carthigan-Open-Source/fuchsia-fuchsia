@@ -55,6 +55,13 @@ type Target struct {
 	localAssigned map[string]bool
 	// InCondition is true if the target is inside an `if`/`else`.
 	InCondition bool
+	// InLoop is true if the target is inside a `foreach`.
+	InLoop bool
+	// InTemplate is true if the target is inside a `template` definition.
+	InTemplate bool
+	// HasInnerControlFlow is true if an `if`/`else` or `foreach` block appears
+	// inside the target's body.
+	HasInnerControlFlow bool
 	// Condition is the innermost enclosing condition as written, e.g.
 	// "is_host", or "!(is_host)" in an `else` block; "" outside conditions.
 	Condition string
@@ -231,6 +238,8 @@ type walkCtx struct {
 	scopeOwner  string
 	callArgOf   string
 	inCondition bool
+	inLoop      bool
+	inTemplate  bool
 	condition   string
 	// suffix is set while walking an expression appended to an existing
 	// value (see Literal.Suffix). Lists reset it: their entries are separate
@@ -286,12 +295,17 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 				Region:      w.region(n.Line()),
 				Template:    n.Value,
 				InCondition: ctx.inCondition,
+				InLoop:      ctx.inLoop,
+				InTemplate:  ctx.inTemplate,
 				Condition:   ctx.condition,
 			}
 			if args != nil && len(args.Child) > 0 && args.Child[0].Type == "LITERAL" {
 				newTarget.Name = strings.Trim(args.Child[0].Value, `"`)
 			}
 			w.fi.Targets = append(w.fi.Targets, newTarget)
+		}
+		if ctx.target != nil && n.Value == "foreach" {
+			ctx.target.HasInnerControlFlow = true
 		}
 		if args != nil {
 			actx := nctx
@@ -301,6 +315,12 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 		if block != nil {
 			bctx := nctx
 			bctx.callArgOf = ""
+			switch n.Value {
+			case "foreach":
+				bctx.inLoop = true
+			case "template":
+				bctx.inTemplate = true
+			}
 			if newTarget != nil {
 				bctx.target = newTarget
 				bctx.attr = ""
@@ -314,6 +334,9 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 	case "CONDITION":
 		// Children: the condition, the `if` block, and an optional `else`
 		// block or nested `else if` CONDITION.
+		if ctx.target != nil {
+			ctx.target.HasInnerControlFlow = true
+		}
 		nctx := ctx
 		nctx.inCondition = true
 		cond := ""

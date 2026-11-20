@@ -43,6 +43,9 @@ the tool.
 5.  `Index.Scan` ([`scan.go`](./scan.go)) classifies each reference as an
     exemption, cleanup, or blocker, checks test wiring
     ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`.
+    `Index.EmptyGroups` ([`emptygroups.go`](./emptygroups.go)) separately finds
+    hand-written empty `IsTestGroup` targets outside `RegionBelow` and their
+    static/dynamic callers.
 6.  `PlanUnsync` / `Apply` / `UnsyncWaves` ([`unsync.go`](./unsync.go)) edit
     `BUILD.gn` and `BUILD.bazel` files.
 
