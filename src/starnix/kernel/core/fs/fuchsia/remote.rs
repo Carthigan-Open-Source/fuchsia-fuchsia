@@ -55,7 +55,7 @@ use starnix_uapi::{
     mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
@@ -1890,14 +1890,39 @@ fn get_or_init_remote_memory(
 }
 
 struct RemoteFileObject<I> {
-    was_written: AtomicBool,
+    /// Tracks whether data written through this open file description still needs a close-time
+    /// flush. Bit 0 is the dirty flag; the upper bits form a monotonic write generation so
+    /// `sync` and `flush` only clear the dirty bit if no concurrent write raced with them.
+    dirty_write_state: AtomicU64,
 
     _phantom: std::marker::PhantomData<fn() -> I>,
 }
 
 impl<I> Default for RemoteFileObject<I> {
     fn default() -> Self {
-        Self { was_written: AtomicBool::new(false), _phantom: std::marker::PhantomData }
+        Self { dirty_write_state: AtomicU64::new(0), _phantom: std::marker::PhantomData }
+    }
+}
+
+impl<I> RemoteFileObject<I> {
+    const DIRTY_BIT: u64 = 1;
+    const GENERATION_STEP: u64 = 2;
+
+    fn mark_written(&self) {
+        let _ = self.dirty_write_state.try_update(Ordering::Release, Ordering::Relaxed, |state| {
+            Some(state.wrapping_add(Self::GENERATION_STEP) | Self::DIRTY_BIT)
+        });
+    }
+
+    fn clear_dirty_if_unchanged(&self, expected: u64) {
+        if expected & Self::DIRTY_BIT != 0 {
+            let _ = self.dirty_write_state.compare_exchange(
+                expected,
+                expected & !Self::DIRTY_BIT,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -1990,12 +2015,23 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
     fileops_impl_seekable!();
 
     fn flush(&self, file: &FileObject, _current_task: &CurrentTask) {
-        if self.was_written.swap(false, Ordering::Relaxed)
-            && let Some(node) = file.node().downcast_ops::<RemoteNode<RemoteIo>>()
+        let state = self.dirty_write_state.load(Ordering::Acquire);
+        if state & Self::DIRTY_BIT == 0 {
+            return;
+        }
+        if let Some(node) = file.node().downcast_ops::<RemoteNode<RemoteIo>>()
             && let Ok(proxy) = node.node.io.clone_proxy()
         {
             let _ = proxy.close(zx::MonotonicInstant::INFINITE);
         }
+        self.clear_dirty_if_unchanged(state);
+    }
+
+    fn sync(&self, file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
+        let state = self.dirty_write_state.load(Ordering::Acquire);
+        file.node().ops().sync(file.node(), current_task)?;
+        self.clear_dirty_if_unchanged(state);
+        Ok(())
     }
 
     fn read(
@@ -2023,7 +2059,7 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
             // truncated, then the size might not be accurate, but we track that separately and
             // `get_size` will fetch the file size from the remote end in that case.
             if written > 0 {
-                self.was_written.store(true, Ordering::Relaxed);
+                self.mark_written();
                 file.node().update_info(|info| {
                     if offset + written > info.size {
                         info.size = offset + written;
@@ -2663,8 +2699,8 @@ mod test {
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::{SocketFile, SocketMessageFlags};
     use crate::vfs::{
-        DirectoryMode, EpollFileObject, LookupContext, Namespace, SymlinkMode, TimeUpdateType,
-        UnlinkKind, WhatToMount,
+        DirectoryMode, EpollFileObject, FdFlags, LookupContext, Namespace, SymlinkMode,
+        TimeUpdateType, UnlinkKind, WhatToMount,
     };
     use assert_matches::assert_matches;
     use fidl::endpoints::{ServerEnd, create_request_stream};
@@ -4448,6 +4484,10 @@ mod test {
         get_backing_memory_count: AtomicU32,
         get_xattr_count: AtomicU32,
         set_xattr_count: AtomicU32,
+        clone_count: AtomicU32,
+        close_count: AtomicU32,
+        sync_count: AtomicU32,
+        sync_status: Mutex<Option<zx::Status>>,
         file_size: AtomicUsize,
         write_offsets: Mutex<Vec<u64>>,
         open_paths: Mutex<Vec<String>>,
@@ -4456,12 +4496,13 @@ mod test {
         data: Mutex<Vec<u8>>,
         get_attrs_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        sync_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
     }
 
     impl MockRemoteFs {
         async fn handle_file_requests(
             self: Arc<Self>,
-            mut stream: fio::FileRequestStream,
+            stream: fio::FileRequestStream,
             control_handle: fio::FileControlHandle,
             attributes_query: fio::NodeAttributesQuery,
         ) {
@@ -4493,126 +4534,172 @@ mod test {
                 ..Default::default()
             };
             let _ = control_handle.send_on_representation(fio::Representation::File(info));
-            while let Some(Ok(request)) = stream.next().await {
-                match request {
-                    fio::FileRequest::GetAttributes { responder, .. } => {
-                        // Spawn a separate task so that we can handle concurrent calls.
-                        let this = self.clone();
-                        fasync::Task::spawn(async move {
-                            this.get_attrs_count.fetch_add(1, Ordering::SeqCst);
-                            let size = this.file_size.load(Ordering::SeqCst) as u64;
-                            let hook = this.get_attrs_hook.lock().take();
-                            if let Some(hook) = hook {
-                                hook.await;
-                            }
-                            responder
-                                .send(Ok((
-                                    &fio::MutableNodeAttributes { ..Default::default() },
-                                    &fio::ImmutableNodeAttributes {
-                                        id: Some(2),
-                                        link_count: Some(1),
-                                        content_size: Some(size),
-                                        storage_size: Some(size),
-                                        ..Default::default()
-                                    },
-                                )))
-                                .unwrap();
-                        })
-                        .detach();
-                    }
-                    fio::FileRequest::GetExtendedAttribute { name, responder } => {
-                        self.get_xattr_count.fetch_add(1, Ordering::SeqCst);
-                        match self.xattrs.lock().get(&name).cloned() {
-                            Some(val) => {
-                                responder.send(Ok(fio::ExtendedAttributeValue::Bytes(val))).unwrap()
-                            }
-                            None => responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap(),
+            self.handle_file_stream(stream).await;
+        }
+
+        fn handle_file_stream(
+            self: Arc<Self>,
+            mut stream: fio::FileRequestStream,
+        ) -> futures::future::BoxFuture<'static, ()> {
+            async move {
+                let mut sub_tasks = Vec::new();
+                while let Some(Ok(request)) = stream.next().await {
+                    match request {
+                        fio::FileRequest::Clone { request, .. } => {
+                            self.clone_count.fetch_add(1, Ordering::SeqCst);
+                            let self_clone = Arc::clone(&self);
+                            sub_tasks.push(fasync::Task::spawn(async move {
+                                let stream =
+                                    ServerEnd::<fio::FileMarker>::new(request.into_channel())
+                                        .into_stream();
+                                self_clone.handle_file_stream(stream).await;
+                            }));
                         }
-                    }
-                    fio::FileRequest::SetExtendedAttribute { name, value, responder, .. } => {
-                        self.set_xattr_count.fetch_add(1, Ordering::SeqCst);
-                        if let fio::ExtendedAttributeValue::Bytes(bytes) = value {
-                            self.xattrs.lock().insert(name, bytes);
+                        fio::FileRequest::GetAttributes { responder, .. } => {
+                            // Spawn a separate task so that we can handle concurrent calls.
+                            let this = self.clone();
+                            fasync::Task::spawn(async move {
+                                this.get_attrs_count.fetch_add(1, Ordering::SeqCst);
+                                let size = this.file_size.load(Ordering::SeqCst) as u64;
+                                let hook = this.get_attrs_hook.lock().take();
+                                if let Some(hook) = hook {
+                                    hook.await;
+                                }
+                                responder
+                                    .send(Ok((
+                                        &fio::MutableNodeAttributes { ..Default::default() },
+                                        &fio::ImmutableNodeAttributes {
+                                            id: Some(2),
+                                            link_count: Some(1),
+                                            content_size: Some(size),
+                                            storage_size: Some(size),
+                                            ..Default::default()
+                                        },
+                                    )))
+                                    .unwrap();
+                            })
+                            .detach();
                         }
-                        responder.send(Ok(())).unwrap();
-                    }
-                    fio::FileRequest::RemoveExtendedAttribute { name, responder } => {
-                        if self.xattrs.lock().remove(&name).is_some() {
+                        fio::FileRequest::GetExtendedAttribute { name, responder } => {
+                            self.get_xattr_count.fetch_add(1, Ordering::SeqCst);
+                            match self.xattrs.lock().get(&name).cloned() {
+                                Some(val) => responder
+                                    .send(Ok(fio::ExtendedAttributeValue::Bytes(val)))
+                                    .unwrap(),
+                                None => {
+                                    responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap()
+                                }
+                            }
+                        }
+                        fio::FileRequest::SetExtendedAttribute {
+                            name, value, responder, ..
+                        } => {
+                            self.set_xattr_count.fetch_add(1, Ordering::SeqCst);
+                            if let fio::ExtendedAttributeValue::Bytes(bytes) = value {
+                                self.xattrs.lock().insert(name, bytes);
+                            }
                             responder.send(Ok(())).unwrap();
-                        } else {
-                            responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap();
                         }
-                    }
-                    fio::FileRequest::ReadAt { count, offset, responder } => {
-                        let data = self.data.lock();
-                        let start = std::cmp::min(offset as usize, data.len());
-                        let end = std::cmp::min(start + count as usize, data.len());
-                        responder.send(Ok(&data[start..end])).unwrap();
-                    }
-                    fio::FileRequest::WriteAt { offset, data, responder, .. } => {
-                        // Spawn a separate task so that we can test concurrent writes.
-                        let self_clone = Arc::clone(&self);
-                        fasync::Task::spawn(async move {
-                            self_clone.write_offsets.lock().push(offset);
-                            let end = offset as usize + data.len();
-                            {
-                                let mut mock_data = self_clone.data.lock();
-                                if end > mock_data.len() {
-                                    mock_data.resize(end, 0);
+                        fio::FileRequest::RemoveExtendedAttribute { name, responder } => {
+                            if self.xattrs.lock().remove(&name).is_some() {
+                                responder.send(Ok(())).unwrap();
+                            } else {
+                                responder.send(Err(zx::Status::NOT_FOUND.into_raw())).unwrap();
+                            }
+                        }
+                        fio::FileRequest::ReadAt { count, offset, responder } => {
+                            let data = self.data.lock();
+                            let start = std::cmp::min(offset as usize, data.len());
+                            let end = std::cmp::min(start + count as usize, data.len());
+                            responder.send(Ok(&data[start..end])).unwrap();
+                        }
+                        fio::FileRequest::WriteAt { offset, data, responder, .. } => {
+                            // Spawn a separate task so that we can test concurrent writes.
+                            let self_clone = Arc::clone(&self);
+                            fasync::Task::spawn(async move {
+                                self_clone.write_offsets.lock().push(offset);
+                                let end = offset as usize + data.len();
+                                {
+                                    let mut mock_data = self_clone.data.lock();
+                                    if end > mock_data.len() {
+                                        mock_data.resize(end, 0);
+                                    }
+                                    mock_data[offset as usize..end].copy_from_slice(&data);
                                 }
-                                mock_data[offset as usize..end].copy_from_slice(&data);
-                            }
-                            let mut current_size = self_clone.file_size.load(Ordering::SeqCst);
-                            while end > current_size {
-                                match self_clone.file_size.compare_exchange_weak(
-                                    current_size,
-                                    end,
-                                    Ordering::SeqCst,
-                                    Ordering::SeqCst,
-                                ) {
-                                    Ok(_) => break,
-                                    Err(actual) => current_size = actual,
+                                let mut current_size = self_clone.file_size.load(Ordering::SeqCst);
+                                while end > current_size {
+                                    match self_clone.file_size.compare_exchange_weak(
+                                        current_size,
+                                        end,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(actual) => current_size = actual,
+                                    }
                                 }
-                            }
-                            let hook = self_clone.write_hook.lock().take();
-                            if let Some(hook) = hook {
-                                hook.await;
-                            }
-                            responder.send(Ok(data.len() as u64)).unwrap();
-                        })
-                        .detach();
+                                let hook = self_clone.write_hook.lock().take();
+                                if let Some(hook) = hook {
+                                    hook.await;
+                                }
+                                responder.send(Ok(data.len() as u64)).unwrap();
+                            })
+                            .detach();
+                        }
+                        fio::FileRequest::Resize { length, responder, .. } => {
+                            self.file_size.store(length as usize, Ordering::SeqCst);
+                            responder.send(Ok(())).unwrap();
+                        }
+                        fio::FileRequest::Seek { origin, offset, responder } => {
+                            let new_offset = match origin {
+                                fio::SeekOrigin::Start => offset as u64,
+                                fio::SeekOrigin::Current => 0,
+                                fio::SeekOrigin::End => {
+                                    (self.file_size.load(Ordering::SeqCst) as i64 + offset) as u64
+                                }
+                            };
+                            responder.send(Ok(new_offset)).unwrap();
+                        }
+                        fio::FileRequest::GetBackingMemory { flags, responder } => {
+                            self.get_backing_memory_count.fetch_add(1, Ordering::SeqCst);
+                            let vmo = zx::Vmo::create(4096).unwrap();
+                            // Mirror fuchsia.io servers: only grant WRITE if it was requested.
+                            let vmo = if flags.contains(fio::VmoFlags::WRITE) {
+                                vmo
+                            } else {
+                                vmo.replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE)
+                                    .unwrap()
+                            };
+                            responder.send(Ok(vmo)).unwrap();
+                        }
+                        fio::FileRequest::Sync { responder } => {
+                            let self_clone = Arc::clone(&self);
+                            sub_tasks.push(fasync::Task::spawn(async move {
+                                self_clone.sync_count.fetch_add(1, Ordering::SeqCst);
+                                let hook = self_clone.sync_hook.lock().take();
+                                if let Some(hook) = hook {
+                                    hook.await;
+                                }
+                                let result = match self_clone.sync_status.lock().take() {
+                                    Some(status) => Err(status.into_raw()),
+                                    None => Ok(()),
+                                };
+                                responder.send(result).unwrap();
+                            }));
+                        }
+                        fio::FileRequest::Close { responder } => {
+                            self.close_count.fetch_add(1, Ordering::SeqCst);
+                            responder.send(Ok(())).unwrap();
+                            break;
+                        }
+                        _ => {}
                     }
-                    fio::FileRequest::Resize { length, responder, .. } => {
-                        self.file_size.store(length as usize, Ordering::SeqCst);
-                        responder.send(Ok(())).unwrap();
-                    }
-                    fio::FileRequest::Seek { origin, offset, responder } => {
-                        let new_offset = match origin {
-                            fio::SeekOrigin::Start => offset as u64,
-                            fio::SeekOrigin::Current => 0,
-                            fio::SeekOrigin::End => {
-                                (self.file_size.load(Ordering::SeqCst) as i64 + offset) as u64
-                            }
-                        };
-                        responder.send(Ok(new_offset)).unwrap();
-                    }
-                    fio::FileRequest::GetBackingMemory { flags, responder } => {
-                        self.get_backing_memory_count.fetch_add(1, Ordering::SeqCst);
-                        let vmo = zx::Vmo::create(4096).unwrap();
-                        // Mirror fuchsia.io servers: only grant WRITE if it was requested.
-                        let vmo = if flags.contains(fio::VmoFlags::WRITE) {
-                            vmo
-                        } else {
-                            vmo.replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE).unwrap()
-                        };
-                        responder.send(Ok(vmo)).unwrap();
-                    }
-                    fio::FileRequest::Close { responder } => {
-                        responder.send(Ok(())).unwrap();
-                    }
-                    _ => {}
+                }
+                for task in sub_tasks {
+                    let _ = task.await;
                 }
             }
+            .boxed()
         }
 
         fn handle_directory_requests(
@@ -5907,6 +5994,165 @@ mod test {
         })
         .await;
         fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_after_sync_skips_extra_fxfs_commit() {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_clone = commits.clone();
+        let (mut hooks, fs_hooks) = fxfs_testing::Hooks::new();
+        hooks.set_pre_commit(move |_transaction| {
+            commits_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(16384, 512)),
+            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+        )
+        .await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = RemoteFs::new_fs(
+                current_task.kernel(),
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("new_fs failed");
+            let ns = Namespace::new(fs);
+            let file = ns
+                .root()
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                .expect("create_node failed")
+                .open(&current_task, OpenFlags::RDWR)
+                .expect("open failed");
+            file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
+            file.sync(&current_task).expect("sync failed");
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+
+            // Data was already flushed by fsync(2), so close(2) should not trigger another flush.
+            let commits_before_close = commits.load(Ordering::SeqCst);
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(commits.load(Ordering::SeqCst), commits_before_close);
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remote_file_sync_clears_flush_state() {
+        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
+        let state = Arc::new(MockRemoteFs::default());
+        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = RemoteFs::new_fs(
+                &current_task.kernel(),
+                client.into_channel(),
+                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("failed to mount test remote FS");
+
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+            let mut context = LookupContext::default();
+            let file_node = root
+                .lookup_child(current_task, &mut context, "file".into())
+                .expect("lookup failed");
+
+            // 1. write -> sync -> close skips Clone + Close.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
+            file.sync(current_task).expect("sync failed");
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // 2. write -> data_sync -> close also skips Clone + Close.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("write failed");
+            file.data_sync(current_task).expect("data_sync failed");
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // 3. write -> sync -> write -> close still flushes the post-sync write.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"first")).expect("write failed");
+            file.sync(current_task).expect("sync failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"second")).expect("write failed");
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 3);
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 1);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 1);
+
+            // 4. A failed sync must not clear dirty state, so close still flushes.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"retry")).expect("write failed");
+            *state.sync_status.lock() = Some(zx::Status::IO);
+            assert_eq!(file.sync(current_task), error!(EIO));
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 4);
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 2);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 2);
+
+            // 5. A concurrent write racing with an in-flight sync must still be flushed on close.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"before")).expect("write failed");
+
+            let sync_entered = Arc::new(Barrier::new(2));
+            let release_sync = Arc::new(Barrier::new(2));
+            let sync_done = Arc::new(Barrier::new(2));
+            {
+                let sync_entered = Arc::clone(&sync_entered);
+                let release_sync = Arc::clone(&release_sync);
+                *state.sync_hook.lock() = Some(Box::pin(async move {
+                    sync_entered.async_wait().await;
+                    release_sync.async_wait().await;
+                }));
+            }
+
+            let file_for_sync = file.clone();
+            let sync_done_for_thread = Arc::clone(&sync_done);
+            current_task.kernel().kthreads.spawner().spawn_from_request(
+                SpawnRequestBuilder::new()
+                    .with_sync_closure(move |current_task| {
+                        file_for_sync.sync(current_task).expect("sync failed");
+                        drop(file_for_sync);
+                        sync_done_for_thread.wait();
+                    })
+                    .build(),
+            );
+
+            sync_entered.async_wait().await;
+            file.write(current_task, &mut VecInputBuffer::new(b"during")).expect("write failed");
+            release_sync.async_wait().await;
+            sync_done.async_wait().await;
+
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 5);
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 3);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 3);
+        })
+        .await;
+
+        server_task.await;
     }
 
     #[derive(Clone, Default)]
