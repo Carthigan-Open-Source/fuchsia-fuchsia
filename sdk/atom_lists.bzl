@@ -84,6 +84,8 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
     "//sdk/lib/driver/pci/cpp:cpp_idk",
     "//sdk/lib/memory_barriers:memory_barriers_idk",
+    # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
+    "//zircon/system/ulib/fbl:fbl_idk",
 ]
 
 ALL_CC_SOURCE_LIBRARY_ATOMS = STABLE_CC_SOURCE_LIBRARY_ATOMS + UNSTABLE_CC_SOURCE_LIBRARY_ATOMS

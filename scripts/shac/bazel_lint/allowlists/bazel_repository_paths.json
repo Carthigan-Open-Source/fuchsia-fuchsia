@@ -497,13 +497,6 @@
             ]
         },
         {
-            "path": "zircon/system/ulib/fbl/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "fbl"
-            ]
-        },
-        {
             "path": "zircon/system/ulib/fzl/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [
