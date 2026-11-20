@@ -158,5 +158,6 @@ test_suite(
         "//tools/fidl/fidlgen_rust_next/examples/calculator:rust_next_calculator_unittests",
         "//tools/fidl/measure-tape:tests",
         "//tools/fidl/measure-tape/hlcpp-tests:tests",
+        "//tools/power_config/tests",
     ],
 )
