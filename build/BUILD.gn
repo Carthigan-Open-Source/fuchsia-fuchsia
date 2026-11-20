@@ -380,6 +380,7 @@ group("non_hermetic_deps") {
   # build_id_entry, which is used by bazel_shared_library_import() for
   # Bazel-built shared libraries (see //build/bazel/bazel_shared_library.gni).
   visibility += [
+    "//sdk/lib/async-default:async-default.build_id",
     "//sdk/lib/fdio:fdio.build_id",
     "//third_party/boringssl:crypto-shared.build_id",
   ]
