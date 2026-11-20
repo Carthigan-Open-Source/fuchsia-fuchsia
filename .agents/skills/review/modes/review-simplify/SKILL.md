@@ -51,9 +51,9 @@ If `define_subagent` and `invoke_subagent` are available:
 1.  **Collect and deduplicate candidate findings**: Read the Round-1 result file
     per repository, deduplicating any findings with the same `file_path`,
     overlapping lines, and the same defect. If no candidate findings remain,
-    skip Round 2 and return to Step 5 of [review](../../SKILL.md) (using
-    `decision: "not_applicable"` if every Round-1 task returned `decision:
-    "not_applicable"`).
+    skip Round 2 (omitting `challenger_kept` and `challenger_total`) and return
+    to Step 5 of [review](../../SKILL.md) (using `decision: "not_applicable"` if
+    every Round-1 task returned `decision: "not_applicable"`).
 1.  **Round 2 (Adversarial Challenger Pass)**: For each repository with
     candidate findings, write `<out_dir>/draft_findings_<repo>.json` with a
     0-based `finding_index` on each candidate finding. Define a **separate**
@@ -73,14 +73,16 @@ If `define_subagent` and `invoke_subagent` are available:
     `verdict == "accept"` and `confidence >= 80`, set `confidence` and
     `pre_existing` (`true` or `false`, overwriting any Round-1 value) on each
     surviving finding, ensure every surviving finding has `severity` set to
-    `"suggestion"` (never `"blocking"`), and return to Step 5 of
-    [review](../../SKILL.md).
+    `"suggestion"` (never `"blocking"`), record total deduplicated Round-1
+    candidates (`challenger_total`) and accepted findings (`challenger_kept`)
+    for Step 5, and return to Step 5 of [review](../../SKILL.md).
 
 Otherwise, follow [reviewer instructions](../../references/reviewer.md) yourself
-for each repository's `code-simplification` task in sequence, deduplicate
-candidate findings, follow [challenger
+for each repository's `code-simplification` task in sequence and deduplicate
+candidate findings. When candidate findings remain, follow [challenger
 instructions](../../references/challenger.md) to challenge and score each
 candidate finding (`0-100`), keep only findings where `verdict == "accept"` and
-`confidence >= 80` with `severity: "suggestion"`, note in the Step 5 report
-summary when reviewing your own change in the same session, and return to Step 5
-of [review](../../SKILL.md).
+`confidence >= 80` with `severity: "suggestion"`, and record `challenger_total`
+and `challenger_kept` for Step 5 (otherwise skip Round 2 and omit both counts).
+Note in the Step 5 report summary when reviewing your own change in the same
+session, and return to Step 5 of [review](../../SKILL.md).

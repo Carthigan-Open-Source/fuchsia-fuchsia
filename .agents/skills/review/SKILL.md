@@ -162,14 +162,19 @@ Once the selected mode profile finishes, proceed to Step 5.
       (`retained_files` was empty or every Round-1 task returned `decision:
       "not_applicable"`; `render_report.py` also re-derives `decision` from
       surviving findings).
-    - `summary`: one paragraph summarizing the verified findings (noting how
-      many draft findings the challenger pruned in `standard`/`deep`/`simplify`,
-      any `[Pre-existing]` findings surfaced, and any reviewer that failed
-      twice).
+    - `summary`: 1 to 2 short plain-English sentences covering what changed and
+      high-level coverage (such as clean production files, `[Pre-existing]`
+      notes, same-session self-review, or any reviewer that failed twice),
+      without repeating individual findings or challenger jargon in prose.
     - `scope`: the reviewed target per repository in scope (name both when the
       review spans both), for example `fuchsia.git` commit `1a2b3c4d` and
       `vendor/google` working copy (`git diff HEAD`).
     - `effort`: `"quick"`, `"standard"`, `"deep"`, or `"simplify"`.
+    - `challenger_kept` and `challenger_total`: optional non-negative integers
+      (`0 <= challenger_kept <= challenger_total`, with `challenger_total > 0`)
+      passed only when Round 2 ran (omitted in `quick` mode or when Round 1
+      produced zero candidate findings), summed across repositories where Round
+      2 ran.
     - `agent_skills`: the union of all reviewers' `agent_skills`.
     - `reviewed_files`: the union of all reviewers' `reviewed_files` (with
       `vendor/google/` prefixes applied).
@@ -192,7 +197,7 @@ Once the selected mode profile finishes, proceed to Step 5.
     If it reports a validation error, fix `review.json` and run it again.
 
 1.  Present the rendered Markdown to the user unchanged. Findings are numbered
-    in the report (`#1`, `#2`, ...); use those numbers when discussing fixes.
+    in the report (`1.`, `2.`, ...); use those numbers when discussing fixes.
 1.  All modes (including `simplify`) are read-only by default: never edit files
     unless the user explicitly asked to apply/fix findings. If the user asked to
     fix the findings, apply the fixes in each repository with its VCS after

@@ -82,7 +82,7 @@ Look for newly written code that reinvents functionality already available:
   excluding `//out`) before reporting. Only emit a reuse finding when you have
   verified that the existing symbol exists, has compatible visibility and build
   layering (host vs. target, kernel vs. userspace, SDK category), and can cite
-  its exact path and symbol name in `comment`.
+  its exact path and symbol name in `why` or `trace`.
 
 ## 3. Altitude & Data-Structure Shape (`code-simplification/altitude`)
 

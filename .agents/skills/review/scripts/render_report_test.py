@@ -21,10 +21,10 @@ import render_report  # pylint: disable=wrong-import-position
 
 
 class RenderReportTest(unittest.TestCase):
-    def test_full_report(self):
+    def test_full_legacy_report(self):
         payload = {
             "decision": "CHANGES_REQUESTED",
-            "summary": "Found one blocking issue.",
+            "summary": "Found two blocking issues and one suggestion.",
             "scope": "Working copy",
             "agent_skills": ["rust_best_practices", "general"],
             "findings": [
@@ -53,37 +53,43 @@ class RenderReportTest(unittest.TestCase):
             ],
         }
         expected = """\
-## Code Review
+## Code review
 
-❌ **Changes requested** — See inline comments for details.
+❌ **Changes requested** (2 blocking, 1 suggestion)
 
-Found one blocking issue.
+Found two blocking issues and one suggestion.
 
 - **Scope**: Working copy
-- **Skills Evaluated**: `rust_best_practices`, `general`
+- **Skills evaluated**: rust_best_practices, general
 
 ---
 
-- **#1**
+### Blocking issues
 
-  **🚨 Blocking** (*general/tests*): Missing tests.
+1. **🚨 Blocking** (*general/tests*)
+
+   Missing tests.
+
+2. [src/lib.rs:47-48](file:///repo/src/lib.rs#L47-L48)
+
+   **🚨 Blocking**
+
+   unwrap() on input.
+
+   ```diff
+   -a
+   +b
+   ```
 
 ---
 
-### [`src/lib.rs`](file:///repo/src/lib.rs)
+### Suggestions
 
-- **#2** [**L46**](file:///repo/src/lib.rs#L46)
+3. [src/lib.rs:46](file:///repo/src/lib.rs#L46)
 
-  **💡 Suggestion** ([**rust_best_practices/docs**](file:///repo/.agents/skills/r/SKILL.md#L1-L2)): Document panics.
+   **💡 Suggestion** ([**rust_best_practices/docs**](file:///repo/.agents/skills/r/SKILL.md#L1-L2))
 
-- **#3** [**L47-48** `fn f() { ...`](file:///repo/src/lib.rs#L47-L48)
-
-  **🚨 Blocking**: unwrap() on input.
-
-  ```diff
-  -a
-  +b
-  ```
+   Document panics.
 """
         self.assertEqual(render_report.render(payload, "/repo"), expected)
         self.assertEqual(
@@ -93,10 +99,119 @@ Found one blocking issue.
     def test_approved_without_findings(self):
         self.assertEqual(
             render_report.render({"decision": "approved"}),
-            "## Code Review\n\n✅ **Approved** — All checks pass.\n",
+            "## Code review\n\n🟢 **Approved**\n",
         )
 
-    def test_backticks_in_snippet_and_diff(self):
+    def test_structured_findings_and_trace_rendering(self):
+        payload = {
+            "decision": "changes_requested",
+            "summary": "Reviewed library changes.",
+            "scope": "Working copy",
+            "effort": "standard",
+            "challenger_kept": 2,
+            "challenger_total": 4,
+            "agent_skills": ["general"],
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "confidence": 90,
+                    "headline": "Unused helper parameter",
+                    "why": "Parameter is never read.",
+                    "action": "Remove the parameter.",
+                    "file_path": "src/a/very_long_filename_target.rs",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "suggested_diff": "-fn f(x: i32)\n+fn f()",
+                    "trace": ["Note."],
+                },
+                {
+                    "severity": "blocking",
+                    "confidence": 96,
+                    "headline": "Unchecked slice index",
+                    "why": "Panics on empty input.",
+                    "details": ["Callers can pass an empty slice."],
+                    "action": "Return early when empty.",
+                    "rule_reference": "rust_best_practices/panics",
+                    "rule_link": "file:///repo/.agents/skills/r/SKILL.md#L1-L2",
+                    "file_path": "src/a/b.rs",
+                    "line_start": 5,
+                    "trace": ["Run: `fx test foo_test`"],
+                    "trace_title": "Reproduction",
+                },
+            ],
+        }
+        expected = """\
+## Code review
+
+❌ **Changes requested** (1 blocking, 1 suggestion)
+
+Reviewed library changes.
+
+- **Scope**: Working copy
+- **Effort**: Standard (challenger kept 2 of 4 Round-1 draft findings)
+- **Skills evaluated**: general
+
+---
+
+### Blocking issues
+
+1. **Unchecked slice index** ([a/b.rs:5](file:///repo/src/a/b.rs#L5))
+
+   **🚨 Blocking** (Confidence: 96%) ([**rust_best_practices/panics**](file:///repo/.agents/skills/r/SKILL.md#L1-L2))
+
+   - **Why it matters:** Panics on empty input.
+     - Callers can pass an empty slice.
+   - **Action:** Return early when empty.
+
+   <details>
+   <summary>Reproduction</summary>
+
+   - Run: `fx test foo_test`
+   </details>
+
+---
+
+### Suggestions
+
+2. **Unused helper parameter** ([very_long_filename_target.rs:10-12](file:///repo/src/a/very_long_filename_target.rs#L10-L12))
+
+   **💡 Suggestion** (Confidence: 90%)
+
+   - **Why it matters:** Parameter is never read.
+   - **Action:** Remove the parameter.
+
+   ```diff
+   -fn f(x: i32)
+   +fn f()
+   ```
+
+   <details>
+   <summary>Supporting details</summary>
+
+   - Note.
+   </details>
+"""
+        self.assertEqual(render_report.render(payload, "/repo"), expected)
+        self.assertSequenceEqual(
+            [f["finding_id"] for f in payload["findings"]], ("1", "2")
+        )
+
+    def test_double_digit_finding_indent(self):
+        findings = [
+            {"severity": "suggestion", "headline": f"Item {i}", "why": "Why."}
+            for i in range(1, 11)
+        ]
+        rendered = render_report.render(
+            {"decision": "approved_with_suggestions", "findings": findings}
+        )
+        self.assertIn(
+            "\n10. **Item 10**\n\n"
+            "    **💡 Suggestion**\n\n"
+            "    - **Why it matters:** Why.\n",
+            rendered,
+        )
+
+    def test_backticks_in_diff_and_short_location_link(self):
         payload = {
             "decision": "approved_with_suggestions",
             "findings": [
@@ -111,16 +226,18 @@ Found one blocking issue.
             ],
         }
         expected = """\
-- **#1** [**L3** `` Run `fx build`. ``](file:///repo/docs/a.md#L3)
+1. [docs/a.md:3](file:///repo/docs/a.md#L3)
 
-  **💡 Suggestion**: Fix the example.
+   **💡 Suggestion**
 
-  ````diff
-  -```
-  +```sh
-   fx build
-   ```
-  ````
+   Fix the example.
+
+   ````diff
+   -```
+   +```sh
+    fx build
+    ```
+   ````
 """
         self.assertTrue(
             render_report.render(payload, "/repo").endswith(expected)
@@ -148,6 +265,221 @@ Found one blocking issue.
                 }
             )
 
+    def test_multiline_and_escaped_structured_fields(self):
+        payload = {
+            "decision": "changes_requested",
+            "scope": "repo_a\n  repo_b",
+            "findings": [
+                {
+                    "severity": "blocking",
+                    "headline": "Split\n  title",
+                    "why": "Line 1.\nLine 2.\n\nLine 3.",
+                    "details": ["- Detail 1.\nDetail 2."],
+                    "action": "Step 1.\nStep 2.",
+                    "file_path": "   ",
+                    "trace": [
+                        "1. First step\ncontinues",
+                        "2. Second step",
+                        "- Run:\nfx test",
+                    ],
+                    "trace_title": "Callers of\n  Foo<T>",
+                }
+            ],
+        }
+        expected = """\
+## Code review
+
+❌ **Changes requested** (1 blocking, 0 suggestions)
+
+- **Scope**: repo_a repo_b
+
+---
+
+### Blocking issues
+
+1. **Split title**
+
+   **🚨 Blocking**
+
+   - **Why it matters:** Line 1.
+     Line 2.
+
+     Line 3.
+     - Detail 1.
+       Detail 2.
+   - **Action:** Step 1.
+     Step 2.
+
+   <details>
+   <summary>Callers of Foo&lt;T&gt;</summary>
+
+   1. First step
+      continues
+   2. Second step
+
+   - Run:
+     fx test
+   </details>
+"""
+        self.assertEqual(render_report.render(payload, "/repo"), expected)
+        self.assertNotIn("file_path", payload["findings"][0])
+
+    def test_package_anchoring_and_unique_suffix_disambiguation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in (
+                "src/BUILD.gn",
+                "src/lib/pkg_a/Cargo.toml",
+                "src/drivers/drv_b/BUILD.gn",
+                "docs/BUILD.gn",
+                ".agents/skills/review/SKILL.md",
+            ):
+                full = os.path.join(tmp, marker)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8"):
+                    pass
+            payload = {
+                "decision": "changes_requested",
+                "reviewed_files": [{"file_path": "crates/two/src/lib.rs"}],
+                "findings": [
+                    {
+                        "severity": "blocking",
+                        "headline": "Crate file",
+                        "why": "Reason.",
+                        "file_path": "src/lib/pkg_a/src/transport.rs",
+                        "line_start": 10,
+                    },
+                    {
+                        "severity": "blocking",
+                        "headline": "Driver test",
+                        "why": "Reason.",
+                        "file_path": "src/drivers/drv_b/tests/bad_tests.cc",
+                        "line_start": 20,
+                    },
+                    {
+                        "severity": "blocking",
+                        "headline": "Skill script",
+                        "why": "Reason.",
+                        "file_path": ".agents/skills/review/scripts/run.py",
+                        "line_start": 5,
+                    },
+                    {
+                        "severity": "blocking",
+                        "headline": "Deep doc ignores distant umbrella BUILD",
+                        "why": "Reason.",
+                        "file_path": "docs/dev/lang/rust/guide.md",
+                        "line_start": 3,
+                    },
+                    {
+                        "severity": "blocking",
+                        "headline": "Colliding path disambiguated against reviewed_files",
+                        "why": "Reason.",
+                        "file_path": "crates/one/src/lib.rs",
+                        "line_start": 8,
+                    },
+                ],
+            }
+            rendered = render_report.render(payload, tmp)
+        self.assertIn("[review/scripts/run.py:5](", rendered)
+        self.assertIn("[one/src/lib.rs:8](", rendered)
+        self.assertIn("[rust/guide.md:3](", rendered)
+        self.assertIn("[drv_b/tests/bad_tests.cc:20](", rendered)
+        self.assertIn("[pkg_a/src/transport.rs:10](", rendered)
+
+    def test_structured_validation_errors(self):
+        missing_headline_cases = (
+            {"severity": "blocking", "headline": None, "why": "y"},
+            {"severity": "blocking", "why": "y"},
+            {"severity": "blocking", "why": None},
+            {"severity": "blocking", "action": "z"},
+            {"severity": "blocking", "comment": "legacy", "why": "y"},
+        )
+        for finding in missing_headline_cases:
+            with self.subTest(finding=finding):
+                with self.assertRaisesRegex(
+                    render_report.ReportError, r"findings\[0\]\.headline"
+                ):
+                    render_report.render(
+                        {"decision": "changes_requested", "findings": [finding]}
+                    )
+
+        base = {"severity": "blocking", "headline": "x", "why": "y"}
+        bad_findings = (
+            {**base, "headline": " "},
+            {**base, "headline": 1},
+            {**base, "pre_existing": True, "headline": "[Pre-existing]: "},
+            {"severity": "blocking", "headline": "x"},
+            {**base, "why": " "},
+            {**base, "details": "x"},
+            {**base, "details": ["x", " "]},
+            {**base, "trace": [1]},
+            {**base, "action": 1},
+            {**base, "trace_title": []},
+        )
+        for finding in bad_findings:
+            with self.subTest(finding=finding):
+                with self.assertRaises(render_report.ReportError):
+                    render_report.render(
+                        {"decision": "changes_requested", "findings": [finding]}
+                    )
+        for bad_skills in ("general", [123]):
+            with self.subTest(agent_skills=bad_skills):
+                with self.assertRaisesRegex(
+                    render_report.ReportError, "agent_skills"
+                ):
+                    render_report.render(
+                        {"decision": "approved", "agent_skills": bad_skills}
+                    )
+
+    def test_challenger_counts_rendering_and_validation(self):
+        rendered = render_report.render(
+            {
+                "decision": "approved",
+                "effort": "standard",
+                "challenger_kept": 0,
+                "challenger_total": 3,
+            }
+        )
+        self.assertIn(
+            "- **Effort**: Standard (challenger kept 0 of 3 Round-1 draft findings)",
+            rendered,
+        )
+        skipped_r2 = render_report.render(
+            {
+                "decision": "approved",
+                "effort": "standard",
+                "challenger_kept": 0,
+                "challenger_total": 0,
+            }
+        )
+        self.assertIn("- **Effort**: Standard\n", skipped_r2)
+        self.assertNotIn("challenger kept", skipped_r2)
+        quick_mode = render_report.render(
+            {
+                "decision": "approved",
+                "effort": "quick",
+                "challenger_kept": 1,
+                "challenger_total": 2,
+            }
+        )
+        self.assertNotIn("challenger kept", quick_mode)
+        bad_counts = (
+            (1, None),
+            (None, 3),
+            (4, 3),
+            (-1, 3),
+            (True, 3),
+            (1, "3"),
+        )
+        for kept, total in bad_counts:
+            payload = {"decision": "approved"}
+            if kept is not None:
+                payload["challenger_kept"] = kept
+            if total is not None:
+                payload["challenger_total"] = total
+            with self.subTest(payload=payload):
+                with self.assertRaises(render_report.ReportError):
+                    render_report.render(payload)
+
     def test_bad_line_range(self):
         with self.assertRaises(render_report.ReportError):
             render_report.render(
@@ -174,7 +506,8 @@ Found one blocking issue.
                 {
                     "severity": "blocking",
                     "confidence": 95,
-                    "comment": "Panics on empty slice.",
+                    "headline": "Indexing an empty slice panics",
+                    "why": "Panics on empty slice.",
                     "rule_reference": "rust_best_practices/panics",
                     "file_path": "src/lib.rs",
                     "line_start": 10,
@@ -183,13 +516,12 @@ Found one blocking issue.
         }
         rendered = render_report.render(payload, "/repo")
         self.assertIn(
-            "- **Skipped Files**: 2 files matched skip globs (`Cargo.lock`,"
+            "- **Skipped files**: 2 files matched skip globs (`Cargo.lock`,"
             " `docs/a.png`)",
             rendered,
         )
         self.assertIn(
-            "**🚨 Blocking** (Confidence: 95%)"
-            " (*rust_best_practices/panics*): Panics on empty slice.",
+            "   **🚨 Blocking** (Confidence: 95%) (*rust_best_practices/panics*)",
             rendered,
         )
 
@@ -214,7 +546,10 @@ Found one blocking issue.
             ],
         }
         rendered = render_report.render(payload, "/repo", min_confidence=80)
-        self.assertIn("**Approved with minor suggestions**", rendered)
+        self.assertIn(
+            "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+            rendered,
+        )
         self.assertNotIn("Speculative concern.", rendered)
         self.assertIn("Add doc comment.", rendered)
         self.assertEqual(len(payload["findings"]), 1)
@@ -254,23 +589,27 @@ Found one blocking issue.
                     "severity": "suggestion",
                     "pre_existing": True,
                     "confidence": 85,
-                    "comment": "[Pre-existing]: Legacy race on shutdown.",
+                    "headline": "[Pre-existing]: Legacy race on shutdown",
+                    "why": "The background thread accesses freed state.",
                     "file_path": "src/lib.rs",
                     "line_start": 25,
                 },
             ],
         }
         rendered = render_report.render(payload, "/repo")
-        self.assertIn("**Approved with minor suggestions**", rendered)
         self.assertIn(
-            "**💡 Suggestion** (Confidence: 88%)"
-            " (*general/reliability*): [Pre-existing] Unchecked error in"
-            " moved helper.",
+            "🟢 **Approved with minor suggestions** (0 blocking, 2 suggestions)",
             rendered,
         )
         self.assertIn(
-            "**💡 Suggestion** (Confidence: 85%): [Pre-existing] Legacy race"
-            " on shutdown.",
+            "**💡 Suggestion** [Pre-existing] (Confidence: 88%)"
+            " (*general/reliability*)",
+            rendered,
+        )
+        self.assertIn("   Unchecked error in moved helper.", rendered)
+        self.assertIn(
+            "2. **Legacy race on shutdown** ([src/lib.rs:25](file:///repo/src/lib.rs#L25))\n\n"
+            "   **💡 Suggestion** [Pre-existing] (Confidence: 85%)",
             rendered,
         )
         self.assertTrue(
@@ -333,8 +672,12 @@ Found one blocking issue.
             ],
         }
         rendered = render_report.render(stale, "/repo")
-        self.assertIn("**Approved with minor suggestions**", rendered)
-        self.assertIn("[Pre-existing] Old helper bug.", rendered)
+        self.assertIn(
+            "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+            rendered,
+        )
+        self.assertIn("**💡 Suggestion** [Pre-existing]", rendered)
+        self.assertIn("   Old helper bug.", rendered)
 
         # Mixed pre_existing blocking + genuine blocking stays changes_requested.
         mixed = {
@@ -355,9 +698,14 @@ Found one blocking issue.
             ],
         }
         rendered_mixed = render_report.render(mixed, "/repo", min_confidence=80)
-        self.assertIn("**Changes requested**", rendered_mixed)
-        self.assertEqual(mixed["findings"][0]["severity"], "suggestion")
-        self.assertEqual(mixed["findings"][1]["severity"], "blocking")
+        self.assertIn(
+            "❌ **Changes requested** (1 blocking, 1 suggestion)", rendered_mixed
+        )
+        self.assertEqual(mixed["findings"][0]["severity"], "blocking")
+        self.assertEqual(mixed["findings"][1]["severity"], "suggestion")
+        self.assertIn(
+            "   [Pre-existing] New bug with literal prefix.", rendered_mixed
+        )
 
         # Filtered-out pre_existing finding leaves approved.
         filtered = {
@@ -372,13 +720,15 @@ Found one blocking issue.
             ],
         }
         self.assertIn(
-            "**Approved** — All checks pass.",
+            "🟢 **Approved**",
             render_report.render(filtered, "/repo", min_confidence=80),
         )
 
         # not_applicable stays not_applicable.
         na = {"decision": "not_applicable", "findings": []}
-        self.assertIn("**N/A**", render_report.render(na, "/repo"))
+        self.assertIn(
+            "ℹ️ **Not applicable**", render_report.render(na, "/repo")
+        )
 
     def test_quick_mode_contract_enforcement(self):
         payload = {
@@ -409,7 +759,9 @@ Found one blocking issue.
         }
         rendered = render_report.render(payload, "/repo", min_confidence=90)
         self.assertIn("- **Effort**: Quick", rendered)
-        self.assertIn("**Changes requested**", rendered)
+        self.assertIn(
+            "❌ **Changes requested** (1 blocking, 0 suggestions)", rendered
+        )
         self.assertEqual(len(payload["findings"]), 1)
         self.assertEqual(
             payload["findings"][0]["comment"], "Real panic on empty slice."
@@ -466,7 +818,10 @@ Found one blocking issue.
                 )
             self.assertEqual(rc, 0)
             self.assertIn("- **Effort**: Standard", out.getvalue())
-            self.assertIn("**Approved with minor suggestions**", out.getvalue())
+            self.assertIn(
+                "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+                out.getvalue(),
+            )
             with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
             self.assertEqual(saved["effort"], "standard")
@@ -498,10 +853,10 @@ Found one blocking issue.
                 {
                     "severity": "blocking",
                     "confidence": 91,
-                    "comment": (
-                        "Single-implementation `PacketBuilder` trait can be"
-                        " replaced by the concrete struct."
+                    "headline": (
+                        "Single-implementation trait can use concrete struct"
                     ),
+                    "why": "Only one type implements PacketBuilder, so the trait adds indirection.",
                     "rule_reference": "code-simplification/scope",
                     "rule_link": (
                         "file:///repo/.agents/skills/code-simplification/"
@@ -523,8 +878,11 @@ Found one blocking issue.
         }
         rendered = render_report.render(payload, "/repo", min_confidence=80)
         self.assertIn("- **Effort**: Simplify", rendered)
-        self.assertIn("- **Skills Evaluated**: `code-simplification`", rendered)
-        self.assertIn("**Approved with minor suggestions**", rendered)
+        self.assertIn("- **Skills evaluated**: code-simplification", rendered)
+        self.assertIn(
+            "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+            rendered,
+        )
         self.assertNotIn("**Changes requested**", rendered)
         self.assertNotIn("Low-confidence stylistic nit.", rendered)
         self.assertEqual(len(payload["findings"]), 1)
@@ -532,7 +890,7 @@ Found one blocking issue.
         self.assertIn(
             "**💡 Suggestion** (Confidence: 91%)"
             " ([**code-simplification/scope**]"
-            "(file:///repo/.agents/skills/code-simplification/SKILL.md#L40-L50)):",
+            "(file:///repo/.agents/skills/code-simplification/SKILL.md#L40-L50))",
             rendered,
         )
 

@@ -60,9 +60,10 @@ If `define_subagent` and `invoke_subagent` are available:
     the domain skill when a domain rule or invariant is violated and keep
     `code-simplification` for pure reuse, scope, altitude, or test-focus
     findings; otherwise keep the one whose `rule_reference` cites the specific
-    rule or has the more detailed comment (Round 2 determines the authoritative
-    `pre_existing` value). Never merge different defects at the same line. If no
-    candidate findings remain, skip Round 2 and return to Step 5 of
+    rule or has more specific supporting details (Round 2 determines the
+    authoritative `pre_existing` value). Never merge different defects at the
+    same line. If no candidate findings remain, skip Round 2 (omitting
+    `challenger_kept` and `challenger_total`) and return to Step 5 of
     [review](../../SKILL.md) (using `decision: "not_applicable"` if every
     Round-1 task returned `decision: "not_applicable"`).
 1.  **Round 2 (Adversarial Challenger Pass)**: For each repository with
@@ -85,14 +86,18 @@ If `define_subagent` and `invoke_subagent` are available:
     `pre_existing` (`true` or `false`, overwriting any Round-1 value) on each
     surviving finding, apply `adjusted_severity` when set to `blocking` or
     `suggestion` (with `pre_existing: true` and `code-simplification` findings
-    always kept as `suggestion`), and return to Step 5 of
-    [review](../../SKILL.md).
+    always kept as `suggestion`), record total deduplicated Round-1 candidates
+    (`challenger_total`) and accepted findings (`challenger_kept`) for Step 5,
+    and return to Step 5 of [review](../../SKILL.md).
 
 Otherwise, follow [reviewer instructions](../../references/reviewer.md) yourself
-once per task in sequence, deduplicate candidate findings, follow [challenger
+once per task in sequence and deduplicate candidate findings. When candidate
+findings remain, follow [challenger
 instructions](../../references/challenger.md) to challenge and score each
-candidate finding (`0-100`), and apply the same join rules (`verdict ==
-"accept"` and `confidence >= 80`, setting `confidence` and `pre_existing`,
-applying `adjusted_severity`, and downgrading `pre_existing: true` to
-`suggestion`). Note in the Step 5 report summary when reviewing your own change
-in the same session, and return to Step 5 of [review](../../SKILL.md).
+candidate finding (`0-100`), apply the same join rules (`verdict == "accept"`
+and `confidence >= 80`, setting `confidence` and `pre_existing`, applying
+`adjusted_severity`, and downgrading `pre_existing: true` to `suggestion`), and
+record `challenger_total` and `challenger_kept` for Step 5 (otherwise skip Round
+2 and omit both counts). Note in the Step 5 report summary when reviewing your
+own change in the same session, and return to Step 5 of
+[review](../../SKILL.md).
