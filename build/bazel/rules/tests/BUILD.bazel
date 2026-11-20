@@ -85,12 +85,10 @@ filegroup(
         ":quick_build_only_tests_in_host_configuration",
         "//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/bazel_idk/tests:build_only_tests",
+        "//build/bazel/rules/bind/tests:build_only_tests",
+        "//build/bazel/rules/devicetree/tests:build_only_tests",
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/rules/fidl/tests:build_only_tests",
-        # Tests `bind_library()`.
-        "//build/bazel/rules/bind/tests:build_only_tests",
-        # Tests `devicetree_visitor()` and `dtb()`.
-        "//build/bazel/rules/devicetree/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
         # Not yet built elsewhere.
