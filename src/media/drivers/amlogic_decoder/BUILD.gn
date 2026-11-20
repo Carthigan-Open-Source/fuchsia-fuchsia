@@ -148,6 +148,9 @@ if (target_cpu == "arm64") {
       "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
       "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+      "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
       "//sdk/fidl/fuchsia.tee:fuchsia.tee_hlcpp",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
@@ -162,6 +165,7 @@ if (target_cpu == "arm64") {
       "//src/devices/lib/driver",
       "//src/lib/ddk",
       "//src/lib/ddktl",
+      "//src/media/lib/codec_impl",
       "//src/media/lib/extend_bits",
       "//src/media/lib/internal_buffer",
       "//src/media/third_party/chromium_media",
@@ -179,14 +183,12 @@ if (target_cpu == "arm64") {
     deps = [
       "third_party/libvpx",
       "third_party/vp9_adapt_probs",
-      "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
       "//sdk/lib/driver/platform-device/cpp",
       "//sdk/lib/fdio",
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
       "//src/lib/ddktl",
       "//src/lib/metrics_buffer",
-      "//src/media/lib/codec_impl",
     ]
     public_configs = [ ":sources_include_config" ]
     cflags = []
