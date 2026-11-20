@@ -56,7 +56,7 @@ impl AttributionDataProvider for AttributionDataProviderImpl {
             &self.muted_principal,
         )?;
 
-        duration!(CATEGORY_MEMORY_CAPTURE, "AttributionSnapshot::new");
+        duration!(CATEGORY_MEMORY_CAPTURE, c"build_attribution_data");
         // Compute the capacity needed for |principals| and |attributions| to avoid
         // reallocations as we fill these vectors.
         let (num_principals, num_attributions) = attribution_state

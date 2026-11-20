@@ -369,13 +369,13 @@ async fn provide_snapshot(
     };
 
     let memory_stalls = stall_provider.get_stall_info()?;
-    let attribution_snapshot = AttributionSnapshot::new(
-        &attribution_data,
+    let (attribution_snapshot, attribution_data) = AttributionSnapshot::compress_and_reclaim(
+        attribution_data,
         kernel_stats,
         memory_stalls,
         page_fault_tracker,
         bucket_definitions,
-    );
+    )?;
     let (done_tx, done_rx) = futures::channel::oneshot::channel();
     let _ = manual_monitoring_tx.unbounded_send(ManualMonitoringEvent::Completed(Box::new(
         ManualMonitoringData {
@@ -386,7 +386,9 @@ async fn provide_snapshot(
             done_tx: Some(done_tx),
         },
     )));
-    let _ = done_rx.await;
+    if done_rx.await.is_err() {
+        let _ = scudo::mallopt(scudo::M_PURGE_ALL, 0);
+    }
     attribution_snapshot.serve(snapshot).await
 }
 
