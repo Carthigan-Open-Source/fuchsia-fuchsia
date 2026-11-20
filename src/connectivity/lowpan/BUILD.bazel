@@ -13,6 +13,7 @@ test_suite(
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/lowpan/drivers/lowpan-dummy-driver:tests",
+        "//src/connectivity/lowpan/drivers/lowpan-ot-driver:tests",
         "//src/connectivity/lowpan/lib/lowpan_driver_common:tests",
         "//src/connectivity/lowpan/lib/openthread_fuchsia:tests",
         "//src/connectivity/lowpan/lib/openthread_rust:tests",
