@@ -721,13 +721,6 @@
             ]
         },
         {
-            "path": "src/lib/vmo_store/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "vmo_store"
-            ]
-        },
-        {
             "path": "src/media/audio/drivers/lib/inspect/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

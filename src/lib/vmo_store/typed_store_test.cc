@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/stdcompat/optional.h>
+#include <lib/vmo_store/vmo_store.h>
 #include <zircon/status.h>
 
 #include <unordered_map>
@@ -10,7 +11,6 @@
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/predicates/status.h"
-#include "vmo_store.h"
 
 namespace vmo_store {
 namespace testing {

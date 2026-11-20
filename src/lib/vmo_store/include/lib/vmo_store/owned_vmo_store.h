@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_VMO_STORE_OWNED_VMO_STORE_H_
-#define SRC_LIB_VMO_STORE_OWNED_VMO_STORE_H_
+#ifndef SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_OWNED_VMO_STORE_H_
+#define SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_OWNED_VMO_STORE_H_
 
+#include <lib/vmo_store/vmo_store.h>
 #include <lib/zx/vmo.h>
-
-#include "vmo_store.h"
 
 namespace vmo_store {
 
@@ -163,4 +162,4 @@ class OwnedVmoStore : public VmoStoreBase<VmoStore<Backing>> {
 
 }  // namespace vmo_store
 
-#endif  // SRC_LIB_VMO_STORE_OWNED_VMO_STORE_H_
+#endif  // SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_OWNED_VMO_STORE_H_

@@ -2,18 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_VMO_STORE_VMO_STORE_H_
-#define SRC_LIB_VMO_STORE_VMO_STORE_H_
+#ifndef SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_VMO_STORE_H_
+#define SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_VMO_STORE_H_
 
 #include <lib/stdcompat/optional.h>
+#include <lib/vmo_store/storage_types.h>
 #include <lib/zx/result.h>
 #include <zircon/status.h>
 
 #include <memory>
 
 #include <fbl/alloc_checker.h>
-
-#include "storage_types.h"
 
 namespace vmo_store {
 
@@ -211,4 +210,4 @@ class VmoStore : public VmoStoreBase<Backing> {
 
 }  // namespace vmo_store
 
-#endif  // SRC_LIB_VMO_STORE_VMO_STORE_H_
+#endif  // SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_VMO_STORE_H_

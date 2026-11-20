@@ -778,6 +778,9 @@ sdk_molecule("core_cc_source_libraries") {
     "//sdk/lib/virtgralloc:virtgralloc_headers_sdk",
     "//sdk/lib/zbi-format:zbi-format_sdk",
 
+    # TODO(https://fxbug.dev/444521390): Stabilize or remove `vmo_store`.
+    "//src/lib/vmo_store:vmo_store_sdk",
+
     # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
     "//zircon/system/ulib/fbl:fbl_sdk",
 

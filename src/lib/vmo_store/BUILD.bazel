@@ -16,16 +16,21 @@ test_suite(
     visibility = ["//src/lib:__pkg__"],
 )
 
-# vmo_store library that can be shared across drivers
+# vmo_store library that can be shared across drivers.
+# TODO(https://fxbug.dev/444521390): Switch to idk_cc_source_library() + bazel2gn
+# once //zircon/system/ulib/{fbl,fzl} expose _idk Bazel targets.
+# LINT.IfChange
+# @bazel2gn:skip
 fx_cc_library(
     name = "vmo_store",
     hdrs = [
-        "growable_slab.h",
-        "owned_vmo_store.h",
-        "storage_types.h",
-        "stored_vmo.h",
-        "vmo_store.h",
+        "include/lib/vmo_store/growable_slab.h",
+        "include/lib/vmo_store/owned_vmo_store.h",
+        "include/lib/vmo_store/storage_types.h",
+        "include/lib/vmo_store/stored_vmo.h",
+        "include/lib/vmo_store/vmo_store.h",
     ],
+    includes = ["include"],
     # Uses Fuchsia-only Zircon VMO, VMAR, and BTI headers (zx, fzl).
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
@@ -35,10 +40,8 @@ fx_cc_library(
         "//src/devices/block/drivers:__subpackages__",
         "//src/devices/radar/lib/vmo-manager:__pkg__",
         "//src/devices/spi/drivers/aml-spi:__pkg__",
-        "//vendor/google:__subpackages__",
     ],
     deps = [
-        "//sdk/lib/fit-promise",
         "//sdk/lib/stdcompat",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
@@ -46,6 +49,7 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+# LINT.ThenChange(BUILD.gn)
 
 fx_cc_test_binary(
     name = "test_bin",

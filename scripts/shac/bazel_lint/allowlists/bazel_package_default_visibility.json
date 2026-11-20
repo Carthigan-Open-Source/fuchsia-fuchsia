@@ -850,10 +850,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/lib/vmo_store/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/media/audio/drivers/aml-g12-pdm/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },

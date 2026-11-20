@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_VMO_STORE_GROWABLE_SLAB_H_
-#define SRC_LIB_VMO_STORE_GROWABLE_SLAB_H_
+#ifndef SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_GROWABLE_SLAB_H_
+#define SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_GROWABLE_SLAB_H_
 
 #include <lib/stdcompat/optional.h>
 #include <zircon/status.h>
@@ -265,4 +265,4 @@ class GrowableSlab {
 
 }  // namespace vmo_store
 
-#endif  // SRC_LIB_VMO_STORE_GROWABLE_SLAB_H_
+#endif  // SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_GROWABLE_SLAB_H_

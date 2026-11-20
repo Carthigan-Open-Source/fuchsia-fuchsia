@@ -134,6 +134,7 @@ cc_source_library://pkg/trace-vthread-headersonly
 cc_source_library://pkg/utf-utils
 cc_source_library://pkg/vfs_cpp
 cc_source_library://pkg/virtgralloc_headers
+cc_source_library://pkg/vmo_store (unstable)
 cc_source_library://pkg/zbi-format
 cc_source_library://pkg/zx
 companion_host_tool://tools/qemu_uefi_internal/arm64

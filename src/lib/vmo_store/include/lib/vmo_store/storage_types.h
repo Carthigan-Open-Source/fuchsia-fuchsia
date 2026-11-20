@@ -2,18 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_VMO_STORE_STORAGE_TYPES_H_
-#define SRC_LIB_VMO_STORE_STORAGE_TYPES_H_
+#ifndef SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORAGE_TYPES_H_
+#define SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORAGE_TYPES_H_
 
 #include <lib/stdcompat/optional.h>
+#include <lib/vmo_store/growable_slab.h>
+#include <lib/vmo_store/stored_vmo.h>
 
 #include <random>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/intrusive_hash_table.h>
-
-#include "growable_slab.h"
-#include "stored_vmo.h"
 
 namespace vmo_store {
 
@@ -278,4 +277,4 @@ static inline constexpr bool is_abstract_storage = std::is_convertible<
 
 }  // namespace vmo_store
 
-#endif  // SRC_LIB_VMO_STORE_STORAGE_TYPES_H_
+#endif  // SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORAGE_TYPES_H_

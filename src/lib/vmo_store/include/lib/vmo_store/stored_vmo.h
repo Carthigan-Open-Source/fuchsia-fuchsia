@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_LIB_VMO_STORE_STORED_VMO_H_
-#define SRC_LIB_VMO_STORE_STORED_VMO_H_
+#ifndef SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORED_VMO_H_
+#define SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORED_VMO_H_
 
 #include <lib/fzl/pinned-vmo.h>
 #include <lib/fzl/vmo-mapper.h>
@@ -240,4 +240,4 @@ class StoredVmo {
 
 }  // namespace vmo_store
 
-#endif  // SRC_LIB_VMO_STORE_STORED_VMO_H_
+#endif  // SRC_LIB_VMO_STORE_INCLUDE_LIB_VMO_STORE_STORED_VMO_H_

@@ -139,6 +139,9 @@ _partner_idk_unstable_source_sets_list = [
   "//sdk/lib/driver_test_realm:internal_server_cpp",
   "//sdk/lib/power/state_recorder/cpp",
 
+  # TODO(https://fxbug.dev/444521390): Stabilize or remove `vmo_store`.
+  "//src/lib/vmo_store:vmo_store",
+
   # TODO(https://fxbug.dev/444521390): Remove `fbl` from the IDK.
   "//zircon/system/ulib/fbl:fbl",
 
