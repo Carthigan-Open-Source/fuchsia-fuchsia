@@ -388,7 +388,7 @@ term_grid = "0.2.0"
 tokio = { version = "=1.54.1", default-features = false }
 tokio-stream = "0.1.19"
 xattr = "1.7.0"
-zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2"] }
 # keep-sorted end
 
 # For crates we don't want to vendor, follow instructions at
@@ -1442,8 +1442,8 @@ rustflags = [ "--cfg=zerocopy_derive_union_into_bytes" ]
 [gn.package.zeroize."1.9.0"]
 group_visibility = { import = "//third_party/rust_crates/visibility.gni", variable = "zeroize_visibility" }
 
-[gn.package.zip."9.3.0"]
-env_vars = [ "CARGO_PKG_VERSION=9.3.0" ]
+[gn.package.zip."9.4.1"]
+env_vars = [ "CARGO_PKG_VERSION=9.4.1" ]
 
 [gn.package.zmij."1.0.23"]
 rustflags = ["--cfg=opt_level=\\\"s\\\""]
