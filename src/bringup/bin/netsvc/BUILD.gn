@@ -73,6 +73,7 @@ test("netsvc-test") {
     "test/args-test.cc",
     "test/debuglog-test.cc",
     "test/match-test.cc",
+    "test/netifc-discover-test.cc",
   ]
   deps = [
     ":args",
@@ -159,15 +160,14 @@ source_set("netifc-discover") {
     "netifc-discover.h",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fdio",
-    "//sdk/lib/fdio-caller",
-    "//src/devices/lib/client:device_topology",
-    "//src/lib/fsl",
     "//zircon/system/ulib/fbl",
   ]
   public_deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
     "//zircon/system/ulib/zx",
   ]

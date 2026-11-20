@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use fidl::prelude::*;
+use fidl_fuchsia_driver_token as fdriver_token;
 use fidl_fuchsia_hardware_network as fhardware_network;
 use fidl_fuchsia_net_tun as fnet_tun;
 use fidl_fuchsia_netemul_network as fnetemul_network;
@@ -31,8 +32,6 @@ const NAME_PROVIDER_URL: &str = "#meta/device-name-provider.cm";
 const NAME_PROVIDER_NAME: &str = "device-name-provider";
 
 const MOCK_SERVICES_NAME: &str = "mock";
-
-const DEV_NETWORK_DIRECTORY: &str = "dev-class-network";
 
 const PRIMARY_INTERFACE_CONFIGURATION: &str = "fuchsia.network.PrimaryInterface";
 const NAMEGEN_CONFIGURATION: &str = "fuchsia.zircon.namegen";
@@ -131,10 +130,30 @@ where
                     name: Some(NETSVC_NAME.to_string()),
                     program_args: Some(args.into_iter().map(Into::into).collect()),
                     uses: Some(fidl_fuchsia_netemul::ChildUses::Capabilities(vec![
-                        fidl_fuchsia_netemul::Capability::NetemulDevfs(
-                            fidl_fuchsia_netemul::DevfsDep {
-                                name: Some(DEV_NETWORK_DIRECTORY.to_string()),
-                                subdir: Some(netemul::NETDEVICE_DEVFS_PATH.to_string()),
+                        fidl_fuchsia_netemul::Capability::ChildDep(
+                            fidl_fuchsia_netemul::ChildDep {
+                                name: Some(
+                                    fidl_fuchsia_netemul::NETEMUL_SERVICES_COMPONENT_NAME
+                                        .to_string(),
+                                ),
+                                capability: Some(fidl_fuchsia_netemul::ExposedCapability::Service(
+                                    fhardware_network::ServiceMarker::SERVICE_NAME.to_string(),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                        fidl_fuchsia_netemul::Capability::ChildDep(
+                            fidl_fuchsia_netemul::ChildDep {
+                                name: Some(
+                                    fidl_fuchsia_netemul::NETEMUL_SERVICES_COMPONENT_NAME
+                                        .to_string(),
+                                ),
+                                capability: Some(
+                                    fidl_fuchsia_netemul::ExposedCapability::Protocol(
+                                        fdriver_token::NodeBusTopologyMarker::PROTOCOL_NAME
+                                            .to_string(),
+                                    ),
+                                ),
                                 ..Default::default()
                             },
                         ),
@@ -222,10 +241,30 @@ where
                     )),
                     name: Some(NAME_PROVIDER_NAME.to_string()),
                     uses: Some(fidl_fuchsia_netemul::ChildUses::Capabilities(vec![
-                        fidl_fuchsia_netemul::Capability::NetemulDevfs(
-                            fidl_fuchsia_netemul::DevfsDep {
-                                name: Some(DEV_NETWORK_DIRECTORY.to_string()),
-                                subdir: Some(netemul::NETDEVICE_DEVFS_PATH.to_string()),
+                        fidl_fuchsia_netemul::Capability::ChildDep(
+                            fidl_fuchsia_netemul::ChildDep {
+                                name: Some(
+                                    fidl_fuchsia_netemul::NETEMUL_SERVICES_COMPONENT_NAME
+                                        .to_string(),
+                                ),
+                                capability: Some(fidl_fuchsia_netemul::ExposedCapability::Service(
+                                    fhardware_network::ServiceMarker::SERVICE_NAME.to_string(),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                        fidl_fuchsia_netemul::Capability::ChildDep(
+                            fidl_fuchsia_netemul::ChildDep {
+                                name: Some(
+                                    fidl_fuchsia_netemul::NETEMUL_SERVICES_COMPONENT_NAME
+                                        .to_string(),
+                                ),
+                                capability: Some(
+                                    fidl_fuchsia_netemul::ExposedCapability::Protocol(
+                                        fdriver_token::NodeBusTopologyMarker::PROTOCOL_NAME
+                                            .to_string(),
+                                    ),
+                                ),
                                 ..Default::default()
                             },
                         ),
@@ -978,4 +1017,161 @@ async fn replies_to_ping(name: &str, unicast: bool) {
         },
     )
     .await
+}
+
+#[netstack_test]
+async fn filters_interface_by_bus_topology(name: &str) {
+    let netsvc_name = format!("{name}-netsvc");
+    let ns_name = format!("{name}-netstack");
+    const IGNORED_EP: &str = "ignored-ep";
+    const SELECTED_EP: &str = "selected-ep";
+
+    let mut component_event_stream = netstack_testing_common::get_component_stopped_event_stream()
+        .await
+        .expect("get event stream");
+
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let args = DEFAULT_NETSVC_ARGS.into_iter().chain(["--interface", "/netemul/selected-ep"]);
+    let (netsvc_realm, services) = create_netsvc_realm(&sandbox, &netsvc_name, args);
+
+    let netsvc_stopped_fut = netstack_testing_common::wait_for_component_stopped_with_stream(
+        &mut component_event_stream,
+        &netsvc_realm,
+        NETSVC_NAME,
+        None,
+    );
+
+    // Add a non-matching endpoint on an isolated network first so netsvc must
+    // reject it via NodeToken + NodeBusTopology rather than picking the first
+    // enumerated service instance.
+    let ignored_network =
+        sandbox.create_network("ignored-net").await.expect("create ignored network");
+    let ignored_ep = ignored_network.create_endpoint(IGNORED_EP).await.expect("create ignored ep");
+    let () = ignored_ep.set_link_up(true).await.expect("set ignored ep link up");
+    let () = netsvc_realm
+        .add_virtual_device(&ignored_ep, netemul::devfs_device_path(IGNORED_EP).as_path())
+        .await
+        .expect("add ignored virtual device");
+
+    let network = sandbox.create_network("net").await.expect("create network");
+    let selected_ep = network.create_endpoint(SELECTED_EP).await.expect("create selected ep");
+    let () = selected_ep.set_link_up(true).await.expect("set selected ep link up");
+    let () = netsvc_realm
+        .add_virtual_device(&selected_ep, netemul::devfs_device_path(SELECTED_EP).as_path())
+        .await
+        .expect("add selected virtual device");
+
+    let netstack_realm =
+        sandbox.create_netstack_realm::<Netstack3, _>(&ns_name).expect("create netstack realm");
+    let interface: netemul::TestInterface<'_> =
+        netstack_realm.join_network(&network, &ns_name).await.expect("join network");
+    interface.apply_nud_flake_workaround().await.expect("nud flake workaround");
+
+    let _: net_types::ip::Ipv6Addr = netstack_testing_common::interfaces::wait_for_v6_ll(
+        &netstack_realm
+            .connect_to_protocol::<fidl_fuchsia_net_interfaces::StateMarker>()
+            .expect("connect to protocol"),
+        interface.id(),
+    )
+    .await
+    .expect("wait ll address");
+
+    let sock = fuchsia_async::net::UdpSocket::bind_in_realm(
+        &netstack_realm,
+        std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            /* flowinfo */ 0,
+            /* scope id */ 0,
+        )
+        .into(),
+    )
+    .await
+    .expect("bind in realm");
+    let () = sock.as_ref().set_multicast_loop_v6(false).expect("failed to disable multicast loop");
+
+    let scope_id: u32 = interface.id().try_into().expect("interface ID doesn't fit u32");
+    let discover_fut = discover(&sock, scope_id);
+    let _device: std::net::Ipv6Addr = futures::select! {
+        r = netsvc_stopped_fut.fuse() => {
+            let e: component_events::events::Stopped = r.expect("failed to observe stopped event");
+            panic!("netsvc stopped unexpectedly with {:?}", e);
+        },
+        () = services.fuse() => panic!("ServiceFs ended unexpectedly"),
+        addr = discover_fut.fuse() => addr,
+    };
+}
+
+#[netstack_test]
+async fn filters_interface_by_bus_topology_no_match(name: &str) {
+    let netsvc_name = format!("{name}-netsvc");
+    let ns_name = format!("{name}-netstack");
+    const EP_NAME: &str = "ep";
+
+    let mut component_event_stream = netstack_testing_common::get_component_stopped_event_stream()
+        .await
+        .expect("get event stream");
+
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let args = DEFAULT_NETSVC_ARGS.into_iter().chain(["--interface", "/nonexistent-ep"]);
+    let (netsvc_realm, services) = create_netsvc_realm(&sandbox, &netsvc_name, args);
+
+    let netsvc_stopped_fut = netstack_testing_common::wait_for_component_stopped_with_stream(
+        &mut component_event_stream,
+        &netsvc_realm,
+        NETSVC_NAME,
+        None,
+    );
+
+    let network = sandbox.create_network("net").await.expect("create network");
+    let ep = network.create_endpoint(EP_NAME).await.expect("create ep");
+    let () = ep.set_link_up(true).await.expect("set ep link up");
+    let () = netsvc_realm
+        .add_virtual_device(&ep, std::path::Path::new(EP_NAME))
+        .await
+        .expect("add virtual device");
+
+    let netstack_realm =
+        sandbox.create_netstack_realm::<Netstack3, _>(&ns_name).expect("create netstack realm");
+    let interface: netemul::TestInterface<'_> =
+        netstack_realm.join_network(&network, &ns_name).await.expect("join network");
+    interface.apply_nud_flake_workaround().await.expect("nud flake workaround");
+
+    let _: net_types::ip::Ipv6Addr = netstack_testing_common::interfaces::wait_for_v6_ll(
+        &netstack_realm
+            .connect_to_protocol::<fidl_fuchsia_net_interfaces::StateMarker>()
+            .expect("connect to protocol"),
+        interface.id(),
+    )
+    .await
+    .expect("wait ll address");
+
+    let sock = fuchsia_async::net::UdpSocket::bind_in_realm(
+        &netstack_realm,
+        std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+            /* flowinfo */ 0,
+            /* scope id */ 0,
+        )
+        .into(),
+    )
+    .await
+    .expect("bind in realm");
+    let () = sock.as_ref().set_multicast_loop_v6(false).expect("failed to disable multicast loop");
+
+    let scope_id: u32 = interface.id().try_into().expect("interface ID doesn't fit u32");
+    let discover_fut = discover(&sock, scope_id);
+    let timeout_fut = fuchsia_async::Timer::new(std::time::Duration::from_secs(5));
+    futures::select! {
+        r = netsvc_stopped_fut.fuse() => {
+            let e: component_events::events::Stopped = r.expect("failed to observe stopped event");
+            panic!("netsvc stopped unexpectedly with {:?}", e);
+        },
+        () = services.fuse() => panic!("ServiceFs ended unexpectedly"),
+        addr = discover_fut.fuse() => {
+            panic!("unexpectedly discovered netsvc at {addr} despite --interface filter");
+        },
+        () = timeout_fut.fuse() => {},
+    }
 }
