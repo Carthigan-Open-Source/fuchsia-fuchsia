@@ -3,13 +3,12 @@
 // found in the LICENSE file.
 
 use crate::compat::FcTransportStatus;
-use crate::env_context::EnvContext;
+use crate::env_context::{EnvContext, EnvMode};
 use crate::ext_buffer::ExtBuffer;
 use crate::lib_context::LibContext;
 use fdomain_client::{AsHandleRef, HandleOp, MessageBuf, Peered};
 use fidl::Rights;
 use std::mem::MaybeUninit;
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
 use zx_types;
@@ -44,8 +43,7 @@ pub(crate) enum LibraryCommand {
         calling_thread: std::thread::ThreadId,
         responder: Responder<CmdResult<Arc<EnvContext>>>,
         config_json: Option<String>,
-        isolate_dir: Option<PathBuf>,
-        strict: bool,
+        mode: EnvMode,
     },
     OpenDeviceProxy {
         env: Arc<EnvContext>,
@@ -186,22 +184,17 @@ impl LibraryCommand {
                     }
                 }
             }
-            Self::CreateEnvContext {
-                lib,
-                calling_thread,
-                responder,
-                config_json,
-                isolate_dir,
-                strict,
-            } => match EnvContext::new(Arc::downgrade(&lib), config_json, isolate_dir, strict) {
-                Ok(e) => {
-                    responder.send(Ok(Arc::new(e))).unwrap();
+            Self::CreateEnvContext { lib, calling_thread, responder, config_json, mode } => {
+                match EnvContext::new(Arc::downgrade(&lib), config_json, mode) {
+                    Ok(e) => {
+                        responder.send(Ok(Arc::new(e))).unwrap();
+                    }
+                    Err(e) => {
+                        lib.write_err(calling_thread, e);
+                        responder.send(Err(FcTransportStatus::INTERNAL)).unwrap();
+                    }
                 }
-                Err(e) => {
-                    lib.write_err(calling_thread, e);
-                    responder.send(Err(FcTransportStatus::INTERNAL)).unwrap();
-                }
-            },
+            }
             Self::OpenRemoteControlProxy { env, calling_thread, responder } => {
                 match env.connect_remote_control_proxy().await {
                     Ok(h) => {
