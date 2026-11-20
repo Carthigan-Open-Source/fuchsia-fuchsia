@@ -481,6 +481,7 @@ fx_package(
     visibility = [
         "//src/connectivity/network/tests/benchmarks/socket-tun:__pkg__",
         "//src/developer/adb/bin/adb-sideload:__pkg__",
+        "//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__",
     ],
 )
 

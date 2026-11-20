@@ -18,6 +18,7 @@ test_suite(
     name = "tests",
     target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
+        "//src/sys/pkg/testing/mock-omaha-server-fuchsia:tests",
         "//src/sys/pkg/tests/null-update-checker:tests",
         "//src/sys/pkg/tests/system-update-checker:tests",
         "//src/sys/pkg/tests/system-update-committer:tests",
