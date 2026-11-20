@@ -88,9 +88,8 @@ rustc_library("runtime_capabilities") {
   ]
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
-    "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
     "//sdk/rust/zx-status",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/from-enum",
@@ -108,6 +107,8 @@ rustc_library("runtime_capabilities") {
   if (is_fuchsia) {
     deps += [
       "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/rust/zx",
       "//src/lib/fuchsia-async",
       "//src/storage/lib/vfs/rust:vfs",
@@ -156,9 +157,8 @@ rustc_test("runtime_capabilities_test") {
   ]
   deps = []
   deps += [
-    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
-    "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
     "//sdk/rust/zx-status",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/from-enum",
@@ -176,6 +176,8 @@ rustc_test("runtime_capabilities_test") {
   if (is_fuchsia) {
     deps += [
       "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+      "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/rust/zx",
       "//src/lib/fuchsia-async",
       "//src/storage/lib/vfs/rust:vfs",
