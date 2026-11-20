@@ -28,6 +28,7 @@ import os
 import pathlib
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -530,6 +531,82 @@ def ensure_file_descriptor_limit(limit: int) -> None:
         pass
 
 
+def check_jobserver_pool_fifo(makeflags: str) -> str:
+    """Check if a FIFO-based jobserver is enabled.
+
+    Args:
+        makeflags: value of MAKEFLAGS environment variable.
+    Returns:
+        An empty string if no server is enabled, or the sanitized
+        MAKEFLAGS value to pass to sub-processes otherwise (stripping
+        any non-relevant flags from the input).
+    """
+    # Several --jobserver-auth= or --jobserver-fds= values can appear,
+    # only the last one wins. Ignore --jobserver-style= though.
+    jobserver_auths = [
+        arg
+        for arg in makeflags.split()
+        if arg.startswith(("--jobserver-fds=", "--jobserver-auth="))
+    ]
+    if not jobserver_auths:
+        return ""
+
+    # There are four different formats for these values:
+    #
+    #  --jobserver-auth=R,W where R and W are file descriptor numbers.
+    #    This corresponds to the deprecated pipe-based pool implementation.
+    #    In practice this is very fragile as it requires every participant
+    #    in the build to properly pass the R and W file descriptors to its
+    #    children. Some tools do not, breaking build performance, hence why
+    #    the FIFO scheme is more robust.
+    #
+    #  --jobserver-fds=R,W: Deprecated version of --jobserver-auth=R,W
+    #
+    #  --jobserver-auth=SEMAPHORE_NAME is used on Windows only.
+    #
+    #  --jobserver-auth=fifo:PATH is used by the FIFO-based pool and is
+    #    what this function is looking for. Only supported since GNU Make 4.4.
+    #
+    last_auth = jobserver_auths[-1]
+    fifo_prefix = "--jobserver-auth=fifo:"
+    if not last_auth.startswith(fifo_prefix):
+        return ""
+
+    # A relative FIFO path will not survive the current directory change
+    # from `ninja -C <build_dir>`, so reject it.
+    fifo_path = last_auth[len(fifo_prefix) :]
+    if not fifo_path.startswith("/"):
+        return ""
+
+    # Check for valid FIFO path that is accessible by the current user.
+    try:
+        info = os.stat(fifo_path)
+    except OSError:
+        return ""
+
+    if not (
+        stat.S_ISFIFO(info.st_mode) and os.access(fifo_path, os.R_OK | os.W_OK)
+    ):
+        return ""
+
+    # Verify that a jobserver process actually has the FIFO open for reading.
+    # Under POSIX, opening a FIFO with O_WRONLY | O_NONBLOCK fails immediately
+    # with ENXIO if no process has the read end open (e.g. a stale FIFO left
+    # behind after the pool owner was killed). Closing the descriptor without
+    # writing leaves job tokens untouched.
+    try:
+        fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return ""
+    finally:
+        os.close(fd)
+
+    return last_auth
+
+
 def _check_rbe_env_vars(environ: dict[str, str]) -> None:
     """Warns if environment variables starting with 'RBE_' are set."""
     rbe_vars = sorted([k for k in environ if k.startswith("RBE_")])
@@ -871,6 +948,17 @@ class FuchsiaBuildContext(object):
         return env
 
     @functools.cached_property
+    def jobserver_makeflags(self) -> str:
+        """Return MAKEFLAGS value to pass to build actions
+
+        Empty if no such value is needed, otherwise only contains the
+        jobserver-related flags from the parent env, discarding anything
+        else.
+        """
+        makeflags = self.env.get("MAKEFLAGS", "")
+        return check_jobserver_pool_fifo(makeflags)
+
+    @functools.cached_property
     def configured_env(self) -> dict[str, str]:
         """Returns caller-provided and configuration-derived environment variables.
 
@@ -913,7 +1001,6 @@ class FuchsiaBuildContext(object):
         # Forwarded standard variables
         forward_vars = [
             "SSH_AUTH_SOCK",  # need to forward the authentication socket (used by gnubby) for bazel
-            "MAKEFLAGS",
             "TMPDIR",  # was passed for Goma on macOS, but it might have other uses.
             "CLICOLOR_FORCE",
             bazel_inv.ENV_BAZEL_DISK_CACHE,
@@ -962,6 +1049,12 @@ class FuchsiaBuildContext(object):
         env[casfs.ENV_CASFS_VIRTUALIZE] = "1" if self.config.rbe_casfs else "0"
 
         env.update(self.build_service_env)
+
+        # As a special case, if MAKEFLAGS is provided and points to a valid
+        # jobserver FIFO path, pass the corresponding stripped flag to sub-processes.
+        makeflags = self.jobserver_makeflags
+        if makeflags:
+            env["MAKEFLAGS"] = makeflags
 
         return env
 

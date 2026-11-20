@@ -56,6 +56,35 @@ def default_args() -> argparse.Namespace:
     )
 
 
+@contextlib.contextmanager
+def _temp_fifo(live: bool = True) -> Generator[pathlib.Path, None, None]:
+    """Creates a temporary FIFO and unlinks it before rmtree.
+
+    When `live` is True, holds reader and writer descriptors open so non-blocking
+    jobserver liveness probes succeed. Under build_should_trace_actions=true
+    (fsatrace), shutil.rmtree's unlinkat(dirfd, name, 0) triggers fsatrace's
+    openat(dirfd, name, O_RDONLY) path lookup, which deadlocks in the kernel on
+    a FIFO with no writer; closing the descriptors and unlinking early avoids
+    this.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fifo = pathlib.Path(tmpdir) / "pool.fifo"
+        os.mkfifo(fifo)
+        rfd = -1
+        wfd = -1
+        try:
+            if live:
+                rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            yield fifo.resolve()
+        finally:
+            if wfd >= 0:
+                os.close(wfd)
+            if rfd >= 0:
+                os.close(rfd)
+            fifo.unlink(missing_ok=True)
+
+
 class MainBuildTestBase(unittest.TestCase):
     """Base class for main_build tests with shared helpers."""
 
@@ -229,6 +258,32 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
         with mock.patch.object(main_build, "exists", return_value=True):
             self.assertTrue(context.enable_jobserver)
             self.mock_read_json.assert_called_once_with(context.args_json)
+
+    def test_configured_env_makeflags_with_valid_fifo(self) -> None:
+        context = self.create_context()
+        with _temp_fifo() as fifo:
+            context.env[
+                "MAKEFLAGS"
+            ] = f"k --jobserver-auth=fifo:{fifo.resolve()}"
+            expected_flag = f"--jobserver-auth=fifo:{fifo.resolve()}"
+            self.assertEqual(context.jobserver_makeflags, expected_flag)
+            self.assertEqual(context.configured_env["MAKEFLAGS"], expected_flag)
+
+    def test_configured_env_makeflags_with_invalid_fifo(self) -> None:
+        context = self.create_context()
+        context.env[
+            "MAKEFLAGS"
+        ] = "k --jobserver-auth=fifo:/tmp/fifo-12345-does-not-exist"
+        self.assertEqual(context.jobserver_makeflags, "")
+        self.assertNotIn("MAKEFLAGS", context.configured_env)
+
+        with _temp_fifo(live=False) as stale_fifo:
+            stale_context = self.create_context()
+            stale_context.env[
+                "MAKEFLAGS"
+            ] = f"k --jobserver-auth=fifo:{stale_fifo}"
+            self.assertEqual(stale_context.jobserver_makeflags, "")
+            self.assertNotIn("MAKEFLAGS", stale_context.configured_env)
 
     def test_enable_jobserver_non_boolean(self) -> None:
         self.mock_read_json.return_value = {"enable_jobserver": "false"}
@@ -2191,6 +2246,110 @@ class CheckRbeEnvVarsTest(unittest.TestCase):
         output = f.getvalue()
         self.assertIn("Warning", output)
         self.assertIn("RBE_BAR, RBE_FOO", output)
+
+
+class CheckJobserverPoolFifoTest(unittest.TestCase):
+    def test_empty_or_unrelated_flags(self) -> None:
+        self.assertEqual(main_build.check_jobserver_pool_fifo(""), "")
+        self.assertEqual(
+            main_build.check_jobserver_pool_fifo("-j8 -k --no-print-directory"),
+            "",
+        )
+
+    def test_valid_fifo_strips_other_flags_and_ignores_style(self) -> None:
+        with _temp_fifo() as fifo:
+            flag = f"--jobserver-auth=fifo:{fifo.resolve()}"
+            self.assertEqual(
+                main_build.check_jobserver_pool_fifo(
+                    f" -j8 k {flag} --jobserver-style=fifo -- VAR=1"
+                ),
+                flag,
+            )
+
+    def test_last_auth_flag_wins(self) -> None:
+        with _temp_fifo() as fifo:
+            valid = f"--jobserver-auth=fifo:{fifo.resolve()}"
+            # Valid FIFO overridden by disabled/pipe descriptors -> rejected
+            self.assertEqual(
+                main_build.check_jobserver_pool_fifo(
+                    f"{valid} --jobserver-auth=-2,-2"
+                ),
+                "",
+            )
+            self.assertEqual(
+                main_build.check_jobserver_pool_fifo(
+                    f"{valid} --jobserver-fds=3,4"
+                ),
+                "",
+            )
+            # Disabled descriptors overridden by valid FIFO -> accepted
+            self.assertEqual(
+                main_build.check_jobserver_pool_fifo(
+                    f"--jobserver-auth=-2,-2 {valid}"
+                ),
+                valid,
+            )
+
+    def test_rejects_non_fifo_formats_and_invalid_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            reg_file = tmp_path / "regular"
+            reg_file.write_text("x")
+            with _temp_fifo() as fifo:
+                for bad in (
+                    "--jobserver-auth=3,4",
+                    "--jobserver-fds=3,4",
+                    "--jobserver-auth=win_semaphore",
+                    "--jobserver-auth=fifo:",
+                    "--jobserver-auth=fifo:relative/path.fifo",
+                    f"--jobserver-auth=fifo:{reg_file.resolve()}",
+                    f"--jobserver-auth=fifo:{tmp_path / 'missing.fifo'}",
+                ):
+                    with self.subTest(makeflags=bad):
+                        self.assertEqual(
+                            main_build.check_jobserver_pool_fifo(bad), ""
+                        )
+
+                # Use mock for os.access so the test also works if run as root.
+                with mock.patch.object(os, "access", return_value=False):
+                    self.assertEqual(
+                        main_build.check_jobserver_pool_fifo(
+                            f"--jobserver-auth=fifo:{fifo.resolve()}"
+                        ),
+                        "",
+                    )
+
+    def test_rejects_stale_fifo(self) -> None:
+        with _temp_fifo(live=False) as stale_fifo:
+            self.assertEqual(
+                main_build.check_jobserver_pool_fifo(
+                    f"--jobserver-auth=fifo:{stale_fifo}"
+                ),
+                "",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo = pathlib.Path(tmpdir) / "pool.fifo"
+            os.mkfifo(fifo)
+            rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                flag = f"--jobserver-auth=fifo:{fifo.resolve()}"
+                self.assertEqual(
+                    main_build.check_jobserver_pool_fifo(flag), flag
+                )
+                # Simulate pool owner dying without unlinking the FIFO.
+                os.close(wfd)
+                wfd = -1
+                os.close(rfd)
+                rfd = -1
+                self.assertEqual(main_build.check_jobserver_pool_fifo(flag), "")
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                if rfd >= 0:
+                    os.close(rfd)
+                fifo.unlink(missing_ok=True)
 
 
 class RbeCpuConcurrencyTest(unittest.TestCase):
