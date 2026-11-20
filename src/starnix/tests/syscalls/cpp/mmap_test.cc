@@ -756,6 +756,35 @@ TEST_F(MMapProcTest, PrivateMemoryOnFork) {
   SAFE_SYSCALL(munmap(mapped, kSize));
 }
 
+alignas(65536) static const char kElfRodataTestBlock[65536] = {'E', 'L', 'F', 'R'};
+
+TEST_F(MMapProcTest, ReadOnlyElfSegmentReportsMayWriteAndSupportsCowMprotect) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  ASSERT_LE(page_size, sizeof(kElfRodataTestBlock));
+  const uintptr_t rodata_addr = reinterpret_cast<uintptr_t>(&kElfRodataTestBlock[0]);
+  ASSERT_EQ(rodata_addr % page_size, 0u);
+
+  std::string smaps;
+  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
+  auto rodata_mapping = test_helper::find_memory_mapping_ext(rodata_addr, smaps);
+  ASSERT_NE(rodata_mapping, std::nullopt);
+  EXPECT_EQ(rodata_mapping->perms, "r--p");
+  EXPECT_TRUE(rodata_mapping->ContainsFlag("mr"));
+  EXPECT_TRUE(rodata_mapping->ContainsFlag("mw"));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    void* page = reinterpret_cast<void*>(rodata_addr);
+    ASSERT_THAT(mprotect(page, page_size, PROT_READ | PROT_WRITE), SyscallSucceeds());
+    volatile char* bytes = reinterpret_cast<volatile char*>(page);
+    EXPECT_EQ(bytes[0], 'E');
+    bytes[0] = 'M';
+    EXPECT_EQ(bytes[0], 'M');
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(*reinterpret_cast<const volatile char*>(&kElfRodataTestBlock[0]), 'E');
+}
+
 TEST_F(MMapProcTest, SmapsRssSplitMappings) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   const size_t kSize = 5 * page_size;
