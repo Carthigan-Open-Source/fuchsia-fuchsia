@@ -63,7 +63,10 @@ rustc_test(
     crate = ":lib",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//third_party/rust_crates/vendor:assert_matches"],
+    deps = [
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
 )
 
 fx_unittest_package(
