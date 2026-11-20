@@ -101,6 +101,11 @@ rustc_binary("starnix_kernel_bin") {
 
   # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
   deps += experimental_libc_deps
+
+  # The kernel uses libtrace-engine.so. A second, static trace engine would
+  # attribute trace events from Linux tasks to the kernel's own process, as it
+  # uses zx_process_self().
+  assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
 }
 
 # Components

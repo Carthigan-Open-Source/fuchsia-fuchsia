@@ -263,6 +263,20 @@ source_set("trace_provider") {
   }
 }
 
+# Like ":trace_provider", but uses the shared libtrace-engine.so instead of
+# the static trace engine.
+source_set("trace_provider_shared_engine") {
+  visibility = [ "//src/graphics/lib/magma/src/libmagma:*" ]
+
+  public_deps = [ ":trace_provider_header" ]
+
+  if (magma_enable_tracing) {
+    deps = [ "zircon:trace_provider_shared_engine" ]
+  } else {
+    sources = [ "platform_trace_provider_stubs.cc" ]
+  }
+}
+
 source_set("trace_provider_with_fdio_header") {
   public_configs = [
     ":platform_include_config",
