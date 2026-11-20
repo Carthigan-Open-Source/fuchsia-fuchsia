@@ -731,8 +731,8 @@
     },
     {
         "package": "fuchsia/tools/buildidtool/linux-amd64",
-        "version": "git_revision:5e51d3e387006a1380b37c1392fc5ee0350ebc65",
-        "instance_id": "LEtDMTv39Axr_IjpnBdimo9Qd1eNKZezFosWhGR_1HQC"
+        "version": "git_revision:bc740d991a51a7ba22e91573ef5e45d84aa2528a",
+        "instance_id": "ydekzPE0DtN9-yd-EHJuq7CbZBnix1BxVpma2JgRGZsC"
     },
     {
         "package": "fuchsia/tools/buildstats/linux-amd64",
