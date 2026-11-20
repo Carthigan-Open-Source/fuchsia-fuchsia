@@ -28,6 +28,7 @@ cml_shard(
     ],
     shard = "client.shard.cml",
     visibility = [
+        "//src/connectivity/lowpan/tests/thread-integration-tests/common:__pkg__",
         "//src/connectivity/network/testing/netemul/rust:__pkg__",
         "//src/connectivity/network/tests/integration/common:__pkg__",
     ],
