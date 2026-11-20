@@ -3369,7 +3369,7 @@ fn extract_brwlock_type(ty: &Type) -> Result<proc_macro2::TokenStream, syn::Erro
 enum SingletonPlacement {
     /// Like C++ `__CPU_ALIGN`: aligned to (and padded out to) a cache line.
     CpuAlign,
-    /// Like C++ `__CPU_ALIGN_EXCLUSIVE`: `CpuAlign`, and placed in `.data.cpu_align_exclusive`.
+    /// `CpuAlign`, and placed in `.data.cpu_align_exclusive` for exclusive cache-line use.
     CpuAlignExclusive,
 }
 
@@ -3475,8 +3475,8 @@ impl syn::parse::Parse for SingletonLockInput {
 ///
 /// - `cpu_align`: like C++ `__CPU_ALIGN`, aligns the static to a cache line (64 bytes, the kernel's
 ///   `MAX_CACHE_LINE` on every supported architecture) and pads its size to a multiple of it.
-/// - `cpu_align_exclusive`: like C++ `__CPU_ALIGN_EXCLUSIVE`, `cpu_align` plus placing the static
-///   in `.data.cpu_align_exclusive`, so that the lock has exclusive use of its cache line(s).
+/// - `cpu_align_exclusive`: `cpu_align` plus placing the static in `.data.cpu_align_exclusive`,
+///   so that the lock has exclusive use of its cache line(s).
 ///
 /// The optional `flags = <expr>` argument specifies additional lockdep flags to OR into
 /// `LockClassRegistration::with_flags`.
