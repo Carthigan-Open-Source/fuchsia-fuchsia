@@ -76,7 +76,7 @@ fuchsia_component("adb-file-sync-component") {
 cc_test_executable("adb-file-sync-test-bin") {
   sources = [ "adb-file-sync-test.cc" ]
   deps = [
-    "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_hlcpp",
+    "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
     "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp_testing",
     "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_hlcpp",

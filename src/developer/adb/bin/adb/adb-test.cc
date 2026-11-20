@@ -4,11 +4,9 @@
 
 #include "adb.h"
 
-#include <fuchsia/hardware/adb/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
-#include <lib/fidl/cpp/binding_set.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -20,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <vector>
@@ -393,7 +392,6 @@ class FakeAdb : public Adb, public component_testing::LocalComponentImpl {
   friend class AdbTest;
 
   bool started_ = false;
-  fidl::BindingSet<fuchsia::hardware::adb::Provider> bindings_;
   zx::socket client_;
 };
 
@@ -714,23 +712,24 @@ TEST_F(AdbTest, ResetWhileSendingTest) {
 }
 
 // Integration tests
-class FakeAdbServiceProvider : public fuchsia::hardware::adb::Provider,
+class FakeAdbServiceProvider : public fidl::Server<fuchsia_hardware_adb::Provider>,
                                public component_testing::LocalComponentImpl {
  public:
   explicit FakeAdbServiceProvider(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
 
   // fuchsia_hardware_adb::Provider methods
-  void ConnectToService(zx::socket socket, fidl::StringPtr args,
-                        ConnectToServiceCallback callback) override {
-    socket_ = std::move(socket);
-    callback(fuchsia::hardware::adb::Provider_ConnectToService_Result::WithResponse(
-        fuchsia::hardware::adb::Provider_ConnectToService_Response()));
+  void ConnectToService(ConnectToServiceRequest& request,
+                        ConnectToServiceCompleter::Sync& completer) override {
+    socket_ = std::move(request.socket());
+    completer.Reply(fit::ok());
   }
 
   // component_testing::LocalComponentImpl methods
   void OnStart() override {
     started_ = true;
-    ASSERT_EQ(outgoing()->AddPublicService(bindings_.GetHandler(this, dispatcher_)), ZX_OK);
+    ASSERT_EQ(outgoing()->AddProtocol<fuchsia_hardware_adb::Provider>(
+                  bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure)),
+              ZX_OK);
   }
 
   bool IsStarted() const { return started_; }
@@ -742,7 +741,7 @@ class FakeAdbServiceProvider : public fuchsia::hardware::adb::Provider,
  private:
   bool started_ = false;
   async_dispatcher_t* dispatcher_;
-  fidl::BindingSet<fuchsia::hardware::adb::Provider> bindings_;
+  fidl::ServerBindingGroup<fuchsia_hardware_adb::Provider> bindings_;
   zx::socket socket_;
 };
 
@@ -776,9 +775,10 @@ class AdbRealmTest : public AdbTest, public loop_fixture::RealLoop {
         [provider = std::move(service_provider)]() mutable { return std::move(provider); },
         ChildOptions{});
 
-    builder.AddRoute(Route{.capabilities = {Protocol{fuchsia::hardware::adb::Provider::Name_}},
-                           .source = ChildRef{std::string(kShellService)},
-                           .targets = {ParentRef()}});
+    builder.AddRoute(Route{
+        .capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_hardware_adb::Provider>}},
+        .source = ChildRef{std::string(kShellService)},
+        .targets = {ParentRef()}});
     realm_ = builder.Build(dispatcher());
     RunLoopUntil([&]() { return dev_ptr_->IsStarted(); });
   }
@@ -790,29 +790,31 @@ class AdbRealmTest : public AdbTest, public loop_fixture::RealLoop {
 };
 
 TEST_F(AdbRealmTest, ServiceConnectTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
 
   zx::socket server, client;
   EXPECT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
 
   RunLoop();
 }
 
 TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   EXPECT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
 
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
@@ -853,15 +855,16 @@ TEST_F(AdbRealmTest, ServiceOpenCloseTest) {
 }
 
 TEST_F(AdbRealmTest, ServiceReadWriteTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   EXPECT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
 
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
@@ -957,15 +960,16 @@ TEST_F(AdbRealmTest, ServiceReadWriteTest) {
 }
 
 TEST_F(AdbRealmTest, ServiceRemoteCloseTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
@@ -1005,7 +1009,9 @@ TEST_F(AdbRealmTest, ServiceRemoteCloseTest) {
 }
 
 TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
@@ -1023,11 +1029,10 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
   ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &actual), ZX_OK);
   ASSERT_EQ(actual, prefill.size());
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
@@ -1124,7 +1129,9 @@ TEST_F(AdbRealmTest, BidirectionalLargeWriteDoesNotDeadlockTest) {
 }
 
 TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
@@ -1139,11 +1146,10 @@ TEST_F(AdbRealmTest, ResetClosesOpenServiceSocketsTest) {
   ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &prefilled), ZX_OK);
   ASSERT_EQ(prefilled, prefill.size());
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
@@ -1186,7 +1192,9 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   SendConnect("device", /*delayed_ack=*/true);
 
   ASSERT_TRUE(realm_.has_value());
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
@@ -1201,11 +1209,10 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
   ASSERT_EQ(client.write(0, prefill.data(), prefill.size(), &prefilled), ZX_OK);
   ASSERT_EQ(prefilled, prefill.size());
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));
 
@@ -1294,15 +1301,16 @@ TEST_F(AdbRealmTest, DelayedAckPartialWriteAndRemoteCloseTest) {
 
 TEST_F(AdbRealmTest, ServiceOutputBeforeCloseTest) {
   ASSERT_TRUE(realm_.has_value());
-  auto provider = realm_->component().Connect<fuchsia::hardware::adb::Provider>();
+  auto client_end = realm_->component().Connect<fuchsia_hardware_adb::Provider>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::Client<fuchsia_hardware_adb::Provider> provider(std::move(*client_end), dispatcher());
   zx::socket server, client;
   ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &server, &client), ZX_OK);
 
-  provider->ConnectToService(std::move(server), "",
-                             [&](fuchsia::hardware::adb::Provider_ConnectToService_Result result) {
-                               EXPECT_FALSE(result.is_err());
-                               QuitLoop();
-                             });
+  provider->ConnectToService({std::move(server), ""}).ThenExactlyOnce([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    QuitLoop();
+  });
 
   RunLoop();
   dev_ptr_->SetServiceSocket(std::move(client));

@@ -116,7 +116,6 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":common",
-        "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_hlcpp",
         "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
