@@ -88,6 +88,7 @@ impl<'a> SocketRef for &'a SkBuff<'a> {
 #[derive(Default)]
 struct TestEbpfRunContext<'a> {
     map_refs: Vec<MapValueRef<'a>>,
+    ringbuf_reservations: ebpf_api::RingBufferReservations<'a>,
 }
 
 impl<'a> ebpf_api::MapsContext<'a> for TestEbpfRunContext<'a> {
@@ -95,6 +96,10 @@ impl<'a> ebpf_api::MapsContext<'a> for TestEbpfRunContext<'a> {
 
     fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
         self.map_refs.push(map_ref)
+    }
+
+    fn ringbuf_reservations(&mut self) -> &mut ebpf_api::RingBufferReservations<'a> {
+        &mut self.ringbuf_reservations
     }
 }
 

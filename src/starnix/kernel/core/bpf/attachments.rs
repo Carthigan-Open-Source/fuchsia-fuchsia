@@ -455,6 +455,9 @@ impl<'a> MapsContext<'a> for SockOptEbpfRunContextImpl<'a> {
     fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
         self.ebpf_run_context.add_value_ref(map_ref);
     }
+    fn ringbuf_reservations(&mut self) -> &mut ebpf_api::RingBufferReservations<'a> {
+        self.ebpf_run_context.ringbuf_reservations()
+    }
 }
 
 impl<'a> CurrentTaskContext for SockOptEbpfRunContextImpl<'a> {

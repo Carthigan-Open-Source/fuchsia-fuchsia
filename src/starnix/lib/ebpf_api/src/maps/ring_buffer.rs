@@ -5,12 +5,13 @@
 use super::buffer::VmoOrName;
 use super::lock::RwMapLock;
 use super::vmar::AllocatedVmar;
-use super::{MapError, MapImpl, MapKey, MapValueRef};
+use super::{Map, MapError, MapImpl, MapKey, MapValueRef};
 use ebpf::{BpfValue, EbpfBufferPtr, MapSchema};
 use linux_uapi::{
     BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP, BPF_RINGBUF_BUSY_BIT, BPF_RINGBUF_DISCARD_BIT,
     BPF_RINGBUF_HDR_SZ,
 };
+use smallvec::SmallVec;
 use static_assertions::const_assert;
 use std::fmt::Debug;
 use std::ops::Deref;
@@ -286,54 +287,34 @@ impl RingBuffer {
         }
     }
 
+    fn header_by_addr(&self, addr: usize) -> &RingBufferRecordHeader {
+        let base = self.vmar.base() + 4 * (zx::system_get_page_size() as usize);
+        let data_size = self.mask as usize + 1;
+        let header_addr = addr
+            .checked_sub(std::mem::size_of::<RingBufferRecordHeader>())
+            .expect("Ring buffer addr underflow");
+        let end = base + data_size;
+        assert!(
+            (base..end).contains(&header_addr)
+                && header_addr % std::mem::align_of::<RingBufferRecordHeader>() == 0,
+            "Invalid ring buffer address: header_addr={header_addr:#x}, range={base:#x}..{end:#x}"
+        );
+        // SAFETY: `header_addr` is within the mapped ring buffer data region,
+        // properly aligned, and `RingBufferRecordHeader` contains only atomic
+        // fields. The mapping is kept alive by `&self`.
+        unsafe { &*(header_addr as *const RingBufferRecordHeader) }
+    }
+
     /// Submit the data.
-    ///
-    /// # Safety
-    ///
-    /// `addr` must be the value returned by a previous call to `ringbuf_reserve`
-    /// on a map that has not been dropped, otherwise the behaviour is UB.
-    pub unsafe fn submit(addr: u64, flags: RingBufferWakeupPolicy) {
-        let addr = addr as usize;
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-        let (ringbuf_storage, header) = unsafe { Self::get_ringbuf_and_header_by_addr(addr) };
-        ringbuf_storage.commit(header, flags, false);
+    pub fn submit(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        let header = self.header_by_addr(addr);
+        self.commit(header, flags, false);
     }
 
     /// Discard the data.
-    ///
-    /// # Safety
-    ///
-    /// `addr` must be the value returned by a previous call to `ringbuf_reserve`
-    /// on a map that has not been dropped, otherwise the behaviour is UB.
-    pub unsafe fn discard(addr: u64, flags: RingBufferWakeupPolicy) {
-        let addr = addr as usize;
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-        let (ringbuf_storage, header) = unsafe { Self::get_ringbuf_and_header_by_addr(addr) };
-        ringbuf_storage.commit(header, flags, true);
-    }
-
-    /// Get the `RingBufferImpl` and the `RingBufferRecordHeader` associated with `addr`.
-    ///
-    /// # Safety
-    ///
-    /// `addr` must be the value returned from a previous call to `ringbuf_reserve` on a `Map` that
-    /// has not been dropped and is kept alive as long as the returned value are used.
-    unsafe fn get_ringbuf_and_header_by_addr(
-        addr: usize,
-    ) -> (&'static RingBuffer, &'static RingBufferRecordHeader) {
-        let page_size = zx::system_get_page_size() as usize;
-        // addr is the data section. First access the header.
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-        let header = unsafe {
-            &*((addr - std::mem::size_of::<RingBufferRecordHeader>())
-                as *const RingBufferRecordHeader)
-        };
-        let addr_page = addr / page_size;
-        let mapping_start_page = addr_page - header.page_count.load(Ordering::Acquire) as usize - 1;
-        let mapping_start_address = mapping_start_page * page_size;
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-        let ringbuf_impl = unsafe { &*(mapping_start_address as *const &RingBuffer) };
-        (ringbuf_impl, header)
+    pub fn discard(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        let header = self.header_by_addr(addr);
+        self.commit(header, flags, true);
     }
 }
 
@@ -414,11 +395,21 @@ impl MapImpl for RingBuffer {
             .map_err(|_| MapError::SizeLimit)?;
         let header = state.header(producer_position);
         header.length.store(data_length, Ordering::Relaxed);
+        // `page_count` is not read by `ebpf_api`, but is populated for Linux
+        // `bpf_ringbuf_hdr::pg_off` UAPI compatibility.
         header.page_count.store(page_count, Ordering::Relaxed);
         state
             .producer_position()
             .store(producer_position + u64::from(total_size), Ordering::Release);
         Ok(data_position)
+    }
+
+    fn ringbuf_submit(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        self.submit(addr, flags);
+    }
+
+    fn ringbuf_discard(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        self.discard(addr, flags);
     }
 }
 
@@ -452,6 +443,41 @@ struct RingBufferRecordHeader {
 }
 
 const_assert!(std::mem::size_of::<RingBufferRecordHeader>() == BPF_RINGBUF_HDR_SZ as usize);
+
+/// Tracks active ring buffer reservations for a single eBPF program run.
+#[derive(Debug, Default)]
+pub struct RingBufferReservations<'a> {
+    reservations: SmallVec<[(usize, &'a Map); 4]>,
+}
+
+impl<'a> RingBufferReservations<'a> {
+    pub(crate) fn push(&mut self, data_addr: usize, map: &'a Map) {
+        self.reservations.push((data_addr, map));
+    }
+
+    pub(crate) fn remove(&mut self, data_addr: usize) -> &'a Map {
+        let index = self
+            .reservations
+            .iter()
+            .position(|(addr, _)| *addr == data_addr)
+            .expect("Ring buffer reservation not found");
+        self.reservations.swap_remove(index).1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reservations.is_empty()
+    }
+}
+
+impl Drop for RingBufferReservations<'_> {
+    fn drop(&mut self) {
+        assert!(
+            self.reservations.is_empty() || std::thread::panicking(),
+            "Ring buffer reservations leaked"
+        );
+    }
+}
 
 #[cfg(test)]
 mod test {
@@ -499,11 +525,7 @@ mod test {
         assert_eq!(ringbuf.can_read(), Some(false));
 
         // 3. After submitting, the busy bit is cleared and can_read should be true.
-        // SAFETY: `data_pos` was successfully returned by `ringbuf_reserve` on this
-        // same buffer.
-        unsafe {
-            RingBuffer::submit(data_pos as u64, RingBufferWakeupPolicy::DefaultWakeup);
-        }
+        ringbuf.submit(data_pos, RingBufferWakeupPolicy::DefaultWakeup);
         assert_eq!(ringbuf.can_read(), Some(true));
 
         // 4. If consumer position advances to match producer, can_read should
@@ -639,5 +661,127 @@ mod test {
         assert_eq!(ringbuf.ringbuf_reserve(0xffff_ffff, 0), Err(MapError::InvalidParam));
         assert_eq!(ringbuf.ringbuf_reserve(0xffff_fff1, 0), Err(MapError::InvalidParam));
         assert_eq!(ringbuf.ringbuf_reserve(0x3fff_ffff, 0), Err(MapError::SizeLimit));
+    }
+
+    fn make_test_ringbuf(size: usize) -> Pin<Box<RingBuffer>> {
+        let schema = MapSchema {
+            map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: size as u32,
+            flags: MapFlags::empty(),
+        };
+        RingBuffer::new(&schema, "test_ringbuf").unwrap()
+    }
+
+    #[fuchsia::test]
+    fn test_ring_buffer_multi_page_and_wrap_boundary() {
+        let page_size = zx::system_get_page_size() as usize;
+        let size = 2 * page_size;
+        let ringbuf = make_test_ringbuf(size);
+
+        // Reserve and submit/discard across multiple pages.
+        let addr1 = ringbuf.ringbuf_reserve((page_size - 8) as u32, 0).unwrap();
+        let addr2 = ringbuf.ringbuf_reserve(16, 0).unwrap();
+        ringbuf.submit(addr1, RingBufferWakeupPolicy::DefaultWakeup);
+        ringbuf.discard(addr2, RingBufferWakeupPolicy::DefaultWakeup);
+        assert_eq!(ringbuf.can_read(), Some(true));
+        {
+            let state = ringbuf.state();
+            let state = state.read();
+            let discarded_len = state.header(page_size as u64).length.load(Ordering::Acquire);
+            assert_eq!(discarded_len, 16 | BPF_RINGBUF_DISCARD_BIT);
+        }
+
+        // Position producer and consumer at `size - 8` so the header sits at the
+        // end of the first data mapping (D1) and the data starts at byte 0 of
+        // the second data mapping (D2).
+        let wrap_pos = (size - 8) as u64;
+        {
+            let state = ringbuf.state().write();
+            state.consumer_position().store(wrap_pos, Ordering::Release);
+            state.producer_position().store(wrap_pos, Ordering::Release);
+        }
+        assert_eq!(ringbuf.can_read(), Some(false));
+
+        let wrap_addr = ringbuf.ringbuf_reserve(16, 0).unwrap();
+        ringbuf.submit(wrap_addr, RingBufferWakeupPolicy::DefaultWakeup);
+        assert_eq!(ringbuf.can_read(), Some(true));
+
+        let state = ringbuf.state();
+        let state = state.read();
+        let header = state.header(wrap_pos);
+        assert_eq!(header.length.load(Ordering::Acquire), 16);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Ring buffer addr underflow")]
+    fn test_ring_buffer_submit_addr_underflow() {
+        let ringbuf = make_test_ringbuf(zx::system_get_page_size() as usize);
+        ringbuf.submit(0, RingBufferWakeupPolicy::DefaultWakeup);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Invalid ring buffer address")]
+    fn test_ring_buffer_submit_addr_before_data() {
+        let ringbuf = make_test_ringbuf(zx::system_get_page_size() as usize);
+        let data_addr = ringbuf.state().read().data_addr();
+        ringbuf.submit(data_addr, RingBufferWakeupPolicy::DefaultWakeup);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Invalid ring buffer address")]
+    fn test_ring_buffer_discard_addr_after_data() {
+        let page_size = zx::system_get_page_size() as usize;
+        let ringbuf = make_test_ringbuf(page_size);
+        let data_addr = ringbuf.state().read().data_addr();
+        ringbuf.discard(data_addr + page_size + 8, RingBufferWakeupPolicy::DefaultWakeup);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Invalid ring buffer address")]
+    fn test_ring_buffer_submit_unaligned_addr() {
+        let ringbuf = make_test_ringbuf(zx::system_get_page_size() as usize);
+        let data_addr = ringbuf.state().read().data_addr();
+        ringbuf.submit(data_addr + 9, RingBufferWakeupPolicy::DefaultWakeup);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Ring buffer reservations leaked")]
+    fn test_ring_buffer_reservations_drop_leaked() {
+        let schema = MapSchema {
+            map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: zx::system_get_page_size(),
+            flags: MapFlags::empty(),
+        };
+        let map = Map::new(schema, "test_leak").unwrap();
+        let mut reservations = RingBufferReservations::default();
+        reservations.push(0x1000, &map);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Ring buffer reservation not found")]
+    fn test_ring_buffer_reservations_remove_unknown() {
+        let mut reservations = RingBufferReservations::default();
+        reservations.remove(0x1000);
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "Ring buffer reservation not found")]
+    fn test_ring_buffer_reservations_double_remove() {
+        let schema = MapSchema {
+            map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: zx::system_get_page_size(),
+            flags: MapFlags::empty(),
+        };
+        let map = Map::new(schema, "test_double_remove").unwrap();
+        let mut reservations = RingBufferReservations::default();
+        reservations.push(0x1000, &map);
+        let _ = reservations.remove(0x1000);
+        let _ = reservations.remove(0x1000);
     }
 }

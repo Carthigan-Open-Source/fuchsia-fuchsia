@@ -12,8 +12,8 @@ mod lpm_trie;
 mod ring_buffer;
 mod vmar;
 
-pub use ring_buffer::RINGBUF_SIGNAL;
-pub(crate) use ring_buffer::{RingBuffer, RingBufferWakeupPolicy};
+pub(crate) use ring_buffer::RingBufferWakeupPolicy;
+pub use ring_buffer::{RINGBUF_SIGNAL, RingBufferReservations};
 
 use ebpf::{BpfValue, EbpfBufferPtr, MapFlags, MapReference, MapSchema};
 use fidl_fuchsia_ebpf as febpf;
@@ -179,6 +179,14 @@ trait MapImpl: Send + Sync + Debug {
     fn ringbuf_reserve(&self, _size: u32, _flags: u64) -> Result<usize, MapError> {
         Err(MapError::InvalidParam)
     }
+
+    fn ringbuf_submit(&self, _addr: usize, _flags: RingBufferWakeupPolicy) {
+        unreachable!("ringbuf_submit called on non-ringbuf map");
+    }
+
+    fn ringbuf_discard(&self, _addr: usize, _flags: RingBufferWakeupPolicy) {
+        unreachable!("ringbuf_discard called on non-ringbuf map");
+    }
 }
 
 /// A BPF map. This is a hashtable that can be accessed both by BPF programs and userspace.
@@ -330,6 +338,14 @@ impl Map {
 
     pub fn ringbuf_reserve(&self, size: u32, flags: u64) -> Result<usize, MapError> {
         self.map_impl.ringbuf_reserve(size, flags)
+    }
+
+    pub(crate) fn ringbuf_submit(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        self.map_impl.ringbuf_submit(addr, flags);
+    }
+
+    pub(crate) fn ringbuf_discard(&self, addr: usize, flags: RingBufferWakeupPolicy) {
+        self.map_impl.ringbuf_discard(addr, flags);
     }
 
     pub fn uses_locks(&self) -> bool {

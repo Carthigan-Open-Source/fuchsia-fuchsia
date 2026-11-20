@@ -403,6 +403,7 @@ impl<C: SkBuffContext> ProgramArgument for &'_ SkBuff<'_, C> {
 #[derive(Default)]
 pub struct EbpfRunContext<'a> {
     map_refs: Vec<MapValueRef<'a>>,
+    ringbuf_reservations: ebpf_api::RingBufferReservations<'a>,
 }
 
 impl<'a> ebpf_api::MapsContext<'a> for EbpfRunContext<'a> {
@@ -414,6 +415,10 @@ impl<'a> ebpf_api::MapsContext<'a> for EbpfRunContext<'a> {
 
     fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
         self.map_refs.push(map_ref)
+    }
+
+    fn ringbuf_reservations(&mut self) -> &mut ebpf_api::RingBufferReservations<'a> {
+        &mut self.ringbuf_reservations
     }
 }
 
