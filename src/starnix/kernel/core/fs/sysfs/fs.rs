@@ -166,14 +166,19 @@ mod tests {
     use std::sync::Arc;
 
     #[::fuchsia::test]
-    async fn sysfs_registers_platform_and_soc_devices() {
+    async fn soc_device_lazily_registers_platform_and_soc_devices() {
         spawn_kernel_and_run(async |current_task| {
             let objects = &current_task.kernel().device_registry.objects;
             let root = &objects.root;
 
+            assert!(root.lookup("devices/platform".into()).is_none());
+            assert!(root.lookup("devices/platform/soc".into()).is_none());
+            assert!(root.lookup("bus/platform/devices/soc".into()).is_none());
+
+            let _soc = objects.soc_device();
             let soc_uevent = root
                 .lookup("devices/platform/soc/uevent".into())
-                .expect("soc uevent node should exist");
+                .expect("soc uevent node should exist after soc_device()");
             // Calling soc_device() again should return the cached Device without replacing its
             // sysfs entries.
             let _soc = objects.soc_device();
@@ -184,6 +189,10 @@ mod tests {
 
             assert!(root.lookup("devices/platform/uevent".into()).is_some());
             assert!(root.lookup("bus/platform/devices/soc".into()).is_some());
+
+            // SoC identification device is only registered when the `soc` module is enabled.
+            assert!(root.lookup("bus/soc/devices/soc0".into()).is_none());
+            assert!(root.lookup("devices/soc0".into()).is_none());
         })
         .await;
     }
@@ -316,18 +325,5 @@ mod tests {
                 format!(r#"Looking for {name} in DirEntry {{ fs: "sysfs", path: "/" }}"#);
             assert_eq!(hierarchy.get_child(&expected).is_some(), log_sysfs_lookup_misses);
         }
-    }
-
-    #[::fuchsia::test]
-    async fn sysfs_registers_stub_devices() {
-        spawn_kernel_and_run(async |current_task| {
-            let root = &current_task.kernel().device_registry.objects.root;
-
-            // SoC identification device.
-            assert!(root.lookup("bus/soc/devices/soc0".into()).is_some());
-            assert!(root.lookup("devices/soc0/revision".into()).is_some());
-            assert!(root.lookup("devices/soc0/uevent".into()).is_some());
-        })
-        .await;
     }
 }

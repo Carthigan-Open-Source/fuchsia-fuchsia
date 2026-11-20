@@ -5,6 +5,8 @@
 // Increase recursion limit because LTO causes overflow.
 #![recursion_limit = "256"]
 
+mod soc;
+
 use anyhow::{Context, Error, anyhow, bail};
 use bstr::BString;
 use fidl_fuchsia_ui_composition as fuicomposition;
@@ -78,7 +80,17 @@ use std::sync::Arc;
 
 /// Modules that are enabled by default for all containers unless explicitly disabled via
 /// `"-<module>"` in `program.modules`.
-const DEFAULT_MODULES: &[&str] = &["device_mapper", "hw_random", "loop", "rtc", "tun", "zram"];
+const DEFAULT_MODULES: &[&str] = &[
+    "device_mapper",
+    "hw_random",
+    "loop",
+    "rtc",
+    // TODO(https://fxbug.dev/572704645): Remove "soc" once Android container manifests roll with
+    // explicit `"soc"` enabled.
+    "soc",
+    "tun",
+    "zram",
+];
 
 /// Validates that `name` is a known container module and that `args` (if `Some`) are valid for
 /// that module.
@@ -88,6 +100,7 @@ pub fn validate_module(name: &str, args: Option<&[&str]>) -> Result<(), Error> {
         "framebuffer" => Some(starnix_modules_framebuffer::validate_args),
         "magma" => Some(starnix_modules_magma::validate_args),
         "perfetto" => Some(starnix_modules_perfetto_consumer::validate_args),
+        "soc" => Some(soc::validate_args),
         "thermal" => Some(starnix_modules_thermal::validate_args),
         "android_usb"
         | "ashmem"
@@ -210,6 +223,7 @@ impl Modules {
             "perfetto" => starnix_modules_perfetto_consumer::module_init(kernel, args)?,
             "power_residency" => init_power_residency_device(kernel),
             "rtc" => rtc_device_init(kernel)?,
+            "soc" => soc::module_init(kernel, args)?,
             "system_mode" => init_system_mode(kernel),
             "thermal" => starnix_modules_thermal::module_init(kernel, args)?,
             "tun" => {

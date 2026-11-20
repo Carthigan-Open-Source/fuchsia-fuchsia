@@ -7,12 +7,9 @@ use crate::device::kobject::{Bus, Class, Device, DeviceMetadata, Subsystem};
 use crate::fs::sysfs::{build_device_directory, get_sysfs, register_cpu_devices};
 use crate::task::Kernel;
 use crate::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
-use crate::vfs::pseudo::stub_empty_file::StubEmptyFile;
 use crate::vfs::{FileSystemHandle, FsStr, FsString};
-use starnix_logging::bug_ref;
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::file_mode::mode;
 use std::sync::{Arc, OnceLock};
 
 /// Owner of all the KObjects in sysfs.
@@ -46,32 +43,11 @@ impl KObjectStore {
     }
 
     fn register_initial_devices(&self, kernel: &Kernel) {
-        let registry = &kernel.device_registry;
-
         // Generic Linux device and class registrations.
         register_cpu_devices(kernel);
         let _ = self.bdi_class();
         let _ = self.net_class();
         let _ = self.power_supply_class();
-
-        // TODO(https://fxbug.dev/452096300): Replace hardcoded board/SoC stub devices with dynamic
-        // device configuration.
-        // Eagerly create `/sys/devices/platform/soc` and `/sys/bus/platform/devices/soc`.
-        let _ = self.soc_device();
-
-        // TODO(https://fxbug.dev/452096300): Stub SoC identification device (`/sys/devices/soc0`),
-        // attached to the `soc` bus.
-        registry
-            .add_bus_device(
-                "soc0".into(),
-                /* parent = */ None,
-                self.get_or_create_bus("soc".into()),
-                |device, dir| {
-                    build_device_directory(device, dir);
-                    add_stub_attributes(dir, &["revision", "serial_number"]);
-                },
-            )
-            .expect("can add soc0");
     }
 
     pub(super) fn fs(&self) -> &FileSystemHandle {
@@ -411,20 +387,6 @@ impl Default for KObjectStore {
             system_device: OnceLock::new(),
             soc_device: OnceLock::new(),
         }
-    }
-}
-
-/// Adds read-only [`StubEmptyFile`] attributes named `names` to `dir`.
-///
-/// Reads of these attributes are tracked to identify which unimplemented sysfs attributes are used
-/// by userspace.
-fn add_stub_attributes(dir: &SimpleDirectoryMutator, names: &[&str]) {
-    for name in names {
-        dir.entry(
-            name,
-            StubEmptyFile::new_node(bug_ref!("https://fxbug.dev/452096300")),
-            mode!(IFREG, 0o444),
-        );
     }
 }
 
