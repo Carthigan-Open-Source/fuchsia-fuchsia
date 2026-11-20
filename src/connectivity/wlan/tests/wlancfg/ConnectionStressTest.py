@@ -7,13 +7,12 @@
 Script for testing WiFi connection and disconnection in a loop
 """
 
+import asyncio
 import enum
 import logging
-import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -181,7 +180,6 @@ class ConnectionStressTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         self.log = logging.getLogger()
-        self.ssid = AccessPointConfig.random_string(10)
 
         # Set country code US for 5G DFS channels
         await self.dut.wlan_policy.set_country_code(
@@ -262,12 +260,7 @@ class ConnectionStressTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 additional_ap_parameters=legacy_ap_params,
             )
 
-        if isinstance(test.security, SecurityOpen):
-            security_type = f_wlan_policy.SecurityType.NONE
-        elif isinstance(test.security, SecurityWpa2):
-            security_type = f_wlan_policy.SecurityType.WPA2
-        else:
-            raise TypeError(f"Unsupported security type: {test.security}")
+        security_type = test.security.to_fidl_wlan_policy()
 
         for iteration in range(0, self.num_of_iterations):
             associated = False
@@ -299,7 +292,7 @@ class ConnectionStressTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             await self.dut.wlan_policy.wait_for_no_connections()
 
             # Wait a second before trying again
-            time.sleep(1)
+            await asyncio.sleep(1)
 
 
 if __name__ == "__main__":
