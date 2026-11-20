@@ -690,9 +690,10 @@ foreach(test_def, syscall_tests_etc) {
     forward_variables_from(test_def,
                            "*",
                            [
+                             "container_config",
+                             "executables",
                              "name",
                              "resources",
-                             "executables",
                            ])
     test_target_kernel = "linux"
     custom_expectations = ":linux_cpp_test_expectations"
@@ -706,35 +707,13 @@ fuchsia_component("null_renderer_config") {
 
 fuchsia_test_package("linux_syscalls_cpp_tests") {
   test_components = []
-  deps = []
   foreach(test_name, all_test_names) {
     test_components += [ ":linux_${test_name}" ]
-    deps += [ ":linux_${test_name}_config" ]
   }
 
-  subpackages = starnix_test_subpackages
-  subpackages += [ "//src/starnix/containers/debian:debian_package" ]
-
-  if (target_cpu == "x64") {
-    # TODO(https://fxbug.dev/42059962): arm64 emulator does not have Vulkan support yet.
-    # Without Vulkan, test-ui-stack will stuck on Scenic startup.
-    subpackages += [ "//src/ui/testing/test_ui_stack:test-ui-stack" ]
-  }
-
-  deps += [ "//src/lib/testing/expectation:expectation_comparer" ]
+  deps = [ "//src/lib/testing/expectation:expectation_comparer" ]
 
   test_specs = {
-    # TODO(https://fxbug.dev/319150842): GCE doesn't support Vulkan, so, for now, just disable all
-    # of these tests on GCE.
-    _env = basic_envs
-    _env += [ gce_env ]
-    _env -= [ gce_env ]
-    if (_env == []) {
-      build_only = true
-    } else {
-      environments = _env
-    }
-
     log_settings = {
       # Tests exercise failure cases, so ERROR logs are expected.
       max_severity = "ERROR"

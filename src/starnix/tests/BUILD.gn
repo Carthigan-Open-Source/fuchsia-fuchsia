@@ -102,6 +102,10 @@ expect_includes("starnix_test_with_expectations") {
   includes = [ "starnix_test_with_expectations.shard.cml" ]
 }
 
+expect_includes("machina_test_with_expectations") {
+  includes = [ "machina_test_with_expectations.shard.cml" ]
+}
+
 expect_includes("starnix_benchmark") {
   includes = [ "starnix_benchmark.shard.cml" ]
 }

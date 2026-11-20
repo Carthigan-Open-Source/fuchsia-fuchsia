@@ -280,8 +280,6 @@ fuchsia_test_package("linux_syscalls_rust_tests") {
   foreach(test_name, all_test_names) {
     test_components += [ ":linux_${test_name}" ]
   }
-  subpackages = starnix_test_subpackages
-  subpackages += [ "//src/starnix/containers/debian:debian_package" ]
   deps = [ "//src/lib/testing/expectation:expectation_comparer" ]
   test_specs = {
     log_settings = {
