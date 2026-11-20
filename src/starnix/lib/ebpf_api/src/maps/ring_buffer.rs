@@ -14,8 +14,6 @@ use linux_uapi::{
 use smallvec::SmallVec;
 use static_assertions::const_assert;
 use std::fmt::Debug;
-use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -24,6 +22,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub const RINGBUF_SIGNAL: zx::Signals = zx::Signals::USER_0;
 
 const RINGBUF_LOCK_SIGNAL: zx::Signals = zx::Signals::USER_1;
+
+// Number of control pages at the start of the ring buffer VMO (L, C, P).
+const CONTROL_PAGE_COUNT: usize = 3;
 
 #[derive(Debug)]
 struct RingBufferState {
@@ -42,7 +43,7 @@ struct RingBufferState {
 impl RingBufferState {
     /// Pointer to the start of the data of the ring buffer.
     fn data_addr(&self) -> usize {
-        self.base_addr + 3 * self.page_size
+        self.base_addr + CONTROL_PAGE_COUNT * self.page_size
     }
 
     /// The never decreasing position of the read head of the ring buffer. This is updated
@@ -107,10 +108,9 @@ impl RingBuffer {
     ///
     /// This will create a mapping in the kernel user space with the following layout:
     ///
-    /// | T | L | C | P | D | D |
+    /// | L | C | P | D | D |
     ///
     /// where:
-    /// - T is 1 page containing at its 0 index a pointer to the `RingBuffer` itself.
     /// - L is 1 page that stores a 32-bit lock state at offset 0. Hidden from user-space.
     /// - C is 1 page containing at its 0 index a atomic u32 for the consumer position.
     ///   Accessible in user-space for write.
@@ -118,12 +118,7 @@ impl RingBuffer {
     ///   Accessible in user-space for read-only access.
     /// - D is size bytes and is the content of the ring buffer.
     ///   Accessible in user-space for read-only access.
-    ///
-    /// All sections described above are stored in the shared VMO except for T.
-    ///
-    /// The returns value is a `Pin<Box>`, because the structure is self referencing and is
-    /// required never to move in memory.
-    pub fn new(schema: &MapSchema, vmo: impl Into<VmoOrName>) -> Result<Pin<Box<Self>>, MapError> {
+    pub fn new(schema: &MapSchema, vmo: impl Into<VmoOrName>) -> Result<Self, MapError> {
         if schema.key_size != 0 || schema.value_size != 0 {
             return Err(MapError::InvalidParam);
         }
@@ -136,48 +131,27 @@ impl RingBuffer {
         }
         let mask: u32 = (size - 1).try_into().map_err(|_| MapError::InvalidParam)?;
 
-        // Technical VMO is mapped at the head of the VMAR used by the
-        // ring-buffer. It's used to store a pointer to the `RingBuffer`. This
-        // VMO is specific to this process.
-        let technical_vmo_size = page_size;
-
         // Add 3 control pages at the head of the ring-buffer VMO.
-        let control_pages_size = 3 * page_size;
+        let control_pages_size = CONTROL_PAGE_COUNT * page_size;
         let vmo_size = control_pages_size + size;
 
         let kernel_root_vmar = fuchsia_runtime::vmar_root_self();
-        // SAFETY
-        //
-        // The returned value and all pointer to the allocated memory will be part of `Self` and
-        // all pointers will be dropped before the vmar. This ensures the deallocated memory will
-        // not be used after it has been freed.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
+        // SAFETY: Borrowed views returned by `state()` and `header_by_addr()` are bound to
+        // `&self`, and raw addresses returned by `ringbuf_reserve()` remain valid because
+        // `EbpfProgram` holds a strong `PinnedMap` reference to the `Map` for the duration of
+        // program execution.
         let vmar = unsafe {
             AllocatedVmar::allocate(
                 &kernel_root_vmar,
                 0,
-                // Allocate for one technical page, the control pages and twice the size.
-                technical_vmo_size + control_pages_size + 2 * size,
+                // Allocate for the control pages and twice the size.
+                control_pages_size + 2 * size,
                 zx::VmarFlags::CAN_MAP_SPECIFIC
                     | zx::VmarFlags::CAN_MAP_READ
                     | zx::VmarFlags::CAN_MAP_WRITE,
             )
             .map_err(|_| MapError::Internal)?
         };
-        let technical_vmo =
-            zx::Vmo::create(technical_vmo_size as u64).map_err(|_| MapError::Internal)?;
-        technical_vmo.set_name(&zx::Name::new_lossy("ebpf:ring_buffer_technical_vmo")).unwrap();
-        vmar.map(
-            0,
-            &technical_vmo,
-            0,
-            page_size,
-            zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-        )
-        .map_err(|_| MapError::Internal)?;
 
         let vmo = match vmo.into() {
             VmoOrName::Vmo(vmo) => {
@@ -198,40 +172,15 @@ impl RingBuffer {
             }
         };
 
-        vmar.map(
-            technical_vmo_size,
-            &vmo,
-            0,
-            vmo_size,
-            zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-        )
-        .map_err(|_| MapError::Internal)?;
+        let map_flags =
+            zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE;
+        vmar.map(0, &vmo, 0, vmo_size, map_flags).map_err(|_| MapError::Internal)?;
 
         // Map the data again at the end.
-        vmar.map(
-            technical_vmo_size + vmo_size,
-            &vmo,
-            control_pages_size as u64,
-            size,
-            zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
-        )
-        .map_err(|_| MapError::Internal)?;
+        vmar.map(vmo_size, &vmo, control_pages_size as u64, size, map_flags)
+            .map_err(|_| MapError::Internal)?;
 
-        // SAFETY
-        //
-        // This is safe as long as the vmar mapping stays alive. This will be ensured by the
-        // `RingBuffer` itself.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        let storage_position = unsafe { &mut *(vmar.base() as *mut *const Self) };
-        let storage = Box::pin(Self { vmo: Arc::new(vmo), vmar, mask });
-        // Store the pointer to the storage to the start of the technical vmo. This is required to
-        // access the storage from the bpf methods that only get a pointer to the reserved memory.
-        // This is safe as the returned referenced is Pinned.
-        *storage_position = storage.deref();
-        Ok(storage)
+        Ok(Self { vmo: Arc::new(vmo), vmar, mask })
     }
 
     fn state<'a>(&'a self) -> RwMapLock<'a, RingBufferState> {
@@ -245,16 +194,12 @@ impl RingBuffer {
         // `RingBufferState` is synchronized with other threads sharing the ring
         // buffer.
         unsafe {
-            let lock_cell = &*((self.vmar.base() + page_size) as *const AtomicU32);
+            let lock_cell = &*(self.vmar.base() as *const AtomicU32);
             RwMapLock::new(
                 lock_cell,
                 self.vmo.as_handle_ref(),
                 RINGBUF_LOCK_SIGNAL,
-                RingBufferState {
-                    base_addr: self.vmar.base() + page_size,
-                    page_size,
-                    mask: self.mask,
-                },
+                RingBufferState { base_addr: self.vmar.base(), page_size, mask: self.mask },
             )
         }
     }
@@ -288,7 +233,7 @@ impl RingBuffer {
     }
 
     fn header_by_addr(&self, addr: usize) -> &RingBufferRecordHeader {
-        let base = self.vmar.base() + 4 * (zx::system_get_page_size() as usize);
+        let base = self.vmar.base() + CONTROL_PAGE_COUNT * (zx::system_get_page_size() as usize);
         let data_size = self.mask as usize + 1;
         let header_addr = addr
             .checked_sub(std::mem::size_of::<RingBufferRecordHeader>())
@@ -390,7 +335,8 @@ impl MapImpl for RingBuffer {
         }
         let data_position = state.data_position(producer_position) + BPF_RINGBUF_HDR_SZ as usize;
         let data_length = size | BPF_RINGBUF_BUSY_BIT;
-        let page_count = ((data_position - state.data_addr()) / state.page_size + 3)
+        let page_count = ((data_position - state.data_addr()) / state.page_size
+            + CONTROL_PAGE_COUNT)
             .try_into()
             .map_err(|_| MapError::SizeLimit)?;
         let header = state.header(producer_position);
@@ -663,7 +609,7 @@ mod test {
         assert_eq!(ringbuf.ringbuf_reserve(0x3fff_ffff, 0), Err(MapError::SizeLimit));
     }
 
-    fn make_test_ringbuf(size: usize) -> Pin<Box<RingBuffer>> {
+    fn make_test_ringbuf(size: usize) -> RingBuffer {
         let schema = MapSchema {
             map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_RINGBUF,
             key_size: 0,
