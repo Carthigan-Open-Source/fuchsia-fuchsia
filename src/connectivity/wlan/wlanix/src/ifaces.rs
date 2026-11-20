@@ -1327,7 +1327,9 @@ pub mod test_utils {
     #[derive(Debug, Clone)]
     pub enum ClientIfaceCall {
         Query,
-        TriggerScan,
+        TriggerScan {
+            channels: Vec<u8>,
+        },
         AbortScan,
         GetLastScanResults,
         #[expect(dead_code)]
@@ -1431,9 +1433,9 @@ pub mod test_utils {
         async fn trigger_scan(
             &self,
             _ssid: Option<&Ssid>,
-            _channels: Vec<u8>,
+            channels: Vec<u8>,
         ) -> Result<ScanEnd, Error> {
-            self.calls.lock().push(ClientIfaceCall::TriggerScan);
+            self.calls.lock().push(ClientIfaceCall::TriggerScan { channels });
             let scan_end_receiver = self.scan_end_receiver.lock().take();
             match scan_end_receiver {
                 Some(receiver) => receiver.await.expect("scan_end_signal failed"),

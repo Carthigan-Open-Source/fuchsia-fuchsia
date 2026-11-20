@@ -37,7 +37,7 @@ use std::convert::{TryFrom, TryInto};
 use std::pin::pin;
 use std::sync::Arc;
 use wlan_common::bss::BssDescription;
-use wlan_common::channel::{Bandwidth, Channel};
+use wlan_common::channel::{Bandwidth, Channel, primary_channel_from_freq};
 use wlan_telemetry::{self, TelemetryEvent, TelemetrySender, ThrottledErrorLogger};
 mod bss_scorer;
 mod default_drop;
@@ -2391,13 +2391,43 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
             info!("Nl80211Cmd::TriggerScan, attrs={:?}", message.payload.attrs);
             match get_client_iface_and_id(&message.payload.attrs[..], &iface_manager).await {
                 Ok((client_iface, iface_id)) => {
+                    let mut channels = vec![];
+                    if let Some(freqs) = message.payload.attrs.iter().find_map(|attr| match attr {
+                        Nl80211Attr::ScanFrequencies(freqs) => Some(freqs),
+                        _ => None,
+                    }) {
+                        let mut invalid_frequencies = vec![];
+                        // Note: 6 GHz frequencies are not supported by primary_channel_from_freq
+                        // and will land in invalid_frequencies.
+                        for &f in freqs {
+                            match primary_channel_from_freq(f) {
+                                Some(chan) => channels.push(chan),
+                                None => invalid_frequencies.push(f),
+                            }
+                        }
+                        if !invalid_frequencies.is_empty() {
+                            warn!(
+                                "Failed to convert some frequencies to channels: {:?}",
+                                invalid_frequencies
+                            );
+                        }
+                        if channels.is_empty() {
+                            responder.take().send(Err(zx::sys::ZX_ERR_INVALID_ARGS)).context(
+                                "sending error status for TriggerScan with invalid frequencies",
+                            )?;
+                            bail!("All requested scan frequencies were invalid or empty");
+                        }
+                        channels.sort_unstable();
+                        channels.dedup();
+                    }
+
                     let wake_lease = power_manager.take_wake_lease("wlanix-trigger-scan").await;
                     responder
                         .take()
                         .send(Ok(vec![build_nl80211_ack()]))
                         .context("Failed to ack TriggerScan")?;
                     telemetry_sender.send(TelemetryEvent::ScanStart);
-                    match client_iface.trigger_scan(None, vec![]).await {
+                    match client_iface.trigger_scan(None, channels).await {
                         Ok(ScanEnd::Complete) => {
                             info!("Passive scan completed successfully");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
@@ -6845,6 +6875,49 @@ mod tests {
         assert_eq!(
             test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
             Err(zx::sys::ZX_ERR_NOT_FOUND)
+        );
+    }
+
+    #[test_case(vec![2412, 5180, 2412], vec![1, 36]; "deduplicated and sorted frequencies")]
+    #[test_case(vec![2412, 99999], vec![1]; "mixed valid and invalid frequencies")]
+    fn trigger_scan_with_frequencies(frequencies: Vec<u32>, expected_channels: Vec<u8>) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanFrequencies(frequencies),
+            ],
+        );
+        assert_matches!(test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)), Ok(Ok(_)));
+
+        let calls = test.iface_manager.get_iface_call_history();
+        assert!(calls.lock().iter().any(|c| matches!(
+            c,
+            ClientIfaceCall::TriggerScan { channels } if *channels == expected_channels
+        )));
+    }
+
+    #[test_case(vec![]; "empty frequencies")]
+    #[test_case(vec![99999]; "all invalid frequencies")]
+    fn trigger_scan_empty_or_invalid_frequencies_rejected(frequencies: Vec<u32>) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanFrequencies(frequencies),
+            ],
+        );
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
         );
     }
 
