@@ -225,6 +225,7 @@ if (is_host) {
       ":fuchsia",
       ":output_leak_scanner",
       ":rbe_profile",
+      ":reclient",
       ":remotetool",
       ":reproxy_wrap",
       ":textpb",

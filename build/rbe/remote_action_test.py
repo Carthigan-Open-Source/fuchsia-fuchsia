@@ -864,33 +864,6 @@ class TransformFileByLines(unittest.TestCase):
             self.assertEqual(s1, s2)
 
 
-class ReclientCanonicalWorkingDirTests(unittest.TestCase):
-    def test_empty(self) -> None:
-        self.assertEqual(
-            remote_action.reclient_canonical_working_dir(Path("")), Path("")
-        )
-
-    def test_one_level(self) -> None:
-        self.assertEqual(
-            remote_action.reclient_canonical_working_dir(Path("build-here")),
-            Path("set_by_reclient"),
-        )
-
-    def test_two_levels(self) -> None:
-        self.assertEqual(
-            remote_action.reclient_canonical_working_dir(Path("build/there")),
-            Path("set_by_reclient/a"),
-        )
-
-    def test_three_levels(self) -> None:
-        self.assertEqual(
-            remote_action.reclient_canonical_working_dir(
-                Path("build/inside/there")
-            ),
-            Path("set_by_reclient/a/a"),
-        )
-
-
 class RewriteDepfileTests(unittest.TestCase):
     def test_depfile_in_place(self) -> None:
         with tempfile.TemporaryDirectory() as td:

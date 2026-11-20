@@ -44,5 +44,28 @@ class ReclientFlagsTests(unittest.TestCase):
         )
 
 
+class CanonicalWorkingDirTests(unittest.TestCase):
+    def test_empty(self) -> None:
+        self.assertEqual(reclient.canonical_working_dir(Path("")), Path(""))
+
+    def test_one_level(self) -> None:
+        self.assertEqual(
+            reclient.canonical_working_dir(Path("build-here")),
+            Path("set_by_reclient"),
+        )
+
+    def test_two_levels(self) -> None:
+        self.assertEqual(
+            reclient.canonical_working_dir(Path("build/there")),
+            Path("set_by_reclient/a"),
+        )
+
+    def test_three_levels(self) -> None:
+        self.assertEqual(
+            reclient.canonical_working_dir(Path("build/inside/there")),
+            Path("set_by_reclient/a/a"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

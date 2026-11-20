@@ -24,7 +24,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import (
     AbstractSet,
@@ -39,7 +39,7 @@ import fuchsia
 import output_leak_scanner
 import remotetool
 import textpb
-from build.rbe import casfs, rbe_profile
+from build.rbe import casfs, rbe_profile, reclient
 from build.scripts import lock_utils
 
 DownloaderCallback: TypeAlias = Callable[[], remotetool.RemoteTool]
@@ -264,38 +264,6 @@ def host_tool_nonsystem_shlibs(executable: Path) -> Iterable[Path]:
 
 def relativize_to_exec_root(path: Path, start: Path | None = None) -> Path:
     return cl_utils.relpath(path, start=(_path_or_default(start, PROJECT_ROOT)))
-
-
-def _reclient_canonical_working_dir_components(
-    subdir_components: Iterator[str],
-) -> Iterable[str]:
-    """Computes the path used by rewrapper --canonicalize_working_dir=true.
-
-    The exact values returned are an implementation detail of reclient
-    that is not reliable, so this should only be used as a last resort
-    in workarounds.
-
-    https://team.git.corp.google.com/foundry-x/re-client/+/refs/heads/master/internal/pkg/reproxy/action.go#177
-
-    Args:
-      subdir_components: a relative path like ('out', 'default', ...)
-
-    Yields:
-      Replacement path components like ('set_by_reclient', 'a', ...)
-    """
-    first = next(subdir_components, None)
-    if first is None or first == "":
-        return  # no components
-    yield "set_by_reclient"
-    for _ in subdir_components:
-        yield "a"
-
-
-def reclient_canonical_working_dir(build_subdir: Path) -> Path:
-    new_components = list(
-        _reclient_canonical_working_dir_components(iter(build_subdir.parts))
-    )
-    return Path(*new_components) if new_components else Path("")
 
 
 def _file_lines_matching(path: Path, substr: str) -> Iterable[str]:
@@ -1872,7 +1840,7 @@ exec "${{cmd[@]}}"
     @property
     def remote_build_subdir(self) -> Path:  # relative
         if self.canonicalize_working_dir:
-            return reclient_canonical_working_dir(self.build_subdir)
+            return reclient.canonical_working_dir(self.build_subdir)
         return self.build_subdir
 
     @property
