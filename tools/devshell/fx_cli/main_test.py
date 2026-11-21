@@ -216,6 +216,7 @@ class MainTest(unittest.TestCase):
 
     def test_is_valid_device_supports_all_vars_sh_formats(self) -> None:
         valid_devices = (
+            "",
             "serial:EM-C0B2F2D96",
             "id:EM-C0B2F2D96",
             "usb:cid:42",
@@ -236,7 +237,7 @@ class MainTest(unittest.TestCase):
             self.assertEqual(parsed.target_device, dev)
 
         invalid_devices = (
-            "",
+            "   ",
             "invalid device with spaces",
             "AAbbb",
             "aa_bbb",
@@ -250,6 +251,168 @@ class MainTest(unittest.TestCase):
         parsed2 = fx_main.parse_global_args(["--help"])
         self.assertEqual(parsed2.command_name, "help")
         self.assertSequenceEqual(parsed2.command_args, ())
+
+    def test_empty_target_flag_matches_bash_semantics(self) -> None:
+        parsed_short = fx_main.parse_global_args(["-t", "", "my-reg-cmd"])
+        self.assertEqual(parsed_short.target_device, "")
+        self.assertEqual(parsed_short.command_name, "my-reg-cmd")
+        self.assertSequenceEqual(parsed_short.raw_global_args, ("-t", ""))
+
+        parsed_long_eq = fx_main.parse_global_args(["--target=", "my-reg-cmd"])
+        self.assertEqual(parsed_long_eq.target_device, "")
+        self.assertEqual(parsed_long_eq.command_name, "my-reg-cmd")
+        self.assertSequenceEqual(parsed_long_eq.raw_global_args, ("--target=",))
+
+        parsed_short_eq = fx_main.parse_global_args(["-t=", "my-reg-cmd"])
+        self.assertEqual(parsed_short_eq.target_device, "")
+        self.assertEqual(parsed_short_eq.command_name, "my-reg-cmd")
+        self.assertSequenceEqual(parsed_short_eq.raw_global_args, ("-t=",))
+
+        parsed_override_empty = fx_main.parse_global_args(
+            ["-t", "first-dev", "-t", "", "my-reg-cmd"]
+        )
+        self.assertEqual(parsed_override_empty.target_device, "")
+
+        parsed_override_nonempty = fx_main.parse_global_args(
+            ["-t", "", "-t", "second-dev", "my-reg-cmd"]
+        )
+        self.assertEqual(parsed_override_nonempty.target_device, "second-dev")
+
+        for no_cmd_argv in (("-t", ""), ("--target=",), ("-t=",)):
+            with self.assertRaises(fx_main.GlobalArgError) as ctx_no_cmd:
+                fx_main.parse_global_args(no_cmd_argv)
+            self.assertIn("Missing command name", str(ctx_no_cmd.exception))
+            self.assertTrue(ctx_no_cmd.exception.show_usage)
+
+        with self.assertRaises(fx_main.GlobalArgError) as ctx_missing_val:
+            fx_main.parse_global_args(["-t"])
+        self.assertIn(
+            "Missing device name for -t argument",
+            str(ctx_missing_val.exception),
+        )
+        self.assertTrue(ctx_missing_val.exception.show_usage)
+
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / "out" / "default.device").write_text(
+            "file-default-device\n", encoding="utf-8"
+        )
+
+        env_dump_script = (
+            "#!/bin/bash\n"
+            'printf "NODENAME=%s\\n" "${FUCHSIA_NODENAME-<unset>}"\n'
+            'printf "SET_BY_FLAG=%s\\n" "${FUCHSIA_NODENAME_SET_BY_FX_FLAG-<unset>}"\n'
+            'printf "ADDR=%s\\n" "${FUCHSIA_DEVICE_ADDR-<unset>}"\n'
+            'printf "FROM_FILE=%s\\n" "${FUCHSIA_NODENAME_IS_FROM_FILE-<unset>}"\n'
+        )
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(env_dump_script, encoding="utf-8")
+        reg_cmd_script.chmod(0o755)
+
+        expected_env_lines = (
+            "NODENAME=",
+            "SET_BY_FLAG=FUCHSIA_NODENAME_SET_BY_FX_FLAG",
+            "ADDR=<unset>",
+            "FROM_FILE=<unset>",
+        )
+        inherited_target_env = {
+            "FUCHSIA_NODENAME": "env-dev",
+            "FUCHSIA_DEVICE_ADDR": "192.0.2.1",
+            "FUCHSIA_NODENAME_IS_FROM_FILE": "true",
+        }
+
+        # Registered script: -t "" and --target= clear inherited target vars and
+        # export FUCHSIA_NODENAME="" with FUCHSIA_NODENAME_SET_BY_FX_FLAG.
+        for flag_args in (
+            ("--dir", "out/default", "-t", "", "my-reg-cmd"),
+            ("--dir", "out/default", "--target=", "my-reg-cmd"),
+            ("--dir", "out/default", "-t", "first-dev", "-t", "", "my-reg-cmd"),
+        ):
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, inherited_target_env, clear=False):
+                rc = fx_main.main(
+                    flag_args,
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=stdout_buf,
+                    stderr=stderr_buf,
+                )
+            self.assertEqual(rc, 0, msg=stderr_buf.getvalue())
+            self.assertSequenceEqual(
+                stdout_buf.getvalue().splitlines(), expected_env_lines
+            )
+
+        # Registered target: <build_dir>.device must not override explicit -t "".
+        reg_file = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+        reg_data["my-target-cmd"] = {
+            "category": "Other",
+            "summary": "registered target command",
+            "target": "//tools/foo:bar",
+        }
+        reg_file.write_text(json.dumps(reg_data), encoding="utf-8")
+        target_bin = self.fuchsia_dir / "tools" / "my_target_cmd.sh"
+        target_bin.write_text(env_dump_script, encoding="utf-8")
+        target_bin.chmod(0o755)
+
+        stdout_target = io.StringIO()
+        stderr_target = io.StringIO()
+        with mock.patch.dict(os.environ, inherited_target_env, clear=False):
+            with mock.patch.object(
+                fx_main.builder,
+                "ensure_registered_host_tool",
+                autospec=True,
+                spec_set=True,
+                return_value=target_bin,
+            ):
+                rc_target = fx_main.main(
+                    ["--dir", "out/default", "--target=", "my-target-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=stdout_target,
+                    stderr=stderr_target,
+                )
+        self.assertEqual(rc_target, 0, msg=stderr_target.getvalue())
+        self.assertSequenceEqual(
+            stdout_target.getvalue().splitlines(), expected_env_lines
+        )
+
+        # Built-in subcommand accepts -t "".
+        stdout_builtin = io.StringIO()
+        stderr_builtin = io.StringIO()
+        with mock.patch.dict(os.environ, inherited_target_env, clear=False):
+            rc_builtin = fx_main.main(
+                ["-t", "", "get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_builtin,
+                stderr=stderr_builtin,
+            )
+        self.assertEqual(rc_builtin, 0, msg=stderr_builtin.getvalue())
+        self.assertEqual(
+            stdout_builtin.getvalue().strip(), str(self.fuchsia_dir)
+        )
+
+        # Legacy fallback forwards -t "" and --target= verbatim to scripts/fx.
+        for legacy_argv in (
+            ("-t", "", "unmigrated-cmd"),
+            ("--target=", "unmigrated-cmd"),
+        ):
+            with mock.patch.object(
+                fx_main,
+                "exec_legacy_fx",
+                autospec=True,
+                spec_set=True,
+                return_value=0,
+            ) as mock_legacy:
+                rc_legacy = fx_main.main(
+                    legacy_argv,
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            self.assertEqual(rc_legacy, 0)
+            mock_legacy.assert_called_once_with(self.fuchsia_dir, legacy_argv)
 
     def test_parse_global_args_rejects_deprecated_d_config_and_invalid_dir(
         self,

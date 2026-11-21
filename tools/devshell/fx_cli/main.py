@@ -585,8 +585,9 @@ def _dispatch_direct_command(
 
 def is_valid_device(device: str) -> bool:
     """Validate device target format matching is-valid-device in vars.sh."""
+    # Empty target is valid (e.g. `fx -t ""` clears any default device).
     if not device:
-        return False
+        return True
     return bool(
         _IPV4_PORT_RE.match(device)
         or _IPV6_BRACKET_RE.match(device)
