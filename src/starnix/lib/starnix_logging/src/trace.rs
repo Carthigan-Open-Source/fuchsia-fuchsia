@@ -21,9 +21,6 @@ pub const CATEGORY_STARNIX_SECURITY: &'static str = "starnix:security";
 // The name used to track the duration in Starnix while executing a task.
 pub const NAME_RUN_TASK: &'static str = "RunTask";
 
-// The trace category used for atrace events generated within starnix.
-pub const CATEGORY_ATRACE: &'static str = "starnix:atrace";
-
 // The trace category used for trace events about emitting trace events.
 pub const CATEGORY_TRACE_META: &'static str = "starnix:trace_meta";
 
