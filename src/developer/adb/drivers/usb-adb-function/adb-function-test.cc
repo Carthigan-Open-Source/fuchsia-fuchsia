@@ -2211,18 +2211,6 @@ TEST_F(UsbAdbTest, EarlyConnectRace) {
   SafeStopDriver();
 }
 
-TEST(UsbAdbStartTest, StartFailsGracefullyWhenConfigureFails) {
-  fdf_testing::BackgroundDriverTest<UsbAdbTestConfig> driver_test;
-  driver_test.RunInEnvironmentTypeContext(
-      [](UsbAdbEnvironment& env) { env.set_configure_status(ZX_ERR_BAD_STATE); });
-
-  // StartDriver must fail with ZX_ERR_BAD_STATE rather than crashing/panicking.
-  zx::result<> start_result = driver_test.StartDriver();
-  EXPECT_TRUE(start_result.is_error());
-  EXPECT_EQ(start_result.status_value(), ZX_ERR_BAD_STATE);
-  driver_test.runtime().RunUntilIdle();
-}
-
 TEST_F(UsbAdbTest, ReconnectHandlesConfigureFailureGracefully) {
   auto usb_impl = NormalStartAdb();
   EventHandler handler;

@@ -9,16 +9,17 @@ use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
-    Capability, ChildOptions, LocalComponentHandles, RealmBuilder, Ref, Route,
+    Capability, ChildOptions, LocalComponentHandles, RealmBuilder, RealmInstance, Ref, Route,
 };
 use fuchsia_driver_test::{DriverTestRealmBuilder2, DriverTestRealmInstance2, Options2};
 use futures::{FutureExt, StreamExt};
 use log::*;
 use std::sync::Arc;
-use usb_function_fidl_test::mock::MockUsbFunction;
+use usb_function_fidl_test::mock::{MockEvent, MockUsbFunction};
 use usb_function_fidl_test::{
-    fusb_descriptor, parsed_config, verify_cancel_all_teardown_and_error_tolerance,
-    verify_control_latency, verify_control_unsupported, verify_endpoint_closure_resilience,
+    configure_and_activate_endpoints, fusb_descriptor, parsed_config,
+    verify_cancel_all_teardown_and_error_tolerance, verify_control_latency,
+    verify_control_unsupported, verify_endpoint_closure_resilience,
     verify_endpoint_error_handling_and_rollback, verify_function_closure_resilience,
     verify_function_driver_inspect, verify_initialization, verify_overlapping_set_configured,
     verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
@@ -55,11 +56,7 @@ const PERIPHERAL_CONFIG_CAPABILITIES: [&str; 5] = [
     "fuchsia.usb.test.UsbPid",
 ];
 
-async fn run_fidl_test() -> Result<()> {
-    // Setup mock UsbFunction
-    let mock = Arc::new(MockUsbFunction::new());
-
-    // Build Realm
+async fn build_driver_realm(mock: Arc<MockUsbFunction>) -> Result<RealmInstance> {
     let builder = RealmBuilder::new().await?;
 
     let mock_clone = mock.clone();
@@ -71,7 +68,6 @@ async fn run_fidl_test() -> Result<()> {
         )
         .await?;
 
-    // Route LogSink to provider and DTR
     builder
         .add_route(
             Route::new()
@@ -125,9 +121,15 @@ async fn run_fidl_test() -> Result<()> {
         )
         .await?;
 
-    // Start Realm
     let realm = builder.build().await?;
     realm.wait_for_bootup().await?;
+    Ok(realm)
+}
+
+async fn run_fidl_test() -> Result<()> {
+    // Setup mock UsbFunction
+    let mock = Arc::new(MockUsbFunction::new());
+    let realm = build_driver_realm(mock.clone()).await?;
 
     // Wait for driver to configure
     info!("Waiting for driver to configure...");
@@ -146,9 +148,13 @@ async fn run_fidl_test() -> Result<()> {
     //      Transitions unconfigured -> SetConfigured(true) -> SetConfigured(false); leaves
     //      driver unconfigured with endpoints disabled.
     //   4. verify_set_interface_lifecycle (for any interface with alt_setting > 0):
-    //      Configures driver, toggles alternate settings (alt -> 0), and returns driver to
-    //      SetConfigured(false).
-    //   5. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
+    //      Configures driver, toggles alternate settings (alt -> 0 -> alt -> 0), and returns
+    //      driver to SetConfigured(false).
+    //   5. verify_cancel_all_teardown_and_error_tolerance, verify_overlapping_set_configured,
+    //      and verify_function_driver_inspect:
+    //      Exercise CancelAll error tolerance and delayed drain, overlapping SetConfigured calls,
+    //      and FunctionDriverInspect telemetry; each leaves driver unconfigured.
+    //   6. verify_function_closure_resilience and verify_endpoint_closure_resilience (must run
     //      last before teardown):
     //      Configures driver (and any alternate settings), closes the server-side UsbFunction
     //      channel to verify SetConfigured(false) and subsequent Stop()/PrepareStop() tolerate
@@ -207,7 +213,7 @@ async fn run_fidl_test() -> Result<()> {
                 &to_disable_on_activate,
             )
             .await;
-            verify_set_interface_lifecycle(
+            let _ = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
                 alt_iface.interface_num,
@@ -232,7 +238,7 @@ async fn run_fidl_test() -> Result<()> {
                 "RX queue depth changed after SetInterface({}, 0) -> SetInterface({}, {})",
                 alt_iface.interface_num, alt_iface.interface_num, alt_iface.alt_setting
             );
-            verify_set_interface_lifecycle(
+            let _ = verify_set_interface_lifecycle(
                 &mock,
                 &interface_proxy,
                 alt_iface.interface_num,
@@ -253,6 +259,173 @@ async fn run_fidl_test() -> Result<()> {
     verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 
+    realm.destroy().await?;
+    Ok(())
+}
+
+/// Verifies driver Stop()/PrepareStop() ordering and clean drain when realm teardown occurs while
+/// SetConfigured(false) is actively draining held CancelAll calls.
+async fn run_teardown_while_draining_test() -> Result<()> {
+    let mock = Arc::new(MockUsbFunction::new());
+    let realm = build_driver_realm(mock.clone()).await?;
+    let interface_proxy = mock.wait_for_interface().await;
+    let parsed_config = parsed_config(&mock);
+
+    let _ = configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+
+    let check_start_idx = mock.state.lock().events.len();
+    interface_proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await?
+        .map_err(zx::Status::err_from_raw)?;
+    let cancels_on_deconfig = mock.state.lock().events[check_start_idx..]
+        .iter()
+        .any(|e| matches!(e, MockEvent::CancelAll { .. }));
+    if !cancels_on_deconfig {
+        realm.destroy().await?;
+        return Ok(());
+    }
+
+    // Phase 1: Partial-drain and full-drain barrier check on SetConfigured(false).
+    let _ = configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let mut uncfg_fut =
+        std::pin::pin!(interface_proxy.set_configured(false, fusb_descriptor::UsbSpeed::High));
+    assert!(
+        futures::poll!(&mut uncfg_fut).is_pending(),
+        "SetConfigured(false) completed synchronously while CancelAll was held"
+    );
+    mock.wait_for_held_cancel_all(hold_start_idx).await;
+    // Allow all parallel endpoint CancelAll calls from SetConfigured(false) to arrive.
+    fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+    assert!(
+        futures::poll!(&mut uncfg_fut).is_pending(),
+        "SetConfigured(false) completed while CancelAll was still held pending"
+    );
+
+    let had_early_disable = mock.state.lock().events[hold_start_idx..]
+        .iter()
+        .any(|e| matches!(e, MockEvent::DisableEndpoint { .. }));
+    assert!(
+        !mock.state.lock().events[hold_start_idx..]
+            .iter()
+            .any(|e| matches!(e, MockEvent::Deconfigure)),
+        "Deconfigure called while CancelAll was still held pending (before partial release)"
+    );
+
+    // Partial-drain barrier check: if multiple endpoints have held CancelAll calls, release
+    // one endpoint and verify SetConfigured(false) remains pending and neither Deconfigure nor
+    // premature DisableEndpoint fires while the remaining endpoint(s) are still draining.
+    if mock.state.lock().held_cancel_responders.len() >= 2 {
+        let _ = mock.release_one_held_cancel_all();
+        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        assert!(
+            futures::poll!(&mut uncfg_fut).is_pending(),
+            "SetConfigured(false) completed after releasing only one endpoint while others remained held"
+        );
+        let state = mock.state.lock();
+        let events = &state.events[hold_start_idx..];
+        assert!(
+            !events.iter().any(|e| matches!(e, MockEvent::Deconfigure)),
+            "Deconfigure called after releasing one endpoint while others remained held"
+        );
+        if !had_early_disable {
+            assert!(
+                !events.iter().any(|e| matches!(e, MockEvent::DisableEndpoint { .. })),
+                "DisableEndpoint called after releasing one endpoint while others remained held"
+            );
+        }
+    }
+
+    mock.release_held_cancel_all();
+    uncfg_fut.await?.map_err(zx::Status::err_from_raw)?;
+    {
+        let state = mock.state.lock();
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "Endpoints remained configured after SetConfigured(false) drain completed"
+        );
+        for (addr, ep) in &state.endpoints {
+            assert!(
+                ep.state.lock().requests.is_empty(),
+                "Endpoint 0x{:02x} still has pending requests after SetConfigured(false) drain",
+                addr
+            );
+        }
+    }
+
+    // Phase 2: Driver Stop()/PrepareStop() colliding with an in-flight SetConfigured(false) drain.
+    let _ = configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let uncfg_fut = interface_proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+    let teardown_fut = async {
+        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+
+        let check_no_premature_deconfig = |phase: &str| {
+            let state = mock.state.lock();
+            let events = &state.events[hold_start_idx..];
+            let premature_deconfig = events.iter().any(|e| matches!(e, MockEvent::Deconfigure));
+            assert!(
+                !premature_deconfig,
+                "Deconfigure called while CancelAll was still held pending ({})",
+                phase
+            );
+        };
+
+        check_no_premature_deconfig("before Stop() while CancelAll is held");
+
+        let release_fut = async {
+            fasync::Timer::new(std::time::Duration::from_millis(20)).await;
+            check_no_premature_deconfig("during driver Stop() while CancelAll is held");
+            mock.release_held_cancel_all();
+        };
+        let (destroy_res, ()) = futures::future::join(realm.destroy(), release_fut).await;
+        destroy_res
+    };
+
+    let (uncfg_res, destroy_res) = futures::future::join(uncfg_fut, teardown_fut).await;
+    destroy_res?;
+    match uncfg_res {
+        Ok(Ok(())) => {}
+        Ok(Err(raw)) => assert_eq!(
+            zx::Status::err_from_raw(raw),
+            zx::Status::CANCELED,
+            "Unexpected domain error from SetConfigured(false) interrupted by driver Stop()"
+        ),
+        Err(e) if e.is_closed() => {}
+        Err(e) => panic!("Unexpected FIDL error on SetConfigured(false) during Stop(): {:?}", e),
+    }
+
+    let state = mock.state.lock();
+    for (addr, ep) in &state.endpoints {
+        assert!(
+            ep.state.lock().requests.is_empty(),
+            "Endpoint 0x{:02x} still has pending requests after teardown during drain",
+            addr
+        );
+    }
+    Ok(())
+}
+
+/// Verifies that driver Start() fails gracefully without crashing or leaking handles when
+/// UsbFunction.Configure returns an error (ZX_ERR_BAD_STATE).
+async fn run_configure_failure_test() -> Result<()> {
+    let mock = Arc::new(MockUsbFunction::new());
+    mock.state.lock().fail_configure_status = Some(zx::Status::BAD_STATE);
+    let realm = build_driver_realm(mock.clone()).await?;
+    mock.wait_for_configure_attempt().await;
+    mock.wait_for_function_closed().await;
     realm.destroy().await?;
     Ok(())
 }
@@ -296,6 +469,8 @@ async fn main() -> Result<()> {
 
     info!("=== Running USB Function FIDL Tests ===");
     run_fidl_test().await?;
+    run_teardown_while_draining_test().await?;
+    run_configure_failure_test().await?;
 
     let final_handles = wait_for_handles_below(baseline_handles + margin).await;
     info!("Test-harness handle count after realm teardown: {}", final_handles);

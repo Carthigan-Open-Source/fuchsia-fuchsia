@@ -227,6 +227,11 @@ pub struct MockUsbFunctionState {
     pub configured_endpoints: HashMap<u8, fusb_function::EndpointConfiguration>,
     endpoints_configured_notifiers: Vec<oneshot::Sender<()>>,
     pub events: Vec<MockEvent>,
+    pub fail_configure_status: Option<Status>,
+    configure_attempt_notifiers: Vec<oneshot::Sender<()>>,
+    active_function_channels: usize,
+    pub function_channel_closed: bool,
+    function_closed_notifiers: Vec<oneshot::Sender<()>>,
     pub fail_configure_endpoint_nth: Option<(usize, Status)>,
     pub fail_disable_endpoint_status: Option<Status>,
     close_function_txs: Vec<oneshot::Sender<oneshot::Sender<()>>>,
@@ -257,6 +262,11 @@ impl MockUsbFunction {
                 configured_endpoints: HashMap::new(),
                 endpoints_configured_notifiers: Vec::new(),
                 events: Vec::new(),
+                fail_configure_status: None,
+                configure_attempt_notifiers: Vec::new(),
+                active_function_channels: 0,
+                function_channel_closed: false,
+                function_closed_notifiers: Vec::new(),
                 fail_configure_endpoint_nth: None,
                 fail_disable_endpoint_status: None,
                 close_function_txs: Vec::new(),
@@ -340,7 +350,6 @@ impl MockUsbFunction {
         let mut state = self.state.lock();
         state.held_cancel_notifier = None;
     }
-
     pub async fn wait_for_endpoints_configured(&self, expected_endpoints: &[u8]) {
         loop {
             let rx = {
@@ -357,6 +366,32 @@ impl MockUsbFunction {
             };
             let _ = rx.await;
         }
+    }
+
+    pub async fn wait_for_configure_attempt(&self) {
+        let rx = {
+            let mut state = self.state.lock();
+            if state.events.iter().any(|e| matches!(e, MockEvent::Configure { .. })) {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            state.configure_attempt_notifiers.push(tx);
+            rx
+        };
+        rx.await.expect("UsbFunction channel closed before Configure was attempted");
+    }
+
+    pub async fn wait_for_function_closed(&self) {
+        let rx = {
+            let mut state = self.state.lock();
+            if state.function_channel_closed {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            state.function_closed_notifiers.push(tx);
+            rx
+        };
+        let _ = rx.await;
     }
     pub async fn wait_for_interface(&self) -> fusb_function::UsbFunctionInterfaceProxy {
         let rx = {
@@ -375,7 +410,12 @@ impl MockUsbFunction {
         let state = self.state.clone();
         let mut stream = server_end.into_stream();
         let (close_tx, mut close_rx) = oneshot::channel::<oneshot::Sender<()>>();
-        state.lock().close_function_txs.push(close_tx);
+        {
+            let mut state_lock = state.lock();
+            state_lock.close_function_txs.push(close_tx);
+            state_lock.active_function_channels += 1;
+            state_lock.function_channel_closed = false;
+        }
 
         let _ = self.scope.spawn(async move {
             loop {
@@ -469,12 +509,20 @@ impl MockUsbFunction {
                         responder,
                     } => {
                         let mut state_lock = state.lock();
+                        state_lock.events.push(MockEvent::Configure { descriptors: configuration });
+                        for tx in state_lock.configure_attempt_notifiers.drain(..) {
+                            let _ = tx.send(());
+                        }
+                        if let Some(status) = state_lock.fail_configure_status {
+                            drop(iface);
+                            let _ = responder.send(Err(status.into_raw()));
+                            continue;
+                        }
                         let proxy = iface.into_proxy();
                         state_lock.interface_client = Some(proxy.clone());
                         for tx in state_lock.interface_ready_notifiers.drain(..) {
                             let _ = tx.send(proxy.clone());
                         }
-                        state_lock.events.push(MockEvent::Configure { descriptors: configuration });
                         let _ = responder.send(Ok(()));
                     }
                     fusb_function::UsbFunctionRequest::Deconfigure { responder } => {
@@ -551,7 +599,17 @@ impl MockUsbFunction {
                     }
                 }
             }
-            state.lock().interface_ready_notifiers.clear();
+            let mut state_lock = state.lock();
+            state_lock.active_function_channels =
+                state_lock.active_function_channels.saturating_sub(1);
+            if state_lock.active_function_channels == 0 {
+                state_lock.interface_ready_notifiers.clear();
+                state_lock.configure_attempt_notifiers.clear();
+                state_lock.function_channel_closed = true;
+                for tx in state_lock.function_closed_notifiers.drain(..) {
+                    let _ = tx.send(());
+                }
+            }
         });
     }
 }
