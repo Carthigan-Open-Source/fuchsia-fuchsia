@@ -202,7 +202,7 @@
          https://fuchsia.googlesource.com/fuchsia/+/{{.git_revision}}/tools/debug/buildidtool
     -->
     <package name="fuchsia/tools/buildidtool/${platform}"
-             version="git_revision:bc740d991a51a7ba22e91573ef5e45d84aa2528a"
+             version="git_revision:06c5aebdd9706621f1d2ad73b4a801f2060518df"
              path="prebuilt/tools/buildidtool/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
 
