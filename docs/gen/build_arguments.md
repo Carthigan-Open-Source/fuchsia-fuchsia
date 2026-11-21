@@ -4254,7 +4254,7 @@ Specifies the gn target that implements the required backends defined in
 
 **Current value (from the default):** `"//src/firmware/gigaboot/cpp:backends_nuc"`
 
-From //src/firmware/gigaboot/cpp/backends.gni:8
+From //src/firmware/gigaboot/cpp/backends.gni:14
 
 ### gigaboot_eng_permanent_attributes
 
@@ -4262,24 +4262,25 @@ Permanent attributes file for eng gigaboot
 
 **Current value (from the default):** `"//third_party/android/platform/external/avb/test/data/atx_permanent_attributes.bin"`
 
-From //src/firmware/gigaboot/cpp/backends.gni:11
+From //src/firmware/gigaboot/cpp/backends.gni:17
 
 ### gigaboot_gbl_efi_app
 
-**Current value (from the default):** `"//prebuilt/third_party/android/gbl/mainline/gbl_x86_64_dev.efi"`
+Path to the GBL EFI application binary (`//...` source-relative or `/...`
+system-absolute). Defaults to the in-tree x86_64 GBL prebuilt on `x64` and
+`""` on other architectures.
 
-From //src/firmware/gigaboot/cpp/backends.gni:34
+If non-empty, Gigaboot (`fuchsia` ESP) embeds and chainloads this GBL
+binary, and a `gbl-installer` target is enabled for `mkinstaller` to create
+a bootable GBL fastboot installer image. Set to `""` to disable GBL and
+boot directly from Gigaboot.
 
-### gigaboot_use_gbl
+Can be overridden via `fx set --args=gigaboot_gbl_efi_app='"..."'` or in
+`args.gn` (for example, `out/default/args.gn`).
 
-Boolean to indicate whether to use GBL for boot.
+**Current value (from the default):** `""`
 
-TODO(b/368647237): This is a temporary switch for enabling GBL based
-installer first before we are ready to migrate gigaboot to use GBL.
-
-**Current value (from the default):** `false`
-
-From //src/firmware/gigaboot/cpp/backends.gni:40
+From //src/firmware/gigaboot/cpp/backends.gni:39
 
 ### gigaboot_user_permanent_attributes
 
@@ -4288,7 +4289,7 @@ target //src/firmware/gigaboot/cpp:user-esp
 
 **Current value (from the default):** `""`
 
-From //src/firmware/gigaboot/cpp/backends.gni:20
+From //src/firmware/gigaboot/cpp/backends.gni:26
 
 ### gigaboot_userdebug_permanent_attributes
 
@@ -4298,7 +4299,7 @@ target
 
 **Current value (from the default):** `""`
 
-From //src/firmware/gigaboot/cpp/backends.gni:16
+From //src/firmware/gigaboot/cpp/backends.gni:22
 
 ### go_vet_enabled
 
