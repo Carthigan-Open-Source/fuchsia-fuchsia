@@ -3,10 +3,14 @@
 // found in the LICENSE file.
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 
+#include <endian.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
+
+#include <filesystem>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -138,6 +142,22 @@ void SetCapabilityAmbient(int cap) {
 
 void DropAllAmbientCapabilities() {
   SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0L, 0L, 0L));
+}
+
+int SetFileCapabilitiesV2(const std::filesystem::path &path, uint64_t permitted,
+                          uint64_t inheritable, bool effective) {
+  uint32_t magic = VFS_CAP_REVISION_2;
+  if (effective) {
+    magic |= VFS_CAP_FLAGS_EFFECTIVE;
+  }
+
+  vfs_cap_data cap_data{};
+  cap_data.magic_etc = htole32(magic);
+  cap_data.data[0].permitted = htole32(static_cast<uint32_t>(permitted));
+  cap_data.data[0].inheritable = htole32(static_cast<uint32_t>(inheritable));
+  cap_data.data[1].permitted = htole32(static_cast<uint32_t>(permitted >> 32u));
+  cap_data.data[1].inheritable = htole32(static_cast<uint32_t>(inheritable >> 32u));
+  return setxattr(path.c_str(), "security.capability", &cap_data, sizeof(cap_data), 0);
 }
 
 }  // namespace test_helper

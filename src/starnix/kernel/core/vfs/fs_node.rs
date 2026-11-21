@@ -54,8 +54,9 @@ use starnix_uapi::{
     FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE,
     FALLOC_FL_UNSHARE_RANGE, FALLOC_FL_ZERO_RANGE, LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN,
     STATX__RESERVED, STATX_ATIME, STATX_ATTR_VERITY, STATX_BASIC_STATS, STATX_BLOCKS, STATX_CTIME,
-    STATX_GID, STATX_INO, STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_UID, XATTR_USER_PREFIX,
-    errno, error, fsverity_descriptor, gid_t, ino_t, statx, statx_timestamp, timespec, uapi, uid_t,
+    STATX_GID, STATX_INO, STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_UID, XATTR_NAME_CAPS,
+    XATTR_USER_PREFIX, errno, error, fsverity_descriptor, gid_t, ino_t, statx, statx_timestamp,
+    timespec, uapi, uid_t,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -1774,7 +1775,7 @@ impl FsNode {
         if self.is_dir() {
             return error!(EISDIR);
         }
-        // Reject other non-regular files before `truncate_locked` checks `RLIMIT_FSIZE`.
+        // Reject other non-regular files before `truncate_common` checks `RLIMIT_FSIZE`.
         if !self.is_reg() {
             return error!(EINVAL);
         }
@@ -1802,8 +1803,7 @@ impl FsNode {
         // seals (e.g., `check_no_seal`).
         let _write_guard = self.create_write_guard(FileWriteGuardMode::WriteFile)?;
 
-        let guard = self.ops().append_lock_write(self, current_task)?;
-        self.truncate_locked(&guard, current_task, None, length)
+        self.truncate_common(current_task, None, length)
     }
 
     /// Avoid calling this method directly. You probably want to call `FileObject::ftruncate()`
@@ -1837,25 +1837,24 @@ impl FsNode {
         // "With ftruncate(), the file must be open for writing; with truncate(),
         // the file must be writable."
 
-        let guard = self.ops().append_lock_write(self, current_task)?;
-        self.truncate_locked(&guard, current_task, Some(file), length)
+        self.truncate_common(current_task, Some(file), length)
     }
 
     // Called by `truncate` and `ftruncate` above.
-    pub fn truncate_locked(
+    fn truncate_common(
         &self,
-        guard: &AppendLockWriteGuard<'_>,
         current_task: &CurrentTask,
         file: Option<&FileObject>,
         length: u64,
     ) -> Result<(), Errno> {
+        let guard = self.ops().append_lock_write(self, current_task)?;
         if length > MAX_LFS_FILESIZE as u64 {
             return error!(EINVAL);
         }
         self.check_size_limit(current_task, length)?;
         self.clear_privilege_bits(current_task)?;
 
-        self.ops().truncate(guard, self, current_task, file, length)?;
+        self.ops().truncate(&guard, self, current_task, file, length)?;
         self.update_ctime_mtime();
         Ok(())
     }
@@ -2515,10 +2514,13 @@ impl FsNode {
 
         // LSM access checks must be performed after discretionary checks.
         security::check_fs_node_removexattr_access(current_task, self, name)?;
-
         Self::validate_xattr_name(name)?;
 
-        self.ops().remove_xattr(self, current_task, name)
+        self.ops().remove_xattr(self, current_task, name)?;
+        if name == XATTR_NAME_CAPS.to_bytes() {
+            self.set_has_no_privileges_if_not_suid_or_sgid();
+        }
+        Ok(())
     }
 
     pub fn list_xattrs(

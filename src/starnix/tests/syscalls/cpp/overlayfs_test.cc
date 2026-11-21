@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -1653,4 +1654,277 @@ TEST_F(OverlayFsAccessTest, StickyDirWhiteoutAndOwnership) {
   }
 }
 
+// Verify that modifying files in lower or upper overlay layers clears S_ISUID, S_ISGID, and
+// security.capability when the caller lacks CAP_FSETID and CAP_SETFCAP, and that non-modifying
+// copy-up preserves S_ISUID, S_ISGID, and security.capability.
+// Regression test for https://fxbug.dev/584299369.
+TEST_F(OverlayFsAccessTest, ClearPrivilegesOnModifyAcrossLayers) {
+  const std::vector<std::string> kFileNames = {
+      "/lower_write", "/lower_trunc", "/lower_ftrunc", "/lower_open_trunc", "/lower_falloc",
+      "/upper_write", "/upper_trunc", "/upper_ftrunc", "/upper_open_trunc",
+  };
+  for (const auto& name : kFileNames) {
+    std::string lower_path = lower_ + name;
+    ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+    ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+    ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+                SyscallSucceeds());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  // Promote upper-target test files via metadata-only update (`utimensat`), and verify that
+  // copy-up preserves S_ISUID, S_ISGID, gid, and `security.capability`.
+  const struct timespec kTimes[2] = {{.tv_sec = 100, .tv_nsec = 0}, {.tv_sec = 200, .tv_nsec = 0}};
+  for (const char* name : {"/upper_write", "/upper_trunc", "/upper_ftrunc", "/upper_open_trunc"}) {
+    std::string overlay_path = overlay_ + name;
+    ASSERT_THAT(utimensat(AT_FDCWD, overlay_path.c_str(), kTimes, 0), SyscallSucceeds());
+    struct stat st{};
+    ASSERT_THAT(stat(overlay_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID | 0777),
+              static_cast<mode_t>(S_ISUID | S_ISGID | 0777));
+    EXPECT_EQ(st.st_gid, kOtherGid);
+    EXPECT_THAT(getxattr(overlay_path.c_str(), "security.capability", nullptr, 0),
+                SyscallSucceeds());
+    EXPECT_THAT(getxattr((upper_ + name).c_str(), "security.capability", nullptr, 0),
+                SyscallSucceeds());
+  }
+
+  // Modify files as an unprivileged user (lacking CAP_FSETID and CAP_SETFCAP).
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+
+    for (const char* name : {"/lower_write", "/upper_write"}) {
+      fbl::unique_fd fd(open((overlay_ + name).c_str(), O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      ASSERT_THAT(write(fd.get(), "x", 1), SyscallSucceedsWithValue(1));
+    }
+
+    for (const char* name : {"/lower_trunc", "/upper_trunc"}) {
+      ASSERT_THAT(truncate((overlay_ + name).c_str(), 3), SyscallSucceeds());
+    }
+
+    for (const char* name : {"/lower_ftrunc", "/upper_ftrunc"}) {
+      fbl::unique_fd fd(open((overlay_ + name).c_str(), O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      ASSERT_THAT(ftruncate(fd.get(), 3), SyscallSucceeds());
+    }
+
+    for (const char* name : {"/lower_open_trunc", "/upper_open_trunc"}) {
+      fbl::unique_fd fd(open((overlay_ + name).c_str(), O_WRONLY | O_TRUNC));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+    }
+
+    {
+      fbl::unique_fd fd(open((overlay_ + "/lower_falloc").c_str(), O_WRONLY));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      ASSERT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallSucceeds());
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  for (const auto& name : kFileNames) {
+    SCOPED_TRACE(name);
+    for (const std::string& base : {overlay_, upper_}) {
+      std::string path = base + name;
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+      EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                  SyscallFailsWithErrno(ENODATA));
+    }
+  }
+}
+
+// Verify that when a caller with CAP_FSETID (and without CAP_SETFCAP) truncates an overlay file,
+// S_ISUID and S_ISGID are preserved even if the mounter lacked CAP_FSETID, while
+// `security.capability` is still cleared.
+// Regression test for https://fxbug.dev/584299369.
+TEST_F(OverlayFsAccessTest, TruncateWithCapFsetidPreservesSuidWhenMounterLacksIt) {
+  if (!test_helper::HasCapabilityEffective(CAP_FSETID)) {
+    GTEST_SKIP() << "Caller lacks CAP_FSETID, skipping test.";
+  }
+
+  std::string lower_path = lower_ + "/trunc_fsetid";
+  ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+  ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  // Mount the overlay without `CAP_FSETID` in the mounter's credentials.
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+
+  // Caller retains `CAP_FSETID` and drops `CAP_SETFCAP`.
+  test_helper::ForkHelper trunc_helper;
+  trunc_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    ASSERT_THAT(truncate((overlay_ + "/trunc_fsetid").c_str(), 2), SyscallSucceeds());
+  });
+  ASSERT_TRUE(trunc_helper.WaitForChildren());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/trunc_fsetid";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+              static_cast<mode_t>(S_ISUID | S_ISGID));
+    EXPECT_EQ(st.st_gid, kOtherGid);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  }
+}
+
+// Verify that `chown()` clears `S_ISUID`, `S_ISGID`, and `security.capability` across both overlay
+// layers even when the caller holds `CAP_FSETID`.
+// Regression test for https://fxbug.dev/584299369.
+TEST_F(OverlayFsAccessTest, ChownClearsPrivilegesWithCapFsetidAcrossLayers) {
+  if (!test_helper::HasCapabilityEffective(CAP_FSETID)) {
+    GTEST_SKIP() << "Caller lacks CAP_FSETID, skipping test.";
+  }
+
+  const std::vector<std::string> kFileNames = {"/lower_chown", "/upper_chown"};
+  for (const auto& name : kFileNames) {
+    std::string lower_path = lower_ + name;
+    ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+    ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+    ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+                SyscallSucceeds());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  const struct timespec kTimes[2] = {{.tv_sec = 100, .tv_nsec = 0}, {.tv_sec = 200, .tv_nsec = 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/upper_chown").c_str(), kTimes, 0),
+              SyscallSucceeds());
+
+  for (const auto& name : kFileNames) {
+    SCOPED_TRACE(name);
+    ASSERT_THAT(chown((overlay_ + name).c_str(), kOtherUid, -1), SyscallSucceeds());
+    for (const std::string& base : {overlay_, upper_}) {
+      std::string path = base + name;
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_uid, kOtherUid);
+      EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+      EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                  SyscallFailsWithErrno(ENODATA));
+    }
+  }
+}
+
+// Verify that modifying an upper file carrying `security.capability` fails with `EPERM` when the
+// mounter lacked `CAP_SETFCAP`, even if the caller holds `CAP_SETFCAP`.
+TEST_F(OverlayFsAccessTest, ModifyUpperWithCapsFailsWhenMounterLacksCapSetfcap) {
+  if (!test_helper::HasCapabilityEffective(CAP_SETFCAP)) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  std::string upper_path = upper_ + "/upper_caps";
+  ASSERT_TRUE(files::WriteFile(upper_path, "initial"));
+  ASSERT_THAT(chmod(upper_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  // Mount the overlay without `CAP_SETFCAP` in the mounter's credentials.
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+
+  EXPECT_THAT(truncate((overlay_ + "/upper_caps").c_str(), 2), SyscallFailsWithErrno(EPERM));
+
+  struct stat st{};
+  ASSERT_THAT(stat(upper_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 7);
+  EXPECT_THAT(getxattr(upper_path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that `security.capability` is honored on `execve()` for binaries in `lower_` and
+// `upper_`, and that modifying a binary through the overlay revokes `security.capability` on
+// subsequent `execve()`.
+// Regression test for https://fxbug.dev/584299369.
+TEST_F(OverlayFsAccessTest, FileCapabilitiesExecOnOverlay) {
+  constexpr uint64_t kCapMask = (1ULL << CAP_NET_RAW);
+  const std::string helper_binary = test_helper::GetTestResourcePath("print_helper");
+
+  // 1. Binary in `lower_` with `security.capability` set before mount.
+  ASSERT_NO_FATAL_FAILURE(StageExecutable(helper_binary, lower_ + "/lower_caps", 0755));
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_ + "/lower_caps", kCapMask),
+              SyscallSucceeds());
+
+  // 2. Binary in `lower_` without capabilities, given `security.capability` via `overlay_` after
+  // mount.
+  ASSERT_NO_FATAL_FAILURE(StageExecutable(helper_binary, lower_ + "/upper_caps", 0755));
+
+  // 3. Binary in `lower_` with `security.capability` that is modified (via `truncate` to the same
+  // size) by an unprivileged user through `overlay_`.
+  ASSERT_NO_FATAL_FAILURE(StageExecutable(helper_binary, lower_ + "/modified_caps", 0777));
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_ + "/modified_caps", kCapMask),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(overlay_ + "/upper_caps", kCapMask),
+              SyscallSucceeds());
+
+  // Modify `/modified_caps` as an unprivileged user (truncating to its existing size so the ELF
+  // binary remains valid while clearing file capabilities).
+  test_helper::ForkHelper modify_helper;
+  modify_helper.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+    struct stat st{};
+    ASSERT_THAT(stat((overlay_ + "/modified_caps").c_str(), &st), SyscallSucceeds());
+    ASSERT_THAT(truncate((overlay_ + "/modified_caps").c_str(), st.st_size), SyscallSucceeds());
+  });
+  ASSERT_TRUE(modify_helper.WaitForChildren());
+
+  auto run_and_expect_cap_net_raw = [&](const std::string& rel_path, bool expected_has_cap) {
+    SCOPED_TRACE(rel_path);
+    fbl::unique_fd fd(test_helper::MemFdCreate("caps", 0));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    std::string target = overlay_ + rel_path;
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_THAT(dup2(fd.get(), STDOUT_FILENO), SyscallSucceeds());
+      ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+
+      char* const argv[] = {
+          const_cast<char*>(target.c_str()),
+          const_cast<char*>("capabilities"),
+          nullptr,
+      };
+      ASSERT_THAT(execve(target.c_str(), argv, nullptr), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+
+    ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
+    std::string content;
+    ASSERT_TRUE(files::ReadFileDescriptorToString(fd.get(), &content));
+
+    const int bit = expected_has_cap ? 1 : 0;
+    const std::string expected_line = fxl::StringPrintf("\n%d,%d,%d,0,", CAP_NET_RAW, bit, bit);
+    EXPECT_NE(content.find(expected_line), std::string::npos)
+        << "Expected '" << expected_line << "' in capabilities output:\n"
+        << content;
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_and_expect_cap_net_raw("/lower_caps", /* expected_has_cap = */ true));
+  ASSERT_NO_FATAL_FAILURE(run_and_expect_cap_net_raw("/upper_caps", /* expected_has_cap = */ true));
+  ASSERT_NO_FATAL_FAILURE(
+      run_and_expect_cap_net_raw("/modified_caps", /* expected_has_cap = */ false));
+}
 }  // namespace

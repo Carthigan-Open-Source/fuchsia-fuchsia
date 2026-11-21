@@ -360,26 +360,7 @@ class CapsExecTest : public ::testing::Test {
   int cap_last_cap_;
 };
 
-// Helper to set V2 file capabilities (20 bytes).
-// - permitted: 64-bit mask of permitted capabilities
-// - inheritable: 64-bit mask of inheritable capabilities
-// - effective: whether to set the effective bit in the magic
-// Returns 0 on success, or -1 on error (with errno set).
-int SetFileCapabilitiesV2(const std::filesystem::path &path, uint64_t permitted,
-                          uint64_t inheritable, bool effective) {
-  uint32_t magic = VFS_CAP_REVISION_2;
-  if (effective) {
-    magic |= VFS_CAP_FLAGS_EFFECTIVE;
-  }
-
-  vfs_cap_data cap_data{};
-  cap_data.magic_etc = htole32(magic);
-  cap_data.data[0].permitted = htole32(static_cast<uint32_t>(permitted));
-  cap_data.data[0].inheritable = htole32(static_cast<uint32_t>(inheritable));
-  cap_data.data[1].permitted = htole32(static_cast<uint32_t>(permitted >> 32u));
-  cap_data.data[1].inheritable = htole32(static_cast<uint32_t>(inheritable >> 32u));
-  return setxattr(path.c_str(), "security.capability", &cap_data, sizeof(cap_data), 0);
-}
+using test_helper::SetFileCapabilitiesV2;
 
 // Helper to set V3 file capabilities (24 bytes).
 // - permitted: 64-bit mask of permitted capabilities

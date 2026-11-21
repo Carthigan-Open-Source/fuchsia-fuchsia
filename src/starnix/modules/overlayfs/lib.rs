@@ -31,10 +31,10 @@ use starnix_sync::{
 };
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EEXIST, ENOENT, Errno};
+use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTSUP, Errno};
 use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::{errno, error, ino_t, off_t, statfs};
+use starnix_uapi::{XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -361,7 +361,30 @@ impl OverlayNode {
                                 node_info.mode = info.mode;
                                 Ok(())
                             },
-                        )
+                        )?;
+                        if info.mode.is_reg() {
+                            match lower.entry.node.get_xattr(
+                                current_task,
+                                &lower.mount,
+                                XATTR_NAME_CAPS.to_bytes().into(),
+                                usize::MAX,
+                            ) {
+                                Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
+                                    current_task,
+                                    entry.mount(),
+                                    XATTR_NAME_CAPS.to_bytes().into(),
+                                    &caps,
+                                    XattrOp::Set,
+                                )?,
+                                Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
+                                // Nothing to copy if the attribute is not set on the lower
+                                // node, or if the lower filesystem does not support extended
+                                // attributes.
+                                Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Ok(())
                     },
                 )
             });
@@ -932,7 +955,10 @@ impl FsNodeOps for OverlayNodeOps {
                 .and_then(|f| f.downcast_file::<OverlayFile>())
                 .and_then(|f| f.upper_file().ok());
             let upper_file = upper_file.as_ref().map(|f| f as &FileObject);
-            upper.entry().node.truncate_locked(guard, current_task, upper_file, length)
+            let upper_node = &upper.entry().node;
+            upper_node.ops().truncate(guard, upper_node, current_task, upper_file, length)?;
+            upper_node.update_ctime_mtime();
+            Ok(())
         })
     }
 

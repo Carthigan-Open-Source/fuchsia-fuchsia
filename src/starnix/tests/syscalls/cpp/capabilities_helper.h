@@ -4,6 +4,11 @@
 #ifndef SRC_STARNIX_TESTS_SYSCALLS_CPP_CAPABILITIES_HELPER_H_
 #define SRC_STARNIX_TESTS_SYSCALLS_CPP_CAPABILITIES_HELPER_H_
 
+#include <stdint.h>
+
+#include <filesystem>
+#include <string>
+
 namespace test_helper {
 
 // Drops all capabilities from the effective, permitted, and inheritable sets.
@@ -59,6 +64,12 @@ void SetCapabilityInheritable(int cap);
 
 // Sets a capability in the thread's ambient set.
 void SetCapabilityAmbient(int cap);
+
+// Sets v2 `security.capability` with the given `permitted` and `inheritable` capability bitmasks
+// (and `VFS_CAP_FLAGS_EFFECTIVE` if `effective` is true) on `path`, returning the `setxattr`
+// result.
+int SetFileCapabilitiesV2(const std::filesystem::path& path, uint64_t permitted,
+                          uint64_t inheritable = 0, bool effective = true);
 
 }  // namespace test_helper
 
