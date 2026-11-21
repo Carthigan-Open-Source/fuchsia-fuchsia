@@ -44,6 +44,11 @@ template("cvf") {
       output_name = target_name
     }
 
+    if (!defined(deps)) {
+      deps = []
+    }
+    deps += [ "//build/components:deprecated_structured_config_values_allowlist($host_toolchain)" ]
+
     tool = "//tools/configc"
     tool_output_name = "configc"
     mnemonic = "CONFIGC"
@@ -105,6 +110,11 @@ template("component_value_manifest") {
     if (!defined(output_name)) {
       output_name = target_name
     }
+
+    if (!defined(deps)) {
+      deps = []
+    }
+    deps += [ "//build/components:deprecated_structured_config_values2_allowlist($host_toolchain)" ]
 
     tool = "//tools/configc"
     tool_output_name = "configc"

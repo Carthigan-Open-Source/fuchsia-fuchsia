@@ -39,3 +39,25 @@ python_binary("component_creation_wrapper") {
     "//build/python/modules/distribution_manifest",
   ]
 }
+
+# Deprecated: Use configuration capabilities instead of packaged .cvf value
+# files (https://fxbug.dev/575878080). Do not add new entries to this allowlist.
+group("deprecated_structured_config_values_allowlist") {
+  visibility = [
+    "//sdk/lib/sys/component/cpp/tests:*",
+    "//src/developer/ffx/plugins/component/create/tests/structured_config:*",
+    "//src/developer/ffx/plugins/component/run/tests/structured_config:*",
+    "//src/lib/assembly/structured_config/tests/repackaging_pass:*",
+    "//src/security/lib/scrutiny/tests/structured_config:*",
+    "//src/sys/component_manager/tests/structured_config/bad_values:*",
+    "//src/sys/component_manager/tests/structured_config/parent_overrides:*",
+    "//src/sys/component_manager/tests/structured_config/split_values_and_manifests:*",
+  ]
+}
+
+# Deprecated: Use CML defaults or static config capability components instead of
+# fuchsia_structured_config_values2 (https://fxbug.dev/575932542). Do not add
+# new entries to this allowlist.
+group("deprecated_structured_config_values2_allowlist") {
+  visibility = [ "//src/sys/component_manager/tests/structured_config/capabilities/config_capability_values:*" ]
+}
