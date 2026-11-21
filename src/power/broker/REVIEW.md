@@ -132,6 +132,11 @@ again) and blurs distinct states (`PoweringDown`, `deactivating`, `pending`, and
   `WatchPowerLevel` value via `TestElementBuilder::build` or
   `TestElement::accept_set_level`). Hanging-get coalescing tests intentionally
   skip intermediate `WatchPowerLevel` calls.
+- Before point-in-time `TestLease::assert_satisfied` / `assert_pending` checks
+  following a broker-side transition, round-trip
+  `TestElement::current_power_level` so queued `LeaseToken` signal updates run
+  on Power Broker's executor, and use `TestLease::await_pending` (polling) to
+  wait for `Satisfied`-to-`Pending` transitions.
 - Use `>= 3` levels (`[0, 1, 2]`) when testing hanging-get coalescing, and use
   `TestExecutor::new_with_fake_time()` in `main.rs` `StuckDetector` unit tests
   rather than real-time sleeps.
@@ -144,6 +149,10 @@ a negative `assert_no_set_level` (`run_until_stalled(...).is_pending()`) check
 passes vacuously unless `WatchPowerLevel` confirms the broker processed the
 reply first. Two-state elements (`[0, 1]`) hide intermediate coalescing bugs,
 and fake time keeps multi-second watchdog unit tests fast and deterministic.
+`monitor_lease` updates `LEASE_SIGNAL_SATISFIED` from a separate broker task
+that can run after the `WatchPowerLevel` reply for the same transition, and
+Zircon cannot wait for a signal to clear, so sampling a `LeaseToken` without
+another round-trip or waiting on `OnSignals` for it to become pending is racy.
 
 ```rust
 // Bad: Checking that dependent has no pending SetLevel right after

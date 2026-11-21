@@ -8,8 +8,8 @@ use fidl::endpoints::{Proxy, create_endpoints, create_proxy};
 use fidl_fuchsia_feedback as ffeedback;
 use fidl_fuchsia_hardware_power_statecontrol as fstatecontrol;
 use fidl_fuchsia_power_broker::{
-    self as fpb, BinaryPowerLevel, ElementSchema, LeaseStatus, LevelDependency, StatusMarker,
-    TopologyMarker, TopologyProxy,
+    self as fpb, BinaryPowerLevel, ElementSchema, LevelDependency, StatusMarker, TopologyMarker,
+    TopologyProxy,
 };
 use fuchsia_async as fasync;
 use fuchsia_component_test::{
@@ -44,20 +44,101 @@ mod tests {
     use fidl_fuchsia_power_broker::StatusProxy;
     use fpb::{
         ElementControlMarker, ElementControlProxy, ElementRunnerMarker, ElementRunnerRequest,
-        ElementRunnerRequestStream, LeaseDependency, LeaseSchema, LessorMarker, LessorProxy,
+        ElementRunnerRequestStream, LeaseDependency, LeaseError, LeaseSchema,
     };
     use fuchsia_async::TimeoutExt;
     use std::sync::mpsc;
     use test_case::test_case;
 
     const CRASH_REPORT_TIMEOUT_SECONDS: i64 = 20;
+    const LEASE_PENDING_POLL_INTERVAL_MILLIS: i64 = 10;
+    const LEASE_SATISFIED_SIGNAL: zx::Signals =
+        zx::Signals::from_bits_truncate(fpb::LEASE_SIGNAL_SATISFIED);
     const REBOOT_TIMEOUT_SECONDS: i64 = 20;
     const WATCH_LEVEL_TIMEOUT_SECONDS: i64 = 20;
 
+    #[derive(Debug)]
+    struct TestLease {
+        name: String,
+        token: zx::EventPair,
+    }
+
+    impl TestLease {
+        #[track_caller]
+        fn is_satisfied(&self) -> bool {
+            match self.token.wait_one(
+                LEASE_SATISFIED_SIGNAL | zx::Signals::EVENTPAIR_PEER_CLOSED,
+                zx::MonotonicInstant::INFINITE_PAST,
+            ) {
+                zx::WaitResult::Ok(signals) | zx::WaitResult::TimedOut(signals) => {
+                    assert!(
+                        !signals.contains(zx::Signals::EVENTPAIR_PEER_CLOSED),
+                        "{}: Power Broker closed LeaseToken",
+                        self.name
+                    );
+                    signals.contains(LEASE_SATISFIED_SIGNAL)
+                }
+                zx::WaitResult::Canceled(_) => panic!("{}: LeaseToken wait canceled", self.name),
+                zx::WaitResult::Err(status) => {
+                    panic!("{}: LeaseToken wait failed: {status}", self.name)
+                }
+            }
+        }
+
+        #[track_caller]
+        fn assert_pending(&self) {
+            assert!(!self.is_satisfied(), "{}: expected lease to be pending", self.name);
+        }
+
+        #[track_caller]
+        fn assert_satisfied(&self) {
+            assert!(self.is_satisfied(), "{}: expected lease to be satisfied", self.name);
+        }
+
+        async fn await_satisfied(&self) {
+            let observed = fasync::OnSignals::new(
+                &self.token,
+                LEASE_SATISFIED_SIGNAL | zx::Signals::EVENTPAIR_PEER_CLOSED,
+            )
+            .on_timeout(
+                fasync::MonotonicDuration::from_seconds(WATCH_LEVEL_TIMEOUT_SECONDS),
+                || panic!("{}: timed out waiting for LEASE_SIGNAL_SATISFIED", self.name),
+            )
+            .await
+            .expect("wait for LEASE_SIGNAL_SATISFIED failed");
+            assert!(
+                !observed.contains(zx::Signals::EVENTPAIR_PEER_CLOSED),
+                "{}: Power Broker closed LeaseToken before satisfaction ({observed:?})",
+                self.name
+            );
+            self.assert_satisfied();
+        }
+
+        /// Waits for `LEASE_SIGNAL_SATISFIED` to clear after an event that transitions an active
+        /// lease back to pending. Zircon cannot wait asynchronously for a signal bit to de-assert,
+        /// so poll with a short timer delay.
+        async fn await_pending(&self) {
+            let deadline = fasync::MonotonicInstant::after(
+                fasync::MonotonicDuration::from_seconds(WATCH_LEVEL_TIMEOUT_SECONDS),
+            );
+            while self.is_satisfied() {
+                assert!(
+                    fasync::MonotonicInstant::now() < deadline,
+                    "{}: timed out waiting for LEASE_SIGNAL_SATISFIED to clear",
+                    self.name
+                );
+                fasync::Timer::new(fasync::MonotonicDuration::from_millis(
+                    LEASE_PENDING_POLL_INTERVAL_MILLIS,
+                ))
+                .await;
+            }
+        }
+    }
+
     struct TestElement {
         name: String,
+        topology: TopologyProxy,
         control: ElementControlProxy,
-        lessor: LessorProxy,
         status: StatusProxy,
         runner: ElementRunnerRequestStream,
         token: fpb::DependencyToken,
@@ -76,6 +157,54 @@ mod tests {
 
         fn dep_token(&self) -> fpb::DependencyToken {
             self.token.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup failed")
+        }
+
+        /// Requests a direct lease on this element at `level` with `should_return_pending_lease`
+        /// enabled so callers can drive element runners before awaiting satisfaction.
+        async fn try_lease(&self, level: u8) -> Result<TestLease, LeaseError> {
+            let name = format!("{}_lease_{level}", self.name);
+            let (token, server) = zx::EventPair::create();
+            self.topology
+                .lease(LeaseSchema {
+                    lease_token: Some(server),
+                    lease_name: Some(name.clone()),
+                    dependencies: Some(vec![LeaseDependency {
+                        requires_token: Some(self.dep_token()),
+                        requires_level: Some(level),
+                        ..Default::default()
+                    }]),
+                    should_return_pending_lease: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .expect("Topology.Lease FIDL failed")?;
+            // Drain Power Broker's executor via a fresh Status channel so `monitor_lease`'s initial
+            // `LeaseToken` signal update has run before any `assert_satisfied()` or
+            // `assert_pending()` check.
+            let _ = self.current_power_level().await;
+            Ok(TestLease { name, token })
+        }
+
+        async fn lease(&self, level: u8) -> TestLease {
+            self.try_lease(level).await.expect("Topology.Lease error")
+        }
+
+        /// Queries the element's current power level via a fresh `Status` channel, giving queued
+        /// Power Broker executor tasks (such as `LeaseToken` signal updates) a round-trip to run.
+        /// Blocks until timeout if this element's `ElementControl` is currently awaiting
+        /// `AddDependency`; query a different element in that case.
+        async fn current_power_level(&self) -> u8 {
+            let (status, status_server) = create_proxy::<StatusMarker>();
+            self.control.open_status_channel(status_server).expect("open_status_channel failed");
+            status
+                .watch_power_level()
+                .on_timeout(
+                    fasync::MonotonicDuration::from_seconds(WATCH_LEVEL_TIMEOUT_SECONDS),
+                    || panic!("{}: timed out waiting for current_power_level", self.name),
+                )
+                .await
+                .expect("watch_power_level FIDL failed")
+                .expect("watch_power_level error")
         }
 
         /// Awaits the next `ElementRunner::SetLevel` request, asserts it matches `expected`,
@@ -165,7 +294,6 @@ mod tests {
             let token = zx::Event::create();
             let (runner_client, runner_server) = create_endpoints::<ElementRunnerMarker>();
             let runner = runner_server.into_stream();
-            let (lessor, lessor_server) = create_proxy::<LessorMarker>();
             let (control, control_server) = create_proxy::<ElementControlMarker>();
             self.topology
                 .add_element(ElementSchema {
@@ -173,7 +301,6 @@ mod tests {
                     initial_current_level: Some(initial_level),
                     valid_levels: Some(self.valid_levels.to_vec()),
                     dependencies: (!self.dependencies.is_empty()).then_some(self.dependencies),
-                    lessor_channel: Some(lessor_server),
                     element_control: Some(control_server),
                     element_runner: Some(runner_client),
                     ..Default::default()
@@ -190,7 +317,7 @@ mod tests {
                 .expect("register_dependency_token error");
             let (status, status_server) = create_proxy::<StatusMarker>();
             control.open_status_channel(status_server).expect("open_status_channel failed");
-            TestElement { name, control, lessor, status, runner, token }
+            TestElement { name, topology: self.topology.clone(), control, status, runner, token }
         }
 
         /// Like [`Self::build_unsettled`], but also acknowledges the initial `SetLevel` and
@@ -252,26 +379,20 @@ mod tests {
             (parent, child)
         });
 
-        // Attempt to update with invalid level, this should fail.
+        // Attempt to lease an invalid level, this should fail.
         executor.run_singlethreaded(async {
-            assert!(child.lessor.lease(100).await.unwrap().is_err());
+            assert_matches!(child.try_lease(100).await, Err(LeaseError::InvalidLevel));
         });
 
         // Acquire lease for C.
         // P's required level should become ON.
         // C's required level should remain OFF until P turns ON.
         // Lease should be pending.
-        let lease = executor.run_singlethreaded(async {
-            child.lessor.lease(on).await.unwrap().expect("Lease response not ok").into_proxy()
-        });
+        let lease = executor.run_singlethreaded(child.lease(on));
         let parent_current = executor.run_singlethreaded(parent.expect_set_level(on));
         child.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child.current_power_level()), off);
+        lease.assert_pending();
 
         // Update P's current level to ON.
         // P's required level should remain ON.
@@ -284,10 +405,7 @@ mod tests {
         // Lease should become satisfied.
         executor.run_singlethreaded(async {
             child.complete_set_level(child_current, on).await;
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease.await_satisfied().await;
         });
 
         // Drop lease.
@@ -338,17 +456,11 @@ mod tests {
 
         // Lease Dependent at 1.
         let lease = executor.run_singlethreaded(async {
-            let lease = dependent.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+            let lease = dependent.lease(1).await;
             dependent.accept_set_level(1).await;
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease.await_satisfied().await;
             lease
         });
-
-        // The lease's status should remain Satisfied throughout this process.
-        let mut lease_status_fut = Box::pin(lease.watch_status(LeaseStatus::Satisfied));
 
         // Case 1: Unused Dependency.
         // Add dependency that WILL NOT be used: Dependent at 2 requires Required at 2.
@@ -365,13 +477,14 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(dependent.current_power_level().await, 1);
         });
 
-        // Verify Required level is still 0.
+        // Verify Required level is still 0 and Dependent's lease is still Satisfied (`LeaseToken`
+        // signals are sampled at checkpoints and paired with `assert_no_set_level`).
         required.assert_no_set_level(&mut executor);
-
-        // Verify lease status has not changed from Satisfied.
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // Case 2: Used Dependency.
         // Now, add dependency that WILL be used: Dependent at 1 requires Required at 1.
@@ -386,16 +499,24 @@ mod tests {
         // add_dependency call should be blocked because it is waiting for Required to go to 1.
         assert!(executor.run_until_stalled(&mut add_dep_fut).is_pending());
 
-        // Verify Required increases to 1.
-        executor.run_singlethreaded(required.accept_set_level(1));
+        // Verify Required increases to 1 while Dependent's existing lease is still Satisfied.
+        // Query `required` rather than `dependent` while `dependent.control` is blocked in
+        // `add_dependency`.
+        let required_current = executor.run_singlethreaded(required.expect_set_level(1));
+        assert_eq!(executor.run_singlethreaded(required.current_power_level()), 0);
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
+        executor.run_singlethreaded(required.complete_set_level(required_current, 1));
 
         // Now add_dep_fut should complete!
         executor.run_singlethreaded(async {
             add_dep_fut.await.unwrap().unwrap();
+            assert_eq!(dependent.current_power_level().await, 1);
         });
 
-        // Verify lease status has not changed from Satisfied.
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        // Verify Dependent stayed at 1 and the lease is still Satisfied.
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         Ok(())
     }
@@ -418,17 +539,11 @@ mod tests {
 
         // Lease Dependent at 1.
         let lease = executor.run_singlethreaded(async {
-            let lease = dependent.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+            let lease = dependent.lease(1).await;
             dependent.accept_set_level(1).await;
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease.await_satisfied().await;
             lease
         });
-
-        // The lease's status should remain Satisfied throughout this process.
-        let mut lease_status_fut = Box::pin(lease.watch_status(LeaseStatus::Satisfied));
 
         // Add a dependency that is used: Dependent at 1 requires Required at 1. Since Dependent is
         // already at level 1, the call waits for Required to go to 1.
@@ -442,8 +557,10 @@ mod tests {
         executor.run_singlethreaded(async {
             required.accept_set_level(1).await;
             add_dep_fut.await.unwrap().unwrap();
+            assert_eq!(dependent.current_power_level().await, 1);
         });
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // Add another dependency on Required that the lease does not use: Dependent at 2 requires
         // Required at 2.
@@ -459,8 +576,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(dependent.current_power_level().await, 1);
         });
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // The dependency of Dependent at `dependent_level` upon Required at `requires_level`.
         let required_token = required.dep_token();
@@ -518,29 +637,39 @@ mod tests {
                     .await;
                 assert_matches!(not_found_resp, Ok(Err(fpb::ModifyDependencyError::NotFound)));
             }
+            assert_eq!(dependent.current_power_level().await, 1);
         });
 
         // None of the failures changed anything.
         required.assert_no_set_level(&mut executor);
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // Remove the dependency that the lease does not use. The other one, which the lease does
         // use, is not affected, so Required is not lowered.
         executor.run_singlethreaded(async {
             dependent.control.remove_dependency(dependency(2, 2)).await.unwrap().unwrap();
+            assert_eq!(dependent.current_power_level().await, 1);
         });
         required.assert_no_set_level(&mut executor);
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // Remove the dependency that the lease uses. It does not wait for Required to be lowered,
         // which happens regardless of the lease on Dependent.
         executor.run_singlethreaded(async {
             dependent.control.remove_dependency(dependency(1, 1)).await.unwrap().unwrap();
         });
-        executor.run_singlethreaded(required.accept_set_level(0));
+        let required_current = executor.run_singlethreaded(required.expect_set_level(0));
+        assert_eq!(executor.run_singlethreaded(required.current_power_level()), 1);
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
+        executor.run_singlethreaded(required.complete_set_level(required_current, 0));
 
         // Dependent stays at 1, and the lease is still satisfied.
-        assert!(executor.run_until_stalled(&mut lease_status_fut).is_pending());
+        assert_eq!(executor.run_singlethreaded(dependent.current_power_level()), 1);
+        dependent.assert_no_set_level(&mut executor);
+        lease.assert_satisfied();
 
         // Both of the dependencies were removed, so there is none left to remove.
         executor.run_singlethreaded(async {
@@ -685,19 +814,13 @@ mod tests {
         // B's required level should remain OFF because A is not yet ON.
         // C's required level should remain OFF because B is not yet ON.
         // D's required level should remain OFF.
-        let lease = executor.run_singlethreaded(async {
-            element_c.lessor.lease(on).await.unwrap().expect("Lease response not ok").into_proxy()
-        });
+        let lease = executor.run_singlethreaded(element_c.lease(on));
         let element_a_current = executor.run_singlethreaded(element_a.expect_set_level(on));
         element_b.assert_no_set_level(&mut executor);
         element_c.assert_no_set_level(&mut executor);
         element_d.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(element_c.current_power_level()), off);
+        lease.assert_pending();
 
         // Update A's current level to ON.
         // A's required level should remain ON.
@@ -732,12 +855,7 @@ mod tests {
         element_b.assert_no_set_level(&mut executor);
         element_c.assert_no_set_level(&mut executor);
         element_d.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        executor.run_singlethreaded(lease.await_satisfied());
 
         // Drop lease for C.
         // A's required level should remain ON.
@@ -820,19 +938,13 @@ mod tests {
         // P's required level should remain 0 because GP is not yet at 200.
         // C1's required level should remain 0 because P is not yet at 50.
         // C2's required level should remain 0.
-        let lease_child_1 = executor.run_singlethreaded(async {
-            child1.lessor.lease(5).await.unwrap().expect("Lease response not ok").into_proxy()
-        });
+        let lease_child_1 = executor.run_singlethreaded(child1.lease(5));
         let grandparent_current = executor.run_singlethreaded(grandparent.expect_set_level(200));
         parent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child1.current_power_level()), 0);
+        lease_child_1.assert_pending();
 
         // Raise GP's current level to 200.
         // GP's required level should remain 200.
@@ -843,12 +955,8 @@ mod tests {
         let parent_current = executor.run_singlethreaded(parent.expect_set_level(50));
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child1.current_power_level()), 0);
+        lease_child_1.assert_pending();
 
         // Update P's current level to 50.
         // GP's required level should remain 200.
@@ -870,12 +978,7 @@ mod tests {
         parent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_1.watch_status(LeaseStatus::Pending).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        executor.run_singlethreaded(lease_child_1.await_satisfied());
 
         // Acquire lease for C2 @ 3.
         // Though C2 @ 3 has nominal requirements of P @ 30 and GP @ 90,
@@ -885,19 +988,14 @@ mod tests {
         // C1's required level should remain 5.
         // C2's required level should become 3 because its dependencies are already satisfied.
         // C1's lease @ 5 is still satisfied.
-        let lease_child_2 = executor.run_singlethreaded(async {
-            child2.lessor.lease(3).await.unwrap().expect("Lease response not ok").into_proxy()
-        });
+        let lease_child_2 = executor.run_singlethreaded(child2.lease(3));
         grandparent.assert_no_set_level(&mut executor);
         parent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         let child2_current = executor.run_singlethreaded(child2.expect_set_level(3));
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child1.current_power_level()), 5);
+        lease_child_1.assert_satisfied();
+        lease_child_2.assert_pending();
 
         // Update C2's current level to 3.
         // GP's required level should remain 200.
@@ -911,16 +1009,9 @@ mod tests {
         parent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-            assert_eq!(
-                lease_child_2.watch_status(LeaseStatus::Pending).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        executor.run_singlethreaded(lease_child_2.await_satisfied());
+        assert_eq!(executor.run_singlethreaded(child1.current_power_level()), 5);
+        lease_child_1.assert_satisfied();
         // Drop lease for C1.
         // GP's required level should remain 200.
         // P's required level should remain 50.
@@ -932,12 +1023,8 @@ mod tests {
         grandparent.assert_no_set_level(&mut executor);
         parent.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_2.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child2.current_power_level()), 3);
+        lease_child_2.assert_satisfied();
 
         // Lower C1's current level to 0.
         // GP's required level should remain 200.
@@ -952,12 +1039,8 @@ mod tests {
         grandparent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_2.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child2.current_power_level()), 3);
+        lease_child_2.assert_satisfied();
 
         // Lower Parent's current level to 30.
         // GP's required level should become 90 because P has dropped to 30.
@@ -972,12 +1055,8 @@ mod tests {
         parent.assert_no_set_level(&mut executor);
         child1.assert_no_set_level(&mut executor);
         child2.assert_no_set_level(&mut executor);
-        executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_child_2.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-        });
+        assert_eq!(executor.run_singlethreaded(child2.current_power_level()), 3);
+        lease_child_2.assert_satisfied();
 
         // Drop lease for Child 2.
         // GP's required level should remain 90 because P is still at 30.
@@ -1259,21 +1338,15 @@ mod tests {
 
         executor.run_singlethreaded(async {
             // Acquire a lease to change the required level to 1.
-            let lease1 = element.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+            let lease1 = element.lease(1).await;
             element.accept_set_level(1).await;
-            assert_eq!(
-                lease1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease1.await_satisfied().await;
 
             // Acquire another lease to change the required level to 2.
-            let lease2 = element.lessor.lease(2).await.unwrap().unwrap().into_proxy();
+            let lease2 = element.lease(2).await;
             element.expect_set_level(2).await.send().unwrap();
             // DON'T call watch_power_level here--we want to make sure it skips to the most recent
-            assert_eq!(
-                lease2.watch_status(LeaseStatus::Pending).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease2.await_satisfied().await;
             // Drop lease2, level should go back to 1.
             drop(lease2);
             element.expect_set_level(1).await.send().unwrap();
@@ -1398,7 +1471,6 @@ mod tests {
         let (element_a_runner_client, element_a_runner_server) =
             create_endpoints::<ElementRunnerMarker>();
         let element_a_runner = element_a_runner_server.into_stream();
-        let (element_a_lessor, element_a_lessor_server) = create_proxy::<LessorMarker>();
         let (element_a_control, element_a_control_server) = create_proxy::<ElementControlMarker>();
         let (element_a_status, element_a_status_server) = create_proxy::<StatusMarker>();
         let element_a_token = zx::Event::create();
@@ -1415,7 +1487,6 @@ mod tests {
                     requires_level_by_preference: Some(vec![on]),
                     ..Default::default()
                 }]),
-                lessor_channel: Some(element_a_lessor_server),
                 element_control: Some(element_a_control_server),
                 element_runner: Some(element_a_runner_client),
                 initial_lease_token: Some(lease_token_server),
@@ -1439,8 +1510,8 @@ mod tests {
 
         let mut element_a = TestElement {
             name: "A".into(),
+            topology: topology.clone(),
             control: element_a_control,
-            lessor: element_a_lessor,
             status: element_a_status,
             runner: element_a_runner,
             token: element_a_token,
@@ -1550,12 +1621,12 @@ mod tests {
         // Lease children. Leases should be pending because P is OFF.
         let (lease_removable, lease_unremovable, lease_default_unremovable) = executor
             .run_singlethreaded(async {
-                let removable =
-                    child_removable.lessor.lease(on).await.unwrap().unwrap().into_proxy();
-                let unremovable =
-                    child_unremovable.lessor.lease(on).await.unwrap().unwrap().into_proxy();
-                let default_unremovable =
-                    child_default_unremovable.lessor.lease(on).await.unwrap().unwrap().into_proxy();
+                let removable = child_removable.lease(on).await;
+                let unremovable = child_unremovable.lease(on).await;
+                let default_unremovable = child_default_unremovable.lease(on).await;
+                removable.assert_pending();
+                unremovable.assert_pending();
+                default_unremovable.assert_pending();
                 (removable, unremovable, default_unremovable)
             });
 
@@ -1571,18 +1642,9 @@ mod tests {
             child_removable.accept_set_level(on).await;
             child_unremovable.accept_set_level(on).await;
             child_default_unremovable.accept_set_level(on).await;
-            assert_eq!(
-                lease_removable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-            assert_eq!(
-                lease_unremovable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-            assert_eq!(
-                lease_default_unremovable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease_removable.await_satisfied().await;
+            lease_unremovable.await_satisfied().await;
+            lease_default_unremovable.await_satisfied().await;
         });
 
         // Drop parent element control to remove P.
@@ -1596,18 +1658,10 @@ mod tests {
         // Since child_removable has removable: true, its lease stays Satisfied.
         // child_unremovable (removable: false) and child_default_unremovable (removable: default/false) should transition to Pending.
         executor.run_singlethreaded(async {
-            assert_eq!(
-                lease_removable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
-            assert_eq!(
-                lease_unremovable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
-            assert_eq!(
-                lease_default_unremovable.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Pending
-            );
+            lease_unremovable.await_pending().await;
+            lease_default_unremovable.await_pending().await;
+            assert_eq!(child_removable.current_power_level().await, on);
+            lease_removable.assert_satisfied();
         });
 
         Ok(())
@@ -1637,8 +1691,8 @@ mod tests {
 
         // Acquire lease for A at level 2.
         // A@2 implies A@1, so BOTH B@1 and C@1 must be requested before A changes level.
-        let lease_a2 = executor
-            .run_singlethreaded(async { a.lessor.lease(2).await.unwrap().unwrap().into_proxy() });
+        let lease_a2 = executor.run_singlethreaded(a.lease(2));
+        lease_a2.assert_pending();
 
         let (b_resp, c_resp) = executor.run_singlethreaded(async {
             (b.expect_set_level(1).await, c.expect_set_level(1).await)
@@ -1650,25 +1704,20 @@ mod tests {
             b.complete_set_level(b_resp, 1).await;
             c.complete_set_level(c_resp, 1).await;
             a.accept_set_level(2).await;
-            assert_eq!(
-                lease_a2.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
+            lease_a2.await_satisfied().await;
         });
 
         // Acquire lease for A at level 1, and drop lease for level 2.
-        let lease_a1 = executor
-            .run_singlethreaded(async { a.lessor.lease(1).await.unwrap().unwrap().into_proxy() });
+        let lease_a1 = executor.run_singlethreaded(a.lease(1));
+        lease_a1.assert_satisfied();
         drop(lease_a2);
 
         // A steps down to 1 and C steps down to 0, while B must remain at 1.
         executor.run_singlethreaded(async {
             a.accept_set_level(1).await;
-            assert_eq!(
-                lease_a1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-                LeaseStatus::Satisfied
-            );
             c.accept_set_level(0).await;
+            assert_eq!(a.current_power_level().await, 1);
+            lease_a1.assert_satisfied();
         });
         b.assert_no_set_level(&mut executor);
 
@@ -1695,18 +1744,19 @@ mod tests {
         let mut c = TestElement::builder(&topology, "C", &[0, 1]).dep(1, &b, 1).build().await;
 
         // Lease C at 1 and power up A -> B -> C.
-        let lease = c.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+        let lease = c.lease(1).await;
+        lease.assert_pending();
         a.accept_set_level(1).await;
         b.accept_set_level(1).await;
         c.accept_set_level(1).await;
-        assert_eq!(lease.watch_status(LeaseStatus::Unknown).await.unwrap(), LeaseStatus::Satisfied);
+        lease.await_satisfied().await;
 
         // Remove intermediate element B by dropping b.control.
         drop(b.control);
         b.status.as_channel().on_closed().await.unwrap();
 
         // C's lease should become Pending because B is gone, and C and A step down to 0.
-        assert_eq!(lease.watch_status(LeaseStatus::Satisfied).await.unwrap(), LeaseStatus::Pending);
+        lease.await_pending().await;
         c.accept_set_level(0).await;
         a.accept_set_level(0).await;
 
@@ -1804,32 +1854,26 @@ mod tests {
         let mut c2 = TestElement::builder(&topology, "C2", &[0, 1]).dep(1, &s, 2).build().await;
 
         // Lease C1 at 1; S scales to 1 and C1 scales to 1.
-        let lease_c1 = c1.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+        let lease_c1 = c1.lease(1).await;
+        lease_c1.assert_pending();
         s.accept_set_level(1).await;
         c1.accept_set_level(1).await;
-        assert_eq!(
-            lease_c1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-            LeaseStatus::Satisfied
-        );
+        lease_c1.await_satisfied().await;
 
         // Lease C2 at 1; C2(1) requires S(2), so S scales to 2 and C2 scales to 1.
-        let lease_c2 = c2.lessor.lease(1).await.unwrap().unwrap().into_proxy();
+        let lease_c2 = c2.lease(1).await;
+        lease_c2.assert_pending();
         s.accept_set_level(2).await;
         c2.accept_set_level(1).await;
-        assert_eq!(
-            lease_c2.watch_status(LeaseStatus::Unknown).await.unwrap(),
-            LeaseStatus::Satisfied
-        );
+        lease_c2.await_satisfied().await;
 
         // Drop Lease C2; C2 steps down to 0 and S steps down from 2 to 1 (not 0) while C1 remains
         // leased.
         drop(lease_c2);
         c2.accept_set_level(0).await;
         s.accept_set_level(1).await;
-        assert_eq!(
-            lease_c1.watch_status(LeaseStatus::Unknown).await.unwrap(),
-            LeaseStatus::Satisfied
-        );
+        assert_eq!(c1.current_power_level().await, 1);
+        lease_c1.assert_satisfied();
 
         // Drop Lease C1; C1 and S both step down to 0.
         drop(lease_c1);
