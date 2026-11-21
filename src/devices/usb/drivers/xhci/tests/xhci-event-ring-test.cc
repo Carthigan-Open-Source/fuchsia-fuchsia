@@ -4,9 +4,16 @@
 
 #include "src/devices/usb/drivers/xhci/xhci-event-ring.h"
 
+#include <fidl/fuchsia.power.system/cpp/fidl.h>
+#include <fidl/fuchsia.power.system/cpp/test_base.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
+
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
 #include <gtest/gtest.h>
@@ -41,6 +48,163 @@ struct Command : public fbl::DoublyLinkedListable<std::unique_ptr<Command>> {
   uint8_t endpoint;
   uint32_t device_id;
 };
+
+class InterrupterTestPeer {
+ public:
+  [[nodiscard]] static zx_status_t Flush(Interrupter& interrupter) {
+    while (true) {
+      std::shared_ptr<libsync::Completion> wait_completion;
+      bool retry_after_wait = false;
+      zx_status_t status = ZX_OK;
+      {
+        fbl::AutoLock _(&interrupter.dispatcher_lock_);
+        if (auto* starting =
+                std::get_if<Interrupter::StartingState>(&interrupter.dispatcher_state_)) {
+          wait_completion = starting->completion;
+          retry_after_wait = true;
+        } else if (auto* stopping =
+                       std::get_if<Interrupter::StoppingState>(&interrupter.dispatcher_state_)) {
+          wait_completion = stopping->completion;
+        } else if (auto* running =
+                       std::get_if<Interrupter::RunningState>(&interrupter.dispatcher_state_)) {
+          wait_completion = std::make_shared<libsync::Completion>();
+          status = async::PostTask(
+              running->dispatcher.async_dispatcher(),
+              [signal = fit::defer([wait_completion] { wait_completion->Signal(); })] {});
+        } else {
+          return ZX_OK;
+        }
+      }
+      if (status != ZX_OK) {
+        return status;
+      }
+      wait_completion->Wait();
+      if (!retry_after_wait) {
+        return ZX_OK;
+      }
+    }
+  }
+
+  static bool StartingStopRequested(Interrupter& interrupter) {
+    fbl::AutoLock _(&interrupter.dispatcher_lock_);
+    auto* starting = std::get_if<Interrupter::StartingState>(&interrupter.dispatcher_state_);
+    return starting != nullptr && starting->stop_requested;
+  }
+
+  static bool IsStopping(Interrupter& interrupter) {
+    fbl::AutoLock _(&interrupter.dispatcher_lock_);
+    return std::holds_alternative<Interrupter::StoppingState>(interrupter.dispatcher_state_);
+  }
+
+  static bool HasStoppingWaiter(Interrupter& interrupter) {
+    fbl::AutoLock _(&interrupter.dispatcher_lock_);
+    auto* stopping = std::get_if<Interrupter::StoppingState>(&interrupter.dispatcher_state_);
+    // The Stop() owner holds my_stop_completion and StoppingState holds completion (2 refs);
+    // any concurrent Stop() waiter holds an additional reference (> 2).
+    return stopping != nullptr && stopping->completion.use_count() > 2;
+  }
+
+  // Runs irq_handler_.Cancel() on the interrupter's synchronized dispatcher. Returns
+  // ZX_ERR_NOT_FOUND if irq_handler_ was already canceled, or ZX_OK if it was still pending.
+  [[nodiscard]] static zx_status_t CancelIrqHandler(Interrupter& interrupter) {
+    std::atomic<zx_status_t> cancel_status{ZX_ERR_INTERNAL};
+    auto done = std::make_shared<libsync::Completion>();
+    zx_status_t post_status = ZX_ERR_BAD_STATE;
+    {
+      fbl::AutoLock _(&interrupter.dispatcher_lock_);
+      if (auto* running = std::get_if<Interrupter::RunningState>(&interrupter.dispatcher_state_)) {
+        post_status = async::PostTask(
+            running->dispatcher.async_dispatcher(),
+            [&interrupter, &cancel_status, signal = fit::defer([done] { done->Signal(); })] {
+              cancel_status.store(interrupter.irq_handler_.Cancel(), std::memory_order_release);
+            });
+      }
+    }
+    if (post_status != ZX_OK) {
+      return post_status;
+    }
+    done->Wait();
+    return cancel_status.load(std::memory_order_acquire);
+  }
+};
+
+namespace {
+
+class FakeActivityGovernor
+    : public fidl::testing::TestBase<fuchsia_power_system::ActivityGovernor> {
+ public:
+  fidl::ProtocolHandler<fuchsia_power_system::ActivityGovernor> CreateHandler(
+      async_dispatcher_t* dispatcher) {
+    return [this, dispatcher](fidl::ServerEnd<fuchsia_power_system::ActivityGovernor> server_end) {
+      connect_count_.fetch_add(1, std::memory_order_release);
+      bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+    };
+  }
+
+  void RegisterSuspendBlocker(RegisterSuspendBlockerRequest& request,
+                              RegisterSuspendBlockerCompleter::Sync& completer) override {
+    if (auto& blocker = request.suspend_blocker(); blocker.has_value()) {
+      suspend_blockers_.push_back(std::move(*blocker));
+    }
+    register_count_.fetch_add(1, std::memory_order_release);
+    zx::eventpair client_token;
+    zx::eventpair server_token;
+    if (zx_status_t status = zx::eventpair::create(0, &client_token, &server_token);
+        status != ZX_OK) {
+      ADD_FAILURE() << "zx::eventpair::create failed: " << zx_status_get_string(status);
+      completer.Close(status);
+      return;
+    }
+    fuchsia_power_system::ActivityGovernorRegisterSuspendBlockerResponse response;
+    response.token() = std::move(client_token);
+    completer.Reply(fit::ok(std::move(response)));
+  }
+
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << name << " is not implemented";
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_system::ActivityGovernor> md,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  size_t connect_count() const { return connect_count_.load(std::memory_order_acquire); }
+  size_t register_count() const { return register_count_.load(std::memory_order_acquire); }
+
+  std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>> TakeSuspendBlockers() {
+    std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>> out;
+    out.swap(suspend_blockers_);
+    return out;
+  }
+
+ private:
+  std::atomic<size_t> connect_count_{0};
+  std::atomic<size_t> register_count_{0};
+  std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>> suspend_blockers_;
+  fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> bindings_;
+};
+
+class EventRingTestEnvironment : public fdf_testing::Environment {
+ public:
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    return to_driver_vfs.component().AddUnmanagedProtocol<fuchsia_power_system::ActivityGovernor>(
+        activity_governor_.CreateHandler(dispatcher));
+  }
+
+  FakeActivityGovernor& activity_governor() { return activity_governor_; }
+
+ private:
+  FakeActivityGovernor activity_governor_;
+};
+
+class EventRingTestConfig final {
+ public:
+  using DriverType = usb_xhci::UsbXhci;
+  using EnvironmentType = EventRingTestEnvironment;
+};
+
+}  // namespace
 
 class EventRingHarness : public ::testing::Test {
  public:
@@ -126,7 +290,7 @@ class EventRingHarness : public ::testing::Test {
     ASSERT_TRUE(driver_test()
                     .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
                       xhci_config::Config fake_config;
-                      fake_config.enable_suspend() = false;
+                      fake_config.enable_suspend() = enable_suspend();
                       args.config(fake_config.ToVmo());
                     })
                     .is_ok());
@@ -316,7 +480,7 @@ class EventRingHarness : public ::testing::Test {
   void RecordShutdown() { shutdown_called_ = true; }
   bool shutdown_called() const { return shutdown_called_; }
 
-  fdf_testing::ForegroundDriverTest<EmptyTestConfig>& driver_test() { return driver_test_; }
+  fdf_testing::ForegroundDriverTest<EventRingTestConfig>& driver_test() { return driver_test_; }
   PORTSC& port_sc() { return port_sc_; }
   PORTSC& second_port_sc() { return second_port_sc_; }
   size_t port_sc_write_count() const { return port_sc_write_count_; }
@@ -326,9 +490,67 @@ class EventRingHarness : public ::testing::Test {
   }
   void SetPortScReadHook(fit::function<void()> hook) { port_sc_read_hook_ = std::move(hook); }
   EventRing* event_ring() { return ring_; }
+  fake_mmio::FakeMmioRegRegion& mmio_region() {
+    ZX_ASSERT(region_.has_value());
+    return *region_;
+  }
+  fdf::MmioBuffer* mmio_buffer() {
+    ZX_ASSERT(buffer_.has_value());
+    return &buffer_.value();
+  }
+  uint64_t* dcbaa() { return dcbaa_; }
+
+  struct TimeoutResult {
+    std::atomic<zx_status_t> status{ZX_ERR_INTERNAL};
+    libsync::Completion done;
+  };
+
+  static std::shared_ptr<TimeoutResult> ScheduleTimeout(Interrupter& interrupter, EventRing* ring,
+                                                        zx::time deadline) {
+    auto res = std::make_shared<TimeoutResult>();
+    ring->ScheduleTask(interrupter.Timeout(deadline)
+                           .then([res](fpromise::result<void, zx_status_t>& r)
+                                     -> fpromise::result<void, zx_status_t> {
+                             res->status.store(r.is_ok() ? ZX_OK : r.error(),
+                                               std::memory_order_release);
+                             res->done.Signal();
+                             return fpromise::ok();
+                           })
+                           .box());
+    return res;
+  }
+
+  zx_status_t RunImmediateTimeout(Interrupter& interrupter, zx::time deadline) {
+    auto res = ScheduleTimeout(interrupter, event_ring(), deadline);
+    event_ring()->RunUntilIdle();
+    EXPECT_TRUE(res->done.signaled());
+    return res->status.load(std::memory_order_acquire);
+  }
+
+  size_t ActivityGovernorConnectCount() {
+    return driver_test().RunInEnvironmentTypeContext<size_t>(
+        [](EventRingTestEnvironment& env) { return env.activity_governor().connect_count(); });
+  }
+
+  size_t ActivityGovernorRegisterCount() {
+    return driver_test().RunInEnvironmentTypeContext<size_t>(
+        [](EventRingTestEnvironment& env) { return env.activity_governor().register_count(); });
+  }
+
+  std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>> TakeSuspendBlockers() {
+    return driver_test()
+        .RunInEnvironmentTypeContext<
+            std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>>>(
+            [](EventRingTestEnvironment& env) {
+              return env.activity_governor().TakeSuspendBlockers();
+            });
+  }
+
+ protected:
+  virtual bool enable_suspend() const { return false; }
 
  private:
-  fdf_testing::ForegroundDriverTest<EmptyTestConfig> driver_test_;
+  fdf_testing::ForegroundDriverTest<EventRingTestConfig> driver_test_;
   std::optional<Request> pending_req_;
   std::optional<fit::function<zx_status_t(usb_xhci::TRB*, size_t, usb_xhci::TRB**)>>
       short_packet_handler_;
@@ -364,7 +586,7 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   buffer_factory_ = std::move(buffer_factory);
 
   fbl::AllocChecker ac;
-  interrupters_ = fbl::MakeArray<Interrupter>(&ac, 1);
+  interrupters_ = fbl::MakeArray<Interrupter>(&ac, 2);
   if (!ac.check()) {
     return zx::error(ZX_ERR_NO_MEMORY);
   }
@@ -1399,6 +1621,373 @@ TEST_F(EventRingHarness, Usb2AttachClearsCscPlcAndCecInSingleWrite) {
   EXPECT_FALSE(port_sc().PLC());
   EXPECT_FALSE(port_sc().CEC());
   EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(EventRingHarness, InterrupterTimeoutAndConcurrentStop) {
+  Interrupter& interrupter = driver_test().driver()->interrupter(1);
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                             DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+  auto stop_interrupter = fit::defer([&interrupter] { interrupter.Stop(); });
+
+  // Stop() before Start() is a safe no-op, and Timeout() before Start() rejects cleanly.
+  interrupter.Stop();
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  // Starting an already active interrupter is idempotent.
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+
+  // An expired Timeout() while active resolves with fpromise::ok() and drives interrupter(1)'s
+  // event ring via hci_->RunUntilIdle(1) without manual RunUntilIdle().
+  auto fired = ScheduleTimeout(interrupter, &interrupter.ring(), zx::time::infinite_past());
+  // Enqueue a follow-up immediate Timeout() after ScheduleTask() returns so hci_->RunUntilIdle(1)
+  // is guaranteed to run after the continuation is queued even if the first callback fired early.
+  interrupter.ring().ScheduleTask(interrupter.Timeout(zx::time::infinite_past()));
+  fired->done.Wait();
+  EXPECT_OK(fired->status.load(std::memory_order_acquire));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  // With enable_suspend() == false, StartIrqThread() must not connect to ActivityGovernor.
+  EXPECT_EQ(ActivityGovernorConnectCount(), 0u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 0u);
+
+  auto pending = ScheduleTimeout(interrupter, event_ring(), zx::time::infinite());
+  event_ring()->RunUntilIdle();
+  EXPECT_FALSE(pending->done.signaled());
+
+  // Block interrupter's dispatcher inside a ring task triggered by an immediate Timeout() so a
+  // second Stop() thread deterministically enters Stop() while the first Stop() is waiting on
+  // teardown, exercising the StoppingState waiter path.
+  auto task_entered = std::make_shared<libsync::Completion>();
+  auto release_task = std::make_shared<libsync::Completion>();
+  libsync::Completion t1_done;
+  libsync::Completion t2_done;
+  std::thread t1;
+  std::thread t2;
+  auto cleanup = fit::defer([&] {
+    release_task->Signal();
+    if (t2.joinable()) {
+      t2.join();
+    }
+    if (t1.joinable()) {
+      t1.join();
+    }
+    interrupter.Stop();
+  });
+
+  interrupter.ring().ScheduleTask(
+      fpromise::make_promise([task_entered, release_task] -> fpromise::result<void, zx_status_t> {
+        task_entered->Signal();
+        release_task->Wait();
+        return fpromise::ok();
+      }));
+  interrupter.ring().ScheduleTask(interrupter.Timeout(zx::time::infinite_past()));
+  task_entered->Wait();
+  // Queue an already-due timeout while the dispatcher is blocked so it executes after Stop()
+  // clears active_ and exercises the early-return teardown branch in Interrupter::Timeout().
+  auto raced = ScheduleTimeout(interrupter, event_ring(), zx::time::infinite_past());
+
+  t1 = std::thread([&interrupter, &t1_done] {
+    interrupter.Stop();
+    t1_done.Signal();
+  });
+  while (!InterrupterTestPeer::IsStopping(interrupter) && !t1_done.signaled()) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+  ASSERT_TRUE(InterrupterTestPeer::IsStopping(interrupter));
+  ASSERT_FALSE(t1_done.signaled());
+  ASSERT_FALSE(interrupter.active());
+
+  t2 = std::thread([&interrupter, &t2_done] {
+    interrupter.Stop();
+    t2_done.Signal();
+  });
+  while (!InterrupterTestPeer::HasStoppingWaiter(interrupter) && !t2_done.signaled()) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+  ASSERT_TRUE(InterrupterTestPeer::HasStoppingWaiter(interrupter));
+  EXPECT_FALSE(t1_done.signaled());
+  EXPECT_FALSE(t2_done.signaled());
+  // Timeout() called while paused in StoppingState must reject immediately.
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  release_task->Signal();
+  t1_done.Wait();
+  t2_done.Wait();
+  t1.join();
+  t2.join();
+
+  // Shutting down the interrupter while a delayed timeout is pending cancels the task, and an
+  // already-due timeout that runs after Stop() clears active_ returns early; both must resolve
+  // with ZX_ERR_IO_NOT_PRESENT rather than abandoning continuations.
+  event_ring()->RunUntilIdle();
+  ASSERT_TRUE(pending->done.signaled());
+  EXPECT_STATUS(pending->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_TRUE(raced->done.signaled());
+  EXPECT_STATUS(raced->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+
+  // Flush succeeds and Timeout() rejects cleanly after Stop().
+  EXPECT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  // Stopping immediately after Start() without first flushing StartIrqThread() must tear down
+  // cleanly, reject Timeout(), and leave the interrupter restartable.
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  interrupter.Stop();
+  EXPECT_FALSE(interrupter.active());
+  EXPECT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  // Restarting after Stop() creates a fresh shutdown completion and stops cleanly again.
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_TRUE(interrupter.active());
+  interrupter.Stop();
+}
+
+class EventRingSuspendHarness : public EventRingHarness {
+ protected:
+  bool enable_suspend() const override { return true; }
+};
+
+TEST_F(EventRingSuspendHarness, InterrupterStartFailureAndIrqBeginFailureResetActiveAndIman) {
+  Interrupter& interrupter = driver_test().driver()->interrupter(1);
+  Interrupter interrupter0;
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  std::atomic<uint32_t> iman0_val{0};
+  std::atomic<uint32_t> iman1_val{0};
+  const zx_off_t iman0_addr = IMAN::Get(regoffset, 0).addr();
+  const zx_off_t iman1_addr = IMAN::Get(regoffset, 1).addr();
+  mmio_region()[iman0_addr].SetReadCallback(
+      [&iman0_val] { return iman0_val.load(std::memory_order_acquire); });
+  mmio_region()[iman0_addr].SetWriteCallback([&iman0_val](uint64_t val) {
+    iman0_val.store(static_cast<uint32_t>(val), std::memory_order_release);
+  });
+  mmio_region()[iman1_addr].SetReadCallback(
+      [&iman1_val] { return iman1_val.load(std::memory_order_acquire); });
+  mmio_region()[iman1_addr].SetWriteCallback([&iman1_val](uint64_t val) {
+    iman1_val.store(static_cast<uint32_t>(val), std::memory_order_release);
+  });
+  auto clear_callbacks = fit::defer([this, &interrupter, &interrupter0, iman0_addr, iman1_addr] {
+    interrupter0.Stop();
+    interrupter.Stop();
+    driver_test().driver()->SetRunningForTesting(true);
+    mmio_region()[iman0_addr].SetReadCallback([] { return 0u; });
+    mmio_region()[iman0_addr].SetWriteCallback([](uint64_t) {});
+    mmio_region()[iman1_addr].SetReadCallback([] { return 0u; });
+    mmio_region()[iman1_addr].SetWriteCallback([](uint64_t) {});
+  });
+
+  // Start() before Init() allocates an event ring segment fails cleanly with IMAN.IE disabled and
+  // without connecting to ActivityGovernor.
+  EXPECT_STATUS(interrupter.Start(regoffset, mmio_buffer()->View(0)), ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(interrupter.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman1_val.load(std::memory_order_acquire)).IE(), 0u);
+  EXPECT_EQ(ActivityGovernorConnectCount(), 0u);
+
+  ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                             DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+
+  // Leave the interrupter without a valid IRQ handle so StartIrqThread() fails asynchronously
+  // with ZX_ERR_BAD_HANDLE and Start()'s error path clears IMAN.IE and active_ without connecting
+  // to ActivityGovernor.
+  interrupter.GetIrq().reset();
+
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_FALSE(interrupter.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman1_val.load(std::memory_order_acquire)).IE(), 0u);
+  EXPECT_EQ(ActivityGovernorConnectCount(), 0u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 0u);
+  // Subsequent Start() and Timeout() must reject while the failed dispatcher is still in
+  // RunningState with active_ false.
+  EXPECT_STATUS(interrupter.Start(regoffset, mmio_buffer()->View(0)), ZX_ERR_BAD_STATE);
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  interrupter.Stop();
+
+  // Exercise Ring0Bringup() failure rollback on interrupter 0: irq_handler_.Begin() succeeds,
+  // Ring0Bringup() fails because running_ is false, and Start()'s error path must cancel
+  // irq_handler_, clear IMAN.IE and active_, and avoid connecting to ActivityGovernor.
+  ASSERT_OK(interrupter0.Init(0, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter0.GetIrq()));
+  driver_test().driver()->SignalBringupForTesting();
+  driver_test().driver()->SetRunningForTesting(false);
+  ASSERT_OK(interrupter0.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter0));
+  EXPECT_FALSE(interrupter0.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 0).FromValue(iman0_val.load(std::memory_order_acquire)).IE(), 0u);
+  EXPECT_EQ(ActivityGovernorConnectCount(), 0u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 0u);
+  EXPECT_STATUS(RunImmediateTimeout(interrupter0, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+  // Verify deterministically on the synchronized dispatcher that irq_handler_ was already canceled
+  // before returning, so triggering the virtual IRQ cannot fire into an unemplaced wake_lease_.
+  EXPECT_STATUS(InterrupterTestPeer::CancelIrqHandler(interrupter0), ZX_ERR_NOT_FOUND);
+  ASSERT_OK(interrupter0.GetIrq().trigger(0, zx::clock::get_boot()));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter0));
+  interrupter0.Stop();
+  driver_test().driver()->SetRunningForTesting(true);
+
+  // After Stop() tears down the failed dispatcher, Start() succeeds with a valid interrupt,
+  // connects to ActivityGovernor, registers a live SuspendBlocker, and tears it down on Stop().
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_TRUE(interrupter.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman1_val.load(std::memory_order_acquire)).IE(), 1u);
+  EXPECT_EQ(ActivityGovernorConnectCount(), 1u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 1u);
+  auto blockers = TakeSuspendBlockers();
+  ASSERT_EQ(blockers.size(), 1u);
+
+  interrupter.Stop();
+  zx_signals_t observed = 0;
+  EXPECT_OK(
+      blockers[0].channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed));
+  EXPECT_TRUE((observed & ZX_CHANNEL_PEER_CLOSED) != 0);
+}
+
+TEST_F(EventRingSuspendHarness, InterrupterMultiInterrupterAndRestartConnectActivityGovernor) {
+  Interrupter& interrupter1 = driver_test().driver()->interrupter(1);
+  Interrupter interrupter2;
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  auto stop_all = fit::defer([&interrupter1, &interrupter2] {
+    interrupter2.Stop();
+    interrupter1.Stop();
+  });
+
+  ASSERT_OK(interrupter1.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter1.GetIrq()));
+  ASSERT_OK(interrupter2.Init(2, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter2.GetIrq()));
+
+  ASSERT_OK(interrupter1.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(interrupter2.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter1));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter2));
+  EXPECT_EQ(ActivityGovernorConnectCount(), 2u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 2u);
+
+  // Stopping and restarting an interrupter connects a fresh ActivityGovernor client.
+  interrupter1.Stop();
+  ASSERT_OK(interrupter1.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter1));
+  EXPECT_EQ(ActivityGovernorConnectCount(), 3u);
+  EXPECT_EQ(ActivityGovernorRegisterCount(), 3u);
+  auto blockers = TakeSuspendBlockers();
+  ASSERT_EQ(blockers.size(), 3u);
+
+  interrupter2.Stop();
+  interrupter1.Stop();
+  for (const auto& blocker : blockers) {
+    zx_signals_t observed = 0;
+    EXPECT_OK(
+        blocker.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed));
+    EXPECT_TRUE((observed & ZX_CHANNEL_PEER_CLOSED) != 0);
+  }
+}
+
+TEST_F(EventRingHarness, InterrupterConcurrentStartAndStopDuringStartingState) {
+  Interrupter& interrupter = driver_test().driver()->interrupter(1);
+  const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
+  ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
+                             DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+
+  // Run Start() on a driver-runtime background dispatcher rather than a plain std::thread so
+  // fdf::SynchronizedDispatcher::Create() sees a valid driver-runtime thread context.
+  fdf::UnownedSynchronizedDispatcher start_dispatcher =
+      driver_test().runtime().StartBackgroundDispatcher();
+
+  std::atomic<uint32_t> iman_val{0};
+  const zx_off_t iman_addr = IMAN::Get(regoffset, 1).addr();
+  const zx_off_t erdp_addr = ERDP::Get(regoffset, 1).addr();
+  libsync::Completion entered_starting;
+  libsync::Completion release_starting;
+  std::atomic<zx_status_t> start_status{ZX_ERR_INTERNAL};
+  bool start_posted = false;
+  libsync::Completion start_done;
+  libsync::Completion stop_done;
+  std::thread stop_thread;
+
+  auto cleanup = fit::defer([&] {
+    release_starting.Signal();
+    if (stop_thread.joinable()) {
+      stop_thread.join();
+    }
+    if (start_posted) {
+      start_done.Wait();
+    }
+    interrupter.Stop();
+    driver_test().runtime().ShutdownBackgroundDispatcher(start_dispatcher->get(), [] {});
+    mmio_region()[erdp_addr].SetReadCallback([] { return 0u; });
+    mmio_region()[iman_addr].SetReadCallback([] { return 0u; });
+    mmio_region()[iman_addr].SetWriteCallback([](uint64_t) {});
+  });
+
+  mmio_region()[iman_addr].SetReadCallback(
+      [&iman_val] { return iman_val.load(std::memory_order_acquire); });
+  mmio_region()[iman_addr].SetWriteCallback([&iman_val](uint64_t val) {
+    iman_val.store(static_cast<uint32_t>(val), std::memory_order_release);
+  });
+  mmio_region()[erdp_addr].SetReadCallback([&entered_starting, &release_starting] {
+    entered_starting.Signal();
+    release_starting.Wait();
+    return 0u;
+  });
+
+  ASSERT_OK(async::PostTask(start_dispatcher->async_dispatcher(), [this, &interrupter, regoffset,
+                                                                   &start_status, &start_done] {
+    start_status.store(interrupter.Start(regoffset, mmio_buffer()->View(0)),
+                       std::memory_order_release);
+    start_done.Signal();
+  }));
+  start_posted = true;
+  entered_starting.Wait();
+
+  // While paused in StartingState, concurrent Start() fails and Timeout() rejects immediately.
+  EXPECT_STATUS(interrupter.Start(regoffset, mmio_buffer()->View(0)), ZX_ERR_BAD_STATE);
+  EXPECT_STATUS(RunImmediateTimeout(interrupter, zx::time::infinite()), ZX_ERR_IO_NOT_PRESENT);
+
+  // A concurrent Stop() records stop_requested and waits until Start() aborts and tears down its
+  // unused dispatcher.
+  stop_thread = std::thread([&interrupter, &stop_done] {
+    interrupter.Stop();
+    stop_done.Signal();
+  });
+  while (!InterrupterTestPeer::StartingStopRequested(interrupter) && !stop_done.signaled()) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+  ASSERT_TRUE(InterrupterTestPeer::StartingStopRequested(interrupter));
+  EXPECT_FALSE(stop_done.signaled());
+
+  release_starting.Signal();
+  start_done.Wait();
+  stop_done.Wait();
+  stop_thread.join();
+
+  EXPECT_STATUS(start_status.load(std::memory_order_acquire), ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(interrupter.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman_val.load(std::memory_order_acquire)).IE(), 0u);
+
+  // After the aborted Start() + Stop() serialize back to std::monostate, a subsequent Start()
+  // succeeds cleanly.
+  mmio_region()[erdp_addr].SetReadCallback([] { return 0u; });
+  ASSERT_OK(interrupter.Start(regoffset, mmio_buffer()->View(0)));
+  ASSERT_OK(InterrupterTestPeer::Flush(interrupter));
+  EXPECT_TRUE(interrupter.active());
+  EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman_val.load(std::memory_order_acquire)).IE(), 1u);
+  interrupter.Stop();
 }
 
 }  // namespace

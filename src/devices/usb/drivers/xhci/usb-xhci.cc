@@ -2063,14 +2063,6 @@ zx_status_t UsbXhci::InitMmio() {
     }
     interrupter(i).GetIrq() = std::move(interrupt.value());
   }
-  if (config_.enable_suspend()) {
-    zx::result activity_governer = incoming_->Connect<fuchsia_power_system::ActivityGovernor>();
-    if (activity_governer.is_error() || !activity_governer->is_valid()) {
-      fdf::warn("Failed to connect to power system: {}, continuing without it", activity_governer);
-    } else {
-      activity_governer_ = std::move(activity_governer.value());
-    }
-  }
   return ZX_OK;
 }
 

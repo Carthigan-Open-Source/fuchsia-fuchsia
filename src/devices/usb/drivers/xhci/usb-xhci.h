@@ -481,8 +481,15 @@ class UsbXhci : public fdf::DriverBase2,
 
   void RingDoorbell(uint8_t slot, uint8_t target);
 
-  fidl::ClientEnd<fuchsia_power_system::ActivityGovernor>& activity_governer() {
-    return activity_governer_;
+  fidl::ClientEnd<fuchsia_power_system::ActivityGovernor> ConnectActivityGovernor() const {
+    if (config_.enable_suspend() && incoming_) {
+      zx::result client = incoming_->Connect<fuchsia_power_system::ActivityGovernor>();
+      if (client.is_ok() && client->is_valid()) {
+        return std::move(*client);
+      }
+      fdf::warn("Failed to connect to power system: {}, continuing without it", client);
+    }
+    return {};
   }
 
  private:
@@ -550,6 +557,7 @@ class UsbXhci : public fdf::DriverBase2,
   uint16_t InterrupterMapping();
 
   xhci_config::Config config_ = {};
+  std::shared_ptr<fdf::Namespace> incoming_;
 
   // Global scheduler lock. This should be held when adding or removing
   // interrupters, and; eventually dynamically assigning transfer rings
@@ -557,8 +565,6 @@ class UsbXhci : public fdf::DriverBase2,
   fbl::Mutex scheduler_lock_;
 
   zx_status_t CreateNode();
-
-  fidl::ClientEnd<fuchsia_power_system::ActivityGovernor> activity_governer_;
 
   // PCI protocol client (if x86)
   fdf::Pci pci_;
@@ -698,7 +704,6 @@ class UsbXhci : public fdf::DriverBase2,
   fidl::WireSyncClient<fuchsia_driver_framework::NodeController> controller_;
   fidl::ServerBindingGroup<fuchsia_hardware_usb_hci::UsbHci> bindings_;
 
-  std::shared_ptr<fdf::Namespace> incoming_;
   std::string node_name_;
   std::optional<inspect::ComponentInspector> inspector_;
 };
