@@ -8,6 +8,7 @@ use crate::mock::{MockEvent, MockUsbFunction};
 pub use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
+use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use zx::Status;
 
@@ -1008,6 +1009,195 @@ pub async fn verify_cancel_all_teardown_and_error_tolerance(
         .expect("SetConfigured(false) with held CancelAll FIDL call failed")
         .map_err(Status::err_from_raw)
         .expect("SetConfigured(false) with held CancelAll failed");
+}
+
+/// Verifies overlapping SetConfigured transitions:
+/// 1. Rapid back-to-back SetConfigured(true) followed immediately by SetConfigured(false) without
+///    awaiting the first call leaves the driver unconfigured.
+/// 2. SetConfigured(true) (and a superseding second SetConfigured(true)) arriving while
+///    SetConfigured(false) is actively draining held CancelAll reconfigures the driver once
+///    CancelAll completes.
+/// 3. SetConfigured(true) followed by SetConfigured(false) arriving while SetConfigured(false) is
+///    draining held CancelAll cancels/supersedes the pending configure and leaves the driver
+///    unconfigured once CancelAll completes.
+pub async fn verify_overlapping_set_configured(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let default_endpoints = parsed_config.default_endpoints();
+    if default_endpoints.is_empty() {
+        return;
+    }
+
+    // 1. Rapid toggle: dispatch SetConfigured(true) and SetConfigured(false) back-to-back without
+    // awaiting the first call.
+    let cfg_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High);
+    let uncfg_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+    let (cfg_res, uncfg_res) = futures::future::join(cfg_fut, uncfg_fut).await;
+    match cfg_res.expect("Rapid-toggle SetConfigured(true) FIDL call failed") {
+        Ok(()) => {}
+        Err(raw) => assert_eq!(
+            Status::err_from_raw(raw),
+            Status::CANCELED,
+            "Unexpected error from superseded SetConfigured(true)"
+        ),
+    }
+    uncfg_res
+        .expect("Rapid-toggle SetConfigured(false) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("Rapid-toggle SetConfigured(false) failed");
+    assert!(
+        mock.state.lock().configured_endpoints.is_empty(),
+        "Endpoints remained configured after rapid SetConfigured(true) -> SetConfigured(false)"
+    );
+
+    // Check whether this driver issues CancelAll during SetConfigured(false).
+    let _ = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let check_start_idx = mock.state.lock().events.len();
+    proxy
+        .set_configured(false, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(false) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(false) failed");
+    let cancels_on_deconfig = mock.state.lock().events[check_start_idx..]
+        .iter()
+        .any(|e| matches!(e, MockEvent::CancelAll { .. }));
+    if !cancels_on_deconfig {
+        return;
+    }
+
+    // 2. While SetConfigured(false) is draining held CancelAll, send two back-to-back
+    // SetConfigured(true) calls (testing deferred configure and superseding).
+    let _ = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let uncfg_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+    let overlap_reconfig_fut = async {
+        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        let mut cfg1_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).fuse();
+        let cfg2_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High);
+
+        // Wait until cfg1_fut resolves (superseded by cfg2_fut with ZX_ERR_CANCELED or Ok) or
+        // a generous fallback timeout expires, ensuring both overlapping SetConfigured requests
+        // have reached the driver before unblocking held CancelAll.
+        let cfg1_res = futures::select! {
+            res = cfg1_fut => {
+                mock.release_held_cancel_all();
+                res
+            }
+            _ = fasync::Timer::new(std::time::Duration::from_millis(500)).fuse() => {
+                mock.release_held_cancel_all();
+                cfg1_fut.await
+            }
+        };
+        let cfg2_res = cfg2_fut.await;
+        (cfg1_res, cfg2_res)
+    };
+
+    let (uncfg_res, (cfg1_res, cfg2_res)) =
+        futures::future::join(uncfg_fut, overlap_reconfig_fut).await;
+    match uncfg_res.expect("SetConfigured(false) FIDL call failed during overlap reconfig") {
+        Ok(()) => {}
+        Err(raw) => assert_eq!(
+            Status::err_from_raw(raw),
+            Status::CANCELED,
+            "Unexpected error from SetConfigured(false) during overlap reconfig"
+        ),
+    }
+    match cfg1_res.expect("First overlapping SetConfigured(true) FIDL call failed") {
+        Ok(()) => {}
+        Err(raw) => assert_eq!(
+            Status::err_from_raw(raw),
+            Status::CANCELED,
+            "Unexpected error from superseded first SetConfigured(true)"
+        ),
+    }
+    cfg2_res
+        .expect("Second overlapping SetConfigured(true) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("Second overlapping SetConfigured(true) failed");
+    mock.wait_for_endpoints_configured(&default_endpoints).await;
+
+    // 3. While SetConfigured(false) is draining held CancelAll, send SetConfigured(true) followed
+    // by SetConfigured(false) and verify the driver ends up unconfigured once CancelAll completes
+    // without transiently configuring endpoints when superseded.
+    let _ = activate_configured_endpoints(mock, proxy, parsed_config).await;
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let uncfg1_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+    let supersede_unconfig_fut = async {
+        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        let mut cfg_fut = proxy.set_configured(true, fusb_descriptor::UsbSpeed::High).fuse();
+        let uncfg2_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+
+        // Wait until cfg_fut resolves (superseded by uncfg2_fut with ZX_ERR_CANCELED or Ok) or
+        // a generous fallback timeout expires, ensuring both overlapping requests have reached
+        // the driver before unblocking held CancelAll.
+        let cfg_res = futures::select! {
+            res = cfg_fut => {
+                mock.release_held_cancel_all();
+                res
+            }
+            _ = fasync::Timer::new(std::time::Duration::from_millis(500)).fuse() => {
+                mock.release_held_cancel_all();
+                cfg_fut.await
+            }
+        };
+        let uncfg2_res = uncfg2_fut.await;
+        (cfg_res, uncfg2_res)
+    };
+
+    let (uncfg1_res, (cfg_res, uncfg2_res)) =
+        futures::future::join(uncfg1_fut, supersede_unconfig_fut).await;
+    match uncfg1_res.expect("Initial SetConfigured(false) FIDL call failed") {
+        Ok(()) => {}
+        Err(raw) => assert_eq!(
+            Status::err_from_raw(raw),
+            Status::CANCELED,
+            "Unexpected error from initial SetConfigured(false)"
+        ),
+    }
+    let cfg_was_canceled = match cfg_res.expect("Superseded SetConfigured(true) FIDL call failed") {
+        Ok(()) => false,
+        Err(raw) => {
+            assert_eq!(
+                Status::err_from_raw(raw),
+                Status::CANCELED,
+                "Unexpected error from SetConfigured(true) superseded by SetConfigured(false)"
+            );
+            true
+        }
+    };
+    uncfg2_res
+        .expect("Superseding SetConfigured(false) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("Superseding SetConfigured(false) failed");
+    {
+        let state = mock.state.lock();
+        assert!(
+            state.configured_endpoints.is_empty(),
+            "Endpoints remained configured after SetConfigured(false) superseded pending SetConfigured(true)"
+        );
+        if cfg_was_canceled {
+            let transient_cfg = state.events[hold_start_idx..]
+                .iter()
+                .any(|e| matches!(e, MockEvent::ConfigureEndpoint { .. }));
+            assert!(
+                !transient_cfg,
+                "Superseded SetConfigured(true) transiently called ConfigureEndpoint during Step 3"
+            );
+        }
+    }
 }
 
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying,

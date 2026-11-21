@@ -1268,45 +1268,6 @@ TEST_F(UsbCdcTest, QueueRxSpaceBeforeStartOrAfterStopReturnsImmediately) {
   });
 }
 
-// Validates that rapidly toggling SetConfigured(true) followed immediately by
-// SetConfigured(false) leaves the driver in the unconfigured state as requested.
-TEST_F(UsbCdcTest, RapidToggleConfigured) {
-  StartNetworkDevice();
-  ASSERT_TRUE(function_client_.is_valid());
-
-  // Dispatch SetConfigured(true) followed immediately by SetConfigured(false).
-  auto client_end = function_client_.TakeClientEnd();
-  auto toggle_complete = std::make_shared<libsync::Completion>();
-  std::shared_ptr<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>
-      async_function_client;
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    async_function_client =
-        std::make_shared<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>(
-            std::move(client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
-    (*async_function_client)
-        ->SetConfigured({{
-            .configured = true,
-            .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh,
-        }})
-        .Then([](auto& result) {});
-    (*async_function_client)
-        ->SetConfigured({{
-            .configured = false,
-            .speed = fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined,
-        }})
-        .Then([toggle_complete](auto& result) {
-          EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-          toggle_complete->Signal();
-        });
-  });
-
-  ASSERT_OK(toggle_complete->Wait(zx::deadline_after(zx::sec(5))));
-  driver_test_.RunInDriverContext(
-      [](UsbCdcFunction& driver) { EXPECT_FALSE(driver.configured()); });
-  driver_test_.RunInEnvironmentTypeContext(
-      [&](Environment& env) { async_function_client.reset(); });
-}
-
 // Validates that Inspect tracks online state, throughput metrics, and TX/RX byte counters.
 TEST_F(UsbCdcTest, Inspect) {
   StartNetworkDevice();

@@ -2247,66 +2247,6 @@ TEST_F(UsbAdbTest, ReconnectHandlesConfigureFailureGracefully) {
   ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
 }
 
-// Verifies that if SetConfigured(true) arrives while the driver is stopping for reconnect
-// (e.g. rapid host reconnect while CancelAll is still draining), the driver records
-// pending_reconfigure_ and immediately re-enables endpoints and transitions to State::kOnline
-// once the stopping cycle completes.
-TEST_F(UsbAdbTest, SetConfiguredTrueDuringStoppingReconfiguresCleanly) {
-  auto usb_impl = NormalStartAdb();
-  EventHandler handler;
-  handler.expected_statuses_.emplace(fadb::StatusFlags::kOnline);
-  ExpectHandleOneEventSafe(usb_impl, handler);
-
-  // 1. Hold CancelAll so that the driver remains in State::kStoppingForReconnect.
-  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
-    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(true);
-    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(true);
-  });
-
-  EnsureIfaceBound();
-  ASSERT_TRUE(iface_client_.is_valid());
-  auto iface_client_end = iface_client_.TakeClientEnd();
-  fidl::WireClient async_iface(std::move(iface_client_end),
-                               fdf::Dispatcher::GetCurrent()->async_dispatcher());
-
-  // 2. Disconnect USB: SetConfigured(false) asynchronously while CancelAll is held.
-  std::atomic<bool> unconfigured_done = false;
-  async_iface->SetConfigured(false, fuchsia_hardware_usb_descriptor::wire::UsbSpeed::kFull)
-      .ThenExactlyOnce([&](auto& result) {
-        EXPECT_TRUE(result.ok());
-        EXPECT_TRUE(result->is_ok());
-        unconfigured_done = true;
-      });
-  WaitForState(State::kStoppingForReconnect);
-  EXPECT_FALSE(unconfigured_done.load());
-
-  // 3. While still in kStoppingForReconnect, host reconnects: SetConfigured(true).
-  std::atomic<bool> reconfigured_done = false;
-  async_iface->SetConfigured(true, fuchsia_hardware_usb_descriptor::wire::UsbSpeed::kFull)
-      .ThenExactlyOnce([&](auto& result) {
-        EXPECT_TRUE(result.ok());
-        EXPECT_TRUE(result->is_ok());
-        reconfigured_done = true;
-      });
-  driver_test_.runtime().RunUntil([&]() { return reconfigured_done.load(); });
-
-  // 4. Release CancelAll so the stopping process completes.
-  driver_test_.RunInEnvironmentTypeContext([](UsbAdbEnvironment& env) {
-    env.fake_dev_->fake_endpoint(kBulkOutEp).ReleaseCancelAll();
-    env.fake_dev_->fake_endpoint(kBulkInEp).ReleaseCancelAll();
-    env.fake_dev_->fake_endpoint(kBulkOutEp).set_hold_cancel(false);
-    env.fake_dev_->fake_endpoint(kBulkInEp).set_hold_cancel(false);
-    env.CancelAllUsbRequests();
-  });
-
-  // 5. The driver should complete its stop and immediately transition to State::kOnline.
-  WaitForState(State::kOnline);
-  driver_test_.runtime().RunUntil([&]() { return unconfigured_done.load(); });
-  async_iface = {};
-
-  ASSERT_NO_FATAL_FAILURE(SafeStopDriver());
-}
-
 // Verifies that SetConfigured(false) from usb-peripheral (e.g. on physical unplug or host reset)
 // holds its FIDL completer until CancelAll() finishes, does NOT call function_->Deconfigure()
 // or StartUsb(), and keeps both usb_function_binding_ and adb_binding_ alive across reconnect.
