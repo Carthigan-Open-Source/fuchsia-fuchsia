@@ -595,6 +595,25 @@ TEST_fx-build-with-bazel-label-after-fuchsia-platform() {
     BT_EXPECT grep -q -e "--incremental" "${BT_TEMP_DIR}/bazel_test_packages.calls"
 }
 
+TEST_fx-build-export-test-package() {
+    setup_build_test
+    export FX_BUILD_DRY_RUN=1
+    BT_EXPECT "${fx}" build --fuchsia_platform @//src/foo \
+        --export-test-package=bazel_test_packages/manifests/foo.json ">" stdout.txt
+    # BT_EXPECT splits its arguments on spaces, so check each word separately.
+    BT_EXPECT grep -q -e "--extra-manifest" "${BT_TEMP_DIR}/bazel_test_packages.calls"
+    BT_EXPECT grep -q -e "bazel_test_packages/manifests/foo.json" \
+        "${BT_TEMP_DIR}/bazel_test_packages.calls"
+}
+
+TEST_fx-build-export-test-package-requires-fuchsia-platform() {
+    setup_build_test
+    export FX_BUILD_DRY_RUN=1
+    BT_EXPECT_FAIL "${fx}" build --host @//src/foo \
+        --export-test-package=bazel_test_packages/manifests/foo.json "2>" stderr.txt
+    BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: --export-test-package requires --fuchsia_platform."
+}
+
 TEST_fx-build-with-bazel-label-before-fuchsia-platform() {
     setup_build_test
     export FX_BUILD_DRY_RUN=1

@@ -172,6 +172,7 @@ if (is_host) {
     library_deps = [
       ":bazel_test_packages",
       ":build_utils",
+      "//build/python/modules/bazel_labels",
     ]
   }
 
@@ -360,6 +361,7 @@ group("tests") {
     ":trim_visibility_test($host_toolchain)",
     ":update_bazel_vendor_dir_test($host_toolchain)",
     ":workspace_utils_test($host_toolchain)",
+    "//build/python/modules/bazel_labels:bazel_labels_test($host_toolchain)",
   ]
 }
 

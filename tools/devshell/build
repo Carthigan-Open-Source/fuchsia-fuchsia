@@ -140,6 +140,13 @@
 ##   --fidl                   Alias for --toolchain=fidl
 ##                            (incompatible with Bazel build mode)
 ##
+##   --export-test-package=PATH
+##                            With --fuchsia_platform, also export the Bazel
+##                            test package manifest PATH (relative to the build
+##                            directory) after building, even if it's not in
+##                            bazel_test_packages.list. `fx test` uses this for
+##                            tests that aren't in tests.json.
+##
 ##   -- [ARGS...]             Pass all following arguments directly to Ninja or
 ##                            Bazel.
 ##
@@ -348,6 +355,7 @@ function _array_to_json_list {
 
 function main {
   local gn_targets=() extra_switches=() bazel_targets=() fx_gen_switches=()
+  local export_test_packages=()
   local log_file is_logging fint_params_path
   local no_checks
   local verbose
@@ -515,6 +523,11 @@ function main {
       --fuchsia_platform)
         assert_build_mode "bazel"
         extra_switches+=("--config=fuchsia_platform")
+        ;;
+
+      --export-test-package=*)
+        assert_build_mode "bazel"
+        export_test_packages+=(--extra-manifest "${1#--*=}")
         ;;
 
       --config=*)
@@ -719,6 +732,11 @@ function main {
       fi
     done
 
+    if [[ "${#export_test_packages[@]}" -gt 0 && -z "${has_bazel_fuchsia_platform_flag}" ]]; then
+      fx-error "--export-test-package requires --fuchsia_platform."
+      exit 1
+    fi
+
     local gn_targets_dir
     if [[ -n "${has_bazel_host_flag}" || -n "${has_bazel_fuchsia_platform_flag}" ]]; then
       # Expose the gn_targets inputs declared on //build/bazel/{target,host}_tests
@@ -883,7 +901,8 @@ function main {
         "${FUCHSIA_DIR}/scripts/fuchsia-vendored-python" -S \
           "${FUCHSIA_DIR}/build/bazel/scripts/bazel_test_packages.py" \
           --ninja-build-dir "${FUCHSIA_BUILD_DIR}" \
-          --incremental
+          --incremental \
+          "${export_test_packages[@]}"
         status=$?
       fi
 

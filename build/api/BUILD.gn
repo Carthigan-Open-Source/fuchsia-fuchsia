@@ -70,7 +70,12 @@ if (is_host) {
       # Ninja is accessed implicitly by the test now.
       "//prebuilt/third_party/ninja/${host_os}-${host_cpu}/ninja",
     ]
-    deps = [ ":client_lib" ]
+    deps = [
+      ":client_lib",
+
+      # Imported lazily by the bazel_tests_json command.
+      "//build/bazel/scripts:bazel_tests_utils",
+    ]
   }
 
   group("host_tests") {
