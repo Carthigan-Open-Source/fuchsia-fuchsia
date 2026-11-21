@@ -227,7 +227,6 @@ _internal_source_sets_list = [
   # TODO(https://fxbug.dev/444519345): Promote these to "partner".
   "//sdk/lib/driver/mmio/testing/cpp",
   "//src/devices/registers/testing/mock-registers:mock-registers",
-  "//src/devices/testing/fake-mmio-reg:fake-mmio-reg",
   "//src/devices/testing/mock-mmio-reg:mock-mmio-reg",
 
   # TODO(https://fxbug.dev/331991540): Remove once the Firmware SDK no longer

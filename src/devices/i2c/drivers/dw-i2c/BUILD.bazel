@@ -93,6 +93,7 @@ fuchsia_cc_test(
         "@fuchsia_sdk//fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
         "@fuchsia_sdk//pkg/async_patterns_testing_cpp",
         "@fuchsia_sdk//pkg/driver_fake_clock_cpp",
+        "@fuchsia_sdk//pkg/driver_fake_mmio_reg_cpp",
         "@fuchsia_sdk//pkg/driver_fake_platform_device_cpp",
         "@fuchsia_sdk//pkg/driver_fake_powerdomain_cpp",
         "@fuchsia_sdk//pkg/driver_testing_cpp",
@@ -100,7 +101,6 @@ fuchsia_cc_test(
         "@fuchsia_sdk//pkg/fit-promise",
         "@fuchsia_sdk//pkg/inspect",
         "@fuchsia_sdk//pkg/zx",
-        "@internal_sdk//pkg/fake-mmio-reg",
     ],
 )
 

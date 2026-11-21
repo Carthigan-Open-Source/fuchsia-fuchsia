@@ -6,14 +6,6 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The GN counterpart of this library is a hand-written internal-category
-# `sdk_source_set()` in BUILD.gn, because it is still published to the internal
-# IDK (`@internal_sdk//pkg/fake-mmio-reg`) for existing consumers and
-# `idk_cc_source_library()` only supports the "partner" category.
-# TODO(https://fxbug.dev/333907192): Migrate remaining `@internal_sdk`
-# consumers to `//src/devices/testing/fake-mmio-reg` and sync `BUILD.gn` via
-# `bazel2gn`.
-# LINT.IfChange(fake-mmio-reg)
 fx_cc_library(
     name = "fake-mmio-reg",
     hdrs = ["include/fake-mmio-reg/fake-mmio-reg.h"],
@@ -29,5 +21,3 @@ fx_cc_library(
         "//zircon/system/ulib/mmio-ptr",
     ],
 )
-
-# LINT.ThenChange(//src/devices/testing/fake-mmio-reg/BUILD.gn:fake-mmio-reg)

@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.reset/cpp/wire_test_base.h>
 #include <lib/driver/fake-clock/cpp/fake-clock.h>
+#include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/fake-powerdomain/cpp/fake-powerdomain.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -27,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#include <fake-mmio-reg/fake-mmio-reg.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/predicates/status.h"
@@ -467,7 +467,7 @@ class FakeDwI2cController {
   bool retrigger_on_stop_det_clear_ = false;
   uint32_t irq_trigger_count_ = 0;
   uint32_t spurious_retrigger_count_ = 0;
-  ddk_fake::FakeMmioRegRegion mmio_;
+  fake_mmio::FakeMmioRegRegion mmio_;
 };
 
 class FakePinStates : public fidl::WireServer<fuchsia_hardware_pin::PinStates> {

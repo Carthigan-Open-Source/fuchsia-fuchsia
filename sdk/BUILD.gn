@@ -960,7 +960,6 @@ if (current_toolchain == default_toolchain) {
       # Remove the `fbl` dependency from `mock-mmio-reg`.
       "//sdk/lib/driver/mmio/testing/cpp:cpp_sdk",
       "//src/devices/registers/testing/mock-registers:mock-registers_sdk",
-      "//src/devices/testing/fake-mmio-reg:fake-mmio-reg_sdk",
       "//src/devices/testing/mock-mmio-reg:mock-mmio-reg_sdk",
     ]
   }

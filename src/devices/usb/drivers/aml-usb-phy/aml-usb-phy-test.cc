@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/zx/clock.h>
@@ -14,7 +15,6 @@
 #include <string>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <fake-mmio-reg/fake-mmio-reg.h>
 #include <gtest/gtest.h>
 #include <soc/aml-common/aml-registers.h>
 
@@ -59,7 +59,7 @@ class FakeMmio {
   uint64_t reg_values_[kRegisterCount] = {0};
 
  private:
-  ddk_fake::FakeMmioRegRegion region_;
+  fake_mmio::FakeMmioRegRegion region_;
 };
 
 class TestAmlUsbPhyDevice : public AmlUsbPhyDevice {
