@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
@@ -11,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":catapult_converter_unittest"],
     visibility = ["//src/testing:__pkg__"],
 )
@@ -35,6 +33,7 @@ cc_binary_host_tool(
     srcs = ["main.cc"],
     visibility = [
         "//src/performance/lib/perf_publish:__pkg__",
+        "//src/performance/lib/perf_publish/tests:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [
