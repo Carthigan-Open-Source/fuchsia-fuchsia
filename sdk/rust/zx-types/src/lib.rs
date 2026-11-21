@@ -943,6 +943,9 @@ multiconst!(u32, [
     ZX_EXCEPTION_CHANNEL_TYPE_PROCESS = 3;
     ZX_EXCEPTION_CHANNEL_TYPE_JOB = 4;
     ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER = 5;
+
+    /// The maximum number of debugger exception channels that can be bound to a job.
+    ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT = 32;
 ]);
 
 /// A byte used only to control memory alignment. All padding bytes are considered equal
