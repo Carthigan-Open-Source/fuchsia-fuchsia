@@ -24,6 +24,7 @@ rustc_library(
         "//src/graphics:__subpackages__",
         "//src/lib/ui/carnelian:__pkg__",
         "//src/memory:__subpackages__",
+        "//src/starnix:__subpackages__",
         "//src/sys:__subpackages__",
         "//src/testing/system-validation:__pkg__",
         "//src/ui:__subpackages__",

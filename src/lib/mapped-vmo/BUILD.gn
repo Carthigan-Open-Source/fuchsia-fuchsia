@@ -54,6 +54,7 @@ rustc_library("mapped-vmo") {
     "//src/graphics/*",
     "//src/lib/ui/carnelian:*",
     "//src/memory/*",
+    "//src/starnix/*",
     "//src/sys/*",
     "//src/testing/system-validation:*",
     "//src/ui/*",
