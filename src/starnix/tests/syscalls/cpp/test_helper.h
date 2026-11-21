@@ -568,7 +568,10 @@ class ScopedMount {
   bool is_mounted_ = false;
 };
 
-std::optional<size_t> parse_field_in_kb(std::string_view value);
+// Reads `status_path` (e.g., `/proc/self/status`) and returns the value in KiB for `field_name`
+// (without trailing `:`).
+std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
+                                         std::string_view field_name);
 
 fit::result<int> SetCasefold(const std::string &path, bool enable = true);
 

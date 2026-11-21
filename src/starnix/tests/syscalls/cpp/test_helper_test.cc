@@ -545,6 +545,24 @@ TEST(TestHelperTest, GetTaskState) {
   EXPECT_EQ(test_helper::GetTaskState("invalid stat"), std::nullopt);
 }
 
+TEST(TestHelperTest, GetStatusFieldInKb) {
+  test_helper::ScopedTempFD status_file;
+  ASSERT_TRUE(status_file.is_valid());
+  ASSERT_TRUE(files::WriteFile(status_file.name(),
+                               "Name:\ttest\nVmSize:\t  1234 kB\nVmLck:\t0 kB\nBad:\tnot_kb\n"));
+
+  EXPECT_EQ(test_helper::GetStatusFieldInKb(status_file.name(), "VmSize"), 1234u);
+  EXPECT_EQ(test_helper::GetStatusFieldInKb(status_file.name(), "VmLck"), 0u);
+  EXPECT_EQ(test_helper::GetStatusFieldInKb(status_file.name(), "Bad"), std::nullopt);
+  EXPECT_EQ(test_helper::GetStatusFieldInKb(status_file.name(), "Missing"), std::nullopt);
+  EXPECT_EQ(test_helper::GetStatusFieldInKb("/proc/nonexistent_test_helper_status", "VmSize"),
+            std::nullopt);
+
+  auto self_vmsize = test_helper::GetStatusFieldInKb("/proc/self/status", "VmSize");
+  ASSERT_TRUE(self_vmsize.has_value());
+  EXPECT_GT(*self_vmsize, 0u);
+}
+
 TEST(TestHelperTest, ScopedSysctlCreateRestoresAndReturnsErrno) {
   test_helper::ScopedSysctl empty;
   EXPECT_FALSE(empty.is_valid());

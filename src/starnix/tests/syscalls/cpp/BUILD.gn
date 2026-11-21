@@ -463,15 +463,13 @@ source_set("test_utils") {
   ]
   public_deps = [
     "//sdk/lib/fit",
+    "//src/lib/files",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
     "//third_party/rapidjson",
     "//zircon/system/ulib/fbl",
   ]
-  deps = [
-    "//src/lib/files",
-    "//src/lib/fxl",
-  ]
+  deps = [ "//src/lib/fxl" ]
   configs += [ "//build/config:rtti" ]
 }
 

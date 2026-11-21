@@ -688,7 +688,6 @@ std::optional<MemoryMapping> parse_mapping_entry(std::string_view line) {
       .pathname = pathname,
   };
 }
-}  // namespace
 
 std::optional<size_t> parse_field_in_kb(std::string_view value) {
   const std::string_view suffix = " kB";
@@ -702,6 +701,28 @@ std::optional<size_t> parse_field_in_kb(std::string_view value) {
     return std::nullopt;
   }
   return result;
+}
+}  // namespace
+
+std::optional<size_t> GetStatusFieldInKb(const std::string &status_path,
+                                         std::string_view field_name) {
+  std::string status;
+  if (!files::ReadFileToString(status_path, &status)) {
+    return std::nullopt;
+  }
+
+  for (const auto &line :
+       fxl::SplitString(status, "\n", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty)) {
+    std::vector<std::string_view> fields =
+        fxl::SplitString(line, ":", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
+    if (!fields.empty() && fields[0] == field_name) {
+      if (fields.size() != 2) {
+        return std::nullopt;
+      }
+      return parse_field_in_kb(fields[1]);
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<MemoryMapping> find_memory_mapping(fit::function<bool(const MemoryMapping &)> match,

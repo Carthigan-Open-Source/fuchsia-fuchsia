@@ -10,14 +10,11 @@
 
 #include <algorithm>
 #include <optional>
-#include <string_view>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 
-#include "src/lib/files/file.h"
-#include "src/lib/fxl/strings/split_string.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/proc_test_base.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -36,18 +33,9 @@ constexpr bool kMlockAlwaysOnFault = false;
 
 class MlockProcTest : public ProcTestBase {
  protected:
-  // Returns the /proc/self/smaps entry of the mapping that contains `addr`.
-  std::optional<test_helper::MemoryMappingExt> GetSmapsEntry(const volatile void* addr) {
-    std::string smaps;
-    if (!files::ReadFileToString(proc_path() + "/self/smaps", &smaps)) {
-      return std::nullopt;
-    }
-    return test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps);
-  }
-
   // Returns the RSS in bytes of the mapping that contains `addr`, from /proc/self/smaps.
-  std::optional<size_t> GetRss(const volatile void* addr) {
-    auto mapping = GetSmapsEntry(addr);
+  std::optional<size_t> GetRss(const volatile void* addr) const {
+    auto mapping = FindMemoryMappingExt(addr);
     if (!mapping) {
       return std::nullopt;
     }
@@ -71,26 +59,7 @@ class MlockProcTest : public ProcTestBase {
     return mapping;
   }
 
-  std::optional<size_t> GetVmLckInKb() {
-    std::string status;
-    if (!files::ReadFileToString(proc_path() + "/self/status", &status)) {
-      return std::nullopt;
-    }
-
-    const std::string_view prefix = "VmLck";
-    for (const auto& line :
-         fxl::SplitString(status, "\n", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty)) {
-      std::vector<std::string_view> fields =
-          fxl::SplitString(line, ":", fxl::kTrimWhitespace, fxl::kSplitWantNonEmpty);
-      if (fields[0] == prefix) {
-        if (fields.size() != 2) {
-          return std::nullopt;
-        }
-        return test_helper::parse_field_in_kb(fields[1]);
-      }
-    }
-    return std::nullopt;
-  }
+  std::optional<size_t> GetVmLckInKb() const { return GetStatusFieldInKb("VmLck"); }
 };
 
 TEST_F(MlockProcTest, UnalignedAddress) {
@@ -102,10 +71,7 @@ TEST_F(MlockProcTest, UnalignedAddress) {
   auto mapped_page = reinterpret_cast<uint8_t*>(mapping->mapping());
   ASSERT_EQ(mlock(reinterpret_cast<void*>(mapped_page + 10), page_size - 10), 0) << strerror(errno);
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
-
-  auto smap = test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapped_page), smaps);
+  auto smap = FindMemoryMappingExt(mapping->mapping());
   ASSERT_NE(smap, std::nullopt);
   ASSERT_TRUE(smap->ContainsFlag("lo")) << *smap;
 }
@@ -118,11 +84,7 @@ TEST_F(MlockProcTest, UnlignedLength) {
 
   ASSERT_EQ(mlock(mapping->mapping(), page_size - 10), 0) << strerror(errno);
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
-
-  auto smap =
-      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapping->mapping()), smaps);
+  auto smap = FindMemoryMappingExt(mapping->mapping());
   ASSERT_NE(smap, std::nullopt);
   ASSERT_TRUE(smap->ContainsFlag("lo")) << *smap;
 }
@@ -138,11 +100,7 @@ TEST_F(MlockProcTest, RoundingIsCorrect) {
   auto midpoint = reinterpret_cast<uint8_t*>(mapping->mapping()) + page_size;
   ASSERT_EQ(mlock(midpoint - 1, 2), 0) << strerror(errno);
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
-
-  auto smap =
-      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapping->mapping()), smaps);
+  auto smap = FindMemoryMappingExt(mapping->mapping());
   ASSERT_NE(smap, std::nullopt);
   ASSERT_EQ(smap->start, reinterpret_cast<uintptr_t>(mapping->mapping()));
   ASSERT_EQ(smap->end, reinterpret_cast<uintptr_t>(mapping->mapping()) + (2 * page_size));
@@ -160,14 +118,14 @@ TEST_F(MlockProcTest, ZeroLengthAligned) {
   // addresses.
   EXPECT_THAT(mlock(start, 0), SyscallSucceeds());
   EXPECT_THAT(syscall(SYS_mlock2, start, 0, MLOCK_ONFAULT), SyscallSucceeds());
-  auto smap = GetSmapsEntry(start);
+  auto smap = FindMemoryMappingExt(start);
   ASSERT_TRUE(smap.has_value());
   EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
   EXPECT_EQ(GetRss(start), 0u);
 
   void* guard_page = mapping->mapping();
   EXPECT_THAT(mlock(guard_page, 0), SyscallSucceeds());
-  auto guard_smap = GetSmapsEntry(guard_page);
+  auto guard_smap = FindMemoryMappingExt(guard_page);
   ASSERT_TRUE(guard_smap.has_value());
   EXPECT_FALSE(guard_smap->ContainsFlag("lo")) << *guard_smap;
 
@@ -185,17 +143,17 @@ TEST_F(MlockProcTest, ZeroLengthUnaligned) {
   // range, so mlock() locks that page. munlock(..., 0) on the page-aligned start is a no-op,
   // whereas munlock(..., 0) on the unaligned address unlocks the page.
   ASSERT_THAT(mlock(start + 10, 0), SyscallSucceeds());
-  auto smap = GetSmapsEntry(start);
+  auto smap = FindMemoryMappingExt(start);
   ASSERT_TRUE(smap.has_value());
   EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
 
   ASSERT_THAT(munlock(start, 0), SyscallSucceeds());
-  smap = GetSmapsEntry(start);
+  smap = FindMemoryMappingExt(start);
   ASSERT_TRUE(smap.has_value());
   EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
 
   ASSERT_THAT(munlock(start + 10, 0), SyscallSucceeds());
-  smap = GetSmapsEntry(start);
+  smap = FindMemoryMappingExt(start);
   ASSERT_TRUE(smap.has_value());
   EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
 
@@ -245,7 +203,7 @@ TEST_F(MlockProcTest, ZeroLengthRlimitMemlockZeroWithCapIpcLock) {
     EXPECT_THAT(mlock(start, 0), SyscallSucceeds());
     EXPECT_THAT(syscall(SYS_mlock2, start, 0, MLOCK_ONFAULT), SyscallSucceeds());
     EXPECT_THAT(mlock(nullptr, 0), SyscallSucceeds());
-    auto smap = GetSmapsEntry(start);
+    auto smap = FindMemoryMappingExt(start);
     ASSERT_TRUE(smap.has_value());
     EXPECT_FALSE(smap->ContainsFlag("lo")) << *smap;
   });
@@ -306,22 +264,19 @@ TEST_F(MlockProcTest, SplitMapping) {
   // Lock the middle page of the mapping.
   ASSERT_EQ(mlock(second_page, page_size), 0) << strerror(errno);
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
-
-  auto first_mapping = test_helper::find_memory_mapping_ext(first_addr, smaps);
+  auto first_mapping = FindMemoryMappingExt(first_addr);
   ASSERT_NE(first_mapping, std::nullopt);
   ASSERT_EQ(first_mapping->start, first_addr) << *first_mapping;
   ASSERT_EQ(first_mapping->end, second_addr) << *first_mapping;
   ASSERT_FALSE(first_mapping->ContainsFlag("lo")) << *first_mapping;
 
-  auto second_mapping = test_helper::find_memory_mapping_ext(second_addr, smaps);
+  auto second_mapping = FindMemoryMappingExt(second_addr);
   ASSERT_NE(second_mapping, std::nullopt);
   ASSERT_EQ(second_mapping->start, second_addr) << *second_mapping;
   ASSERT_EQ(second_mapping->end, third_addr) << *second_mapping;
   ASSERT_TRUE(second_mapping->ContainsFlag("lo")) << *second_mapping;
 
-  auto third_mapping = test_helper::find_memory_mapping_ext(third_addr, smaps);
+  auto third_mapping = FindMemoryMappingExt(third_addr);
   ASSERT_NE(third_mapping, std::nullopt);
   ASSERT_EQ(third_mapping->start, third_addr) << *third_mapping;
   ASSERT_EQ(third_mapping->end, third_addr + page_size) << *third_mapping;
@@ -381,11 +336,11 @@ TEST_F(MlockProcTest, SmapsLockedIsPssOfLockedMappings) {
   ASSERT_THAT(mlock(locked, map_size), SyscallSucceeds());
 
   // Each entry is read at once, as the PSS changes as other processes map or unmap the memory.
-  auto smap = GetSmapsEntry(locked);
+  auto smap = FindMemoryMappingExt(locked);
   ASSERT_NE(smap, std::nullopt);
   EXPECT_GT(smap->locked, 0u) << *smap;
   EXPECT_EQ(smap->locked, smap->pss) << *smap;
-  smap = GetSmapsEntry(unlocked);
+  smap = FindMemoryMappingExt(unlocked);
   ASSERT_NE(smap, std::nullopt);
   EXPECT_EQ(smap->locked, 0u) << *smap;
 
@@ -423,7 +378,7 @@ TEST_F(MlockProcTest, SmapsLockedIsPssOfLockedMappings) {
   ASSERT_EQ(read(ready_pipe.ReadSide().get(), &c, 1), 1);
 
   ASSERT_THAT(mlock(shared->mapping(), map_size), SyscallSucceeds());
-  smap = GetSmapsEntry(shared->mapping());
+  smap = FindMemoryMappingExt(shared->mapping());
   ASSERT_NE(smap, std::nullopt);
   EXPECT_LT(smap->pss, smap->rss) << *smap;
   EXPECT_GT(smap->locked, 0u) << *smap;
@@ -561,7 +516,7 @@ TEST_F(MlockProcTest, MlockStopsPopulatingAtProtNoneMapping) {
 
   // The whole range is locked, but only the pages before the PROT_NONE mapping are populated.
   for (uint8_t* page : {start, prot_none_page, last_page}) {
-    auto smap = GetSmapsEntry(page);
+    auto smap = FindMemoryMappingExt(page);
     ASSERT_NE(smap, std::nullopt);
     EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
   }
@@ -598,7 +553,7 @@ TEST_P(MlockProtTest, MlockApplied) {
   // cases.
   EXPECT_THAT(mlock(mapping->mapping(), size),
               SyscallSucceedsOrFailsWithErrno(prot != PROT_NONE, ENOMEM));
-  auto smap = GetSmapsEntry(base);
+  auto smap = FindMemoryMappingExt(base);
   ASSERT_NE(smap, std::nullopt);
   EXPECT_TRUE(smap->ContainsFlag("lo")) << *smap;
 
