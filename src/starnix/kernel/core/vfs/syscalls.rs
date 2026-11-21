@@ -1333,14 +1333,6 @@ fn read_xattr_name(current_task: &CurrentTask, name_addr: UserCString) -> Result
     if name.is_empty() {
         return error!(ERANGE);
     }
-    let dot_index = memchr::memchr(b'.', &name).ok_or_else(|| errno!(ENOTSUP))?;
-    if name[dot_index + 1..].is_empty() {
-        return error!(EINVAL);
-    }
-    match &name[..dot_index] {
-        b"user" | b"security" | b"trusted" | b"system" => {}
-        _ => return error!(ENOTSUP),
-    }
     Ok(name)
 }
 

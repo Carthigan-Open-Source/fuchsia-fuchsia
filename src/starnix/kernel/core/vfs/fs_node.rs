@@ -2424,9 +2424,31 @@ impl FsNode {
                 }
             }
         } else {
-            panic!("Unknown extended attribute prefix: {}", name);
+            // Unknown prefixes still undergo discretionary access checks before
+            // `validate_xattr_name` rejects the unknown namespace with ENOTSUP.
+            self.check_access(
+                current_task,
+                mount,
+                access,
+                CheckAccessReason::InternalPermissionChecks,
+                security::Auditable::Name(name),
+            )?;
         }
         Ok(())
+    }
+
+    fn validate_xattr_name(name: &FsStr) -> Result<(), Errno> {
+        for prefix in [
+            XATTR_USER_PREFIX.to_bytes(),
+            XATTR_TRUSTED_PREFIX.to_bytes(),
+            XATTR_SYSTEM_PREFIX.to_bytes(),
+            XATTR_SECURITY_PREFIX.to_bytes(),
+        ] {
+            if let Some(suffix) = name.strip_prefix(prefix) {
+                return if suffix.is_empty() { error!(EINVAL) } else { Ok(()) };
+            }
+        }
+        error!(ENOTSUP)
     }
 
     pub fn get_xattr(
@@ -2441,6 +2463,8 @@ impl FsNode {
 
         // LSM access checks must be performed after discretionary checks.
         security::check_fs_node_getxattr_access(current_task, self, name)?;
+
+        Self::validate_xattr_name(name)?;
 
         if name.starts_with(XATTR_SECURITY_PREFIX.to_bytes()) {
             // If the attribute is in the security.* domain then allow the LSM to handle the
@@ -2466,6 +2490,8 @@ impl FsNode {
         // LSM access checks must be performed after discretionary checks.
         security::check_fs_node_setxattr_access(current_task, self, name, value, op)?;
 
+        Self::validate_xattr_name(name)?;
+
         if name.starts_with(XATTR_SECURITY_PREFIX.to_bytes()) {
             // If the attribute is in the security.* domain then allow the LSM to handle the
             // request, or to delegate to `FsNodeOps::set_xattr()`.
@@ -2487,6 +2513,9 @@ impl FsNode {
 
         // LSM access checks must be performed after discretionary checks.
         security::check_fs_node_removexattr_access(current_task, self, name)?;
+
+        Self::validate_xattr_name(name)?;
+
         self.ops().remove_xattr(self, current_task, name)
     }
 

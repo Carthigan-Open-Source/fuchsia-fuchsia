@@ -1200,7 +1200,6 @@
 
                 // xattr_test
                 "XattrTest.SecurityCapacityXattr",
-                "XattrTest.UnknownPrefixRequiresReadPermission",
 
                 // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "XattrTest.TrustedNamespaceWithCapSysAdminInNewUserns",
