@@ -5,6 +5,7 @@
 """Mobly test for ADB transport."""
 
 import pathlib
+import re
 
 import fuchsia_base_test
 from honeydew.device_classes import android_device
@@ -64,6 +65,29 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
         output = self.adb.run(["devices", "-l"], include_serial=False)
         serial = self.dut.ffx.serial_number
         asserts.assert_regex(output, rf"{serial}\s+device\b")
+
+    async def test_restart_server(self) -> None:
+        """Test case for ADB.restart_server()."""
+        log_dir = pathlib.Path(self.log_path) / "adb"
+        logs_before = set(log_dir.glob("adb_server_*_log.txt"))
+
+        self.adb.restart_server()
+
+        # Each isolated server run writes its own adb_server_N_log.txt, so a
+        # new log file shows that a new server process was started.
+        logs_after = set(log_dir.glob("adb_server_*_log.txt"))
+        asserts.assert_true(
+            logs_after - logs_before,
+            f"Expected a new adb_server log in {log_dir} after restart_server()",
+        )
+        output = self.adb.run(["devices", "-l"], include_serial=False)
+        # On TCP targets, `adb devices` lists `<host>:<port>`, not the
+        # hardware serial.
+        serial = self.adb.serial_number
+        # The serial can be a bracketed IPv6 `[host]:port`, so escape it.
+        asserts.assert_regex(output, rf"{re.escape(serial)}\s+device\b")
+        output = self.adb.run(["shell", 'echo "hello"'])
+        asserts.assert_in("hello", output)
 
     async def test_adb_shell(self) -> None:
         """Test case for ADB.run(["shell", ...])."""

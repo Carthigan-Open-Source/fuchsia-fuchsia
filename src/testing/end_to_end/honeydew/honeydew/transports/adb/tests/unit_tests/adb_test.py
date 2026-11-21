@@ -254,6 +254,77 @@ class AdbTests(unittest.TestCase):
         self.adb_obj._adb_server = mock_server
         self.assertEqual(self.adb_obj.server_host_port, ("127.0.0.1", 54321))
 
+    def test_restart_server(self) -> None:
+        """Test restart_server restarts only the host server and reconnects.
+
+        The USB affordance is notified around the restart, since a restart
+        mid-transfer makes usb-adb-function reset the USB stack.
+        """
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        self.adb_obj._adb_server = mock_server
+        manager = mock.Mock()
+        manager.attach_mock(mock_server, "server")
+        manager.attach_mock(self.mock_usb, "usb")
+        with (
+            mock.patch.object(
+                self.adb_obj, "_restart_adbd", autospec=True
+            ) as mock_restart_adbd,
+            mock.patch.object(
+                self.adb_obj, "check_connection"
+            ) as mock_check_connection,
+            mock.patch.object(
+                self.adb_obj, "_cache_adbd_pid", autospec=True
+            ) as mock_cache_adbd_pid,
+        ):
+            manager.attach_mock(mock_check_connection, "check_connection")
+            manager.attach_mock(mock_cache_adbd_pid, "cache_adbd_pid")
+            self.adb_obj.restart_server()
+        self.assertEqual(
+            manager.mock_calls,
+            [
+                mock.call.usb.before_disconnect(),
+                mock.call.server.reset_restart_count(),
+                mock.call.server.restart(),
+                mock.call.check_connection(
+                    timeout=adb._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
+                    attempts=1,
+                ),
+                mock.call.cache_adbd_pid(),
+                mock.call.usb.after_connect(),
+            ],
+        )
+        mock_restart_adbd.assert_not_called()
+
+    def test_restart_server_without_usb(self) -> None:
+        """Test restart_server still restarts and reconnects when usb is None."""
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        self.adb_obj._adb_server = mock_server
+        self.adb_obj._usb = None
+        with (
+            mock.patch.object(
+                self.adb_obj, "check_connection"
+            ) as mock_check_connection,
+            mock.patch.object(self.adb_obj, "_cache_adbd_pid", autospec=True),
+        ):
+            self.adb_obj.restart_server()
+        mock_server.restart.assert_called_once_with()
+        mock_check_connection.assert_called_once_with(
+            timeout=adb._DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS, attempts=1
+        )
+        self.mock_usb.before_disconnect.assert_not_called()
+        self.mock_usb.after_connect.assert_not_called()
+
+    def test_restart_server_without_isolated_server(self) -> None:
+        """Test restart_server is a no-op without an isolated ADB server."""
+        self.assertIsNone(self.adb_obj._adb_server)
+        with mock.patch.object(
+            self.adb_obj, "check_connection"
+        ) as mock_check_connection:
+            self.adb_obj.restart_server()
+        mock_check_connection.assert_not_called()
+        self.mock_usb.before_disconnect.assert_not_called()
+        self.mock_usb.after_connect.assert_not_called()
+
     @mock.patch.object(resources, "files", autospec=True)
     def test_get_adb_binary_with_env_override(
         self, mock_files: mock.Mock

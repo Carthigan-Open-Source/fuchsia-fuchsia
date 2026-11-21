@@ -621,7 +621,20 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                     power_hub,
                     disconnect_duration,
                 )
-                await asyncio.to_thread(self._restart_host_adb_server)
+                # An in-place reset keeps the USB device number, so a running
+                # host ADB server keeps a stale handle and loses the device.
+                # Restart only the host server; adbd on the DUT is unaffected.
+                # Called on the main thread, not via asyncio.to_thread(),
+                # since it runs the health check, which sets a SIGALRM.
+                if isinstance(self.dut, android_device.AndroidDevice):
+                    try:
+                        adb = self.dut.adb
+                    except (errors.NotSupportedError, errors.NotEnabledError):
+                        # No Honeydew ADB transport, so no host server to
+                        # restart.
+                        pass
+                    else:
+                        adb.restart_server()
             else:
                 power_hub.power_off()
                 _LOGGER.info("Waiting for the device to go offline...")
@@ -704,22 +717,6 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             "Successfully ended the Usb Disconnect test iteration# %s",
             iteration,
         )
-
-    def _restart_host_adb_server(self) -> None:
-        """Restarts the isolated host ADB server of the DUT, if any.
-
-        An in-place USB reset keeps the device number, so a running host ADB
-        server keeps its stale USB handle and loses the device for good.
-        Restarting the host server is enough; adbd on the DUT is unaffected.
-        """
-        # TODO(b/562031693): Use a public Honeydew API once one exists.
-        adb_server = getattr(
-            getattr(self.dut, "adb", None), "_adb_server", None
-        )
-        if adb_server is None:
-            return
-        _LOGGER.info("Restarting the host ADB server after the USB reset...")
-        adb_server.restart()
 
     def _verify_mdns_advertisement(self, phase: str) -> None:
         """Asserts that the device is discoverable over mDNS.

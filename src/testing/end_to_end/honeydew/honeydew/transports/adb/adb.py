@@ -516,6 +516,65 @@ class Adb(transport.Transport):
         """
         return self._attempts
 
+    def restart_server(self) -> None:
+        """Restarts the isolated host ADB server, if one is running.
+
+        Use this when the host ADB server holds a stale USB handle to the
+        device, e.g. after an in-place USB port reset (`USBDEVFS_RESET`) that
+        keeps the device number. Unlike the internal recovery path, this does
+        not restart adbd on the device. The restart is intentional, so it does
+        not count toward the server's crash restart limit.
+
+        After the restart, re-establishes the ADB connection and re-caches the
+        remote adbd PID, as `__init__()` does.
+
+        While ADB is idle, the restart doesn't reset the device's USB stack.
+        But if bulk data is in flight, usb-adb-function resets it to flush the
+        partial packets, so the USB affordance is notified before and after,
+        as `root()` and `unroot()` do.
+
+        Does nothing if no isolated ADB server is configured.
+
+        Must be called from the main thread: `after_connect()` runs the device
+        health check, which uses SIGALRM.
+
+        Raises:
+            AdbServerError: If the restarted server fails to become ready.
+            AdbUnauthorizedError: If the device is unauthorized for ADB
+                connections after the restart.
+            AdbConnectionError: If ADB fails to reconnect to the device after
+                the restart.
+            UsbError: If re-establishing the device connection fails after
+                the restart.
+        """
+        _LOGGER.info("Restarting isolated ADB server for %s", self._device_name)
+        if self._adb_server is None:
+            _LOGGER.info(
+                "No isolated ADB server was started for %s during "
+                "initialization (run_isolated_server=False), so there is "
+                "nothing to restart.",
+                self._device_name,
+            )
+            return
+        if self._usb is not None:
+            self._usb.before_disconnect()
+        self._adb_server.reset_restart_count()
+        self._adb_server.restart()
+        # Same as `__init__()`: for TCP targets, `check_connection()` also
+        # reconnects over TCP before running `wait-for-device`. A single
+        # attempt, since a retry in `run()` would call `_recover_adb_server()`,
+        # which restarts adbd on the device.
+        self.check_connection(
+            timeout=_DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS, attempts=1
+        )
+        # Re-cache the remote adbd PID so FFX can still kill a wedged adbd
+        # out-of-band if ADB later becomes unresponsive.
+        self._cache_adbd_pid()
+        # Re-open the other host transports in case the USB stack was reset.
+        # Only done on success so a failure here never masks a restart error.
+        if self._usb is not None:
+            self._usb.after_connect()
+
     def on_device_boot(self) -> None:
         """Takes actions after the Fuchsia device reboots.
 
