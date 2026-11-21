@@ -27,8 +27,8 @@ use cm_rust::{
     GenericRef, SourceName, SourcePath, UseDeclCommon,
 };
 use cm_types::{BorrowedName, IterablePath, Name, RelativePath};
-use fidl_fuchsia_component_decl as fdecl;
-use fidl_fuchsia_component_runtime as fruntime;
+use fidl_fuchsia_component_decl_common as fdecl;
+use fidl_fuchsia_component_runtime_common as fruntime;
 use fuchsia_sync::Mutex;
 use log::warn;
 use moniker::{ChildName, Moniker};
