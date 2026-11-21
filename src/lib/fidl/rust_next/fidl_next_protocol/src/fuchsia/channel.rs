@@ -35,8 +35,12 @@ impl Shared {
     }
 }
 
+/// Default initial capacity in chunks (256 bytes) for channel buffers.
+const DEFAULT_CHUNK_CAPACITY: usize = 256 / CHUNK_SIZE;
+/// Default initial capacity in handles for channel buffers.
+const DEFAULT_HANDLE_CAPACITY: usize = 8;
+
 /// A channel buffer that contains handles and chunks.
-#[derive(Default)]
 pub struct Buffer {
     /// The chunks of the buffer.
     pub chunks: Vec<Chunk>,
@@ -44,10 +48,19 @@ pub struct Buffer {
     pub handles: Vec<NullableHandle>,
 }
 
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Buffer {
-    /// New buffer.
+    /// New buffer with the default initial capacity.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            chunks: Vec::with_capacity(DEFAULT_CHUNK_CAPACITY),
+            handles: Vec::with_capacity(DEFAULT_HANDLE_CAPACITY),
+        }
     }
 }
 
@@ -267,8 +280,8 @@ impl Transport for Channel {
                 ZX_ERR_PEER_CLOSED => return Poll::Ready(Err(None)),
                 ZX_ERR_BUFFER_TOO_SMALL => {
                     let min_chunks = (actual_bytes as usize).div_ceil(CHUNK_SIZE);
-                    buffer.chunks.reserve(min_chunks - buffer.chunks.capacity());
-                    buffer.handles.reserve(actual_handles as usize - buffer.handles.capacity());
+                    buffer.chunks.reserve(min_chunks);
+                    buffer.handles.reserve(actual_handles as usize);
                 }
                 ZX_ERR_SHOULD_WAIT => {
                     if matches!(shared.channel.need_readable(cx)?, Poll::Pending) {
@@ -317,11 +330,16 @@ impl NonBlockingTransport for Channel {
 
 #[cfg(test)]
 mod tests {
-    use fidl_next_codec::{AsDecoder as _, DecoderExt as _, EncoderExt as _};
+    use core::pin::pin;
+
+    use fidl_next_codec::{AsDecoder as _, CHUNK_SIZE, DecoderExt as _, EncoderExt as _};
     use fuchsia_async as fasync;
+    use futures::future::poll_fn;
     use zx::{Channel, EventPair, Instant, NullableHandle, Rights, Signals, Status, WaitResult};
 
-    use crate::fuchsia::channel::Buffer;
+    use crate::fuchsia::channel::{
+        Buffer, DEFAULT_CHUNK_CAPACITY, DEFAULT_HANDLE_CAPACITY, Exclusive, Shared,
+    };
     use crate::testing::*;
     use crate::{
         ClientDispatcher, Flexibility, NonBlockingTransport as _, ProtocolError, Transport as _,
@@ -582,5 +600,71 @@ mod tests {
             peer_eventpair.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
             WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
         );
+    }
+
+    async fn recv_once(
+        shared: &Shared,
+        exclusive: &mut Exclusive,
+    ) -> Result<Buffer, Option<Status>> {
+        let mut future_state = pin!(Channel::begin_recv(shared, exclusive));
+        poll_fn(|cx| Channel::poll_recv(future_state.as_mut(), cx, shared, exclusive)).await
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn recv_across_default_capacity_boundaries() {
+        let buffer = Buffer::new();
+        assert!(buffer.chunks.capacity() >= DEFAULT_CHUNK_CAPACITY);
+        assert!(buffer.handles.capacity() >= DEFAULT_HANDLE_CAPACITY);
+
+        let default_bytes = DEFAULT_CHUNK_CAPACITY * CHUNK_SIZE;
+        let (send_end, recv_end) = Channel::create();
+        let (shared, mut exclusive) = recv_end.split();
+
+        let cases = [
+            // Fits within default capacity.
+            (0, 0),
+            (16, 0),
+            (default_bytes, DEFAULT_HANDLE_CAPACITY),
+            // Exceeds byte capacity only (handles <= DEFAULT_HANDLE_CAPACITY).
+            (default_bytes + CHUNK_SIZE, 0),
+            (default_bytes + CHUNK_SIZE, 2),
+            // Exceeds handle capacity only (bytes <= default_bytes).
+            (0, DEFAULT_HANDLE_CAPACITY + 1),
+            (16, DEFAULT_HANDLE_CAPACITY + 4),
+            // Exceeds both capacities.
+            (default_bytes * 4, DEFAULT_HANDLE_CAPACITY * 2),
+        ];
+
+        for (byte_count, handle_count) in cases {
+            let expected_bytes: Vec<u8> = (0..byte_count).map(|i| (i % 251) as u8).collect();
+            let mut send_handles = Vec::with_capacity(handle_count);
+            let mut peer_handles = Vec::with_capacity(handle_count);
+            for _ in 0..handle_count {
+                let (send_eventpair, peer_eventpair) = EventPair::create();
+                send_handles.push(send_eventpair.into_handle());
+                peer_handles.push(peer_eventpair);
+            }
+            send_end.write(&expected_bytes, &mut send_handles).expect("write should succeed");
+
+            let received = recv_once(&shared, &mut exclusive).await.expect("recv should succeed");
+            let received_bytes: Vec<u8> =
+                received.chunks.iter().flat_map(|chunk| chunk.to_le_bytes()).collect();
+            assert_eq!(received_bytes, expected_bytes);
+            assert_eq!(received.handles.len(), handle_count);
+
+            for peer in &peer_handles {
+                assert_eq!(
+                    peer.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+                    WaitResult::TimedOut(Signals::NONE),
+                );
+            }
+            drop(received);
+            for peer in &peer_handles {
+                assert_eq!(
+                    peer.wait_one(Signals::EVENTPAIR_PEER_CLOSED, Instant::INFINITE_PAST),
+                    WaitResult::Ok(Signals::EVENTPAIR_PEER_CLOSED),
+                );
+            }
+        }
     }
 }
