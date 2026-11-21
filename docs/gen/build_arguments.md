@@ -27,7 +27,7 @@ main repository.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:111
+From //BUILD.gn:110
 
 ### additional_default_targets
 
@@ -36,7 +36,7 @@ the //:default target
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:127
+From //BUILD.gn:126
 
 ### additional_tefmocheck_labels
 
@@ -45,7 +45,7 @@ Defaults to empty.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:131
+From //BUILD.gn:130
 
 ### all_cpu_kernel_boot_tests
 
@@ -142,7 +142,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:115
+From //BUILD.gn:114
 
 ### assembly_partitions_configs
 
@@ -151,7 +151,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:123
+From //BUILD.gn:122
 
 ### assembly_product_configs
 
@@ -160,7 +160,7 @@ The result will be built and uploaded to CIPD by infra.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:119
+From //BUILD.gn:118
 
 ### avb_atx_metadata
 
@@ -573,7 +573,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:139
+From //BUILD.gn:138
 
 **Current value for `target_cpu = "riscv64"`:** `[]`
 
@@ -581,7 +581,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:139
+From //BUILD.gn:138
 
 **Current value for `target_cpu = "x64"`:** `[]`
 
@@ -589,7 +589,7 @@ From //out/not-default/args.gn:13
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:139
+From //BUILD.gn:138
 
 ### build_should_trace_actions
 
@@ -2015,7 +2015,7 @@ test_durations_file.
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:102
+From //BUILD.gn:101
 
 ### delivery_blob_type
 
@@ -2046,7 +2046,7 @@ These are always a dependency of the main product assembly.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:84
+From //BUILD.gn:83
 
 ### dir_docker
 
@@ -3449,7 +3449,7 @@ As these cannot be part of the legacy AIB for a product, there is no
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:48
+From //BUILD.gn:47
 
 ### dont_profile_source_files
 
@@ -3476,7 +3476,7 @@ hardware or emulated).
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:73
+From //BUILD.gn:72
 
 ### emboss_build_dir_to_root
 
@@ -3518,7 +3518,7 @@ From //build/bazel/remote_services.gni:16
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:152
+From //BUILD.gn:151
 
 ### enable_driver_lab
 
@@ -4040,7 +4040,7 @@ packages instead of explicitly adding the labels of the
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:62
+From //BUILD.gn:61
 
 ### extra_bazel_build_action_labels
 
@@ -4392,7 +4392,7 @@ Fully hermetic tests (both by packaging and at runtime)
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:69
+From //BUILD.gn:68
 
 ### honeydew_adb_keys_dir
 
@@ -4424,7 +4424,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:91
+From //BUILD.gn:90
 
 **Current value for `target_cpu = "riscv64"`:** `[]`
 
@@ -4432,7 +4432,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:91
+From //BUILD.gn:90
 
 **Current value for `target_cpu = "x64"`:** `[]`
 
@@ -4440,7 +4440,7 @@ From //out/not-default/args.gn:14
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:91
+From //BUILD.gn:90
 
 ### host_os
 
@@ -4455,7 +4455,7 @@ These will be added to the build using the host toolchain.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:79
+From //BUILD.gn:78
 
 ### host_tools_base_path_override
 
@@ -6207,7 +6207,7 @@ bundle.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:143
+From //BUILD.gn:142
 
 ### profile_source_files
 
@@ -7067,7 +7067,7 @@ public config (which may -include a file or add defines directly).
 
 **Current value (from the default):** `"//third_party/pigweed/src/pw_build:empty"`
 
-From //third_party/pigweed/src/pw_log/BUILD.gn:28
+From //third_party/pigweed/src/pw_log/BUILD.gn:29
 
 ### pw_log_GLOG_ADAPTER_CONFIG
 
@@ -7076,7 +7076,7 @@ glog adapter portion of this module.
 
 **Current value (from the default):** `"//third_party/pigweed/src/pw_build:empty"`
 
-From //third_party/pigweed/src/pw_log/BUILD.gn:32
+From //third_party/pigweed/src/pw_log/BUILD.gn:33
 
 ### pw_module_tests
 
@@ -8531,7 +8531,7 @@ extension mechanism for IDK bits outside of the main repository.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:106
+From //BUILD.gn:105
 
 ### sdk_cross_compile_host_tools
 
@@ -8925,7 +8925,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:36
+From //BUILD.gn:35
 
 **Current value for `target_cpu = "riscv64"`:** `["//bundles/docs_roller"]`
 
@@ -8933,7 +8933,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:36
+From //BUILD.gn:35
 
 **Current value for `target_cpu = "x64"`:** `["//bundles/docs_roller"]`
 
@@ -8941,7 +8941,7 @@ From //out/not-default/args.gn:15
 
 **Overridden from the default:** `[]`
 
-From //BUILD.gn:36
+From //BUILD.gn:35
 
 ### target_os
 
@@ -9015,13 +9015,13 @@ afterwards.
 
 **Current value (from the default):** `""`
 
-From //BUILD.gn:97
+From //BUILD.gn:96
 
 ### test_package_labels
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:151
+From //BUILD.gn:150
 
 ### thinlto_cache_dir
 
@@ -9122,7 +9122,7 @@ the build.
 
 **Current value (from the default):** `[]`
 
-From //BUILD.gn:33
+From //BUILD.gn:32
 
 ### update_goldens
 
