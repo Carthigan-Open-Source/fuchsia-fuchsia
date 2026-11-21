@@ -20,9 +20,49 @@ if (is_host) {
     sources = [ "client.py" ]
   }
 
+  python_library("worker") {
+    sources = [ "worker.py" ]
+    library_deps = [ ":client" ]
+  }
+
+  python_library("stats") {
+    sources = [ "stats.py" ]
+  }
+
+  python_library("forker") {
+    sources = [ "forker.py" ]
+    library_deps = [
+      ":client",
+      ":stats",
+      ":worker",
+    ]
+  }
+
+  python_library("server") {
+    sources = [ "server.py" ]
+    library_deps = [
+      ":forker",
+      ":stats",
+      ":worker",
+    ]
+  }
+
   python_build_time_tests("client_test") {
     tests = [ "client_test.py" ]
     deps = [ ":client" ]
+  }
+
+  python_build_time_tests("server_test") {
+    tests = [ "server_test.py" ]
+    inputs = [
+      "test_data/fake_wrapper.py",
+      "test_data/remote_action.py",
+    ]
+    deps = [
+      ":client",
+      ":server",
+      ":worker",
+    ]
   }
 }
 
@@ -30,6 +70,7 @@ group("tests") {
   testonly = true
   deps = [
     ":client_test($host_toolchain)",
+    ":server_test($host_toolchain)",
     ":setting_test($host_toolchain)",
   ]
 }

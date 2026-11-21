@@ -207,6 +207,7 @@ if (is_host) {
       "scripts/count_build_targets.py",
       "scripts/count_critical_actions.py",
       "scripts/generate_target_metadata.py",
+      "scripts/python_forkserver/example/toy_action.py",
       "sdk/compute_atom_api.py",
       "sdk/filter_host_tools_from_sdk_api.py",
       "sdk/generate_prebuild_idk/generate_prebuild_idk_validation.py",
