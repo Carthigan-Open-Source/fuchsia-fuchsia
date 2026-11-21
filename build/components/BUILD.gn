@@ -10,8 +10,8 @@ rustc_binary("test_component_host_helper") {
   edition = "2024"
   name = "test_component_host_helper"
   deps = [
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-    "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+    "//sdk/fidl/fuchsia.data:fuchsia.data_rust_common",
     "//src/lib/fidl/rust/fidl",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:clap",
