@@ -468,7 +468,10 @@ source_set("test_utils") {
     "//third_party/rapidjson",
     "//zircon/system/ulib/fbl",
   ]
-  deps = [ "//src/lib/fxl" ]
+  deps = [
+    "//src/lib/files",
+    "//src/lib/fxl",
+  ]
   configs += [ "//build/config:rtti" ]
 }
 

@@ -26,7 +26,6 @@
 #include <vector>
 
 #include <fbl/unique_fd.h>
-#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 #include <linux/prctl.h>
@@ -59,12 +58,7 @@ constexpr uid_t kUser2Uid = 65531;
 constexpr gid_t kUser2Gid = 65532;
 
 void SwitchToUser1(bool keep_caps = false) {
-  ASSERT_THAT(setresgid(kUser1Gid, kUser1Gid, kUser1Gid), SyscallSucceeds());
-  ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
-  if (keep_caps) {
-    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
-  }
-  ASSERT_THAT(setresuid(kUser1Uid, kUser1Uid, kUser1Uid), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid, keep_caps));
 }
 
 // Runs a program with a single argument in a child process, wiring stdout to a
@@ -151,11 +145,7 @@ class CapsExecTest : public ::testing::Test {
     ASSERT_EQ(getxattr(print_helper_.c_str(), "security.capability", nullptr, 0), -1);
     ASSERT_EQ(errno, ENODATA);
 
-    FILE *fp = fopen("/proc/sys/kernel/cap_last_cap", "r");
-    ASSERT_NE(fp, nullptr);
-    int n = fscanf(fp, "%d\n", &cap_last_cap_);
-    ASSERT_EQ(n, 1);
-    fclose(fp);
+    cap_last_cap_ = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::GetLastCap());
   }
 
   std::filesystem::path path() const { return temp_dir_.path(); }
@@ -728,8 +718,7 @@ TEST(CapsTest, PermittedCapabilitiesCannotBeRegained) {
   for (const auto &cap : caps) {
     helper.RunInForkedProcess([cap]() {
       SetUpCapabilities(cap);
-      EXPECT_NONFATAL_FAILURE(test_helper::SetCapabilityPermitted(cap.cap_num),
-                              "Operation not permitted");
+      EXPECT_THAT(test_helper::TrySetCapabilityPermitted(cap.cap_num), SyscallResultIsErrno(EPERM));
     });
     EXPECT_TRUE(helper.WaitForChildren());
   }
@@ -753,8 +742,8 @@ TEST(CapsTest, PermittedCapabilitiesCannotBeDroppedIfTheyAreEffective) {
   for (const auto &cap : caps) {
     helper.RunInForkedProcess([cap]() {
       SetUpCapabilities(cap);
-      EXPECT_NONFATAL_FAILURE(test_helper::UnsetCapabilityPermitted(cap.cap_num),
-                              "Operation not permitted");
+      EXPECT_THAT(test_helper::TryUnsetCapabilityPermitted(cap.cap_num),
+                  SyscallResultIsErrno(EPERM));
     });
     EXPECT_TRUE(helper.WaitForChildren());
   }
@@ -778,8 +767,8 @@ TEST(CapsTest, CannotSetEffectiveCapsIfNotPermitted) {
   for (const auto &test_case : test_cases) {
     helper.RunInForkedProcess([test_case]() {
       SetUpCapabilities(test_case);
-      EXPECT_NONFATAL_FAILURE(test_helper::SetCapabilityEffective(CAP_AUDIT_READ),
-                              "Operation not permitted");
+      EXPECT_THAT(test_helper::TrySetCapabilityEffective(CAP_AUDIT_READ),
+                  SyscallResultIsErrno(EPERM));
       EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_AUDIT_READ));
     });
     EXPECT_TRUE(helper.WaitForChildren());
@@ -787,37 +776,48 @@ TEST(CapsTest, CannotSetEffectiveCapsIfNotPermitted) {
 }
 
 TEST(CapsTest, AmbientCapabilitiesRequirePermittedAndInheritable) {
-  // Tests that ambient capabilities will be unset if inheritable or permitted
-  // are unset.
+  // Tests that ambient capabilities are cleared if inheritable or permitted are unset, and cannot
+  // be raised while either is unset.
   if (!test_helper::HasSysAdmin()) {
     GTEST_SKIP() << "Not running with sysadmin capabilities. skipping.";
   }
 
-  struct test_case_t {
-    capability_t caps;
-    const char *failure;
+  constexpr capability_t kTestCases[] = {
+      {CAP_AUDIT_READ, 0, 0, 0, 0, 0}, {CAP_AUDIT_READ, 0, 0, 0, 1, 0},
+      {CAP_AUDIT_READ, 0, 0, 1, 0, 0}, {CAP_AUDIT_READ, 0, 0, 1, 1, 0},
+      {CAP_AUDIT_READ, 0, 1, 0, 0, 0}, {CAP_AUDIT_READ, 0, 1, 0, 1, 0},
+      {CAP_AUDIT_READ, 1, 1, 0, 0, 0}, {CAP_AUDIT_READ, 1, 1, 0, 1, 0},
   };
 
-  std::vector<test_case_t> test_cases;
-
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 0, 0, 0, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 0, 0, 1, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 0, 1, 0, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 0, 1, 1, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 1, 0, 0, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 0, 1, 0, 1, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 1, 1, 0, 0, 1}, "HasCapabilityAmbient"});
-  test_cases.push_back({{CAP_AUDIT_READ, 1, 1, 0, 1, 1}, "HasCapabilityAmbient"});
-
   test_helper::ForkHelper helper;
+  for (const auto &caps : kTestCases) {
+    SCOPED_TRACE(fxl::StringPrintf("(Eff Per Inh Bnd) (%d %d %d %d)", caps.effective,
+                                   caps.permitted, caps.inheritable, caps.bounding));
+    helper.RunInForkedProcess([caps]() {
+      test_helper::SetCapabilityEffective(CAP_SETPCAP);
+      test_helper::SetCapabilityEffective(caps.cap_num);
+      test_helper::SetCapabilityPermitted(caps.cap_num);
+      test_helper::SetCapabilityInheritable(caps.cap_num);
+      test_helper::SetCapabilityAmbient(caps.cap_num);
+      ASSERT_TRUE(test_helper::HasCapabilityAmbient(caps.cap_num));
 
-  for (const auto &test_case : test_cases) {
-    SCOPED_TRACE(fxl::StringPrintf("(Eff Per Inh Bnd Amb) (%d %d %d %d %d)",
-                                   test_case.caps.effective, test_case.caps.permitted,
-                                   test_case.caps.inheritable, test_case.caps.bounding,
-                                   test_case.caps.ambient));
-    helper.RunInForkedProcess([test_case]() {
-      EXPECT_NONFATAL_FAILURE(SetUpCapabilities(test_case.caps), test_case.failure);
+      if (caps.effective == 0) {
+        test_helper::UnsetCapabilityEffective(caps.cap_num);
+      }
+      if (caps.permitted == 0) {
+        test_helper::UnsetCapabilityPermitted(caps.cap_num);
+      }
+      if (caps.inheritable == 0) {
+        test_helper::UnsetCapabilityInheritable(caps.cap_num);
+      }
+      if (caps.bounding == 0) {
+        test_helper::UnsetCapabilityBounding(caps.cap_num);
+      }
+
+      // Dropping permitted or inheritable automatically clears the ambient capability.
+      EXPECT_FALSE(test_helper::HasCapabilityAmbient(caps.cap_num));
+      // Attempting to raise the ambient capability without both permitted and inheritable fails.
+      EXPECT_THAT(test_helper::TrySetCapabilityAmbient(caps.cap_num), SyscallResultIsErrno(EPERM));
     });
     EXPECT_TRUE(helper.WaitForChildren());
   }
@@ -1176,11 +1176,7 @@ TEST(CapsTest, CapsetMasksReservedBits) {
                                 (static_cast<uint64_t>(caps[1].inheritable) << 32);
 
     // 2. Determine the last valid capability supported by the running kernel.
-    int cap_last_cap = 0;
-    FILE *fp = fopen("/proc/sys/kernel/cap_last_cap", "r");
-    ASSERT_NE(fp, nullptr);
-    ASSERT_EQ(fscanf(fp, "%d\n", &cap_last_cap), 1);
-    fclose(fp);
+    int cap_last_cap = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::GetLastCap());
 
     // 3. Construct masks for valid vs reserved bits.
     uint64_t valid_mask = (1ULL << (cap_last_cap + 1)) - 1;

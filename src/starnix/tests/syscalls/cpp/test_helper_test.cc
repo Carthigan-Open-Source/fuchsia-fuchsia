@@ -6,9 +6,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <lib/fit/defer.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -23,6 +25,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
 #include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
@@ -463,11 +466,76 @@ TEST(TestHelperTest, ScopedMMapDefaultAndSelfMove) {
   EXPECT_TRUE(mapped.is_valid());
 }
 
+TEST(CapabilitiesHelperTest, GetLastCap) {
+  EXPECT_THAT(test_helper::GetLastCap(), SyscallResultIsOk(::testing::Gt(0)));
+}
+
 TEST(CapabilitiesHelperTest, RejectsInvalidCapabilityIndex) {
+  EXPECT_THAT(test_helper::TrySetCapabilityEffective(-1), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::TrySetCapabilityEffective(64), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::TrySetCapabilityPermitted(64), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::TryUnsetCapabilityPermitted(-1), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::TrySetCapabilityAmbient(-1), SyscallResultIsErrno(EINVAL));
+
   EXPECT_NONFATAL_FAILURE(EXPECT_FALSE(test_helper::HasCapabilityEffective(-1)),
                           "Invalid capability");
   EXPECT_NONFATAL_FAILURE(EXPECT_FALSE(test_helper::HasCapabilityEffective(64)),
                           "Invalid capability");
+}
+
+TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
+  if (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID)) {
+    GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID";
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    const gid_t groups[] = {1000};
+    ASSERT_THAT(setgroups(1, groups), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/false));
+
+    uid_t ruid = 0, euid = 0, suid = 0;
+    gid_t rgid = 0, egid = 0, sgid = 0;
+    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
+    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
+    EXPECT_EQ(ruid, 65534u);
+    EXPECT_EQ(euid, 65534u);
+    EXPECT_EQ(suid, 65534u);
+    EXPECT_EQ(rgid, 65534u);
+    EXPECT_EQ(egid, 65534u);
+    EXPECT_EQ(sgid, 65534u);
+    EXPECT_EQ(getgroups(0, nullptr), 0);
+    EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 0);
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+    EXPECT_FALSE(test_helper::SwitchToUnprivilegedUser(0, 0));
+  });
+
+  fork_helper.RunInForkedProcess([] {
+    const gid_t groups[] = {1000};
+    ASSERT_THAT(setgroups(1, groups), SyscallSucceeds());
+    test_helper::UnsetCapabilityEffective(CAP_SETGID);
+    EXPECT_FALSE(test_helper::SwitchToUnprivilegedUser(getuid(), getgid()));
+  });
+
+  fork_helper.RunInForkedProcess([] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/true));
+
+    uid_t ruid = 0, euid = 0, suid = 0;
+    gid_t rgid = 0, egid = 0, sgid = 0;
+    ASSERT_THAT(getresuid(&ruid, &euid, &suid), SyscallSucceeds());
+    ASSERT_THAT(getresgid(&rgid, &egid, &sgid), SyscallSucceeds());
+    EXPECT_EQ(ruid, 65534u);
+    EXPECT_EQ(euid, 65534u);
+    EXPECT_EQ(suid, 65534u);
+    EXPECT_EQ(rgid, 65534u);
+    EXPECT_EQ(egid, 65534u);
+    EXPECT_EQ(sgid, 65534u);
+    EXPECT_EQ(getgroups(0, nullptr), 0);
+    EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 1);
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
 TEST(TestHelperTest, GetTaskState) {

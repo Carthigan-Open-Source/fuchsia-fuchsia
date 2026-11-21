@@ -1234,9 +1234,7 @@ TEST(PrctlTest, PDeathSigClearedOnCredentialChange) {
   helper.RunInForkedProcess([] {
     ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
 
-    SAFE_SYSCALL(setgroups(0, nullptr));
-    SAFE_SYSCALL(setresgid(kUser1Gid, kUser1Gid, kUser1Gid));
-    SAFE_SYSCALL(setresuid(kUser1Uid, kUser1Uid, kUser1Uid));
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid));
 
     int pdeathsig = -1;
     ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &pdeathsig), SyscallSucceeds());
@@ -1280,9 +1278,7 @@ TEST(PrctlTest, PDeathSigExec) {
     test_helper::ForkHelper helper;
     helper.RunInForkedProcess([&] {
       SAFE_SYSCALL(dup2(out_fd.get(), STDOUT_FILENO));
-      SAFE_SYSCALL(setgroups(0, nullptr));
-      SAFE_SYSCALL(setresgid(kUser1Gid, kUser1Gid, kUser1Gid));
-      SAFE_SYSCALL(setresuid(kUser1Uid, kUser1Uid, kUser1Uid));
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid));
       SAFE_SYSCALL(prctl(PR_SET_PDEATHSIG, SIGUSR1));
 
       char *const argv[] = {

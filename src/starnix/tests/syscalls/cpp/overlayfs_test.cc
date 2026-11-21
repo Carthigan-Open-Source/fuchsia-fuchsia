@@ -845,9 +845,7 @@ class OverlayFsAccessTest : public OverlayFsTest {
   }
 
   static void DropToUser(uid_t uid, gid_t gid) {
-    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
-    ASSERT_THAT(setresgid(gid, gid, gid), SyscallSucceeds());
-    ASSERT_THAT(setresuid(uid, uid, uid), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(uid, gid));
   }
 
   static void DropToOtherUser() { DropToUser(kOtherUid, kOtherGid); }
@@ -900,10 +898,7 @@ TEST_F(OverlayFsAccessTest, MounterAndOtherAccessChecks) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    SAFE_SYSCALL(setgid(kOtherGid));
-    SAFE_SYSCALL(setuid(kOtherUid));
-
-    ASSERT_NE(getuid(), 0u);
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
 
     // Other UID can read if it has access in the overlay, even if it could not read directly from
     // `lower_`.
@@ -947,10 +942,7 @@ TEST_F(OverlayFsAccessTest, LockedDownLowerAndWorkdirPermissions) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    SAFE_SYSCALL(setgid(kOtherGid));
-    SAFE_SYSCALL(setuid(kOtherUid));
-
-    ASSERT_NE(getuid(), 0u);
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
 
     // Other UID can read if it has access in the overlay, even if it could not read directly from
     // `lower_`.

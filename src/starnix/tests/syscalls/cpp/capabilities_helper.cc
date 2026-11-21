@@ -4,18 +4,25 @@
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 
 #include <endian.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <charconv>
 #include <filesystem>
+#include <string>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 #include <linux/prctl.h>
 
+#include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace test_helper {
@@ -50,16 +57,28 @@ bool HasCapabilityInSet(int cap, __u32 __user_cap_data_struct::*set) {
   return (caps[CAP_TO_INDEX(cap)].*set & CAP_TO_MASK(cap)) != 0;
 }
 
-void ModifyCapabilityInSet(int cap, __u32 __user_cap_data_struct::*set, bool enable) {
-  ASSERT_TRUE(IsValidCap(cap)) << "Invalid capability: " << cap;
+fit::result<int> ResultFromSyscall(int res) {
+  if (res < 0) {
+    return fit::error(errno);
+  }
+  return fit::ok();
+}
+
+fit::result<int> TryModifyCapabilityInSet(int cap, __u32 __user_cap_data_struct::*set,
+                                          bool enable) {
+  if (!IsValidCap(cap)) {
+    return fit::error(EINVAL);
+  }
   __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
-  SAFE_SYSCALL(CapGet(caps));
+  if (CapGet(caps) < 0) {
+    return fit::error(errno);
+  }
   if (enable) {
     caps[CAP_TO_INDEX(cap)].*set |= CAP_TO_MASK(cap);
   } else {
     caps[CAP_TO_INDEX(cap)].*set &= ~CAP_TO_MASK(cap);
   }
-  SAFE_SYSCALL(CapSet(caps));
+  return ResultFromSyscall(CapSet(caps));
 }
 
 }  // namespace
@@ -97,47 +116,72 @@ bool HasCapabilityAmbient(int cap) {
 
 bool HasCapabilityBounding(int cap) { return SAFE_SYSCALL(prctl(PR_CAPBSET_READ, cap)) == 1; }
 
+fit::result<int> TryUnsetCapabilityPermitted(int cap) {
+  return TryModifyCapabilityInSet(cap, &__user_cap_data_struct::permitted, /*enable=*/false);
+}
+
+fit::result<int> TrySetCapabilityEffective(int cap) {
+  return TryModifyCapabilityInSet(cap, &__user_cap_data_struct::effective, /*enable=*/true);
+}
+
+fit::result<int> TrySetCapabilityPermitted(int cap) {
+  return TryModifyCapabilityInSet(cap, &__user_cap_data_struct::permitted, /*enable=*/true);
+}
+
+fit::result<int> TrySetCapabilityAmbient(int cap) {
+  return ResultFromSyscall(prctl(PR_CAP_AMBIENT, static_cast<unsigned long>(PR_CAP_AMBIENT_RAISE),
+                                 static_cast<unsigned long>(cap), 0UL, 0UL));
+}
+
 // Removes a capability from the thread's effective set.
 void UnsetCapabilityEffective(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::effective, /*enable=*/false);
+  ASSERT_THAT(TryModifyCapabilityInSet(cap, &__user_cap_data_struct::effective, /*enable=*/false),
+              SyscallResultIsOk());
 }
 
 // Removes a capability from the thread's permitted set.
 void UnsetCapabilityPermitted(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::permitted, /*enable=*/false);
+  ASSERT_THAT(TryUnsetCapabilityPermitted(cap), SyscallResultIsOk());
 }
 
 // Removes a capability from the thread's inheritable set.
 void UnsetCapabilityInheritable(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::inheritable, /*enable=*/false);
+  ASSERT_THAT(TryModifyCapabilityInSet(cap, &__user_cap_data_struct::inheritable, /*enable=*/false),
+              SyscallResultIsOk());
 }
 
 // Removes a capability from the thread's ambient set.
 void UnsetCapabilityAmbient(int cap) {
-  SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0));
+  ASSERT_THAT(prctl(PR_CAP_AMBIENT, static_cast<unsigned long>(PR_CAP_AMBIENT_LOWER),
+                    static_cast<unsigned long>(cap), 0UL, 0UL),
+              SyscallSucceeds());
 }
 
 // Removes a capability from the thread's bounding set.
-void UnsetCapabilityBounding(int cap) { SAFE_SYSCALL(prctl(PR_CAPBSET_DROP, cap)); }
+void UnsetCapabilityBounding(int cap) {
+  ASSERT_THAT(prctl(PR_CAPBSET_DROP, static_cast<unsigned long>(cap), 0UL, 0UL, 0UL),
+              SyscallSucceeds());
+}
 
 // Sets a capability in the thread's effective set.
 void SetCapabilityEffective(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::effective, /*enable=*/true);
+  ASSERT_THAT(TrySetCapabilityEffective(cap), SyscallResultIsOk());
 }
 
 // Sets a capability in the thread's permitted set.
 void SetCapabilityPermitted(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::permitted, /*enable=*/true);
+  ASSERT_THAT(TrySetCapabilityPermitted(cap), SyscallResultIsOk());
 }
 
 // Sets a capability in the thread's inheritable set.
 void SetCapabilityInheritable(int cap) {
-  ModifyCapabilityInSet(cap, &__user_cap_data_struct::inheritable, /*enable=*/true);
+  ASSERT_THAT(TryModifyCapabilityInSet(cap, &__user_cap_data_struct::inheritable, /*enable=*/true),
+              SyscallResultIsOk());
 }
 
 // Sets a capability in the thread's ambient set.
 void SetCapabilityAmbient(int cap) {
-  SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0L, 0L));
+  ASSERT_THAT(TrySetCapabilityAmbient(cap), SyscallResultIsOk());
 }
 
 void DropAllAmbientCapabilities() {
@@ -158,6 +202,63 @@ int SetFileCapabilitiesV2(const std::filesystem::path &path, uint64_t permitted,
   cap_data.data[1].permitted = htole32(static_cast<uint32_t>(permitted >> 32u));
   cap_data.data[1].inheritable = htole32(static_cast<uint32_t>(inheritable >> 32u));
   return setxattr(path.c_str(), "security.capability", &cap_data, sizeof(cap_data), 0);
+}
+
+fit::result<int, int> GetLastCap() {
+  fbl::unique_fd fd(HANDLE_EINTR(open("/proc/sys/kernel/cap_last_cap", O_RDONLY)));
+  if (!fd.is_valid()) {
+    return fit::error(errno);
+  }
+  std::string content;
+  if (!files::ReadFileDescriptorToString(fd.get(), &content)) {
+    return fit::error(errno);
+  }
+  int cap_last_cap = -1;
+  const char *begin = content.data();
+  const char *end = begin + content.size();
+  auto [ptr, ec] = std::from_chars(begin, end, cap_last_cap);
+  if (ec != std::errc() || ptr == begin || (ptr != end && *ptr != '\n') || cap_last_cap < 0) {
+    return fit::error(EINVAL);
+  }
+  return fit::ok(cap_last_cap);
+}
+
+::testing::AssertionResult SwitchToUnprivilegedUser(uid_t uid, gid_t gid, bool keep_caps) {
+  int ngroups = getgroups(0, nullptr);
+  if (ngroups < 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "getgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (ngroups > 0 && setgroups(0, nullptr) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "setgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (setresgid(gid, gid, gid) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure() << "setresgid(" << gid << ", " << gid << ", " << gid
+                                         << ") failed: " << strerror(err) << " (" << err << ")";
+  }
+  int current_keep_caps = prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL);
+  if (current_keep_caps < 0) {
+    int err = errno;
+    return ::testing::AssertionFailure()
+           << "prctl(PR_GET_KEEPCAPS) failed: " << strerror(err) << " (" << err << ")";
+  }
+  unsigned long expected_keep_caps = keep_caps ? 1UL : 0UL;
+  if (static_cast<unsigned long>(current_keep_caps) != expected_keep_caps &&
+      prctl(PR_SET_KEEPCAPS, expected_keep_caps, 0UL, 0UL, 0UL) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure() << "prctl(PR_SET_KEEPCAPS, " << expected_keep_caps
+                                         << ") failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (setresuid(uid, uid, uid) != 0) {
+    int err = errno;
+    return ::testing::AssertionFailure() << "setresuid(" << uid << ", " << uid << ", " << uid
+                                         << ") failed: " << strerror(err) << " (" << err << ")";
+  }
+  return ::testing::AssertionSuccess();
 }
 
 }  // namespace test_helper
