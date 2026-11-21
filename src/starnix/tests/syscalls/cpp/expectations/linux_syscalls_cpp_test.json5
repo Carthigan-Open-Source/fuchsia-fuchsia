@@ -115,6 +115,14 @@
                 "NetlinkSocket.RecvMsg",
                 "NetlinkSocket.NlctrlFamily",
 
+                // TODO(https://fxbug.dev/584299369): Linux prepares/cleans `workdir/work` before
+                // checking layer overlap (returning ELOOP instead of EINVAL for `lowerdir` inside
+                // `workdir`), falls back to mounting read-only on busy `workdir/work` cleanup, and
+                // leaves `workdir/work` behind on failed setup without CAP_DAC_OVERRIDE.
+                "OverlayFsAccessTest.LowerAndWorkdirOverlapRejected",
+                "OverlayFsAccessTest.PrepareWorkdirRequiresDacOverride",
+                "OverlayFsAccessTest.SubmountInWorkdirRejected",
+
                 // TODO(https://fxbug.dev/437191224)
                 "PerfEventOpenTest.WhenDisabledEventCountShouldBeZero",
                 "PerfEventOpenTest.ValidInputsSucceed",

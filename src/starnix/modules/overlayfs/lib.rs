@@ -56,6 +56,7 @@ type DirEntries = Vec<DirEntryInfo>;
 struct DirentSinkAdapter {
     items: Vec<DirEntryInfo>,
     offset: off_t,
+    entry_count: usize,
 }
 
 impl DirentSink for DirentSinkAdapter {
@@ -70,6 +71,7 @@ impl DirentSink for DirentSinkAdapter {
             self.items.push(DirEntryInfo { name: name.to_owned(), inode_num, entry_type });
         }
         self.offset = offset;
+        self.entry_count += 1;
         Ok(())
     }
 
@@ -191,11 +193,25 @@ impl ActiveEntry {
         Ok(entry.is_whiteout())
     }
 
+    fn require_no_mounts(&self) -> Result<(), Errno> {
+        if self.entry().has_mounts()
+            && self.mount().as_ref().is_some_and(|mount| mount.has_submount(self.entry()))
+        {
+            return error!(EBUSY);
+        }
+        Ok(())
+    }
+
     fn read_dir_entries(&self, current_task: &CurrentTask) -> Result<Vec<DirEntryInfo>, Errno> {
         let mut sink = DirentSinkAdapter::default();
-        self.entry()
-            .open_anonymous(current_task, OpenFlags::DIRECTORY)?
-            .readdir(current_task, &mut sink)?;
+        let file = self.entry().open_anonymous(current_task, OpenFlags::DIRECTORY)?;
+        loop {
+            let prev_count = sink.entry_count;
+            file.readdir(current_task, &mut sink)?;
+            if sink.entry_count == prev_count {
+                break;
+            }
+        }
         Ok(sink.items)
     }
 }
@@ -293,43 +309,70 @@ impl OverlayNode {
             };
             let cred = info.cred();
 
+            let link_path = if info.mode.is_lnk() {
+                let link_target =
+                    self.as_mounter(current_task, || lower.entry.node.readlink(current_task))?;
+                match link_target {
+                    SymlinkTarget::Node(_) => return error!(EIO),
+                    SymlinkTarget::Path(path) => Some(path),
+                }
+            } else {
+                None
+            };
+
             let mut copy_up_creds = Credentials::clone(&self.stack.mounter);
             security::fs_node_copy_up(current_task, &lower.entry.node, fs, &mut copy_up_creds);
-            let res = current_task.override_creds(Arc::new(copy_up_creds), || {
-                if info.mode.is_lnk() {
-                    let link_target = lower.entry.node.readlink(current_task)?;
-                    let link_path = match &link_target {
-                        SymlinkTarget::Node(_) => return error!(EIO),
-                        SymlinkTarget::Path(path) => path,
-                    };
-                    parent_upper.create_entry(current_task, name.as_ref(), |dir, mount, name| {
-                        dir.create_symlink(current_task, mount, name, link_path.as_ref(), cred)
-                    })
-                } else if info.mode.is_reg() && copy_mode == UpperCopyMode::CopyAll {
-                    // Regular files need to be copied from lower FS to upper FS.
-                    self.stack.create_upper_entry(
-                        current_task,
-                        parent_upper,
-                        name.as_ref(),
-                        |dir, name| {
-                            dir.create_entry(current_task, name, |dir_node, mount, name| {
-                                dir_node.create_node(
-                                    current_task,
-                                    mount,
-                                    name,
-                                    info.mode,
-                                    DeviceId::NONE,
-                                    cred,
-                                )
+            let copy_up_creds = Arc::new(copy_up_creds);
+            let res = self.as_mounter(current_task, || {
+                self.stack.create_upper_entry(
+                    current_task,
+                    parent_upper,
+                    name.as_ref(),
+                    |dir, temp_name| {
+                        current_task.override_creds(copy_up_creds.clone(), || {
+                            dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
+                                match &link_path {
+                                    Some(target) => dir_node.create_symlink(
+                                        current_task,
+                                        mount,
+                                        name,
+                                        target.as_ref(),
+                                        cred,
+                                    ),
+                                    None => dir_node.create_node(
+                                        current_task,
+                                        mount,
+                                        name,
+                                        info.mode,
+                                        info.rdev,
+                                        cred,
+                                    ),
+                                }
                             })
-                        },
-                        |entry| copy_file_content(current_task, lower, &entry),
-                    )
-                } else {
-                    parent_upper.create_entry(current_task, name.as_ref(), |dir, mount, name| {
-                        dir.create_node(current_task, mount, name, info.mode, info.rdev, cred)
-                    })
-                }
+                        })
+                    },
+                    |entry| {
+                        if link_path.is_some() {
+                            return Ok(());
+                        }
+                        if info.mode.is_reg() && copy_mode == UpperCopyMode::CopyAll {
+                            copy_file_content(current_task, lower, entry)?;
+                            if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                                entry.entry().node.fetch_and_refresh_info(current_task)?;
+                            }
+                        }
+                        entry.entry().node.update_attributes(
+                            current_task,
+                            /* force = */ false,
+                            |node_info| {
+                                node_info.uid = cred.uid;
+                                node_info.gid = cred.gid;
+                                node_info.mode = info.mode;
+                                Ok(())
+                            },
+                        )
+                    },
+                )
             });
 
             track_stub!(TODO("https://fxbug.dev/322874151"), "overlayfs copy xattrs");
@@ -362,15 +405,17 @@ impl OverlayNode {
     /// supposed to change while this method is executed. Note that OveralayFS doesn't handle
     /// the case when the underlying file systems are changed directly, but that restriction
     /// is not enforced.
-    fn create_entry<F>(
+    fn create_entry<FCreate, FInit>(
         self: &Arc<OverlayNode>,
         node: &FsNode,
         current_task: &CurrentTask,
         name: &FsStr,
-        do_create: F,
+        do_create: FCreate,
+        do_init: FInit,
     ) -> Result<ActiveEntry, Errno>
     where
-        F: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
+        FCreate: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
+        FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
     {
         let upper = self.ensure_upper(current_task, &node.fs())?;
 
@@ -391,13 +436,7 @@ impl OverlayNode {
             Err(e) => return Err(e),
         };
 
-        self.stack.create_upper_entry(
-            current_task,
-            upper,
-            name,
-            |entry, fs| do_create(entry, fs),
-            |_entry| Ok(()),
-        )
+        self.stack.create_upper_entry(current_task, upper, name, do_create, do_init)
     }
 
     /// An overlay directory may appear empty when the corresponding upper dir isn't empty:
@@ -635,12 +674,17 @@ impl FsNodeOps for OverlayNodeOps {
         let mut creds = Credentials::clone(&self.node.stack.mounter);
         security::dentry_create_files_as(current_task, node, mode, name, &mut creds)?;
         current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node =
-                self.node.create_entry(node, current_task, name, |dir, temp_name| {
+            let new_upper_node = self.node.create_entry(
+                node,
+                current_task,
+                name,
+                |dir, temp_name| {
                     dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
                         dir_node.create_node(current_task, mount, name, mode, dev, owner.clone())
                     })
-                })?;
+                },
+                |_entry| Ok(()),
+            )?;
             Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
         })
     }
@@ -656,25 +700,27 @@ impl FsNodeOps for OverlayNodeOps {
         let mut creds = Credentials::clone(&self.node.stack.mounter);
         security::dentry_create_files_as(current_task, node, mode, name, &mut creds)?;
         current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node =
-                self.node.create_entry(node, current_task, name, |dir, temp_name| {
-                    let entry =
-                        dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
-                            dir_node.create_node(
-                                current_task,
-                                mount,
-                                name,
-                                mode,
-                                DeviceId::NONE,
-                                owner.clone(),
-                            )
-                        })?;
-
+            let new_upper_node = self.node.create_entry(
+                node,
+                current_task,
+                name,
+                |dir, temp_name| {
+                    dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
+                        dir_node.create_node(
+                            current_task,
+                            mount,
+                            name,
+                            mode,
+                            DeviceId::NONE,
+                            owner.clone(),
+                        )
+                    })
+                },
+                |entry| {
                     // Set opaque attribute to ensure the new directory is not merged with lower.
-                    entry.set_opaque_xattr(current_task)?;
-
-                    Ok(entry)
-                })?;
+                    entry.set_opaque_xattr(current_task)
+                },
+            )?;
 
             Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
         })
@@ -691,12 +737,17 @@ impl FsNodeOps for OverlayNodeOps {
         let mut creds = Credentials::clone(&self.node.stack.mounter);
         security::dentry_create_files_as(current_task, node, FileMode::IFLNK, name, &mut creds)?;
         current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node =
-                self.node.create_entry(node, current_task, name, |dir, temp_name| {
+            let new_upper_node = self.node.create_entry(
+                node,
+                current_task,
+                name,
+                |dir, temp_name| {
                     dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
                         dir_node.create_symlink(current_task, mount, name, target, owner.clone())
                     })
-                })?;
+                },
+                |_entry| Ok(()),
+            )?;
             Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
         })
     }
@@ -716,11 +767,17 @@ impl FsNodeOps for OverlayNodeOps {
         self.node.as_mounter(current_task, || {
             let child_overlay = OverlayNode::from_fs_node(child)?;
             let upper_child = child_overlay.ensure_upper(current_task, &node.fs())?;
-            self.node.create_entry(node, current_task, name, |dir, temp_name| {
-                dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
-                    dir_node.link(current_task, mount, name, &upper_child.entry().node)
-                })
-            })?;
+            self.node.create_entry(
+                node,
+                current_task,
+                name,
+                |dir, temp_name| {
+                    dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
+                        dir_node.link(current_task, mount, name, &upper_child.entry().node)
+                    })
+                },
+                |_entry| Ok(()),
+            )?;
             Ok(())
         })
     }
@@ -1180,15 +1237,19 @@ pub struct OverlayStack {
 }
 
 impl OverlayStack {
+    fn compute_stack_depth(lower_fs: &FileSystemHandle, upper_fs: &FileSystemHandle) -> u32 {
+        std::cmp::max(lower_fs.stack_depth(), upper_fs.stack_depth()).saturating_add(1)
+    }
+
     fn stack_depth(&self) -> u32 {
-        std::cmp::max(self.lower_fs.stack_depth(), self.upper_fs.stack_depth()).saturating_add(1)
+        Self::compute_stack_depth(&self.lower_fs, &self.upper_fs)
     }
 
     fn build_fs(
         kernel: &Kernel,
         lower: ActiveEntry,
         upper: ActiveEntry,
-        work: ActiveEntry,
+        prepare_work: impl FnOnce() -> Result<ActiveEntry, Errno>,
         mounter: Arc<Credentials>,
         options: FileSystemOptions,
     ) -> Result<FileSystemHandle, Errno> {
@@ -1200,15 +1261,18 @@ impl OverlayStack {
             return error!(EINVAL);
         }
 
-        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
-        if stack.stack_depth() > FILESYSTEM_MAX_STACK_DEPTH {
+        let stack_depth = Self::compute_stack_depth(&lower_fs, &upper_fs);
+        if stack_depth > FILESYSTEM_MAX_STACK_DEPTH {
             log_warn!(
                 "overlayfs: maximum fs stacking depth exceeded ({} > {})",
-                stack.stack_depth(),
+                stack_depth,
                 FILESYSTEM_MAX_STACK_DEPTH
             );
             return error!(EINVAL);
         }
+
+        let work = prepare_work()?;
+        let stack = Arc::new(OverlayStack { lower_fs, upper_fs, work, mounter });
 
         let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
         let root_info = root_node.main_entry().entry().node.info().clone();
@@ -1233,10 +1297,25 @@ impl OverlayStack {
 
         let lower = resolve_dir_param(current_task, &options.params, "lowerdir".into())?;
         let upper = resolve_dir_param(current_task, &options.params, "upperdir".into())?;
-        let work = resolve_dir_param(current_task, &options.params, "workdir".into())?;
+        let work_base = resolve_dir_param(current_task, &options.params, "workdir".into())?;
 
-        if !Arc::ptr_eq(&upper.entry().node.fs(), &work.entry().node.fs()) {
-            log_error!("overlayfs: upperdir and workdir must be on the same FS");
+        if !Arc::ptr_eq(&upper.entry().node.fs(), &work_base.entry().node.fs())
+            || upper.mount() != work_base.mount()
+        {
+            log_warn!("overlayfs: upperdir and workdir must be on the same mount");
+            return error!(EINVAL);
+        }
+        if upper.entry().is_descendant_of(work_base.entry())
+            || work_base.entry().is_descendant_of(upper.entry())
+        {
+            log_warn!("overlayfs: upperdir and workdir must not overlap");
+            return error!(EINVAL);
+        }
+        if Arc::ptr_eq(&lower.entry().node.fs(), &work_base.entry().node.fs())
+            && (lower.entry().is_descendant_of(work_base.entry())
+                || work_base.entry().is_descendant_of(lower.entry()))
+        {
+            log_warn!("overlayfs: lowerdir and workdir must not overlap");
             return error!(EINVAL);
         }
 
@@ -1244,7 +1323,7 @@ impl OverlayStack {
             current_task.kernel(),
             lower,
             upper,
-            work,
+            || Self::prepare_work_dir(current_task, &work_base),
             current_task.current_creds().clone(),
             options,
         )
@@ -1272,13 +1351,12 @@ impl OverlayStack {
                 Ok(ActiveEntry { entry, mount })
             };
         let upper = create_dir("upper".into(), lower_info.mode, lower_info.cred())?;
-        let work = create_dir("work".into(), mode!(IFDIR, 0o700), FsCred::root())?;
 
         Self::build_fs(
             kernel,
             lower,
             upper,
-            work,
+            || create_dir("work".into(), mode!(IFDIR, 0o700), FsCred::root()),
             Credentials::root(),
             FileSystemOptions::default(),
         )
@@ -1329,13 +1407,18 @@ impl OverlayStack {
             })
             .map_err(|e| {
                 // Remove the temp entry in case of a failure.
+                let unlink_kind = if entry.entry().node.is_dir() {
+                    UnlinkKind::Directory
+                } else {
+                    UnlinkKind::NonDirectory
+                };
                 self.work
                     .entry()
                     .unlink(
                         current_task,
                         self.work.mount(),
                         temp_name.as_ref(),
-                        UnlinkKind::NonDirectory,
+                        unlink_kind,
                         DirectoryMode::AllowAny,
                     )
                     .unwrap_or_else(|e| {
@@ -1345,6 +1428,132 @@ impl OverlayStack {
             })?;
 
         Ok(entry)
+    }
+
+    fn scan_dir_for_remove(
+        current_task: &CurrentTask,
+        dir: &ActiveEntry,
+    ) -> Result<(Vec<(FsString, ActiveEntry)>, Vec<FsString>), Errno> {
+        dir.require_no_mounts()?;
+        let mut subdirs = Vec::new();
+        let mut non_dirs = Vec::new();
+        for item in dir.read_dir_entries(current_task)? {
+            let child = dir.component_lookup(current_task, item.name.as_ref())?;
+            child.require_no_mounts()?;
+            if child.entry().node.is_dir() {
+                subdirs.push((item.name, child));
+            } else {
+                non_dirs.push(item.name);
+            }
+        }
+        Ok((subdirs, non_dirs))
+    }
+
+    /// Recursively unlinks `dir` (named `name` under `parent`) and all of its contents.
+    fn remove_dir_all(
+        current_task: &CurrentTask,
+        parent: &ActiveEntry,
+        name: &FsStr,
+        dir: ActiveEntry,
+    ) -> Result<(), Errno> {
+        // Walk the subtree before modifying anything so any nested submount aborts cleanly with
+        // `EBUSY` before partial unlinking, recording directories in pre-order (unlinked bottom-up
+        // via `.rev()`).
+        let mut to_remove = Vec::new();
+        let mut pending = vec![(parent.clone(), name.to_owned(), dir)];
+        while let Some((parent, name, dir)) = pending.pop() {
+            let (subdirs, non_dirs) = Self::scan_dir_for_remove(current_task, &dir)?;
+            for (child_name, child) in subdirs {
+                pending.push((dir.clone(), child_name, child));
+            }
+            to_remove.push((parent, name, dir, non_dirs));
+        }
+
+        for (parent, name, dir, non_dirs) in to_remove.into_iter().rev() {
+            for child_name in non_dirs {
+                dir.entry().unlink(
+                    current_task,
+                    dir.mount(),
+                    child_name.as_ref(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )?;
+            }
+            parent.entry().unlink(
+                current_task,
+                parent.mount(),
+                name.as_ref(),
+                UnlinkKind::Directory,
+                DirectoryMode::AllowAny,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Prepares a private `work` subdirectory inside `work_base`, clearing any stale contents or
+    /// inherited `S_ISGID` mode bits so staged nodes do not inherit `workdir` metadata.
+    fn prepare_work_dir(
+        current_task: &CurrentTask,
+        work_base: &ActiveEntry,
+    ) -> Result<ActiveEntry, Errno> {
+        match work_base.component_lookup(current_task, "work".into()) {
+            Ok(existing) => {
+                if !existing.entry().node.is_dir() {
+                    log_warn!("overlayfs: workdir/work is not a directory");
+                    return error!(EINVAL);
+                }
+                Self::remove_dir_all(current_task, work_base, "work".into(), existing)?;
+            }
+            Err(e) if e.code == ENOENT => {}
+            Err(e) => return Err(e),
+        }
+
+        let work = work_base.create_entry(current_task, "work".into(), |dir, mount, name| {
+            dir.create_node(
+                current_task,
+                mount,
+                name,
+                mode!(IFDIR, 0o000),
+                DeviceId::NONE,
+                FsCred::root(),
+            )
+        })?;
+        // Strip any inherited `S_ISGID`/mode bits so `work` stays `0o000` and does not alter
+        // staged children, then verify the mounter can still search and write `work` (e.g. holds
+        // `CAP_DAC_OVERRIDE` / SELinux `write` + `search`).
+        let init_result = (|| -> Result<(), Errno> {
+            if work.entry().node.fetch_and_refresh_info(current_task)?.mode != mode!(IFDIR, 0o000) {
+                work.entry().node.update_attributes(
+                    current_task,
+                    /* force = */ false,
+                    |node_info| {
+                        node_info.mode = mode!(IFDIR, 0o000);
+                        Ok(())
+                    },
+                )?;
+            }
+            work.entry().node.check_access(
+                current_task,
+                work.mount(),
+                PermissionFlags::WRITE | PermissionFlags::EXEC,
+                CheckAccessReason::InternalPermissionChecks,
+                work.entry(),
+            )
+        })();
+        if let Err(err) = init_result {
+            work_base
+                .entry()
+                .unlink(
+                    current_task,
+                    work_base.mount(),
+                    "work".into(),
+                    UnlinkKind::Directory,
+                    DirectoryMode::AllowAny,
+                )
+                .unwrap_or_else(|e| log_error!("Failed to cleanup work dir after an error: {}", e));
+            return Err(err);
+        }
+        Ok(work)
     }
 }
 
@@ -1518,7 +1727,10 @@ mod test {
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
     use starnix_core::fs::fuchsia::RemoteFs;
     use starnix_core::testing::spawn_kernel_and_run;
-    use starnix_core::vfs::{FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount};
+    use starnix_core::vfs::{
+        FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_noop_sync,
+        fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+    };
     use starnix_uapi::mount_flags::MountpointFlags;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
@@ -1676,6 +1888,82 @@ mod test {
                 OverlayStack::wrap_fs_in_writable_layer(current_task, overlay2).err(),
                 Some(errno!(EINVAL))
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_read_dir_entries_loops_multiple_pages() {
+        struct PagedDirFile {
+            calls: Arc<AtomicUsize>,
+        }
+        impl FileOps for PagedDirFile {
+            fileops_impl_directory!();
+            fileops_impl_noop_sync!();
+            fileops_impl_unbounded_seek!();
+
+            fn readdir(
+                &self,
+                file: &FileObject,
+                _current_task: &CurrentTask,
+                sink: &mut dyn DirentSink,
+            ) -> Result<(), Errno> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match sink.offset() {
+                    0 => emit_dotdot(file, sink),
+                    2 => sink.add(10, 3, DirectoryEntryType::REG, "a".into()),
+                    3 => sink.add(11, 4, DirectoryEntryType::REG, "b".into()),
+                    4 => sink.add(12, 5, DirectoryEntryType::REG, "c".into()),
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        struct PagedDirNode {
+            calls: Arc<AtomicUsize>,
+        }
+        impl FsNodeOps for PagedDirNode {
+            fs_node_impl_dir_readonly!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                Ok(Box::new(PagedDirFile { calls: self.calls.clone() }))
+            }
+
+            fn lookup(
+                &self,
+                _entry: &DirEntry,
+                _current_task: &CurrentTask,
+                _name: &FsStr,
+            ) -> Result<FsNodeHandle, Errno> {
+                error!(ENOENT)
+            }
+        }
+
+        spawn_kernel_and_run(async move |current_task| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let node = fs.create_node(
+                fs.allocate_ino(),
+                PagedDirNode { calls: calls.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let dir = ActiveEntry {
+                entry: DirEntry::new(node, None, "paged".into()),
+                mount: MountInfo::detached(),
+            };
+            let names: Vec<FsString> = dir
+                .read_dir_entries(current_task)
+                .expect("read_dir_entries")
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            assert_eq!(names, vec![FsString::from("a"), FsString::from("b"), FsString::from("c")]);
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
         })
         .await;
     }
