@@ -253,9 +253,7 @@ group("vim3-release") {
     "//src/ui/input/drivers/adc-buttons:bazel_package-archive",
     "//src/ui/input/drivers/focaltech:package-archive",
   ]
-  if (use_vim3_dml) {
-    deps += [ "//src/devices/board/drivers/vim3-dml:package-archive" ]
-  } else {
+  if (!use_vim3_dml) {
     deps +=
         [ "//src/devices/board/drivers/vim3-devicetree:bazel_package-archive" ]
   }
