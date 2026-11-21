@@ -380,8 +380,12 @@ func execute(
 	if err := finalize(localTester, localSinks); err != nil && finalError == nil {
 		finalError = err
 	}
-	if err := finalize(fuchsiaTester, fuchsiaSinks); err != nil && finalError == nil {
-		finalError = err
+	// FuchsiaSerialTester does not support snapshots or data sinks, so skip
+	// finalize to avoid unnecessary serial reconnects at teardown.
+	if _, isSerial := fuchsiaTester.(*FuchsiaSerialTester); !isSerial {
+		if err := finalize(fuchsiaTester, fuchsiaSinks); err != nil && finalError == nil {
+			finalError = err
+		}
 	}
 	return finalError
 }
@@ -609,6 +613,10 @@ func runAndOutputTests(
 
 type connectionError struct {
 	error
+}
+
+func (e connectionError) Unwrap() error {
+	return e.error
 }
 
 func isConnectionError(err error) bool {

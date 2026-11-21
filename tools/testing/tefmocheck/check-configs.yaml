@@ -598,11 +598,6 @@ failure_mode_checks:
   string: "/dev/net/tun (qemu): Device or resource busy"
   log_types: ["swarmingOutputType"]
 
-# testrunner logs this when the serial socket goes away unexpectedly.
-- kind: "string_in_log"
-  string: ".sock: write: broken pipe"
-  log_types: ["swarmingOutputType"]
-
 # For https://fxbug.dev/42166512.
 - kind: "string_in_log"
   string: "connect: no route to host"
@@ -1016,6 +1011,15 @@ failure_mode_checks:
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
+
+# testrunner logs this when the serial socket goes away unexpectedly.
+# testrunner can reconnect and retry after a broken pipe, so skip passing tasks
+# and keep at the end of Category 3 so more specific checks take precedence if
+# a shard recovers and later fails.
+- kind: "string_in_log"
+  string: ".sock: write: broken pipe"
+  log_types: ["swarmingOutputType"]
+  skip_passed_task: true
 
 # ==============================================================================
 # CATEGORY 4: Catch-all Botanist Execution Failure

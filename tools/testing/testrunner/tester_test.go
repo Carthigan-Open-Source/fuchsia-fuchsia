@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -758,7 +759,7 @@ func TestFFXTester(t *testing.T) {
 // Creates pair of ReadWriteClosers that mimics the relationship between serial
 // and socket i/o. Implemented with in-memory pipes, the input of one can
 // synchronously by read as the output of the other.
-func serialAndSocket() (socketConn, socketConn) {
+func serialAndSocket() (*joinedPipeEnds, *joinedPipeEnds) {
 	rSerial, wSocket := io.Pipe()
 	rSocket, wSerial := io.Pipe()
 	serial := &joinedPipeEnds{rSerial, wSerial}
@@ -950,12 +951,10 @@ func TestSerialTester(t *testing.T) {
 			tester := FuchsiaSerialTester{socket: socket}
 			expectedCmd := tc.expectedCmd
 
-			if tc.wantRetry {
-				oldNewTestStartedContext := newTestStartedContext
-				defer func() {
-					newTestStartedContext = oldNewTestStartedContext
-				}()
-			}
+			oldNewTestStartedContext := newTestStartedContext
+			defer func() {
+				newTestStartedContext = oldNewTestStartedContext
+			}()
 			var fakeTestStartedContext fakeContext
 			fakeTestStartedCancel := func() {}
 			newTestStartedContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -1034,6 +1033,9 @@ func TestSerialTester(t *testing.T) {
 				if gotErr := r.err != nil; gotErr != tc.wantErr {
 					t.Errorf("test got err: %s, want err: %t", r.err, tc.wantErr)
 				}
+				if tc.wantErr && (!errors.Is(r.err, io.EOF) || !isConnectionError(r.err)) {
+					t.Errorf("test got err: %v (%T), want connectionError wrapping io.EOF", r.err, r.err)
+				}
 				if !tc.wantErr && r.result == nil {
 					t.Error("got nil test result")
 				}
@@ -1047,6 +1049,361 @@ func TestSerialTester(t *testing.T) {
 			}
 		})
 	}
+}
+
+type matchNotifyWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	target  string
+	once    sync.Once
+	matched chan struct{}
+}
+
+func (w *matchNotifyWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	if strings.Contains(w.buf.String(), w.target) {
+		w.once.Do(func() {
+			close(w.matched)
+		})
+	}
+	return n, err
+}
+
+func handshakeMockSerialConn(ctx context.Context, conn net.Conn, testerReady <-chan struct{}) error {
+	if _, err := iomisc.ReadUntilMatchString(ctx, conn, "\r\n"); err != nil {
+		return fmt.Errorf("reading initial prompt trigger: %w", err)
+	}
+	if _, err := io.WriteString(conn, "$ "); err != nil {
+		return fmt.Errorf("writing console prompt: %w", err)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-testerReady:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if _, err := io.WriteString(conn, "[driver_manager.cm] INFO: Bootup completed\n"); err != nil {
+				return fmt.Errorf("writing bootup completed: %w", err)
+			}
+		}
+	}
+}
+
+func TestSerialTesterMidTestEOFAndReconnect(t *testing.T) {
+	cases := []struct {
+		name        string
+		test        testsharder.Test
+		expectedCmd string
+		startedStr  string
+		passStr     string
+	}{
+		{
+			name: "runtests",
+			test: testsharder.Test{
+				Test: build.Test{
+					Name: "myfoo",
+					Path: "foo",
+				},
+			},
+			expectedCmd: "runtests foo\r\n",
+			startedStr:  runtests.StartedSignature + "myfoo",
+			passStr:     runtests.SuccessSignature + "myfoo",
+		},
+		{
+			name: "run-test-suite",
+			test: testsharder.Test{
+				Test: build.Test{
+					Name:       "fuchsia-boot:///myfoo#meta/bar.cm",
+					PackageURL: "fuchsia-boot:///myfoo#meta/bar.cm",
+				},
+			},
+			expectedCmd: "run-test-suite --filter-ansi fuchsia-boot:///myfoo#meta/bar.cm\r\n",
+			startedStr:  "Running test 'fuchsia-boot:///myfoo#meta/bar.cm'",
+			passStr:     "fuchsia-boot:///myfoo#meta/bar.cm completed with result: PASSED",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			// Use a short directory name instead of t.TempDir() to stay well below
+			// Unix domain socket sun_path limits (103 chars on macOS, 107 on Linux).
+			sockDir, err := os.MkdirTemp("", "mux-")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp() failed: %v", err)
+			}
+			t.Cleanup(func() { os.RemoveAll(sockDir) })
+			sockPath := filepath.Join(sockDir, "s")
+			listener, err := net.Listen("unix", sockPath)
+			if err != nil {
+				t.Fatalf("net.Listen(%q) failed: %v", sockPath, err)
+			}
+			defer listener.Close()
+
+			const partialLine = "partial test output before _mux disconnect\n"
+			stdout1 := &matchNotifyWriter{
+				target:  partialLine,
+				matched: make(chan struct{}),
+			}
+
+			testerReady := make(chan struct{})
+			handshakeDone := make(chan error, 1)
+			test2Done := make(chan struct{})
+			serverErrCh := make(chan error, 1)
+
+			serveConn1 := func() error {
+				conn1, err := listener.Accept()
+				if err != nil {
+					err = fmt.Errorf("Accept(conn1) failed: %w", err)
+					handshakeDone <- err
+					return err
+				}
+				// Close mock _mux socket mid-test without emitting pass signature.
+				defer conn1.Close()
+				if err := handshakeMockSerialConn(ctx, conn1, testerReady); err != nil {
+					handshakeDone <- err
+					return err
+				}
+				handshakeDone <- nil
+
+				if _, err := iomisc.ReadUntilMatchString(ctx, conn1, tc.expectedCmd); err != nil {
+					return fmt.Errorf("conn1 reading test command: %w", err)
+				}
+				if _, err := io.WriteString(conn1, tc.startedStr+"\n"+partialLine); err != nil {
+					return fmt.Errorf("conn1 writing partial output: %w", err)
+				}
+				select {
+				case <-stdout1.matched:
+					return nil
+				case <-ctx.Done():
+					return fmt.Errorf("timed out waiting for partial output to reach stdout1: %w", ctx.Err())
+				}
+			}
+			serveConn2 := func() error {
+				conn2, err := listener.Accept()
+				if err != nil {
+					return nil
+				}
+				defer conn2.Close()
+
+				if _, err := io.WriteString(conn2, "$ "); err != nil {
+					return fmt.Errorf("conn2 writing cursor: %w", err)
+				}
+				if _, err := iomisc.ReadUntilMatchString(ctx, conn2, tc.expectedCmd); err != nil {
+					return fmt.Errorf("conn2 reading test command: %w", err)
+				}
+				if _, err := io.WriteString(conn2, tc.startedStr+"\n"+tc.passStr+"\n"); err != nil {
+					return fmt.Errorf("conn2 writing test pass output: %w", err)
+				}
+				select {
+				case <-test2Done:
+				case <-ctx.Done():
+				}
+				return nil
+			}
+			go func() {
+				if err := serveConn1(); err != nil {
+					serverErrCh <- err
+					return
+				}
+				serverErrCh <- serveConn2()
+			}()
+
+			tester, err := NewFuchsiaSerialTester(ctx, sockPath)
+			if err != nil {
+				close(testerReady)
+				t.Fatalf("NewFuchsiaSerialTester() failed: %v", err)
+			}
+			defer tester.Close()
+			close(testerReady)
+			if err := <-handshakeDone; err != nil {
+				t.Fatalf("mock _mux handshake failed: %v", err)
+			}
+
+			// 1. Mid-test _mux EOF must return a non-nil connectionError wrapping io.EOF
+			// (and nil TestDetails), rather than err == nil with a misleading test FAIL result.
+			res1, err1 := tester.Test(ctx, tc.test, stdout1, io.Discard, "unused-out-dir")
+			if !errors.Is(err1, io.EOF) || !isConnectionError(err1) {
+				t.Errorf("Test() after mid-test _mux EOF returned err=%v (%T), res=%+v; want connectionError wrapping io.EOF", err1, err1, res1)
+			}
+			if res1 != nil {
+				t.Errorf("Test() after mid-test _mux EOF returned non-nil TestDetails (status=%q); want nil", res1.Status)
+			}
+
+			// 2. Reconnect() must re-dial the Unix socket path so a subsequent Test() succeeds
+			// instead of failing with write: broken pipe.
+			if err := tester.Reconnect(ctx); err != nil {
+				t.Errorf("Reconnect() returned error: %v", err)
+			}
+
+			res2, err2 := tester.Test(ctx, tc.test, io.Discard, io.Discard, "unused-out-dir")
+			close(test2Done)
+			if err2 != nil {
+				t.Errorf("Test() after Reconnect() returned error: %v; want nil", err2)
+			}
+			if res2 == nil {
+				t.Errorf("Test() after Reconnect() returned nil TestDetails; want status=%q", runtests.TestSuccess)
+			} else if res2.Status != runtests.TestSuccess {
+				t.Errorf("Test() after Reconnect() status = %q, want %q", res2.Status, runtests.TestSuccess)
+			}
+
+			listener.Close()
+			if err := <-serverErrCh; err != nil {
+				t.Errorf("mock _mux server error: %v", err)
+			}
+		})
+	}
+}
+
+type onEOFSocket struct {
+	socketConn
+	onEOF func()
+}
+
+func (s *onEOFSocket) Read(p []byte) (int, error) {
+	n, err := s.socketConn.Read(p)
+	if errors.Is(err, io.EOF) && s.onEOF != nil {
+		s.onEOF()
+	}
+	return n, err
+}
+
+func TestSerialTesterReconnectErrors(t *testing.T) {
+	ctx := context.Background()
+	test := testsharder.Test{Test: build.Test{Name: "myfoo", Path: "foo"}}
+
+	t.Run("write failure on closed socket", func(t *testing.T) {
+		// Write failure in serial.RunCommands (e.g. socket closed between tests)
+		// must return a connectionError so testrunner attempts Reconnect().
+		serial, socket := serialAndSocket()
+		serial.Close()
+		socket.Close()
+		tester := &FuchsiaSerialTester{socket: socket}
+		if res, err := tester.Test(ctx, test, io.Discard, io.Discard, "unused-out-dir"); res != nil || !isConnectionError(err) {
+			t.Errorf("Test() on closed socket = (%v, %v), want (nil, connectionError)", res, err)
+		}
+	})
+
+	t.Run("mid-test ECONNRESET returns connectionError", func(t *testing.T) {
+		serial, socket := serialAndSocket()
+		defer serial.Close()
+		defer socket.Close()
+
+		tester := &FuchsiaSerialTester{socket: socket}
+		go func() {
+			expectedCmd := "\r\nruntests foo\r\n"
+			buf := make([]byte, len(expectedCmd))
+			if _, err := io.ReadFull(serial, buf); err != nil {
+				return
+			}
+			if _, err := io.WriteString(serial, runtests.StartedSignature+test.Name+"\n"); err != nil {
+				return
+			}
+			// Second write completes only once Test() reads from socket in TestPassed.
+			_, _ = io.WriteString(serial, "running before reset\n")
+			_ = serial.w.CloseWithError(syscall.ECONNRESET)
+		}()
+		res, err := tester.Test(ctx, test, io.Discard, io.Discard, "unused-out-dir")
+		if res != nil || !isConnectionError(err) || !errors.Is(err, syscall.ECONNRESET) {
+			t.Errorf("Test() after mid-test ECONNRESET = (%v, %v), want (nil, connectionError wrapping ECONNRESET)", res, err)
+		}
+	})
+
+	t.Run("canceled context before start", func(t *testing.T) {
+		// Canceled context must return context.Canceled rather than connectionError
+		// or a failed TestDetails, both in Test() (even with nil socket) and Reconnect().
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		serial, socket := serialAndSocket()
+		defer serial.Close()
+		defer socket.Close()
+		tester := &FuchsiaSerialTester{
+			socket:           socket,
+			serialSocketPath: filepath.Join(t.TempDir(), "nonexistent.sock"),
+		}
+		if res, err := tester.Test(canceledCtx, test, io.Discard, io.Discard, "unused-out-dir"); res != nil || !errors.Is(err, context.Canceled) || isConnectionError(err) {
+			t.Errorf("Test() with canceled ctx before start = (%v, %v), want (nil, context.Canceled) and not connectionError", res, err)
+		}
+		nilSocketTester := &FuchsiaSerialTester{}
+		if res, err := nilSocketTester.Test(canceledCtx, test, io.Discard, io.Discard, "unused-out-dir"); res != nil || !errors.Is(err, context.Canceled) || isConnectionError(err) {
+			t.Errorf("Test() with canceled ctx and nil socket = (%v, %v), want (nil, context.Canceled) and not connectionError", res, err)
+		}
+		if err := tester.Reconnect(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Errorf("Reconnect() with canceled ctx = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("canceled mid-test on EOF", func(t *testing.T) {
+		// Mid-test cancellation while socket closes concurrently must return
+		// context.Canceled rather than connectionError{io.EOF} or a test failure.
+		// Uses fakeContext (whose Done channel never closes) and onEOFSocket so
+		// context cancellation is set inside Read right as io.EOF is returned,
+		// deterministically exercising handleReadErr's ctx.Err() precedence.
+		serial, socket := serialAndSocket()
+		defer serial.Close()
+		defer socket.Close()
+		var midCtx fakeContext
+		tester := &FuchsiaSerialTester{
+			socket: &onEOFSocket{
+				socketConn: socket,
+				onEOF:      func() { midCtx.SetErr(context.Canceled) },
+			},
+		}
+		go func() {
+			expectedCmd := "\r\nruntests foo\r\n"
+			cmdBuf := make([]byte, len(expectedCmd))
+			if _, err := io.ReadFull(serial, cmdBuf); err != nil {
+				return
+			}
+			if _, err := io.WriteString(serial, runtests.StartedSignature+test.Name+"\n"); err != nil {
+				return
+			}
+			// Second write completes only once Test() reads from socket in TestPassed.
+			_, _ = io.WriteString(serial, "running before cancel\n")
+			serial.Close()
+		}()
+		res, err := tester.Test(&midCtx, test, io.Discard, io.Discard, "unused-out-dir")
+		if res != nil || !errors.Is(err, context.Canceled) || isConnectionError(err) {
+			t.Errorf("Test() canceled mid-test = (%v, %v), want (nil, context.Canceled) and not connectionError", res, err)
+		}
+	})
+
+	t.Run("empty serialSocketPath", func(t *testing.T) {
+		serial, socket := serialAndSocket()
+		defer serial.Close()
+		defer socket.Close()
+		tester := &FuchsiaSerialTester{socket: socket}
+		if err := tester.Reconnect(ctx); err == nil {
+			t.Error("Reconnect() with empty serialSocketPath returned nil, want error")
+		}
+	})
+
+	t.Run("failed reconnect leaves Close and Test safe", func(t *testing.T) {
+		serial, socket := serialAndSocket()
+		defer serial.Close()
+		defer socket.Close()
+		tester := &FuchsiaSerialTester{
+			socket:           socket,
+			serialSocketPath: filepath.Join(t.TempDir(), "nonexistent.sock"),
+		}
+		if err := tester.Reconnect(ctx); err == nil {
+			t.Error("Reconnect() to nonexistent socket returned nil, want error")
+		}
+		if err := tester.Close(); err != nil {
+			t.Errorf("Close() after failed Reconnect() returned error: %v", err)
+		}
+		res, err := tester.Test(ctx, test, io.Discard, io.Discard, "unused-out-dir")
+		if res != nil || !isConnectionError(err) {
+			t.Errorf("Test() after failed Reconnect() = (%v, %v), want (nil, connectionError)", res, err)
+		}
+	})
 }
 
 func longKernelLog(numChars int) string {

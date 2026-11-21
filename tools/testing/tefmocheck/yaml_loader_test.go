@@ -700,3 +700,70 @@ func TestRustTufErrorCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestSerialSocketBrokenPipeCheck(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %v", err)
+	}
+
+	const (
+		brokenPipeLine  = "attempting to reconnect after error: failed to write to serial socket: write unix /tmp/serial.sock: write: broken pipe\n"
+		brokenPipeCheck = "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/.sock:_write:_broken_pipe"
+	)
+
+	cases := []struct {
+		name     string
+		log      string
+		failure  bool
+		wantName string
+	}{
+		{
+			name:     "skips passed task after recovery",
+			log:      brokenPipeLine,
+			failure:  false,
+			wantName: "",
+		},
+		{
+			name:     "yields to more specific Category 3 check when shard later fails",
+			log:      brokenPipeLine + "botanist ERROR: Command exceeded timeout\n",
+			failure:  true,
+			wantName: "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/botanist_ERROR:_Command_exceeded_timeout",
+		},
+		{
+			name:     "matches before Category 4 botanist failed catch-all",
+			log:      brokenPipeLine + "botanist ERROR: botanist failed: failed to write to serial socket\n",
+			failure:  true,
+			wantName: brokenPipeCheck,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SwarmingOutput: []byte(tc.log),
+				TestSummary:    &runtests.TestSummary{},
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						TaskId:  "task-123",
+						State:   "COMPLETED",
+						Failure: tc.failure,
+					},
+				},
+			}
+			got, _, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks failed: %v", err)
+			}
+			if tc.wantName == "" {
+				if len(got) != 0 {
+					t.Errorf("RunChecks() = %+v, want no matches", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Errorf("RunChecks() = %+v, want single check %q", got, tc.wantName)
+			}
+		})
+	}
+}
