@@ -12,6 +12,11 @@ exports_files(
     visibility = ["//tools/agents:__pkg__"],
 )
 
+exports_files(
+    ["common.star"],
+    visibility = ["//:__subpackages__"],
+)
+
 # host_shac_test() runs `shac test` in a minimal checkout containing only the
 # test's declared data, so tests depend on this to be able to load the check
 # implementations they test.
