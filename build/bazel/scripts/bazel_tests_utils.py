@@ -133,6 +133,32 @@ def _check_starlark_cquery_result(ret: build_utils.CommandResult) -> None:
         raise RuntimeError(f"Failed to run bazel query: {ret.stderr}")
 
 
+def _run_starlark_cquery(
+    bazel_launcher: BazelLauncher,
+    config_flag: str,
+    starlark_input: Path,
+    query_expr: str,
+) -> build_utils.CommandResult:
+    """Run a `--output=starlark` cquery from a temp file and check its result."""
+    with tempfile.NamedTemporaryFile(mode="w") as query_file:
+        # Expressions can list hundreds or thousands of labels, so pass them
+        # in a file to avoid hitting the command-line length limit.
+        query_file.write(query_expr)
+        query_file.flush()
+        ret = bazel_launcher.run_query(
+            "cquery",
+            [
+                config_flag,
+                "--output=starlark",
+                f"--starlark:file={starlark_input}",
+                f"--query_file={query_file.name}",
+            ],
+            False,
+        )
+    _check_starlark_cquery_result(ret)
+    return ret
+
+
 def _query_tests(
     bazel_launcher: BazelLauncher, labels: T.Sequence[str]
 ) -> set[str]:
@@ -210,22 +236,55 @@ def _generate_host_tests_json(
             f"Running Bazel cquery to populate `tests.json` because there are Bazel tests "
             f"({len(suites)} bazel_test_suite{'' if len(suites) == 1 else 's'}) in your GN graph."
         )
-    with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        query_file.write("tests(set(" + " ".join(suites) + "))")
-        query_file.flush()
+    ret = _run_starlark_cquery(
+        bazel_launcher,
+        "--config=host",
+        starlark_input,
+        "tests(set(" + " ".join(suites) + "))",
+    )
 
-        ret = bazel_launcher.run_query(
-            "cquery",
-            [
-                "--config=host",
-                "--output=starlark",
-                f"--starlark:file={starlark_input}",
-                f"--query_file={query_file.name}",
-            ],
-            False,
-        )
-    _check_starlark_cquery_result(ret)
+    (
+        tests_json,
+        host_test_debug_manifests,
+        targets_missing_test_info,
+    ) = _parse_host_cquery_output(bazel_paths, ret.stdout)
 
+    # Write out the top-level debug_symbols.json manifest for all Bazel host
+    # tests so GN debug_symbol_manifests metadata on //:bazel_host_test_suites
+    # can reference it.
+    bazel_host_tests_debug_manifest.write_text(
+        json.dumps(host_test_debug_manifests, indent=2) + "\n"
+    )
+
+    if targets_missing_test_info:
+        if len(targets_missing_test_info) == 1:
+            raise RuntimeError(
+                f"Target '{next(iter(targets_missing_test_info))}' included in the bazel_host_test_suites GN group is a test target "
+                f"but does not provide FuchsiaHostTestInfo. "
+                f"Wrap it with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
+            )
+        else:
+            targets_list = "\n".join(
+                f"  - {t}" for t in sorted(targets_missing_test_info)
+            )
+            raise RuntimeError(
+                f"The following targets included in the bazel_host_test_suites GN group are test targets "
+                f"but do not provide FuchsiaHostTestInfo:\n{targets_list}\n"
+                f"Wrap them with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
+            )
+
+    return tests_json, {starlark_input}
+
+
+def _parse_host_cquery_output(
+    bazel_paths: BazelPaths, stdout: str
+) -> tuple[list[TestSpec], list[dict[str, str]], set[str]]:
+    """Parse the output of a host `cquery` using FuchsiaHostTestInfo.cquery.
+
+    Returns:
+        The tests.json entries, the debug symbol manifest entries, and the
+        labels of test targets that don't provide FuchsiaHostTestInfo.
+    """
     target_cpu = "x64"
     args_json_path = bazel_paths.ninja_build_dir / "args.json"
     if args_json_path.exists():
@@ -237,7 +296,7 @@ def _generate_host_tests_json(
     host_test_debug_manifests: list[dict[str, str]] = []
     targets_missing_test_info: set[str] = set()
 
-    for line in ret.stdout.splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -318,31 +377,11 @@ def _generate_host_tests_json(
         tests_json.append(test_spec)
         # LINT.ThenChange(//build/bazel/starlark/FuchsiaHostTestInfo.cquery:cquery_output_schema)
 
-    # Write out the top-level debug_symbols.json manifest for all Bazel host
-    # tests so GN debug_symbol_manifests metadata on //:bazel_host_test_suites
-    # can reference it.
-    bazel_host_tests_debug_manifest.write_text(
-        json.dumps(host_test_debug_manifests, indent=2) + "\n"
+    return (
+        tests_json,
+        host_test_debug_manifests,
+        targets_missing_test_info,
     )
-
-    if targets_missing_test_info:
-        if len(targets_missing_test_info) == 1:
-            raise RuntimeError(
-                f"Target '{next(iter(targets_missing_test_info))}' included in the bazel_host_test_suites GN group is a test target "
-                f"but does not provide FuchsiaHostTestInfo. "
-                f"Wrap it with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
-            )
-        else:
-            targets_list = "\n".join(
-                f"  - {t}" for t in sorted(targets_missing_test_info)
-            )
-            raise RuntimeError(
-                f"The following targets included in the bazel_host_test_suites GN group are test targets "
-                f"but do not provide FuchsiaHostTestInfo:\n{targets_list}\n"
-                f"Wrap them with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
-            )
-
-    return tests_json, {starlark_input}
 
 
 def _generate_device_tests_json(
@@ -431,36 +470,125 @@ def _generate_device_tests_json(
             f"in your GN graph."
         )
 
-    all_tests_json: list[TestSpec] = []
+    # TODO(https://fxbug.dev/564574581): `tests()` silently discards
+    # non-test targets, so e.g. a bare `fx_package()` listed in
+    # `target_tests` is dropped from tests.json instead of hitting the
+    # "Wrap them with fx_test()" error below. Report requested labels
+    # that are neither `test_suite()`s nor matched by `tests()`. The
+    # host test path above has the same gap.
+    ret = _run_starlark_cquery(
+        bazel_launcher,
+        "--config=fuchsia_platform",
+        starlark_input,
+        "tests(set(" + " ".join(all_suites) + "))",
+    )
+
+    (
+        tests_by_label,
+        package_manifests,
+        targets_missing_test_info,
+        device_test_debug_manifests,
+    ) = _parse_device_cquery_output(bazel_paths, ret.stdout)
+    all_tests_json = [
+        test for tests in tests_by_label.values() for test in tests
+    ]
+
+    if targets_missing_test_info:
+        targets_list = "\n".join(
+            f"  - {t}" for t in sorted(targets_missing_test_info)
+        )
+        raise RuntimeError(
+            f"The following targets included in the `target_tests` of a bazel_test_suite() "
+            f"GN target are test targets but do not provide FuchsiaTestInfo:\n"
+            f"{targets_list}\n"
+            f"Wrap them with fx_test()."
+        )
+
+    bazel_device_tests_debug_manifest.write_text(
+        json.dumps(device_test_debug_manifests, indent=2) + "\n"
+    )
+
+    write_bazel_test_packages_list(
+        bazel_paths.ninja_build_dir, sorted(set(package_manifests))
+    )
+
+    # Without these, adding an `fx_test()` to a suite would leave tests.json and
+    # bazel_test_packages.list stale until something else triggers `fx gen`.
+    # TODO(https://fxbug.dev/564574581): This misses edits in other packages,
+    # e.g. to an `fx_package()`'s `test_components` defined in a different
+    # BUILD file than its `fx_test()`.
+    build_files = _main_workspace_build_files(
+        bazel_paths.fuchsia_dir,
+        all_suites + list(tests_by_label.keys()),
+    )
+
+    all_suites_set = {_normalize_label(s) for s in all_suites}
+    tests_by_suites: dict[tuple[str, ...], list[TestSpec]] = {}
+    for suites in unique_suite_tuples:
+        normalized_suites = {_normalize_label(s) for s in suites}
+        if normalized_suites == all_suites_set:
+            tests_by_suites[suites] = all_tests_json
+            continue
+
+        if all(s in tests_by_label for s in normalized_suites):
+            # `bazel_test_suite()` lists `fx_test()` labels directly, so
+            # there's nothing to expand.
+            suite_test_labels = normalized_suites
+        else:
+            # Expand the whole group in one loading-phase `bazel query`
+            # rather than one per `test_suite()`, because each Bazel
+            # invocation has a fixed overhead and groups can contain dozens
+            # of suites.
+            suite_test_labels = _query_tests(bazel_launcher, suites)
+
+        # Keep the cquery's order, which is also the order used when a group
+        # includes every suite.
+        tests_by_suites[suites] = [
+            test
+            for label, tests in tests_by_label.items()
+            if label in suite_test_labels
+            for test in tests
+        ]
+
+    # Return independent copies per suite file so in-place mutation of test
+    # entries by `build_tests_json.py` (for environment resolution and
+    # product_bundle_name suffixing) does not bleed across groups.
+    top_level_tests = copy.deepcopy(tests_by_suites.get(top_level_suites, []))
+    extra_tests_by_file = {
+        suite_file: copy.deepcopy(tests_by_suites.get(suites, []))
+        for suite_file, suites in extra_suites_by_file.items()
+    }
+
+    return BazelTestsJson(
+        tests=top_level_tests,
+        grouped_tests=extra_tests_by_file,
+        inputs={starlark_input} | build_files,
+    )
+
+
+def _parse_device_cquery_output(
+    bazel_paths: BazelPaths, stdout: str
+) -> tuple[
+    dict[str, list[TestSpec]],
+    list[str],
+    set[str],
+    list[dict[str, str]],
+]:
+    """Parse the output of a device `cquery` using FuchsiaTestInfo.cquery.
+
+    Returns:
+        The tests.json entries keyed by normalized `fx_test()` label (one
+        entry per test component), the package manifests that must be
+        published to run them, the labels of test targets that don't
+        provide FuchsiaTestInfo, and the debug manifest entries.
+    """
     tests_by_label: dict[str, list[TestSpec]] = {}
     package_manifests: list[str] = []
+    targets_missing_test_info: set[str] = set()
     device_test_debug_manifests: list[dict[str, str]] = []
     seen_unstripped_paths: set[str] = set()
-    targets_missing_test_info: set[str] = set()
 
-    with tempfile.NamedTemporaryFile(mode="w") as query_file:
-        # TODO(https://fxbug.dev/564574581): `tests()` silently discards
-        # non-test targets, so e.g. a bare `fx_package()` listed in
-        # `target_tests` is dropped from tests.json instead of hitting the
-        # "Wrap them with fx_test()" error below. Report requested labels
-        # that are neither `test_suite()`s nor matched by `tests()`. The
-        # host test path above has the same gap.
-        query_file.write("tests(set(" + " ".join(all_suites) + "))")
-        query_file.flush()
-
-        ret = bazel_launcher.run_query(
-            "cquery",
-            [
-                "--config=fuchsia_platform",
-                "--output=starlark",
-                f"--starlark:file={starlark_input}",
-                f"--query_file={query_file.name}",
-            ],
-            False,
-        )
-    _check_starlark_cquery_result(ret)
-
-    for line in ret.stdout.splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -551,79 +679,13 @@ def _generate_device_tests_json(
                     )
                 )
         # LINT.ThenChange(//build/bazel/starlark/FuchsiaTestInfo.cquery:cquery_output_schema)
-        all_tests_json.extend(target_tests_json)
         tests_by_label[normalized_label] = target_tests_json
 
-    if targets_missing_test_info:
-        targets_list = "\n".join(
-            f"  - {t}" for t in sorted(targets_missing_test_info)
-        )
-        raise RuntimeError(
-            f"The following targets included in the `target_tests` of a bazel_test_suite() "
-            f"GN target are test targets but do not provide FuchsiaTestInfo:\n"
-            f"{targets_list}\n"
-            f"Wrap them with fx_test()."
-        )
-
-    bazel_device_tests_debug_manifest.write_text(
-        json.dumps(device_test_debug_manifests, indent=2) + "\n"
-    )
-
-    write_bazel_test_packages_list(
-        bazel_paths.ninja_build_dir, sorted(set(package_manifests))
-    )
-
-    # Without these, adding an `fx_test()` to a suite would leave tests.json and
-    # bazel_test_packages.list stale until something else triggers `fx gen`.
-    # TODO(https://fxbug.dev/564574581): This misses edits in other packages,
-    # e.g. to an `fx_package()`'s `test_components` defined in a different
-    # BUILD file than its `fx_test()`.
-    build_files = _main_workspace_build_files(
-        bazel_paths.fuchsia_dir,
-        all_suites + list(tests_by_label.keys()),
-    )
-
-    all_suites_set = {_normalize_label(s) for s in all_suites}
-    tests_by_suites: dict[tuple[str, ...], list[TestSpec]] = {}
-    for suites in unique_suite_tuples:
-        normalized_suites = {_normalize_label(s) for s in suites}
-        if normalized_suites == all_suites_set:
-            tests_by_suites[suites] = all_tests_json
-            continue
-
-        if all(s in tests_by_label for s in normalized_suites):
-            # `bazel_test_suite()` lists `fx_test()` labels directly, so
-            # there's nothing to expand.
-            suite_test_labels = normalized_suites
-        else:
-            # Expand the whole group in one loading-phase `bazel query`
-            # rather than one per `test_suite()`, because each Bazel
-            # invocation has a fixed overhead and groups can contain dozens
-            # of suites.
-            suite_test_labels = _query_tests(bazel_launcher, suites)
-
-        # Keep the cquery's order, which is also the order used when a group
-        # includes every suite.
-        tests_by_suites[suites] = [
-            test
-            for label, tests in tests_by_label.items()
-            if label in suite_test_labels
-            for test in tests
-        ]
-
-    # Return independent copies per suite file so in-place mutation of test
-    # entries by `build_tests_json.py` (for environment resolution and
-    # product_bundle_name suffixing) does not bleed across groups.
-    top_level_tests = copy.deepcopy(tests_by_suites.get(top_level_suites, []))
-    extra_tests_by_file = {
-        suite_file: copy.deepcopy(tests_by_suites.get(suites, []))
-        for suite_file, suites in extra_suites_by_file.items()
-    }
-
-    return BazelTestsJson(
-        tests=top_level_tests,
-        grouped_tests=extra_tests_by_file,
-        inputs={starlark_input} | build_files,
+    return (
+        tests_by_label,
+        package_manifests,
+        targets_missing_test_info,
+        device_test_debug_manifests,
     )
 
 
