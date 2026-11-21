@@ -50,6 +50,7 @@ exports_files(
         "//src/lib/fxl:__pkg__",
         "//src/media/audio/lib/wav:__pkg__",
         "//src/media/audio/services/ffxdaemon:__pkg__",
+        "//src/settings/light:__pkg__",
         "//src/settings/storage:__pkg__",
         "//src/sys/component_manager/lib/builtins:__pkg__",
         "//src/sys/fuzzing/common:__pkg__",
