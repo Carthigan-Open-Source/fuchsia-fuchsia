@@ -10,6 +10,8 @@
 #include <lib/zx/clock.h>
 #include <zircon/assert.h>
 
+#include <format>
+#include <string>
 #include <utility>
 
 #include <safemath/safe_math.h>
@@ -21,6 +23,17 @@
 #include "transfer_request_processor.h"
 
 namespace ufs {
+namespace {
+
+std::string FormatMibResult(const zx::result<uint32_t> &result, bool hex = false) {
+  if (result.is_error()) {
+    return result.status_string();
+  }
+  return hex ? std::format("0x{:02x}", result.value()) : std::format("{}", result.value());
+}
+
+}  // namespace
+
 zx::result<std::unique_ptr<DeviceManager>> DeviceManager::Create(
     Ufs &controller, TransferRequestProcessor &transfer_request_processor,
     InspectProperties &properties) {
@@ -1043,6 +1056,7 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   constexpr uint32_t kRxBitShift = 4;
   constexpr uint32_t kPwrMode = kFastMode << kRxBitShift | kFastMode;
   if (zx::result<> result = DmeSet(PA_PWRMode, kPwrMode); result.is_error()) {
+    LogRejectedPowerMode(tx_lanes, rx_lanes, max_rx_hs_gear, adapt_type, kPwrMode, result);
     return result.take_error();
   }
 
@@ -1097,7 +1111,50 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   properties_.pa_hs_series.Set(kHsSeries);
   properties_.power_mode.Set(kPwrMode);
 
+  if (!uic_power_mode_logged_) {
+    fdf::info("Configured UIC power mode: HS-G{}, tx_lanes={}, rx_lanes={}", max_rx_hs_gear,
+              tx_lanes, rx_lanes);
+    uic_power_mode_logged_ = true;
+  }
+
   return zx::ok();
+}
+
+void DeviceManager::LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, uint32_t gear,
+                                         uint32_t adapt_type, uint32_t pwr_mode,
+                                         const zx::result<> &status) {
+  // Snapshot error registers before the diagnostic DME reads below so HCS/IS/UEC* reflect the
+  // rejected PA_PWRMode rather than any side effect or timeout from the best-effort reads.
+  controller_.DumpErrorRegisters();
+
+  // Skip remaining MIB reads once a UIC command times out (5 s each) so a stuck UIC path does not
+  // stall bring-up or error recovery behind 7 sequential timeouts.
+  bool timed_out = status.status_value() == ZX_ERR_TIMED_OUT;
+  auto read_mib = [&](auto read_fn, bool hex = false) -> std::string {
+    if (timed_out) {
+      return "skipped";
+    }
+    const zx::result<uint32_t> val = read_fn();
+    if (val.status_value() == ZX_ERR_TIMED_OUT) {
+      timed_out = true;
+    }
+    return FormatMibResult(val, hex);
+  };
+
+  const std::string conn_tx = read_mib([&] { return DmeGet(PA_ConnectedTxDataLanes); });
+  const std::string conn_rx = read_mib([&] { return DmeGet(PA_ConnectedRxDataLanes); });
+  const std::string avail_tx = read_mib([&] { return DmeGet(PA_AvailTxDataLanes); });
+  const std::string avail_rx = read_mib([&] { return DmeGet(PA_AvailRxDataLanes); });
+  const std::string local_max_gear = read_mib([&] { return DmeGet(PA_MaxRxHSGear); });
+  const std::string peer_max_gear = read_mib([&] { return DmePeerGet(PA_MaxRxHSGear); });
+  const std::string current_pwr_mode = read_mib([&] { return DmeGet(PA_PWRMode); }, /*hex=*/true);
+
+  fdf::error(
+      "PA_PWRMode=0x{:02x} rejected ({}): req(tx_lanes={}, rx_lanes={}, gear={}, adapt={}), "
+      "conn(tx={}, rx={}), avail(tx={}, rx={}), max_rx_hs_gear(local={}, peer={}), "
+      "current_pwr_mode={}",
+      pwr_mode, status, tx_lanes, rx_lanes, gear, adapt_type, conn_tx, conn_rx, avail_tx, avail_rx,
+      local_max_gear, peer_max_gear, current_pwr_mode);
 }
 
 zx::result<> DeviceManager::RestoreDeviceAndLinkConfig() {

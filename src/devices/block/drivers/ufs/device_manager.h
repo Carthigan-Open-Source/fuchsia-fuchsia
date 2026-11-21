@@ -248,6 +248,8 @@ class DeviceManager {
   zx::result<> ConfigureReferenceClock();
   zx::result<> ConfigureUniproAttributes();
   zx::result<> ConfigureUicPowerMode();
+  void LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, uint32_t gear,
+                            uint32_t adapt_type, uint32_t pwr_mode, const zx::result<> &status);
 
   zx::result<> SetPowerCondition(scsi::PowerCondition power_condition) TA_REQ(power_lock_);
 
@@ -319,6 +321,9 @@ class DeviceManager {
   // Set after the first ConfigureUniproAttributes() so applied timing quirks are logged at info
   // level on initial boot and at debug level on each PowerDown resume.
   bool unipro_timing_configured_ = false;
+  // Set after the first successful ConfigureUicPowerMode() so the chosen gear and lanes are logged
+  // once at info level across initial bring-up and PowerDown resumes.
+  bool uic_power_mode_logged_ = false;
 
   // Power management.
   //

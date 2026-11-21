@@ -1150,6 +1150,15 @@ zx::result<> Ufs::InitController() {
   return zx::ok();
 }
 
+void Ufs::ClearLinkStartupUicErrors() {
+  const fdf::MmioBuffer& mmio = GetMmio();
+  // Read UECPA and UECDL once before clearing IS.UE: both are read-to-clear (UFSHCI 3.0
+  // sections 5.3.5-5.3.6), so stale link-startup errors do not pollute later error dumps.
+  std::ignore = HostUicErrorCodePhyAdapterLayerReg::Get().ReadFrom(&mmio);
+  std::ignore = HostUicErrorCodeDataLinkLayerReg::Get().ReadFrom(&mmio);
+  InterruptStatusReg::Get().FromValue(0).set_uic_error(true).WriteTo(&mmio);
+}
+
 zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
   const fdf::MmioBuffer& mmio = mmio_.value();
 
@@ -1168,7 +1177,7 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
   fdf::info("UFS device found");
 
   // Clear any residual UIC error flags from link startup and configure operational interrupts.
-  InterruptStatusReg::Get().FromValue(0).set_uic_error(true).WriteTo(&mmio);
+  ClearLinkStartupUicErrors();
   InterruptEnableReg::Get()
       .FromValue(0)
       .set_crypto_engine_fatal_error_enable(true)
@@ -1394,7 +1403,7 @@ zx::result<> Ufs::ReinitAfterPowerDown() {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
-  InterruptStatusReg::Get().FromValue(0).set_uic_error(true).WriteTo(&mmio);
+  ClearLinkStartupUicErrors();
   InterruptEnableReg::Get()
       .FromValue(0)
       .set_crypto_engine_fatal_error_enable(true)

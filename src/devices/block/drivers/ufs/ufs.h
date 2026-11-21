@@ -387,6 +387,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
 
   virtual bool SupportsPowerDownSuspend() const { return false; }
   virtual bool SupportsRuntimePowerManagement() const { return SupportsPowerDownSuspend(); }
+  virtual uint32_t UicCommandTimeoutUsec() const { return kUicTimeoutUsec; }
 
   // Returns true if any inline encryption key slot has been programmed. Key slot state (UFSHCI
   // CRYPTOCFG and, on platforms where the key table lives inside the host controller power domain,
@@ -493,6 +494,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   zx::result<> InitMmioBuffer();
   zx::result<> InitController();
   zx::result<> InitDeviceInterface(inspect::Node &controller_node);
+  void ClearLinkStartupUicErrors();
   zx::result<> GetControllerDescriptor();
   zx::result<uint32_t> AddLogicalUnits();
 

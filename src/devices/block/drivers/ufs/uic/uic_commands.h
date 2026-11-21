@@ -102,11 +102,7 @@ class UicCommand {
 
  protected:
   explicit UicCommand(Ufs &ufs, UicCommandOpcode opcode, uint16_t mib_attribute = 0,
-                      uint16_t gen_selector_index = 0)
-      : controller_(ufs),
-        opcode_(opcode),
-        mib_attribute_(mib_attribute),
-        gen_selector_index_(gen_selector_index) {}
+                      uint16_t gen_selector_index = 0);
 
   zx::result<> SendUicCommand();
 

@@ -283,6 +283,9 @@ void UicCmdProcessor::DefaultDmePeerGetHandler(UfsMockDevice &mock_device, uint3
 
   uint32_t mib_value = 0;
   switch (key.attribute) {
+    case PA_MaxRxHSGear:
+      mib_value = kMaxGear;
+      break;
     case PA_TActivate:
       mib_value = kTActivate;
       break;
