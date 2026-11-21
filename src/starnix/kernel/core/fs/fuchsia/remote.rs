@@ -143,7 +143,7 @@ pub struct RemoteFs<I> {
     // The rights used for the root node.
     root_rights: fio::Flags,
 
-    /// Casefold support is only assumed if QueryFilesystem exists and fs_type is Fxfs.
+    /// Whether casefolding is enabled for this mount via the `casefold` mount option.
     casefold: bool,
 
     name: &'static str,
@@ -378,6 +378,11 @@ impl<'a> LookupFactory<'a> {
         let fio::NodeAttributes2 { mutable_attributes: mutable, immutable_attributes: immutable } =
             attributes;
 
+        let mode = get_mode_from_fidl(mutable, immutable, RemoteFs::<I>::root_rights(fs));
+        if mutable.casefold.unwrap_or(false) && (!fs.has_casefold_support() || !mode.is_dir()) {
+            return error!(EUCLEAN);
+        }
+
         let id = immutable.id.unwrap_or(fio::INO_UNKNOWN);
         let node_id = if RemoteFs::<I>::has_remote_ids(fs) {
             if id == fio::INO_UNKNOWN {
@@ -405,13 +410,7 @@ impl<'a> LookupFactory<'a> {
                 node_id,
                 ops,
                 fs,
-                FsNodeInfo {
-                    rdev,
-                    ..FsNodeInfo::new(
-                        get_mode_from_fidl(mutable, immutable, RemoteFs::<I>::root_rights(fs)),
-                        owner,
-                    )
-                },
+                FsNodeInfo { rdev, ..FsNodeInfo::new(mode, owner) },
                 FsNodeFlags::empty(),
             );
             if fsverity_enabled {
@@ -498,17 +497,26 @@ impl<I: SyncIo> RemoteFs<I> {
     pub fn new_with_io(
         root_io: I,
         root_rights: fio::Flags,
+        options: &FileSystemOptions,
         name: &'static str,
     ) -> Result<(RemoteFs<I>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
+        let casefold = match options.params.get(FsStr::new(b"casefold")) {
+            Some(val) if val.is_empty() => true,
+            Some(_) => return error!(EINVAL),
+            None => false,
+        };
         let vfs_type = root_io
             .query_filesystem()
             .ok()
             .and_then(|i| fidl_fuchsia_fs::VfsType::from_primitive(i.fs_type));
-        let (use_remote_ids, casefold) = match vfs_type {
+        let (use_remote_ids, supports_casefold) = match vfs_type {
             Some(fidl_fuchsia_fs::VfsType::Fxfs) => (true, true),
             Some(fidl_fuchsia_fs::VfsType::Erofs) => (true, false),
             _ => (false, false),
         };
+        if casefold && !supports_casefold {
+            return error!(EINVAL);
+        }
 
         // The OnRepresentation response will return an initial set of `attrs`.
         let default_mode = if root_rights.contains(fio::PERM_WRITABLE) {
@@ -535,6 +543,9 @@ impl<I: SyncIo> RemoteFs<I> {
                 Factory::new(&mut node_info, false),
             )
             .map_err(map_sync_io_client_error)?;
+        if node_info.casefold && (!casefold || !node_info.mode.is_dir()) {
+            return error!(EUCLEAN);
+        }
 
         Ok((
             RemoteFs { use_remote_ids, root_io, root_rights, casefold, name },
@@ -553,10 +564,11 @@ impl RemoteFs<RemoteIo> {
     pub fn new(
         root: zx::Channel,
         root_rights: fio::Flags,
+        options: &FileSystemOptions,
         name: &'static str,
     ) -> Result<(RemoteFs<RemoteIo>, Box<dyn FsNodeOps>, FsNodeInfo, u64), Errno> {
         let root_io = RemoteIo::new(fio::NodeSynchronousProxy::new(root));
-        Self::new_with_io(root_io, root_rights, name)
+        Self::new_with_io(root_io, root_rights, options, name)
     }
 
     pub fn new_fs(
@@ -565,7 +577,8 @@ impl RemoteFs<RemoteIo> {
         options: FileSystemOptions,
         rights: fio::Flags,
     ) -> Result<FileSystemHandle, Errno> {
-        let (remotefs, root_node, info, node_id) = RemoteFs::new(root, rights, "remotefs")?;
+        let (remotefs, root_node, info, node_id) =
+            RemoteFs::new(root, rights, &options, "remotefs")?;
 
         if !rights.contains(fio::PERM_WRITABLE) {
             options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
@@ -1087,11 +1100,14 @@ fn new_remote_fs_node_file(
 ) -> Result<FileHandle, Errno> {
     let fs = remote_null_fs(current_task)?;
     let is_xattr_labeled = security::fs_is_xattr_labeled(&fs);
-    let mut query = MODE_ATTRIBUTES | NODE_INFO_ATTRIBUTES;
+    let mut query = MODE_ATTRIBUTES | NODE_INFO_ATTRIBUTES | fio::NodeAttributesQuery::CASEFOLD;
     if is_xattr_labeled {
         query |= fio::NodeAttributesQuery::SELINUX_CONTEXT;
     }
     let (mutable, mut immutable) = io.attr_get(query).map_err(map_sync_io_client_error)?;
+    if mutable.casefold.unwrap_or(false) {
+        return error!(EUCLEAN);
+    }
     immutable.protocols.get_or_insert(if is_dir {
         fio::NodeProtocolKinds::DIRECTORY
     } else {
@@ -3893,7 +3909,11 @@ mod test {
             let fs = RemoteFs::new_fs(
                 &kernel,
                 client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                FileSystemOptions {
+                    source: FlyByteStr::new(b"/"),
+                    params: MountParams::parse(b"casefold".into()).expect("parse params"),
+                    ..Default::default()
+                },
                 rights,
             )
             .expect("new_fs failed");
@@ -3927,7 +3947,11 @@ mod test {
             let fs = RemoteFs::new_fs(
                 &kernel,
                 client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                FileSystemOptions {
+                    source: FlyByteStr::new(b"/"),
+                    params: MountParams::parse(b"casefold".into()).expect("parse params"),
+                    ..Default::default()
+                },
                 rights,
             )
             .expect("new_fs failed");
@@ -5925,7 +5949,11 @@ mod test {
             let fs = RemoteFs::new_fs(
                 &kernel,
                 client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                FileSystemOptions {
+                    source: FlyByteStr::new(b"/"),
+                    params: MountParams::parse(b"casefold".into()).expect("parse params"),
+                    ..Default::default()
+                },
                 rights,
             )
             .expect("new_fs failed");
@@ -6374,6 +6402,7 @@ mod test {
             let (remotefs, root_node, info, node_id) = RemoteFs::new_with_io(
                 mock_io,
                 fio::PERM_READABLE | fio::PERM_WRITABLE,
+                &FileSystemOptions::default(),
                 "mock_remotefs",
             )
             .expect("new_with_io failed");

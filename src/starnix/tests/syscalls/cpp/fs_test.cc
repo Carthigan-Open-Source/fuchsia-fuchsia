@@ -1978,49 +1978,53 @@ class FsCasefoldTest : public ::testing::TestWithParam<std::string_view> {
     }
 
     std::string_view fs_type = GetParam();
-    std::string base_dir;
-
-    if (fs_type == "fxfs") {
-      if (!test_helper::IsStarnix()) {
-        GTEST_SKIP() << "Fxfs is only available on Starnix";
-      }
-      const char *dir = getenv("MUTABLE_STORAGE");
-      if (dir == nullptr) {
-        GTEST_SKIP() << "MUTABLE_STORAGE environment variable is not set";
-      }
-      temp_dir_.emplace(dir);
-      base_dir = temp_dir_->path();
-    } else {
-      temp_dir_.emplace();
-      base_dir = temp_dir_->path() + "/mount";
-
-      std::string source = "none";
-      if (fs_type != "tmpfs") {
-        auto loop = CreateLoopDeviceForImage(temp_dir_->path() + "/fs.img", fs_type);
-        if (loop.is_error()) {
-          GTEST_SKIP() << "mkfs." << fs_type << " not available";
-        }
-        loop_device_ = std::move(loop.value());
-        source = loop_device_->path();
-      }
-
-      const char *data = (fs_type == "tmpfs") ? "casefold" : nullptr;
-      auto mount = test_helper::ScopedMount::CreateDirAndMount(source, base_dir,
-                                                               std::string(fs_type), 0, data);
-      if (mount.is_error()) {
-        int err = mount.error_value();
-        // Linux kernels prior to 6.10 (or built without CONFIG_UNICODE) reject the tmpfs
-        // "casefold" mount option with EINVAL; Starnix always supports it and must not skip.
-        bool tmpfs_on_starnix = (fs_type == "tmpfs") && test_helper::IsStarnix();
-        if (!tmpfs_on_starnix && (err == EINVAL || err == ENODEV || err == EOPNOTSUPP)) {
-          GTEST_SKIP() << "Mount " << fs_type << " failed: " << strerror(err);
-        }
-        FAIL() << "Mount " << fs_type << " failed: " << strerror(err);
-      }
-      scoped_mount_ = std::move(mount.value());
+    if (fs_type == "fxfs" && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "Fxfs is only available on Starnix";
     }
 
-    base_dir_ = base_dir;
+    temp_dir_.emplace();
+    ASSERT_FALSE(temp_dir_->path().empty());
+    std::string mount_dir = temp_dir_->path() + "/mount";
+
+    std::string source = "none";
+    std::string mount_fs_type(fs_type);
+    const char *data = nullptr;
+    if (fs_type == "fxfs") {
+      source = "/data";
+      mount_fs_type = "remotefs";
+      data = "casefold";
+    } else if (fs_type == "tmpfs") {
+      data = "casefold";
+    } else {
+      auto loop = CreateLoopDeviceForImage(temp_dir_->path() + "/fs.img", fs_type);
+      if (loop.is_error()) {
+        GTEST_SKIP() << "mkfs." << fs_type << " not available";
+      }
+      loop_device_ = std::move(loop.value());
+      source = loop_device_->path();
+    }
+
+    auto mount =
+        test_helper::ScopedMount::CreateDirAndMount(source, mount_dir, mount_fs_type, 0, data);
+    if (mount.is_error()) {
+      int err = mount.error_value();
+      // Linux kernels prior to 6.10 (or built without CONFIG_UNICODE) reject the tmpfs
+      // "casefold" mount option with EINVAL; Starnix always supports it and must not skip.
+      bool must_succeed = test_helper::IsStarnix() && (fs_type == "fxfs" || fs_type == "tmpfs");
+      if (!must_succeed && (err == EINVAL || err == ENODEV || err == EOPNOTSUPP)) {
+        GTEST_SKIP() << "Mount " << fs_type << " failed: " << strerror(err);
+      }
+      FAIL() << "Mount " << fs_type << " failed: " << strerror(err);
+    }
+    scoped_mount_ = std::move(mount.value());
+
+    if (fs_type == "fxfs") {
+      mount_temp_dir_.emplace(mount_dir);
+      ASSERT_FALSE(mount_temp_dir_->path().empty());
+      base_dir_ = mount_temp_dir_->path();
+    } else {
+      base_dir_ = mount_dir;
+    }
     auto casefold_dir = CreateCasefoldDir(base_dir_ + "/casefold_dir");
     ASSERT_THAT(casefold_dir, SyscallResultIsOk());
     casefold_dir_ = std::move(casefold_dir.value());
@@ -2045,6 +2049,7 @@ class FsCasefoldTest : public ::testing::TestWithParam<std::string_view> {
   std::optional<test_helper::ScopedTempDir> temp_dir_;
   std::optional<test_helper::ScopedLoopDevice> loop_device_;
   std::optional<test_helper::ScopedMount> scoped_mount_;
+  std::optional<test_helper::ScopedTempDir> mount_temp_dir_;
   std::string base_dir_;
   std::string casefold_dir_;
 };

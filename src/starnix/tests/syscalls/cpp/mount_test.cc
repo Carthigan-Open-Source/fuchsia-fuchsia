@@ -5,9 +5,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
 #include <mntent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -965,6 +967,111 @@ TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
               SyscallFailsWithErrno(EACCES));
   ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/pkg/data/foo"),
               SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(MountTest, RemotevolCasefoldDisabledByDefault) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotevolCasefoldDisabledByDefault is Starnix-specific.";
+  }
+  const char *mutable_storage = getenv("MUTABLE_STORAGE");
+  if (mutable_storage == nullptr) {
+    GTEST_SKIP() << "MUTABLE_STORAGE environment variable is not set.";
+  }
+  auto mount_info = test_helper::ReadMountInfoLine(mutable_storage);
+  if (!mount_info.has_value() || mount_info->fs_type != "remotevol") {
+    GTEST_SKIP() << mutable_storage << " is not a remotevol mount.";
+  }
+  test_helper::ScopedTempDir data_temp_dir(mutable_storage);
+  ASSERT_FALSE(data_temp_dir.path().empty());
+  EXPECT_THAT(test_helper::SetCasefold(data_temp_dir.path(), /* enable = */ true),
+              SyscallResultIsErrno(EOPNOTSUPP));
+}
+
+TEST_F(MountTest, RemotefsCasefoldInvalidMountOptions) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsCasefoldInvalidMountOptions is Starnix-specific.";
+  }
+  auto mount_dir = TestPath("casefold_opt_mount");
+  ASSERT_SUCCESS(MakeDir("casefold_opt_mount"));
+
+  // Invalid `casefold=<value>` and `casefold` on non-Fxfs `/pkg` mounts fail with `EINVAL`.
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold=1"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/pkg/data/system", mount_dir, "remotefs", MS_RDONLY,
+                                              "casefold"),
+              SyscallResultIsErrno(EINVAL));
+}
+
+TEST_F(MountTest, RemotefsCasefoldDisabledByDefault) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsCasefoldDisabledByDefault is Starnix-specific.";
+  }
+  auto mount_dir = TestPath("casefold_opt_mount");
+  auto default_mount =
+      test_helper::ScopedMount::CreateDirAndMount("/data", mount_dir, "remotefs", 0, nullptr);
+  ASSERT_THAT(default_mount, SyscallResultIsOk());
+  test_helper::ScopedTempDir subdir(mount_dir);
+  ASSERT_FALSE(subdir.path().empty());
+  EXPECT_THAT(test_helper::SetCasefold(subdir.path(), /* enable = */ true),
+              SyscallResultIsErrno(EOPNOTSUPP));
+}
+
+TEST_F(MountTest, RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP()
+        << "MountTest.RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory is Starnix-specific.";
+  }
+
+  auto mount_dir = TestPath("preexisting_mount");
+  ASSERT_SUCCESS(MakeDir("preexisting_mount"));
+  std::string work_dirname;
+
+  // Unwinds only after inner `ScopedMount` blocks unmount `mount_dir`, so `/data` is never
+  // mounted concurrently under multiple writable `remotefs` mounts.
+  auto cleanup = fit::defer([&] {
+    if (work_dirname.empty()) {
+      return;
+    }
+    auto cf_mount = test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold");
+    if (cf_mount.is_ok()) {
+      files::DeletePath(mount_dir + "/" + work_dirname, /* recursive = */ true);
+    }
+  });
+
+  // Populate a `+F` directory and a normal directory via a `casefold`-enabled mount.
+  {
+    auto cf_mount = test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold");
+    ASSERT_THAT(cf_mount, SyscallResultIsOk());
+    std::string work_path = mount_dir + "/casefold_preexisting_XXXXXX";
+    ASSERT_NE(mkdtemp(work_path.data()), nullptr) << strerror(errno);
+    work_dirname = files::GetBaseName(work_path);
+    ASSERT_THAT(mkdir((work_path + "/cf_dir").c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetCasefold(work_path + "/cf_dir", /* enable = */ true),
+                SyscallResultIsOk());
+    ASSERT_TRUE(files::WriteFile(work_path + "/cf_dir/file.txt", "hello"));
+    ASSERT_THAT(mkdir((work_path + "/normal_dir").c_str(), 0755), SyscallSucceeds());
+  }
+
+  std::string remote_work_dir = "/data/" + work_dirname;
+
+  // Mounting the `+F` directory directly as root without `casefold` fails with `EUCLEAN`.
+  EXPECT_THAT(test_helper::ScopedMount::Mount(remote_work_dir + "/cf_dir", mount_dir, "remotefs", 0,
+                                              nullptr),
+              SyscallResultIsErrno(EUCLEAN));
+
+  // Mounting the parent without `casefold` succeeds for normal directories, while looking up or
+  // traversing through the `+F` subdirectory fails with `EUCLEAN`.
+  {
+    auto default_mount =
+        test_helper::ScopedMount::Mount(remote_work_dir, mount_dir, "remotefs", 0, nullptr);
+    ASSERT_THAT(default_mount, SyscallResultIsOk());
+    EXPECT_THAT(access((mount_dir + "/normal_dir").c_str(), F_OK), SyscallSucceeds());
+    EXPECT_THAT(access((mount_dir + "/cf_dir").c_str(), F_OK), SyscallFailsWithErrno(EUCLEAN));
+    EXPECT_THAT(access((mount_dir + "/cf_dir/file.txt").c_str(), F_OK),
+                SyscallFailsWithErrno(EUCLEAN));
+    EXPECT_THAT(access((mount_dir + "/cf_dir/FILE.TXT").c_str(), F_OK),
+                SyscallFailsWithErrno(EUCLEAN));
+  }
 }
 
 // Verifies that permissions changed via `chmod` on a special file (like a socket) in a remote

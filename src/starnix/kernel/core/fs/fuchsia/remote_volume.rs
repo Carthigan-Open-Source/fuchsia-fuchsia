@@ -424,7 +424,7 @@ pub fn new_remote_vol(
     let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
 
     let (remotefs, root_node, info, node_id) =
-        RemoteFs::new(root.into_channel(), rights, "remotevol")?;
+        RemoteFs::new(root.into_channel(), rights, &options, "remotevol")?;
 
     let use_remote_ids = remotefs.use_remote_ids();
     let remotevol = RemoteVolume { remotefs, exposed_dir_proxy, crypt_service };
@@ -460,9 +460,13 @@ mod test {
         let device = fixture.fs().device();
 
         let crashed_device = spawn_kernel_and_run(async move |current_task| {
-            let (remotefs, root_node, info, node_id) =
-                RemoteFs::new(client, fio::PERM_READABLE | fio::PERM_WRITABLE, "remotevol")
-                    .expect("RemoteFs::new failed");
+            let (remotefs, root_node, info, node_id) = RemoteFs::new(
+                client,
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                &FileSystemOptions::default(),
+                "remotevol",
+            )
+            .expect("RemoteFs::new failed");
             let remotevol = RemoteVolume {
                 remotefs,
                 exposed_dir_proxy: fio::DirectorySynchronousProxy::new(zx::Channel::create().0),
