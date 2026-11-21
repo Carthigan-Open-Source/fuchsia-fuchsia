@@ -3074,7 +3074,7 @@ assembly_input_bundle(
     auto_include_in = [
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:testing_support.bootfs_files_package",
+    bootfs_files_package = "//src/tests/microbenchmarks/config:bootfs",
     cache_packages = [
         # test-manager and all of its runners:
         "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg",

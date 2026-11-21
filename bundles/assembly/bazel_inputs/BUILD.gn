@@ -1051,7 +1051,6 @@ group("tracing") {
 group("testing_support") {
   testonly = true
   deps = [
-    ":testing_support.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/connectivity/network/testing/netemul/runner:package",
     "//bundles/assembly/bazel_inputs/src/lib/fuchsia-component-test/realm_builder_server:pkg",
     "//bundles/assembly/bazel_inputs/src/performance/cpu_profiler",
@@ -1077,17 +1076,6 @@ group("testing_support") {
     "//bundles/assembly/bazel_inputs/src/sys/test_runners/stress_test:stress-test-runner",
     "//bundles/assembly/bazel_inputs/src/sys/testing",
   ]
-}
-
-fuchsia_package("testing_support.bootfs_files_package") {
-  testonly = true
-  deps = [ "//src/tests/microbenchmarks/config:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "testing_support.bootfs_files_package.bazel_input") {
-  testonly = true
-  package = ":testing_support.bootfs_files_package"
 }
 
 group("camera") {
