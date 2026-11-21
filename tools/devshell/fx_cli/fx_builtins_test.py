@@ -352,6 +352,198 @@ class BuiltinsTest(unittest.TestCase):
         )
         self.assertEqual(err_unk.getvalue(), "")
 
+    def test_help_legacy_sibling_fx_metadata(self) -> None:
+        contrib_dir = self.fuchsia_dir / "tools" / "devshell" / "contrib"
+        wrapper_dir = contrib_dir / "lib" / "test"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        wrapper = wrapper_dir / "python_wrapper.sh"
+        wrapper.write_text(
+            "#!/bin/bash\n### Shared wrapper without doc comments\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+        # Symlink wrapper paired with sibling .fx file containing ## doc comments.
+        wrapped_cmd = contrib_dir / "wrapped-cmd"
+        wrapped_cmd.symlink_to(pathlib.Path("lib/test/python_wrapper.sh"))
+        (contrib_dir / "wrapped-cmd.fx").write_text(
+            "#### CATEGORY=Test\n"
+            "### Wrapped command summary\n"
+            "## usage: fx wrapped-cmd [--verbose]\n"
+            "##\n"
+            "## Runs in _FX_BUILD_DIR.\n",
+            encoding="utf-8",
+        )
+        out_wrapped = io.StringIO()
+        err_wrapped = io.StringIO()
+        rc_wrapped = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["wrapped-cmd"],
+            build_dir_override="out/custom",
+            stdout=out_wrapped,
+            stderr=err_wrapped,
+        )
+        self.assertEqual(rc_wrapped, 0)
+        self.assertEqual(err_wrapped.getvalue(), "")
+        self.assertIn(
+            "usage: fx wrapped-cmd [--verbose]", out_wrapped.getvalue()
+        )
+        self.assertIn(
+            f"Runs in {self.fuchsia_dir / 'out' / 'custom'}.",
+            out_wrapped.getvalue(),
+        )
+        self.assertNotIn("No help found", out_wrapped.getvalue())
+        self.assertIn(
+            "Global fx options: fx [OPTION] wrapped-cmd ...",
+            out_wrapped.getvalue(),
+        )
+
+        # Binary executable paired with sibling .fx metadata uses the .fx docs.
+        bin_cmd = contrib_dir / "bin-cmd"
+        bin_cmd.write_bytes(b"\x7fELF\x00binary-tool")
+        bin_cmd.chmod(0o755)
+        (contrib_dir / "bin-cmd.fx").write_text(
+            "#### CATEGORY=Diagnostic\n" "## usage: fx bin-cmd [--check]\n",
+            encoding="utf-8",
+        )
+        out_bin = io.StringIO()
+        err_bin = io.StringIO()
+        rc_bin = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["bin-cmd"],
+            stdout=out_bin,
+            stderr=err_bin,
+        )
+        self.assertEqual(rc_bin, 0)
+        self.assertEqual(err_bin.getvalue(), "")
+        self.assertIn("usage: fx bin-cmd [--check]", out_bin.getvalue())
+        self.assertNotIn("is a host tool and no metadata", out_bin.getvalue())
+        self.assertIn(
+            "Global fx options: fx [OPTION] bin-cmd ...",
+            out_bin.getvalue(),
+        )
+
+        # Binary executable without sibling .fx reports host tool without metadata.
+        bin_no_meta = contrib_dir / "bin-no-meta"
+        bin_no_meta.write_bytes(b"\x7fELF\x00binary-tool")
+        bin_no_meta.chmod(0o755)
+        out_bin_no_meta = io.StringIO()
+        rc_bin_no_meta = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["bin-no-meta"],
+            stdout=out_bin_no_meta,
+        )
+        self.assertEqual(rc_bin_no_meta, 0)
+        self.assertIn(
+            "'//tools/devshell/contrib/bin-no-meta' is a host tool and no metadata was found. "
+            "Try running `fx bin-no-meta -h`",
+            out_bin_no_meta.getvalue(),
+        )
+
+        # Sibling .fx takes precedence when both <cmd> and <cmd>.fx exist.
+        both_cmd = contrib_dir / "both-cmd"
+        both_cmd.write_text(
+            "#!/bin/bash\n## Script doc should be shadowed.\n",
+            encoding="utf-8",
+        )
+        both_cmd.chmod(0o755)
+        (contrib_dir / "both-cmd.fx").write_text(
+            "## Metadata doc takes precedence.\n",
+            encoding="utf-8",
+        )
+        out_both = io.StringIO()
+        rc_both = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["both-cmd"],
+            stdout=out_both,
+        )
+        self.assertEqual(rc_both, 0)
+        self.assertIn("Metadata doc takes precedence.", out_both.getvalue())
+        self.assertNotIn("Script doc should be shadowed.", out_both.getvalue())
+
+        # Sibling .fx without ## lines prints "No help found" instead of wrapper docs.
+        wrapper_with_docs = wrapper_dir / "documented_wrapper.sh"
+        wrapper_with_docs.write_text(
+            "#!/bin/bash\n## Generic wrapper doc should not leak.\n",
+            encoding="utf-8",
+        )
+        wrapper_with_docs.chmod(0o755)
+        nodoc_wrapped = contrib_dir / "nodoc-wrapped"
+        nodoc_wrapped.symlink_to(pathlib.Path("lib/test/documented_wrapper.sh"))
+        (contrib_dir / "nodoc-wrapped.fx").write_text(
+            "#### CATEGORY=Documentation\n### Summary only\n",
+            encoding="utf-8",
+        )
+        out_nodoc_wrapped = io.StringIO()
+        rc_nodoc_wrapped = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["nodoc-wrapped"],
+            stdout=out_nodoc_wrapped,
+        )
+        self.assertEqual(rc_nodoc_wrapped, 0)
+        self.assertIn(
+            "No help found. Try `fx nodoc-wrapped -h`",
+            out_nodoc_wrapped.getvalue(),
+        )
+        self.assertNotIn(
+            "Generic wrapper doc should not leak.",
+            out_nodoc_wrapped.getvalue(),
+        )
+
+        # Vendor command paired with sibling .fx metadata uses the .fx docs.
+        vendor_dir = (
+            self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        )
+        vendor_dir.mkdir(parents=True, exist_ok=True)
+        vendor_cmd = vendor_dir / "acme-wrapped"
+        vendor_cmd.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        vendor_cmd.chmod(0o755)
+        (vendor_dir / "acme-wrapped.fx").write_text(
+            "## usage: fx acme-wrapped\n",
+            encoding="utf-8",
+        )
+        out_vendor = io.StringIO()
+        rc_vendor = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["acme-wrapped"],
+            stdout=out_vendor,
+        )
+        self.assertEqual(rc_vendor, 0)
+        self.assertIn("usage: fx acme-wrapped", out_vendor.getvalue())
+
+        # Normal text script with no sibling .fx and no ## lines prints "No help found".
+        plain_nodoc = contrib_dir / "plain-nodoc"
+        plain_nodoc.write_text("#!/bin/bash\necho hi\n", encoding="utf-8")
+        plain_nodoc.chmod(0o755)
+        out_plain = io.StringIO()
+        rc_plain = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["plain-nodoc"],
+            stdout=out_plain,
+        )
+        self.assertEqual(rc_plain, 0)
+        self.assertIn(
+            "No help found. Try `fx plain-nodoc -h`", out_plain.getvalue()
+        )
+        self.assertIn(
+            "Global fx options: fx [OPTION] plain-nodoc ...",
+            out_plain.getvalue(),
+        )
+
+        # Standalone .fx metadata file (no sibling executable) still prints its docs.
+        (contrib_dir / "only-meta.fx").write_text(
+            "## usage: fx only-meta\n",
+            encoding="utf-8",
+        )
+        out_only_meta = io.StringIO()
+        rc_only_meta = fx_builtins.run_help(
+            self.fuchsia_dir,
+            ["only-meta"],
+            stdout=out_only_meta,
+        )
+        self.assertEqual(rc_only_meta, 0)
+        self.assertIn("usage: fx only-meta", out_only_meta.getvalue())
+
     @mock.patch.object(fx_builtins, "subprocess", autospec=True, spec_set=True)
     def test_help_bare_and_short_flags_print_usage_directly(
         self, mock_subprocess: mock.MagicMock

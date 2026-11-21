@@ -203,6 +203,14 @@ def _extract_doc_comments(
     )
 
 
+def _resolve_legacy_help_path(exec_path: pathlib.Path) -> pathlib.Path:
+    if not exec_path.name.endswith(".fx"):
+        sibling_fx = exec_path.with_name(f"{exec_path.name}.fx")
+        if sibling_fx.is_file():
+            return sibling_fx
+    return exec_path
+
+
 _PLATFORM_ASSIGN_RE = re.compile(r'^readonly\s+([A-Z0-9_]+)="([^"]+)"')
 _PLATFORM_APPEND_RE = re.compile(r'^PREBUILT_ALL_PATHS\+="([^"]+)"')
 _PLATFORM_VAR_REF_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
@@ -557,8 +565,9 @@ def run_help(
         if exec_path_str:
             exec_path = pathlib.Path(exec_path_str)
             if exec_path.is_file():
-                if _is_text_file(exec_path):
-                    doc_lines = _extract_doc_comments(exec_path, bdir_str)
+                help_path = _resolve_legacy_help_path(exec_path)
+                if _is_text_file(help_path):
+                    doc_lines = _extract_doc_comments(help_path, bdir_str)
                     if doc_lines:
                         for dline in doc_lines:
                             print(dline, file=out)
@@ -569,7 +578,7 @@ def run_help(
                         )
                     out.write(_format_global_options(cmd_name, fuchsia_dir))
                     return 0
-                rel_str = builder._relative(exec_path, fuchsia_dir)
+                rel_str = builder._relative(help_path, fuchsia_dir)
                 print(
                     f"'{rel_str}' is a host tool and no metadata was found. "
                     f"Try running `fx {cmd_name} -h`",
