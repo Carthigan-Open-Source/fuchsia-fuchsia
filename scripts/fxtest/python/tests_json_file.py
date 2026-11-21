@@ -43,6 +43,10 @@ class TestSection:
     # If the test runs on the device, this is the URL of the test to execute.
     package_url: str | None = None
 
+    # Package manifests to publish before running the test, relative to the
+    # build directory.
+    package_manifests: list[str] | None = None
+
     # If the test runs a host executable or script (including pure device
     # tests), this is the path to execute.
     path: str | None = None
