@@ -22,7 +22,8 @@ from libs.proc.runner import (
 )
 from libs.ssh import formatter
 from libs.ssh import settings as ssh_settings
-from mobly import logger
+
+_LOGGER = logging.getLogger(__name__)
 
 
 # TODO(https://fxbug.dev/567167756): Merge SshConnection and SSHProvider into a
@@ -58,13 +59,6 @@ class SshConnection(Runner):
         self._main_ssh_proc: subprocess.Popen[bytes] | None = None
         self._main_ssh_tempdir: str | None = None
 
-        self.log = logger.PrefixLoggerAdapter(
-            logging.getLogger(),
-            {
-                logger.PrefixLoggerAdapter.EXTRA_KEY_LOG_PREFIX: f"[SshConnection | {self._settings.hostname}]",
-            },
-        )
-
     def __enter__(self) -> Self:
         return self
 
@@ -99,8 +93,8 @@ class SshConnection(Runner):
                     not os.path.exists(socket_path)
                     or self._main_ssh_proc.poll() is not None
                 ):
-                    self.log.debug(
-                        "main ssh connection to %s is down.",
+                    _LOGGER.debug(
+                        "[SshConnection | %s] main ssh connection is down.",
                         self._settings.hostname,
                     )
                     self._cleanup_main_ssh()
@@ -126,7 +120,10 @@ class SshConnection(Runner):
                     extra_flags=extra_flags,
                     extra_options=extra_options,
                 )
-                self.log.info("Starting main ssh connection.")
+                _LOGGER.info(
+                    "[SshConnection | %s] Starting main ssh connection.",
+                    self._settings.hostname,
+                )
                 self._main_ssh_proc = job.run_async(main_cmd)
 
                 end_time = time.time() + timeout_sec
@@ -191,9 +188,10 @@ class SshConnection(Runner):
         try:
             self.setup_main_ssh(setup_timeout)
         except CalledProcessTransportError:
-            self.log.warning(
-                "Failed to create main ssh connection, using "
-                "normal ssh connection."
+            _LOGGER.warning(
+                "[SshConnection | %s] Failed to create main ssh connection, "
+                "using normal ssh connection.",
+                self._settings.hostname,
             )
 
         extra_options: dict[str, str | int | bool] = {"BatchMode": True}
@@ -248,7 +246,11 @@ class SshConnection(Runner):
                             raise CalledProcessTransportError(
                                 "DNS failed to find host"
                             ) from e
-                        self.log.debug("Failed to connect to host, retrying...")
+                        _LOGGER.debug(
+                            "[SshConnection | %s] Failed to connect to host, "
+                            "retrying...",
+                            self._settings.hostname,
+                        )
                         continue
 
                     had_timeout = re.search(
@@ -278,14 +280,21 @@ class SshConnection(Runner):
                         raise CalledProcessTransportError("Unknown host") from e
 
                     # Retry unknown SSH errors.
-                    self.log.error(
-                        f"An unknown error has occurred. Job result: {e}"
+                    _LOGGER.error(
+                        "[SshConnection | %s] An unknown error has occurred. "
+                        "Job result: %s",
+                        self._settings.hostname,
+                        e,
                     )
                     ping_output = job.run(
                         ["ping", self._settings.hostname, "-c", "3", "-w", "1"],
                         ignore_status=True,
                     )
-                    self.log.error(f"Ping result: {ping_output}")
+                    _LOGGER.error(
+                        "[SshConnection | %s] Ping result: %s",
+                        self._settings.hostname,
+                        ping_output,
+                    )
                     if attempts > 1:
                         self._cleanup_main_ssh()
                         return self.run(
@@ -447,13 +456,19 @@ class SshConnection(Runner):
         """
         # If a main SSH connection is running, kill it.
         if self._main_ssh_proc is not None:
-            self.log.debug("Nuking main_ssh_job.")
+            _LOGGER.debug(
+                "[SshConnection | %s] Nuking main_ssh_job.",
+                self._settings.hostname,
+            )
             self._main_ssh_proc.kill()
             self._main_ssh_proc.wait()
             self._main_ssh_proc = None
 
         # Remove the temporary directory for the main SSH socket.
         if self._main_ssh_tempdir is not None:
-            self.log.debug("Cleaning main_ssh_tempdir.")
+            _LOGGER.debug(
+                "[SshConnection | %s] Cleaning main_ssh_tempdir.",
+                self._settings.hostname,
+            )
             shutil.rmtree(self._main_ssh_tempdir)
             self._main_ssh_tempdir = None

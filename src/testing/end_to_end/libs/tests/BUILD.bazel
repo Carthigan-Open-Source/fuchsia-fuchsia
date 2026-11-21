@@ -11,6 +11,7 @@ test_suite(
     name = "host_tests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
+        ":errors_test",
         ":exception_utils_test",
         ":ip_utils_test",
         ":job_test",
@@ -20,6 +21,13 @@ test_suite(
 )
 
 # LINT.IfChange(e2e_libs_tests)
+host_py_test(
+    name = "errors_test",
+    srcs = ["errors_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//src/testing/end_to_end/libs"],
+)
+
 host_py_test(
     name = "exception_utils_test",
     srcs = ["exception_utils_test.py"],
@@ -32,10 +40,7 @@ host_py_test(
     testonly = True,
     srcs = ["ip_utils_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        "//src/testing/end_to_end/libs",
-        "//third_party/mobly",
-    ],
+    deps = ["//src/testing/end_to_end/libs"],
 )
 
 host_py_test(
@@ -43,10 +48,7 @@ host_py_test(
     testonly = True,
     srcs = ["job_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        "//src/testing/end_to_end/libs",
-        "//third_party/mobly",
-    ],
+    deps = ["//src/testing/end_to_end/libs"],
 )
 
 host_py_test(
@@ -54,9 +56,6 @@ host_py_test(
     testonly = True,
     srcs = ["ssh_connection_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        "//src/testing/end_to_end/libs",
-        "//third_party/mobly",
-    ],
+    deps = ["//src/testing/end_to_end/libs"],
 )
 # LINT.ThenChange(BUILD.gn:e2e_libs_tests)

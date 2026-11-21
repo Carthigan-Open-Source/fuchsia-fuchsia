@@ -28,6 +28,7 @@ py_library(
         "commands/route.py",
         "commands/shell.py",
         "commands/tcpdump.py",
+        "errors.py",
         "exception_utils.py",
         "ip_utils.py",
         "net.py",
