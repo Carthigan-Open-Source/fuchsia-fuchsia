@@ -801,6 +801,9 @@
                 // proc_pid_smaps_test
                 "ProcPidSmapsTest.GvisorFields",
 
+                // TODO(https://fxbug.dev/588451878): Track MADV_DONTDUMP and report dd in /proc/[pid]/smaps VmFlags.
+                "ProcPidSmapsTest.DontDump",
+
                 // proc_pid_uid_gid_map_test
                 "All/ProcSelfUidGidMapTest.TrailingNewlineAndNULIgnored/UID",
                 "All/ProcSelfUidGidMapTest.IsInitiallyEmpty/UID",
