@@ -316,6 +316,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     cxx_exec_strategy = subbuild_config.get("cxx_rbe_exec_strategy")
     link_exec_strategy = subbuild_config.get("link_rbe_exec_strategy")
     rust_exec_strategy = subbuild_config.get("rust_rbe_exec_strategy")
+    disable_xattr_for_rbe = subbuild_config.get("disable_xattr_for_rbe", False)
 
     sdk_id = subbuild_config.get("sdk_id")
     compress_debuginfo = subbuild_config.get("compress_debuginfo")
@@ -340,6 +341,8 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         args_gn_content += f'link_rbe_exec_strategy = "{link_exec_strategy}"\n'
     if rust_exec_strategy:
         args_gn_content += f'rust_rbe_exec_strategy = "{rust_exec_strategy}"\n'
+    if disable_xattr_for_rbe:
+        args_gn_content += "disable_xattr_for_rbe = true\n"
 
     if sdk_id:
         args_gn_content += f'sdk_id = "{sdk_id}"\n'

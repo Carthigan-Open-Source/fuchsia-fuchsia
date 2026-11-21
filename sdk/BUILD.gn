@@ -1071,6 +1071,7 @@ if (current_toolchain == default_toolchain) {
       link_rbe_exec_strategy = link_rbe_exec_strategy
       rust_rbe_enable = rust_rbe_enable
       rust_rbe_exec_strategy = rust_rbe_exec_strategy
+      disable_xattr_for_rbe = disable_xattr_for_rbe
       update_goldens = update_goldens
       build_should_trace_actions = build_should_trace_actions
     }

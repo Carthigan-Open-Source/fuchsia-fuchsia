@@ -238,6 +238,35 @@ class SubbuildExecutionTest(unittest.TestCase):
             {"NINJA_STATUS": "IDK_SUBBUILD_api_33_x64 [%f/%t][%p/%w](%r) "},
         )
 
+    @mock.patch.object(
+        subbuild,
+        "_run_checked_command",
+        return_value=True,
+        autospec=True,
+        spec_set=True,
+    )
+    def test_propagates_disable_xattr_for_rbe(
+        self, mock_checked: mock.Mock
+    ) -> None:
+        exit_code = subbuild.main((*self.base_args, "--setup-only"), {})
+        self.assertEqual(exit_code, 0)
+        self.assertNotIn(
+            "disable_xattr_for_rbe",
+            (self.output_build_dir / "args.gn").read_text(),
+        )
+
+        cfg_path = self.output_build_dir.parent / "subbuild_config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["disable_xattr_for_rbe"] = True
+        cfg_path.write_text(json.dumps(cfg))
+
+        exit_code = subbuild.main((*self.base_args, "--setup-only"), {})
+        self.assertEqual(exit_code, 0)
+        self.assertIn(
+            "disable_xattr_for_rbe = true\n",
+            (self.output_build_dir / "args.gn").read_text(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
