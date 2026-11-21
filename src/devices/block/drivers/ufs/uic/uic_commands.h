@@ -75,6 +75,7 @@ enum class UicCommandOpcode : uint8_t {
   kDmeTestMode = 0x1a,
 };
 
+// UFSHCI 4.0 section 5.6.3: UICCMDARG2 AttrSetType (0 = NORMAL / volatile, 1 = STATIC).
 enum class AttrSetType : uint8_t {
   kVolatile = 0,
   kStatic = 1,

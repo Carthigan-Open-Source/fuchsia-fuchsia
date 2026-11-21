@@ -715,10 +715,10 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             self.reinit_after_power_down()?;
             self.processor.send_nop_out().await?;
             self.inner.manager.device_init(self.processor).await?;
-            // UFS 4.0 section 7.1.5 and Table 7.2 move the device to `UFS-Sleep` after a reset
-            // when `bInitPowerMode = 00h`, and Table 7.4 allows only `START STOP UNIT` and
-            // `REQUEST SENSE` there, so wake to `Active` before `restore_config` or
-            // `TEST UNIT READY`.
+            // UFS 4.0 section 7.1.6, Table 7.2 and section 14.1.4.2, Table 14.4 move the device to
+            // `UFS-Sleep` after a power-on or hardware reset when `bInitPowerMode = 00h`, and
+            // Table 7.4 allows only `START STOP UNIT` and `REQUEST SENSE` there, so wake to
+            // `Active` before `restore_config` or `TEST UNIT READY`.
             self.send_start_stop_unit(StartStopPowerCondition::Active).await?;
             self.restore_config().await?;
             self.clear_unit_attentions().await

@@ -218,10 +218,10 @@ impl<M: Mmio> UfsRpmbServer<M> {
     /// Chunking `tx_frames` at [`MAX_FRAMES_PER_TRANSFER`] (2 frames, matching the C++ driver's
     /// `rpmb.cc`) is required because `trusty_storage_proxy` concatenates up to 2 `Authenticated
     /// Data Write Request` frames (`reliable_write_size = 1024`) and 1 `Result Read Request` frame
-    /// (`write_size = 512`) into a single 3-frame `tx_frames` VMO range, which JEDEC UFS 3.1/4.0
-    /// section 12.4.4.1 requires to be sent as two separate `SECURITY PROTOCOL OUT` commands.
+    /// (`write_size = 512`) into a single 3-frame `tx_frames` VMO range, which UFS 4.0
+    /// section 12.4.7.1 requires to be sent as two separate `SECURITY PROTOCOL OUT` commands.
     /// Conversely, `rx_frames` is received in a single `SECURITY PROTOCOL IN` command so
-    /// multi-frame reads follow one `SECURITY PROTOCOL OUT` request (UFS 3.1/4.0 section 12.4.4.2).
+    /// multi-frame reads follow one `SECURITY PROTOCOL OUT` request (UFS 4.0 section 12.4.7.2).
     async fn handle_rpmb_request(&self, request: frpmb::Request) -> Result<(), zx::Status> {
         let tx_size = request.tx_frames.size;
         Self::validate_frame_range(&request.tx_frames.vmo, request.tx_frames.offset, tx_size)?;

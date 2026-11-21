@@ -16,7 +16,8 @@ pub const INTERCONNECT_TAG_UFS: u32 = u32::from_be_bytes(*b"UFS ");
 /// Average bandwidth voted on the interconnect path while the device is `Active`.
 pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 2_000_000_000;
 /// Peak bandwidth voted on the interconnect path while the device is `Active`: two lanes at
-/// HS-G5 Rate B after 8b/10b line coding (UFS 4.0 section 5).
+/// ~23.2 Gbps/lane (rounded from HS-G5 Rate B: 23,347.2 Mbps at 38.4 MHz or 23,296.0 Mbps at
+/// 52 MHz) after 8b/10b line coding (UFS 4.0 section 4.2 and section 6.4.1, Table 6.8).
 pub const INTERCONNECT_PEAK_BANDWIDTH_BPS: u64 = 4_640_000_000;
 /// Smallest MMIO window accepted for the host controller: the standard UFSHCI register map
 /// (host capabilities through the vendor-specific block) spans offsets `0x00..0xFF` (UFSHCI 4.0
@@ -31,7 +32,8 @@ pub const INTERCONNECT_INSTANCE: &str = "ufs-interconnect";
 /// Composite parent instance name of the PCI device service.
 pub const PCI_INSTANCE: &str = "pci";
 /// Number of `TEST UNIT READY` attempts per LU during bring-up. The first command after a reset
-/// or power-on fails with `UNIT ATTENTION`, which the retry clears (UFS 3.1/4.0 section 11.3.1).
+/// or power-on fails with `UNIT ATTENTION`, which the retry clears (UFS 4.0 section 10.8.9,
+/// Table 10.67 and section 11.3.11).
 pub const TEST_UNIT_READY_ATTEMPTS: u32 = 3;
 /// Power level of the framework-managed UFS power element that keeps the device fully on;
 /// registered with `CpuElementManager` so the CPU execution state depends on it.
@@ -45,10 +47,11 @@ pub const IRQ_SCHEDULER_ROLE: &str = "fuchsia.devices.storage.ufs.irq";
 // --- UFSHCI register, UTRD, UCD, and transfer processor constants (UFSHCI 3.0/4.0 sec 5 - 7) ---
 
 /// Byte granularity of `MCQCAP.QCFGPTR`: the per-queue configuration block starts at
-/// `QCFGPTR * 0x200` (UFSHCI 4.0 sections 5.2.2 and 5.2.9).
+/// `QCFGPTR * 0x200` (UFSHCI 4.0 sections 5.2.2 and 5.9.4).
 pub const MCQ_QUEUE_CONFIG_PTR_UNIT: usize = 0x200;
 /// Time allowed for `HCE` to toggle on reset/enable and for a UIC command issued during link
-/// startup to complete (UFSHCI 3.0/4.0 sections 5.3.3, 5.3.4, and 7.1.1).
+/// startup to complete (UFSHCI 3.0 sections 5.3.3-5.3.4 / UFSHCI 4.0 sections 5.3.4-5.3.5, and
+/// UFSHCI 4.0 section 7.1.1).
 pub const HOST_CONTROLLER_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 /// Minimum interval between ISR error log/register-dump bursts so a noisy or stuck UniPro link
 /// cannot saturate the interrupt worker thread while atomic Inspect counters continue counting.
@@ -64,15 +67,17 @@ pub const AUTO_HIBERNATE_DISABLED: u32 = 0;
 pub const AUTO_HIBERNATE_MAX_TIMER_VALUE: u32 = 0x3FF;
 /// Largest `AHIT.TS` timer scale (`5` selects 100 ms steps, UFSHCI 3.0 section 5.2.5).
 pub const AUTO_HIBERNATE_MAX_TIMER_SCALE: u32 = 5;
-/// `UECPA.EC` error code for `PA_LINE_RESET`, which is reported but not fatal (UFSHCI 3.0/4.0
-/// section 5.3.5).
+/// `UECPA.EC` error code for `PA_LINE_RESET`, which is reported but not fatal (UFSHCI 3.0
+/// section 5.3.5 / UFSHCI 4.0 section 5.3.6).
 pub const UIC_PHY_ADAPTER_LAYER_LINE_RESET: u32 = 0x10;
 /// `UECDL.EC` bit for `PA_INIT_ERROR`, the Data Link Layer error the link cannot recover by
-/// retransmission and so the only `UECDL` code classified as fatal (UFSHCI 3.0/4.0 section 5.3.6).
+/// retransmission and so the only `UECDL` code classified as fatal (UFSHCI 3.0 section 5.3.6 /
+/// UFSHCI 4.0 section 5.3.7).
 pub const UIC_DATA_LINK_LAYER_PA_INIT_ERROR: u32 = 1 << 13;
 
-/// Largest transfer request list the driver tracks; bounds the per-slot state arrays (`UTRLBA`
-/// list, UFSHCI 3.0/4.0 section 5.4.3).
+/// Largest transfer request slot count the driver tracks; bounds the per-slot state arrays
+/// (legacy single-doorbell mode supports up to 32 slots and UFSHCI 4.0 MCQ mode up to 256,
+/// UFSHCI 4.0 sections 5.2.1, 6.1, and 6.2).
 pub const MAX_REQUEST_LIST_SIZE: u8 = 64;
 /// Transfer slots in single-doorbell mode: one per `UTRLDBR` bit (UFSHCI 3.0/4.0 section 5.4.3).
 pub const SDB_SLOTS: usize = 32;
@@ -183,7 +188,7 @@ pub const PA_LOCALVERINFO: u16 = 0x15A9;
 /// 5.8.3).
 pub const PA_GRANULARITY: u16 = 0x15AA;
 /// `PA_PWRModeUserData0`: Data Link `FC0ProtectionTimeOutVal` applied by the power mode change
-/// (MIPI UniPro v2.0 section 5.8.3, UFS 4.0 section 7.4).
+/// (MIPI UniPro v2.0 section 5.8.3, UFSHCI 4.0 sections 5.6.5 and 7.4).
 pub const PA_PWRMODEUSERDATA0: u16 = 0x15B0;
 /// `PA_PWRModeUserData1`: Data Link `TC0ReplayTimeOutVal` applied by the power mode change.
 pub const PA_PWRMODEUSERDATA1: u16 = 0x15B1;
@@ -200,21 +205,21 @@ pub const PA_PWRMODEUSERDATA5: u16 = 0x15B5;
 pub const PA_TXHSADAPTTYPE: u16 = 0x15D4;
 
 /// Host-local shadow of `DL_FC0ProtectionTimeOutVal`, written alongside `PA_PWRModeUserData0`
-/// so the host's Data Link timers match the negotiated values (UFS 4.0 section 7.4 / MIPI UniPro
-/// v2.0 section 5.9).
+/// so the host's Data Link timers match the negotiated values (UFSHCI 4.0 sections 5.6.5 and
+/// 7.4 / MIPI UniPro v2.0 section 5.9).
 pub const DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL: u16 = 0xD041;
-/// Host-local shadow of `DL_TC0ReplayTimeOutVal` (UFS 4.0 section 7.4 / MIPI UniPro v2.0 section
-/// 5.9).
+/// Host-local shadow of `DL_TC0ReplayTimeOutVal` (UFSHCI 4.0 sections 5.6.5 and 7.4 / MIPI
+/// UniPro v2.0 section 5.9).
 pub const DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL: u16 = 0xD042;
-/// Host-local shadow of `DL_AFC0ReqTimeOutVal` (UFS 4.0 section 7.4 / MIPI UniPro v2.0 section
-/// 5.9).
+/// Host-local shadow of `DL_AFC0ReqTimeOutVal` (UFSHCI 4.0 sections 5.6.5 and 7.4 / MIPI
+/// UniPro v2.0 section 5.9).
 pub const DME_LOCAL_AFC0_REQ_TIMEOUT_VAL: u16 = 0xD043;
 /// Default `DL_FC0ProtectionTimeOutVal`: largest 13-bit value, so flow control never times out
-/// prematurely in HS mode (UFS 4.0 section 7.4).
+/// prematurely in HS mode (UFSHCI 4.0 section 7.4).
 pub const DL_FC0_PROTECTION_TIMEOUT_VAL: u32 = 8191;
-/// Default `DL_TC0ReplayTimeOutVal`: largest 16-bit value (UFS 4.0 section 7.4).
+/// Default `DL_TC0ReplayTimeOutVal`: largest 16-bit value (UFSHCI 4.0 section 7.4).
 pub const DL_TC0_REPLAY_TIMEOUT_VAL: u32 = 65535;
-/// Default `DL_AFC0ReqTimeOutVal`: largest 15-bit value (UFS 4.0 section 7.4).
+/// Default `DL_AFC0ReqTimeOutVal`: largest 15-bit value (UFSHCI 4.0 section 7.4).
 pub const DL_AFC0_REQ_TIMEOUT_VAL: u32 = 32767;
 /// Sleep between register polls (`HCE`, `UCRDY`, UIC completion, doorbells) once the spin
 /// budget is exhausted.
@@ -293,7 +298,7 @@ pub const DEVICE_INIT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::fr
 pub const DEVICE_INIT_POLL_INTERVAL: zx::MonotonicDuration =
     zx::MonotonicDuration::from_micros(500);
 /// Time allowed for `HCS.UPMCRS` to report the outcome of a `PA_PWRMode` change (UFSHCI 3.0/4.0
-/// sections 5.3.1, 5.3.2, and 5.3.3).
+/// sections 5.3.1-5.3.2 and UFSHCI 3.0 section 5.3.3 / UFSHCI 4.0 section 5.3.4).
 pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 /// Time limit for each wait in a link hibernate transition: for the controller to accept a UIC
 /// command (`HCS.UCRDY`, UFSHCI 4.0 section 5.3.4), and for `DME_HIBERNATE_ENTER` or
@@ -378,15 +383,16 @@ pub const MAX_LUN_INDEX: u16 = 31;
 pub const SERVICE_ACTION_READ_CAPACITY_16: u8 = 0x10;
 /// `FUA` bit in byte 1 of `READ`/`WRITE (10)/(16)` CDBs (SBC-3 sections 5.11 and 5.33).
 pub const CDB_FUA_BIT: u8 = 0x08;
-/// `SECURITY PROTOCOL` value for UFS RPMB in `SECURITY PROTOCOL IN/OUT` (UFS 3.1/4.0 section
-/// 12.2).
+/// `SECURITY PROTOCOL` value for UFS RPMB in `SECURITY PROTOCOL IN/OUT` (UFS 3.1 section
+/// 12.4.5.1 / UFS 4.0 section 12.4.6.1).
 pub const UFS_SECURITY_PROTOCOL: u8 = 0xEC;
-/// `SECURITY PROTOCOL SPECIFIC` value selecting RPMB region 0 (UFS 3.1/4.0 section 12.2).
+/// `SECURITY PROTOCOL SPECIFIC` value selecting RPMB region 0 (UFS 3.1 section 12.4.5.1 /
+/// UFS 4.0 section 12.4.6.1, Table 12.15).
 pub const RPMB_SECURITY_PROTOCOL_SPECIFIC: u16 = 0x0001;
 
 /// UPIU LUN of the RPMB well-known LU (UFS 3.1/4.0 section 10.8.5).
 pub const RPMB_LUN: u8 = 0xC4;
-/// Size of one RPMB data frame (UFS 3.1/4.0 section 12.2).
+/// Size of one Normal RPMB data frame (UFS 3.1/4.0 section 12.4.4.1).
 pub const RPMB_FRAME_SIZE: u64 = 512;
 /// Largest `fuchsia.hardware.rpmb/Request` buffer accepted: 16 frames.
 pub const MAX_RPMB_TRANSFER_SIZE: u64 = 8192;
@@ -394,7 +400,7 @@ pub const MAX_RPMB_TRANSFER_SIZE: u64 = 8192;
 /// Descriptor (`bRPMB_ReadWriteSize`). Kept at 2 frames (1 KiB) matching the C++ driver (`rpmb.h`)
 /// because `trusty_storage_proxy` concatenates up to 2 `Authenticated Data Write` frames
 /// (`reliable_write_size`) and 1 `Result Read Request` frame (`write_size`) into a single 3-frame
-/// `tx_frames` buffer, which UFS 3.1/4.0 section 12.4.4.1 requires to be sent as two separate
+/// `tx_frames` buffer, which UFS 4.0 section 12.4.7.1 requires to be sent as two separate
 /// `SECURITY PROTOCOL OUT` commands.
 pub const MAX_FRAMES_PER_TRANSFER: u64 = 2;
 /// `rpmb_size` reported when the RPMB Unit Descriptor is unreadable: 4 x 128 KiB = 512 KiB.

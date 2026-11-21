@@ -55,8 +55,9 @@ constexpr uint32_t kAutoHibernateExitTimeoutUs = 10000;
 // How many times the runtime link-idle timer re-arms itself when it fires while HCS still shows
 // the link active (not yet parked in Auto-Hibern8) before waiting for the next activity.
 constexpr uint32_t kMaxLinkIdleRearms = 2;
-// JEDEC JEP106 manufacturer ID reported in the host controller's HCPMID register (UFSHCI section
-// 5.2.4) by Google UFSHCI host controllers, which select increment_host_pa_tactivate_quirk().
+// JEDEC JEP106 manufacturer ID reported in the host controller's HCMID register (UFSHCI 3.0
+// section 5.2.4 / UFSHCI 4.0 section 5.2.6) by Google UFSHCI host controllers, which select
+// increment_host_pa_tactivate_quirk().
 constexpr uint16_t kGoogleManufacturerId = 0x0926;
 constexpr int kMaxRetries = 3;
 constexpr uint32_t kMaxTransferSize1MiB = 1024 * 1024;
@@ -457,9 +458,9 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   friend class UfsTest;
   friend class RequestProcessor;
 
-  // Writes UFSHCI CRYPTOCFG DWORD16/17 for |slot| per UFSHCI 3.0 section 5.6.3. The caller holds
-  // uic_lock_ (so that the register writes cannot race with the host controller being powered
-  // down) and has checked IsHardwarePoweredOff().
+  // Writes UFSHCI x-CRYPTOCFG DWORD16/17 for |slot| per UFSHCI 4.0 sections 5.8.3 and 7.1.3. The
+  // caller holds uic_lock_ (so that the register writes cannot race with the host controller being
+  // powered down) and has checked IsHardwarePoweredOff().
   void WriteCryptoConfigLocked(uint8_t slot, uint32_t data_unit_size) TA_REQ(uic_lock_);
   // Re-establishes inline encryption state in the host controller after a PowerDown suspend.
   zx::result<> RestoreCryptoState() TA_EXCL(uic_lock_);
@@ -676,8 +677,8 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   fzl::VmoMapper sync_cmd_mapper_;
   fidl::WireSyncClient<fuchsia_hardware_inlineencryption::Controller> inline_encryption_client_;
 
-  // UFSHCI 3.0 section 5.6: CRYPTOCAP.CFGC is 8 bits, but the driver (and the block server's
-  // session-scoped slot numbering) currently supports at most 32 slots.
+  // UFSHCI 4.0 section 5.8.1: CCAP.CFGC is 8 bits (up to 256 configurations), but the driver (and
+  // the block server's session-scoped slot numbering) currently supports at most 32 slots.
   static constexpr uint8_t kMaxCryptoSlots = 32;
   // Data unit size programmed into each crypto slot, or 0 if the slot has not been programmed.
   // Shadow of the CRYPTOCFG registers, so it shares their lock (uic_lock_): every writer also

@@ -561,12 +561,13 @@ zx::result<WriteBoosterFlushState> DeviceManager::QueryWriteBoosterFlushState() 
   uint8_t buffer_lun = write_booster_buffer_type_ == WriteBoosterBufferType::kLuDedicatedBuffer
                            ? write_booster_dedicated_lu_
                            : 0;
-  // Common idle fast path (1 Query UPIU): per UFS 3.1/4.0 (JESD220E/F section 14.3.2),
-  // bAvailableWBBufferSize reports remaining SLC buffer capacity in 10% increments (0x00..0x0A) in
-  // both preserve-user-space and user-space-reduction modes, and entering UFS_SLEEP_PWR_MODE halts
-  // fWBBufferFlushDuringHibernate in both modes. Hold off runtime Sleep whenever < 40% available
-  // capacity remains and the configured buffer is non-zero (in preserve-user-space mode, high TLC
-  // utilization can shrink dCurrentWBBufferSize to 0, where bAvailableWBBufferSize also reads 0).
+  // Common idle fast path (1 Query UPIU): per UFS 4.0 section 13.4.18.3 and section 14.3,
+  // Table 14.28, bAvailableWriteBoosterBufferSize (IDN 0x1D) reports remaining SLC buffer capacity
+  // in 10% increments (0x00..0x0A) in both preserve-user-space and user-space-reduction modes, and
+  // entering UFS_SLEEP_PWR_MODE halts fWBBufferFlushDuringHibernate in both modes. Hold off
+  // runtime Sleep whenever < 40% available capacity remains and the configured buffer is non-zero
+  // (in preserve-user-space mode, high TLC utilization can shrink dCurrentWBBufferSize to 0, where
+  // bAvailableWBBufferSize also reads 0).
   zx::result<uint32_t> available_buffer_size =
       ReadAttribute(Attributes::bAvailableWBBufferSize, buffer_lun);
   if (available_buffer_size.is_error()) {
@@ -1539,9 +1540,10 @@ zx::result<> DeviceManager::ResumePower() {
         // false.
         reinit_result = controller_.ReinitAfterPowerDown();
         if (reinit_result.is_ok()) {
-          // Per JEDEC UFS 3.1 Section 7.4.2, the device comes out of a power cycle and
-          // fDeviceInit in UFS_ACTIVE_PWR_MODE (scsi::PowerCondition::kActive), and
-          // ClearUnitAttentions() has already verified W-LUN readiness.
+          // When bInitPowerMode == 0x01 (UFS 4.0 section 7.1.6, Table 7.2 and section 14.1.4.2,
+          // Table 14.4; devices with bInitPowerMode == 0x00 enter UFS-Sleep instead), the device
+          // finishes power-on and fDeviceInit in Active mode, and ClearUnitAttentions() has
+          // already verified W-LUN readiness.
           break;
         }
         fdf::error("Re-initialization after PowerDown failed (attempt {}/{}): {}", attempt,

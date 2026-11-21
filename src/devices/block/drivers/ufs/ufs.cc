@@ -1490,8 +1490,9 @@ zx_status_t Ufs::ClearLunUnitAttention(uint16_t scsi_lun) {
   if (scsi_status == std::to_underlying(scsi::StatusCode::CHECK_CONDITION)) {
     auto* sense_data =
         reinterpret_cast<scsi::FixedFormatSenseDataHeader*>(response.value()->GetSenseData());
-    // Per JEDEC UFS 3.1 Section 11.2.1 / 10.7.2, UFS devices return autosense in the Response
-    // UPIU and clear the pending UNIT ATTENTION condition upon delivering the response.
+    // Per UFS 4.0 section 10.7.2.1 and section 10.8.9, Table 10.67, UFS devices return autosense
+    // in the Response UPIU and clear the pending UNIT ATTENTION condition upon delivering the
+    // response.
     if (sense_data->sense_key() == scsi::SenseKey::UNIT_ATTENTION) {
       return ZX_OK;
     }
@@ -1545,8 +1546,9 @@ zx::result<> Ufs::ClearUnitAttentions() {
     zx_status_t status = ZX_ERR_INTERNAL;
     for (int retry = 0; retry < kMaxRetries; ++retry) {
       // UFS devices return autosense in the response UPIU, so a single TEST UNIT READY that
-      // receives CHECK CONDITION / UNIT ATTENTION has already cleared the condition (JEDEC UFS 3.1
-      // Section 11.2.1). Only retry if the LU reports NOT READY (ZX_ERR_UNAVAILABLE).
+      // receives CHECK CONDITION / UNIT ATTENTION has already cleared the condition (UFS 4.0
+      // section 10.7.2.1 and section 10.8.9, Table 10.67). Only retry if the LU reports NOT READY
+      // (ZX_ERR_UNAVAILABLE).
       status = ClearLunUnitAttention(lun);
       if (status != ZX_ERR_UNAVAILABLE) {
         break;
@@ -2321,7 +2323,7 @@ zx::result<> Ufs::ConfigureCryptoSlot(uint8_t slot, uint32_t data_unit_size) {
 }
 
 void Ufs::WriteCryptoConfigLocked(uint8_t slot, uint32_t data_unit_size) {
-  // Configure UFSHCI CRYPTO_CFG per Section 5.6.3:
+  // Configure UFSHCI x-CRYPTOCFG per UFSHCI 4.0 sections 5.8.3 and 7.1.3:
   // 1. Clear CFGE = 0 first.
   // 2. Program remaining configuration words (DWORD 17 = 0).
   // 3. Write CFGE = 1 | DUSIZE to DWORD 16 last.
@@ -2368,10 +2370,12 @@ zx::result<> Ufs::RestoreCryptoState() {
     return zx::ok();
   }
 
-  // TODO(https://fxbug.dev/588007498): CRYPTOCFG has been rewritten above, but HCE = 0 also clears
-  // the key material in the host controller's key table, and that must be re-pushed by the
-  // platform inline encryption provider (the driver never holds the keys) before encrypted I/O
-  // can resume. Until a provider-side key restore is plumbed through the PHY protocol (part of
+  // TODO(https://fxbug.dev/588007498): CRYPTOCFG has been rewritten above, and HCE = 0 resets
+  // x-CRYPTOCFG.CFGE to 0 while CRYPTOKEY reset state is implementation-specific (UFSHCI 4.0
+  // sections 5.3.5 and 5.8.3); PowerDown rail collapse or platform key-hardware policy loses the
+  // key material in the controller's key table, which must be re-pushed by the platform inline
+  // encryption provider (the driver never holds the keys) before encrypted I/O can resume. Until
+  // a provider-side key restore is plumbed through the PHY protocol (part of
   // https://fxbug.dev/588007497), fail the resume rather than let encrypted I/O silently proceed
   // with an empty key table. DeviceManager::SuspendPower() falls back to Sleep when keys are
   // programmed, so normal suspend/resume avoids reaching this.

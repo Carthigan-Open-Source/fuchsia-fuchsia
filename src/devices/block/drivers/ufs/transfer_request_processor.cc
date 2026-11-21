@@ -473,8 +473,8 @@ TransferRequestProcessor::CaptureTimeoutRegisters() {
   if (controller_.IsHardwarePoweredOff()) {
     return {};
   }
-  // Note: UECPA..UECDME are hardware read-to-clear registers (UFSHCI 3.0 section 5.3.7-5.3.11),
-  // so each register is read once into a local variable here.
+  // Note: UECPA..UECDME are hardware read-to-clear registers (UFSHCI 3.0 sections 5.3.5-5.3.9 /
+  // UFSHCI 4.0 sections 5.3.6-5.3.10), so each register is read once into a local variable here.
   return TimeoutRegisterSnapshot{
       .hcs = HostControllerStatusReg::Get().ReadFrom(&register_).reg_value(),
       .is = InterruptStatusReg::Get().ReadFrom(&register_).reg_value(),
