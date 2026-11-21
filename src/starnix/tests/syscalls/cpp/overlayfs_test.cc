@@ -843,11 +843,13 @@ class OverlayFsAccessTest : public OverlayFsTest {
     ASSERT_THAT(chmod(dst.c_str(), mode), SyscallSucceeds());
   }
 
-  static void DropToOtherUser() {
+  static void DropToUser(uid_t uid, gid_t gid) {
     ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
-    ASSERT_THAT(setresgid(kOtherGid, kOtherGid, kOtherGid), SyscallSucceeds());
-    ASSERT_THAT(setresuid(kOtherUid, kOtherUid, kOtherUid), SyscallSucceeds());
+    ASSERT_THAT(setresgid(gid, gid, gid), SyscallSucceeds());
+    ASSERT_THAT(setresuid(uid, uid, uid), SyscallSucceeds());
   }
+
+  static void DropToOtherUser() { DropToUser(kOtherUid, kOtherGid); }
 
   static constexpr unsigned int kOtherUid = 65534;
   static constexpr unsigned int kOtherGid = 65534;
@@ -1111,6 +1113,63 @@ TEST_F(OverlayFsAccessTest, SuidAndSgidExecOnOverlay) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+// Verify that creating a setgid file or copying up a setgid regular file preserves `S_ISGID` and
+// `st_gid` even when the mounter lacks `CAP_FSETID` and is not a member of the file's group.
+// Regression test for https://fxbug.dev/584299369.
+TEST_F(OverlayFsAccessTest, CreateAndCopyUpPreserveSgidWithoutMounterCapFsetid) {
+  std::string lower_path = lower_ + "/copy_up_sgid";
+  ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+  ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+
+  // Mount the overlay without `CAP_FSETID` in the mounter's credentials (whose `fsgid` is 0 and
+  // whose supplementary group list does not contain `kOtherGid`).
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  // Trigger regular-file copy-up via `utimensat` and verify `S_ISUID`, `S_ISGID`, and `st_gid`
+  // are preserved even though the mounter lacks `CAP_FSETID`.
+  const struct timespec kTimes[2] = {{.tv_sec = 100, .tv_nsec = 0}, {.tv_sec = 200, .tv_nsec = 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/copy_up_sgid").c_str(), kTimes, 0),
+              SyscallSucceeds());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    struct stat st{};
+    ASSERT_THAT(stat((base + "/copy_up_sgid").c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID | 0777),
+              static_cast<mode_t>(S_ISUID | S_ISGID | 0777));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, kOtherGid);
+  }
+
+  // Create a new executable file with `S_ISGID` as `kOtherUid:kOtherGid` and verify `S_ISGID` is
+  // retained because the creating task belongs to `kOtherGid`, even though the mounter does not
+  // and lacks `CAP_FSETID`.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+    umask(0);
+    fbl::unique_fd fd(open((overlay_ + "/new_sgid").c_str(), O_CREAT | O_WRONLY, S_ISGID | 0777));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    struct stat st{};
+    ASSERT_THAT(stat((base + "/new_sgid").c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISGID | 0777),
+              static_cast<mode_t>(S_ISGID | 0777));
+    EXPECT_EQ(st.st_uid, kOtherUid);
+    EXPECT_EQ(st.st_gid, kOtherGid);
+  }
+}
+
 // Verify that an `S_ISGID` or non-empty `workdir` is sanitized into a private subdirectory at mount
 // time so new nodes and copy-ups do not inherit `workdir` ownership or `S_ISGID`, while still
 // honoring `S_ISGID` on overlay directories themselves.
@@ -1169,6 +1228,7 @@ TEST_F(OverlayFsAccessTest, SetgidWorkdirDoesNotPolluteOverlay) {
     fbl::unique_fd sgid_fd(open((sgid_dir + "/child_file").c_str(), O_CREAT | O_WRONLY, 0644));
     ASSERT_THAT(sgid_fd.get(), SyscallSucceeds());
     ASSERT_THAT(mkdir((sgid_dir + "/child_dir").c_str(), 0755), SyscallSucceeds());
+    ASSERT_THAT(symlink("/target", (sgid_dir + "/child_symlink").c_str()), SyscallSucceeds());
 
     // Copy-up via write under the setgid `work_`.
     fbl::unique_fd copy_fd(open((overlay_ + "/lower_dir/lower_file").c_str(), O_WRONLY));
@@ -1200,6 +1260,13 @@ TEST_F(OverlayFsAccessTest, SetgidWorkdirDoesNotPolluteOverlay) {
     EXPECT_EQ(child_dir_st.st_uid, kOtherUid);
     EXPECT_EQ(child_dir_st.st_gid, kDirGid);
     EXPECT_EQ(child_dir_st.st_mode & static_cast<mode_t>(S_ISGID), static_cast<mode_t>(S_ISGID));
+
+    struct stat child_symlink_st{};
+    ASSERT_THAT(fstatat(AT_FDCWD, (base + "/sgid_dir/child_symlink").c_str(), &child_symlink_st,
+                        AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds());
+    EXPECT_EQ(child_symlink_st.st_uid, kOtherUid);
+    EXPECT_EQ(child_symlink_st.st_gid, kDirGid);
 
     struct stat copy_st{};
     ASSERT_THAT(stat((base + "/lower_dir/lower_file").c_str(), &copy_st), SyscallSucceeds());
@@ -1504,6 +1571,85 @@ TEST_F(OverlayFsAccessTest, SymlinkCopyUpPreservesOwner) {
     EXPECT_EQ(root_st.st_uid, 0u);
     EXPECT_EQ(root_st.st_gid, kOtherGid);
     EXPECT_EQ(Readlink(base + "/root_gid_link"), "/other/target");
+  }
+}
+
+// Verify sticky-directory unlink restrictions and replacing lower-layer whiteouts by another user.
+TEST_F(OverlayFsAccessTest, StickyDirWhiteoutAndOwnership) {
+  constexpr uid_t kThirdUid = 65533;
+  constexpr gid_t kThirdGid = 65533;
+
+  std::string lower_sticky = lower_ + "/sticky";
+  ASSERT_THAT(mkdir(lower_sticky.c_str(), 0777), SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(lower_sticky + "/other_file", "other"));
+  ASSERT_THAT(chown((lower_sticky + "/other_file").c_str(), kOtherUid, kOtherGid),
+              SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(lower_sticky + "/third_file", "third"));
+  ASSERT_THAT(chown((lower_sticky + "/third_file").c_str(), kThirdUid, kThirdGid),
+              SyscallSucceeds());
+  ASSERT_TRUE(files::WriteFile(lower_sticky + "/rename_target", "target"));
+  ASSERT_THAT(chown((lower_sticky + "/rename_target").c_str(), kOtherUid, kOtherGid),
+              SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_sticky.c_str(), S_ISVTX | 0777), SyscallSucceeds());
+
+  // Also test with a sticky `workdir`.
+  ASSERT_THAT(chmod(work_.c_str(), S_ISVTX | 0700), SyscallSucceeds());
+
+  // Mount with the mounter's default capabilities (including `CAP_FOWNER`): Linux also requires
+  // mounter `CAP_FOWNER` when `kThirdUid` replaces a mounter-owned whiteout in `sticky` because
+  // whiteout replacement checks sticky permissions against caller `fsuid`/`fsgid` + mounter caps.
+  ASSERT_NO_FATAL_FAILURE(Mount());
+  ASSERT_THAT(chmod(overlay_.c_str(), 0777), SyscallSucceeds());
+
+  std::string overlay_sticky = overlay_ + "/sticky";
+
+  // Have `kThirdUid` create a file in the sticky dir (copying `sticky` up).
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(DropToUser(kThirdUid, kThirdGid));
+      fbl::unique_fd fd(open((overlay_sticky + "/user_src").c_str(), O_CREAT | O_WRONLY, 0644));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // `kOtherUid` cannot unlink files owned by `kThirdUid`, but can unlink its own lower files
+  // (leaving mounter-owned whiteouts in the sticky upper directory).
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(DropToOtherUser());
+      EXPECT_THAT(unlink((overlay_sticky + "/third_file").c_str()), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(unlink((overlay_sticky + "/user_src").c_str()), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(unlink((overlay_sticky + "/other_file").c_str()), SyscallSucceeds());
+      EXPECT_THAT(unlink((overlay_sticky + "/rename_target").c_str()), SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // `kThirdUid` can both create a new file and rename over the whiteouts in the sticky dir.
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(DropToUser(kThirdUid, kThirdGid));
+      fbl::unique_fd fd(open((overlay_sticky + "/other_file").c_str(), O_CREAT | O_WRONLY, 0644));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      EXPECT_THAT(rename((overlay_sticky + "/user_src").c_str(),
+                         (overlay_sticky + "/rename_target").c_str()),
+                  SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  for (const std::string& base : {overlay_ + "/sticky", upper_ + "/sticky"}) {
+    SCOPED_TRACE(base);
+    for (const char* name : {"/other_file", "/rename_target"}) {
+      struct stat st{};
+      ASSERT_THAT(stat((base + name).c_str(), &st), SyscallSucceeds()) << name;
+      EXPECT_EQ(st.st_uid, kThirdUid) << name;
+      EXPECT_EQ(st.st_gid, kThirdGid) << name;
+    }
   }
 }
 

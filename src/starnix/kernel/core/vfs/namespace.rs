@@ -1556,13 +1556,12 @@ impl NamespaceNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<(NamespaceNode, CreationStatus), Errno> {
-        let owner = current_task.current_fscred();
         let mode = current_task.fs().apply_umask(mode);
         let (entry, status) = self.entry.get_or_create_entry(
             current_task,
             &self.mount,
             name,
-            |dir, mount, name| dir.create_node(current_task, mount, name, mode, dev, owner),
+            |dir, mount, name| dir.create_node(current_task, mount, name, mode, dev),
         )?;
         Ok((self.with_new_entry(entry), status))
     }
@@ -1583,11 +1582,10 @@ impl NamespaceNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<NamespaceNode, Errno> {
-        let owner = current_task.current_fscred();
         let mode = current_task.fs().apply_umask(mode);
         let entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                dir.create_node(current_task, mount, name, mode, dev, owner)
+                dir.create_node(current_task, mount, name, mode, dev)
             })?;
         Ok(self.with_new_entry(entry))
     }
@@ -1601,10 +1599,9 @@ impl NamespaceNode {
         name: &FsStr,
         target: &FsStr,
     ) -> Result<NamespaceNode, Errno> {
-        let owner = current_task.current_fscred();
         let entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                dir.create_symlink(current_task, mount, name, target, owner)
+                dir.create_symlink(current_task, mount, name, target)
             })?;
         Ok(self.with_new_entry(entry))
     }
@@ -1620,13 +1617,11 @@ impl NamespaceNode {
         mode: FileMode,
         flags: OpenFlags,
     ) -> Result<NamespaceNode, Errno> {
-        let owner = current_task.current_fscred();
         let mode = current_task.fs().apply_umask(mode);
         Ok(self.with_new_entry(self.entry.create_tmpfile(
             current_task,
             &self.mount,
             mode,
-            owner,
             flags,
         )?))
     }
@@ -1656,14 +1651,7 @@ impl NamespaceNode {
     ) -> Result<NamespaceNode, Errno> {
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                let node = dir.create_node(
-                    current_task,
-                    mount,
-                    name,
-                    mode,
-                    DeviceId::NONE,
-                    current_task.current_fscred(),
-                )?;
+                let node = dir.create_node(current_task, mount, name, mode, DeviceId::NONE)?;
                 if let Some(unix_socket) = socket.downcast_socket::<UnixSocket>() {
                     unix_socket.bind_socket_to_node(&socket, socket_address, &node)?;
                 } else {

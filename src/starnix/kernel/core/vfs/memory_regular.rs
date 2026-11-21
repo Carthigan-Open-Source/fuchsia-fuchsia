@@ -863,7 +863,6 @@ pub fn new_memfd(
                 current_task,
                 &MountInfo::detached(),
                 mode!(IFREG, 0o600),
-                current_task.current_fscred(),
                 FsNodeLinkBehavior::Disallowed,
             )
         },

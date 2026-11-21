@@ -1480,7 +1480,6 @@ impl FsNode {
         name: &FsStr,
         mut mode: FileMode,
         dev: DeviceId,
-        mut owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(
             !matches!(mode.fmt(), FileMode::EMPTY | FileMode::IFLNK),
@@ -1523,6 +1522,7 @@ impl FsNode {
         }
 
         // Propagate sticky bit(s) from parent directory to the child.
+        let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
 
         // Delegate to the `ops` implementation to actually create the node.
@@ -1547,7 +1547,6 @@ impl FsNode {
         mount: &MountInfo,
         name: &FsStr,
         target: &FsStr,
-        owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
         self.check_access(
             current_task,
@@ -1558,6 +1557,9 @@ impl FsNode {
         )?;
         security::check_fs_node_symlink_access(current_task, self, name, target)?;
 
+        let mut mode = FileMode::IFLNK;
+        let mut owner = current_task.current_fscred();
+        self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let new_node = self.ops().create_symlink(self, current_task, name, target, owner)?;
 
         self.init_new_node_security_on_create(current_task, &new_node, name)?;
@@ -1610,7 +1612,6 @@ impl FsNode {
         current_task: &CurrentTask,
         mount: &MountInfo,
         mut mode: FileMode,
-        mut owner: FsCred,
         link_behavior: FsNodeLinkBehavior,
     ) -> Result<FsNodeHandle, Errno> {
         self.check_access(
@@ -1620,6 +1621,7 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Location(std::panic::Location::caller()),
         )?;
+        let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let node = self.ops().create_tmpfile(self, current_task, mode, owner)?;
         node.set_has_no_privileges_if_not_suid_or_sgid();

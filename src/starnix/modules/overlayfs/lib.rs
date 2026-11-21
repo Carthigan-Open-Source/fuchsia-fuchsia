@@ -160,14 +160,7 @@ impl ActiveEntry {
         name: &FsStr,
     ) -> Result<ActiveEntry, Errno> {
         self.create_entry(current_task, name, |dir, mount, name| {
-            dir.create_node(
-                current_task,
-                mount,
-                name,
-                FileMode::IFCHR,
-                DeviceId::NONE,
-                FsCred::root(),
-            )
+            dir.create_node(current_task, mount, name, FileMode::IFCHR, DeviceId::NONE)
         })
     }
 
@@ -320,7 +313,7 @@ impl OverlayNode {
                 None
             };
 
-            let mut copy_up_creds = Credentials::clone(&self.stack.mounter);
+            let mut copy_up_creds = self.mounter_creds_with_fscred(cred);
             security::fs_node_copy_up(current_task, &lower.entry.node, fs, &mut copy_up_creds);
             let copy_up_creds = Arc::new(copy_up_creds);
             let res = self.as_mounter(current_task, || {
@@ -337,7 +330,6 @@ impl OverlayNode {
                                         mount,
                                         name,
                                         target.as_ref(),
-                                        cred,
                                     ),
                                     None => dir_node.create_node(
                                         current_task,
@@ -345,7 +337,6 @@ impl OverlayNode {
                                         name,
                                         info.mode,
                                         info.rdev,
-                                        cred,
                                     ),
                                 }
                             })
@@ -492,10 +483,56 @@ impl OverlayNode {
     fn as_mounter<R, F: FnOnce() -> R>(&self, current_task: &CurrentTask, do_work: F) -> R {
         current_task.override_creds(self.stack.mounter.clone(), do_work)
     }
+
+    fn mounter_creds_with_fscred(&self, fscred: FsCred) -> Credentials {
+        let mut creds = Credentials::clone(&self.stack.mounter);
+        creds.fsuid = fscred.uid;
+        creds.fsgid = fscred.gid;
+        creds
+    }
 }
 
 struct OverlayNodeOps {
     node: Arc<OverlayNode>,
+}
+
+impl OverlayNodeOps {
+    /// Creates and initializes a child entry staged through `work` using `owner` as the creator
+    /// filesystem identity while keeping `mounter` permissions for upper lookup and rename.
+    fn create_child_node<FCreate, FInit>(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        name: &FsStr,
+        mode: FileMode,
+        owner: FsCred,
+        do_create: FCreate,
+        do_init: FInit,
+    ) -> Result<FsNodeHandle, Errno>
+    where
+        FCreate: Fn(&FsNodeHandle, &MountInfo, &FsStr) -> Result<FsNodeHandle, Errno>,
+        FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
+    {
+        let mut creds = self.node.mounter_creds_with_fscred(owner);
+        security::dentry_create_files_as(current_task, node, mode, name, &mut creds)?;
+        let creds = Arc::new(creds);
+        self.node.as_mounter(current_task, || {
+            let new_upper_node = self.node.create_entry(
+                node,
+                current_task,
+                name,
+                |dir, temp_name| {
+                    current_task.override_creds(creds.clone(), || {
+                        dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
+                            do_create(dir_node, mount, name)
+                        })
+                    })
+                },
+                do_init,
+            )?;
+            Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
+        })
+    }
 }
 
 impl FsNodeOps for OverlayNodeOps {
@@ -671,22 +708,15 @@ impl FsNodeOps for OverlayNodeOps {
             // be indistuinguishable from those created to represent whiteouts.
             return error!(EPERM);
         }
-        let mut creds = Credentials::clone(&self.node.stack.mounter);
-        security::dentry_create_files_as(current_task, node, mode, name, &mut creds)?;
-        current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node = self.node.create_entry(
-                node,
-                current_task,
-                name,
-                |dir, temp_name| {
-                    dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
-                        dir_node.create_node(current_task, mount, name, mode, dev, owner.clone())
-                    })
-                },
-                |_entry| Ok(()),
-            )?;
-            Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
-        })
+        self.create_child_node(
+            node,
+            current_task,
+            name,
+            mode,
+            owner,
+            |dir_node, mount, name| dir_node.create_node(current_task, mount, name, mode, dev),
+            |_entry| Ok(()),
+        )
     }
 
     fn mkdir(
@@ -697,33 +727,20 @@ impl FsNodeOps for OverlayNodeOps {
         mode: FileMode,
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let mut creds = Credentials::clone(&self.node.stack.mounter);
-        security::dentry_create_files_as(current_task, node, mode, name, &mut creds)?;
-        current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node = self.node.create_entry(
-                node,
-                current_task,
-                name,
-                |dir, temp_name| {
-                    dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
-                        dir_node.create_node(
-                            current_task,
-                            mount,
-                            name,
-                            mode,
-                            DeviceId::NONE,
-                            owner.clone(),
-                        )
-                    })
-                },
-                |entry| {
-                    // Set opaque attribute to ensure the new directory is not merged with lower.
-                    entry.set_opaque_xattr(current_task)
-                },
-            )?;
-
-            Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
-        })
+        self.create_child_node(
+            node,
+            current_task,
+            name,
+            mode,
+            owner,
+            |dir_node, mount, name| {
+                dir_node.create_node(current_task, mount, name, mode, DeviceId::NONE)
+            },
+            |entry| {
+                // Set opaque attribute to ensure the new directory is not merged with lower.
+                entry.set_opaque_xattr(current_task)
+            },
+        )
     }
 
     fn create_symlink(
@@ -734,22 +751,15 @@ impl FsNodeOps for OverlayNodeOps {
         target: &FsStr,
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let mut creds = Credentials::clone(&self.node.stack.mounter);
-        security::dentry_create_files_as(current_task, node, FileMode::IFLNK, name, &mut creds)?;
-        current_task.override_creds(Arc::new(creds), || {
-            let new_upper_node = self.node.create_entry(
-                node,
-                current_task,
-                name,
-                |dir, temp_name| {
-                    dir.create_entry(current_task, temp_name, |dir_node, mount, name| {
-                        dir_node.create_symlink(current_task, mount, name, target, owner.clone())
-                    })
-                },
-                |_entry| Ok(()),
-            )?;
-            Ok(self.node.init_fs_node_for_child(node, None, Some(new_upper_node)))
-        })
+        self.create_child_node(
+            node,
+            current_task,
+            name,
+            FileMode::IFLNK,
+            owner,
+            |dir_node, mount, name| dir_node.create_symlink(current_task, mount, name, target),
+            |_entry| Ok(()),
+        )
     }
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
@@ -1342,13 +1352,18 @@ impl OverlayStack {
         let invisible_tmp = TmpFs::new_fs(kernel);
         let create_dir =
             |name: &FsStr, mode: FileMode, cred: FsCred| -> Result<ActiveEntry, Errno> {
-                let create_dir_node = |dir: &FsNodeHandle, mount: &MountInfo, name: &FsStr| {
-                    dir.create_node(current_task, mount, name, mode, DeviceId::NONE, cred)
-                };
-                let mount = MountInfo::detached();
-                let root = invisible_tmp.root();
-                let entry = root.create_entry(current_task, &mount, name, create_dir_node)?;
-                Ok(ActiveEntry { entry, mount })
+                let mut creds = Credentials::clone(&Credentials::root());
+                creds.fsuid = cred.uid;
+                creds.fsgid = cred.gid;
+                current_task.override_creds(Arc::new(creds), || {
+                    let create_dir_node = |dir: &FsNodeHandle, mount: &MountInfo, name: &FsStr| {
+                        dir.create_node(current_task, mount, name, mode, DeviceId::NONE)
+                    };
+                    let mount = MountInfo::detached();
+                    let root = invisible_tmp.root();
+                    let entry = root.create_entry(current_task, &mount, name, create_dir_node)?;
+                    Ok(ActiveEntry { entry, mount })
+                })
             };
         let upper = create_dir("upper".into(), lower_info.mode, lower_info.cred())?;
 
@@ -1509,14 +1524,7 @@ impl OverlayStack {
         }
 
         let work = work_base.create_entry(current_task, "work".into(), |dir, mount, name| {
-            dir.create_node(
-                current_task,
-                mount,
-                name,
-                mode!(IFDIR, 0o000),
-                DeviceId::NONE,
-                FsCred::root(),
-            )
+            dir.create_node(current_task, mount, name, mode!(IFDIR, 0o000), DeviceId::NONE)
         })?;
         // Strip any inherited `S_ISGID`/mode bits so `work` stays `0o000` and does not alter
         // staged children, then verify the mounter can still search and write `work` (e.g. holds

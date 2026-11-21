@@ -12,7 +12,6 @@ use crate::vfs::{
     DirEntryHandle, FileSystemHandle, FileSystemOptions, FsNodeHandle, FsStr, LookupContext,
     MountInfo, NamespaceNode, path,
 };
-use starnix_uapi::auth::FsCred;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{FileMode, mode};
@@ -67,7 +66,7 @@ impl DevTmpFs {
         devtmpfs_get_or_create_directory_at(current_task, root, "pts".into()).unwrap();
         let create_symlink = |dir: &FsNodeHandle, mount: &MountInfo, name: &FsStr| {
             let target = "/proc/self/fd".into();
-            dir.create_symlink(current_task, mount, name, target, FsCred::root())
+            dir.create_symlink(current_task, mount, name, target)
         };
         let mount = MountInfo::detached();
         root.create_entry(current_task, &mount, "fd".into(), create_symlink).unwrap();
@@ -134,7 +133,7 @@ fn devtmpfs_get_or_create_directory_at(
 ) -> Result<DirEntryHandle, Errno> {
     let create_dir = |dir: &FsNodeHandle, mount: &MountInfo, name: &FsStr| {
         let mode = mode!(IFDIR, 0o755);
-        dir.create_node(current_task, mount, name, mode, DeviceId::NONE, FsCred::root())
+        dir.create_node(current_task, mount, name, mode, DeviceId::NONE)
     };
     let mount = MountInfo::detached();
     let (entry, _status) =
@@ -156,7 +155,7 @@ fn devtmpfs_create_device_node(
         current_task,
         &MountInfo::detached(),
         device_name,
-        |dir, mount, name| dir.create_node(current_task, mount, name, mode, devt, FsCred::root()),
+        |dir, mount, name| dir.create_node(current_task, mount, name, mode, devt),
     )?;
     Ok(())
 }

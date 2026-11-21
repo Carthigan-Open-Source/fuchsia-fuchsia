@@ -22,7 +22,7 @@ use starnix_sync::{
     DirEntryChildrenLevel, DirEntryChildrenRecursiveLevel, DynamicLockDepRwLock,
     FuseDirEntryChildrenLevel, LockDepGuard, LockDepWriteGuard, allow_subclass,
 };
-use starnix_uapi::auth::{CAP_FOWNER, FsCred};
+use starnix_uapi::auth::CAP_FOWNER;
 use starnix_uapi::errors::{ENOENT, Errno};
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
@@ -553,8 +553,7 @@ impl DirEntry {
         Ok((entry, status))
     }
 
-    // This is marked as test-only because it sets the owner/group to root instead of the current
-    // user to save a bit of typing in tests, but this shouldn't happen silently in production.
+    // Creates a directory with mode 0o777 on a detached mount for testing.
     #[cfg(test)]
     pub fn create_dir(
         self: &DirEntryHandle,
@@ -564,8 +563,7 @@ impl DirEntry {
         self.create_dir_for_testing(current_task, name)
     }
 
-    // This function is for testing because it sets the owner/group to root instead of the current
-    // user to save a bit of typing in tests, but this shouldn't happen silently in production.
+    // Creates a directory with mode 0o777 on a detached mount for testing.
     pub fn create_dir_for_testing(
         self: &DirEntryHandle,
         current_task: &CurrentTask,
@@ -579,7 +577,6 @@ impl DirEntry {
                 name,
                 starnix_uapi::file_mode::mode!(IFDIR, 0o777),
                 starnix_uapi::device_id::DeviceId::NONE,
-                FsCred::root(),
             )
         })
     }
@@ -594,7 +591,6 @@ impl DirEntry {
         current_task: &CurrentTask,
         mount: &MountInfo,
         mode: FileMode,
-        owner: FsCred,
         flags: OpenFlags,
     ) -> Result<DirEntryHandle, Errno> {
         // Only directories can have children.
@@ -616,7 +612,7 @@ impl DirEntry {
             FsNodeLinkBehavior::Allowed
         };
 
-        let node = self.node.create_tmpfile(current_task, mount, mode, owner, link_behavior)?;
+        let node = self.node.create_tmpfile(current_task, mount, mode, link_behavior)?;
         let local_name = format!("#{}", node.ino).into();
         Ok(DirEntry::new_deleted(node, Some(self.clone()), local_name))
     }
@@ -2012,6 +2008,7 @@ mod tests {
     use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
+    use starnix_uapi::auth::FsCred;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;

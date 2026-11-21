@@ -2597,7 +2597,7 @@ mod tests {
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, vfs_cap_data,
         vfs_cap_data__bindgen_ty_1,
     };
-    use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, FsCred};
+    use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::FileMode;
@@ -2627,7 +2627,6 @@ mod tests {
                         name,
                         FileMode::IFREG | FileMode::ALLOW_ALL,
                         DeviceId::NONE,
-                        FsCred::root(),
                     )
                 })
                 .expect("create_node failed");

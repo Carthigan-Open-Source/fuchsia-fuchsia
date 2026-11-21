@@ -1067,7 +1067,6 @@ mod tests {
                         name,
                         mode!(IFCHR, 0o666),
                         DeviceId::new(DEVPTS_FIRST_MAJOR, 0),
-                        FsCred::root(),
                     )
                 })
                 .expect("custom_pts");
