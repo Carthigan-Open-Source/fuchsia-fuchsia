@@ -302,6 +302,10 @@ class FfxConfigTests(unittest.TestCase):
             },
         }
         self.assertEqual(
+            ffx_config_data.get_config_dict(),
+            expected_config_dict,
+        )
+        self.assertEqual(
             ffx_config_data.get_config_args(),
             ["-c", json.dumps(expected_config_dict)],
         )

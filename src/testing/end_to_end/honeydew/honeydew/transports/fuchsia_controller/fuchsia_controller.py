@@ -89,75 +89,21 @@ class FuchsiaController(transport.Transport):
         # All Fuchsia devices support Fuchsia-Controller transport.
 
     def create_context(self) -> None:
-        """Creates the fuchsia-controller context.
+        """Creates the fuchsia-controller context in ffx strict mode.
 
         Raises:
             FuchsiaControllerError: Failed to create FuchsiaController Context.
             FuchsiaControllerConnectionError: If target is not ready.
         """
         try:
-            config: dict[str, str] = {}
-            if self._ffx_config_data.logs_level:
-                level = self._ffx_config_data.logs_level
-                _LOGGER.debug("log.level set to %s", level)
-                config["log.level"] = level
-            else:
-                _LOGGER.debug("log level not set.")
-            if self._ffx_config_data.logs_dir:
-                log_dir = self._ffx_config_data.logs_dir
-                _LOGGER.debug("log.dir set to %s", log_dir)
-                config["log.dir"] = log_dir
-            else:
-                _LOGGER.debug("log dir not set.")
-            if self._ffx_config_data.shared_data:
-                shared_data = self._ffx_config_data.shared_data
-                _LOGGER.debug("shared_data set to %s", shared_data)
-                config["shared_data"] = shared_data
-            else:
-                _LOGGER.debug("shared_data not set.")
-            if self._ffx_config_data.enable_usb:
-                enable_usb = "true"
-            else:
-                enable_usb = "false"
-            _LOGGER.debug("connectivity.enable_usb set to %s", enable_usb)
-            config["connectivity.enable_usb"] = enable_usb
-            if self._ffx_config_data.usb_driver_autostart:
-                usb_driver_autostart = "true"
-            else:
-                usb_driver_autostart = "false"
+            config = self._ffx_config_data.get_config_dict()
             _LOGGER.debug(
-                "connectivity.usb_driver_autostart set to %s",
-                usb_driver_autostart,
+                "Creating strict Fuchsia-Controller Context with "
+                "target='%s', config='%s'",
+                self._target,
+                config,
             )
-            config["connectivity.usb_driver_autostart"] = usb_driver_autostart
-            if self._ffx_config_data.usb_socket_path:
-                usb_socket_path = self._ffx_config_data.usb_socket_path
-                _LOGGER.debug(
-                    "connectivity.usb_socket_path set to %s", usb_socket_path
-                )
-                config["connectivity.usb_socket_path"] = usb_socket_path
-            else:
-                _LOGGER.debug("connectivity.usb_socket_path not set.")
-            if self._ffx_config_data.ssh_auth_sock:
-                ssh_auth_sock = self._ffx_config_data.ssh_auth_sock
-                _LOGGER.debug("ssh.auth-sock set to %s", ssh_auth_sock)
-                config["ssh.auth-sock"] = ssh_auth_sock
-            else:
-                _LOGGER.debug("ssh auth sock not set.")
-            if self._ffx_config_data.identities_only is not None:
-                identities_only = (
-                    "true" if self._ffx_config_data.identities_only else "false"
-                )
-                _LOGGER.debug("ssh.identities-only set to %s", identities_only)
-                config["ssh.identities-only"] = identities_only
-            else:
-                _LOGGER.debug("ssh identities only not set.")
-            msg: str = (
-                f"Creating Fuchsia-Controller Context with "
-                f"target='{self._target}', config='{config}'"
-            )
-            _LOGGER.debug(msg)
-            self.ctx = fuchsia_controller.Context(
+            self.ctx = fuchsia_controller.Context.strict(
                 config=config, target=self._target
             )
         except _CONTROLLER_ERRORS as err:

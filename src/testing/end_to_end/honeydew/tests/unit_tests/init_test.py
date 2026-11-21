@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
+import fuchsia_controller_py
 import honeydew
 from honeydew import (
     device_classes,
@@ -101,10 +102,14 @@ class InitTests(unittest.TestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch("fuchsia_controller_py.Context", autospec=True)
+    @mock.patch.object(
+        fuchsia_controller_py.Context,
+        "strict",
+        autospec=True,
+    )
     def test_create_device_return(
         self,
-        mock_fc_context: mock.Mock,
+        mock_fc_context_strict: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_get_device_class: mock.Mock,
@@ -124,13 +129,14 @@ class InitTests(unittest.TestCase):
         )
 
         mock_get_device_class.assert_called_once()
-        mock_fc_context.assert_called_once_with(
+        mock_fc_context_strict.assert_called_once_with(
             config={
-                "log.level": "debug",
-                "log.dir": "/tmp/logs",
+                "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
-                "connectivity.enable_usb": "false",
-                "connectivity.usb_driver_autostart": "false",
+                "connectivity": {
+                    "enable_usb": False,
+                    "usb_driver_autostart": False,
+                },
             },
             target=_INPUT_ARGS["target_name"],
         )
@@ -149,10 +155,14 @@ class InitTests(unittest.TestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch("fuchsia_controller_py.Context", autospec=True)
+    @mock.patch.object(
+        fuchsia_controller_py.Context,
+        "strict",
+        autospec=True,
+    )
     def test_create_device_using_device_ip_port(
         self,
-        mock_fc_context: mock.Mock,
+        mock_fc_context_strict: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_get_device_class: mock.Mock,
@@ -173,13 +183,14 @@ class InitTests(unittest.TestCase):
         )
 
         mock_get_device_class.assert_called_once()
-        mock_fc_context.assert_called_once_with(
+        mock_fc_context_strict.assert_called_once_with(
             config={
-                "log.level": "debug",
-                "log.dir": "/tmp/logs",
+                "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
-                "connectivity.enable_usb": "false",
-                "connectivity.usb_driver_autostart": "false",
+                "connectivity": {
+                    "enable_usb": False,
+                    "usb_driver_autostart": False,
+                },
             },
             target=str(_INPUT_ARGS["target_ip_port"]),
         )
@@ -204,10 +215,14 @@ class InitTests(unittest.TestCase):
         "check_connection",
         autospec=True,
     )
-    @mock.patch("fuchsia_controller_py.Context", autospec=True)
+    @mock.patch.object(
+        fuchsia_controller_py.Context,
+        "strict",
+        autospec=True,
+    )
     def test_create_device_using_device_usb(
         self,
-        mock_fc_context: mock.Mock,
+        mock_fc_context_strict: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_ffx_run: mock.Mock,
@@ -231,13 +246,14 @@ class InitTests(unittest.TestCase):
 
         mock_get_device_class.assert_called_once()
         mock_ffx_run.assert_called_once()
-        mock_fc_context.assert_called_once_with(
+        mock_fc_context_strict.assert_called_once_with(
             config={
-                "log.level": "debug",
-                "log.dir": "/tmp/logs",
+                "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
-                "connectivity.enable_usb": "false",
-                "connectivity.usb_driver_autostart": "false",
+                "connectivity": {
+                    "enable_usb": False,
+                    "usb_driver_autostart": False,
+                },
             },
             target=str(refreshed_usb),
         )

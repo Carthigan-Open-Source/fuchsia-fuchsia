@@ -84,11 +84,12 @@ class FfxConfigData:
             f"shared_data={self.shared_data}, "
         )
 
-    def get_config_args(self) -> list[str]:
-        """Returns the FFX command arguments to set the configuration.
+    def get_config_dict(self) -> dict[str, Any]:
+        """Returns the hierarchical FFX configuration dictionary.
 
         Returns:
-            List of FFX command arguments.
+            Nested configuration dictionary suitable for `ffx --strict -c`
+            and `fuchsia_controller.Context.strict`.
         """
 
         def set_nested(d: dict[str, Any], key_path: str, value: Any) -> None:
@@ -127,7 +128,15 @@ class FfxConfigData:
             if value is not None:
                 set_nested(config_dict, key_path, value)
 
-        return ["-c", json.dumps(config_dict)]
+        return config_dict
+
+    def get_config_args(self) -> list[str]:
+        """Returns the FFX command arguments to set the configuration.
+
+        Returns:
+            List of FFX command arguments.
+        """
+        return ["-c", json.dumps(self.get_config_dict())]
 
 
 class FfxConfig:
