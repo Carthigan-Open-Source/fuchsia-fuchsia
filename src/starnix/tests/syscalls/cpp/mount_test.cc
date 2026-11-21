@@ -834,39 +834,44 @@ TEST_F(MountTest, UmountWithMntAttachIsRecursive) {
 }
 
 TEST_F(MountTest, BasicRemotefsMount) {
-  // Basic remotefs mounting of the container's /data namespace
+  // Basic remotefs mounting of a `/data/basic` container namespace subdirectory.
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "MountTest.BasicRemotefsMount cannot be run on Linux, skipping.";
   }
 
-  // In order to validate that the /data directory is actually correctly
-  // mounted and being serviced, we'll mount two target directories to it.
-  // We can then create a file in one of the mounted directories, and confirm
-  // that the file shows up in the second mounted directory. This is a
-  // roundabout way to validate, since we do not have access to the container's
-  // backing /data directory directly to validate file existence.
+  // Validate that `/data/basic` is correctly mounted and serviced by creating a file through one
+  // mount and opening it via a second mount of the same subdirectory.
   ASSERT_SUCCESS(MakeDir("first_target"));
   auto first_target_dir = TestPath("first_target");
-  ASSERT_THAT(mount("/data", first_target_dir.c_str(), "remotefs", MS_SYNCHRONOUS, nullptr),
-              SyscallSucceeds());
+  auto first_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "/data/basic", first_target_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
 
   ASSERT_SUCCESS(MakeDir("second_target"));
   auto second_target_dir = TestPath("second_target");
-  ASSERT_THAT(mount("/data", second_target_dir.c_str(), "remotefs", MS_SYNCHRONOUS, nullptr),
-              SyscallSucceeds());
+  auto second_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "/data/basic", second_target_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
 
   // Create a file in the first mounted directory.
   auto new_file = first_target_dir + "/foo.txt";
-  auto new_fd = fbl::unique_fd(open(new_file.c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR, 0777));
+  unlink(new_file.c_str());
+  auto cleanup_file = fit::defer([&] { unlink(new_file.c_str()); });
+  auto new_fd =
+      fbl::unique_fd(open(new_file.c_str(), O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR));
   ASSERT_TRUE(new_fd.is_valid());
   new_fd.reset();
 
   // Confirm that we can find and open the file within the second directory.
-  // In doing so, we can be reasonably assured that the common mount point (/data)
-  // was correctly mounted and serviced by the system.
   auto previously_created_file = second_target_dir + "/foo.txt";
   auto previously_created_fd = fbl::unique_fd(open(previously_created_file.c_str(), O_RDONLY));
   ASSERT_TRUE(previously_created_fd.is_valid());
+  previously_created_fd.reset();
+
+  cleanup_file.cancel();
+  ASSERT_THAT(unlink(new_file.c_str()), SyscallSucceeds());
+  first_mount.Unmount();
+  second_mount.Unmount();
+  EXPECT_FALSE(test_helper::ReadMountInfoLine(first_target_dir).has_value());
+  EXPECT_FALSE(test_helper::ReadMountInfoLine(second_target_dir).has_value());
 }
 
 TEST_F(MountTest, RemotefsSubdirMount) {
@@ -879,11 +884,31 @@ TEST_F(MountTest, RemotefsSubdirMount) {
   }
   ASSERT_SUCCESS(MakeDir("a"));
   auto dir = TestPath("a");
-  ASSERT_THAT(mount("/data/nonexistent_ro_subdir", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
-              SyscallFailsWithErrno(ENOENT));
-  ASSERT_THAT(mount("/data/foo", dir.c_str(), "remotefs", 0, nullptr), SyscallSucceeds());
-  ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
-  ASSERT_THAT(mount("/data/foo", dir.c_str(), "remotefs", MS_RDONLY, nullptr), SyscallSucceeds());
+  auto cleanup_subdir = fit::defer([&] {
+    auto cleanup_parent =
+        test_helper::ScopedMount::Mount("/data/subdir_test", dir, "remotefs", 0, nullptr);
+    if (cleanup_parent.is_ok()) {
+      rmdir((dir + "/foo").c_str());
+    }
+  });
+  {
+    auto setup_parent =
+        test_helper::ScopedMount::Mount("/data/subdir_test", dir, "remotefs", 0, nullptr);
+    if (setup_parent.is_ok()) {
+      rmdir((dir + "/foo").c_str());
+    }
+  }
+  EXPECT_THAT(
+      test_helper::ScopedMount::Mount("/data/subdir_test/foo", dir, "remotefs", MS_RDONLY, nullptr),
+      SyscallResultIsErrno(ENOENT));
+  auto rw_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("/data/subdir_test/foo", dir, "remotefs", 0, nullptr));
+  rw_mount.Unmount();
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(dir).has_value());
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "/data/subdir_test/foo", dir, "remotefs", MS_RDONLY, nullptr));
+  ro_mount.Unmount();
+  EXPECT_FALSE(test_helper::ReadMountInfoLine(dir).has_value());
 }
 
 TEST_F(MountTest, RemotefsInvalidPath) {
@@ -1084,48 +1109,53 @@ TEST_F(MountTest, RemotefsSocketPermissionsPersist) {
 
   ASSERT_SUCCESS(MakeDir("remotefs_mount"));
   auto mount_dir = TestPath("remotefs_mount");
-  ASSERT_THAT(mount("/data", mount_dir.c_str(), "remotefs", MS_SYNCHRONOUS, nullptr),
-              SyscallSucceeds());
-
   std::string socket_path = mount_dir + "/test_socket";
 
-  // Create a UNIX domain socket.
-  fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
-  ASSERT_TRUE(sock.is_valid());
+  {
+    auto first_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+        "/data/socket_persist", mount_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
+    unlink(socket_path.c_str());
+    auto cleanup_socket = fit::defer([&] { unlink(socket_path.c_str()); });
 
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
+    // Create a UNIX domain socket.
+    fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(sock.is_valid());
 
-  ASSERT_THAT(bind(sock.get(), (struct sockaddr *)&addr, sizeof(addr)), SyscallSucceeds());
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
-  // Verify file exists and is a socket.
+    ASSERT_THAT(bind(sock.get(), (struct sockaddr *)&addr, sizeof(addr)), SyscallSucceeds());
+
+    // Verify file exists and is a socket.
+    struct stat st;
+    ASSERT_THAT(stat(socket_path.c_str(), &st), SyscallSucceeds());
+    ASSERT_TRUE(S_ISSOCK(st.st_mode));
+
+    // Change permissions to 0777.
+    ASSERT_THAT(chmod(socket_path.c_str(), 0777), SyscallSucceeds());
+
+    // Verify permissions in-memory.
+    ASSERT_THAT(stat(socket_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(static_cast<int>(st.st_mode & 0777), 0777);
+    cleanup_socket.cancel();
+  }
+  ASSERT_FALSE(test_helper::ReadMountInfoLine(mount_dir).has_value());
+
+  // Mount again and verify permissions persist after re-fetch from remote filesystem.
+  auto second_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::Mount(
+      "/data/socket_persist", mount_dir, "remotefs", MS_SYNCHRONOUS, nullptr));
+  auto cleanup_socket = fit::defer([&] { unlink(socket_path.c_str()); });
+
   struct stat st;
   ASSERT_THAT(stat(socket_path.c_str(), &st), SyscallSucceeds());
-  ASSERT_TRUE(S_ISSOCK(st.st_mode));
-
-  // Change permissions to 0777.
-  ASSERT_THAT(chmod(socket_path.c_str(), 0777), SyscallSucceeds());
-
-  // Verify permissions in-memory.
-  ASSERT_THAT(stat(socket_path.c_str(), &st), SyscallSucceeds());
   EXPECT_EQ(static_cast<int>(st.st_mode & 0777), 0777);
 
-  // Unmount to clear cache.
-  ASSERT_THAT(umount(mount_dir.c_str()), SyscallSucceeds());
-
-  // Mount again.
-  ASSERT_THAT(mount("/data", mount_dir.c_str(), "remotefs", MS_SYNCHRONOUS, nullptr),
-              SyscallSucceeds());
-
-  // Verify permissions again after re-fetch from remote filesystem.
-  ASSERT_THAT(stat(socket_path.c_str(), &st), SyscallSucceeds());
-  EXPECT_EQ(static_cast<int>(st.st_mode & 0777), 0777);
-
-  // Clean up.
-  unlink(socket_path.c_str());
-  ASSERT_THAT(umount(mount_dir.c_str()), SyscallSucceeds());
+  cleanup_socket.cancel();
+  ASSERT_THAT(unlink(socket_path.c_str()), SyscallSucceeds());
+  second_mount.Unmount();
+  EXPECT_FALSE(test_helper::ReadMountInfoLine(mount_dir).has_value());
 }
 
 class ProcMountsTest : public ProcTestBase {
