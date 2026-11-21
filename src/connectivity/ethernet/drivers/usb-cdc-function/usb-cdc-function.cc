@@ -339,6 +339,8 @@ void UsbCdcFunction::ProcessRxCompletions(std::vector<fendpoint::Completion> com
   if (completions.empty()) {
     return;
   }
+  auto update_rx_pending = fit::defer(
+      [&]() { bulk_out_inspect_.UpdateRxPendingProcessing(rx_completion_queue_.size()); });
   fdf::Arena arena(kArenaTag);
   const size_t count = completions.size();
 
@@ -1458,6 +1460,7 @@ void UsbCdcFunction::DrainRxCompletionQueue() {
     }
   }
   rx_completion_queue_.clear();
+  bulk_out_inspect_.UpdateRxPendingProcessing(0);
 }
 
 void UsbCdcFunction::Stop(fdf::StopCompleter completer) {
@@ -1849,7 +1852,10 @@ void UsbCdcFunction::QueueRxSpace(fnetdev::wire::NetworkDeviceImplQueueRxSpaceRe
   }
   // Take over all pending completions and process them. We'll re-queue if
   // not enough space available.
-  ProcessRxCompletions(std::move(rx_completion_queue_));
+  auto pending = std::move(rx_completion_queue_);
+  rx_completion_queue_.clear();
+  bulk_out_inspect_.UpdateRxPendingProcessing(0);
+  ProcessRxCompletions(std::move(pending));
 }
 
 void UsbCdcFunction::PrepareVmo(fnetdev::wire::NetworkDeviceImplPrepareVmoRequest *request,

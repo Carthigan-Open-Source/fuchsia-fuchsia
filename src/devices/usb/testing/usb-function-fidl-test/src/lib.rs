@@ -5,6 +5,7 @@
 pub mod mock;
 
 use crate::mock::{MockEvent, MockUsbFunction};
+use diagnostics_reader::{ArchiveReader, DiagnosticsHierarchy, Property};
 pub use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async as fasync;
@@ -1198,6 +1199,283 @@ pub async fn verify_overlapping_set_configured(
             );
         }
     }
+}
+
+fn find_function_inspect_node(hierarchy: &DiagnosticsHierarchy) -> Option<&DiagnosticsHierarchy> {
+    let has_configured = hierarchy.properties.iter().any(|p| p.name() == "configured");
+    let has_unconfiguring = hierarchy.properties.iter().any(|p| p.name() == "unconfiguring");
+    if has_configured && has_unconfiguring {
+        return Some(hierarchy);
+    }
+    hierarchy.children.iter().find_map(find_function_inspect_node)
+}
+
+async fn snapshot_function_inspect_node() -> Option<DiagnosticsHierarchy> {
+    let snapshots = ArchiveReader::inspect().snapshot().await.ok()?;
+    for data in snapshots {
+        if let Some(payload) = &data.payload {
+            if let Some(node) = find_function_inspect_node(payload) {
+                return Some(node.clone());
+            }
+        }
+    }
+    None
+}
+
+fn inspect_bool(node: &DiagnosticsHierarchy, name: &str) -> Option<bool> {
+    node.properties.iter().find_map(|p| match p {
+        Property::Bool(k, v) if k == name => Some(*v),
+        _ => None,
+    })
+}
+
+fn inspect_uint(node: &DiagnosticsHierarchy, name: &str) -> Option<u64> {
+    node.properties.iter().find_map(|p| match p {
+        Property::Uint(k, v) if k == name => Some(*v),
+        Property::Int(k, v) if k == name && *v >= 0 => Some(*v as u64),
+        _ => None,
+    })
+}
+
+fn inspect_string(node: &DiagnosticsHierarchy, name: &str) -> Option<String> {
+    node.properties.iter().find_map(|p| match p {
+        Property::String(k, v) if k == name => Some(v.clone()),
+        _ => None,
+    })
+}
+
+fn inspect_event_entries(node: &DiagnosticsHierarchy) -> Vec<(u32, String)> {
+    let Some(history) = node.children.iter().find(|c| c.name == "event_history") else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(i64, u32, String)> = history
+        .children
+        .iter()
+        .filter_map(|child| {
+            let idx = child.name.parse::<u32>().unwrap_or(0);
+            let ts = child
+                .properties
+                .iter()
+                .find_map(|p| match p {
+                    Property::Int(k, v) if k == "@time" => Some(*v),
+                    Property::Uint(k, v) if k == "@time" => Some(*v as i64),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let ev = child.properties.iter().find_map(|p| match p {
+                Property::String(k, v) if k == "event" => Some(v.clone()),
+                _ => None,
+            })?;
+            Some((ts, idx, ev))
+        })
+        .collect();
+    entries.sort_by_key(|(ts, idx, _)| (*ts, *idx));
+    entries.into_iter().map(|(_, idx, ev)| (idx, ev)).collect()
+}
+
+/// Verifies `usb_inspect::FunctionDriverInspect` and per-endpoint cancellation/drain telemetry
+/// across `SetConfigured(true)` -> held `CancelAll` drain -> `SetConfigured(false)` for drivers
+/// that expose `FunctionDriverInspect`.
+pub async fn verify_function_driver_inspect(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let Some(initial_node) = snapshot_function_inspect_node().await else {
+        return;
+    };
+    let prev_true_count = inspect_uint(&initial_node, "set_configured_true_count").unwrap_or(0);
+    let prev_false_count = inspect_uint(&initial_node, "set_configured_false_count").unwrap_or(0);
+    let initial_state_str = inspect_string(&initial_node, "state");
+    let prev_func_max_idx =
+        inspect_event_entries(&initial_node).into_iter().map(|(idx, _)| idx).max();
+    let prev_ep_max_idx: HashMap<String, Option<u32>> = initial_node
+        .children
+        .iter()
+        .filter(|c| inspect_bool(c, "cancelled").is_some())
+        .map(|c| {
+            let max_idx = inspect_event_entries(c).into_iter().map(|(idx, _)| idx).max();
+            (c.name.clone(), max_idx)
+        })
+        .collect();
+    let expected_ep_count = parsed_config.all_endpoints().len();
+
+    let alt_interfaces: Vec<_> = parsed_config
+        .interfaces
+        .iter()
+        .filter(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
+        .cloned()
+        .collect();
+
+    proxy
+        .set_configured(true, fusb_descriptor::UsbSpeed::High)
+        .await
+        .expect("SetConfigured(true) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(true) failed");
+    for alt_iface in &alt_interfaces {
+        proxy
+            .set_interface(alt_iface.interface_num, alt_iface.alt_setting)
+            .await
+            .expect("SetInterface FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface failed");
+    }
+
+    let configured_node = snapshot_function_inspect_node()
+        .await
+        .expect("FunctionDriverInspect node disappeared while configured");
+    assert_eq!(inspect_bool(&configured_node, "configured"), Some(true));
+    assert_eq!(inspect_bool(&configured_node, "unconfiguring"), Some(false));
+    assert_eq!(inspect_bool(&configured_node, "online"), Some(true));
+    if let Some(ref init_st) = initial_state_str {
+        assert_ne!(
+            inspect_string(&configured_node, "state").as_deref(),
+            Some(init_st.as_str()),
+            "FunctionDriverInspect 'state' property did not transition out of unconfigured state '{}'",
+            init_st
+        );
+    }
+    assert!(
+        inspect_uint(&configured_node, "set_configured_true_count").unwrap_or(0) > prev_true_count,
+        "set_configured_true_count did not increment on SetConfigured(true)"
+    );
+    let mut configured_ep_children = 0usize;
+    for ep_child in &configured_node.children {
+        if inspect_bool(ep_child, "cancelled").is_some() {
+            configured_ep_children += 1;
+            assert_eq!(
+                inspect_bool(ep_child, "cancelled"),
+                Some(false),
+                "Endpoint {} cancelled property was not cleared on SetConfigured(true)",
+                ep_child.name
+            );
+            assert!(
+                inspect_uint(ep_child, "total_requests").unwrap_or(0) > 0,
+                "Endpoint {} total_requests was 0",
+                ep_child.name
+            );
+        }
+    }
+    assert_eq!(
+        configured_ep_children, expected_ep_count,
+        "Expected {} endpoint inspect children under FunctionDriverInspect, found {}",
+        expected_ep_count, configured_ep_children
+    );
+
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+
+    let uncfg_fut = proxy.set_configured(false, fusb_descriptor::UsbSpeed::High);
+    let inspect_during_drain_fut = async {
+        mock.wait_for_held_cancel_all(hold_start_idx).await;
+        let draining_node = snapshot_function_inspect_node()
+            .await
+            .expect("FunctionDriverInspect node disappeared during unconfigure drain");
+        assert_eq!(inspect_bool(&draining_node, "unconfiguring"), Some(true));
+        assert_eq!(inspect_bool(&draining_node, "online"), Some(false));
+        assert!(
+            inspect_uint(&draining_node, "set_configured_false_count").unwrap_or(0)
+                > prev_false_count,
+            "set_configured_false_count did not increment on SetConfigured(false) start"
+        );
+        mock.release_held_cancel_all();
+    };
+
+    let (uncfg_res, ()) = futures::future::join(uncfg_fut, inspect_during_drain_fut).await;
+    uncfg_res
+        .expect("SetConfigured(false) FIDL call failed")
+        .map_err(Status::err_from_raw)
+        .expect("SetConfigured(false) failed");
+
+    let unconfigured_node = snapshot_function_inspect_node()
+        .await
+        .expect("FunctionDriverInspect node disappeared after SetConfigured(false)");
+    assert_eq!(inspect_bool(&unconfigured_node, "configured"), Some(false));
+    assert_eq!(inspect_bool(&unconfigured_node, "unconfiguring"), Some(false));
+    assert_eq!(inspect_bool(&unconfigured_node, "online"), Some(false));
+    if let Some(ref init_st) = initial_state_str {
+        assert_eq!(
+            inspect_string(&unconfigured_node, "state").as_deref(),
+            Some(init_st.as_str()),
+            "FunctionDriverInspect 'state' property did not return to '{}' after SetConfigured(false)",
+            init_st
+        );
+    }
+
+    let new_func_events: Vec<String> = inspect_event_entries(&unconfigured_node)
+        .into_iter()
+        .filter(|(idx, _)| prev_func_max_idx.is_none_or(|prev| *idx > prev))
+        .map(|(_, ev)| ev)
+        .collect();
+    let expected_sequence = [
+        "SetConfigured(true)",
+        "SetConfigured(false) start",
+        "DisableEndpoints complete",
+        "SetConfigured(false) reply",
+    ];
+    let mut last_pos = 0usize;
+    for expected_ev in expected_sequence {
+        let rel_pos = new_func_events[last_pos..]
+            .iter()
+            .position(|e| e == expected_ev)
+            .unwrap_or_else(|| {
+                panic!(
+                    "FunctionDriverInspect newly emitted event_history {:?} missing '{}' in chronological order",
+                    new_func_events, expected_ev
+                )
+            });
+        last_pos += rel_pos + 1;
+    }
+
+    let mut unconfigured_ep_children = 0usize;
+    for ep_child in &unconfigured_node.children {
+        if inspect_bool(ep_child, "cancelled").is_some() {
+            unconfigured_ep_children += 1;
+            assert_eq!(
+                inspect_bool(ep_child, "cancelled"),
+                Some(true),
+                "Endpoint {} cancelled property was not true after SetConfigured(false)",
+                ep_child.name
+            );
+            assert_eq!(
+                inspect_uint(ep_child, "in_flight_requests"),
+                Some(0),
+                "Endpoint {} in_flight_requests was not 0 after SetConfigured(false)",
+                ep_child.name
+            );
+            let prev_max = prev_ep_max_idx.get(&ep_child.name).copied().flatten();
+            let new_ep_events: Vec<String> = inspect_event_entries(ep_child)
+                .into_iter()
+                .filter(|(idx, _)| prev_max.is_none_or(|prev| *idx > prev))
+                .map(|(_, ev)| ev)
+                .collect();
+            assert!(
+                new_ep_events.iter().any(|e| e == "CancelAll complete"),
+                "Endpoint {} newly emitted event_history {:?} missing 'CancelAll complete'",
+                ep_child.name,
+                new_ep_events
+            );
+            assert!(
+                !new_ep_events.iter().any(|e| e == "SetConfigured(true)"),
+                "Endpoint {} event_history unexpectedly contained function event 'SetConfigured(true)'",
+                ep_child.name
+            );
+            assert!(
+                !new_ep_events.iter().any(|e| e == "SetConfigured(false) start"),
+                "Endpoint {} event_history unexpectedly contained function event 'SetConfigured(false) start'",
+                ep_child.name
+            );
+        }
+    }
+    assert_eq!(
+        unconfigured_ep_children, expected_ep_count,
+        "Expected {} endpoint inspect children under FunctionDriverInspect after SetConfigured(false), found {}",
+        expected_ep_count, unconfigured_ep_children
+    );
 }
 
 /// Verifies UsbFunctionInterface.SetInterface configures and disables endpoints before replying,

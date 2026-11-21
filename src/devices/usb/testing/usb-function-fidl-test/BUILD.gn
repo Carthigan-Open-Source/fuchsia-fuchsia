@@ -20,6 +20,7 @@ rustc_library("usb-function-fidl-test") {
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_rust",
     "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
     "//sdk/rust/zx",
+    "//src/lib/diagnostics/reader/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-sync",
