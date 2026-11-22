@@ -1172,6 +1172,8 @@ TEST_F(AshmemTest, ProcMaps) {
   const size_t kMapSize = PAGE_SIZE;
   void *addr = mmap(nullptr, kMapSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
   ASSERT_TRUE(addr != MAP_FAILED && addr != nullptr);
+  auto unmap = fit::defer([&] { EXPECT_THAT(munmap(addr, kMapSize), SyscallSucceeds()); });
+
   std::ifstream proc_maps("/proc/self/maps", std::ios::in);
   ASSERT_TRUE(proc_maps.good());
 
@@ -1180,15 +1182,16 @@ TEST_F(AshmemTest, ProcMaps) {
 
   while (getline(proc_maps, line)) {
     if (cpp23::contains(line, "/dev/ashmem/hello")) {
+      EXPECT_EQ(line.find('\0'), std::string::npos);
+      EXPECT_TRUE(cpp20::ends_with(std::string_view(line), "/dev/ashmem/hello") ||
+                  cpp20::ends_with(std::string_view(line), "/dev/ashmem/hello (deleted)"))
+          << line;
       has_ashmap = true;
       break;
     }
   }
 
   EXPECT_TRUE(has_ashmap);
-
-  ASSERT_THAT(munmap(addr, kMapSize), SyscallSucceeds());
-  proc_maps.close();
 }
 
 }  // namespace

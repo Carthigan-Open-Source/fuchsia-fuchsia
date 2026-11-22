@@ -19,8 +19,8 @@ use starnix_core::mm::{
 };
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::{
-    FileObject, FileOps, FsString, InputBuffer, NamespaceNode, OutputBuffer, SeekTarget,
-    default_seek, fileops_impl_noop_sync,
+    FileObject, FileOps, InputBuffer, NamespaceNode, OutputBuffer, SeekTarget, default_seek,
+    fileops_impl_noop_sync,
 };
 use starnix_lifecycle::AtomicCounter;
 use starnix_sync::{AshmemStateLock, LockDepMutex};
@@ -30,7 +30,10 @@ use starnix_uapi::math::round_up_to_increment;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
-use starnix_uapi::{ASHMEM_NAME_LEN, ashmem_pin, device_id, errno, error, off_t, uapi};
+use starnix_uapi::{
+    ASHMEM_NAME_DEF, ASHMEM_NAME_LEN, ashmem_pin, device_id, errno, error, off_t, uapi,
+};
+use std::ffi::CString;
 use std::sync::Arc;
 
 /// Initializes the ashmem device.
@@ -52,7 +55,7 @@ pub struct Ashmem {
 
 struct AshmemState {
     size: usize,
-    name: FsString,
+    name: CString,
     prot_flags: ProtectionFlags,
     unpinned: RangeMap<u32, bool>,
     id: u32,
@@ -81,7 +84,7 @@ impl Ashmem {
     fn new(id: u32) -> Ashmem {
         let state = AshmemState {
             size: 0,
-            name: b"dev/ashmem\0".into(),
+            name: ASHMEM_NAME_DEF.to_owned(),
             prot_flags: ProtectionFlags::ACCESS_FLAGS,
             unpinned: RangeMap::<u32, bool>::default(),
             id: id,
@@ -207,7 +210,7 @@ impl FileOps for Ashmem {
             length,
             prot_flags,
             mapping_options,
-            MappingName::Ashmem(state.name.clone().into()),
+            MappingName::Ashmem(state.name.as_bytes().into()),
         )?;
 
         Ok(mapped_addr)
@@ -238,20 +241,16 @@ impl FileOps for Ashmem {
                 if self.is_mapped() {
                     return error!(EINVAL);
                 }
-                let mut name = current_task.read_c_string_to_vec(
+                let name = current_task.read_c_string_to_vec(
                     UserCString::new(current_task, arg),
                     ASHMEM_NAME_LEN as usize,
                 )?;
-                name.push(0); // Add a null terminator
-
-                state.name = name.into();
+                state.name = CString::new(name).map_err(|_| errno!(EINVAL))?;
                 Ok(SUCCESS)
             }
             ASHMEM_GET_NAME => {
                 let state = self.state.lock();
-                let name = &state.name[..];
-
-                current_task.write_memory(arg.into(), name)?;
+                current_task.write_memory(arg.into(), state.name.as_bytes_with_nul())?;
                 Ok(SUCCESS)
             }
             #[allow(unreachable_patterns)]
