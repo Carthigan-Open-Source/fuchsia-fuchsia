@@ -815,4 +815,108 @@ mod tests {
 
         generate_tests!(VecContext);
     }
+
+    #[cfg(feature = "vmo")]
+    mod vmo {
+        use super::*;
+
+        struct VmoContext(zx::Vmo);
+
+        impl StorageContext for VmoContext {
+            type Storage<'a> = zx::Vmo;
+
+            fn new(bytes: &[u8]) -> Self {
+                let vmo = zx::Vmo::create(bytes.len() as u64).unwrap();
+                if !bytes.is_empty() {
+                    vmo.write(bytes, 0).unwrap();
+                }
+                Self(vmo)
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                let size = self.0.get_size().unwrap();
+                self.0
+                    .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, size)
+                    .unwrap()
+            }
+
+            fn payload_bytes(storage: &zx::Vmo, payload: u64, length: u32) -> Vec<u8> {
+                let mut buf = vec![0u8; length as usize];
+                storage.read(&mut buf, payload).unwrap();
+                buf
+            }
+        }
+
+        generate_tests!(VmoContext);
+
+        #[test]
+        fn capacity_prefers_stream_size() {
+            let vmo = zx::Vmo::create(80).unwrap();
+            // `zx_vmo_create` sets the stream size to the requested size.
+            assert_eq!(vmo.capacity().unwrap(), 80);
+
+            vmo.set_stream_size(40).unwrap();
+            assert_eq!(vmo.capacity().unwrap(), 40);
+
+            // A zero stream size falls back to the (page-rounded) VMO size.
+            vmo.set_stream_size(0).unwrap();
+            assert_eq!(vmo.capacity().unwrap(), zx::system_get_page_size());
+        }
+
+        #[test]
+        fn truncated_container() {
+            let vmo = zx::Vmo::create(ONE_ITEM_ZBI.len() as u64).unwrap();
+            vmo.write(ONE_ITEM_ZBI, 0).unwrap();
+
+            // Shrink the stream size below what the container header declares.
+            let actual = HEADER_SIZE + 8;
+            vmo.set_stream_size(actual.into()).unwrap();
+
+            let view = View::new(vmo);
+            let mut it = view.iter();
+            assert_eq!(
+                it.next(),
+                Some(Err(Error::TruncatedContainer {
+                    expected: ONE_ITEM_ZBI.len() as u32,
+                    actual,
+                }))
+            );
+            assert_eq!(it.next(), None);
+        }
+    }
+
+    #[cfg(feature = "vmo")]
+    mod unowned_vmo {
+        use super::*;
+
+        struct UnownedVmoContext(zx::Vmo);
+
+        impl StorageContext for UnownedVmoContext {
+            type Storage<'a> = zx::Unowned<'a, zx::Vmo>;
+
+            fn new(bytes: &[u8]) -> Self {
+                let vmo = zx::Vmo::create(bytes.len() as u64).unwrap();
+                if !bytes.is_empty() {
+                    vmo.write(bytes, 0).unwrap();
+                }
+                Self(vmo)
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                self.0.unowned()
+            }
+
+            fn payload_bytes(
+                storage: &zx::Unowned<'_, zx::Vmo>,
+                payload: u64,
+                length: u32,
+            ) -> Vec<u8> {
+                let mut buf = vec![0u8; length as usize];
+                storage.read(&mut buf, payload).unwrap();
+                buf
+            }
+        }
+
+        generate_tests!(UnownedVmoContext);
+    }
 }

@@ -112,6 +112,7 @@ rustc_library("zbitl-rs") {
     "src/storage/mod.rs",
     "src/storage/slice.rs",
     "src/storage/std.rs",
+    "src/storage/vmo.rs",
   ]
 
   deps = [
@@ -119,8 +120,16 @@ rustc_library("zbitl-rs") {
     "//third_party/rust_crates:zerocopy",
   ]
 
+  features = []
   if (_has_std) {
-    features = [ "std" ]
+    features += [ "std" ]
+  }
+
+  # TODO(https://fxbug.dev/587457904): zx currently unconditionally depends on
+  # std. Revisit the prospect of enabling this in user.basic.
+  if (is_fuchsia && _has_std) {
+    features += [ "vmo" ]
+    deps += [ "//sdk/rust/zx" ]
   }
 
   if (_has_std) {

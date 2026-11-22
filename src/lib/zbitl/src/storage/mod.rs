@@ -7,6 +7,9 @@ mod slice;
 #[cfg(any(test, feature = "std"))]
 mod std;
 
+#[cfg(feature = "vmo")]
+mod vmo;
+
 /// Trait representing abstract ZBI storage.
 pub trait Storage {
     /// The error type returned by storage operations. Conventionally, this is
