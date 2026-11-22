@@ -61,6 +61,7 @@ load(
     ":rules.bzl",
     "verify_fx_test_subpackage_files",
     "verify_names_in_fx_package",
+    "verify_target_compatible_with",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -671,12 +672,15 @@ filegroup(
         ":example_zxtest_unittest_package",
         ":gn_visibility_pattern_matches_test",
         ":verify_example_bootfs_files_package_full",
+        ":verify_example_bootfs_files_package_full_target_compatible_with",
         ":verify_example_bootfs_files_package_resources_only",
+        ":verify_example_bootfs_files_package_unconstrained_target_compatible_with",
         ":verify_example_cc_test_unittest_package_unstripped_binaries",
         ":verify_example_cc_test_unstripped_binaries",
         ":verify_example_compiled_manifest_paths",
         ":verify_example_custom_names_package",
         ":verify_example_default_name_package",
+        ":verify_example_default_name_package_target_compatible_with",
         ":verify_example_default_name_test_package",
         ":verify_example_disabled_extra_linker_flags_unstripped_binaries",
         ":verify_example_extra_linker_flags_shared_lib_unstripped_binaries",
@@ -688,6 +692,7 @@ filegroup(
         ":verify_example_rust_runner_shard",
         ":verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
         ":verify_example_rust_unittest_package_unstripped_binaries",
+        ":verify_example_select_compatible_package_target_compatible_with",
         ":verify_example_shared_name_package_a",
         ":verify_example_shared_name_package_b",
         ":verify_example_test_default_realm",
@@ -695,6 +700,7 @@ filegroup(
         ":verify_example_test_with_subpackage_files",
         ":verify_example_test_with_subpackage_unstripped_binaries",
         ":verify_example_test_with_test_type",
+        ":verify_example_unconstrained_package_target_compatible_with",
         ":verify_example_unittest_package_default_name_realms",
         ":verify_example_unittest_package_realms",
         ":verify_example_unittest_package_with_packaged_binary_resource_unstripped_binaries",
@@ -1911,4 +1917,55 @@ analysis_failure_test(
     name = "example_bootfs_files_package_test_component_failure_test",
     expected_message = "Please use `test_components` for test components.",
     target_under_test = ":example_bootfs_files_package_test_component",
+)
+
+# Verify `fx_package()` defaults `target_compatible_with` to Fuchsia unless
+# overridden by `[]` or a `select()`.
+verify_target_compatible_with(
+    name = "verify_example_default_name_package_target_compatible_with",
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_default_name_package",
+)
+
+fx_package(
+    name = "example_unconstrained_package",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_unconstrained_package_target_compatible_with",
+    expected = [],
+    target = ":example_unconstrained_package",
+)
+
+fx_package(
+    name = "example_select_compatible_package",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = select({"//conditions:default": []}),
+)
+
+verify_target_compatible_with(
+    name = "verify_example_select_compatible_package_target_compatible_with",
+    expected = [],
+    target = ":example_select_compatible_package",
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_files_package_full_target_compatible_with",
+    testonly = True,
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_bootfs_files_package_full",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_unconstrained",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_files_package_unconstrained_target_compatible_with",
+    expected = [],
+    target = ":example_bootfs_files_package_unconstrained",
 )

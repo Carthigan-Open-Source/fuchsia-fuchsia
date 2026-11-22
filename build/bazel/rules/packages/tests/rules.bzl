@@ -132,3 +132,43 @@ verify_fx_test_subpackage_files = rule(
         ),
     },
 )
+
+_TargetCompatibleWithInfo = provider(
+    doc = "Captures `target_compatible_with` labels via an aspect for verification.",
+    fields = ["labels"],
+)
+
+def _collect_target_compatible_with_aspect_impl(_target, ctx):
+    compat = []
+    if hasattr(ctx.rule.attr, "target_compatible_with"):
+        compat = [t.label for t in ctx.rule.attr.target_compatible_with]
+    return [_TargetCompatibleWithInfo(labels = compat)]
+
+_collect_target_compatible_with_aspect = aspect(
+    implementation = _collect_target_compatible_with_aspect_impl,
+)
+
+def _verify_target_compatible_with_impl(ctx):
+    actual = sorted(ctx.attr.target[_TargetCompatibleWithInfo].labels)
+    expected = sorted([t.label for t in ctx.attr.expected])
+    if actual != expected:
+        fail(
+            "Expected target_compatible_with {} on {}, got {}.".format(
+                expected,
+                ctx.attr.target.label,
+                actual,
+            ),
+        )
+    return []
+
+verify_target_compatible_with = rule(
+    doc = "Verifies that `target` resolves to the `expected` `target_compatible_with` constraints.",
+    implementation = _verify_target_compatible_with_impl,
+    attrs = {
+        "target": attr.label(
+            mandatory = True,
+            aspects = [_collect_target_compatible_with_aspect],
+        ),
+        "expected": attr.label_list(mandatory = True),
+    },
+)

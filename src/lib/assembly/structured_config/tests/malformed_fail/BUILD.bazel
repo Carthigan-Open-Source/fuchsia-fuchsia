@@ -51,6 +51,8 @@ fx_package(
         ":fail_bad_runner",
         ":fail_missing_program",
     ],
+    # Built under host config as test data for `structured_config_malformed_test`.
+    target_compatible_with = [],
     validate_structured_config = False,
 )
 

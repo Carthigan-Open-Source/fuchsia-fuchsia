@@ -231,6 +231,7 @@ def fx_package_common_impl(
         testonly = None,
         tags = None,
         visibility = None,
+        target_compatible_with = None,
         rebase_collected_resources = None,
         **kwargs):
     """Shared macro implementation for `fx_package()` and `fx_bootfs_files_package()`.
@@ -247,6 +248,8 @@ def fx_package_common_impl(
       testonly: Whether the target is testonly.
       tags: Optional list of Bazel tags.
       visibility: Target visibility.
+      target_compatible_with: Optional platform compatibility constraints.
+        Defaults to `["@platforms//os:fuchsia"]`.
       rebase_collected_resources: Optional rule/callable to transform collected resources.
       **kwargs: Additional keyword arguments forwarded to `build_fuchsia_package`.
     """
@@ -309,6 +312,9 @@ def fx_package_common_impl(
         tags = tags + ["manual"],
     )
 
+    if target_compatible_with == None:
+        target_compatible_with = ["@platforms//os:fuchsia"]
+
     build_fuchsia_package(
         name = name,
         components = components,
@@ -324,6 +330,7 @@ def fx_package_common_impl(
         testonly = testonly,
         tags = tags,
         visibility = visibility,
+        target_compatible_with = target_compatible_with,
         **kwargs
     )
 
@@ -359,6 +366,9 @@ fx_package = macro(
     implementation = _fx_package_impl,
     inherit_attrs = build_fuchsia_package,
     doc = """Produces a Fuchsia package that can be published to a package server and loaded on a device.
+
+    Defaults `target_compatible_with` to `["@platforms//os:fuchsia"]` unless explicitly
+    overridden (for example with `target_compatible_with = []`).
 
     Example usage:
 
