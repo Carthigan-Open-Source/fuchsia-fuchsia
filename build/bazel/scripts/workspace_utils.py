@@ -45,8 +45,27 @@ def workspace_should_exclude_file(path: str) -> bool:
     # Don't symlink the .git or .jj directories as well.
     if path.startswith((".jiri", ".fx", ".git", ".jj")):
         return True
-    # Don't symlink the convenience symlinks from the Fuchsia source tree
-    if path in ("bazel-bin", "bazel-out", "bazel-repos", "bazel-workspace"):
+    # LINT.IfChange(convenience_symlinks)
+    # Don't symlink the convenience symlinks created by //build/regenerator.py
+    # in the Fuchsia source tree (created after generate_fuchsia_workspace(),
+    # so including them invalidates generated-info.json on the next regeneration
+    # and forces a full Bazel server restart and external repo re-fetch).
+    if path in (
+        "bazel-bin",
+        "bazel-out",
+        "bazel-repos",
+        "bazel-workspace",
+        "compile_commands.json",
+        "rust-project.json",
+        "pyrightconfig.base.json",
+    ):
+        return True
+    # LINT.ThenChange(//build/regenerator.py:convenience_symlinks)
+    # Don't symlink go.mod or go.sum created by `fx setup-go`
+    # (//tools/devshell/contrib/setup-go) in the Fuchsia source tree. They are
+    # gitignored IDE symlinks pointing to //third_party/golibs and would
+    # otherwise invalidate generated-info.json on subsequent regenerations.
+    if path in ("go.mod", "go.sum"):
         return True
     return False
 

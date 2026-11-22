@@ -763,6 +763,7 @@ def main() -> int:
         # need to run multiple builds concurrently from the same source checkout
         # but using different build directories.
 
+        # LINT.IfChange(convenience_symlinks)
         # These symlinks are useful for IDEs.
         for artifact in [
             "compile_commands.json",
@@ -794,6 +795,7 @@ def main() -> int:
             fuchsia_dir / "bazel-repos",
             build_dir / "gen" / "build" / "bazel" / "output_base" / "external",
         )
+        # LINT.ThenChange(//build/bazel/scripts/workspace_utils.py:convenience_symlinks)
 
     if not args.symlinks_only:
         result = regenerate()

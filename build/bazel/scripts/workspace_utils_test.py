@@ -31,6 +31,11 @@ class TestWorkspaceShouldExcludeFile(unittest.TestCase):
             "bazel-repos",
             "bazel-out",
             "bazel-workspace",
+            "compile_commands.json",
+            "rust-project.json",
+            "pyrightconfig.base.json",
+            "go.mod",
+            "go.sum",
         ]
         for path in _EXPECTED_EXCLUDED_PATHS:
             self.assertTrue(
@@ -43,6 +48,7 @@ class TestWorkspaceShouldExcludeFile(unittest.TestCase):
             "src",
             ".clang-format",
             ".gn",
+            "pyrightconfig.json",
         ]
         for path in _EXPECTED_INCLUDED_PATHS:
             self.assertFalse(
@@ -1356,6 +1362,13 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
                 "workspace/MODULE.bazel", self._file_content
             )
 
+        record_patch = mock.patch.object(
+            workspace_utils,
+            "record_fuchsia_workspace",
+            side_effect=fake_record_fuchsia_workspace,
+            autospec=True,
+            spec_set=True,
+        )
         patches = [
             mock.patch.object(
                 build_utils,
@@ -1367,15 +1380,12 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
                 "get_bazel_relative_topdir",
                 return_value=("gen/build/bazel", set()),
             ),
-            mock.patch.object(
-                workspace_utils,
-                "record_fuchsia_workspace",
-                side_effect=fake_record_fuchsia_workspace,
-            ),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        self._record_fuchsia_workspace_mock = record_patch.start()
+        self.addCleanup(record_patch.stop)
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -1409,6 +1419,63 @@ class GenerateFuchsiaWorkspaceTest(unittest.TestCase):
         self.assertEqual(module_bazel.read_text(), "updated")
         self.assertFalse(workspace_marker.exists())
         self.assertFalse(external_marker.exists())
+
+    def test_ignores_convenience_symlinks_added_after_initial_generation(
+        self,
+    ) -> None:
+        test_fuchsia_dir = self._root / "fuchsia"
+        test_fuchsia_dir.mkdir(parents=True, exist_ok=True)
+        (test_fuchsia_dir / "src").mkdir()
+
+        def record_top_level(
+            generated: workspace_utils.GeneratedWorkspaceFiles,
+            top_dir: Path,
+            fuchsia_dir: Path,
+            gn_output_dir: Path,
+            git_bin_path: Path,
+            log: T.Callable[[str], None] | None = None,
+        ) -> None:
+            del top_dir, gn_output_dir, git_bin_path, log
+            for name in sorted(os.listdir(fuchsia_dir)):
+                if not workspace_utils.workspace_should_exclude_file(name):
+                    generated.record_symlink(
+                        f"workspace/{name}", fuchsia_dir / name
+                    )
+
+        self._record_fuchsia_workspace_mock.side_effect = record_top_level
+        self._generate()
+        workspace_marker = self._workspace_dir / "marker"
+        workspace_marker.write_text("")
+        external_marker = self._external_dir / "marker"
+        external_marker.parent.mkdir(parents=True, exist_ok=True)
+        external_marker.write_text("")
+
+        # Simulate convenience symlinks created by //build/regenerator.py and
+        # `fx setup-go` after the initial workspace generation.
+        for name in (
+            "compile_commands.json",
+            "rust-project.json",
+            "pyrightconfig.base.json",
+            "go.mod",
+            "go.sum",
+            "bazel-workspace",
+            "bazel-bin",
+            "bazel-out",
+            "bazel-repos",
+        ):
+            (test_fuchsia_dir / name).symlink_to(self._build_dir / name)
+
+        self._generate()
+        self.assertTrue(workspace_marker.exists())
+        self.assertTrue(external_marker.exists())
+        for name in (
+            "compile_commands.json",
+            "rust-project.json",
+            "pyrightconfig.base.json",
+            "go.mod",
+            "go.sum",
+        ):
+            self.assertFalse(os.path.lexists(self._workspace_dir / name))
 
 
 class RecordAbseilCppRepositoryTest(unittest.TestCase):
