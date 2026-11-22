@@ -150,6 +150,9 @@ class Endpoint : public usb::EndpointServer {
     // Last TRB in the transfer
     // This is owned by the transfer ring.
     TRB* last_trb;
+
+    // Cached physical iterators populated during the allocation phase and reused in the data phase.
+    std::vector<io_buffer::PhysIter> iters;
   };
 
   struct LockedQueue;

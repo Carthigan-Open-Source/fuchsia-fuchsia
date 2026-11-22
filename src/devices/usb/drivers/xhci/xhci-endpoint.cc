@@ -261,9 +261,10 @@ zx_status_t Endpoint::ControlRequestAllocationPhase(UsbRequestState* state) {
     if (iters.is_error()) {
       return iters.error_value();
     }
+    state->iters = std::move(iters.value());
 
     TRB* current_trb = nullptr;
-    for (auto& iter : iters.value()) {
+    for (const auto& iter : state->iters) {
       for (auto [paddr, len] : iter) {
         if (!len) {
           break;
@@ -318,13 +319,8 @@ zx_status_t Endpoint::ControlRequestStatusPhase(UsbRequestState* state) {
 zx_status_t Endpoint::ControlRequestDataPhase(UsbRequestState* state) {
   // Data stage
   if (state->first_trb) {
-    auto iters = get_iter(*state->context->request, k64KiB);
-    if (iters.is_error()) {
-      return iters.error_value();
-    }
-
     TRB* current = state->first_trb;
-    for (auto& iter : iters.value()) {
+    for (const auto& iter : state->iters) {
       for (auto [paddr, len] : iter) {
         if (!len) {
           break;
@@ -556,8 +552,9 @@ zx_status_t Endpoint::StartNormalTransaction(UsbRequestState* state, uint8_t int
   if (iters.is_error()) {
     return iters.error_value();
   }
+  state->iters = std::move(iters.value());
 
-  for (auto& iter : iters.value()) {
+  for (const auto& iter : state->iters) {
     for (auto [paddr, len] : iter) {
       if (len > pending_len) {
         len = pending_len;
@@ -607,12 +604,7 @@ zx_status_t Endpoint::ContinueNormalTransaction(UsbRequestState* state) {
   }
   if (state->first_trb) {
     TRB* current = state->info.trbs.data();
-    auto iters = get_iter(*state->context->request, k64KiB);
-    if (iters.is_error()) {
-      return iters.error_value();
-    }
-
-    for (auto& iter : iters.value()) {
+    for (const auto& iter : state->iters) {
       for (auto [paddr, len] : iter) {
         if (!len) {
           break;
