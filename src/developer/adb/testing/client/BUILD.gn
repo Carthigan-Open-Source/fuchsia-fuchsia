@@ -18,6 +18,7 @@ source_set("adb_client_lib") {
     "//sdk/lib/async:async-cpp",
     "//src/developer/adb/testing/fidl:fuchsia.testing.adb_cpp",
     "//src/developer/adb/third_party/adb",
+    "//src/devices/usb/lib/usb:usb-fidl-syslog",
     "//zircon/system/ulib/zx",
   ]
   deps = [

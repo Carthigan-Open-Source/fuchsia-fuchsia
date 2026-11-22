@@ -17,7 +17,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
+
+#include <usb/request-fidl.h>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
 
@@ -37,10 +40,10 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
       fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override;
   void on_fidl_error(fidl::UnbindInfo error) override;
 
-  // Binds endpoint channels and the bulk IN VMO directly for unit testing.
+  // Binds endpoint channels and the bulk IN/OUT VMOs directly for unit testing.
   void SetEndpointsForTesting(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in,
                               fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
-                              zx::vmo read_vmo);
+                              zx::vmo read_vmo, zx::vmo write_vmo);
   void UnbindBulkOutForTesting() { bulk_out_ = {}; }
 
  private:
@@ -59,6 +62,9 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
 
   static constexpr uint64_t kBulkReadVmoId = 1;
   static constexpr size_t kBulkReadSize = 16384;
+  static constexpr uint64_t kFirstBulkWriteVmoId = 1;
+  static constexpr size_t kBulkWriteVmoCount = 4;
+  static constexpr size_t kBulkWriteSize = 16384;
 
   enum class PayloadMode : uint8_t {
     kNone,
@@ -68,6 +74,7 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   };
 
   void ResetPacketState();
+  void ClearWritePool();
   zx_status_t DiscoverAndConnect();
   zx_status_t ProcessDevice(fidl::SyncClient<fuchsia_hardware_usb_device::Device>& device);
   zx_status_t FindAdbInterface(const uint8_t* data, size_t len);
@@ -95,6 +102,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   size_t remaining_payload_bytes_ = 0;
   bool read_request_pending_ = false;
   zx::vmo read_vmo_;
+  std::optional<usb::FidlRequestPool> write_reqs_{std::in_place};
+  std::unordered_map<uint64_t, zx::vmo> write_vmos_;
 };
 
 #endif  // SRC_DEVELOPER_ADB_TESTING_CLIENT_ADB_CLIENT_H_

@@ -108,12 +108,16 @@ class AdbClientTest : public gtest::RealLoopFixture {
     zx::vmo client_vmo;
     ASSERT_EQ(bulk_in_vmo_.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_vmo), ZX_OK);
 
+    ASSERT_EQ(zx::vmo::create(kVmoSize, 0, &bulk_out_vmo_), ZX_OK);
+    zx::vmo client_write_vmo;
+    ASSERT_EQ(bulk_out_vmo_.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_write_vmo), ZX_OK);
+
     bulk_in_server_.Bind(dispatcher(), std::move(in_endpoints.server));
     bulk_out_server_.Bind(dispatcher(), std::move(out_endpoints.server));
 
     impl_ = std::make_unique<AdbClientImpl>(dispatcher());
     impl_->SetEndpointsForTesting(std::move(in_endpoints.client), std::move(out_endpoints.client),
-                                  std::move(client_vmo));
+                                  std::move(client_vmo), std::move(client_write_vmo));
     impl_binding_.emplace(dispatcher(), std::move(client_endpoints.server), impl_.get(),
                           fidl::kIgnoreBindingClosure);
     client_.Bind(std::move(client_endpoints.client), dispatcher());
@@ -140,15 +144,40 @@ class AdbClientTest : public gtest::RealLoopFixture {
     bulk_in_server_.CompleteBatch(std::move(completions));
   }
 
-  amessage PopOutPacketHeader() {
+  amessage PopOutPacketHeader(std::string* out_payload = nullptr) {
     RunLoopUntil([&]() { return !bulk_out_server_.empty(); });
     frequest::Request req = bulk_out_server_.PopRequest();
     EXPECT_TRUE(req.data().has_value());
     EXPECT_EQ(req.data()->size(), 1u);
-    const auto& data = (*req.data())[0].buffer()->data().value();
-    EXPECT_GE(data.size(), sizeof(amessage));
+    const auto& region = (*req.data())[0];
+    EXPECT_TRUE(region.buffer().has_value());
+    EXPECT_TRUE(region.buffer()->vmo_id().has_value());
+    const uint64_t offset = region.offset().value_or(0);
+    const uint64_t size = region.size().value_or(0);
+    EXPECT_GE(size, sizeof(amessage));
+    EXPECT_LE(offset + sizeof(amessage), kVmoSize);
     amessage msg{};
-    memcpy(&msg, data.data(), sizeof(msg));
+    EXPECT_EQ(bulk_out_vmo_.read(&msg, offset, sizeof(msg)), ZX_OK);
+    EXPECT_EQ(size, sizeof(amessage) + msg.data_length);
+    if (size > sizeof(amessage) && offset <= kVmoSize && size <= kVmoSize - offset) {
+      std::vector<uint8_t> payload(size - sizeof(amessage));
+      EXPECT_EQ(bulk_out_vmo_.read(payload.data(), offset + sizeof(amessage), payload.size()),
+                ZX_OK);
+      uint32_t checksum = 0;
+      for (uint8_t b : payload) {
+        checksum += b;
+      }
+      EXPECT_EQ(msg.data_check, checksum);
+      if (out_payload != nullptr) {
+        out_payload->assign(reinterpret_cast<const char*>(payload.data()), payload.size());
+      }
+    } else if (out_payload != nullptr) {
+      out_payload->clear();
+    }
+    std::vector<fendpoint::Completion> completions;
+    completions.emplace_back(std::move(
+        fendpoint::Completion().request(std::move(req)).status(ZX_OK).transfer_size(size)));
+    bulk_out_server_.CompleteBatch(std::move(completions));
     return msg;
   }
 
@@ -159,8 +188,10 @@ class AdbClientTest : public gtest::RealLoopFixture {
       connected = true;
     });
 
-    amessage cnxn = PopOutPacketHeader();
+    std::string cnxn_payload;
+    amessage cnxn = PopOutPacketHeader(&cnxn_payload);
     EXPECT_EQ(cnxn.command, static_cast<uint32_t>(A_CNXN));
+    EXPECT_EQ(cnxn_payload, std::string("host::\0", 7));
 
     CompleteNextReadWithVmo(
         MakeHeader(A_CNXN, A_VERSION, MAX_PAYLOAD, static_cast<uint32_t>(banner.size())), kVmoSize);
@@ -175,6 +206,7 @@ class AdbClientTest : public gtest::RealLoopFixture {
   FakeEndpoint bulk_in_server_;
   FakeEndpoint bulk_out_server_;
   zx::vmo bulk_in_vmo_;
+  zx::vmo bulk_out_vmo_;
   std::unique_ptr<AdbClientImpl> impl_;
   std::optional<fidl::ServerBinding<fuchsia_testing_adb::Client>> impl_binding_;
   fidl::Client<fuchsia_testing_adb::Client> client_;
@@ -193,8 +225,10 @@ TEST_F(AdbClientTest, MultiPacketConnectAndPacketAlignedWrite) {
     done = true;
   });
 
-  amessage open_msg = PopOutPacketHeader();
+  std::string open_payload;
+  amessage open_msg = PopOutPacketHeader(&open_payload);
   EXPECT_EQ(open_msg.command, static_cast<uint32_t>(A_OPEN));
+  EXPECT_EQ(open_payload, std::string("shell:echo test\0", 16));
   const uint32_t local_id = open_msg.arg0;
   constexpr uint32_t kRemoteId = 7;
 
@@ -358,6 +392,54 @@ TEST_F(AdbClientTest, BulkOutCompletionErrorResetsSessionAndFailsCommand) {
     second_done = true;
   });
   RunLoopUntil([&]() { return second_done; });
+
+  // Verify the failed bulk OUT request was returned to write_reqs_ before returning early.
+  PerformHandshake();
+}
+
+TEST_F(AdbClientTest, BulkOutPoolExhaustionReturnsShouldWaitAndRecovers) {
+  PerformHandshake();
+
+  bool done = false;
+  zx_status_t err_status = ZX_OK;
+  client_->ExecuteCommand({"exhaust"}).Then([&](auto& result) {
+    EXPECT_TRUE(result.is_error());
+    if (result.is_error() && result.error_value().is_domain_error()) {
+      err_status = result.error_value().domain_error();
+    }
+    done = true;
+  });
+
+  // Hold the single A_OPEN write request in flight on bulk_out_server_ so write_reqs_ is empty.
+  RunLoopUntil([&]() { return !bulk_out_server_.empty(); });
+  frequest::Request open_req = bulk_out_server_.PopRequest();
+  ASSERT_TRUE(open_req.data().has_value());
+  ASSERT_EQ(open_req.data()->size(), 1u);
+  const auto& open_region = (*open_req.data())[0];
+  const uint64_t open_offset = open_region.offset().value_or(0);
+  const uint64_t open_size = open_region.size().value_or(0);
+  ASSERT_LE(open_offset + sizeof(amessage), kVmoSize);
+  amessage open_msg{};
+  ASSERT_EQ(bulk_out_vmo_.read(&open_msg, open_offset, sizeof(open_msg)), ZX_OK);
+  EXPECT_EQ(open_msg.command, static_cast<uint32_t>(A_OPEN));
+
+  // Delivering A_WRTE triggers SendOkay(), which must fail with ZX_ERR_SHOULD_WAIT.
+  std::vector<uint8_t> wrte = MakeHeader(A_WRTE, 12, open_msg.arg0, 4);
+  wrte.insert(wrte.end(), {'t', 'e', 's', 't'});
+  CompleteNextReadWithVmo(wrte, kVmoSize);
+
+  RunLoopUntil([&]() { return done; });
+  EXPECT_EQ(err_status, ZX_ERR_SHOULD_WAIT);
+  EXPECT_TRUE(bulk_out_server_.empty());
+
+  // Completing the in-flight A_OPEN request returns it to write_reqs_, allowing a new handshake.
+  std::vector<fendpoint::Completion> completions;
+  completions.emplace_back(std::move(
+      fendpoint::Completion().request(std::move(open_req)).status(ZX_OK).transfer_size(open_size)));
+  bulk_out_server_.CompleteBatch(std::move(completions));
+  RunLoopUntilIdle();
+
+  PerformHandshake();
 }
 
 TEST_F(AdbClientTest, UnsolicitedWriteAfterCloseIsDiscarded) {
