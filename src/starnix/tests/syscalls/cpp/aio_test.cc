@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <sched.h>
 #include <signal.h>
@@ -42,6 +43,10 @@ intptr_t io_submit(aio_context_t ctx_id, intptr_t nr, struct iocb** iocbpp) {
 intptr_t io_getevents(aio_context_t ctx_id, intptr_t min_nr, intptr_t nr, struct io_event* events,
                       struct timespec* timeout) {
   return syscall(SYS_io_getevents, ctx_id, min_nr, nr, events, timeout);
+}
+
+intptr_t io_cancel(aio_context_t ctx_id, struct iocb* iocb, struct io_event* result) {
+  return syscall(SYS_io_cancel, ctx_id, iocb, result);
 }
 
 uint64_t ToAioBuf(const void* ptr) {
@@ -392,6 +397,25 @@ TEST(AioTest, MultiThreadExitGroupDrainsQueuedWrite) {
   EXPECT_EQ(total_read, kWriteSize);
   EXPECT_EQ(received, expected);
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(AioTest, InteriorContextOffsetReturnsEinval) {
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+  auto destroy_ctx = fit::defer([&] { EXPECT_THAT(io_destroy(ctx), SyscallSucceeds()); });
+
+  const aio_context_t interior_ctx = ctx + 8;
+  struct iocb cb = {};
+  struct iocb* ptrs[1] = {&cb};
+  struct io_event ev = {};
+
+  EXPECT_THAT(io_submit(interior_ctx, 1, ptrs), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(io_getevents(interior_ctx, 0, 1, &ev, nullptr), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(io_cancel(interior_ctx, &cb, &ev), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(io_destroy(interior_ctx), SyscallFailsWithErrno(EINVAL));
+
+  // Verify `ctx` itself was not destroyed or invalidated.
+  EXPECT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallSucceedsWithValue(0));
 }
 
 }  // namespace

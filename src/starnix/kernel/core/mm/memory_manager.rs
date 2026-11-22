@@ -3379,6 +3379,9 @@ impl MemoryManagerState {
         let Some((range, mapping)) = self.mappings.get(addr) else {
             return None;
         };
+        if range.start != addr {
+            return None;
+        }
         let MappingNameRef::AioContext(ref aio_context) = mapping.name() else {
             return None;
         };
