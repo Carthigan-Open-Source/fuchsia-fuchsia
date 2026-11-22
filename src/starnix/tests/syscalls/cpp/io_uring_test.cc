@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <string>
 
 #include <fbl/unique_fd.h>
@@ -223,6 +224,68 @@ TEST(IoUringTest, IoUringGroupChecksFsGid) {
     EXPECT_THAT(io_uring_setup(1, &params), SyscallFailsWithErrno(EPERM));
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+struct RingRegionSizes {
+  size_t ring_pages_len;
+  size_t sqes_pages_len;
+};
+
+RingRegionSizes GetRingRegionSizes(const io_uring_params& params, size_t page_size) {
+  const size_t sq_len = params.sq_off.array + params.sq_entries * sizeof(__u32);
+  const size_t cq_len = params.cq_off.cqes + params.cq_entries * sizeof(io_uring_cqe);
+  return {
+      .ring_pages_len = ((std::max(sq_len, cq_len) + page_size - 1) / page_size) * page_size,
+      .sqes_pages_len =
+          ((params.sq_entries * sizeof(io_uring_sqe) + page_size - 1) / page_size) * page_size,
+  };
+}
+
+TEST(IoUringTest, MmapOversizedLengthFails) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  struct io_uring_params params = {};
+  fbl::unique_fd ring_fd(io_uring_setup(1, &params));
+  ASSERT_TRUE(ring_fd.is_valid()) << strerror(errno);
+
+  const auto sizes = GetRingRegionSizes(params, page_size);
+
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizes.ring_pages_len + page_size,
+                                            PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd.get(),
+                                            IORING_OFF_SQ_RING),
+              SyscallResultIsErrno(ENOMEM));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizes.ring_pages_len + page_size,
+                                            PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd.get(),
+                                            IORING_OFF_CQ_RING),
+              SyscallResultIsErrno(ENOMEM));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, sizes.sqes_pages_len + page_size,
+                                            PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd.get(),
+                                            IORING_OFF_SQES),
+              SyscallResultIsErrno(ENOMEM));
+}
+
+TEST(IoUringTest, MremapCannotExpandRingMappings) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  struct io_uring_params params = {};
+  fbl::unique_fd ring_fd(io_uring_setup(1, &params));
+  ASSERT_TRUE(ring_fd.is_valid()) << strerror(errno);
+
+  const auto sizes = GetRingRegionSizes(params, page_size);
+
+  auto ring_map =
+      test_helper::ScopedMMap::MMap(nullptr, sizes.ring_pages_len, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, ring_fd.get(), IORING_OFF_SQ_RING);
+  ASSERT_THAT(ring_map, SyscallResultIsOk());
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(ring_map->mapping(), sizes.ring_pages_len,
+                                                sizes.ring_pages_len + page_size, MREMAP_MAYMOVE)),
+              SyscallFailsWithErrno(EFAULT));
+
+  auto sqes_map =
+      test_helper::ScopedMMap::MMap(nullptr, sizes.sqes_pages_len, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, ring_fd.get(), IORING_OFF_SQES);
+  ASSERT_THAT(sqes_map, SyscallResultIsOk());
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(sqes_map->mapping(), sizes.sqes_pages_len,
+                                                sizes.sqes_pages_len + page_size, MREMAP_MAYMOVE)),
+              SyscallFailsWithErrno(EFAULT));
 }
 
 }  // namespace

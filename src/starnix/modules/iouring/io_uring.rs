@@ -1131,18 +1131,23 @@ impl FileOps for IoUringFileObject {
             return error!(EINVAL);
         }
         let magic_offset: u32 = memory_offset.try_into().map_err(|_| errno!(EINVAL))?;
-        let memory = match magic_offset {
-            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => self.queue.ring_buffer.clone(),
-            IORING_OFF_SQES => self.queue.sq_entries.clone(),
+        let (memory, region_size) = match magic_offset {
+            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => {
+                (&self.queue.ring_buffer, self.queue.metadata.ring_buffer_size())
+            }
+            IORING_OFF_SQES => (&self.queue.sq_entries, self.queue.metadata.sq_entries_size()),
             _ => return error!(EINVAL),
         };
+        if length > region_size.next_multiple_of(*PAGE_SIZE as usize) {
+            return error!(ENOMEM);
+        }
         current_task.mm()?.map_memory(
             addr,
-            memory,
+            memory.clone(),
             0,
             length,
             prot_flags,
-            options,
+            options | MappingOptions::DONT_EXPAND,
             MappingName::File(file.to_mapping(None)?),
         )
     }
