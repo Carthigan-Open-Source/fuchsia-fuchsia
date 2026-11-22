@@ -17,6 +17,7 @@ import difflib
 import errno
 import filecmp
 import functools
+import glob
 import hashlib
 import multiprocessing
 import os
@@ -26,7 +27,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import (
     AbstractSet,
     Any,
@@ -56,6 +57,58 @@ PROJECT_ROOT_REL = cl_utils.relpath(PROJECT_ROOT, start=Path(os.curdir))
 # This is a known path where remote execution occurs.
 # This should only be used for workarounds as a last resort.
 _REMOTE_PROJECT_ROOT = Path("/b/f/w")
+_ROOT_POSIX_PATH = PurePosixPath("/")
+
+# Standard Unix Filesystem Hierarchy Standard (FHS) top-level directories.
+# When remote_exec_root is "/" or uses wildcards, container system paths must
+# not be mistaken for Fuchsia workspace paths (even if untracked directories
+# with matching names happen to exist in the local checkout root).
+_UNIX_SYSTEM_DIRS = frozenset(
+    {
+        "bin",
+        "boot",
+        "dev",
+        "etc",
+        "home",
+        "lib",
+        "lib32",
+        "lib64",
+        "libx32",
+        "media",
+        "mnt",
+        "opt",
+        "proc",
+        "root",
+        "run",
+        "sbin",
+        "srv",
+        "sys",
+        "tmp",
+        "usr",
+        "var",
+    }
+)
+
+# Subset of _UNIX_SYSTEM_DIRS that are strictly OS system trees and never serve
+# as parent directories for worker sandboxes (unlike /tmp, /var, /mnt, /opt,
+# /run, /home, /root, /srv).
+_NON_SANDBOX_SYSTEM_DIRS = frozenset(
+    {
+        "bin",
+        "boot",
+        "dev",
+        "etc",
+        "lib",
+        "lib32",
+        "lib64",
+        "libx32",
+        "media",
+        "proc",
+        "sbin",
+        "sys",
+        "usr",
+    }
+)
 
 # Extended attributes can be used to tell reproxy (filemetadata cache)
 # that an artifact already exists in the CAS.
@@ -2445,6 +2498,53 @@ exec "${{cmd[@]}}"
         with cl_utils.timer_cm("RemoteAction.run()"):
             return self.run()
 
+    @functools.cached_property
+    def _exec_root_top_entries(self) -> frozenset[str] | None:
+        """Top-level directory/file names at exec_root, or None if unavailable.
+
+        Listing only the top-level exec_root directory (never build_subdir) is
+        O(N) in the small number of root entries (cached once per RemoteAction)
+        and does not trigger casfs blob hydration.
+        """
+        try:
+            entries = set(os.listdir(self.exec_root))
+        except OSError:
+            return None
+        if self.build_subdir.parts:
+            entries.add(self.build_subdir.parts[0])
+        return frozenset(entries)
+
+    @functools.cached_property
+    def _needs_remote_workspace_validation(self) -> bool:
+        return (
+            self.rbe_profile.remote_exec_root == _ROOT_POSIX_PATH
+            or self.rbe_profile.remote_exec_root_has_wildcards
+        )
+
+    @functools.cached_property
+    def _first_exec_root_segment_is_glob(self) -> bool:
+        pattern_parts = self.rbe_profile.remote_exec_root.parts[1:]
+        return bool(pattern_parts) and glob.has_magic(pattern_parts[0])
+
+    def _is_valid_remote_workspace_relpath(self, rel: PurePosixPath) -> bool:
+        """Checks whether `rel` is a plausible workspace path under remote_exec_root."""
+        if not self._needs_remote_workspace_validation:
+            return True
+        if not rel.parts:
+            return False
+        top_part = rel.parts[0]
+        if self.build_subdir.parts and top_part == self.build_subdir.parts[0]:
+            return True
+        if (
+            self.canonicalize_working_dir
+            and reclient.is_canonical_working_dir_path(rel)
+        ):
+            return True
+        if top_part in _UNIX_SYSTEM_DIRS:
+            return False
+        top_entries = self._exec_root_top_entries
+        return top_entries is not None and top_part in top_entries
+
     def _try_relativize_remote_dep(self, p: Path) -> Path | None:
         """Attempts to relativize a remote depfile path to the working directory."""
         if self.canonicalize_working_dir:
@@ -2457,8 +2557,20 @@ exec "${{cmd[@]}}"
 
         if p.is_absolute():
             norm_p = Path(posixpath.normpath(str(p)))
-            if self.remote_exec_root in norm_p.parents:
-                return cl_utils.relpath(norm_p, start=self.remote_working_dir)
+            skip_exec_root_match = (
+                self._first_exec_root_segment_is_glob
+                and len(norm_p.parts) > 1
+                and norm_p.parts[1] in _NON_SANDBOX_SYSTEM_DIRS
+            )
+            if not skip_exec_root_match:
+                rel = self.rbe_profile.strip_remote_exec_root(norm_p)
+                if rel is not None and self._is_valid_remote_workspace_relpath(
+                    rel
+                ):
+                    return cl_utils.relpath(
+                        Path("/") / rel,
+                        start=Path("/") / self.remote_build_subdir,
+                    )
 
         return None
 

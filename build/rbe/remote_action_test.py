@@ -24,7 +24,7 @@ import output_leak_scanner
 import remote_action
 import remotetool
 import textpb
-from build.rbe import casfs, rbe_profile
+from build.rbe import casfs, rbe_profile, reclient
 from build.scripts import lock_utils
 
 _temp_dir = None
@@ -2930,6 +2930,151 @@ class RemoteActionConstructionTests(unittest.TestCase):
             ),
             "set_by_reclient/a/gen/foo.h",
         )
+
+    def test_relativize_remote_deps_root_slash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exec_root = Path(td)
+            (exec_root / "tools" / "fidl").mkdir(parents=True)
+            (exec_root / "src").mkdir(parents=True)
+            # Simulate an untracked 'usr' directory in the local checkout root;
+            # container '/usr/...' system paths must still be excluded.
+            (exec_root / "usr" / "include").mkdir(parents=True)
+            working_dir = exec_root / "out" / "default"
+
+            slash_profile = rbe_profile.fake(remote_exec_root="/")
+            action = self._make_remote_action(
+                command=["rustc"],
+                rbe_profile=slash_profile,
+                options=["--canonicalize_working_dir=true"],
+                exec_root=exec_root,
+                working_dir=working_dir,
+            )
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(
+                    "/tools/fidl/fidlgen_rust_next/askama.toml"
+                ),
+                "../../tools/fidl/fidlgen_rust_next/askama.toml",
+            )
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(
+                    str(
+                        Path("/")
+                        / reclient.canonical_working_dir(action.build_subdir)
+                        / "fidling/gen/foo.rs"
+                    )
+                ),
+                "fidling/gen/foo.rs",
+            )
+            # Local paths under exec_root still relativize properly.
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(
+                    str(exec_root / "src" / "lib.rs")
+                ),
+                "../../src/lib.rs",
+            )
+            # System paths and unknown container top-level dirs are not rewritten.
+            for non_workspace_path in (
+                "/usr/include/stdio.h",
+                "/lib/x86_64-linux-gnu/libc.so.6",
+                "/etc/ld.so.cache",
+                "/container_only_dir/data.bin",
+            ):
+                with self.subTest(path=non_workspace_path):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            action._relativize_remote_or_local_deps(
+                                non_workspace_path
+                            ),
+                            non_workspace_path,
+                        )
+
+            # When os.listdir(exec_root) fails with OSError, fail closed rather
+            # than rewriting arbitrary container root paths.
+            unreadable_action = self._make_remote_action(
+                command=["rustc"],
+                rbe_profile=slash_profile,
+                options=["--canonicalize_working_dir=true"],
+                exec_root=exec_root,
+                working_dir=working_dir,
+            )
+            with mock.patch.object(
+                os, "listdir", side_effect=OSError("permission denied")
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        unreadable_action._relativize_remote_or_local_deps(
+                            "/tools/fidl/fidlgen_rust_next/askama.toml"
+                        ),
+                        "/tools/fidl/fidlgen_rust_next/askama.toml",
+                    )
+
+    def test_relativize_remote_deps_wildcard_exec_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exec_root = Path(td)
+            (exec_root / "tools").mkdir()
+            (exec_root / "src").mkdir()
+            working_dir = exec_root / "out" / "default"
+
+            glob_profile = rbe_profile.fake(remote_exec_root="/tmp/buildbox-*")
+            action = self._make_remote_action(
+                command=["rustc"],
+                rbe_profile=glob_profile,
+                options=["--canonicalize_working_dir=true"],
+                exec_root=exec_root,
+                working_dir=working_dir,
+            )
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(
+                    "/tmp/buildbox-9f8a7b/tools/fidl/askama.toml"
+                ),
+                "../../tools/fidl/askama.toml",
+            )
+            self.assertEqual(
+                action._relativize_remote_or_local_deps(
+                    str(
+                        Path("/tmp/buildbox-9f8a7b")
+                        / reclient.canonical_working_dir(action.build_subdir)
+                        / "obj/foo.o"
+                    )
+                ),
+                "obj/foo.o",
+            )
+            self.assertEqual(
+                action._relativize_remote_deps(
+                    "/tmp/buildbox-9f8a7b/src/bar.rs"
+                ),
+                "../../src/bar.rs",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    action._relativize_remote_or_local_deps(
+                        "/tmp/other-sandbox/tools/fidl/askama.toml"
+                    ),
+                    "/tmp/other-sandbox/tools/fidl/askama.toml",
+                )
+
+            # Bare leading wildcard ('/*/*') must not match '/usr/lib/src/foo.h'.
+            two_seg_profile = rbe_profile.fake(remote_exec_root="/*/*")
+            two_seg_action = self._make_remote_action(
+                command=["clang++"],
+                rbe_profile=two_seg_profile,
+                options=["--canonicalize_working_dir=true"],
+                exec_root=exec_root,
+                working_dir=working_dir,
+            )
+            self.assertEqual(
+                two_seg_action._relativize_remote_or_local_deps(
+                    "/worker/sandbox-1/src/foo.h"
+                ),
+                "../../src/foo.h",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    two_seg_action._relativize_remote_or_local_deps(
+                        "/usr/lib/src/foo.h"
+                    ),
+                    "/usr/lib/src/foo.h",
+                )
 
     def test_remote_fail_no_retry(self) -> None:
         command = ["echo", "hello"]
