@@ -1,0 +1,818 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
+
+mod storage;
+
+pub use storage::*;
+
+use core::iter::FusedIterator;
+use core::{error, fmt};
+
+const HEADER_SIZE: u32 = size_of::<zbi::Header>() as u32;
+
+/// An ephemeral representation of a ZBI item yielded during iteration,
+/// borrowing from the storage for `'storage`.
+pub struct Item<'storage, S: Storage + 'storage> {
+    /// The item header.
+    pub header: zbi::Header,
+    /// The item payload, as exposed by the storage.
+    pub payload: S::Payload<'storage>,
+    item_offset: u32,
+}
+
+impl<'storage, S: Storage> Item<'storage, S> {
+    /// Returns the offset of the item header within the storage.
+    pub const fn item_offset(&self) -> u32 {
+        self.item_offset
+    }
+
+    /// Returns the offset of the item payload within the storage.
+    pub const fn payload_offset(&self) -> u32 {
+        self.item_offset + HEADER_SIZE
+    }
+}
+
+// Manual impls rather than derives: a derive would bound `S` itself (e.g.,
+// `S: Clone`) rather than the `S::Payload<'storage>` field.
+
+impl<'storage, S: Storage> Clone for Item<'storage, S>
+where
+    S::Payload<'storage>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self { header: self.header, payload: self.payload.clone(), item_offset: self.item_offset }
+    }
+}
+
+impl<'storage, S: Storage> Copy for Item<'storage, S> where S::Payload<'storage>: Copy {}
+
+impl<'storage, S: Storage> fmt::Debug for Item<'storage, S>
+where
+    S::Payload<'storage>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Item")
+            .field("header", &self.header)
+            .field("payload", &self.payload)
+            .field("item_offset", &self.item_offset)
+            .finish()
+    }
+}
+
+impl<'storage, S: Storage> PartialEq for Item<'storage, S>
+where
+    S::Payload<'storage>: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.payload == other.payload
+            && self.item_offset == other.item_offset
+    }
+}
+
+impl<'storage, S: Storage> Eq for Item<'storage, S> where S::Payload<'storage>: Eq {}
+
+/// Errors encountered while validating or iterating a ZBI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error<StorageError> {
+    /// Underlying storage failure.
+    Storage { offset: u32, error: StorageError },
+
+    /// Storage is too small to contain the container header.
+    TruncatedContainerHeader,
+
+    /// Item/container magic number was invalid.
+    InvalidHeaderMagic { offset: u32, magic: u32 },
+
+    /// Header flags did not include `zbi::Flags::VERSION`.
+    MissingVersionFlag { offset: u32, flags: zbi::Flags },
+
+    /// Container header illegally set `zbi::Flags::CRC32`.
+    UnexpectedCrc32Flag { offset: u32 },
+
+    /// Non-CRC32 header has a non-default `crc32` field.
+    InvalidCrc32 { offset: u32, actual: u32, expected: u32 },
+
+    /// Container header type was not `zbi::Type::CONTAINER`.
+    InvalidContainerType { offset: u32, actual: zbi::Type },
+
+    /// Container header extra was not `zbi::CONTAINER_MAGIC`.
+    InvalidContainerMagic { offset: u32, magic: u32 },
+
+    /// Container length is not 8-byte aligned.
+    MisalignedContainerLength { offset: u32, length: u32 },
+
+    /// Storage capacity is smaller than container header length specifies.
+    TruncatedContainer { expected: u32, actual: u32 },
+
+    /// Container bounds ended before completing an item header.
+    TruncatedItemHeader { offset: u32 },
+
+    /// Item payload extends beyond container length.
+    TruncatedItemPayload { offset: u32, length: u32 },
+
+    /// Offset arithmetic overflowed.
+    OffsetOverflow,
+}
+
+impl<StorageError> fmt::Display for Error<StorageError> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage { offset, .. } => {
+                write!(f, "storage error at offset {offset}")
+            }
+            Self::TruncatedContainerHeader => {
+                write!(f, "storage capacity is smaller than container header")
+            }
+            Self::InvalidHeaderMagic { offset, magic } => {
+                write!(
+                    f,
+                    "header magic at offset {offset} was {magic:#x}, expected {:#x}",
+                    zbi::ITEM_MAGIC
+                )
+            }
+            Self::MissingVersionFlag { offset, flags } => {
+                write!(f, "header flags at offset {offset} ({flags:?}) missing VERSION flag")
+            }
+            Self::UnexpectedCrc32Flag { offset } => {
+                write!(f, "container header at offset {offset} must not set CRC32 flag")
+            }
+            Self::InvalidCrc32 { offset, actual, expected } => {
+                write!(f, "header crc32 at offset {offset} was {actual:#x}, expected {expected:#x}")
+            }
+            Self::InvalidContainerType { offset, actual } => {
+                write!(f, "expected container type at offset {offset}, found {actual:?}")
+            }
+            Self::InvalidContainerMagic { offset, magic: extra } => {
+                write!(
+                    f,
+                    "container extra magic at offset {offset} was {extra:#x}, expected {:#x}",
+                    zbi::CONTAINER_MAGIC,
+                )
+            }
+            Self::MisalignedContainerLength { offset, length } => {
+                write!(
+                    f,
+                    "container length {length} at offset {offset} is not aligned to {}",
+                    zbi::ALIGNMENT
+                )
+            }
+            Self::TruncatedContainer { expected, actual } => {
+                write!(f, "container expects {expected} bytes, storage capacity is {actual}")
+            }
+            Self::TruncatedItemHeader { offset } => {
+                write!(f, "storage truncated before item header at offset {offset}")
+            }
+            Self::TruncatedItemPayload { offset, length } => {
+                write!(
+                    f,
+                    "item payload of {length} bytes at offset {offset} exceeds container bounds"
+                )
+            }
+            Self::OffsetOverflow => {
+                write!(f, "arithmetic overflow computing item offset")
+            }
+        }
+    }
+}
+
+impl<StorageError: error::Error + 'static> error::Error for Error<StorageError> {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Storage { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A view into a ZBI with abstract storage.
+///
+/// Iteration over a `View` is fallible: items yielded by the iterator have
+/// type `Result<Item<'_, S>, Error<S::Error>>`, with payloads
+/// borrowed from the view's storage.
+///
+/// # Examples
+///
+/// Iterating over items:
+///
+/// ```
+/// use zbitl::{Item, View};
+///
+/// fn process_zbi(bytes: &[u8]) -> Result<(), zbitl::Error<!>> {
+///     let view = View::new(bytes);
+///     for item in &view {
+///         let Item { header, payload, .. } = item?;
+///         // ...
+///     }
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct View<S> {
+    storage: S,
+}
+
+impl<S: Storage> View<S> {
+    /// Creates a view over the given storage.
+    pub const fn new(storage: S) -> Self {
+        Self { storage }
+    }
+
+    /// Returns a reference to the underlying storage.
+    pub const fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Returns a mutable reference to the underlying storage.
+    pub const fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
+    /// Consumes the view, returning the underlying storage.
+    pub fn into_storage(self) -> S {
+        self.storage
+    }
+
+    /// Returns an iterator over the items in the ZBI.
+    pub const fn iter(&self) -> Iter<'_, S> {
+        Iter::new(&self.storage)
+    }
+
+    /// Returns the total size of the ZBI in bytes (container header included).
+    pub fn size_bytes(&self) -> Result<u32, Error<S::Error>> {
+        let header = self.container_header()?;
+        // `container_header()` already validated that this does not overflow.
+        Ok(HEADER_SIZE + header.length)
+    }
+
+    /// Reads and validates the container header without performing full iteration.
+    pub fn container_header(&self) -> Result<zbi::Header, Error<S::Error>> {
+        let capacity =
+            self.storage.capacity().map_err(|error| Error::Storage { offset: 0, error })?;
+        if capacity < HEADER_SIZE {
+            return Err(Error::TruncatedContainerHeader);
+        }
+        let header = read_header(&self.storage, 0)?;
+        check_container_header(&header)?;
+        let total_len = HEADER_SIZE.checked_add(header.length).ok_or(Error::OffsetOverflow)?;
+        if capacity < total_len {
+            return Err(Error::TruncatedContainer { expected: total_len, actual: capacity });
+        }
+        Ok(header)
+    }
+}
+
+impl<'storage, S: Storage> IntoIterator for &'storage View<S> {
+    type Item = Result<Item<'storage, S>, Error<S::Error>>;
+    type IntoIter = Iter<'storage, S>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IterState {
+    Uninitialized,
+    Iterating { offset: u32, limit: u32 },
+    Finished,
+}
+
+/// A fallible iterator over the items in a ZBI, borrowing the storage for
+/// `'storage` and yielding `Result<Item<'storage, S>, Error<S::Error>>`.
+#[must_use]
+#[derive(Debug)]
+pub struct Iter<'storage, S> {
+    storage: &'storage S,
+    state: IterState,
+}
+
+// Manual impls rather than derives: a derive would bound `S: Clone`, though
+// only a reference to it is held.
+
+impl<S> Clone for Iter<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for Iter<'_, S> {}
+
+impl<'storage, S: Storage> Iter<'storage, S> {
+    const fn new(storage: &'storage S) -> Self {
+        Self { storage, state: IterState::Uninitialized }
+    }
+}
+
+impl<'storage, S: Storage> Iterator for Iter<'storage, S> {
+    type Item = Result<Item<'storage, S>, Error<S::Error>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (offset, limit) = match self.state {
+            IterState::Uninitialized => match View::new(self.storage).container_header() {
+                // `container_header()` already validated that this does not overflow.
+                Ok(header) => (HEADER_SIZE, HEADER_SIZE + header.length),
+                Err(err) => {
+                    self.state = IterState::Finished;
+                    return Some(Err(err));
+                }
+            },
+            IterState::Iterating { offset, limit } => (offset, limit),
+            IterState::Finished => return None,
+        };
+
+        if offset == limit {
+            self.state = IterState::Finished;
+            return None;
+        }
+
+        let mut error = |err| {
+            self.state = IterState::Finished;
+            Some(Err(err))
+        };
+
+        let remaining = limit - offset;
+        if remaining < HEADER_SIZE {
+            return error(Error::TruncatedItemHeader { offset });
+        }
+
+        let header = match read_header(self.storage, offset) {
+            Ok(hdr) => hdr,
+            Err(err) => return error(err),
+        };
+
+        if let Err(err) = check_item_header(offset, &header) {
+            return error(err);
+        }
+
+        let payload_offset = offset + HEADER_SIZE;
+        if header.length > limit - payload_offset {
+            return error(Error::TruncatedItemPayload { offset, length: header.length });
+        }
+        // `limit` and `payload_offset` are both `zbi::ALIGNMENT`-aligned, so
+        // neither the rounding nor the addition can overflow.
+        let next_offset = payload_offset + header.length.next_multiple_of(zbi::ALIGNMENT);
+
+        let payload = match self
+            .storage
+            .payload(payload_offset, header.length)
+            .map_err(|error| Error::Storage { offset: payload_offset, error })
+        {
+            Ok(payload) => payload,
+            Err(err) => return error(err),
+        };
+
+        self.state = IterState::Iterating { offset: next_offset, limit };
+        Some(Ok(Item { header, payload, item_offset: offset }))
+    }
+}
+
+impl<'storage, S: Storage> FusedIterator for Iter<'storage, S> {}
+
+const fn check_item_header<StorageError>(
+    offset: u32,
+    header: &zbi::Header,
+) -> Result<(), Error<StorageError>> {
+    if header.magic != zbi::ITEM_MAGIC {
+        return Err(Error::InvalidHeaderMagic { offset, magic: header.magic });
+    }
+    if !header.flags.contains(zbi::Flags::VERSION) {
+        return Err(Error::MissingVersionFlag { offset, flags: header.flags });
+    }
+    if !header.flags.contains(zbi::Flags::CRC32) && header.crc32 != zbi::ITEM_NO_CRC32 {
+        return Err(Error::InvalidCrc32 {
+            offset,
+            actual: header.crc32,
+            expected: zbi::ITEM_NO_CRC32,
+        });
+    }
+    Ok(())
+}
+
+fn check_container_header<StorageError>(header: &zbi::Header) -> Result<(), Error<StorageError>> {
+    check_item_header(0, header)?;
+    if header.r#type != zbi::Type::CONTAINER {
+        return Err(Error::InvalidContainerType { offset: 0, actual: header.r#type });
+    }
+    if header.extra != zbi::CONTAINER_MAGIC {
+        return Err(Error::InvalidContainerMagic { offset: 0, magic: header.extra });
+    }
+    if header.flags.contains(zbi::Flags::CRC32) {
+        return Err(Error::UnexpectedCrc32Flag { offset: 0 });
+    }
+    if header.length % zbi::ALIGNMENT != 0 {
+        return Err(Error::MisalignedContainerLength { offset: 0, length: header.length });
+    }
+    Ok(())
+}
+
+fn read_header<S: Storage>(storage: &S, offset: u32) -> Result<zbi::Header, Error<S::Error>> {
+    let mut bytes = [0u8; HEADER_SIZE as usize];
+    storage.read_exact(offset, &mut bytes).map_err(|error| Error::Storage { offset, error })?;
+    Ok(zerocopy::transmute!(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec::Vec;
+
+    use super::*;
+
+    const EMPTY_ZBI: &[u8] = include_bytes!("../tests/data/empty.zbi");
+    const ONE_ITEM_ZBI: &[u8; 80] = include_bytes!("../tests/data/one-item.zbi");
+    const MULTIPLE_ITEMS_ZBI: &[u8] = include_bytes!("../tests/data/multiple-small-items.zbi");
+    const PAGE_BOUNDARY_ZBI: &[u8] =
+        include_bytes!("../tests/data/second-item-on-page-boundary.zbi");
+    const COMPRESSED_ITEM_ZBI: &[u8] = include_bytes!("../tests/data/compressed-item.zbi");
+    const BOOTFS_ZBI: &[u8] = include_bytes!("../tests/data/bootfs.zbi");
+
+    trait StorageContext {
+        type Storage<'a>: Storage
+        where
+            Self: 'a;
+
+        fn new(bytes: &[u8]) -> Self;
+
+        fn storage(&mut self) -> Self::Storage<'_>;
+
+        /// Materializes an item's payload as bytes, however this storage
+        /// exposes payloads.
+        fn payload_bytes<'a, 's>(
+            storage: &'s Self::Storage<'a>,
+            payload: <Self::Storage<'a> as Storage>::Payload<'s>,
+            length: u32,
+        ) -> Vec<u8>;
+    }
+
+    macro_rules! generate_tests {
+        ($context_type:ident) => {
+            #[test]
+            fn empty_buffer_fails() {
+                let mut ctx = $context_type::new(&[]);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                assert_eq!(
+                    view.container_header().unwrap_err(),
+                    Error::TruncatedContainerHeader
+                );
+                let mut it = view.iter();
+                assert_eq!(it.next(), Some(Err(Error::TruncatedContainerHeader)));
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn test_data_empty() {
+                let mut ctx = $context_type::new(EMPTY_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let header = view.container_header().expect("container header valid");
+                assert_eq!(header.r#type, zbi::Type::CONTAINER);
+                assert_eq!(header.length, 0);
+                assert_eq!(header.extra, zbi::CONTAINER_MAGIC);
+                assert_eq!(view.size_bytes().expect("size valid"), HEADER_SIZE);
+
+                assert_eq!(view.iter().next(), None);
+            }
+
+            #[test]
+            fn test_data_one_item() {
+                let mut ctx = $context_type::new(ONE_ITEM_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let header = view.container_header().expect("container header valid");
+                assert_eq!(header.r#type, zbi::Type::CONTAINER);
+                assert_eq!(view.size_bytes().expect("size valid"), ONE_ITEM_ZBI.len() as u32);
+
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), 1);
+                let item = &items[0];
+                assert_eq!(item.header.r#type, zbi::Type::IMAGE_ARGS);
+                assert_eq!(item.header.length, 11);
+                assert_eq!(item.item_offset(), HEADER_SIZE);
+                assert_eq!(item.payload_offset(), 2 * HEADER_SIZE);
+                assert_eq!(
+                    $context_type::payload_bytes(&storage, item.payload, item.header.length),
+                    b"hello world"
+                );
+            }
+
+            #[test]
+            fn test_data_multiple_small_items() {
+                let expected_payloads: [&[u8]; 10] = [
+                    b"Four score and seven years ago our fathers brought forth on this \
+                      continent, a new nation, conceived in Liberty, and dedicated to the \
+                      proposition that all men are created equal.",
+                    b"Now we are engaged in a great civil war, testing whether that nation, \
+                      or any nation so conceived and so dedicated, can long endure.",
+                    b"We are met on a great battle-field of that war.",
+                    b"We have come to dedicate a portion of that field, as a final resting \
+                      place for those who here gave their lives that that nation might live.",
+                    b"It is altogether fitting and proper that we should do this.",
+                    b"But, in a larger sense, we can not dedicate -- we can not consecrate -- \
+                      we can not hallow -- this ground.",
+                    b"The brave men, living and dead, who struggled here, have consecrated \
+                      it, far above our poor power to add or detract.",
+                    b"The world will little note, nor long remember what we say here, but it \
+                      can never forget what they did here.",
+                    b"It is for us the living, rather, to be dedicated here to the unfinished \
+                      work which they who fought here have thus far so nobly advanced.",
+                    b"It is rather for us to be here dedicated to the great task remaining \
+                      before us -- that from these honored dead we take increased devotion to \
+                      that cause for which they gave the last full measure of devotion -- \
+                      that we here highly resolve that these dead shall not have died in \
+                      vain -- that this nation, under God, shall have a new birth of freedom \
+                      -- and that government of the people, by the people, for the people, \
+                      shall not perish from the earth.",
+                ];
+
+                let mut ctx = $context_type::new(MULTIPLE_ITEMS_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), expected_payloads.len());
+
+                let mut expected_offset = HEADER_SIZE;
+                for (item, expected) in items.iter().zip(expected_payloads.iter()) {
+                    assert_eq!(item.header.r#type, zbi::Type::IMAGE_ARGS);
+                    assert_eq!(item.header.length, expected.len() as u32);
+                    assert_eq!(item.item_offset(), expected_offset);
+                    assert_eq!(item.payload_offset(), expected_offset + HEADER_SIZE);
+                    assert_eq!(
+                        $context_type::payload_bytes(&storage, item.payload, item.header.length),
+                        *expected
+                    );
+                    expected_offset = item.payload_offset()
+                        + item.header.length.next_multiple_of(zbi::ALIGNMENT);
+                }
+                assert_eq!(view.size_bytes().expect("size valid"), expected_offset);
+            }
+
+            #[test]
+            fn test_data_second_item_on_page_boundary() {
+                let mut ctx = $context_type::new(PAGE_BOUNDARY_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), 2);
+
+                let first = &items[0];
+                assert_eq!(first.header.r#type, zbi::Type::IMAGE_ARGS);
+                assert_eq!(first.header.length, 4032);
+                assert_eq!(
+                    $context_type::payload_bytes(&storage, first.payload, first.header.length),
+                    vec![b'X'; 4032]
+                );
+
+                let second = &items[1];
+                assert_eq!(second.header.r#type, zbi::Type::IMAGE_ARGS);
+                assert_eq!(second.header.length, 32);
+                assert_eq!(
+                    $context_type::payload_bytes(&storage, second.payload, second.header.length),
+                    vec![b'Y'; 32]
+                );
+            }
+
+            #[test]
+            fn test_data_compressed_item() {
+                let mut ctx = $context_type::new(COMPRESSED_ITEM_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].header.r#type, zbi::Type::STORAGE_RAMDISK);
+            }
+
+            #[test]
+            fn test_data_bootfs() {
+                let mut ctx = $context_type::new(BOOTFS_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].header.r#type, zbi::Type::STORAGE_BOOTFS);
+            }
+
+            #[test]
+            fn unknown_item_type() {
+                // Item types are open-ended: an unrecognized type must iterate
+                // normally rather than fail validation.
+                const UNKNOWN: zbi::Type = zbi::Type::from_raw(0xdead_beef);
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[32..36].copy_from_slice(&UNKNOWN.as_raw().to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let items = view
+                    .iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("iteration succeeded");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].header.r#type, UNKNOWN);
+                assert_eq!(items[0].header.length, 11);
+            }
+
+            #[test]
+            fn invalid_container_magic() {
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[24..28].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut it = view.iter();
+                assert_eq!(
+                    it.next(),
+                    Some(Err(Error::InvalidHeaderMagic { offset: 0, magic: 0xdeadbeef }))
+                );
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn invalid_container_extra_magic() {
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut it = view.iter();
+                assert_eq!(
+                    it.next(),
+                    Some(Err(Error::InvalidContainerMagic { offset: 0, magic: 0 }))
+                );
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn misaligned_container_length() {
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[4..8].copy_from_slice(&5u32.to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut it = view.iter();
+                assert_eq!(
+                    it.next(),
+                    Some(Err(Error::MisalignedContainerLength { offset: 0, length: 5 }))
+                );
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn truncated_item_header() {
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[4..8].copy_from_slice(&16u32.to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut it = view.iter();
+                assert_eq!(
+                    it.next(),
+                    Some(Err(Error::TruncatedItemHeader { offset: HEADER_SIZE }))
+                );
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn truncated_item_payload() {
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[4..8].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut it = view.iter();
+                assert_eq!(
+                    it.next(),
+                    Some(Err(Error::TruncatedItemPayload { offset: HEADER_SIZE, length: 11 }))
+                );
+                assert_eq!(it.next(), None);
+            }
+
+            #[test]
+            fn iteration_example() {
+                let mut ctx = $context_type::new(MULTIPLE_ITEMS_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let mut count = 0;
+                let mut total_payload_len = 0;
+                for item in &view {
+                    let item = item.unwrap();
+                    assert_eq!(item.header.r#type, zbi::Type::IMAGE_ARGS);
+                    total_payload_len += item.header.length;
+                    count += 1;
+                }
+                assert_eq!(count, 10);
+                assert!(total_payload_len > 0);
+            }
+        };
+    }
+
+    mod slice {
+        use super::*;
+
+        struct SliceContext(Vec<u8>);
+
+        impl StorageContext for SliceContext {
+            type Storage<'a> = &'a [u8];
+
+            fn new(bytes: &[u8]) -> Self {
+                SliceContext(bytes.to_vec())
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                self.0.as_slice()
+            }
+
+            fn payload_bytes(_storage: &&[u8], payload: &[u8], length: u32) -> Vec<u8> {
+                assert_eq!(payload.len(), length as usize);
+                payload.to_vec()
+            }
+        }
+
+        generate_tests!(SliceContext);
+
+        #[test]
+        fn items_outlive_iterator() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = {
+                let mut it = view.iter();
+                let item = it.next().unwrap().unwrap();
+                assert_eq!(it.next(), None);
+                item
+            };
+            assert_eq!(item.payload, b"hello world");
+        }
+    }
+
+    mod mut_slice {
+        use super::*;
+
+        struct MutSliceContext(Vec<u8>);
+
+        impl StorageContext for MutSliceContext {
+            type Storage<'a> = &'a mut [u8];
+
+            fn new(bytes: &[u8]) -> Self {
+                MutSliceContext(bytes.to_vec())
+            }
+
+            fn storage(&mut self) -> Self::Storage<'_> {
+                self.0.as_mut_slice()
+            }
+
+            fn payload_bytes(_storage: &&mut [u8], payload: &[u8], length: u32) -> Vec<u8> {
+                assert_eq!(payload.len(), length as usize);
+                payload.to_vec()
+            }
+        }
+
+        generate_tests!(MutSliceContext);
+    }
+
+    mod vec {
+        use super::*;
+
+        struct VecContext(Vec<u8>);
+
+        impl StorageContext for VecContext {
+            type Storage<'a> = Vec<u8>;
+
+            fn new(bytes: &[u8]) -> Self {
+                Self(bytes.to_vec())
+            }
+
+            fn storage(&mut self) -> Vec<u8> {
+                self.0.clone()
+            }
+
+            fn payload_bytes(_storage: &Vec<u8>, payload: &[u8], length: u32) -> Vec<u8> {
+                assert_eq!(payload.len(), length as usize);
+                payload.to_vec()
+            }
+        }
+
+        generate_tests!(VecContext);
+    }
+}
