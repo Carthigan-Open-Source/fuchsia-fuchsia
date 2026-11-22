@@ -7,6 +7,8 @@
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -509,6 +511,14 @@ class CachedAuthTypeTest(unittest.TestCase):
         self.config.write_text("loas_cert_type=unrestricted\nauth_type=oauth\n")
         self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
 
+        self.config.write_text("auth_type=oauth\nloas_cert_type=unrestricted\n")
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "oauth")
+
+        self.config.write_text(
+            "auth_type=auto\nloas_cert_type=unrestricted\n# trailing\n"
+        )
+        self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+
     def test_strips_whitespace_comments_and_quotes(self) -> None:
         for content in (
             "auth_type = oauth\n",
@@ -524,6 +534,115 @@ class CachedAuthTypeTest(unittest.TestCase):
     def test_invalid_utf8(self) -> None:
         self.config.write_bytes(b"# \xff\nauth_type=loas\n")
         self.assertEqual(auth_env.cached_auth_type(self.fuchsia_dir), "loas")
+
+
+class ResolveAndCacheAuthTypeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.fuchsia_dir = Path(temp_dir.name)
+        self.config = self.fuchsia_dir / ".fx/config/build-auth"
+
+    @mock.patch.object(select_auth_method, "select_auth_method", autospec=True)
+    def test_cached_hit_skips_probe(self, mock_select: mock.Mock) -> None:
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("auth_type=loas\n", encoding="utf-8")
+
+        resolved = auth_env.resolve_and_cache_auth_type(
+            self.fuchsia_dir, env={}
+        )
+        self.assertEqual(resolved, "loas")
+        mock_select.assert_not_called()
+
+    @mock.patch.object(select_auth_method, "select_auth_method", autospec=True)
+    def test_migrates_legacy_auth_config_file_and_loas_cert_type(
+        self, mock_select: mock.Mock
+    ) -> None:
+        legacy_file = self.fuchsia_dir / ".fx/auth-config"
+        legacy_file.parent.mkdir(parents=True)
+        legacy_file.write_text(
+            "loas_cert_type=unrestricted\n", encoding="utf-8"
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            resolved = auth_env.resolve_and_cache_auth_type(
+                self.fuchsia_dir, env={}
+            )
+        self.assertEqual(resolved, "loas")
+        self.assertFalse(legacy_file.exists())
+        self.assertEqual(
+            self.config.read_text(encoding="utf-8"), "auth_type=loas\n"
+        )
+        self.assertIn("Moving", stderr.getvalue())
+        mock_select.assert_not_called()
+
+    @mock.patch.object(select_auth_method, "select_auth_method", autospec=True)
+    def test_rewrites_restricted_loas_cert_type_to_oauth(
+        self, mock_select: mock.Mock
+    ) -> None:
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("loas_cert_type=restricted\n", encoding="utf-8")
+
+        resolved = auth_env.resolve_and_cache_auth_type(
+            self.fuchsia_dir, env={}
+        )
+        self.assertEqual(resolved, "oauth")
+        self.assertEqual(
+            self.config.read_text(encoding="utf-8"), "auth_type=oauth\n"
+        )
+        mock_select.assert_not_called()
+
+    @mock.patch.object(
+        select_auth_method,
+        "select_auth_method",
+        autospec=True,
+        return_value=select_auth_method.AuthType.OAUTH,
+    )
+    def test_cache_miss_probes_and_writes_cache(
+        self, mock_select: mock.Mock
+    ) -> None:
+        resolved = auth_env.resolve_and_cache_auth_type(
+            self.fuchsia_dir, env={"PATH": "/usr/bin"}
+        )
+        self.assertEqual(resolved, "oauth")
+        self.assertEqual(
+            self.config.read_text(encoding="utf-8"), "auth_type=oauth\n"
+        )
+        mock_select.assert_called_once_with(env={"PATH": "/usr/bin"})
+
+    @mock.patch.object(subprocess, "run", autospec=True)
+    @mock.patch.object(
+        shutil, "which", autospec=True, return_value="/usr/bin/loas_destroy"
+    )
+    @mock.patch.object(
+        select_auth_method,
+        "select_auth_method",
+        autospec=True,
+        return_value=select_auth_method.AuthType.LOAS,
+    )
+    def test_force_runs_loas_destroy_and_overwrites_cache(
+        self,
+        mock_select: mock.Mock,
+        mock_which: mock.Mock,
+        mock_run: mock.Mock,
+    ) -> None:
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("auth_type=oauth\n", encoding="utf-8")
+        custom_env = {"PATH": "/usr/bin"}
+
+        resolved = auth_env.resolve_and_cache_auth_type(
+            self.fuchsia_dir, force=True, env=custom_env
+        )
+        self.assertEqual(resolved, "loas")
+        self.assertEqual(
+            self.config.read_text(encoding="utf-8"), "auth_type=loas\n"
+        )
+        mock_which.assert_called_once_with("loas_destroy", path="/usr/bin")
+        mock_run.assert_called_once_with(
+            ("/usr/bin/loas_destroy",), env=custom_env, check=False
+        )
+        mock_select.assert_called_once_with(env=custom_env)
 
 
 class ResolveBuildAuthTypeTest(unittest.TestCase):

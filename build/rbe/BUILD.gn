@@ -14,6 +14,7 @@ group("tests") {
   testonly = true
 
   deps = [
+    ":bazel_rbe_e2e_test($host_toolchain)",
     ":bazel_tests",
     ":bbtool_test($host_toolchain)",
     ":build_summary_test($host_toolchain)",
@@ -29,9 +30,11 @@ group("tests") {
     ":linker_test($host_toolchain)",
     ":output_leak_scanner_test($host_toolchain)",
     ":prebuilt_tool_remote_wrapper_test($host_toolchain)",
+    ":rbe_cli_test($host_toolchain)",
     ":rbe_diagnose_test($host_toolchain)",
     ":rbe_profile_test($host_toolchain)",
     ":rbe_settings_test($host_toolchain)",
+    ":reclient_e2e_test($host_toolchain)",
     ":reclient_test($host_toolchain)",
     ":relativize_args_test($host_toolchain)",
     ":remote_action_test($host_toolchain)",
@@ -125,6 +128,53 @@ if (is_host) {
   python_build_time_tests("rbe_diagnose_test") {
     tests = [ "rbe_diagnose_test.py" ]
     deps = [ ":rbe_diagnose" ]
+  }
+
+  python_library("reclient_e2e") {
+    sources = [ "reclient_e2e.py" ]
+    library_deps = [
+      ":casfs",
+      ":rbe_profile",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess_lib",
+    ]
+  }
+
+  python_build_time_tests("reclient_e2e_test") {
+    tests = [ "reclient_e2e_test.py" ]
+    deps = [ ":reclient_e2e" ]
+  }
+
+  python_library("bazel_rbe_e2e") {
+    sources = [ "bazel_rbe_e2e.py" ]
+    library_deps = [
+      ":rbe_profile",
+      "//build/auth:auth_env",
+      "//build/scripts:python_subprocess_lib",
+    ]
+  }
+
+  python_build_time_tests("bazel_rbe_e2e_test") {
+    tests = [ "bazel_rbe_e2e_test.py" ]
+    deps = [ ":bazel_rbe_e2e" ]
+  }
+
+  python_library("rbe_cli") {
+    sources = [ "rbe_cli.py" ]
+    library_deps = [
+      ":bazel_rbe_e2e",
+      ":fuchsia",
+      ":rbe_diagnose",
+      ":rbe_profile",
+      ":rbe_settings",
+      ":reclient_e2e",
+      "//build/auth:auth_env",
+    ]
+  }
+
+  python_build_time_tests("rbe_cli_test") {
+    tests = [ "rbe_cli_test.py" ]
+    deps = [ ":rbe_cli" ]
   }
 
   python_library("cas") {

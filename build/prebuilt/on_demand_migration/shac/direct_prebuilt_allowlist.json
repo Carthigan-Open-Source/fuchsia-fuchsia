@@ -283,7 +283,7 @@
     "tools/devshell/lint": 1,
     "tools/devshell/ninjatrace2json": 3,
     "tools/devshell/qemu": 2,
-    "tools/devshell/rbe": 3,
+    "tools/devshell/rbe": 1,
     "tools/devshell/repro": 5,
     "tools/devshell/resultstore": 2,
     "tools/devshell/run-host-tests": 1,

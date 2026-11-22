@@ -8,6 +8,8 @@ import argparse
 import enum
 import functools
 import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,11 +22,8 @@ ENV_RS_AUTH_TYPE = "FX_BUILD_RS_AUTH_TYPE"
 ENV_GOOGLE_APPLICATION_CREDENTIALS = "GOOGLE_APPLICATION_CREDENTIALS"
 ENV_USER = "USER"
 
-# TODO(lijiaming): Move .fx/config/build-auth caching and migration out of
-# //tools/devshell/rbe into auth_env.py to eliminate this mutual IfChange.
-# LINT.IfChange(build_auth_config)
 _BUILD_AUTH_CONFIG = Path(".fx/config/build-auth")
-# LINT.ThenChange(//tools/devshell/rbe:build_auth_config)
+_LEGACY_BUILD_AUTH_CONFIG = Path(".fx/auth-config")
 
 
 class AuthType(str, enum.Enum):
@@ -207,27 +206,40 @@ def reclient_credshelper_path(fuchsia_dir: Path, host_tag: str) -> Path:
     )
 
 
-def cached_auth_type(fuchsia_dir: Path) -> str | None:
-    """Returns the auth type that `fx rbe` caches in .fx/config/build-auth."""
-    # TODO(https://fxbug.dev/573624782): Use //build/scripts:properties_lib
-    # once it has a Bazel target.
-    try:
-        text = (fuchsia_dir / _BUILD_AUTH_CONFIG).read_text(errors="replace")
-    except OSError:
-        return None
+def _parse_build_auth_config(text: str) -> tuple[str | None, str | None]:
+    """Parses explicit `auth_type` and legacy `loas_cert_type` from config text."""
+    explicit_auth: str | None = None
     legacy_auth: str | None = None
     for line in text.splitlines():
         key, _, value = line.partition("#")[0].partition("=")
         key = key.strip()
         value = value.strip().strip("'\"")
         if key == "auth_type" and value:
-            return value
-        if key == "loas_cert_type":
+            explicit_auth = value
+            if explicit_auth != AuthType.AUTO.value:
+                return explicit_auth, legacy_auth
+        elif key == "loas_cert_type":
             if value == "unrestricted":
                 legacy_auth = AuthType.LOAS.value
             elif value == "restricted":
                 legacy_auth = AuthType.OAUTH.value
-    return legacy_auth
+        if explicit_auth is not None and legacy_auth is not None:
+            return explicit_auth, legacy_auth
+    return explicit_auth, legacy_auth
+
+
+def cached_auth_type(fuchsia_dir: Path) -> str | None:
+    """Returns the auth type cached in .fx/config/build-auth."""
+    # TODO(https://fxbug.dev/573624782): Use //build/scripts:properties_lib
+    # once it has a Bazel target.
+    try:
+        text = (fuchsia_dir / _BUILD_AUTH_CONFIG).read_text(errors="replace")
+    except OSError:
+        return None
+    explicit_auth, legacy_auth = _parse_build_auth_config(text)
+    if explicit_auth not in (None, AuthType.AUTO.value):
+        return explicit_auth
+    return legacy_auth if legacy_auth is not None else explicit_auth
 
 
 def _probe_system_auth_type(env: Mapping[str, str]) -> AuthType:
@@ -238,6 +250,60 @@ def _probe_system_auth_type(env: Mapping[str, str]) -> AuthType:
         raise RuntimeError(
             f"Unable to infer build authentication type: {err}"
         ) from err
+
+
+def resolve_and_cache_auth_type(
+    fuchsia_dir: Path,
+    *,
+    force: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolves the host build auth type and caches it in .fx/config/build-auth.
+
+    Also migrates legacy `.fx/auth-config` files and `loas_cert_type=` entries
+    to `.fx/config/build-auth` with `auth_type=<value>`.
+    """
+    active_env = os.environ if env is None else env
+    config_path = fuchsia_dir / _BUILD_AUTH_CONFIG
+    legacy_path = fuchsia_dir / _LEGACY_BUILD_AUTH_CONFIG
+    if legacy_path.is_file():
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        print(
+            f"INFO: Moving {legacy_path} to new location {config_path}.  "
+            "No further action is necessary.",
+            file=sys.stderr,
+        )
+        legacy_path.replace(config_path)
+
+    if not force:
+        try:
+            text = config_path.read_text(errors="replace")
+        except OSError:
+            text = None
+        if text is not None:
+            explicit_auth, legacy_auth = _parse_build_auth_config(text)
+            if (
+                explicit_auth is not None
+                and explicit_auth != AuthType.AUTO.value
+            ):
+                return explicit_auth
+            if legacy_auth is not None:
+                config_path.write_text(
+                    f"auth_type={legacy_auth}\n", encoding="utf-8"
+                )
+                return legacy_auth
+
+    if force:
+        loas_destroy_bin = shutil.which(
+            "loas_destroy", path=active_env.get("PATH")
+        )
+        if loas_destroy_bin is not None:
+            subprocess.run((loas_destroy_bin,), env=active_env, check=False)
+
+    detected = _probe_system_auth_type(active_env)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(f"auth_type={detected.value}\n", encoding="utf-8")
+    return detected.value
 
 
 @functools.cache
