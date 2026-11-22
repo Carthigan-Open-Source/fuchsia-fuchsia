@@ -1760,7 +1760,6 @@ impl MemoryManagerState {
                 let dst_end = (dst_addr + dst_length)?;
 
                 let length_to_move = std::cmp::min(dst_length, src_length) as u64;
-                let growth_start_addr = (dst_addr + length_to_move)?;
 
                 if dst_addr != src_addr {
                     let src_move_end = (src_range.start + length_to_move)?;
@@ -1781,22 +1780,6 @@ impl MemoryManagerState {
                         new_flags,
                         false,
                     )?;
-
-                    if dst_length > src_length {
-                        // The mapping has grown, map new pages in to cover the growth.
-                        let growth_length = dst_length - src_length;
-
-                        self.map_private_anonymous(
-                            mm,
-                            DesiredAddress::FixedOverwrite(growth_start_addr),
-                            growth_length,
-                            new_flags.access_flags(),
-                            new_flags.options(),
-                            false,
-                            src_mapping.name().to_owned(),
-                            released_mappings,
-                        )?;
-                    }
                 }
 
                 released_mappings.extend(self.mappings.insert(
@@ -11603,6 +11586,63 @@ mod tests {
             .expect("failed to exec memory manager");
             assert_eq!(new_mm.vdso_base(), UserAddress::default());
             current_task.set_mm_for_test(new_mm);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remap_move_grow_private_anonymous_single_vmar_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let src_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(src_addr, b"hello").expect("write src");
+
+            let dst_addr = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
+            mm.unmap(dst_addr, 2 * page_size).expect("unmap dst");
+            let dst_end = (dst_addr + 2 * page_size).unwrap();
+
+            assert_eq!(
+                mm.state.read().mappings.get(src_addr).unwrap().1.mapping_mode(),
+                MappingMode::Eager
+            );
+            assert_eq!(
+                mm.remap(
+                    &current_task,
+                    src_addr,
+                    page_size,
+                    2 * page_size,
+                    MremapFlags::MAYMOVE | MremapFlags::FIXED,
+                    dst_addr,
+                ),
+                Ok(dst_addr)
+            );
+            {
+                let state = mm.state.read();
+                let (range, mapping) = state.mappings.get(dst_addr).expect("moved eager mapping");
+                assert_eq!(range, &(dst_addr..dst_end));
+                assert_eq!(mapping.mapping_mode(), MappingMode::Eager);
+            }
+            let maps: Vec<_> = mm
+                .mapping_context
+                .user_vmar
+                .maps_vec()
+                .unwrap()
+                .into_iter()
+                .filter(|info| {
+                    info.details().as_mapping().is_some()
+                        && info.base < dst_end.ptr()
+                        && info.base + info.size > dst_addr.ptr()
+                })
+                .collect();
+            assert_eq!(maps.len(), 1);
+            assert_eq!(maps[0].base, dst_addr.ptr());
+            assert_eq!(maps[0].size, 2 * page_size);
+            assert_eq!(current_task.read_memory_to_array::<5>(dst_addr).unwrap(), *b"hello");
+            assert_eq!(
+                current_task.read_memory_to_array::<4>((dst_addr + page_size).unwrap()).unwrap(),
+                [0; 4]
+            );
         })
         .await;
     }
