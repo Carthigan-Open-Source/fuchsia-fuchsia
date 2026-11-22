@@ -1023,7 +1023,13 @@ impl MemoryManagerState {
                     find_address()?
                 }
             }
-            DesiredAddress::Fixed(addr) => SelectedAddress::Fixed(addr),
+            DesiredAddress::Fixed(addr) => {
+                let end = addr.checked_add(adjusted_length).ok_or_else(|| errno!(ENOMEM))?;
+                if self.mappings.range(addr..end).next().is_some() {
+                    return error!(EEXIST);
+                }
+                SelectedAddress::Fixed(addr)
+            }
             DesiredAddress::FixedOverwrite(addr) => SelectedAddress::FixedOverwrite(addr),
         })
     }

@@ -3910,4 +3910,49 @@ TEST(MmapTest, MremapGrowAtTopOfAddressSpace) {
   }
 }
 
+TEST(MmapTest, MapFixedNoreplaceOverForkedLazyMappings) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto anon_mapping = test_helper::ScopedMMap::MMap(
+      /* addr = */ nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+      /* fd = */ -1, /* offset = */ 0);
+  ASSERT_THAT(anon_mapping, SyscallResultIsOk());
+
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file);
+  const std::string file_contents(2 * page_size, 'b');
+  ASSERT_THAT(pwrite(temp_file.fd(), file_contents.data(), file_contents.size(), /* offset = */ 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(file_contents.size())));
+  auto file_mapping = test_helper::ScopedMMap::MMap(
+      /* addr = */ nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, temp_file.fd(),
+      /* offset = */ 0);
+  ASSERT_THAT(file_mapping, SyscallResultIsOk());
+
+  char* anon_bytes = static_cast<char*>(anon_mapping->mapping());
+  char* file_bytes = static_cast<char*>(file_mapping->mapping());
+  anon_bytes[0] = 'a';
+  ASSERT_EQ(file_bytes[0], 'b');
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    // Before touching either mapping in the child, MAP_FIXED_NOREPLACE must still reject overlaps
+    // with EEXIST and preserve the inherited mappings.
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(anon_bytes, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EEXIST));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(anon_bytes + page_size, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EEXIST));
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mmap(file_bytes, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)),
+        SyscallFailsWithErrno(EEXIST));
+
+    EXPECT_EQ(anon_bytes[0], 'a');
+    EXPECT_EQ(file_bytes[0], 'b');
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace
