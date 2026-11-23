@@ -81,6 +81,6 @@ rust_library(
         "//third_party/rust_crates/vendor/pest_meta-2.9.5:pest_meta",
         "//third_party/rust_crates/vendor/proc-macro2-1.0.107:proc_macro2",
         "//third_party/rust_crates/vendor/quote-1.0.47:quote",
-        "//third_party/rust_crates/vendor/syn-3.0.9:syn",
+        "//third_party/rust_crates/vendor/syn-3.0.10:syn",
     ],
 )

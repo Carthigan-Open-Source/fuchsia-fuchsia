@@ -3116,14 +3116,14 @@ alias(
 )
 
 alias(
-    name = "syn-3.0.9",
-    actual = "//third_party/rust_crates/vendor/syn-3.0.9:syn",
+    name = "syn-3.0.10",
+    actual = "//third_party/rust_crates/vendor/syn-3.0.10:syn",
     tags = ["manual"],
 )
 
 alias(
     name = "syn",
-    actual = "//third_party/rust_crates/vendor/syn-3.0.9:syn",
+    actual = "//third_party/rust_crates/vendor/syn-3.0.10:syn",
     tags = ["manual"],
 )
 
