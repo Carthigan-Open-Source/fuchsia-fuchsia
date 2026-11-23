@@ -312,25 +312,26 @@ where
                     _ => return Err(LogError::AIAgentTimedOut),
                 }
             } else {
-                let maybe_connection =
-                    connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector).await;
-                if let Ok(connected) = maybe_connection {
-                    connection = connected;
-                    break;
-                }
-                backoff += 1;
-                if backoff > 10 {
-                    backoff = 10;
-                }
-                let err = maybe_connection.err().unwrap();
-                if matches!(err, LogError::FidlError(fidl::Error::ClientChannelClosed { .. })) {
-                    continue;
-                }
-                let err = format!("{:?}", err);
-                if matches!(&last_error, Some(value) if *value == err) {
-                    eprintln!(
+                let err =
+                    match connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector).await {
+                        Ok(connected) => {
+                            connection = connected;
+                            break;
+                        }
+                        Err(err) => err,
+                    };
+                backoff = (backoff + 1).min(10);
+                let err = format!("{err:?}");
+                if last_error.as_deref() == Some(err.as_str()) {
+                    writeln!(
+                        formatter.writer().stderr(),
+                        "Error connecting to device, retrying in {backoff} seconds.",
+                    )?;
+                } else {
+                    writeln!(
+                        formatter.writer().stderr(),
                         "Error connecting to device, retrying in {backoff} seconds. Error: {err}",
-                    );
+                    )?;
                     last_error = Some(err);
                 }
                 clock.sleep(std::time::Duration::from_secs(backoff)).await;
@@ -1589,5 +1590,104 @@ ffx log --force-set-severity.
             "[00000.000000][ffx] INFO: Hello world!\u{1b}[m\n",
         )
         .await;
+    }
+
+    #[fuchsia::test]
+    async fn logger_backs_off_and_logs_on_client_channel_closed() {
+        struct RecordingClock {
+            sleeps: fuchsia_sync::Mutex<Vec<std::time::Duration>>,
+            done_tx: fuchsia_sync::Mutex<
+                Option<futures::channel::oneshot::Sender<Vec<std::time::Duration>>>,
+            >,
+        }
+
+        impl Clock for RecordingClock {
+            async fn sleep(&self, duration: std::time::Duration) {
+                let done = {
+                    let mut sleeps = self.sleeps.lock();
+                    sleeps.push(duration);
+                    (sleeps.len() >= 3).then(|| std::mem::take(&mut *sleeps))
+                };
+                if let Some(recorded) = done {
+                    if let Some(tx) = self.done_tx.lock().take() {
+                        let _ = tx.send(recorded);
+                    }
+                    futures::future::pending::<()>().await;
+                }
+            }
+        }
+
+        // Drop the server end of the namespace directory so every `identify_host`
+        // attempt fails immediately with `ClientChannelClosed` (`PEER_CLOSED`),
+        // matching a cached-but-broken pass-through `Connection`.
+        let client = fdomain_local::local_client(|| {
+            let (client_end, _dropped_server_end) = fidl::endpoints::create_endpoints();
+            Ok(client_end)
+        });
+        let fho_env = fho::FhoEnvironment::new_with_args(
+            &ffx_config::EnvironmentContext::no_context(
+                ffx_config::environment::ExecutableKind::Test,
+                Default::default(),
+                None,
+                true,
+            )
+            .unwrap(),
+            &["some", "test"],
+        );
+        let conn = ffx_target::Connection::from_fdomain_client(client);
+        let resolution = ffx_target::Resolution::mock(|| unreachable!());
+        resolution.set_connection_for_test(Some(conn)).await;
+        target_holders::target_interface(&fho_env).set_connector_for_test(
+            ffx_target::TargetConnector::from_resolution_for_test(resolution),
+        );
+        let rcs_connector =
+            <Connector<RemoteControlProxyHolder> as fho::TryFromEnv>::try_from_env(&fho_env)
+                .await
+                .unwrap();
+
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        let clock = RecordingClock {
+            sleeps: fuchsia_sync::Mutex::new(Vec::new()),
+            done_tx: fuchsia_sync::Mutex::new(Some(done_tx)),
+        };
+        let buffers = TestBuffers::default();
+        let writer = CommandOutputMachineWriter::new_test(None, &buffers);
+        let cmd = LogCommand {
+            sub_command: Some(LogSubCommand::Watch(RawWatchCommand::default())),
+            filters: LogFilterArgs { symbolize: Some(SymbolizeMode::Off), ..Default::default() },
+            ..LogCommand::default()
+        };
+
+        let _task = fasync::Task::local(log_main(
+            writer,
+            cmd,
+            None::<NoOpSymbolizer>,
+            rcs_connector,
+            false,
+            clock,
+            FakeEnv::default(),
+        ));
+        let sleeps =
+            done_rx.await.expect("log_main should sleep with backoff on ClientChannelClosed");
+
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(3),
+            ]
+        );
+        let stderr = buffers.stderr.clone().into_string();
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 retry lines, got:\n{stderr}");
+        assert!(
+            lines[0].starts_with("Error connecting to device, retrying in 1 seconds. Error: ")
+                && lines[0].contains("ClientChannelClosed"),
+            "unexpected first retry line: {}",
+            lines[0]
+        );
+        assert_eq!(lines[1], "Error connecting to device, retrying in 2 seconds.");
+        assert_eq!(lines[2], "Error connecting to device, retrying in 3 seconds.");
     }
 }
