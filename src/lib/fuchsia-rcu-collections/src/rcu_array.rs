@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fuchsia_rcu::{RcuBox, RcuDroppable, RcuReadScope};
+use fuchsia_rcu::{RcuDroppable, RcuOptionBox, RcuReadScope};
 
 /// An array-like data structure that can be read without locking.
 ///
@@ -12,21 +12,21 @@ use fuchsia_rcu::{RcuBox, RcuDroppable, RcuReadScope};
 /// writers.
 #[derive(Default, Debug, RcuDroppable)]
 pub struct RcuArray<T: RcuDroppable + Sync> {
-    inner: RcuBox<Box<[T]>>,
+    inner: RcuOptionBox<Box<[T]>>,
 }
+
+const _: () = assert!(std::mem::size_of::<RcuArray<u8>>() == std::mem::size_of::<*const ()>());
 
 impl<T: RcuDroppable + Sync> RcuArray<T> {
     /// Returns a reference to the element at the given `index`, or `None` if the
     /// index is out of bounds.
     pub fn get<'a>(&self, scope: &'a RcuReadScope, index: usize) -> Option<&'a T> {
-        let array = self.inner.as_ref(scope);
-        array.get(index)
+        self.as_slice(scope).get(index)
     }
 
     /// Returns a slice containing the entire array.
     pub fn as_slice<'a>(&self, scope: &'a RcuReadScope) -> &'a [T] {
-        let array = self.inner.as_ref(scope);
-        array.as_ref()
+        self.inner.as_ref(scope).map_or(&[], |array| array.as_ref())
     }
 
     /// Ensures that the array has at least `requested_size` elements, filling with
@@ -44,16 +44,18 @@ impl<T: RcuDroppable + Sync> RcuArray<T> {
         T: Clone + Default,
     {
         let array = self.inner.read();
-        if array.len() >= requested_size {
+        let slice: &[T] = array.as_deref().map_or(&[], |b| b.as_ref());
+        if slice.len() >= requested_size {
             return;
         }
-        let new_size = std::cmp::max(requested_size, array.len() * 2);
-        self.copy_update(&array, new_size);
+        let new_size = std::cmp::max(requested_size, slice.len() * 2);
+        self.copy_update(slice, new_size);
     }
 
     /// Updates the array to contain the given vector.
     pub fn update(&self, new_array: Vec<T>) {
-        self.inner.update(new_array.into_boxed_slice());
+        let boxed = (!new_array.is_empty()).then(|| new_array.into_boxed_slice());
+        self.inner.update(boxed);
     }
 
     fn copy_update(&self, array: &[T], new_size: usize)
@@ -68,7 +70,7 @@ impl<T: RcuDroppable + Sync> RcuArray<T> {
         for _ in array.len()..new_size {
             new_array.push(T::default());
         }
-        self.inner.update(new_array.into_boxed_slice());
+        self.update(new_array);
     }
 }
 
@@ -81,6 +83,7 @@ impl<T: Clone + RcuDroppable + Sync> Clone for RcuArray<T> {
 /// Creates an `RcuArray` from a `Vec<T>`.
 impl<T: RcuDroppable + Sync> From<Vec<T>> for RcuArray<T> {
     fn from(value: Vec<T>) -> Self {
-        Self { inner: RcuBox::new(value.into_boxed_slice()) }
+        let boxed = (!value.is_empty()).then(|| value.into_boxed_slice());
+        Self { inner: RcuOptionBox::new(boxed) }
     }
 }
