@@ -80,7 +80,7 @@ rust_library(
     deps = [
         "//third_party/rust_crates/ask2patch/memchr",
         "//third_party/rust_crates/vendor/crc32fast-1.5.4:crc32fast",
-        "//third_party/rust_crates/vendor/flate2-1.1.10:flate2",
+        "//third_party/rust_crates/vendor/flate2-1.1.11:flate2",
         "//third_party/rust_crates/vendor/indexmap-2.14.2:indexmap",
         "//third_party/rust_crates/vendor/typed-path-0.13.0:typed_path",
     ] + select({

@@ -672,11 +672,11 @@ if (current_os == "fuchsia") {
 }
 
 group("flate2") {
-  public_deps = [ ":flate2-v1_1_10" ]
+  public_deps = [ ":flate2-v1_1_11" ]
 }
 
-group("flate2-1.1.10") {
-  public_deps = [ ":flate2-v1_1_10" ]
+group("flate2-1.1.11") {
+  public_deps = [ ":flate2-v1_1_11" ]
 }
 
 group("flyweights") {
@@ -9258,18 +9258,18 @@ rustc_library("flagset-v0_4_7") {
   applicable_licenses = [ ":flagset-v0_4_7.license" ]
 }
 
-license("flate2-v1_1_10.license") {
+license("flate2-v1_1_11.license") {
   public_package_name = "flate2"
   license_files = [
-    "//third_party/rust_crates/vendor/flate2-1.1.10/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/flate2-1.1.10/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/flate2-1.1.11/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/flate2-1.1.11/LICENSE-MIT",
   ]
 }
 
-rustc_library("flate2-v1_1_10") {
+rustc_library("flate2-v1_1_11") {
   crate_name = "flate2"
-  source_root = "//third_party/rust_crates/vendor/flate2-1.1.10/src/lib.rs"
-  output_name = "flate2-e8a6ad6e8fc2a21c"
+  source_root = "//third_party/rust_crates/vendor/flate2-1.1.11/src/lib.rs"
+  output_name = "flate2-614b04a9132cc3c9"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -9284,8 +9284,8 @@ rustc_library("flate2-v1_1_10") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=e8a6ad6e8fc2a21c",
-    "-Cextra-filename=-e8a6ad6e8fc2a21c",
+    "-Cmetadata=614b04a9132cc3c9",
+    "-Cextra-filename=-614b04a9132cc3c9",
     "--cfg=feature=\"any_impl\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"miniz_oxide\"",
@@ -9295,7 +9295,7 @@ rustc_library("flate2-v1_1_10") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":flate2-v1_1_10.license" ]
+  applicable_licenses = [ ":flate2-v1_1_11.license" ]
 }
 
 license("flyweights-v0_1_5.license") {
@@ -16371,7 +16371,7 @@ rustc_library("png-v0_18_1") {
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":crc32fast-v1_5_4" ]
   deps += [ ":fdeflate-v0_3_7" ]
-  deps += [ ":flate2-v1_1_10" ]
+  deps += [ ":flate2-v1_1_11" ]
   deps += [ ":miniz_oxide-v0_8_9" ]
 
   rustenv = []
@@ -26651,7 +26651,7 @@ rustc_library("zip-v9_4_1") {
   deps = []
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":crc32fast-v1_5_4" ]
-  deps += [ ":flate2-v1_1_10" ]
+  deps += [ ":flate2-v1_1_11" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":typed-path-v0_13_0" ]
   if (current_os == "mac" || false || false || false || false) {
