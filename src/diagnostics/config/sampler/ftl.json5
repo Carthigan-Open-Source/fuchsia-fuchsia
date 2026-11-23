@@ -249,6 +249,14 @@
                     metric_type: "Integer",
                     selector: "bootstrap/*-drivers\\:*:[name=ftl]root/ftl:nand.projected_bad_blocks",
                 },
+                {
+                    event_codes: [
+                        "WEAR_LAG_GE_255_BLOCKS",
+                    ],
+                    metric_name: "ftl_wear_lag",
+                    metric_type: "Integer",
+                    selector: "bootstrap/*-drivers\\:*:[name=ftl]root/ftl:nand.erase_block.wear_lag_ge_255_blocks",
+                },
             ],
             poll_rate_sec: 1800,
         },
