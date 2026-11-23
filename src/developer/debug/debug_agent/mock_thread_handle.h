@@ -6,6 +6,7 @@
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_MOCK_THREAD_HANDLE_H_
 
 #include <map>
+#include <memory>
 #include <utility>
 
 #include "src/developer/debug/debug_agent/thread_handle.h"
@@ -21,8 +22,8 @@ class MockThreadHandle final : public ThreadHandle {
 
   explicit MockThreadHandle(zx_koid_t thread_koid, std::string name = std::string());
 
-  // Note that this state is always returned. The thread could have been Suspend()-ed which will
-  // indiate is_suspended(), but the GetState will still report the value set here.
+  // Sets the underlying thread state. Active thread-level or process-level suspension overrides
+  // GetState to kSuspended unless the thread is blocked on an exception, dying, or dead.
   void set_state(State s) { state_ = s; }
 
   // Sets the values to be returned for the given register category query.
@@ -51,7 +52,13 @@ class MockThreadHandle final : public ThreadHandle {
 
   // Returns the suspend count for implementing reference-counted suspension via MockSuspendHandle.
   int suspend_count() const { return *suspend_count_; }
-  bool is_suspended() const { return suspend_count() > 0; }
+  bool is_suspended() const { return suspend_count() > 0 || is_process_suspended(); }
+
+  // Attaches a shared process-level suspend count from MockProcessHandle so process suspension
+  // is reflected live in GetState(), is_suspended(), and WaitForSuspensionSignal().
+  void set_process_suspend_count(std::shared_ptr<int> count) {
+    process_suspend_count_ = std::move(count);
+  }
 
   bool single_step() const { return single_step_; }
 
@@ -60,7 +67,7 @@ class MockThreadHandle final : public ThreadHandle {
   NativeThreadHandle& GetNativeHandle() override { return null_handle_; }
   zx_koid_t GetKoid() const override { return thread_koid_; }
   std::string GetName() const override { return name_; }
-  State GetState() const override { return state_; }
+  State GetState() const override;
   debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const override;
   std::unique_ptr<SuspendHandle> Suspend() override;
   bool WaitForSuspension(TickTimePoint deadline) const override;
@@ -105,8 +112,12 @@ class MockThreadHandle final : public ThreadHandle {
   std::map<debug::AddressRange, size_t, debug::AddressRangeBeginCmp> wp_installs_;
   std::map<debug::AddressRange, size_t, debug::AddressRangeBeginCmp> wp_uninstalls_;
 
-  // Shared count modifies by the MockSuspendHandles. Positive indicates this thread is suspended.
+  bool is_process_suspended() const;
+
+  // Shared count modified by MockSuspendHandles. Positive indicates this thread is suspended.
   std::shared_ptr<int> suspend_count_;
+  // Optional shared count owned by MockProcessHandle.
+  std::shared_ptr<int> process_suspend_count_;
 };
 
 }  // namespace debug_agent

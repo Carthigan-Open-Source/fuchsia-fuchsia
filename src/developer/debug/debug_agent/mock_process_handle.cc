@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "src/developer/debug/debug_agent/mock_exception_handle.h"
+#include "src/developer/debug/debug_agent/mock_suspend_handle.h"
 #include "src/developer/debug/debug_agent/mock_thread_handle.h"
 #include "src/developer/debug/ipc/records.h"
 
@@ -23,8 +24,16 @@ MockProcessHandle::MockProcessHandle(zx_koid_t process_koid, std::string name)
   FX_DCHECK(!null_handle_);
 }
 
+void MockProcessHandle::set_threads(std::vector<MockThreadHandle> threads) {
+  for (auto& thread : threads) {
+    thread.set_process_suspend_count(suspend_count_);
+  }
+  threads_ = std::move(threads);
+}
+
 void MockProcessHandle::AddThreadAndSendEvent(MockThreadHandle thread) {
-  auto mock_exception = std::make_unique<MockExceptionHandle>(GetKoid(), thread.GetKoid());
+  thread.set_process_suspend_count(suspend_count_);
+  auto mock_exception = std::make_unique<MockExceptionHandle>(GetKoid(), thread);
   threads_.push_back(std::move(thread));
 
   if (observer_) {
@@ -38,6 +47,10 @@ std::vector<std::unique_ptr<ThreadHandle>> MockProcessHandle::GetChildThreads() 
   for (auto& thread : threads_)
     result.push_back(std::make_unique<MockThreadHandle>(thread));
   return result;
+}
+
+std::unique_ptr<SuspendHandle> MockProcessHandle::Suspend() {
+  return std::make_unique<MockSuspendHandle>(suspend_count_);
 }
 
 debug::Status MockProcessHandle::Kill() { return kill_status_; }

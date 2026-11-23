@@ -8,13 +8,32 @@
 
 namespace debug_agent {
 
-ZirconSuspendHandle::ZirconSuspendHandle(zx::suspend_token token, zx_koid_t thread_koid)
-    : token_(std::move(token)), thread_koid_(thread_koid) {
-  DEBUG_LOG(Thread) << "[T: " << thread_koid_ << "] Creating suspend handle.";
+ZirconSuspendHandle::ZirconSuspendHandle(zx::suspend_token token, zx_koid_t task_koid,
+                                         TaskKind kind)
+    : token_(std::move(token)), task_koid_(task_koid), kind_(kind) {
+  switch (kind_) {
+    case TaskKind::kProcess: {
+      DEBUG_LOG(Process) << "[P: " << task_koid_ << "] Creating suspend handle.";
+      break;
+    }
+    case TaskKind::kThread: {
+      DEBUG_LOG(Thread) << "[T: " << task_koid_ << "] Creating suspend handle.";
+      break;
+    }
+  }
 }
 
 ZirconSuspendHandle::~ZirconSuspendHandle() {
-  DEBUG_LOG(Thread) << "[T: " << thread_koid_ << "] Closing suspend handle.";
+  switch (kind_) {
+    case TaskKind::kProcess: {
+      DEBUG_LOG(Process) << "[P: " << task_koid_ << "] Closing suspend handle.";
+      break;
+    }
+    case TaskKind::kThread: {
+      DEBUG_LOG(Thread) << "[T: " << task_koid_ << "] Closing suspend handle.";
+      break;
+    }
+  }
 }
 
 }  // namespace debug_agent

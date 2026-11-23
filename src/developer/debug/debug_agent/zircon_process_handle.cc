@@ -11,6 +11,7 @@
 #include "src/developer/debug/debug_agent/elf_utils.h"
 #include "src/developer/debug/debug_agent/process_handle_observer.h"
 #include "src/developer/debug/debug_agent/zircon_exception_handle.h"
+#include "src/developer/debug/debug_agent/zircon_suspend_handle.h"
 #include "src/developer/debug/debug_agent/zircon_thread_handle.h"
 #include "src/developer/debug/debug_agent/zircon_utils.h"
 #include "src/developer/debug/ipc/records.h"
@@ -73,6 +74,16 @@ std::vector<std::unique_ptr<ThreadHandle>> ZirconProcessHandle::GetChildThreads(
   for (auto& child : zircon::GetChildThreads(process_))
     result.push_back(std::make_unique<ZirconThreadHandle>(std::move(child)));
   return result;
+}
+
+std::unique_ptr<SuspendHandle> ZirconProcessHandle::Suspend() {
+  zx::suspend_token token;
+  zx_status_t status = process_.suspend(&token);
+  if (status != ZX_OK) {
+    return nullptr;
+  }
+  return std::make_unique<ZirconSuspendHandle>(std::move(token), process_koid_,
+                                               ZirconSuspendHandle::TaskKind::kProcess);
 }
 
 zx_koid_t ZirconProcessHandle::GetJobKoid() const {

@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "src/developer/debug/debug_agent/suspend_handle.h"
 #include "src/developer/debug/shared/status.h"
 
 // TODO(https://fxbug.dev/581892793): Switch to #ifdef and #elifdef once reclient's C++ include
@@ -98,6 +99,10 @@ class ProcessHandle {
   virtual std::string GetName() const = 0;
 
   virtual std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const = 0;
+
+  // Asynchronously suspends all threads in the process. As long as the returned handle is alive,
+  // the process will remain suspended. Returns nullptr on failure or if unsupported.
+  virtual std::unique_ptr<SuspendHandle> Suspend() = 0;
 
   // Get the Koid of the enclosing job.
   virtual zx_koid_t GetJobKoid() const = 0;

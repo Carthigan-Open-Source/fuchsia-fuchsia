@@ -8,6 +8,7 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <memory>
 #include <string>
 
 #include "src/developer/debug/debug_agent/mock_thread_handle.h"
@@ -36,7 +37,7 @@ class MockProcessHandle : public ProcessHandle {
 
   // Sets the threads. These will be copied since we need to return a new unique_ptr for each call
   // to GetChildThreads().
-  void set_threads(std::vector<MockThreadHandle> threads) { threads_ = std::move(threads); }
+  void set_threads(std::vector<MockThreadHandle> threads);
 
   // Instead of injecting the threads directly into the respective objects, this method takes the
   // given thread handle, adds it to our list of threads, and then sends a
@@ -57,6 +58,7 @@ class MockProcessHandle : public ProcessHandle {
   zx_koid_t GetKoid() const override { return process_koid_; }
   std::string GetName() const override { return name_; }
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;
+  std::unique_ptr<SuspendHandle> Suspend() override;
   zx_koid_t GetJobKoid() const override { return job_koid_; }
   debug::Status Kill() override;
   int64_t GetReturnCode() const override;
@@ -95,6 +97,7 @@ class MockProcessHandle : public ProcessHandle {
   std::vector<MemoryWrite> memory_writes_;
 
   debug::Status kill_status_;
+  std::shared_ptr<int> suspend_count_ = std::make_shared<int>(0);
 };
 
 }  // namespace debug_agent

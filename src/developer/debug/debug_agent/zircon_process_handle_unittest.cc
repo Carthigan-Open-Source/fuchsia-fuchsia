@@ -11,16 +11,21 @@
 #include <zircon/syscalls/exception.h>
 #include <zircon/syscalls/object.h>
 
+#include <chrono>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/debug_agent/exception_handle.h"
 #include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/process_handle_observer.h"
+#include "src/developer/debug/debug_agent/suspend_handle.h"
 #include "src/developer/debug/debug_agent/test_utils.h"
+#include "src/developer/debug/debug_agent/thread_handle.h"
 #include "src/developer/debug/debug_agent/zircon_binary_launcher.h"
+#include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/developer/debug/shared/test_with_loop.h"
 
@@ -169,6 +174,40 @@ TEST_F(ZirconProcessHandleTest, TerminationOnlyDetachPreservesBreakOnLoad) {
                                           sizeof(break_on_load)),
                ZX_OK);
   EXPECT_EQ(break_on_load, kExpectedBreakOnLoad);
+}
+
+TEST_F(ZirconProcessHandleTest, SuspendSuspendsAndResumesChildProcess) {
+  ChildZirconProcess child;
+  ASSERT_NO_FATAL_FAILURE(CreateChildZirconProcess(&child));
+
+  // Acquire the process suspend token before starting so the initial thread suspends immediately
+  // and cannot exit before we inspect it.
+  std::unique_ptr<SuspendHandle> suspend = child.handle->Suspend();
+  ASSERT_NE(suspend, nullptr);
+  ASSERT_TRUE(child.launcher->Start().ok());
+
+  std::vector<std::unique_ptr<ThreadHandle>> threads = child.handle->GetChildThreads();
+  ASSERT_EQ(threads.size(), 1u);
+  EXPECT_TRUE(threads[0]->WaitForSuspensionSignal(std::chrono::steady_clock::now() +
+                                                  std::chrono::seconds(10)));
+  EXPECT_EQ(threads[0]->GetState().state, debug_ipc::ThreadRecord::State::kSuspended);
+
+  suspend.reset();
+  EXPECT_ZX_EQ(child.process.wait_one(ZX_PROCESS_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
+                                      zx::deadline_after(zx::sec(10)), nullptr),
+               ZX_OK);
+}
+
+TEST_F(ZirconProcessHandleTest, SuspendReturnsNullptrWhenProcessTerminated) {
+  ChildZirconProcess child;
+  ASSERT_NO_FATAL_FAILURE(CreateChildZirconProcess(&child));
+
+  ASSERT_ZX_EQ(child.process.kill(), ZX_OK);
+  ASSERT_ZX_EQ(child.process.wait_one(ZX_PROCESS_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
+                                      zx::deadline_after(zx::sec(10)), nullptr),
+               ZX_OK);
+
+  EXPECT_EQ(child.handle->Suspend(), nullptr);
 }
 
 }  // namespace

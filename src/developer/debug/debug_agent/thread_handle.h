@@ -83,7 +83,7 @@ class ThreadHandle {
   virtual debug_ipc::ThreadRecord GetThreadRecord(zx_koid_t process_koid) const = 0;
 
   // Asynchronously suspends the thread. The thread will remain suspended as long as any suspend
-  // handle is alive. See also WaitForSuspension().
+  // handle is alive. Returns nullptr on failure. See also WaitForSuspension().
   virtual std::unique_ptr<SuspendHandle> Suspend() = 0;
 
   // Waits for a previous suspend call to take effect. Does nothing if the thread is already

@@ -8,6 +8,7 @@
 #include <zircon/status.h>
 
 #include <functional>
+#include <optional>
 #include <utility>
 
 #include "sdk/lib/syslog/cpp/macros.h"
@@ -33,6 +34,13 @@ class MockExceptionHandle : public ExceptionHandle {
                                debug_ipc::ExceptionType type = debug_ipc::ExceptionType::kGeneral)
       : process_koid_(process_koid), thread_koid_(thread_koid), type_(type) {}
 
+  explicit MockExceptionHandle(uint64_t process_koid, MockThreadHandle thread_handle,
+                               debug_ipc::ExceptionType type = debug_ipc::ExceptionType::kGeneral)
+      : process_koid_(process_koid),
+        thread_koid_(thread_handle.GetKoid()),
+        thread_handle_(std::move(thread_handle)),
+        type_(type) {}
+
   explicit MockExceptionHandle(uint64_t thread_koid,
                                debug_ipc::ExceptionType type = debug_ipc::ExceptionType::kGeneral)
       : thread_koid_(thread_koid), type_(type) {}
@@ -48,6 +56,9 @@ class MockExceptionHandle : public ExceptionHandle {
   }
 
   std::unique_ptr<ThreadHandle> GetThreadHandle() const override {
+    if (thread_handle_) {
+      return std::make_unique<MockThreadHandle>(*thread_handle_);
+    }
     return std::make_unique<MockThreadHandle>(thread_koid_);
   }
 
@@ -83,6 +94,7 @@ class MockExceptionHandle : public ExceptionHandle {
  private:
   uint64_t process_koid_ = ZX_KOID_INVALID;
   uint64_t thread_koid_ = ZX_KOID_INVALID;
+  std::optional<MockThreadHandle> thread_handle_;
   debug_ipc::ExceptionType type_ = debug_ipc::ExceptionType::kGeneral;
   Resolution resolution_ = Resolution::kTryNext;
   debug_ipc::ExceptionStrategy strategy_ = debug_ipc::ExceptionStrategy::kFirstChance;

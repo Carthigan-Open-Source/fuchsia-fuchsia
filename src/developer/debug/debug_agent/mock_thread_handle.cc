@@ -12,6 +12,16 @@
 
 namespace debug_agent {
 
+namespace {
+
+bool CanSuspendState(const ThreadHandle::State& state) {
+  return !state.is_blocked_on_exception() &&
+         state.state != debug_ipc::ThreadRecord::State::kDying &&
+         state.state != debug_ipc::ThreadRecord::State::kDead;
+}
+
+}  // namespace
+
 NativeThreadHandle MockThreadHandle::null_handle_;
 
 MockThreadHandle::MockThreadHandle(zx_koid_t thread_koid, std::string name)
@@ -83,12 +93,31 @@ size_t MockThreadHandle::TotalWatchpointUninstallCalls() const {
   return total;
 }
 
+bool MockThreadHandle::is_process_suspended() const {
+  if (!process_suspend_count_) {
+    return false;
+  }
+  const int count = *process_suspend_count_;
+  FX_DCHECK(count >= 0);
+  return count > 0 && CanSuspendState(state_);
+}
+
+ThreadHandle::State MockThreadHandle::GetState() const {
+  const int thread_count = suspend_count();
+  FX_DCHECK(thread_count >= 0);
+  if ((thread_count > 0 && CanSuspendState(state_)) || is_process_suspended()) {
+    return State(debug_ipc::ThreadRecord::State::kSuspended);
+  }
+  return state_;
+}
+
 debug_ipc::ThreadRecord MockThreadHandle::GetThreadRecord(zx_koid_t process_koid) const {
+  State state = GetState();
   debug_ipc::ThreadRecord record;
   record.id = {.process = process_koid, .thread = thread_koid_};
   record.name = name_.empty() ? "test thread" : name_;
-  record.state = state_.state;
-  record.blocked_reason = state_.blocked_reason;
+  record.state = state.state;
+  record.blocked_reason = state.blocked_reason;
   return record;
 }
 

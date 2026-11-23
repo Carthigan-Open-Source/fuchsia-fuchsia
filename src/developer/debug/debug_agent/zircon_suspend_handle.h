@@ -7,18 +7,26 @@
 
 #include <lib/zx/suspend_token.h>
 
+#include <cstdint>
+
 #include "src/developer/debug/debug_agent/suspend_handle.h"
 
 namespace debug_agent {
 
 class ZirconSuspendHandle : public SuspendHandle {
  public:
-  ZirconSuspendHandle(zx::suspend_token token, zx_koid_t thread_koid);
+  enum class TaskKind : uint8_t {
+    kProcess,
+    kThread,
+  };
+
+  ZirconSuspendHandle(zx::suspend_token token, zx_koid_t task_koid, TaskKind kind);
   ~ZirconSuspendHandle() override;
 
  private:
   zx::suspend_token token_;
-  zx_koid_t thread_koid_;
+  zx_koid_t task_koid_;
+  TaskKind kind_;
 };
 
 }  // namespace debug_agent

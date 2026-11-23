@@ -7,8 +7,8 @@
 
 namespace debug_agent {
 
-// Represents a suspension of a thread. As long as one of these is alive on a thread, that thread
-// will remain suspended.
+// Represents a suspension of a task (thread or process). As long as one of these is alive on a
+// task, that task will remain suspended.
 class SuspendHandle {
  public:
   virtual ~SuspendHandle() = default;

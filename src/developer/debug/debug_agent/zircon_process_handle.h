@@ -22,6 +22,7 @@ class ZirconProcessHandle final : public ProcessHandle, private debug::ZirconExc
   zx_koid_t GetKoid() const override { return process_koid_; }
   std::string GetName() const override;
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;
+  std::unique_ptr<SuspendHandle> Suspend() override;
   zx_koid_t GetJobKoid() const override;
   debug::Status Kill() override;
   int64_t GetReturnCode() const override;

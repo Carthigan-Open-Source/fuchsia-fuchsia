@@ -99,8 +99,11 @@ ThreadHandle::State ZirconThreadHandle::GetState() const {
 
 std::unique_ptr<SuspendHandle> ZirconThreadHandle::Suspend() {
   zx::suspend_token token;
-  thread_.suspend(&token);
-  return std::make_unique<ZirconSuspendHandle>(std::move(token), thread_koid_);
+  if (thread_.suspend(&token) != ZX_OK) {
+    return nullptr;
+  }
+  return std::make_unique<ZirconSuspendHandle>(std::move(token), thread_koid_,
+                                               ZirconSuspendHandle::TaskKind::kThread);
 }
 
 bool ZirconThreadHandle::WaitForSuspension(TickTimePoint deadline) const {

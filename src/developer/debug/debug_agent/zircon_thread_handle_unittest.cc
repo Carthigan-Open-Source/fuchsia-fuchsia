@@ -134,23 +134,35 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenBlockedOnExc
   EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now()));
 }
 
-TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenThreadTerminated) {
-  zx::thread worker_thread;
+void CreateTerminatedZirconThread(zx::thread* out) {
   zx_status_t dup_status = ZX_ERR_INTERNAL;
   std::thread worker([&] {
     // NOLINTNEXTLINE(bugprone-signed-bitwise)
-    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &worker_thread);
+    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, out);
   });
   worker.join();
 
   ASSERT_ZX_EQ(dup_status, ZX_OK);
-  ASSERT_TRUE(worker_thread.is_valid());
-  ASSERT_ZX_EQ(worker_thread.wait_one(ZX_THREAD_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
-                                      zx::deadline_after(zx::sec(10)), nullptr),
+  ASSERT_TRUE(out->is_valid());
+  ASSERT_ZX_EQ(out->wait_one(ZX_THREAD_TERMINATED,  // NOLINT(bugprone-signed-bitwise)
+                             zx::deadline_after(zx::sec(10)), nullptr),
                ZX_OK);
+}
+
+TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenThreadTerminated) {
+  zx::thread worker_thread;
+  ASSERT_NO_FATAL_FAILURE(CreateTerminatedZirconThread(&worker_thread));
 
   ZirconThreadHandle thread_handle(std::move(worker_thread));
   EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(DebuggedThread::DefaultSuspendDeadline()));
+}
+
+TEST(ZirconThreadHandleTest, SuspendReturnsNullptrWhenThreadTerminated) {
+  zx::thread worker_thread;
+  ASSERT_NO_FATAL_FAILURE(CreateTerminatedZirconThread(&worker_thread));
+
+  ZirconThreadHandle thread_handle(std::move(worker_thread));
+  EXPECT_EQ(thread_handle.Suspend(), nullptr);
 }
 
 }  // namespace

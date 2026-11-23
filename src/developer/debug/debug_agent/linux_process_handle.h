@@ -31,6 +31,7 @@ class LinuxProcessHandle final : public ProcessHandle, public LinuxTaskObserver 
   zx_koid_t GetKoid() const override { return task_->pid(); }
   std::string GetName() const override;
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;
+  std::unique_ptr<SuspendHandle> Suspend() override { return nullptr; }
   zx_koid_t GetJobKoid() const override { return 0; }
   debug::Status Kill() override;
   int64_t GetReturnCode() const override { return task_->exit_code(); }
