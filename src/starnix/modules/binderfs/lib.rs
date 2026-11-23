@@ -12,6 +12,7 @@ mod process;
 mod remote_binder;
 mod resource_accessor;
 mod shared_memory;
+#[cfg(test)]
 mod tests;
 mod thread;
 mod trace;
