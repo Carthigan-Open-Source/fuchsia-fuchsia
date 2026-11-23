@@ -10,8 +10,18 @@ use bitflags::bitflags;
 /// Wraps the
 /// [zx_system_get_page_size](https://fuchsia.dev/fuchsia-src/reference/syscalls/system_get_page_size.md)
 /// syscall.
+#[inline(always)]
 pub fn system_get_page_size() -> u32 {
-    unsafe { sys::zx_system_get_page_size() }
+    // SAFETY: `zx_system_get_page_size` is a vDSO syscall with no preconditions and cannot fail.
+    let page_size = unsafe { sys::zx_system_get_page_size() };
+    // SAFETY: `zx_system_get_page_size` is guaranteed to return an exact power of two in the
+    // architecture's `[ZX_MIN_PAGE_SIZE, ZX_MAX_PAGE_SIZE]` range.
+    unsafe {
+        std::hint::assert_unchecked(page_size.is_power_of_two());
+        std::hint::assert_unchecked(page_size >= (1 << sys::ZX_MIN_PAGE_SHIFT));
+        std::hint::assert_unchecked(page_size <= (1 << sys::ZX_MAX_PAGE_SHIFT));
+    }
+    page_size
 }
 
 /// Retrieve the system cache line size in bytes.
