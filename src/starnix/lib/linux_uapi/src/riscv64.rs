@@ -24514,6 +24514,7 @@ pub const BLKRASET: __u32 = 4706;
 pub const EVIOCGVERSION: __u32 = 2147763457;
 pub const EVIOCGID: __u32 = 2148025602;
 pub const EVIOCGRAB: __u32 = 1074021776;
+pub const EVIOCSCLOCKID: __u32 = 1074021792;
 pub const RWF_HIPRI: __u32 = 1;
 pub const RWF_DSYNC: __u32 = 2;
 pub const RWF_SYNC: __u32 = 4;
