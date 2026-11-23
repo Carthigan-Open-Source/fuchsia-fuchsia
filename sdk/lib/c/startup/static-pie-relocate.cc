@@ -98,7 +98,7 @@ StartupRelocate StartupRelocate::Create(const void* vdso_base) {
       std::forward_as_tuple(  // Phdr observers.
           RelroObserver{relro_phdr}, StackObserver{stack_size}, TlsObserver{tls_phdr}),
       std::forward_as_tuple(  // Dynamic observers.
-          InitObserver{gSelfModule.init}, FiniObserver{gSelfModule.init},
+          InitObserver{gSelfModule.init}, FiniObserver{gSelfModule.fini},
           PreinitObserver{preinit_array}),
   };
 

@@ -9,6 +9,7 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <utility>
 
 // This implements a static PIE that overrides the <zircon/startup.h> API
 // functions to make the static libc.a startup code work with a custom
@@ -16,12 +17,14 @@
 // test component that launches this static PIE.
 //
 // This is meant to exercise the libc startup code and ensure that full
-// initialization happens in the proper order and the API contract of the
-// <zircon/startup.h> functions is held up by libc.  This program will just
-// crash with assertion failures (that probably won't get printed anywhere,
-// just crashes) if the various kinds of initializer / constructor hook aren't
-// all called in the right way in the right order, finishing with calling main.
-// Finally main sends a "pong" reply to the test harness and exits with code 0.
+// initialization and finalization happen in the proper order and the API
+// contract of the <zircon/startup.h> functions is held up by libc.  This
+// program will just crash with assertion failures (that probably won't get
+// printed anywhere, just crashes) if the various kinds of initializer /
+// constructor and destructor / finalizer hooks aren't all called in the right
+// way in the right order across startup, main, and exit.  Finally the module
+// destructor sends a "pong" reply to the test harness before process exit with
+// code 0.
 
 #include "custom-startup-test.h"
 
@@ -37,6 +40,8 @@ enum State {
   kPreinitArray,
   kCtor,
   kMain,
+  kCxaAtexit,
+  kDtor,
 };
 
 void Check(State new_state) {
@@ -53,28 +58,39 @@ void PreinitArrayFn() { Check(kPreinitArray); }
   gnu::retain]] alignas(InitFn*) InitFn* const kCallPreinitArrayFn = PreinitArrayFn;
 
 struct Hook {
-  zx::channel channel;
+  zx_handle_t channel = ZX_HANDLE_INVALID;
 };
 
-Hook gHook;
+constinit Hook gHook;
+
+[[gnu::destructor]] void Dtor() {
+  Check(kDtor);
+
+  __sanitizer_log_write(kLog.data(), kLog.size());
+
+  zx::channel channel{std::exchange(gHook.channel, ZX_HANDLE_INVALID)};
+  zx_status_t status = channel.write(0, kPong.data(), kPong.size(), nullptr, 0);
+  ZX_ASSERT(status == ZX_OK);
+}
 
 }  // namespace
 
 zx_startup_handles_t _zx_startup_get_handles(zx_handle_t process_start_handle) {
   Check(kGetHandles);
 
-  gHook = {.channel{process_start_handle}};
+  gHook = {.channel = process_start_handle};
+  zx::unowned_channel channel{gHook.channel};
 
   zx_signals_t pending;
-  zx_status_t status = gHook.channel.wait_one(ZX_CHANNEL_READABLE, zx::time::infinite(), &pending);
+  zx_status_t status = channel->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite(), &pending);
   ZX_ASSERT(status == ZX_OK);
   ZX_ASSERT(pending & ZX_CHANNEL_READABLE);
 
   std::array<char, kPing.size()> message_bytes;
   std::array<zx_handle_t, kMessageHandles> message_handles;
   uint32_t actual_bytes, actual_handles;
-  status = gHook.channel.read(0, message_bytes.data(), message_handles.data(), message_bytes.size(),
-                              message_handles.size(), &actual_bytes, &actual_handles);
+  status = channel->read(0, message_bytes.data(), message_handles.data(), message_bytes.size(),
+                         message_handles.size(), &actual_bytes, &actual_handles);
   ZX_ASSERT(status == ZX_OK);
 
   ZX_ASSERT(actual_bytes == kPing.size());
@@ -104,16 +120,16 @@ void _zx_startup_preinit(void* hook) {
 int main(int argc, char** argv, char** envp) {
   Check(kMain);
 
+  struct OnExit {
+    ~OnExit() { Check(kCxaAtexit); }
+  };
+  static OnExit on_exit;
+
   ZX_ASSERT(argc == 0);
   ZX_ASSERT(argv != nullptr);
   ZX_ASSERT(argv[0] == nullptr);
   ZX_ASSERT(envp != nullptr);
   ZX_ASSERT(envp[0] == nullptr);
-
-  __sanitizer_log_write(kLog.data(), kLog.size());
-
-  zx_status_t status = gHook.channel.write(0, kPong.data(), kPong.size(), nullptr, 0);
-  ZX_ASSERT(status == ZX_OK);
 
   return 0;
 }
