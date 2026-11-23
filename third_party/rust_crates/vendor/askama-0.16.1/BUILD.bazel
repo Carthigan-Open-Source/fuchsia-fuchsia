@@ -85,7 +85,7 @@ rust_library(
     }),
     version = "0.16.1",
     deps = [
-        "//third_party/rust_crates/vendor/itoa-1.0.18:itoa",
+        "//third_party/rust_crates/vendor/itoa-1.0.19:itoa",
         "//third_party/rust_crates/vendor/percent-encoding-2.3.2:percent_encoding",
     ],
 )

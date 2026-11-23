@@ -1066,11 +1066,11 @@ group("itertools-0.15.0") {
 }
 
 group("itoa") {
-  public_deps = [ ":itoa-v1_0_18" ]
+  public_deps = [ ":itoa-v1_0_19" ]
 }
 
-group("itoa-1.0.18") {
-  public_deps = [ ":itoa-v1_0_18" ]
+group("itoa-1.0.19") {
+  public_deps = [ ":itoa-v1_0_19" ]
 }
 
 group("json5format") {
@@ -3754,7 +3754,7 @@ rustc_library("askama-v0_16_1") {
 
   deps = []
   deps += [ ":askama_macros-v0_16_1($host_toolchain)" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
@@ -7245,7 +7245,7 @@ rustc_library("csv-v1_4_0") {
 
   deps = []
   deps += [ ":csv-core-v0_1_13" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":ryu-v1_0_23" ]
   deps += [ ":serde_core-v1_0_229" ]
 
@@ -11299,7 +11299,7 @@ rustc_library("http-v1_5_0") {
 
   deps = []
   deps += [ ":bytes-v1_12_1" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
 
   rustenv = []
 
@@ -11546,7 +11546,7 @@ rustc_library("hyper-v1_12_0") {
   deps += [ ":http-v1_5_0" ]
   deps += [ ":httparse-v1_10_1" ]
   deps += [ ":httpdate-v1_0_3" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
   deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":tokio-v1_54_1" ]
@@ -12444,18 +12444,18 @@ rustc_library("itertools-v0_15_0") {
   applicable_licenses = [ ":itertools-v0_15_0.license" ]
 }
 
-license("itoa-v1_0_18.license") {
+license("itoa-v1_0_19.license") {
   public_package_name = "itoa"
   license_files = [
-    "//third_party/rust_crates/vendor/itoa-1.0.18/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/itoa-1.0.18/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/itoa-1.0.19/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/itoa-1.0.19/LICENSE-MIT",
   ]
 }
 
-rustc_library("itoa-v1_0_18") {
+rustc_library("itoa-v1_0_19") {
   crate_name = "itoa"
-  source_root = "//third_party/rust_crates/vendor/itoa-1.0.18/src/lib.rs"
-  output_name = "itoa-b8ddd58e5cf778b7"
+  source_root = "//third_party/rust_crates/vendor/itoa-1.0.19/src/lib.rs"
+  output_name = "itoa-690e1dc1b7dfc068"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -12467,13 +12467,13 @@ rustc_library("itoa-v1_0_18") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=b8ddd58e5cf778b7",
-    "-Cextra-filename=-b8ddd58e5cf778b7",
+    "-Cmetadata=690e1dc1b7dfc068",
+    "-Cextra-filename=-690e1dc1b7dfc068",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":itoa-v1_0_18.license" ]
+  applicable_licenses = [ ":itoa-v1_0_19.license" ]
 }
 
 rustc_library("jni-v0_22_4") {
@@ -20790,7 +20790,7 @@ rustc_library("serde_json-v1_0_154") {
   deps += [ ":memchr-v2_8_3" ]
   deps += [ ":foldhash-v0_2_0" ]
   deps += [ ":indexmap-v2_14_2" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":serde_core-v1_0_229" ]
   deps += [ ":zmij-v1_0_23" ]
   if (true) {
@@ -20944,7 +20944,7 @@ rustc_library("serde_yaml-v0_9_34+deprecated") {
 
   deps = []
   deps += [ ":indexmap-v2_14_2" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":ryu-v1_0_23" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":unsafe-libyaml-v0_2_11" ]
@@ -24171,7 +24171,7 @@ rustc_library("tuf-v0_3_0-beta14") {
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_12_0" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":ring-v0_17_14" ]
@@ -24225,7 +24225,7 @@ rustc_test("tuf-v0_3_0-beta14.test") {
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_12_0" ]
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":maplit-v1_0_2" ]
   deps += [ ":percent-encoding-v2_3_2" ]
@@ -25413,7 +25413,7 @@ rustc_library("vt100-v0_16_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":itoa-v1_0_18" ]
+  deps += [ ":itoa-v1_0_19" ]
   deps += [ ":unicode-width-v0_2_3" ]
   deps += [ ":vte-v0_15_0" ]
 

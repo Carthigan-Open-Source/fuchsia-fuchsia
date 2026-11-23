@@ -84,7 +84,7 @@ rust_library(
         "//third_party/rust_crates/vendor/http-body-1.1.0:http_body",
         "//third_party/rust_crates/vendor/httparse-1.10.1:httparse",
         "//third_party/rust_crates/vendor/httpdate-1.0.3:httpdate",
-        "//third_party/rust_crates/vendor/itoa-1.0.18:itoa",
+        "//third_party/rust_crates/vendor/itoa-1.0.19:itoa",
         "//third_party/rust_crates/vendor/pin-project-lite-0.2.17:pin_project_lite",
         "//third_party/rust_crates/vendor/smallvec-1.16.5:smallvec",
         "//third_party/rust_crates/vendor/tokio-1.54.1:tokio",
