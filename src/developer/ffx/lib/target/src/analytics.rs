@@ -51,6 +51,7 @@ fn sanitize_connection_error(error: &ConnectionError) -> String {
         }
         InternalError(_) => "InternalError".to_owned(),
         KnockError(_) => "KnockError".to_owned(),
+        OvernetToolbox(_) => "OvernetToolbox".to_owned(),
         OvernetUnsupported => "OvernetUnsupported".to_owned(),
     }
 }

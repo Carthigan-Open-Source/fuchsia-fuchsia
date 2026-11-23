@@ -42,7 +42,7 @@ pub use cache::{
     create_target_cache, get_discovery_cache_dir, get_discovery_cache_file,
     get_discovery_cache_recheck_time, remove_target_cache,
 };
-pub use connection::{Connection, ConnectionError};
+pub use connection::{Connection, ConnectionError, OvernetToolboxError};
 pub use discovery::desc::{Description, FastbootInterface};
 pub use discovery::query::TargetInfoQuery;
 pub use error::FfxTargetCrateError;
