@@ -715,14 +715,22 @@ pub(crate) mod testutil {
         }
 
         fn partial_copy(&self, offset: usize, dst: &mut [u8]) {
-            assert!(offset < self.len);
-            assert_eq!(dst.len() - offset, self.len);
+            assert!(
+                offset.checked_add(dst.len()).is_some_and(|end| end <= self.len),
+                "range {offset}..{offset}+{} out of range for payload of length {}",
+                dst.len(),
+                self.len,
+            );
             dst.fill(Self::REPEATING_BYTE);
         }
 
         fn partial_copy_uninit(&self, offset: usize, dst: &mut [core::mem::MaybeUninit<u8>]) {
-            assert!(offset < self.len);
-            assert_eq!(dst.len() - offset, self.len);
+            assert!(
+                offset.checked_add(dst.len()).is_some_and(|end| end <= self.len),
+                "range {offset}..{offset}+{} out of range for payload of length {}",
+                dst.len(),
+                self.len,
+            );
             dst.fill(core::mem::MaybeUninit::new(Self::REPEATING_BYTE));
         }
 
@@ -1167,6 +1175,62 @@ mod test {
 
         rb.peek_with(0, |readable| {
             assert_eq!(readable.to_vec(), "llo".as_bytes());
+        });
+    }
+
+    #[test_case(0, 0, 0; "empty_payload")]
+    #[test_case(10, 0, 10; "all")]
+    #[test_case(10, 0, 0; "empty_at_start")]
+    #[test_case(10, 10, 0; "empty_at_end")]
+    #[test_case(10, 3, 4; "middle_slice")]
+    #[test_case(10, 6, 4; "suffix_slice")]
+    fn repeating_payload_partial_copy(payload_len: usize, offset: usize, copy_len: usize) {
+        let mut sb = testutil::RepeatingSendBuffer::new(payload_len);
+        sb.peek_with(0, |payload| {
+            let mut dst = vec![0u8; copy_len];
+            payload.partial_copy(offset, &mut dst);
+            assert_eq!(dst, vec![0xAA; copy_len]);
+
+            let mut uninit = vec![core::mem::MaybeUninit::new(0u8); copy_len];
+            payload.partial_copy_uninit(offset, &mut uninit);
+            for byte in uninit {
+                // SAFETY: `partial_copy_uninit` initialized every element of `uninit`.
+                assert_eq!(unsafe { byte.assume_init() }, 0xAA);
+            }
+        });
+    }
+
+    #[test_case(0, 0, 1; "past_empty")]
+    #[test_case(5, 4, 2; "past_end")]
+    #[test_case(5, 6, 0; "offset_past_end")]
+    #[test_case(5, usize::MAX, 1; "overflow")]
+    #[should_panic(expected = "out of range")]
+    fn repeating_payload_partial_copy_out_of_bounds_panics(
+        payload_len: usize,
+        offset: usize,
+        copy_len: usize,
+    ) {
+        let mut sb = testutil::RepeatingSendBuffer::new(payload_len);
+        sb.peek_with(0, |payload| {
+            let mut dst = vec![0u8; copy_len];
+            payload.partial_copy(offset, &mut dst);
+        });
+    }
+
+    #[test_case(0, 0, 1; "past_empty")]
+    #[test_case(5, 4, 2; "past_end")]
+    #[test_case(5, 6, 0; "offset_past_end")]
+    #[test_case(5, usize::MAX, 1; "overflow")]
+    #[should_panic(expected = "out of range")]
+    fn repeating_payload_partial_copy_uninit_out_of_bounds_panics(
+        payload_len: usize,
+        offset: usize,
+        copy_len: usize,
+    ) {
+        let mut sb = testutil::RepeatingSendBuffer::new(payload_len);
+        sb.peek_with(0, |payload| {
+            let mut dst = vec![core::mem::MaybeUninit::uninit(); copy_len];
+            payload.partial_copy_uninit(offset, &mut dst);
         });
     }
 
