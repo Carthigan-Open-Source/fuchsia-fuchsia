@@ -1,0 +1,624 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The package URL used by the `#!resolve` test binaries below.
+_SHEBANG = "#!resolve fuchsia-pkg://fuchsia.com/fdio-spawn-tests"
+
+fx_cc_test_binary(
+    name = "fdio-spawn-tests-bin",
+    srcs = [
+        # The fake launcher utility is packaged by
+        # :fake-launcher-util-component. The test only uses its header.
+        "fake_launcher_util.h",
+        "resolve_test.cc",
+        "shebang_test.cc",
+        "spawn_test.cc",
+        "util.cc",
+        "util.h",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # For bazel2gn: keeps the GN copy visible only in this package.
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fdio-spawn-tests-bin_packaged",
+    testonly = True,
+    binary = ":fdio-spawn-tests-bin",
+    binary_name = "fdio-spawn-tests-bin",
+)
+
+# TODO(b/295025303): Runs ResolveTest.* cases at ToT, but is not run in CTF.
+# For some reason, helper test binaries cannot be resolved with '#!resolve' when
+# this test is run as a CTF prebuilt. Debug and merge these back into a single
+# :fdio-spawn-test component.
+fx_component_manifest(
+    name = "fdio-spawn-resolve-test_manifest",
+    testonly = True,
+    component_name = "fdio-spawn-resolve-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fdio-spawn-resolve-test.cml",
+)
+
+fx_component(
+    name = "fdio-spawn-resolve-test",
+    testonly = True,
+    compiled_manifest = ":fdio-spawn-resolve-test_manifest",
+    deps = [":fdio-spawn-tests-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "resolve-test-root_manifest",
+    testonly = True,
+    component_name = "resolve-test-root",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fdio-spawn-resolve-tests-root.cml",
+)
+
+fx_test_component(
+    name = "resolve-test-root",
+    compiled_manifest = ":resolve-test-root_manifest",
+    test_type = "ctf",
+)
+
+# A test utility used to test various features of fdio_spawn, extensively in
+# spawn_test.cc.
+fx_cc_binary(
+    name = "spawn-child-util-bin",
+    testonly = True,
+    srcs = ["spawn_child_util.cc"],
+    gn_output_name = "spawn_child_util",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # For bazel2gn: keeps the GN copy visible only in this package.
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "spawn-child-util-bin_packaged",
+    testonly = True,
+    binary = ":spawn-child-util-bin",
+    binary_name = "spawn_child_util",
+)
+
+fx_component_manifest(
+    name = "spawn-child-util-component_manifest",
+    testonly = True,
+    component_name = "spawn-child-util-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/spawn-child-util-component.cml",
+)
+
+fx_component(
+    name = "spawn-child-util-component",
+    testonly = True,
+    compiled_manifest = ":spawn-child-util-component_manifest",
+    deps = [":spawn-child-util-bin_packaged"],
+)
+
+# A test utility that attempts to use zx_process_create (mimicking a launcher
+# implementation).
+fx_cc_binary(
+    name = "fake-launcher-util-bin",
+    testonly = True,
+    srcs = [
+        "fake_launcher_util.cc",
+        "fake_launcher_util.h",
+    ],
+    gn_output_name = "fake_launcher_util",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # For bazel2gn: keeps the GN copy visible only in this package.
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake-launcher-util-bin_packaged",
+    testonly = True,
+    binary = ":fake-launcher-util-bin",
+    binary_name = "fake_launcher_util",
+)
+
+fx_component_manifest(
+    name = "fake-launcher-util-component_manifest",
+    testonly = True,
+    component_name = "fake-launcher-util-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fake-launcher-util-component.cml",
+)
+
+fx_component(
+    name = "fake-launcher-util-component",
+    testonly = True,
+    compiled_manifest = ":fake-launcher-util-component_manifest",
+    deps = [":fake-launcher-util-bin_packaged"],
+)
+
+# A simple test utility that returns the integer value provided to it in its
+# first argument.
+fx_cc_test_binary(
+    name = "return-arg-test-util-bin",
+    srcs = ["return_arg_util.cc"],
+    gn_output_name = "return_arg_test_util",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "return-arg-test-util-bin_packaged",
+    testonly = True,
+    binary = ":return-arg-test-util-bin",
+    binary_name = "return_arg_test_util",
+)
+
+fx_component_manifest(
+    name = "return-arg-test-util-component_manifest",
+    testonly = True,
+    component_name = "return-arg-test-util-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/return-arg-test-util-component.cml",
+)
+
+fx_component(
+    name = "return-arg-test-util-component",
+    testonly = True,
+    compiled_manifest = ":return-arg-test-util-component_manifest",
+    deps = [":return-arg-test-util-bin_packaged"],
+)
+
+# A simple program that prints the arguments with newline delimiter.
+fx_cc_binary(
+    name = "echo-arguments-bin",
+    srcs = ["echo_arguments.cc"],
+    gn_output_name = "echo_arguments_bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "echo-arguments-bin_packaged",
+    binary = ":echo-arguments-bin",
+    binary_name = "echo_arguments_bin",
+)
+
+fx_component_manifest(
+    name = "echo-arguments-bin-component_manifest",
+    testonly = True,
+    component_name = "echo-arguments-bin-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/echo-arguments-bin-component.cml",
+)
+
+fx_component(
+    name = "echo-arguments-bin-component",
+    testonly = True,
+    compiled_manifest = ":echo-arguments-bin-component_manifest",
+    deps = [":echo-arguments-bin_packaged"],
+)
+
+# The 'binaries' in the components below are really just text files with either
+# a "#!resolve" or "#!" directive.
+#
+
+write_file(
+    name = "resolve-once-file",
+    out = "test_bins/resolve_once",
+    content = [_SHEBANG + "#bin/return_arg_test_util"],
+)
+
+resource(
+    name = "resolve-once-bin",
+    src = ":resolve-once-file",
+    allow_binary_output_dir = True,
+    dest = "bin/resolve_once",
+)
+
+fx_component_manifest(
+    name = "resolve-once-component_manifest",
+    testonly = True,
+    component_name = "resolve-once-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/resolve-once-component.cml",
+)
+
+fx_component(
+    name = "resolve-once-component",
+    testonly = True,
+    compiled_manifest = ":resolve-once-component_manifest",
+    deps = [":resolve-once-bin"],
+)
+
+write_file(
+    name = "resolve-twice-file",
+    out = "test_bins/resolve_twice",
+    content = [_SHEBANG + "#bin/resolve_once"],
+)
+
+resource(
+    name = "resolve-twice-bin",
+    src = ":resolve-twice-file",
+    allow_binary_output_dir = True,
+    dest = "bin/resolve_twice",
+)
+
+fx_component_manifest(
+    name = "resolve-twice-component_manifest",
+    testonly = True,
+    component_name = "resolve-twice-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/resolve-twice-component.cml",
+)
+
+fx_component(
+    name = "resolve-twice-component",
+    testonly = True,
+    compiled_manifest = ":resolve-twice-component_manifest",
+    deps = [":resolve-twice-bin"],
+)
+
+write_file(
+    name = "resolve-infinite-loop-file",
+    out = "test_bins/resolve_infinite_loop",
+    content = [_SHEBANG + "#bin/resolve_infinite_loop"],
+)
+
+resource(
+    name = "resolve-infinite-loop-bin",
+    src = ":resolve-infinite-loop-file",
+    allow_binary_output_dir = True,
+    dest = "bin/resolve_infinite_loop",
+)
+
+fx_component_manifest(
+    name = "resolve-infinite-loop-component_manifest",
+    testonly = True,
+    component_name = "resolve-infinite-loop-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/resolve-infinite-loop-component.cml",
+)
+
+fx_component(
+    name = "resolve-infinite-loop-component",
+    testonly = True,
+    compiled_manifest = ":resolve-infinite-loop-component_manifest",
+    deps = [":resolve-infinite-loop-bin"],
+)
+
+resource(
+    name = "resolve-to-not-found-bin",
+    src = "test_bins/resolve_to_not_found",
+    allow_binary_output_dir = True,
+    dest = "bin/resolve_to_not_found",
+)
+
+fx_component_manifest(
+    name = "resolve-to-not-found-component_manifest",
+    testonly = True,
+    component_name = "resolve-to-not-found-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/resolve-to-not-found-component.cml",
+)
+
+fx_component(
+    name = "resolve-to-not-found-component",
+    testonly = True,
+    compiled_manifest = ":resolve-to-not-found-component_manifest",
+    deps = [":resolve-to-not-found-bin"],
+)
+
+resource(
+    name = "shebang-echo-arguments-bin",
+    src = "test_bins/shebang_echo_arguments",
+    allow_binary_output_dir = True,
+    dest = "bin/shebang_echo_arguments",
+)
+
+fx_component_manifest(
+    name = "shebang-echo-arguments-component_manifest",
+    testonly = True,
+    component_name = "shebang-echo-arguments-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/shebang-echo-arguments-component.cml",
+)
+
+fx_component(
+    name = "shebang-echo-arguments-component",
+    testonly = True,
+    compiled_manifest = ":shebang-echo-arguments-component_manifest",
+    deps = [":shebang-echo-arguments-bin"],
+)
+
+resource(
+    name = "use-script-as-interpreter-bin",
+    src = "test_bins/use_script_as_interpreter",
+    allow_binary_output_dir = True,
+    dest = "bin/use_script_as_interpreter",
+)
+
+fx_component_manifest(
+    name = "use-script-as-interpreter-component_manifest",
+    testonly = True,
+    component_name = "use-script-as-interpreter-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/use-script-as-interpreter-component.cml",
+)
+
+fx_component(
+    name = "use-script-as-interpreter-component",
+    testonly = True,
+    compiled_manifest = ":use-script-as-interpreter-component_manifest",
+    deps = [":use-script-as-interpreter-bin"],
+)
+
+resource(
+    name = "shebang-infinite-loop-bin",
+    src = "test_bins/shebang_infinite_loop",
+    allow_binary_output_dir = True,
+    dest = "bin/shebang_infinite_loop",
+)
+
+fx_component_manifest(
+    name = "shebang-infinite-loop-component_manifest",
+    testonly = True,
+    component_name = "shebang-infinite-loop-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/shebang-infinite-loop-component.cml",
+)
+
+fx_component(
+    name = "shebang-infinite-loop-component",
+    testonly = True,
+    compiled_manifest = ":shebang-infinite-loop-component_manifest",
+    deps = [":shebang-infinite-loop-bin"],
+)
+
+resource(
+    name = "attempt-use-shell-outside-package-script",
+    src = "test_bins/attempt_use_shell_outside_package.sh",
+    allow_binary_output_dir = True,
+    dest = "bin/attempt_use_shell_outside_package.sh",
+)
+
+fx_component_manifest(
+    name = "attempt-use-shell-outside-package-component_manifest",
+    testonly = True,
+    component_name = "attempt-use-shell-outside-package-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/attempt-use-shell-outside-package-component.cml",
+)
+
+fx_component(
+    name = "attempt-use-shell-outside-package-component",
+    testonly = True,
+    compiled_manifest = ":attempt-use-shell-outside-package-component_manifest",
+    deps = [":attempt-use-shell-outside-package-script"],
+)
+
+resource(
+    name = "too-long-shebang-bin",
+    src = "test_bins/too_long_shebang",
+    allow_binary_output_dir = True,
+    dest = "bin/too_long_shebang",
+)
+
+fx_component_manifest(
+    name = "too-long-shebang-component_manifest",
+    testonly = True,
+    component_name = "too-long-shebang-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/too-long-shebang-component.cml",
+)
+
+fx_component(
+    name = "too-long-shebang-component",
+    testonly = True,
+    compiled_manifest = ":too-long-shebang-component_manifest",
+    deps = [":too-long-shebang-bin"],
+)
+
+resource(
+    name = "use-resolve-from-shebang-bin",
+    src = "test_bins/use_resolve_from_shebang",
+    allow_binary_output_dir = True,
+    dest = "bin/use_resolve_from_shebang",
+)
+
+fx_component_manifest(
+    name = "use-resolve-from-shebang-component_manifest",
+    testonly = True,
+    component_name = "use-resolve-from-shebang-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/use-resolve-from-shebang-component.cml",
+)
+
+fx_component(
+    name = "use-resolve-from-shebang-component",
+    testonly = True,
+    compiled_manifest = ":use-resolve-from-shebang-component_manifest",
+    deps = [":use-resolve-from-shebang-bin"],
+)
+
+write_file(
+    name = "use-shebang-from-resolve-file",
+    out = "test_bins/use-shebang-from-resolve",
+    content = [_SHEBANG + "#bin/shebang_echo_arguments"],
+)
+
+resource(
+    name = "use-shebang-from-resolve-bin",
+    src = ":use-shebang-from-resolve-file",
+    allow_binary_output_dir = True,
+    dest = "bin/use_shebang_from_resolve",
+)
+
+fx_component_manifest(
+    name = "use-shebang-from-resolve-component_manifest",
+    testonly = True,
+    component_name = "use-shebang-from-resolve-component",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/use-shebang-from-resolve-component.cml",
+)
+
+fx_component(
+    name = "use-shebang-from-resolve-component",
+    testonly = True,
+    compiled_manifest = ":use-shebang-from-resolve-component_manifest",
+    deps = [":use-shebang-from-resolve-bin"],
+)
+
+fx_component_manifest(
+    name = "fdio-spawn-test_manifest",
+    testonly = True,
+    component_name = "fdio-spawn-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fdio-spawn-test.cml",
+)
+
+fx_component(
+    name = "fdio-spawn-test",
+    testonly = True,
+    compiled_manifest = ":fdio-spawn-test_manifest",
+    deps = [":fdio-spawn-tests-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "fdio-spawn-tests",
+    testonly = True,
+    components = [
+        # test components
+        ":fdio-spawn-resolve-test",
+        ":fdio-spawn-test",
+
+        # helper components
+        ":attempt-use-shell-outside-package-component",
+        ":echo-arguments-bin-component",
+        ":fake-launcher-util-component",
+        ":resolve-infinite-loop-component",
+        ":resolve-once-component",
+        ":resolve-to-not-found-component",
+        ":resolve-twice-component",
+        ":return-arg-test-util-component",
+        ":shebang-echo-arguments-component",
+        ":shebang-infinite-loop-component",
+        ":spawn-child-util-component",
+        ":too-long-shebang-component",
+        ":use-resolve-from-shebang-component",
+        ":use-script-as-interpreter-component",
+        ":use-shebang-from-resolve-component",
+    ],
+)
+
+fx_component_manifest(
+    name = "test-root_manifest",
+    testonly = True,
+    component_name = "test-root",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fdio-spawn-tests-root.cml",
+)
+
+fx_test_component(
+    name = "test-root",
+    compiled_manifest = ":test-root_manifest",
+    test_type = "ctf",
+)
+
+fx_package(
+    name = "fdio-spawn-tests-package",
+    testonly = True,
+    subpackages = [":fdio-spawn-tests"],
+    test_components = [
+        ":test-root",
+
+        # TODO(b/295025303): Delete when Resolve tests are fixed.
+        ":resolve-test-root",
+    ],
+)
+
+# Not in //sdk:target_tests: the `#!resolve` cases need fdio-spawn-tests
+# to be resolvable by its absolute URL, which only the CTF builders
+# provide. Those builders run the GN copy of this test.
+fx_test(
+    name = "fdio-spawn-tests-package_test",
+    package = ":fdio-spawn-tests-package",
+)
