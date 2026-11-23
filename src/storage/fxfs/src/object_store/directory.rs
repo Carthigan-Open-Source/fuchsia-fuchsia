@@ -1965,6 +1965,9 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
                         )
                         .await?;
                     if matches!(trim_result, TrimResult::Done(None)) {
+                        if dst.0.store().graveyard_entry(old_id).await?.is_some() {
+                            dst.0.store().remove_from_graveyard(transaction, old_id);
+                        }
                         ReplacedChild::Purged(old_id)
                     } else {
                         // Could not purge completely in this transaction; fall back to graveyard.

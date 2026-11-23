@@ -44,6 +44,7 @@ use crate::filesystem::{
 };
 use crate::log::*;
 use crate::lsm_tree::cache::ObjectCache;
+use crate::lsm_tree::merge::Merger;
 use crate::lsm_tree::types::{Existence, Item, ItemRef, LayerIterator};
 use crate::lsm_tree::{LSMTree, Query, open_layers};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties, ReadObjectHandle};
@@ -1105,6 +1106,25 @@ impl ObjectStore {
         self.store_info.lock().as_ref().unwrap().graveyard_directory_object_id
     }
 
+    /// Returns the active graveyard entry (`ObjectValue::Some` or `ObjectValue::Trim`) for
+    /// `object_id`, or `None` if this store has no graveyard or the object has no live entry.
+    pub(crate) async fn graveyard_entry(
+        &self,
+        object_id: u64,
+    ) -> Result<Option<ObjectValue>, Error> {
+        let Some(graveyard_id) = self
+            .store_info
+            .lock()
+            .as_ref()
+            .map(|info| info.graveyard_directory_object_id)
+            .filter(|&id| id != INVALID_OBJECT_ID)
+        else {
+            return Ok(None);
+        };
+        // `find_value` uses `OptimizedMerge` (Bloom-filtered) and strips `ObjectValue::None`.
+        self.tree.find_value(&ObjectKey::graveyard_entry(graveyard_id, object_id)).await
+    }
+
     fn set_graveyard_directory_object_id(&self, oid: u64) {
         assert_eq!(
             std::mem::replace(
@@ -1601,8 +1621,7 @@ impl ObjectStore {
         object_id: u64,
         truncate_guard: &TruncateGuard<'_>,
     ) -> Result<(), Error> {
-        // `trim` is only used for objects in child stores (not the root or root parent store).
-        assert!(self.parent_store.as_ref().unwrap().parent_store.is_some());
+        assert_ne!(self.graveyard_directory_object_id(), INVALID_OBJECT_ID);
 
         self.trim_or_tombstone(
             object_id,
@@ -1633,6 +1652,14 @@ impl ObjectStore {
                 )
                 .await?;
 
+            // A runtime `Message::Trim` may arrive after the object has already been tombstoned.
+            // Because `ObjectKeyData::Object` sorts before `ObjectKeyData::Attribute`, querying
+            // `Attribute` keys directly would skip past the object's mutable-layer tombstone and
+            // read stale persistent-layer extents. Bail out while holding `LockKey::object`.
+            if !for_tombstone && !self.tree.exists(&ObjectKey::object(object_id)).await? {
+                return Ok(());
+            }
+
             match self
                 .trim_some(
                     &mut transaction,
@@ -1648,18 +1675,15 @@ impl ObjectStore {
             {
                 TrimResult::Incomplete => next_attribute = Some(attribute_id),
                 TrimResult::Done(None) => {
-                    if for_tombstone
-                        || matches!(
-                            self.tree
-                                .find_value(&ObjectKey::graveyard_entry(
-                                    self.graveyard_directory_object_id(),
-                                    object_id,
-                                ))
-                                .await?,
-                            Some(ObjectValue::Trim)
-                        )
-                    {
+                    if for_tombstone {
                         self.remove_from_graveyard(&mut transaction, object_id);
+                    } else {
+                        self.remove_trim_from_graveyard_if_done(
+                            &mut transaction,
+                            object_id,
+                            attribute_id,
+                        )
+                        .await?;
                     }
                     // The last attribute was not the default attribute, it may have been added to
                     // the graveyard alongside the object.
@@ -1751,6 +1775,114 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Returns `(found_id, size)` for the first `ObjectKeyData::Attribute` key of `object_id` with
+    /// id `>= min_attr_id`, where `size` is `Some` for a live `Attribute`/`VerifiedAttribute` and
+    /// `None` otherwise (e.g. a tombstoned attribute). Returns `None` once past `Attribute` keys.
+    async fn next_attribute_size(
+        merger: &mut Merger<'_, ObjectKey, ObjectValue>,
+        object_id: u64,
+        min_attr_id: AttributeId,
+    ) -> Result<Option<(AttributeId, Option<u64>)>, Error> {
+        let iter = merger
+            .query(Query::FullRange(&ObjectKey::attribute(
+                object_id,
+                min_attr_id,
+                AttributeKey::Attribute,
+            )))
+            .await?;
+        let Some(ItemRef {
+            key:
+                ObjectKey {
+                    object_id: key_object_id,
+                    data: ObjectKeyData::Attribute(found_attr_id, found_attr_key),
+                },
+            value,
+            ..
+        }) = iter.get()
+        else {
+            return Ok(None);
+        };
+        if *key_object_id != object_id {
+            return Ok(None);
+        }
+        let size = match (found_attr_key, value) {
+            (
+                AttributeKey::Attribute,
+                ObjectValue::Attribute { size, .. } | ObjectValue::VerifiedAttribute { size, .. },
+            ) => Some(*size),
+            _ => None,
+        };
+        Ok(Some((*found_attr_id, size)))
+    }
+
+    /// Removes an `ObjectValue::Trim` graveyard entry for `object_id` if no attribute other than
+    /// `trimmed_attribute_id` still has extents past its size.
+    ///
+    /// The caller must hold `LockKey::object(self.store_object_id(), object_id)` in `transaction`
+    /// and have already finished trimming `trimmed_attribute_id` (or added mutations to
+    /// `transaction` that do so).
+    pub(crate) async fn remove_trim_from_graveyard_if_done(
+        &self,
+        transaction: &mut Transaction<'_>,
+        object_id: u64,
+        trimmed_attribute_id: AttributeId,
+    ) -> Result<(), Error> {
+        if !matches!(self.graveyard_entry(object_id).await?, Some(ObjectValue::Trim)) {
+            return Ok(());
+        }
+
+        let layer_set = self.tree.layer_set();
+        let mut merger = layer_set.merger();
+        let mut next_attribute = Some(AttributeId::SORTED_START);
+        while let Some(attr_id) = next_attribute.take() {
+            if attr_id == trimmed_attribute_id {
+                next_attribute = attr_id.checked_next();
+                continue;
+            }
+            let Some((found_attr_id, size)) =
+                Self::next_attribute_size(&mut merger, object_id, attr_id).await?
+            else {
+                break;
+            };
+            next_attribute = found_attr_id.checked_next();
+            if found_attr_id == trimmed_attribute_id {
+                continue;
+            }
+            let Some(size) = size else {
+                continue;
+            };
+            let aligned_size = self.block_size.align_up(size).ok_or(FxfsError::Inconsistent)?;
+            let mut extent_iter = merger
+                .query(Query::FullRange(&ObjectKey::from_extent(
+                    object_id,
+                    found_attr_id,
+                    Extent::search_key_from_offset(aligned_size),
+                )))
+                .await?;
+            while let Some(ItemRef {
+                key:
+                    ObjectKey {
+                        object_id: ext_object_id,
+                        data: ObjectKeyData::Attribute(ext_attr_id, AttributeKey::Extent(_)),
+                    },
+                value: ext_value,
+                ..
+            }) = extent_iter.get()
+            {
+                if *ext_object_id != object_id || *ext_attr_id != found_attr_id {
+                    break;
+                }
+                if matches!(ext_value, ObjectValue::Extent(ExtentValue::Some { .. })) {
+                    return Ok(());
+                }
+                extent_iter.advance().await?;
+            }
+        }
+
+        self.remove_from_graveyard(transaction, object_id);
+        Ok(())
+    }
+
     /// Returns true if `(object_id, attribute_id)` has any overwrite extent in `iter` with
     /// `extent.start < upper_bound` (if `Some`).
     async fn iter_has_overwrite_extent(
@@ -1811,44 +1943,15 @@ impl ObjectStore {
             }
             TrimMode::Tombstone(..) => 0,
             TrimMode::UseSize => {
-                let iter = merger
-                    .query(Query::FullRange(&ObjectKey::attribute(
-                        object_id,
-                        attribute_id,
-                        AttributeKey::Attribute,
-                    )))
-                    .await?;
-                if let Some(item_ref) = iter.get() {
-                    if item_ref.key.object_id != object_id {
-                        return Ok(TrimResult::Done(None));
+                match Self::next_attribute_size(&mut merger, object_id, attribute_id).await? {
+                    None => return Ok(TrimResult::Done(None)),
+                    Some((found_id, Some(size))) if found_id == attribute_id => {
+                        self.block_size.align_up(size).ok_or(FxfsError::Inconsistent)?
                     }
-
-                    if let ItemRef {
-                        key:
-                            ObjectKey {
-                                data:
-                                    ObjectKeyData::Attribute(size_attribute_id, AttributeKey::Attribute),
-                                ..
-                            },
-                        value: ObjectValue::Attribute { size, .. },
-                        ..
-                    } = item_ref
-                    {
-                        // If we found a different attribute_id, return so we can get the
-                        // right lock.
-                        if *size_attribute_id != attribute_id {
-                            return Ok(TrimResult::Done(Some(*size_attribute_id)));
-                        }
-                        self.block_size.align_up(*size).ok_or(FxfsError::Inconsistent)?
-                    } else {
-                        // At time of writing, we should always see a size record or None here, but
-                        // asserting here would be brittle so just skip to the the next attribute
-                        // instead.
-                        return Ok(TrimResult::Done(Some(attribute_id.next())));
-                    }
-                } else {
-                    // End of the tree.
-                    return Ok(TrimResult::Done(None));
+                    // Found a different attribute; return so the caller can acquire its lock.
+                    Some((found_id, Some(_))) => return Ok(TrimResult::Done(Some(found_id))),
+                    // Tombstoned or non-size attribute record; skip to the next attribute.
+                    Some((found_id, None)) => return Ok(TrimResult::Done(found_id.checked_next())),
                 }
             }
         };
@@ -1910,6 +2013,8 @@ impl ObjectStore {
                         break;
                     }
                 }
+            } else {
+                break;
             }
             iter.advance().await?;
         }

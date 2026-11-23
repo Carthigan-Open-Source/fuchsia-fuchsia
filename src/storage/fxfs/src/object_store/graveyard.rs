@@ -153,7 +153,7 @@ impl Graveyard {
                         return;
                     };
                     if let Err(e) = Self::trim(&fs, store_id, object_id).await {
-                        error!(error:? = e, store_id, oid = object_id; "Tombstone error");
+                        error!(error:? = e, store_id, oid = object_id; "Trim error");
                     }
                 }
                 Message::Flush(sender) => {
@@ -232,7 +232,8 @@ impl Graveyard {
         ));
     }
 
-    fn queue_trim(&self, store_id: u64, object_id: u64) {
+    /// Queues an object in the graveyard for asynchronous trimming (see [`ObjectStore::trim`]).
+    pub fn queue_trim(&self, store_id: u64, object_id: u64) {
         let _ = self.channel.unbounded_send(Message::Trim(store_id, object_id));
     }
 
@@ -249,6 +250,9 @@ impl Graveyard {
             .store(store_id)
             .with_context(|| format!("Failed to get store {}", store_id))?;
         let truncate_guard = fs.truncate_guard(store_id, object_id).await;
+        if store.graveyard_entry(object_id).await?.is_none() {
+            return Ok(());
+        }
         store.trim(object_id, &truncate_guard).await.context("Failed to trim object")
     }
 

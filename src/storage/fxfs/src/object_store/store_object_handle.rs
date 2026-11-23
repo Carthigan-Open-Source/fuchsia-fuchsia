@@ -8,7 +8,7 @@ use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
-use crate::object_handle::ObjectHandle;
+use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle};
 use crate::object_store::allocator::Preallocation;
 use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
 use crate::object_store::extent_record::{
@@ -817,15 +817,13 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             // Add the object to the graveyard in case the following transactions don't get
             // replayed.
             let graveyard_id = store.graveyard_directory_object_id();
-            // Check if the object is already in the graveyard.
-            let in_graveyard = store
+            assert_ne!(graveyard_id, INVALID_OBJECT_ID);
+            if store
                 .tree
-                .find_map(&ObjectKey::graveyard_entry(graveyard_id, self.object_id()), |item| {
-                    matches!(item.value, ObjectValue::Some | ObjectValue::Trim)
-                })
+                .find_value(&ObjectKey::graveyard_entry(graveyard_id, self.object_id()))
                 .await?
-                .unwrap_or(false);
-            if !in_graveyard {
+                .is_none()
+            {
                 transaction.add(
                     store.store_object_id,
                     Mutation::replace_or_insert_object(
@@ -834,6 +832,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                     ),
                 );
             }
+        } else {
+            store
+                .remove_trim_from_graveyard_if_done(transaction, self.object_id(), attribute_id)
+                .await?;
         }
         Ok(NeedsTrim(needs_trim))
     }
@@ -1955,6 +1957,21 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         }
 
         Ok(())
+    }
+
+    /// Returns a closure suitable for [`CommittedTransaction::on_abort`] that queues a graveyard
+    /// `Trim` request for this object if the transaction is dropped before its final commit.
+    pub(crate) fn queue_trim_on_abort(&self) -> impl FnOnce() + Send + Sync + 'static + use<S> {
+        let owner = self.owner.clone();
+        let object_id = self.object_id();
+        move || {
+            let store = owner.store();
+            store
+                .filesystem()
+                .ensure_local()
+                .graveyard()
+                .queue_trim(store.store_object_id(), object_id);
+        }
     }
 
     /// Writes an attribute that should not already exist and therefore does not require trimming.

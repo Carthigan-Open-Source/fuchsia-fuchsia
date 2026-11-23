@@ -1433,6 +1433,14 @@ impl AttributeId {
         Self(self.0 + 1)
     }
 
+    /// Returns the current id + 1, or `None` if `self` is `u64::MAX`.
+    pub const fn checked_next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(next) => Some(Self(next)),
+            None => None,
+        }
+    }
+
     /// Returns true if the attribute ID is within the range of extended attributes.
     pub const fn is_xattr(self) -> bool {
         self.0 >= Self::XATTR_RANGE_START.0 && self.0 < Self::XATTR_RANGE_END.0
