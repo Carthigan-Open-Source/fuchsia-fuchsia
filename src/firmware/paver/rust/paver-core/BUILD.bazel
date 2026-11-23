@@ -40,6 +40,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:async-trait",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/firmware/paver/rust:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust_next",

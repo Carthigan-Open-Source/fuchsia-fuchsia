@@ -21,6 +21,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/firmware/lib/zbi-rs:tests",
+        "//src/firmware/paver/rust/boards/iris:tests",
         "//src/firmware/paver/rust/paver-core:tests",
     ],
 )
