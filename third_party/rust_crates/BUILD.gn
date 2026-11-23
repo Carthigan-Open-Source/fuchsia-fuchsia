@@ -2543,19 +2543,19 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("toml") {
-  public_deps = [ ":toml-v1_2_0+spec-1_1_0" ]
+  public_deps = [ ":toml-v1_2_1+spec-1_1_0" ]
 }
 
-group("toml-1.2.0+spec-1.1.0") {
-  public_deps = [ ":toml-v1_2_0+spec-1_1_0" ]
+group("toml-1.2.1+spec-1.1.0") {
+  public_deps = [ ":toml-v1_2_1+spec-1_1_0" ]
 }
 
 group("toml_edit") {
-  public_deps = [ ":toml_edit-v0_25_18+spec-1_1_0" ]
+  public_deps = [ ":toml_edit-v0_25_19+spec-1_1_0" ]
 }
 
-group("toml_edit-0.25.18+spec-1.1.0") {
-  public_deps = [ ":toml_edit-v0_25_18+spec-1_1_0" ]
+group("toml_edit-0.25.19+spec-1.1.0") {
+  public_deps = [ ":toml_edit-v0_25_19+spec-1_1_0" ]
 }
 
 group("tower-service") {
@@ -20887,19 +20887,19 @@ rustc_macro("serde_repr-v0_1_21") {
   applicable_licenses = [ ":serde_repr-v0_1_21.license" ]
 }
 
-license("serde_spanned-v1_1_2.license") {
+license("serde_spanned-v1_1_3.license") {
   public_package_name = "serde_spanned"
   license_files = [
-    "//third_party/rust_crates/vendor/serde_spanned-1.1.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/serde_spanned-1.1.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/serde_spanned-1.1.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/serde_spanned-1.1.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("serde_spanned-v1_1_2") {
+rustc_library("serde_spanned-v1_1_3") {
   crate_name = "serde_spanned"
   source_root =
-      "//third_party/rust_crates/vendor/serde_spanned-1.1.2/src/lib.rs"
-  output_name = "serde_spanned-a062159e336919ab"
+      "//third_party/rust_crates/vendor/serde_spanned-1.1.3/src/lib.rs"
+  output_name = "serde_spanned-9f185cc25040b36"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -20912,8 +20912,8 @@ rustc_library("serde_spanned-v1_1_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a062159e336919ab",
-    "-Cextra-filename=-a062159e336919ab",
+    "-Cmetadata=9f185cc25040b36",
+    "-Cextra-filename=-9f185cc25040b36",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"serde\"",
     "--cfg=feature=\"std\"",
@@ -20921,7 +20921,7 @@ rustc_library("serde_spanned-v1_1_2") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":serde_spanned-v1_1_2.license" ]
+  applicable_licenses = [ ":serde_spanned-v1_1_3.license" ]
 }
 
 license("serde_yaml-v0_9_34+deprecated.license") {
@@ -23483,19 +23483,19 @@ rustc_library("tokio-stream-v0_1_19") {
   applicable_licenses = [ ":tokio-stream-v0_1_19.license" ]
 }
 
-license("toml-v1_2_0+spec-1_1_0.license") {
+license("toml-v1_2_1+spec-1_1_0.license") {
   public_package_name = "toml"
   license_files = [
-    "//third_party/rust_crates/vendor/toml-1.2.0-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml-1.2.0-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml-v1_2_0+spec-1_1_0") {
+rustc_library("toml-v1_2_1+spec-1_1_0") {
   crate_name = "toml"
   source_root =
-      "//third_party/rust_crates/vendor/toml-1.2.0-spec-1.1.0/src/lib.rs"
-  output_name = "toml-c27633ce97eba1de"
+      "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0/src/lib.rs"
+  output_name = "toml-984d06dc4141d6a2"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23504,8 +23504,8 @@ rustc_library("toml-v1_2_0+spec-1_1_0") {
   deps = []
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":serde_core-v1_0_229" ]
-  deps += [ ":serde_spanned-v1_1_2" ]
-  deps += [ ":toml_datetime-v1_1_2+spec-1_1_0" ]
+  deps += [ ":serde_spanned-v1_1_3" ]
+  deps += [ ":toml_datetime-v1_1_3+spec-1_1_0" ]
   deps += [ ":toml_parser-v1_1_5+spec-1_1_0" ]
   deps += [ ":toml_writer-v1_2_0+spec-1_1_0" ]
   deps += [ ":winnow-v1_0_5" ]
@@ -23514,8 +23514,8 @@ rustc_library("toml-v1_2_0+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c27633ce97eba1de",
-    "-Cextra-filename=-c27633ce97eba1de",
+    "-Cmetadata=984d06dc4141d6a2",
+    "-Cextra-filename=-984d06dc4141d6a2",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"display\"",
     "--cfg=feature=\"parse\"",
@@ -23525,21 +23525,21 @@ rustc_library("toml-v1_2_0+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml-v1_2_0+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml-v1_2_1+spec-1_1_0.license" ]
 }
 
-license("toml_datetime-v1_1_2+spec-1_1_0.license") {
+license("toml_datetime-v1_1_3+spec-1_1_0.license") {
   public_package_name = "toml_datetime"
   license_files = [
-    "//third_party/rust_crates/vendor/toml_datetime-1.1.2-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml_datetime-1.1.2-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml_datetime-1.1.3-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml_datetime-1.1.3-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml_datetime-v1_1_2+spec-1_1_0") {
+rustc_library("toml_datetime-v1_1_3+spec-1_1_0") {
   crate_name = "toml_datetime"
-  source_root = "//third_party/rust_crates/vendor/toml_datetime-1.1.2-spec-1.1.0/src/lib.rs"
-  output_name = "toml_datetime-afa0318e23941242"
+  source_root = "//third_party/rust_crates/vendor/toml_datetime-1.1.3-spec-1.1.0/src/lib.rs"
+  output_name = "toml_datetime-e0db3f15555a09fa"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23552,8 +23552,8 @@ rustc_library("toml_datetime-v1_1_2+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=afa0318e23941242",
-    "-Cextra-filename=-afa0318e23941242",
+    "-Cmetadata=e0db3f15555a09fa",
+    "-Cextra-filename=-e0db3f15555a09fa",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"serde\"",
@@ -23562,22 +23562,22 @@ rustc_library("toml_datetime-v1_1_2+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml_datetime-v1_1_2+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml_datetime-v1_1_3+spec-1_1_0.license" ]
 }
 
-license("toml_edit-v0_25_18+spec-1_1_0.license") {
+license("toml_edit-v0_25_19+spec-1_1_0.license") {
   public_package_name = "toml_edit"
   license_files = [
-    "//third_party/rust_crates/vendor/toml_edit-0.25.18-spec-1.1.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/toml_edit-0.25.18-spec-1.1.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("toml_edit-v0_25_18+spec-1_1_0") {
+rustc_library("toml_edit-v0_25_19+spec-1_1_0") {
   crate_name = "toml_edit"
   source_root =
-      "//third_party/rust_crates/vendor/toml_edit-0.25.18-spec-1.1.0/src/lib.rs"
-  output_name = "toml_edit-bec1bbe4820023db"
+      "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0/src/lib.rs"
+  output_name = "toml_edit-ee6a49571d258543"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -23585,7 +23585,7 @@ rustc_library("toml_edit-v0_25_18+spec-1_1_0") {
 
   deps = []
   deps += [ ":indexmap-v2_14_2" ]
-  deps += [ ":toml_datetime-v1_1_2+spec-1_1_0" ]
+  deps += [ ":toml_datetime-v1_1_3+spec-1_1_0" ]
   deps += [ ":toml_parser-v1_1_5+spec-1_1_0" ]
   deps += [ ":toml_writer-v1_2_0+spec-1_1_0" ]
   deps += [ ":winnow-v1_0_5" ]
@@ -23594,8 +23594,8 @@ rustc_library("toml_edit-v0_25_18+spec-1_1_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=bec1bbe4820023db",
-    "-Cextra-filename=-bec1bbe4820023db",
+    "-Cmetadata=ee6a49571d258543",
+    "-Cextra-filename=-ee6a49571d258543",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"display\"",
     "--cfg=feature=\"parse\"",
@@ -23603,7 +23603,7 @@ rustc_library("toml_edit-v0_25_18+spec-1_1_0") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":toml_edit-v0_25_18+spec-1_1_0.license" ]
+  applicable_licenses = [ ":toml_edit-v0_25_19+spec-1_1_0.license" ]
 }
 
 license("toml_parser-v1_1_5+spec-1_1_0.license") {

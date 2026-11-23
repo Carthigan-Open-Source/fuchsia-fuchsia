@@ -258,8 +258,8 @@ test-case = "3.4.1"
 textwrap = { version = "0.16.4", default-features = false }
 thiserror = "2.0.21"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-toml = "1.2.0"
-toml_edit = "0.25.18"
+toml = "1.2.1"
+toml_edit = "0.25.19"
 tower-service = "0.3"
 tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes", "log"] }
 tracing-mutex = { version = "0.3.3", features = ["experimental", "lockapi", "parkinglot"] }

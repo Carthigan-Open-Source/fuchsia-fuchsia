@@ -3272,26 +3272,26 @@ alias(
 )
 
 alias(
-    name = "toml-1.2.0+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.0-spec-1.1.0:toml",
+    name = "toml-1.2.1+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
     name = "toml",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.0-spec-1.1.0:toml",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
-    name = "toml_edit-0.25.18+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.18-spec-1.1.0:toml_edit",
+    name = "toml_edit-0.25.19+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
 alias(
     name = "toml_edit",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.18-spec-1.1.0:toml_edit",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
