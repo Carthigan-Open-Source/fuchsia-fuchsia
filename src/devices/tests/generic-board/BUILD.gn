@@ -7,8 +7,14 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/drivers/dml.gni")
 
+fuchsia_driver_dml("generic-board-dml") {
+  dml = "meta/generic-board.dml"
+  driver_name = "generic-board"
+  golden_bind = "generic-board.bind"
+}
+
 driver_bind_rules("generic-board-bind") {
-  rules = "generic-board.bind"
+  dml_label = ":generic-board-dml"
   bind_output = "generic-board.bindbc"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
@@ -39,7 +45,7 @@ fuchsia_rust_driver("generic-board-driver") {
 
 fuchsia_driver_component("generic-board-component") {
   component_name = "generic-board"
-  manifest = "meta/generic-board.cml"
+  dml_label = ":generic-board-dml"
   deps = [ ":generic-board-driver" ]
 }
 

@@ -101,8 +101,14 @@ fuchsia_driver_component("parent-driver") {
   deps = [ ":parent-driver-driver" ]
 }
 
+fuchsia_driver_dml("child-driver-dml") {
+  dml = "meta/child-driver.dml"
+  driver_name = "child-driver"
+  component_name = "bindlib-codegen-child"
+}
+
 driver_bind_rules("child-driver-bind") {
-  rules = "meta/child-driver.bind"
+  dml_label = ":child-driver-dml"
   deps = [
     ":bindlib.codegen.testlib",
     ":bindlibparent.codegen.testlib",
@@ -128,7 +134,7 @@ fuchsia_cc_driver("child-driver-driver") {
 fuchsia_driver_component("child-driver") {
   component_name = "bindlib-codegen-child"
   deps = [ ":child-driver-driver" ]
-  manifest = "meta/child-driver.cml"
+  dml_label = ":child-driver-dml"
 }
 
 rustc_test("bindlib-codegen-rust-test") {

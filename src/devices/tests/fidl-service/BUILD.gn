@@ -46,9 +46,16 @@ fuchsia_unittest_package("fidl-service-test") {
   }
 }
 
+fuchsia_driver_dml("parent-dml") {
+  testonly = true
+  dml = "meta/parent.dml"
+  driver_name = "parent"
+  golden_bind = "meta/parent-driver.bind"
+}
+
 driver_bind_rules("parent-driver-bind") {
   testonly = true
-  rules = "meta/parent-driver.bind"
+  dml_label = ":parent-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -74,13 +81,20 @@ fuchsia_cc_driver("parent-driver") {
 fuchsia_driver_component("parent") {
   testonly = true
   component_name = "parent"
-  manifest = "meta/parent.cml"
+  dml_label = ":parent-dml"
   deps = [ ":parent-driver" ]
+}
+
+fuchsia_driver_dml("child-dml") {
+  testonly = true
+  dml = "meta/child.dml"
+  driver_name = "child"
+  golden_bind = "meta/child-driver.bind"
 }
 
 driver_bind_rules("child-driver-bind") {
   testonly = true
-  rules = "meta/child-driver.bind"
+  dml_label = ":child-dml"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -102,7 +116,7 @@ fuchsia_cc_driver("child-driver") {
 fuchsia_driver_component("child") {
   testonly = true
   component_name = "child"
-  manifest = "meta/child.cml"
+  dml_label = ":child-dml"
   deps = [ ":child-driver" ]
 }
 

@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "generic-board",
+    program: {
+        binary: "driver/generic-board.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            vid: 9,
+            pid: 9,
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.platform.bus.Service" },
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+        {
+            config: "fuchsia.driver.devicetree.EnabledNodes",
+            key: "enabled_nodes",
+            type: "vector",
+            max_count: 50,
+            element: {
+                type: "string",
+                max_size: 100,
+            },
+            availability: "optional",
+            default: [],
+        },
+    ],
+}

@@ -1,0 +1,13 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "hang_on_stop",
+    program: {
+        binary: "driver/hang_on_stop.so",
+        bind: {
+            rules: { "fuchsia.test.TEST_CHILD": "hang_parent" },
+        },
+    },
+    include_inspect: false,
+}

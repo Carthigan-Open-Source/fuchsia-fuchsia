@@ -8,9 +8,16 @@ import("//build/drivers.gni")
 import("//build/fidl/fidl.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("isolateddevmgr-test-driver-dml") {
+  testonly = true
+  dml = "meta/isolateddevmgr-test-driver.dml"
+  driver_name = "isolateddevmgr-test-driver"
+  golden_bind = "meta/metadata-test.bind"
+}
+
 driver_bind_rules("metadata-test-bind") {
   testonly = true
-  rules = "meta/metadata-test.bind"
+  dml_label = ":isolateddevmgr-test-driver-dml"
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
 
@@ -40,7 +47,7 @@ fuchsia_driver_component("isolateddevmgr-test-driver") {
   testonly = true
   component_name = "isolateddevmgr-test-driver"
   deps = [ ":isolateddevmgr-test-driver-driver" ]
-  manifest = "meta/isolateddevmgr-test-driver.cml"
+  dml_label = ":isolateddevmgr-test-driver-dml"
 }
 
 test("isolateddevmgr") {

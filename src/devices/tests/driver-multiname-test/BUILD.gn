@@ -52,9 +52,16 @@ fidl("driver.multiname.test") {
   excluded_checks = [ "wrong-prefix-for-platform-source-library" ]
 }
 
+fuchsia_driver_dml("parent_device-dml") {
+  testonly = true
+  dml = "meta/parent_device.dml"
+  driver_name = "parent_device"
+  golden_cml = "meta/parent_device_component.cml"
+}
+
 driver_bind_rules("parent_device_bind") {
   testonly = true
-  rules = "meta/parent_device.bind"
+  dml_label = ":parent_device-dml"
   bind_output = "parent_device.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -82,5 +89,5 @@ fuchsia_driver_component("parent_device_component") {
   testonly = true
   component_name = "parent_device"
   deps = [ ":parent_device" ]
-  manifest = "meta/parent_device_component.cml"
+  dml_label = ":parent_device-dml"
 }

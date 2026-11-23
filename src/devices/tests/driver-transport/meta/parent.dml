@@ -1,0 +1,22 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "parent-driver-bind",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        colocate: "true",
+        compat: "driver/parent-drv.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+    },
+    capabilities: [
+        { service: "fuchsia.driver.transport.test.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.driver.transport.test.Service",
+            from: "self",
+        },
+    ],
+}

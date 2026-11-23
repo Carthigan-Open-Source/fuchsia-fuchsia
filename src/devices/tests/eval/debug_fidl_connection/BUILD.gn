@@ -12,8 +12,13 @@ group("tests") {
   deps = [ ":debug_fidl_connection_test" ]
 }
 
+fuchsia_driver_dml("debug_fidl-dml") {
+  dml = "meta/debug_fidl.dml"
+  driver_name = "debug_fidl"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/debug_fidl.bind"
+  dml_label = ":debug_fidl-dml"
   bind_output = "debug_fidl.bindbc"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
@@ -37,7 +42,7 @@ fuchsia_rust_driver("driver") {
 fuchsia_driver_component("component") {
   testonly = true
   component_name = "debug_fidl"
-  manifest = "meta/debug_fidl.cml"
+  dml_label = ":debug_fidl-dml"
   deps = [
     ":bind",
     ":driver",

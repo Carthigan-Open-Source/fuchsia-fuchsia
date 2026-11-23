@@ -41,8 +41,14 @@ fuchsia_unittest_package("driver-transport-test") {
   ]
 }
 
+fuchsia_driver_dml("parent-dml") {
+  dml = "meta/parent.dml"
+  driver_name = "parent"
+  golden_bind = "meta/parent-driver.bind"
+}
+
 driver_bind_rules("parent-driver-bind") {
-  rules = "meta/parent-driver.bind"
+  dml_label = ":parent-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -66,11 +72,17 @@ fuchsia_cc_driver("parent-drv") {
 fuchsia_driver_component("parent") {
   component_name = "parent"
   deps = [ ":parent-drv" ]
-  manifest = "meta/parent.cml"
+  dml_label = ":parent-dml"
+}
+
+fuchsia_driver_dml("child-dml") {
+  dml = "meta/child.dml"
+  driver_name = "child"
+  golden_bind = "meta/child-driver.bind"
 }
 
 driver_bind_rules("child-driver-bind") {
-  rules = "meta/child-driver.bind"
+  dml_label = ":child-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -92,7 +104,7 @@ fuchsia_cc_driver("child-drv") {
 fuchsia_driver_component("child") {
   component_name = "child"
   deps = [ ":child-drv" ]
-  manifest = "meta/child.cml"
+  dml_label = ":child-dml"
 }
 
 group("tests") {

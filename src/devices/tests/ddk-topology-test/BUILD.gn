@@ -14,9 +14,15 @@ group("tests") {
   deps = [ ":ddk-topology-test-package" ]
 }
 
+fuchsia_driver_dml("ddk-topology-test-driver-dml") {
+  dml = "meta/ddk-topology-test-driver.dml"
+  driver_name = "ddk-topology-test-driver"
+  golden_bind = "meta/test-driver.bind"
+}
+
 driver_bind_rules("ddk-topology-test-bind") {
   bind_output = "test-driver-bind.bindbc"
-  rules = "meta/test-driver.bind"
+  dml_label = ":ddk-topology-test-driver-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -40,7 +46,7 @@ fuchsia_cc_driver("ddk-topology-test") {
 
 fuchsia_driver_component("ddk-topology-test-driver") {
   deps = [ ":ddk-topology-test" ]
-  manifest = "meta/ddk-topology-test-driver.cml"
+  dml_label = ":ddk-topology-test-driver-dml"
 }
 
 rustc_test("ddk_topology_test") {

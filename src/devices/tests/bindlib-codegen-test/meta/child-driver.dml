@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "child-driver-bind",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        colocate: "true",
+        compat: "driver/bindlib-codegen-child.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "3",
+            pci: { vid: "bindlib.codegen.testlib.BIND_PCI_VID.PIE" },
+            rules: {
+                "bindlib.codegen.testlib.kinglet": "firecrest",
+                "bindlib.codegen.testlib.bobolink": 10,
+                "bindlib.codegen.testlib.Moon": "bindlib.codegen.testlib.Moon.Half",
+                "bindlib.codegen.testlib.flag": "bindlib.codegen.testlib.flag.ENABLE",
+                "bindlibparent.codegen.testlib.Pizza": "bindlibparent.codegen.testlib.Pizza.Pepperoni",
+                "bindlibparent.codegen.testlib.Grit": "bindlib.codegen.testlib.Grit.FINE",
+            },
+        },
+    },
+}

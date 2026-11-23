@@ -17,8 +17,15 @@ group("drivers") {
   deps = [ ":component" ]
 }
 
+fuchsia_driver_dml("autobind-dml") {
+  dml = "meta/autobind.dml"
+  driver_name = "autobind"
+  component_name = "test-autobind"
+  golden_cml = "meta/component.cml"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/autobind.bind"
+  dml_label = ":autobind-dml"
   bind_output = "autobind.bindbc"
   deps = [
     "//src/devices/bind/fuchsia.pci",
@@ -44,7 +51,7 @@ fuchsia_cc_driver("driver") {
 fuchsia_driver_component("component") {
   component_name = "test-autobind"
   deps = [ ":driver" ]
-  manifest = "meta/component.cml"
+  dml_label = ":autobind-dml"
 }
 
 test("autobind-test") {

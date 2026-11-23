@@ -6,8 +6,13 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("probe_gpio_driver-dml") {
+  dml = "meta/probe_gpio_driver.dml"
+  driver_name = "probe_gpio_driver"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/probe_gpio_driver.bind"
+  dml_label = ":probe_gpio_driver-dml"
   bind_output = "probe_gpio_driver.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -30,7 +35,7 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   component_name = "probe_gpio_driver"
-  manifest = "meta/probe_gpio_driver.cml"
+  dml_label = ":probe_gpio_driver-dml"
   deps = [
     ":bind",
     ":driver",

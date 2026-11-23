@@ -8,8 +8,20 @@ import("//build/drivers.gni")
 import("//build/fidl/fidl.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("ddk-fallback-test-dml") {
+  dml = "meta/ddk-fallback-test.dml"
+  driver_name = "ddk-fallback-test"
+  golden_bind = "meta/test-driver.bind"
+}
+
+fuchsia_driver_dml("ddk-not-fallback-test-dml") {
+  dml = "meta/ddk-not-fallback-test.dml"
+  driver_name = "ddk-not-fallback-test"
+  disable_autobind = true
+}
+
 driver_bind_rules("ddk-fallback-test-bind") {
-  rules = "meta/test-driver.bind"
+  dml_label = ":ddk-fallback-test-dml"
 
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
@@ -36,7 +48,7 @@ fuchsia_cc_driver("ddk-fallback-test-driver") {
 fuchsia_driver_component("ddk-fallback-test") {
   component_name = "ddk-fallback-test"
   deps = [ ":ddk-fallback-test-driver" ]
-  manifest = "meta/ddk-fallback-test.cml"
+  dml_label = ":ddk-fallback-test-dml"
 }
 
 fuchsia_cc_driver("ddk-not-fallback-test-driver") {
@@ -61,7 +73,7 @@ fuchsia_cc_driver("ddk-not-fallback-test-driver") {
 fuchsia_driver_component("ddk-not-fallback-test") {
   component_name = "ddk-not-fallback-test"
   deps = [ ":ddk-not-fallback-test-driver" ]
-  manifest = "meta/ddk-not-fallback-test.cml"
+  dml_label = ":ddk-not-fallback-test-dml"
 }
 
 test("ddk-fallback") {

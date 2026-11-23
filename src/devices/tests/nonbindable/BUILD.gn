@@ -17,8 +17,15 @@ group("drivers") {
   deps = [ ":component" ]
 }
 
+fuchsia_driver_dml("nonbindable-dml") {
+  dml = "meta/nonbindable.dml"
+  driver_name = "nonbindable"
+  component_name = "test-nonbindable"
+  golden_cml = "meta/component.cml"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/nonbindable.bind"
+  dml_label = ":nonbindable-dml"
   bind_output = "nonbindable.bindbc"
   deps = [
     "//src/devices/bind/fuchsia.pci",
@@ -42,7 +49,7 @@ fuchsia_cc_driver("driver") {
 fuchsia_driver_component("component") {
   component_name = "test-nonbindable"
   deps = [ ":driver" ]
-  manifest = "meta/component.cml"
+  dml_label = ":nonbindable-dml"
 }
 
 test("nonbindable-test") {

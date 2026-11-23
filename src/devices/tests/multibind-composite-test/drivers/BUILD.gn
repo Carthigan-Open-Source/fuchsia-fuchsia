@@ -30,8 +30,14 @@ fuchsia_driver_dml("spec-composite-2-dml") {
   driver_name = "spec-composite-2"
 }
 
+fuchsia_driver_dml("root-driver-dml") {
+  dml = "meta/root-driver.dml"
+  driver_name = "root-driver"
+  golden_cml = "meta/root.cml"
+}
+
 driver_bind_rules("root-driver-bind") {
-  rules = "meta/root-driver.bind"
+  dml_label = ":root-driver-dml"
   bind_output = "root-driver.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -56,7 +62,7 @@ fuchsia_cc_driver("root-driver") {
 fuchsia_driver_component("root") {
   component_name = "root-driver"
   deps = [ ":root-driver" ]
-  manifest = "meta/root.cml"
+  dml_label = ":root-driver-dml"
 }
 
 driver_bind_rules("spec-composite-1-bind") {

@@ -5,8 +5,14 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
-driver_bind_rules("sysdev-bind") {
+fuchsia_driver_dml("sysdev-dml") {
+  dml = "meta/sysdev.dml"
+  driver_name = "sysdev"
   disable_autobind = true
+}
+
+driver_bind_rules("sysdev-bind") {
+  dml_label = ":sysdev-dml"
 }
 
 fuchsia_cc_driver("sysdev-driver") {
@@ -32,5 +38,5 @@ fuchsia_driver_component("sysdev") {
   ]
   component_name = "sysdev"
   deps = [ ":sysdev-driver" ]
-  manifest = "meta/sysdev.cml"
+  dml_label = ":sysdev-dml"
 }

@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "probe_gpio_driver",
+    program: {
+        binary: "driver/probe_gpio.so",
+        bind: {
+            rules: { "fuchsia.test.TEST_CHILD": "probe_gpio_node" },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.gpio.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.gpio.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,22 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "metadata-test-bind",
+    include: [
+        "//sdk/lib/driver/compat/compat.shard.cml",
+        "driver/platform-device.shard.cml",
+    ],
+    program: {
+        compat: "driver/isolateddevmgr-test-driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
+            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.METADATA",
+            did: [
+                "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.CHILD_1",
+                "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.CHILD_2",
+            ],
+        },
+    },
+}

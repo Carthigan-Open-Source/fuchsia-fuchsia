@@ -15,8 +15,14 @@ fidl("fuchsia.device.inspect.test") {
   public_deps = [ "//zircon/vdso/zx" ]
 }
 
+fuchsia_driver_dml("inspect-test-dml") {
+  dml = "meta/inspect-test.dml"
+  driver_name = "inspect-test"
+  golden_cml = "meta/driver.cml"
+}
+
 driver_bind_rules("inspect-test-bind") {
-  rules = "meta/inspect-test.bind"
+  dml_label = ":inspect-test-dml"
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
 
@@ -46,7 +52,7 @@ fuchsia_driver_component("inspect-test-driver") {
   testonly = true
   component_name = "inspect-test"
   deps = [ ":fuchsia_driver" ]
-  manifest = "meta/driver.cml"
+  dml_label = ":inspect-test-dml"
 }
 
 test("inspect-test") {

@@ -5,9 +5,16 @@
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("hang-on-stop-dml") {
+  testonly = true
+  dml = "meta/hang-on-stop.dml"
+  driver_name = "hang-on-stop"
+  golden_bind = "meta/hang_on_stop.bind"
+}
+
 driver_bind_rules("hang_on_stop_bind") {
   testonly = true
-  rules = "meta/hang_on_stop.bind"
+  dml_label = ":hang-on-stop-dml"
   bind_output = "hang_on_stop.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -30,7 +37,7 @@ fuchsia_rust_driver("hang_on_stop_driver") {
 fuchsia_driver_component("component") {
   testonly = true
   component_name = "hang-on-stop"
-  manifest = "meta/hang-on-stop.cml"
+  dml_label = ":hang-on-stop-dml"
   deps = [
     ":hang_on_stop_bind",
     ":hang_on_stop_driver",

@@ -21,10 +21,17 @@ fidl("fuchsia.device.firmware.test") {
   public_deps = [ "//zircon/vdso/zx" ]
 }
 
+fuchsia_driver_dml("ddk-firmware-test-driver-dml") {
+  testonly = true
+  dml = "meta/ddk-firmware-test-driver.dml"
+  driver_name = "ddk-firmware-test-driver"
+  golden_bind = "meta/test-driver.bind"
+}
+
 driver_bind_rules("ddk-firmware-test-bind") {
   testonly = true
   bind_output = "test-driver-bind.bindbc"
-  rules = "meta/test-driver.bind"
+  dml_label = ":ddk-firmware-test-driver-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -51,7 +58,7 @@ fuchsia_cc_driver("ddk-firmware-test") {
 fuchsia_driver_component("ddk-firmware-test-driver") {
   testonly = true
   deps = [ ":ddk-firmware-test" ]
-  manifest = "meta/ddk-firmware-test-driver.cml"
+  dml_label = ":ddk-firmware-test-driver-dml"
 }
 
 resource("test-firmware-file") {

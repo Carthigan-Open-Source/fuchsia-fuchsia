@@ -14,9 +14,16 @@ fidl("fuchsia.device.lifecycle.test") {
   public_deps = [ "//zircon/vdso/zx" ]
 }
 
+fuchsia_driver_dml("ddk-lifecycle-test-dml") {
+  testonly = true
+  dml = "meta/ddk-lifecycle-test.dml"
+  driver_name = "ddk-lifecycle-test"
+  golden_bind = "meta/test-lifecycle.bind"
+}
+
 driver_bind_rules("test-lifecycle-bind") {
   testonly = true
-  rules = "meta/test-lifecycle.bind"
+  dml_label = ":ddk-lifecycle-test-dml"
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
 
@@ -48,7 +55,7 @@ fuchsia_driver_component("ddk-lifecycle-test-driver-component") {
   testonly = true
   component_name = "ddk-lifecycle-test"
   deps = [ ":ddk-lifecycle-test-driver" ]
-  manifest = "meta/ddk-lifecycle-test.cml"
+  dml_label = ":ddk-lifecycle-test-dml"
 }
 
 test("ddk-lifecycle-test") {

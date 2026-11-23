@@ -12,9 +12,15 @@ group("tests") {
   deps = [ ":ddk-fallback-test-v2-package" ]
 }
 
+fuchsia_driver_dml("ddk-fallback-test-driver-dml") {
+  dml = "meta/ddk-fallback-test-driver.dml"
+  driver_name = "ddk-fallback-test-driver"
+  golden_bind = "meta/test-driver.bind"
+}
+
 driver_bind_rules("test-driver-bind") {
   bind_output = "test-driver-bind.bindbc"
-  rules = "meta/test-driver.bind"
+  dml_label = ":ddk-fallback-test-driver-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
@@ -34,7 +40,7 @@ fuchsia_cc_driver("ddk-fallback-test-driver-module") {
 
 fuchsia_driver_component("ddk-fallback-test-driver") {
   deps = [ ":ddk-fallback-test-driver-module" ]
-  manifest = "meta/ddk-fallback-test-driver.cml"
+  dml_label = ":ddk-fallback-test-driver-dml"
 }
 
 test("test") {

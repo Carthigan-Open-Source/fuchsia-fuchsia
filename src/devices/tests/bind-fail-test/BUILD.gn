@@ -7,8 +7,15 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("bind-fail-test-dml") {
+  dml = "meta/bind-fail-test-driver.dml"
+  driver_name = "bind-fail-test-driver"
+  golden_cml = "meta/driver.cml"
+  golden_bind = "meta/bind-fail.bind"
+}
+
 driver_bind_rules("bind-fail-test-bind") {
-  rules = "meta/bind-fail.bind"
+  dml_label = ":bind-fail-test-dml"
 }
 
 fuchsia_cc_driver("fuchsia_driver") {
@@ -34,7 +41,7 @@ fuchsia_cc_driver("fuchsia_driver") {
 fuchsia_driver_component("driver") {
   component_name = "bind-fail-test-driver"
   deps = [ ":fuchsia_driver" ]
-  manifest = "meta/driver.cml"
+  dml_label = ":bind-fail-test-dml"
 }
 
 test("tests") {

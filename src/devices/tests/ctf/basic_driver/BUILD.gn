@@ -30,8 +30,14 @@ fidl("fuchsia.basicdriver.ctftest") {
   sources = [ "basic_driver.test.fidl" ]
 }
 
+fuchsia_driver_dml("basic-driver-dml") {
+  dml = "meta/basic-driver.dml"
+  driver_name = "basic-driver"
+  golden_bind = "meta/basic.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/basic.bind"
+  dml_label = ":basic-driver-dml"
   bind_output = "basic.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -50,7 +56,7 @@ fuchsia_cc_driver("basic-driver") {
 
 fuchsia_driver_component("basic-driver-component") {
   testonly = true
-  manifest = "meta/basic-driver.cml"
+  dml_label = ":basic-driver-dml"
   component_name = "basic-driver"
   deps = [ ":basic-driver" ]
 }
