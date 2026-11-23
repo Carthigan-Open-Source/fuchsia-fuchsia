@@ -362,7 +362,7 @@ loom = { version = "0.7.3", features = ["checkpoint", "futures"] }
 # pulled in automatically by tokio
 mio = { version = "=1.2.4", features = ["net", "os-ext", "os-poll"] }
 mock-omaha-server = { version = "0.5.0", features = ["tokio"] }
-notify = { version = "8.2.0", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "8.2.2", default-features = false }
 # TODO(https://fxbug.dev/106164) Remove this explicit num_cpus dependency when it can be
 # pulled in automatically by tokio
 num_cpus = "1.17.0"

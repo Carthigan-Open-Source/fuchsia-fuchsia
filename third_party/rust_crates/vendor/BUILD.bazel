@@ -1764,7 +1764,7 @@ alias(
 )
 
 alias(
-    name = "notify-8.2.0",
+    name = "notify-8.2.2",
     actual = "//third_party/rust_crates/forks/notify:notify",
     tags = ["manual"],
 )

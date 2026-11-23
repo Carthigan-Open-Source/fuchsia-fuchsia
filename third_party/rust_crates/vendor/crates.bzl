@@ -554,7 +554,7 @@ _NORMAL_DEPENDENCIES = {
             "loom": Label("//third_party/rust_crates/vendor/loom-0.7.3:loom"),
             "mio": Label("//third_party/rust_crates/vendor/mio-1.2.4:mio"),
             "mock-omaha-server": Label("//third_party/rust_crates/vendor/mock-omaha-server-0.5.0:mock_omaha_server"),
-            "notify": Label("//third_party/rust_crates/vendor/notify-8.2.0:notify"),
+            "notify": Label("//third_party/rust_crates/vendor/notify-8.2.2:notify"),
             "num_cpus": Label("//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus"),
             "parking_lot": Label("//third_party/rust_crates/vendor/parking_lot-0.12.5:parking_lot"),
             "parking_lot_core": Label("//third_party/rust_crates/vendor/parking_lot_core-0.9.12:parking_lot_core"),

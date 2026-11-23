@@ -1305,13 +1305,13 @@ group("nom_locate-5.0.0") {
 
 if (!(current_os == "fuchsia")) {
   group("notify") {
-    public_deps = [ ":notify-v8_2_0" ]
+    public_deps = [ ":notify-v8_2_2" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("notify-8.2.0") {
-    public_deps = [ ":notify-v8_2_0" ]
+  group("notify-8.2.2") {
+    public_deps = [ ":notify-v8_2_2" ]
   }
 }
 
@@ -9598,37 +9598,6 @@ rustc_library("fragile-v3_0_0") {
   applicable_licenses = [ ":fragile-v3_0_0.license" ]
 }
 
-license("fsevent-sys-v4_1_0.license") {
-  public_package_name = "fsevent_sys"
-  license_files =
-      [ "//third_party/rust_crates/vendor/fsevent-sys-4.1.0/LICENSE" ]
-}
-
-rustc_library("fsevent-sys-v4_1_0") {
-  crate_name = "fsevent_sys"
-  source_root = "//third_party/rust_crates/vendor/fsevent-sys-4.1.0/src/lib.rs"
-  output_name = "fsevent_sys-458f832fb964880d"
-  edition = "2018"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-  deps += [ ":libc-v0_2_191" ]
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=458f832fb964880d",
-    "-Cextra-filename=-458f832fb964880d",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":fsevent-sys-v4_1_0.license" ]
-}
-
 license("fuse3-v0_9_0.license") {
   public_package_name = "fuse3"
   license_files = [ "//third_party/rust_crates/forks/fuse3/LICENSE" ]
@@ -14219,15 +14188,15 @@ rustc_library("nom_locate-v5_0_0") {
   applicable_licenses = [ ":nom_locate-v5_0_0.license" ]
 }
 
-license("notify-v8_2_0.license") {
+license("notify-v8_2_2.license") {
   public_package_name = "notify"
   license_files = [ "//third_party/rust_crates/forks/notify/LICENSE-CC0" ]
 }
 
-rustc_library("notify-v8_2_0") {
+rustc_library("notify-v8_2_2") {
   crate_name = "notify"
   source_root = "//third_party/rust_crates/forks/notify/src/lib.rs"
-  output_name = "notify-106b33d93fb0e9b7"
+  output_name = "notify-5638999470bb23a1"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -14248,25 +14217,22 @@ rustc_library("notify-v8_2_0") {
   }
   if (current_os == "mac") {
     deps += [ ":bitflags-v2_13_2" ]
-    deps += [ ":fsevent-sys-v4_1_0" ]
   }
   if (false) {
-    deps += [ ":windows-sys-v0_60_2" ]
+    deps += [ ":windows-sys-v0_61_2" ]
   }
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=106b33d93fb0e9b7",
-    "-Cextra-filename=-106b33d93fb0e9b7",
-    "--cfg=feature=\"fsevent-sys\"",
-    "--cfg=feature=\"macos_fsevent\"",
+    "-Cmetadata=5638999470bb23a1",
+    "-Cextra-filename=-5638999470bb23a1",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":notify-v8_2_0.license" ]
+  applicable_licenses = [ ":notify-v8_2_2.license" ]
 }
 
 license("notify-types-v2_2_0.license") {
@@ -25824,36 +25790,6 @@ rustc_library("windows-sys-v0_52_0") {
     "-Cextra-filename=-774d2e10fba62fe6",
     "--cfg=feature=\"Win32_Foundation\"",
     "--cfg=feature=\"Win32_System_Threading\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ "//build/licenses:fuchsia_license" ]
-}
-
-rustc_library("windows-sys-v0_60_2") {
-  crate_name = "windows_sys"
-  source_root = "//third_party/rust_crates/empty/windows-sys-0.60.2/src/lib.rs"
-  output_name = "windows_sys-d52d8ffb6acbef0d"
-  edition = "2015"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=d52d8ffb6acbef0d",
-    "-Cextra-filename=-d52d8ffb6acbef0d",
-    "--cfg=feature=\"Win32_Foundation\"",
-    "--cfg=feature=\"Win32_Security\"",
-    "--cfg=feature=\"Win32_Storage_FileSystem\"",
-    "--cfg=feature=\"Win32_System_IO\"",
-    "--cfg=feature=\"Win32_System_Threading\"",
-    "--cfg=feature=\"Win32_System_WindowsProgramming\"",
   ]
 
   visibility = [ ":*" ]
