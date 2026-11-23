@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_config//:defs.bzl", "build_config")
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -15,7 +14,6 @@ exports_files(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":shac_test",
         "//build/assembly/tools/assembly_config:host_tests",
@@ -23,6 +21,7 @@ test_suite(
         "//build/assembly/tools/mos_tool:host_tests",
         "//build/bazel/scripts:fetch_cipd_prebuilt_test",
         "//build/bazel/scripts:generate_fx_host_tool_test",
+        "//build/fidl/tests:host_tests",
         "//build/go:verify_golden_go_proto_file_test",
         "//build/resultstore:host_tests",
         "//build/scripts:host_tests",

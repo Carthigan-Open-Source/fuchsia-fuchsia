@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_zipapp_binary(
+    name = "verify_expected_metric_path",
+    srcs = ["verify_expected_metric_path.py"],
+    main = "verify_expected_metric_path.py",
+)

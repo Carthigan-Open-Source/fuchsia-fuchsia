@@ -2,15 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/fidl:collect_fidl_library_data.bzl", "collect_fidl_ir_json_files", "collect_fidl_metadata")
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["gen_fidldocs.py"],
+    visibility = ["//build/fidl/tests:__pkg__"],
+)
 
 py_binary(
     name = "gen_response_file",
     srcs = ["gen_response_file.py"],
     main = "gen_response_file.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/fidl:__subpackages__"],
 )
 

@@ -2,8 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_binary.gni")
+import("//build/bazel/bazel_py_host_tool.gni")
 
-python_binary("gzip") {
-  main_source = "main.py"
+if (is_host) {
+  bazel_py_host_tool("gzip") {
+    bazel_target = ":gzip"
+  }
 }
