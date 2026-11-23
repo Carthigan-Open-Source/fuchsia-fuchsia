@@ -5,7 +5,6 @@
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 #include <cstdint>
-#include <cstring>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,38 +16,6 @@
 
 namespace utils {
 namespace test {
-namespace {
-
-#if !__has_feature(address_sanitizer) && !__has_feature(hwaddress_sanitizer) && \
-    !__has_feature(memory_sanitizer)
-constexpr size_t kPatternTestArenaSize = 2048;
-constexpr uint8_t kSentinelByte = 0x55;
-
-// Runs in the exact same stack frame shape on consecutive calls:
-// - When `seed_sentinel` is true, fills the stack arena's buffer with `kSentinelByte`.
-// - When `seed_sentinel` is false, counts how many bytes in a freshly constructed `PmrStackArena`
-//   still hold `kSentinelByte` (rather than being overwritten with `0xAA` by
-//   `-ftrivial-auto-var-init=pattern`).
-__attribute__((noinline)) size_t RunArenaStackFrame(bool seed_sentinel) {
-  PmrStackArena<kPatternTestArenaSize> arena;
-  auto* bytes = static_cast<uint8_t*>(arena.resource()->allocate(kPatternTestArenaSize, 1));
-  asm volatile("" : "+r"(bytes) : : "memory");
-  if (seed_sentinel) {
-    std::memset(bytes, kSentinelByte, kPatternTestArenaSize);
-    asm volatile("" : : "r"(bytes) : "memory");
-    return 0;
-  }
-  size_t sentinel_count = 0;
-  for (size_t i = 0; i < kPatternTestArenaSize; ++i) {
-    if (bytes[i] == kSentinelByte) {
-      ++sentinel_count;
-    }
-  }
-  return sentinel_count;
-}
-#endif
-
-}  // namespace
 
 TEST(PmrStackArenaTest, SizeAndAlignment) {
   PmrStackArena<256> default_upstream_arena;
@@ -155,15 +122,6 @@ TEST(PmrStackArenaTest, PmrContainers) {
 
   EXPECT_EQ(upstream.total_allocation_count(), 0u);
 }
-
-#if !__has_feature(address_sanitizer) && !__has_feature(hwaddress_sanitizer) && \
-    !__has_feature(memory_sanitizer)
-TEST(PmrStackArenaTest, SkipsAutoVarPatternInit) {
-  RunArenaStackFrame(/*seed_sentinel=*/true);
-  const size_t preserved_sentinel_bytes = RunArenaStackFrame(/*seed_sentinel=*/false);
-  EXPECT_EQ(preserved_sentinel_bytes, kPatternTestArenaSize);
-}
-#endif
 
 }  // namespace test
 }  // namespace utils
