@@ -2,9 +2,26 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fuchsia_async_benchmarks_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_binary(
     name = "bin",
@@ -22,4 +39,42 @@ rustc_binary(
         "//third_party/rust_crates/vendor:crossbeam-utils",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "fuchsia_async_benchmarks",
+)
+
+fx_component_manifest(
+    name = "fuchsia_async_benchmarks_manifest",
+    testonly = True,
+    component_name = "fuchsia_async_benchmarks",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fuchsia_async_benchmarks.cml",
+)
+
+fx_test_component(
+    name = "fuchsia_async_benchmarks_component",
+    compiled_manifest = ":fuchsia_async_benchmarks_manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "fuchsia_async_benchmarks_pkg",
+    package_name = "fuchsia_async_benchmarks",
+    test_components = [":fuchsia_async_benchmarks_component"],
+)
+
+fx_test(
+    name = "fuchsia_async_benchmarks_test",
+    # FuchsiaCriterion requires a JSON output path argument supplied by the
+    # host-driven fuchsia_component_perf_test wrapper; running without args fails.
+    build_only = True,
+    package = ":fuchsia_async_benchmarks_pkg",
 )

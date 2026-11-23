@@ -2,15 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 # Host tests for //src/lib defined in Bazel. These are exported to `fx test`
 # and infra builders through the `bazel_tests` target in //src/lib/BUILD.gn.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/lib/containers/cpp:host_tests",
         "//src/lib/debug/dap/python:host_tests",
@@ -59,7 +56,6 @@ test_suite(
 # and infra builders through the `bazel_tests` target in //src/lib/BUILD.gn.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/lib/atomic-storage:atomic-storage-tests",
         "//src/lib/backoff:backoff_tests",
@@ -118,6 +114,7 @@ test_suite(
         "//src/lib/fidl_table_validation/fidl_table_validation_tests:tests",
         "//src/lib/fostr:tests",
         "//src/lib/fsl:tests",
+        "//src/lib/fuchsia-async/benchmarks:tests",
         "//src/lib/fuchsia-component-test/tests",
         "//src/lib/fuchsia-fs:tests",
         "//src/lib/fuchsia-image-format:fuchsia-image-format-tests",
