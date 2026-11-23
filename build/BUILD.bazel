@@ -7,11 +7,6 @@ load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    ["drivers/FHCP.json"],
-    visibility = ["//src/devices/lib/driver-static-checks:__pkg__"],
-)
-
 test_suite(
     name = "host_tests",
     tests = [

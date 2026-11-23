@@ -52,6 +52,7 @@ cml_shard(
     ],
     shard = "client.shard.cml",
     visibility = [
+        "//build/bazel/rules/drivers/tests:__pkg__",
         "//examples:__subpackages__",
         "//sdk/ctf/tests/examples/fidl/fuchsia.examples/testing/realm-factory:__pkg__",
         "//sdk/ctf/tests/fidl/fuchsia.element/testing/realm-factory:__pkg__",

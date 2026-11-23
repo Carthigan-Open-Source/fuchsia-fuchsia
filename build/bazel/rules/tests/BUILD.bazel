@@ -87,6 +87,7 @@ filegroup(
         "//build/bazel/bazel_idk/tests:build_only_tests",
         "//build/bazel/rules/bind/tests:build_only_tests",
         "//build/bazel/rules/devicetree/tests:build_only_tests",
+        "//build/bazel/rules/drivers/tests:build_only_tests",
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/rules/fidl/tests:build_only_tests",
         # Tests `fostr_fidl()`.
@@ -298,5 +299,6 @@ test_suite(
     tests = [
         "//build/bazel/bazel_idk/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
+        "//build/bazel/rules/drivers/tests:analysis_tests",
     ],
 )

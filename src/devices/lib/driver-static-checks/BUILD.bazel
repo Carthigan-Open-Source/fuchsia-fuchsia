@@ -18,7 +18,7 @@ rustc_library(
         "src/lib.rs",
         "src/utils.rs",
     ],
-    compile_data = ["//build:drivers/FHCP.json"],
+    compile_data = ["//build/drivers:FHCP.json"],
     crate_name = "static_checks_lib",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,

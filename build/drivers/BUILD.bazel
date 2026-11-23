@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "driver_shared_library_allowlist",
+        "fuchsia_driver.ld",
+        "fuchsia_driver_legacy.ld",
+        "verify_shared_libraries.sh",
+    ],
+    visibility = ["//build/bazel/rules/drivers:__subpackages__"],
+)
+
+exports_files(
+    ["FHCP.json"],
+    visibility = ["//src/devices/lib/driver-static-checks:__pkg__"],
+)

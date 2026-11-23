@@ -4,11 +4,26 @@
 
 """Aspect for asserting that a target does not transitively depend on forbidden labels."""
 
+load("//build/bazel/aspects:utils.bzl", "get_target_deps_from_attributes")
+
 _DEP_ATTRS = [
+    # keep-sorted start
+    "actual",
+    "binary",
+    "compile_data",
+    "components",
+    "crate",
+    "data",
     "deps",
     "implementation_deps",
-    "data",
-    "compile_data",
+    "link_deps",
+    "resources",
+    "runtime_deps",
+    "shared_library",
+    "subpackages",
+    "test_components",
+    "tools",
+    # keep-sorted end
 ]
 
 TransitiveDepsInfo = provider(
@@ -19,18 +34,14 @@ TransitiveDepsInfo = provider(
 )
 
 def _assert_no_deps_aspect_impl(_target, ctx):
-    child_labels = []
-    for attr_name in _DEP_ATTRS:
-        attr_val = getattr(ctx.rule.attr, attr_name, None)
-        if not attr_val:
-            continue
-        if type(attr_val) == "Target":
-            if TransitiveDepsInfo in attr_val:
-                child_labels.append(attr_val[TransitiveDepsInfo].labels)
-        elif type(attr_val) == "list" and type(attr_val[0]) == "Target":
-            for dep in attr_val:
-                if TransitiveDepsInfo in dep:
-                    child_labels.append(dep[TransitiveDepsInfo].labels)
+    child_labels = [
+        dep[TransitiveDepsInfo].labels
+        for dep in get_target_deps_from_attributes(
+            ctx.rule.attr,
+            attr_names = _DEP_ATTRS,
+        )
+        if TransitiveDepsInfo in dep
+    ]
 
     transitive_deps = depset(transitive = child_labels)
 

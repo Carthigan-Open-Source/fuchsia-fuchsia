@@ -11,8 +11,8 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
-load("//build/bazel/rules:drivers/fuchsia_driver_dml.bzl", "dml_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:fuchsia_driver_dml.bzl", "dml_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 

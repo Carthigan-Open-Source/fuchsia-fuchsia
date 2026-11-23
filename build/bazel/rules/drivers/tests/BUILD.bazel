@@ -1,0 +1,334 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for the Fuchsia driver rules in //build/bazel/rules/drivers."""
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:defs.bzl",
+    "analysis_failure_test",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(
+    ":driver_rules_test.bzl",
+    "build_driver_unittest_package",
+    "driver_assert_no_deps_failure_test",
+    "driver_binary_info_test",
+    "driver_component_info_test",
+    "driver_package_info_test",
+    "driver_sdk_platform_failure_test",
+    "driver_unittest_package_dests_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Although this will output errors when built with `bazel build`, it will not
+# fail the build unless run with `bazel test` (or via `_end_or_fail_build`).
+# See https://fxbug.dev/580033745.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":cc_driver_assert_no_deps_failure_test",
+        ":cc_driver_binary_info_test",
+        ":cc_driver_component_info_test",
+        ":cm_label_driver_component_info_test",
+        ":driver_component_sdk_platform_failure_test",
+        ":driver_component_two_drivers_failure_test",
+        ":driver_component_zero_drivers_failure_test",
+        ":driver_package_info_test",
+        ":fx_component_rejects_driver_binary_test",
+        ":fx_test_component_rejects_driver_binary_test",
+        ":rust_driver_assert_no_deps_failure_test",
+        ":rust_driver_binary_info_test",
+        ":rust_driver_component_info_test",
+        ":rust_driver_unittest_package_info_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+driver_bind_bytecode(
+    name = "test_driver_bind",
+    testonly = True,
+    src = "meta/test_driver.bind",
+    bind_output = "test_driver.bindbc",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test_cc_driver_bin",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    output_name = "test_driver",
+    deps = ["//src/devices/lib/driver:driver_runtime"],
+)
+
+driver_component(
+    name = "test_cc_driver_component",
+    testonly = True,
+    component_name = "test_driver",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test_driver.cml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+rust_driver(
+    name = "test_rust_driver_bin",
+    testonly = True,
+    srcs = ["test_rust_driver.rs"],
+    aspect_hints = ["//sdk/lib/syslog:client_includes"],
+    crate_root = "test_rust_driver.rs",
+    edition = "2024",
+    output_name = "test_rust_driver",
+)
+
+# The default component name is the target name with `_` replaced by `-`.
+driver_component(
+    name = "test_rust_driver",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    deps = [
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+fx_component_manifest(
+    name = "test_precompiled_driver_manifest",
+    testonly = True,
+    component_name = "precompiled-rust-driver",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+)
+
+driver_component(
+    name = "test_cm_label_driver_component",
+    testonly = True,
+    cm_label = ":test_precompiled_driver_manifest",
+    deps = [
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+fx_package(
+    name = "test_driver_package",
+    package_name = "test-driver-package",
+    testonly = True,
+    components = [
+        ":test_cc_driver_component",
+        ":test_cm_label_driver_component",
+        ":test_rust_driver",
+    ],
+)
+
+rustc_test(
+    name = "test_rust_driver_unit_test",
+    crate = ":test_rust_driver_bin_cdylib",
+    edition = "2024",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "test_rust_driver_unittest_package",
+    package_name = "test-rust-driver-unittests",
+    tags = ["manual"],
+    unit_tests = [":test_rust_driver_unit_test"],
+)
+
+build_driver_unittest_package(
+    name = "build_rust_driver_unittest_package",
+    testonly = True,
+    test = ":test_rust_driver_unittest_package",
+)
+
+# Verifies that `rustc_test(crate = ":test_rust_driver_bin_cdylib")` packages
+# the unit test binary without bundling `driver/test_rust_driver.so`.
+driver_unittest_package_dests_test(
+    name = "rust_driver_unittest_package_info_test",
+    expected_binary_dests = [
+        "bin/test_rust_driver_unit_test",
+    ],
+    forbidden_binary_dests = [
+        "driver/test_rust_driver.so",
+        "lib/libtest_rust_driver.so",
+    ],
+    target_under_test = ":test_rust_driver_unittest_package",
+)
+
+driver_binary_info_test(
+    name = "cc_driver_binary_info_test",
+    expected_binary_file_name = "test_driver.so",
+    expected_is_legacy_dfv1 = False,
+    expected_is_rust = False,
+    target_under_test = ":test_cc_driver_bin",
+)
+
+driver_binary_info_test(
+    name = "rust_driver_binary_info_test",
+    expected_binary_file_name = "test_rust_driver.so",
+    expected_is_legacy_dfv1 = False,
+    expected_is_rust = True,
+    target_under_test = ":test_rust_driver_bin",
+)
+
+driver_component_info_test(
+    name = "cc_driver_component_info_test",
+    expected_component_name = "test_driver",
+    target_under_test = ":test_cc_driver_component",
+)
+
+driver_component_info_test(
+    name = "rust_driver_component_info_test",
+    expected_component_name = "test-rust-driver",
+    target_under_test = ":test_rust_driver",
+)
+
+driver_component_info_test(
+    name = "cm_label_driver_component_info_test",
+    expected_component_name = "precompiled-rust-driver",
+    target_under_test = ":test_cm_label_driver_component",
+)
+
+driver_package_info_test(
+    name = "driver_package_info_test",
+    expected_package_name = "test-driver-package",
+    expected_resource_dests = [
+        "driver/test_driver.so",
+        "driver/test_rust_driver.so",
+        "meta/bind/test_driver.bindbc",
+        "meta/precompiled-rust-driver.cm",
+        "meta/test-rust-driver.cm",
+        "meta/test_driver.cm",
+    ],
+    forbidden_resource_dests = ["driver/compat.so"],
+    target_under_test = ":test_driver_package",
+)
+
+# Negative (`expect_failure = True`) analysis tests for driver rule invariants.
+
+cc_driver(
+    name = "bad_cc_driver_with_driver_runtime",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    tags = ["manual"],
+    deps = ["//src/devices/bin/driver_runtime"],
+)
+
+driver_assert_no_deps_failure_test(
+    name = "cc_driver_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //src/devices/bin/driver_runtime:driver_runtime",
+    target_under_test = ":bad_cc_driver_with_driver_runtime",
+)
+
+rust_driver(
+    name = "bad_rust_driver_with_driver_runtime",
+    testonly = True,
+    srcs = ["test_rust_driver.rs"],
+    crate_root = "test_rust_driver.rs",
+    edition = "2024",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+)
+
+driver_assert_no_deps_failure_test(
+    name = "rust_driver_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //src/devices/bin/driver_runtime:driver_runtime",
+    target_under_test = ":bad_rust_driver_with_driver_runtime",
+)
+
+fx_component(
+    name = "bad_fx_component_with_driver_bin",
+    testonly = True,
+    compiled_manifest = ":test_precompiled_driver_manifest",
+    tags = ["manual"],
+    deps = [":test_cc_driver_bin"],
+)
+
+analysis_failure_test(
+    name = "fx_component_rejects_driver_binary_test",
+    expected_message = "cannot depend directly on driver binary",
+    target_under_test = ":bad_fx_component_with_driver_bin",
+)
+
+fx_test_component(
+    name = "bad_fx_test_component_with_driver_bin",
+    compiled_manifest = ":test_precompiled_driver_manifest",
+    tags = ["manual"],
+    deps = [":test_rust_driver_bin"],
+)
+
+analysis_failure_test(
+    name = "fx_test_component_rejects_driver_binary_test",
+    expected_message = "cannot depend directly on driver binary",
+    target_under_test = ":bad_fx_test_component_with_driver_bin",
+)
+
+driver_component(
+    name = "bad_driver_component_zero_drivers",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    tags = ["manual"],
+    deps = [":test_driver_bind"],
+)
+
+analysis_failure_test(
+    name = "driver_component_zero_drivers_failure_test",
+    expected_message = "must have exactly one driver binary in `deps`, found 0",
+    target_under_test = ":bad_driver_component_zero_drivers",
+)
+
+driver_component(
+    name = "bad_driver_component_two_drivers",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    tags = ["manual"],
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+analysis_failure_test(
+    name = "driver_component_two_drivers_failure_test",
+    expected_message = "must have exactly one driver binary in `deps`, found 2",
+    target_under_test = ":bad_driver_component_two_drivers",
+)
+
+driver_sdk_platform_failure_test(
+    name = "driver_component_sdk_platform_failure_test",
+    expected_message = "`driver_component` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
+    target_under_test = ":test_cc_driver_component",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":build_rust_driver_unittest_package",
+        ":test_driver_package",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

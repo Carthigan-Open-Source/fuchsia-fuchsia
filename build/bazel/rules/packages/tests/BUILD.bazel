@@ -1442,7 +1442,7 @@ rustc_library(
     },
 )
 
-# `fx_compiled_manifest()` does not provide `_FxComponentManifestSourcesInfo`,
+# `fx_compiled_manifest()` does not provide `FxComponentManifestSourcesInfo`,
 # which `fx_component()` requires via its `compiled_manifest` attribute.
 fx_component(
     name = "example_component_with_compiled_manifest",
@@ -1452,7 +1452,7 @@ fx_component(
 
 analysis_failure_test(
     name = "example_component_with_compiled_manifest_failure_test",
-    expected_message = "_FxComponentManifestSourcesInfo",
+    expected_message = "FxComponentManifestSourcesInfo",
     target_under_test = ":example_component_with_compiled_manifest",
 )
 

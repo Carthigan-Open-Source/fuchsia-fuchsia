@@ -15,20 +15,21 @@ load(
     "merge_component_manifests",
 )
 load(
-    "@fuchsia_rules_common//components:providers.bzl",
-    "FuchsiaComponentManifestInfo",
-)
-load(
-    "//build/bazel/aspects:component_manifests.bzl",
-    "collect_component_manifests_aspect",
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "FuchsiaPackageResourcesInfo",
 )
 load(
     "//build/bazel/rules/components:cml_shard.bzl",
     "FuchsiaCmlShardInfo",
 )
 load(
-    "//build/bazel/rules/components:expect_includes.bzl",
-    "FuchsiaExpectedIncludesInfo",
+    "//build/bazel/rules/components:fx_check_includes.bzl",
+    _FxComponentManifestSourcesInfo = "FxComponentManifestSourcesInfo",
+    _fx_check_includes = "fx_check_includes",
+)
+load(
+    "//build/bazel/rules/drivers:providers.bzl",
+    "DriverBinaryInfo",
 )
 load(
     "//tools/cmc/build/restricted_features:allowlists.bzl",
@@ -128,21 +129,6 @@ def resolve_test_type_realm(test_type):
             ),
         )
     return _TYPE_MONIKER_MAP[test_type]
-
-# `FuchsiaComponentManifestInfo` from `@fuchsia_rules_common` only carries the
-# compiled `.cm` output file, whereas `cmc check-includes` must inspect the
-# uncompiled `.cml` source file and its `includes` shards in the action sandbox.
-# Because `fx_component_manifest` (which receives `manifest` and `includes`) and
-# `fx_component` (which receives `deps` carrying `expect_includes()`) are
-# separate targets, `fx_component_manifest` attaches this provider so
-# `_fx_check_includes` can access the source `.cml` and its shard inputs.
-_FxComponentManifestSourcesInfo = provider(
-    doc = "Carries the source `.cml` file and `includes` shards from `fx_component_manifest` to `_fx_check_includes`.",
-    fields = {
-        "source_manifest": "The uncompiled `.cml` File passed to `fx_component_manifest`.",
-        "includes": "A `depset[File]` of `.cml` shard files passed in `includes` to `fx_component_manifest`.",
-    },
-)
 
 def _compile_fx_manifest(ctx, output_name = None, include_sources_info = True):
     manifest_in = ctx.file.manifest
@@ -322,97 +308,29 @@ Defaults to `cml/<name>/<component_name>.cm`, matching the outputs of GN
     },
 )
 
-def _fx_check_includes_impl(ctx):
-    enforced_shards = depset(
-        transitive = [
-            dep[FuchsiaExpectedIncludesInfo].enforced_shards
-            for dep in ctx.attr.deps
-            if FuchsiaExpectedIncludesInfo in dep
-        ],
-    )
-    transitive_shards = depset(
-        transitive = [
-            dep[FuchsiaExpectedIncludesInfo].transitive_shards
-            for dep in ctx.attr.deps
-            if FuchsiaExpectedIncludesInfo in dep
-        ],
-    )
-    manifest_info = ctx.attr.compiled_manifest[FuchsiaComponentManifestInfo]
-    sources_info = ctx.attr.compiled_manifest[_FxComponentManifestSourcesInfo]
-    enforced_list = enforced_shards.to_list()
-    if not enforced_list:
-        return [
-            ctx.attr.compiled_manifest[DefaultInfo],
-            manifest_info,
-        ]
+def _fx_check_not_driver_binary_impl(ctx):
+    for dep in ctx.attr.deps:
+        if DriverBinaryInfo in dep:
+            fail(
+                "Component '{}' cannot depend directly on driver binary '{}' in `deps`; wrap the driver in `driver_component()` instead.".format(
+                    ctx.attr.component,
+                    dep.label,
+                ),
+            )
+    return [DefaultInfo(), FuchsiaPackageResourcesInfo(resources = [])]
 
-    manifest_in = sources_info.source_manifest
-    stamp_file = ctx.actions.declare_file(ctx.label.name + ".stamp")
-
-    args = [
-        "--stamp",
-        stamp_file.path,
-        "check-includes",
-        manifest_in.path,
-    ] + [
-        s.short_path
-        for s in enforced_list
-    ] + [
-        "--includeroot",
-        ".",
-        "--includepath",
-        manifest_in.dirname,
-        "--includepath",
-        "sdk/lib",
-    ]
-
-    ctx.actions.run(
-        executable = ctx.executable._cmc_tool,
-        arguments = args,
-        inputs = depset(
-            [manifest_in],
-            transitive = [sources_info.includes, transitive_shards],
-        ),
-        outputs = [stamp_file],
-        mnemonic = "CmcCheckIncludes",
-    )
-
-    return [
-        ctx.attr.compiled_manifest[DefaultInfo],
-        manifest_info,
-        OutputGroupInfo(_validation = depset([stamp_file])),
-    ]
-
-_fx_check_includes = rule(
-    doc = """Verifies that a component manifest includes all expected shards from its dependencies.
-
-    Inspects `deps` via `collect_component_manifests_aspect` for
-    `FuchsiaExpectedIncludesInfo`. If any `enforced_shards` are present, runs
-    `cmc check-includes` on the source `.cml` manifest from `compiled_manifest`
-    and registers the validation stamp in `OutputGroupInfo._validation`.
-    """,
-    implementation = _fx_check_includes_impl,
+_fx_check_not_driver_binary = rule(
+    doc = "Rejects direct dependencies on driver binaries from non-driver components.",
+    implementation = _fx_check_not_driver_binary_impl,
     attrs = {
-        "compiled_manifest": attr.label(
-            doc = "The `fx_component_manifest` target for the component.",
-            providers = [
-                FuchsiaComponentManifestInfo,
-                _FxComponentManifestSourcesInfo,
-            ],
+        "component": attr.string(
+            doc = "Label of the component for error reporting.",
             mandatory = True,
         ),
         "deps": attr.label_list(
-            doc = "Dependencies of the component to inspect for expected includes.",
-            aspects = [collect_component_manifests_aspect],
-        ),
-        "_cmc_tool": attr.label(
-            doc = "The path to the component manifest compiler (cmc) tool.",
-            default = "//tools/cmc:cmc",
-            executable = True,
-            cfg = "exec",
+            doc = "Dependencies of the component.",
         ),
     },
-    provides = [FuchsiaComponentManifestInfo],
 )
 
 _COMMON_COMPONENT_ATTRS = {
@@ -468,8 +386,21 @@ def _fx_component_impl(
             deps = deps,
             testonly = testonly,
             tags = (kwargs.get("tags") or []) + ["manual"],
+            target_compatible_with = kwargs.get("target_compatible_with"),
         )
         compiled_manifest = ":" + check_includes_name
+
+    if deps != None:
+        driver_barrier_name = name + ".check_not_driver"
+        _fx_check_not_driver_binary(
+            name = driver_barrier_name,
+            component = "//{}:{}".format(native.package_name(), name),
+            deps = deps,
+            testonly = testonly,
+            tags = (kwargs.get("tags") or []) + ["manual"],
+            target_compatible_with = kwargs.get("target_compatible_with"),
+        )
+        deps = deps + [":" + driver_barrier_name]
 
     component_common(
         name = name,

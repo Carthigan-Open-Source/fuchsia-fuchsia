@@ -39,9 +39,9 @@ fi
  fi
 
 # Remove any beginning paths and lines that aren't actually .so libraries.
-LIBRARIES_USED_STRIPPED=$(sed -n 's/^.*\/\(.*\.so\)$/\1/p' "${LIBRARIES_USED}" | sed 's/^libstd-.*\.so$/libstd.so/')
+LIBRARIES_USED_STRIPPED=$(sed -En 's/^.*\/([^/]*\.so(\.[0-9]+)*)$/\1/p' "${LIBRARIES_USED}" | sed -e 's/^libstd-.*\.so$/libstd.so/' -e 's/^libvfs-.*\.so$/libvfs_rust.so/')
 
-VIOLATIONS=$(comm -23 <(echo "${LIBRARIES_USED_STRIPPED}" | sort) <(sort "${LIBRARIES_ALLOWLIST}"))
+VIOLATIONS=$(LC_ALL=C comm -23 <(echo "${LIBRARIES_USED_STRIPPED}" | LC_ALL=C sort -u) <(LC_ALL=C sort -u "${LIBRARIES_ALLOWLIST}"))
 if [[ -n "${VIOLATIONS}" ]]; then
   echo "Error: Target $TARGET contains shared libraries not on the allowlist"
   echo
