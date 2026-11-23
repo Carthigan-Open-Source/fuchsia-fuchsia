@@ -4,6 +4,31 @@
 
 import("//build/python/python_library.gni")
 
+# Typing stubs, kept in sync with //src/testing/end_to_end/stubs:mobly.
+# LINT.IfChange(mobly_stubs)
+_mobly_stubs = [
+  "__init__.pyi",
+  "asserts.pyi",
+  "base_test.pyi",
+  "config_parser.pyi",
+  "controller_manager.pyi",
+  "controllers/__init__.pyi",
+  "controllers/android_device.pyi",
+  "controllers/android_device_lib/__init__.pyi",
+  "controllers/android_device_lib/adb.pyi",
+  "controllers/android_device_lib/service_manager.pyi",
+  "expects.pyi",
+  "keys.pyi",
+  "logger.pyi",
+  "records.pyi",
+  "runtime_test_info.pyi",
+  "signals.pyi",
+  "test_runner.pyi",
+  "utils.pyi",
+]
+
+# LINT.ThenChange(//src/testing/end_to_end/stubs/BUILD.bazel:mobly)
+
 # LINT.IfChange(mobly)
 group("mobly") {
   testonly = true
@@ -83,27 +108,10 @@ python_library("mobly_no_testonly") {
     "utils.py",
   ]
   stubs_root = "//src/testing/end_to_end/stubs/mobly"
-  stubs = [
-    "__init__.pyi",
-    "asserts.pyi",
-    "base_test.pyi",
-    "config_parser.pyi",
-    "controller_manager.pyi",
-    "expects.pyi",
-    "keys.pyi",
-    "logger.pyi",
-    "records.pyi",
-    "runtime_test_info.pyi",
-    "signals.pyi",
-    "test_runner.pyi",
-    "utils.pyi",
-  ]
+  stubs = _mobly_stubs
   library_deps = [
     "//third_party/python_portpicker:portpicker",
     "//third_party/pyyaml:yaml",
   ]
 }
-# LINT.ThenChange(
-#     BUILD.bazel:mobly,
-#     //src/testing/end_to_end/stubs/BUILD.bazel:mobly,
-# )
+# LINT.ThenChange(BUILD.bazel:mobly)

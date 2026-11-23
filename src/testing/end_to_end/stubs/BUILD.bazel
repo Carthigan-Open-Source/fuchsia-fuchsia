@@ -18,6 +18,11 @@ py_library(
         "mobly/base_test.pyi",
         "mobly/config_parser.pyi",
         "mobly/controller_manager.pyi",
+        "mobly/controllers/__init__.pyi",
+        "mobly/controllers/android_device.pyi",
+        "mobly/controllers/android_device_lib/__init__.pyi",
+        "mobly/controllers/android_device_lib/adb.pyi",
+        "mobly/controllers/android_device_lib/service_manager.pyi",
         "mobly/expects.pyi",
         "mobly/keys.pyi",
         "mobly/logger.pyi",
@@ -30,4 +35,4 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//third_party/mobly:__pkg__"],
 )
-# LINT.ThenChange(//third_party/mobly/BUILD.gn:mobly)
+# LINT.ThenChange(//third_party/mobly/BUILD.gn:mobly_stubs)
