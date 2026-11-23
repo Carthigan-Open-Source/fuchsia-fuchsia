@@ -1562,6 +1562,14 @@ pub trait Serializer<C: SerializationContext>: NestableSerializer + Sized {
     /// existing buffer, or by discarding it and allocating a new one.
     /// `constraints` specifies [`PacketConstraints`] for the outer parts of the
     /// packet (header and footer).
+    ///
+    /// `provider` must be called with `prefix + body + suffix` equal to the length
+    /// of the serialized packet, including the header, the padding required to
+    /// satisfy `constraints.min_body_len()`, and the footer described by
+    /// `constraints`. For [`BufferProvider::reuse_or_realloc`], `body` is the
+    /// length of the buffer it is passed. This lets a provider reserve room
+    /// for an encapsulating header or footer whose length depends on the
+    /// length of the packet, e.g. ESP.
     fn serialize<B: GrowBufferMut, P: BufferProvider<Self::Buffer, B>>(
         self,
         context: &mut C,
@@ -1581,6 +1589,15 @@ pub trait Serializer<C: SerializationContext>: NestableSerializer + Sized {
     /// `constraints.min_body_len()` and for the footers, but the padding
     /// itself is not added. It belongs to the encapsulating packet which
     /// requires it, and is added by [`Nested`] at that layer.
+    ///
+    /// As with [`Serializer::serialize`], `alloc` must be called with
+    /// `prefix + body + suffix` equal to the length of the serialized packet,
+    /// including the header, the padding required to satisfy
+    /// `constraints.min_body_len()`, and the footer described by
+    /// `constraints`. The returned buffer may have more prefix and/or suffix
+    /// space than requested, e.g. if `alloc` reserves room for an
+    /// encapsulating ESP header and trailer, whose padding depends on the
+    /// length of the serialized packet.
     fn serialize_new_buf<B: GrowBufferMut, A: LayoutBufferAlloc<B>>(
         &self,
         context: &mut C,
@@ -2393,6 +2410,11 @@ impl<A: LayoutBufferAlloc<B>, B: GrowBufferMut> DynamicBufferAlloc for DynBuffer
                 return Err(DynAllocError);
             }
         };
+        // The allocator may reserve more prefix or suffix than requested, so
+        // mirror the layout of the buffer it returned rather than assuming the
+        // requested one.
+        let prefix = buffer.prefix_len();
+        let suffix = buffer.suffix_len();
         *self = Self::Buffer(buffer);
         let buffer = match self {
             Self::Buffer(b) => b.with_all_contents_mut(|b| match b.try_into_contiguous() {
@@ -3570,6 +3592,82 @@ mod tests {
                 assert_eq!(total_size, EXPECTED_MIN_BODY_LEN_PACKET.len());
             }
         }
+    }
+
+    // The extra prefix and suffix reserved by `alloc_extra_room` and
+    // `ExtraRoomProvider`.
+    const EXTRA_ROOM: usize = 3;
+
+    // Allocates a buffer with a body of `body` bytes, and `EXTRA_ROOM` more
+    // than the requested `prefix` and `suffix`.
+    fn alloc_extra_room(prefix: usize, body: usize, suffix: usize) -> Buf<Vec<u8>> {
+        let start = EXTRA_ROOM + prefix;
+        Buf::new(vec![0; prefix + body + suffix + EXTRA_ROOM * 2], start..start + body)
+    }
+
+    // A `BufferProvider` which never reuses the buffer, and allocates
+    // `EXTRA_ROOM` more prefix and suffix than requested.
+    struct ExtraRoomProvider;
+
+    impl<I: FragmentedBuffer> BufferProvider<I, Buf<Vec<u8>>> for ExtraRoomProvider {
+        type Error = !;
+
+        fn alloc_no_reuse(
+            self,
+            prefix: usize,
+            body: usize,
+            suffix: usize,
+        ) -> Result<Buf<Vec<u8>>, !> {
+            Ok(alloc_extra_room(prefix, body, suffix))
+        }
+
+        fn reuse_or_realloc(
+            self,
+            buffer: I,
+            prefix: usize,
+            suffix: usize,
+        ) -> Result<Buf<Vec<u8>>, (!, I)> {
+            let mut new = alloc_extra_room(prefix, buffer.len(), suffix);
+            new.copy_from(&buffer);
+            Ok(new)
+        }
+    }
+
+    #[test_case(buf_body(); "buf")]
+    #[test_case(inner_serializer_body(); "inner serializer")]
+    #[test_case(truncating_serializer_body(); "truncating serializer")]
+    fn test_serialize_extra_room<S: Serializer<NoOpSerializationContext>>(body: S)
+    where
+        S::Buffer: FragmentedBuffer,
+    {
+        // Test that when the `BufferProvider` reserves more prefix and suffix
+        // than requested, the packet is serialized into the body and the extra
+        // room is left around it, both directly and through a `DynSerializer`.
+        // Since exactly `EXTRA_ROOM` must be left on each side, this also tests
+        // that the `BufferProvider` is asked for exactly the length of the
+        // serialized packet, as documented.
+        //
+        // `DynSerializer::serialize` is implemented using the inner
+        // serializer's `serialize_new_buf`, so this covers both paths.
+        fn check(buf: Buf<Vec<u8>>) {
+            assert_eq!((buf.prefix_len(), buf.suffix_len()), (EXTRA_ROOM, EXTRA_ROOM));
+            assert_eq!(buf.as_ref(), EXPECTED_MIN_BODY_LEN_PACKET);
+        }
+
+        let ser = wrap_min_body_len(body);
+        let dyn_ser = DynSerializer::new(&ser);
+        let mut ctx = NoOpSerializationContext;
+        check(
+            dyn_ser
+                .serialize(&mut ctx, PacketConstraints::UNCONSTRAINED, ExtraRoomProvider)
+                .map_err(|(e, _)| e)
+                .unwrap(),
+        );
+        check(
+            ser.serialize(&mut ctx, PacketConstraints::UNCONSTRAINED, ExtraRoomProvider)
+                .map_err(|(e, _)| e)
+                .unwrap(),
+        );
     }
 
     #[test]
