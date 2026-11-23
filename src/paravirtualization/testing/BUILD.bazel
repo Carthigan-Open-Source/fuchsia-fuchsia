@@ -6,6 +6,11 @@ load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["vsock.test_shard.cml"],
+    visibility = ["//src/paravirtualization/lib/vsock:__pkg__"],
+)
+
 fx_package(
     name = "vsock-for-test",
     # LINT.IfChange
@@ -16,4 +21,5 @@ fx_package(
         "//src/paravirtualization/vsock:vsock_service_component",
         "//src/paravirtualization/vsock-loopback:component",
     ],
+    visibility = ["//src/paravirtualization/lib/vsock:__pkg__"],
 )

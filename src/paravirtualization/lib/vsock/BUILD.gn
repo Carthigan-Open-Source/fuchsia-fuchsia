@@ -2,38 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components/fuchsia_test.gni")
-import("//build/components/fuchsia_test_component.gni")
-import("//build/components/fuchsia_test_package.gni")
-import("//build/test.gni")
-
 group("tests") {
   testonly = true
-  deps = [ ":vsock_test" ]
-}
-
-# `vsock_test` (and `vsock_test_bin`) remains in GN until its subpackage
-# `//src/paravirtualization/testing:vsock-for-test` is migrated to Bazel.
-test("vsock_test_bin") {
-  sources = [ "socket_create_test.cc" ]
-  deps = [
-    ":vsock",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/predicates",
-    "//zircon/system/ulib/sync:sync-cpp",
-  ]
-}
-
-fuchsia_test_component("vsock_test_component") {
-  manifest = "meta/vsock_test.cml"
-  component_name = "vsock_test"
-  deps = [ ":vsock_test_bin" ]
-}
-
-fuchsia_test_package("vsock_test") {
-  test_components = [ ":vsock_test_component" ]
-  subpackages = [ "//src/paravirtualization/testing:vsock-for-test" ]
+  deps = [ ":vsock_test_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -87,4 +58,41 @@ source_set("vsock") {
     "//sdk/fidl/fuchsia.vsock:fuchsia.vsock_cpp",
     "//zircon/system/ulib/fbl",
   ]
+}
+
+cc_test_executable("vsock_test_bin") {
+  sources = [ "socket_create_test.cc" ]
+  deps = [
+    ":vsock",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+renamed_binary("vsock_test_bin_packaged") {
+  testonly = true
+  source = "$root_out_dir/vsock_test_bin"
+  source_deps = [ ":vsock_test_bin" ]
+  dest = "test/vsock_test_bin"
+}
+
+fuchsia_component_manifest("vsock_test_manifest") {
+  testonly = true
+  component_name = "vsock_test"
+  manifest = "meta/vsock_test.cml"
+}
+
+fuchsia_test_component("vsock_test_component") {
+  cm_label = ":vsock_test_manifest"
+  deps = [ ":vsock_test_bin_packaged" ]
+}
+
+fuchsia_test_package("vsock_test_package") {
+  package_name = "vsock_test-gn"
+  test_components = [ ":vsock_test_component" ]
+  subpackages = [ "//src/paravirtualization/testing:vsock-for-test" ]
 }

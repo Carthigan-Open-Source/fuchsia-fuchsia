@@ -3,12 +3,26 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# NOTE: `vsock_test` (and `vsock_test_bin`) remains in BUILD.gn until its
-# subpackage `//src/paravirtualization/testing:vsock-for-test` is migrated to
-# Bazel.
+test_suite(
+    name = "tests",
+    tests = [":vsock_test"],
+    visibility = ["//src/paravirtualization:__pkg__"],
+)
 
 fx_cc_library(
     name = "vsock",
@@ -37,4 +51,56 @@ fx_cc_library(
         "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "vsock_test_bin",
+    srcs = ["socket_create_test.cc"],
+    deps = [
+        ":vsock",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vsock_test_bin_packaged",
+    testonly = True,
+    binary = ":vsock_test_bin",
+    binary_name = "vsock_test_bin",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "vsock_test_manifest",
+    testonly = True,
+    component_name = "vsock_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/paravirtualization/testing:vsock.test_shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/vsock_test.cml",
+)
+
+fx_test_component(
+    name = "vsock_test_component",
+    compiled_manifest = ":vsock_test_manifest",
+    deps = [":vsock_test_bin_packaged"],
+)
+
+fx_package(
+    name = "vsock_test_package",
+    package_name = "vsock_test",
+    testonly = True,
+    subpackages = ["//src/paravirtualization/testing:vsock-for-test"],
+    test_components = [":vsock_test_component"],
+)
+
+fx_test(
+    name = "vsock_test",
+    package = ":vsock_test_package",
 )
