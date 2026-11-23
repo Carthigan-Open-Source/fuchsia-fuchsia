@@ -646,8 +646,8 @@
     },
     {
         "package": "fuchsia/third_party/rust_cargo_outdated/linux-amd64",
-        "version": "git_revision:e522710a7bcd7e8150152cc9c99037a09d33ed11",
-        "instance_id": "jvs0jiZdKL78jIwuFdGhETLUZkRGRZhBC-DFGk-1m1gC"
+        "version": "git_revision:1b039ab4f1df7e647abda62d747592b222c240b7",
+        "instance_id": "ZmHkeMQ8r3Pq9qyM1z-YFLh6gHz52GAm-FPn5ha6WMgC"
     },
     {
         "package": "fuchsia/third_party/starnix/fuse-overlayfs-amd64",
