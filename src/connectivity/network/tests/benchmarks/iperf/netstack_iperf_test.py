@@ -395,7 +395,9 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
     ) -> list[metrics.TestCaseResult]:
         processor = cpu.CpuMetricsProcessor(aggregates_only=False)
         model = trace_importing.create_model_from_trace_file_path(
-            path, patterns=processor.event_patterns
+            path,
+            patterns=processor.event_patterns,
+            without_json_conversion=True,
         )
         return list(processor.process_metrics(model))
 
