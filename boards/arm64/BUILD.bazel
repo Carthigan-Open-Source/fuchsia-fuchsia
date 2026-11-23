@@ -62,6 +62,10 @@ fuchsia_board_configuration(
 
         # keep-sorted end
     ],
+    # Generic virtual arm64 board built across debug, sanitizer, and coverage CI
+    # variants whose unstripped ZBIs exceed its synthetic 32 MiB size-report
+    # budget; release size limits are enforced by Gerrit size-check builders.
+    skip_zbi_size_check = True,
     version = build_info_version,
     zbi_extra_items = ["@gn_targets//boards/arm64:qemu_psci_cpu_suspend_states"],
 )

@@ -94,6 +94,8 @@ template("test_product_bundle") {
                            [
                              "deps",
                              "emit_metadata",
+                             "generate_size_report",
+                             "skip_zbi_size_check",
                              "virtual_devices",
                              "update",
                              "name",
@@ -109,6 +111,12 @@ template("test_product_bundle") {
       name = target_name
     }
     system_a = files.assembled_system
+
+    # Functional test product bundles run in emulators or isolated test
+    # harnesses and do not produce Gerrit size reports.
+    if (!defined(invoker.generate_size_report)) {
+      generate_size_report = false
+    }
 
     # test_product_bundles are normally referenced by path rather than being
     # looked up by name in product_bundles.json, so there's no need to emit

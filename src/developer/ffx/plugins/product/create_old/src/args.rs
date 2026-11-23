@@ -66,4 +66,8 @@ pub struct CreateCommand {
     /// mapped to partitions.
     #[argh(option)]
     pub gerrit_size_report: Option<Utf8PathBuf>,
+
+    /// skip checking that ZBI images fit within their partition size budgets.
+    #[argh(switch)]
+    pub skip_zbi_size_check: bool,
 }

@@ -46,6 +46,9 @@ pub enum ProductBundleBuildError {
     #[error("Failed to write size report: {0}")]
     WriteSizeReport(#[source] anyhow::Error),
 
+    #[error("ZBI partition size check failed: {0}")]
+    ZbiPartitionSizeCheck(#[source] anyhow::Error),
+
     #[error("Failed to write OTA manifest: {0}")]
     WriteOtaManifest(#[source] anyhow::Error),
 
@@ -104,6 +107,7 @@ pub struct ProductBundleBuilder {
     update_details: Option<UpdateDetails>,
     repository_details: Option<RepositoryDetails>,
     gerrit_size_report: Option<Utf8PathBuf>,
+    skip_zbi_size_check: bool,
 }
 
 /// The details needed to build an update package.
@@ -132,6 +136,7 @@ impl ProductBundleBuilder {
             update_details: None,
             repository_details: None,
             gerrit_size_report: None,
+            skip_zbi_size_check: false,
         }
     }
 
@@ -178,6 +183,12 @@ impl ProductBundleBuilder {
         self
     }
 
+    /// Skip checking that ZBI images fit within their partition size budgets.
+    pub fn skip_zbi_size_check(mut self, skip: bool) -> Self {
+        self.skip_zbi_size_check = skip;
+        self
+    }
+
     /// Add a TUF repository.
     pub fn repository(
         mut self,
@@ -206,6 +217,7 @@ impl ProductBundleBuilder {
             update_details,
             repository_details,
             gerrit_size_report,
+            skip_zbi_size_check,
         } = self;
 
         // Resolve the product bundle version in precedence order:
@@ -250,16 +262,28 @@ impl ProductBundleBuilder {
         // Write the partitions config to `out_dir`.
         let partitions = write_partitions(&system_a, &system_b, &system_r, &out_dir)?;
 
-        // Write the gerrit image size report.
-        if let Some(gerrit_size_report) = gerrit_size_report {
-            write_size_report(
-                &partitions,
-                &system_a,
-                &system_b,
-                &system_r,
-                &product_bundle_name,
-                gerrit_size_report,
-            )?;
+        // Validate ZBI partition size budgets and/or write the gerrit image size report.
+        if !skip_zbi_size_check || gerrit_size_report.is_some() {
+            let mapper = build_partition_image_mapper(&partitions, &system_a, &system_b, &system_r)
+                .map_err(|e| {
+                    if !skip_zbi_size_check {
+                        ProductBundleBuildError::ZbiPartitionSizeCheck(e)
+                    } else {
+                        ProductBundleBuildError::WriteSizeReport(e)
+                    }
+                })?;
+
+            if !skip_zbi_size_check {
+                mapper
+                    .validate_zbi_partition_sizes()
+                    .map_err(ProductBundleBuildError::ZbiPartitionSizeCheck)?;
+            }
+
+            if let Some(gerrit_size_report) = gerrit_size_report {
+                mapper
+                    .generate_gerrit_size_report(&gerrit_size_report, &product_bundle_name)
+                    .map_err(ProductBundleBuildError::WriteSizeReport)?;
+            }
         }
 
         // Write the update package.
@@ -684,37 +708,24 @@ fn copy_file(
     Ok(destination)
 }
 
-/// Generate and write an image size report to `output`.
-fn write_size_report(
+/// Build a `PartitionImageMapper` populated with the images from each slot.
+fn build_partition_image_mapper(
     partitions: &PartitionsConfig,
     system_a: &Option<AssembledSystem>,
     system_b: &Option<AssembledSystem>,
     system_r: &Option<AssembledSystem>,
-    product_bundle_name: &String,
-    output: impl AsRef<Utf8Path>,
-) -> std::result::Result<(), ProductBundleBuildError> {
-    let output = output.as_ref().to_path_buf();
-    let mut mapper = PartitionImageMapper::new(partitions.clone())
-        .map_err(ProductBundleBuildError::WriteSizeReport)?;
+) -> anyhow::Result<PartitionImageMapper> {
+    let mut mapper = PartitionImageMapper::new(partitions.clone())?;
     if let Some(system) = system_a {
-        mapper
-            .map_images_to_slot(&system.images, PartitionSlot::A)
-            .map_err(ProductBundleBuildError::WriteSizeReport)?;
+        mapper.map_images_to_slot(&system.images, PartitionSlot::A)?;
     }
     if let Some(system) = system_b {
-        mapper
-            .map_images_to_slot(&system.images, PartitionSlot::B)
-            .map_err(ProductBundleBuildError::WriteSizeReport)?;
+        mapper.map_images_to_slot(&system.images, PartitionSlot::B)?;
     }
     if let Some(system) = system_r {
-        mapper
-            .map_images_to_slot(&system.images, PartitionSlot::R)
-            .map_err(ProductBundleBuildError::WriteSizeReport)?;
+        mapper.map_images_to_slot(&system.images, PartitionSlot::R)?;
     }
-    mapper
-        .generate_gerrit_size_report(&output, product_bundle_name)
-        .map_err(ProductBundleBuildError::WriteSizeReport)?;
-    Ok(())
+    Ok(mapper)
 }
 
 /// Writes the virtual devices to `out_dir`, and returns the path to the manifest.
@@ -761,7 +772,7 @@ fn write_virtual_devices(
 mod test {
     use std::io::Write;
 
-    use super::{ProductBundleBuilder, Repository};
+    use super::{ProductBundleBuildError, ProductBundleBuilder, Repository};
     use crate::product_bundle::ProductBundle;
     use crate::v2::ProductBundleV2;
 
@@ -1058,5 +1069,51 @@ mod test {
         match pb {
             ProductBundle::V2(pb) => assert_eq!(pb.product_version, "unversioned"),
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_zbi_partition_size_check_fails_and_can_be_skipped() {
+        let tempdir = TempDir::new().unwrap();
+        let tempdir = Utf8Path::from_path(tempdir.path()).unwrap();
+
+        let partitions = PartitionsConfig {
+            partitions: vec![Partition::ZBI {
+                name: "zircon_a".into(),
+                slot: Slot::A,
+                size: Some(8),
+            }],
+            ..Default::default()
+        };
+        let partitions_path = tempdir.join("partitions");
+        partitions.write_to_dir(&partitions_path, None::<Utf8PathBuf>).unwrap();
+
+        let zbi_path = tempdir.join("fuchsia.zbi");
+        std::fs::write(&zbi_path, [0u8; 16]).unwrap();
+
+        let make_system = || AssembledSystem {
+            images: vec![Image::ZBI { path: zbi_path.clone(), signed: false }],
+            board_name: "board_name".into(),
+            partitions_config: Some(DirectoryPathBuf::new(partitions_path.clone())),
+            system_release_info: SystemReleaseInfo::new_for_testing(),
+            platform_tools: vec![],
+            delivery_blob_type: None,
+        };
+
+        let err = ProductBundleBuilder::new("name")
+            .system(make_system(), Slot::A)
+            .build(Box::new(FakeToolProvider::default()), tempdir.join("pb_fail"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProductBundleBuildError::ZbiPartitionSizeCheck(_)),
+            "unexpected error: {err:?}"
+        );
+
+        ProductBundleBuilder::new("name")
+            .system(make_system(), Slot::A)
+            .skip_zbi_size_check(true)
+            .build(Box::new(FakeToolProvider::default()), tempdir.join("pb_skip"))
+            .await
+            .unwrap();
     }
 }

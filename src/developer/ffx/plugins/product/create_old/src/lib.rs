@@ -130,6 +130,7 @@ pub async fn pb_create_with_sdk_version(
     if let Some(gerrit_size_report) = &cmd.gerrit_size_report {
         pb_builder = pb_builder.gerrit_size_report(gerrit_size_report);
     }
+    pb_builder = pb_builder.skip_zbi_size_check(cmd.skip_zbi_size_check);
     let product_bundle =
         pb_builder.build(tools, &cmd.out_dir).await.context("Building the product bundle")?;
 
@@ -200,6 +201,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -278,6 +280,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -362,6 +365,7 @@ mod test {
                     delivery_blob_type: None,
                     with_deprecated_flash_manifest: false,
                     gerrit_size_report: None,
+                    skip_zbi_size_check: false,
                 },
                 /*sdk_version=*/ "",
                 tool_provider,
@@ -416,6 +420,7 @@ mod test {
                 delivery_blob_type: Some(1),
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -512,6 +517,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -608,6 +614,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: true,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -714,6 +721,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             tool_provider,
@@ -769,6 +777,7 @@ mod test {
                 delivery_blob_type: None,
                 with_deprecated_flash_manifest: false,
                 gerrit_size_report: None,
+                skip_zbi_size_check: false,
             },
             /*sdk_version=*/ "",
             Box::new(FakeToolProvider::new_with_side_effect(blobfs_side_effect)),
@@ -796,6 +805,7 @@ mod test {
                     delivery_blob_type: Some(0),
                     with_deprecated_flash_manifest: false,
                     gerrit_size_report: None,
+                    skip_zbi_size_check: false,
                 },
                 /*sdk_version=*/ "",
                 Box::new(FakeToolProvider::new_with_side_effect(blobfs_side_effect)),

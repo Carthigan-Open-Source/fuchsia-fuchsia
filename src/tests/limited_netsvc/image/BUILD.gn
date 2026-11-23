@@ -43,6 +43,10 @@ if (is_fuchsia) {
     testonly = true
     name = "limited_netsvc_product_bundle"
     system_a = "$target_out_dir/limited_netsvc_assembled_system"
+
+    # Emulator/netboot test bundle (`image_mode = "no_image"`); never flashed to
+    # a physical ZBI partition.
+    generate_size_report = false
     deps = [ ":limited_netsvc_assembled_system" ]
   }
 }

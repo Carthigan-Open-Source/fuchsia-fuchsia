@@ -41,6 +41,9 @@ fuchsia_product(
 fuchsia_product_bundle(
     name = "product_bundle",
     testonly = True,
+    # Host test input bundle using synthetic 32 MiB default partitions; debug
+    # and coverage builds exceed 32 MiB and the bundle is never flashed.
+    generate_size_report = False,
     main = ":main_image",
     product_bundle_name = "scrutiny",
     repository_keys = "//src/sys/pkg/repositories/devhost/keys:keys",

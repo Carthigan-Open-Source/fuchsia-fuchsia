@@ -4,6 +4,7 @@
 
 """Rule that creates a product bundle for flashing, emulating, or updating a Fuchsia product to a target device."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 load(
     "@fuchsia_rules_common//debug_symbols:debug_symbols.bzl",
@@ -39,6 +40,23 @@ DELIVERY_BLOB_TYPE = struct(
     UNCOMPRESSED = "0",
     COMPRESSED = "1",
 )
+
+# Toolchain instrumentation features (sanitizers, coverage, profiling) inflate
+# bootfs binaries and add sanitizer runtimes beyond physical hardware flash
+# partition budgets, so instrumented builds skip ZBI partition size checks.
+_INSTRUMENTATION_FEATURES = [
+    "asan",
+    "coverage",
+    "coverage-rust",
+    "hwasan",
+    "lsan",
+    "msan",
+    "profile",
+    "profile-rust",
+    "sancov",
+    "tsan",
+    "ubsan",
+]
 
 def fuchsia_product_bundle(
         *,
@@ -694,6 +712,17 @@ def _build_fuchsia_product_bundle_impl(ctx):
             size_report.path,
         ]
 
+    enabled_features = ctx.attr._enabled_features[BuildSettingInfo].value
+    is_instrumented = bool([f for f in enabled_features if f in _INSTRUMENTATION_FEATURES])
+    skip_zbi_size_check = (
+        not ctx.attr.generate_size_report or
+        ctx.attr.skip_zbi_size_check or
+        getattr(main_product_assembly_info, "skip_zbi_size_check", False) or
+        is_instrumented
+    )
+    if skip_zbi_size_check:
+        ffx_pb_invocation.append("--skip-zbi-size-check")
+
     if delivery_blob_type:
         ffx_pb_invocation.append("--delivery-blob-type " + delivery_blob_type)
 
@@ -808,8 +837,12 @@ _build_fuchsia_product_bundle = rule(
             doc = "Name of the Fuchsia product. E.g. workstation_eng.x64",
         ),
         "generate_size_report": attr.bool(
-            doc = "Whether to generate a Gerrit size report for the product bundle.",
+            doc = "Whether to generate a Gerrit size report for the product bundle. Setting this to False also skips checking ZBI partition size budgets.",
             default = True,
+        ),
+        "skip_zbi_size_check": attr.bool(
+            doc = "Whether to skip checking that ZBI images fit within their partition size budgets even when generate_size_report is True. Also skipped when main's board sets skip_zbi_size_check = True.",
+            default = False,
         ),
         "delivery_blob_type": attr.string(
             doc = "Delivery blob type of the product bundle.",
@@ -855,6 +888,10 @@ _build_fuchsia_product_bundle = rule(
             default = "//fuchsia/tools:create_package_manifest_list",
             executable = True,
             cfg = "exec",
+        ),
+        "_enabled_features": attr.label(
+            doc = "Toolchain feature flags enabled for the target build configuration.",
+            default = "@fuchsia_rules_common//build_flags:enabled_features",
         ),
         "_platform_user_scrutiny_config": attr.label(
             doc = "Scrutiny config listing platform content of user products",

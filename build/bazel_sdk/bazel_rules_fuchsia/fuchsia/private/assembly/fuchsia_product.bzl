@@ -146,6 +146,7 @@ def _fuchsia_product_assembly_impl(ctx):
             platform_aibs = platform_aibs_file,
             build_type = build_type,
             build_id_dirs = build_id_dirs,
+            skip_zbi_size_check = getattr(board_config, "skip_zbi_size_check", False),
         ),
     ]
 
@@ -248,6 +249,7 @@ def _fuchsia_product_create_system_impl(ctx):
             product_assembly_out = product_assembly_info.product_assembly_out,
             build_type = product_assembly_info.build_type,
             build_id_dirs = product_assembly_info.build_id_dirs,
+            skip_zbi_size_check = getattr(product_assembly_info, "skip_zbi_size_check", False),
         ),
         # Also provide the product assembly info, so that the intermediate rule for the
         # product assembly step doesn't need to be exposed.

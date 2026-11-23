@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "build_info_version", "use_vim3_dml")
+load("@fuchsia_build_info//:args.bzl", "build_info_version", "compilation_mode", "use_vim3_dml")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
@@ -103,5 +103,8 @@ fuchsia_board_configuration(
         "fuchsia::usb_host",
         "fuchsia::usb_peripheral_support",
     ],
+    # Unoptimized debug (-O0) bootfs binaries exceed the 32 MiB VIM3 partition
+    # budget; balanced and release builds enforce it.
+    skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
 )

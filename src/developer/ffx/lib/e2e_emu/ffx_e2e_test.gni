@@ -188,6 +188,9 @@ template("ffx_e2e_product_bundle") {
       testonly = true
       name = _pb_name
       system_a = target_out_dir + "/" + _image_name
+
+      # Emulator-only host e2e test bundle; never flashed to physical storage.
+      generate_size_report = false
       deps = [ ":${_assembled_label}" ]
     }
   } else {

@@ -45,6 +45,8 @@ fuchsia_board_configuration(
         "fuchsia::usb_host",
         # keep-sorted end
     ],
+    # Virtual QEMU riscv64 board without physical flash partition size limits.
+    skip_zbi_size_check = True,
     version = build_info_version,
 )
 

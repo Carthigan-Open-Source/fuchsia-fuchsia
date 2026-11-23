@@ -17,6 +17,7 @@ if (is_fuchsia) {
     bazel_product_config_target = ":product_config"
     bazel_product_config_name = "product_config"
     bazel_recovery_image_target = ":recovery_image"
+    generate_size_report = false
     image_has_fxfs_blob = false
     image_use_vbmeta = false
     bazel_inputs_from_gn = []

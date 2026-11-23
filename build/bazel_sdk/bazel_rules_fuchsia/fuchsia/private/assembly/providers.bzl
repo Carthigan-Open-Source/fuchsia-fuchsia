@@ -36,6 +36,7 @@ FuchsiaBoardConfigInfo = provider(
     fields = {
         "directory": "Directory of the board config container",
         "build_id_dirs": "Directories containing the debug symbols",
+        "skip_zbi_size_check": "Whether to skip checking ZBI partition size budgets for products on this board",
     },
 )
 
@@ -91,6 +92,7 @@ FuchsiaProductImageInfo = provider(
         "platform_aibs": "platform aibs file listing path to platform AIBS",
         "build_type": "The build type of the product",
         "build_id_dirs": "Directories containing the debug symbols",
+        "skip_zbi_size_check": "Whether to skip checking ZBI partition size budgets for this product",
     },
 )
 
@@ -109,6 +111,7 @@ FuchsiaProductAssemblyInfo = provider(
         "platform_aibs": "platform aibs file listing path to platform AIBS",
         "build_type": "The build type of the product",
         "build_id_dirs": "Directories containing the debug symbols",
+        "skip_zbi_size_check": "Whether to skip checking ZBI partition size budgets for this product",
     },
 )
 

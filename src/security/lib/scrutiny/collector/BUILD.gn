@@ -100,6 +100,7 @@ if (is_fuchsia) {
     bazel_product_image_target = ":main_image"
     bazel_product_config_target = ":assembly_config"
     bazel_product_config_name = "assembly_config"
+    generate_size_report = false
     image_use_vbmeta = false
     image_has_recovery = false
     bazel_inputs_from_gn = []

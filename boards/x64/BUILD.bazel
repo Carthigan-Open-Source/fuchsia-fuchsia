@@ -80,6 +80,10 @@ fuchsia_board_configuration(
     },
     partitions_configuration = "//build/bazel/assembly/partitions_configurations:x64",
     provided_features = _COMMON_PROVIDED_FEATURES,
+    # Generic x64 board built across debug, sanitizer, fuzz, and coverage CI
+    # variants without fixed hardware flash partition constraints; release size
+    # limits are enforced by Gerrit size-check builders.
+    skip_zbi_size_check = True,
     version = build_info_version,
 )
 
@@ -104,6 +108,9 @@ fuchsia_board_configuration(
     partitions_configuration = "//build/bazel/assembly/partitions_configurations:x64",
     provided_features = _COMMON_PROVIDED_FEATURES,
     release_info_name = "x64_reduced_perf_variation",
+    # Generic x64 benchmark board variant without fixed hardware flash partition
+    # constraints.
+    skip_zbi_size_check = True,
     version = build_info_version,
 )
 

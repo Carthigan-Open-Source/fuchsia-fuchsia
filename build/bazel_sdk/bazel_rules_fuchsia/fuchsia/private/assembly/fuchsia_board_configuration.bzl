@@ -215,6 +215,7 @@ def _fuchsia_board_configuration_impl(ctx):
         FuchsiaBoardConfigInfo(
             directory = board_config_dir.path,
             build_id_dirs = build_id_dirs,
+            skip_zbi_size_check = ctx.attr.skip_zbi_size_check,
         ),
         OutputGroupInfo(
             build_id_dirs = depset(transitive = build_id_dirs),
@@ -310,6 +311,10 @@ _fuchsia_board_configuration = rule(
             doc = "Name of this board. If set, this is used in the 'name' field of the release_info section of the output config.",
             default = "__unset",
         ),
+        "skip_zbi_size_check": attr.bool(
+            doc = "Whether to skip checking that ZBI images fit within their partition size budgets for product bundles using this board.",
+            default = False,
+        ),
     },
 )
 
@@ -391,6 +396,7 @@ def _fuchsia_prebuilt_board_configuration_impl(ctx):
         FuchsiaBoardConfigInfo(
             directory = directory,
             build_id_dirs = [],
+            skip_zbi_size_check = ctx.attr.skip_zbi_size_check,
         ),
     ]
 
@@ -403,6 +409,10 @@ _fuchsia_prebuilt_board_configuration = rule(
             doc = "All files referenced by the board config.",
             allow_files = True,
             mandatory = True,
+        ),
+        "skip_zbi_size_check": attr.bool(
+            doc = "Whether to skip checking that ZBI images fit within their partition size budgets for product bundles using this board.",
+            default = False,
         ),
     },
 )
@@ -494,6 +504,7 @@ def _fuchsia_hybrid_board_configuration_impl(ctx):
         FuchsiaBoardConfigInfo(
             directory = board_config_dir.path,
             build_id_dirs = build_id_dirs,
+            skip_zbi_size_check = ctx.attr.skip_zbi_size_check or getattr(board_config, "skip_zbi_size_check", False),
         ),
     ]
 
@@ -519,6 +530,10 @@ fuchsia_hybrid_board_configuration = rule(
         "replacement_devicetree": attr.label(
             doc = "Devicetree binary (.dtb) file",
             allow_single_file = True,
+        ),
+        "skip_zbi_size_check": attr.bool(
+            doc = "Whether to skip checking that ZBI images fit within their partition size budgets for product bundles using this board.",
+            default = False,
         ),
     },
 )

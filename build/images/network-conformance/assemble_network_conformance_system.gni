@@ -134,6 +134,10 @@ template("assemble_network_conformance_system") {
     name = target_name
     deps = [ ":${labels.assembled_system}" ]
     system_a = files.assembled_system
+
+    # Emulator-only test bundle that embeds the filesystem in the ZBI
+    # (ramdisk_in_zbi = true) against synthetic 32 MiB default partitions.
+    generate_size_report = false
   }
 }
 

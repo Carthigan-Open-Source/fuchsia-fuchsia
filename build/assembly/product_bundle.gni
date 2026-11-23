@@ -54,6 +54,14 @@ main_product_bundle_name = "${build_info_product}.${build_info_board}"
 #   skip_transfer_manifest           (optional; default=false)
 #     [bool] Whether to skip creating transfer manifest
 #
+#   generate_size_report (optional; default=true)
+#     [bool] Whether to generate a Gerrit size report for the product bundle.
+#     Setting this to false also skips checking ZBI partition size budgets.
+#
+#   skip_zbi_size_check (optional; default=false)
+#     [bool] Whether to skip checking that ZBI images fit within their
+#     partition size budgets even when generate_size_report is true.
+#
 #   emit_metadata (optional; default=true)
 #     [bool] Whether to emit GN metadata that will cause the product bundle to
 #     appear in product_bundles.json.
@@ -115,6 +123,11 @@ template("product_bundle") {
   skip_transfer_manifest = false
   if (defined(invoker.skip_transfer_manifest)) {
     skip_transfer_manifest = invoker.skip_transfer_manifest
+  }
+
+  generate_size_report = true
+  if (defined(invoker.generate_size_report)) {
+    generate_size_report = invoker.generate_size_report
   }
 
   python_action(targets.hermetic_inputs) {
@@ -183,8 +196,6 @@ template("product_bundle") {
       rebase_path(files.outdir, root_build_dir),
       "--tuf-keys",
       rebase_path(files.tuf_keys, root_build_dir),
-      "--gerrit-size-report",
-      rebase_path(files.image_size_report, root_build_dir),
     ]
 
     outputs += [ files.product_bundle_manifest ]
@@ -199,8 +210,15 @@ template("product_bundle") {
       "${files.outdir}/keys/targets.json",
       "${files.outdir}/keys/snapshot.json",
       "${files.outdir}/keys/timestamp.json",
-      files.image_size_report,
     ]
+
+    if (generate_size_report) {
+      args += [
+        "--gerrit-size-report",
+        rebase_path(files.image_size_report, root_build_dir),
+      ]
+      outputs += [ files.image_size_report ]
+    }
 
     # Used by create-update for size checks. Needed because product bundle
     # creation also creates an update package
@@ -267,6 +285,11 @@ template("product_bundle") {
         "--delivery-blob-type",
         "${invoker.delivery_blob_type}",
       ]
+    }
+
+    if (!generate_size_report ||
+        (defined(invoker.skip_zbi_size_check) && invoker.skip_zbi_size_check)) {
+      args += [ "--skip-zbi-size-check" ]
     }
   }
 

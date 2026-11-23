@@ -83,5 +83,9 @@ if (is_fuchsia) {
     name = "recovery-fdr-product-bundle"
     system_a = "$target_out_dir/recovery-fdr"
     deps = [ ":recovery-fdr" ]
+
+    # Testonly eng FDR recovery bundle with ramdisk_in_zbi = true (~54 MiB)
+    # mapped to system_a; used for testing rather than flashed to zircon_a.
+    generate_size_report = false
   }
 }

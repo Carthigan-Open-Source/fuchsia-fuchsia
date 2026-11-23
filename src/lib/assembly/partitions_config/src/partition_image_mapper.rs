@@ -249,6 +249,41 @@ impl PartitionImageMapper {
 
         write_json_file(&report_path, &report).context("Writing gerrit size report")
     }
+
+    /// Validate that every mapped ZBI or RecoveryZBI image fits within its configured partition
+    /// size budget, if one is specified.
+    pub fn validate_zbi_partition_sizes(&self) -> Result<()> {
+        let mut violations = Vec::new();
+
+        for PartitionAndImage { partition, path } in self.map() {
+            if !matches!(partition, Partition::ZBI { .. } | Partition::RecoveryZBI { .. }) {
+                continue;
+            }
+            let Some(&budget) = partition.size() else {
+                continue;
+            };
+            let metadata = std::fs::metadata(&path)
+                .with_context(|| format!("Getting ZBI image metadata: {}", path))?;
+            let measured_size = metadata.len();
+            if measured_size > budget {
+                let overflow = measured_size - budget;
+                violations.push(format!(
+                    "  partition '{}' ({}): {} bytes exceeds budget of {} bytes by {} bytes",
+                    partition.name(),
+                    path,
+                    measured_size,
+                    budget,
+                    overflow,
+                ));
+            }
+        }
+
+        if !violations.is_empty() {
+            anyhow::bail!("ZBI image size exceeds partition budget:\n{}", violations.join("\n"));
+        }
+
+        Ok(())
+    }
 }
 
 fn try_digest(path: &Utf8PathBuf) -> Result<Vec<u8>> {
@@ -278,6 +313,7 @@ mod tests {
     use assembled_system::{AssembledSystem, BlobfsContents};
     use assembly_release_info::SystemReleaseInfo;
     use assembly_util::read_config;
+    use camino::Utf8Path;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
 
@@ -856,5 +892,102 @@ mod tests {
             ..Default::default()
         };
         assert!(PartitionImageMapper::new(partitions).is_err());
+    }
+
+    #[test]
+    fn test_validate_zbi_partition_sizes_within_and_equal_budget() {
+        let temp = TempDir::new().unwrap();
+        let tempdir = Utf8Path::from_path(temp.path()).unwrap();
+
+        let zbi_a_path = tempdir.join("a.zbi");
+        let zbi_r_path = tempdir.join("r.zbi");
+        let vbmeta_a_path = tempdir.join("a.vbmeta");
+        std::fs::write(&zbi_a_path, [0u8; 8]).unwrap();
+        std::fs::write(&zbi_r_path, [0u8; 6]).unwrap();
+        std::fs::write(&vbmeta_a_path, [0u8; 20]).unwrap();
+
+        let partitions = PartitionsConfig {
+            partitions: vec![
+                Partition::ZBI { name: "zircon_a".into(), slot: Slot::A, size: Some(10) },
+                Partition::ZBI { name: "zircon_b".into(), slot: Slot::B, size: Some(10) },
+                Partition::ZBI { name: "zircon_r".into(), slot: Slot::R, size: Some(6) },
+                Partition::ZBI { name: "unbounded_zbi".into(), slot: Slot::A, size: None },
+                Partition::VBMeta { name: "vbmeta_a".into(), slot: Slot::A, size: Some(2) },
+            ],
+            ..Default::default()
+        };
+
+        let mut mapper = PartitionImageMapper::new(partitions).unwrap();
+        mapper
+            .map_images_to_slot(
+                &vec![Image::ZBI { path: zbi_a_path, signed: false }, Image::VBMeta(vbmeta_a_path)],
+                Slot::A,
+            )
+            .unwrap();
+        mapper
+            .map_images_to_slot(&vec![Image::ZBI { path: zbi_r_path, signed: false }], Slot::R)
+            .unwrap();
+
+        assert!(mapper.validate_zbi_partition_sizes().is_ok());
+    }
+
+    #[test]
+    fn test_validate_zbi_partition_sizes_exceeds_budget() {
+        let temp = TempDir::new().unwrap();
+        let tempdir = Utf8Path::from_path(temp.path()).unwrap();
+
+        let zbi_a_path = tempdir.join("a.zbi");
+        std::fs::write(&zbi_a_path, [0u8; 14]).unwrap();
+
+        let partitions = PartitionsConfig {
+            partitions: vec![Partition::ZBI {
+                name: "zircon_a".into(),
+                slot: Slot::A,
+                size: Some(10),
+            }],
+            ..Default::default()
+        };
+
+        let mut mapper = PartitionImageMapper::new(partitions).unwrap();
+        mapper
+            .map_images_to_slot(&vec![Image::ZBI { path: zbi_a_path, signed: false }], Slot::A)
+            .unwrap();
+
+        let err = mapper.validate_zbi_partition_sizes().unwrap_err().to_string();
+        assert!(err.contains("zircon_a"), "unexpected error: {err}");
+        assert!(
+            err.contains("14 bytes exceeds budget of 10 bytes by 4 bytes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_recovery_zbi_partition_sizes_exceeds_budget() {
+        let temp = TempDir::new().unwrap();
+        let tempdir = Utf8Path::from_path(temp.path()).unwrap();
+
+        let zbi_r_path = tempdir.join("r.zbi");
+        std::fs::write(&zbi_r_path, [0u8; 12]).unwrap();
+
+        let partitions = PartitionsConfig {
+            partitions: vec![Partition::RecoveryZBI {
+                name: "recovery_a".into(),
+                slot: Slot::A,
+                size: Some(8),
+            }],
+            ..Default::default()
+        };
+
+        let mut mapper = PartitionImageMapper::new(partitions).unwrap();
+        mapper
+            .map_images_to_slot(&vec![Image::ZBI { path: zbi_r_path, signed: false }], Slot::R)
+            .unwrap();
+
+        let err = mapper.validate_zbi_partition_sizes().unwrap_err().to_string();
+        assert!(err.contains("recovery_a"), "unexpected error: {err}");
+        assert!(
+            err.contains("12 bytes exceeds budget of 8 bytes by 4 bytes"),
+            "unexpected error: {err}"
+        );
     }
 }

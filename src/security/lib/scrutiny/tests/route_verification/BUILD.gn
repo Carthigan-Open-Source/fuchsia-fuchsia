@@ -22,6 +22,7 @@ if (is_fuchsia) {
     bazel_product_image_target = ":main_image"
     bazel_product_config_target = ":product_config"
     bazel_product_config_name = "product_config"
+    generate_size_report = false
     image_has_fxfs_blob = false
     image_has_fvm = false
     image_use_vbmeta = false

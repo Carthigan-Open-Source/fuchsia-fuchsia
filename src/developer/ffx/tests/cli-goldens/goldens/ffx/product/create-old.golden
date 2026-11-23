@@ -162,6 +162,14 @@
       "short": null,
       "description": "an optional image size report to generate that indicates the sizes of the images when mapped to partitions.",
       "hidden": false
+    },
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--skip-zbi-size-check",
+      "short": null,
+      "description": "skip checking that ZBI images fit within their partition size budgets.",
+      "hidden": false
     }
   ],
   "notes": [],

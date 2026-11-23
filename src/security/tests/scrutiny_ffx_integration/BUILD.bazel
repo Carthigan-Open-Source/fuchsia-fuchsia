@@ -89,6 +89,9 @@ fuchsia_product(
 fuchsia_product_bundle(
     name = "product_bundle",
     testonly = True,
+    # Host test input bundle using synthetic 32 MiB default partitions with a
+    # ramdisk recovery ZBI; never flashed to hardware.
+    generate_size_report = False,
     main = ":main_image",
     product_bundle_name = "scrutiny_ffx_integration_test",
     recovery = ":recovery_image",

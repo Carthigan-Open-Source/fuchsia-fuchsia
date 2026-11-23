@@ -76,6 +76,8 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.x64",
+    # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
+    # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
     main = ":image_with_tests.x64",
     product_bundle_name = "bringup_with_tests.x64",
@@ -113,6 +115,8 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.arm64",
+    # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
+    # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
     main = ":image_with_tests.arm64",
     product_bundle_name = "bringup_with_tests.arm64",
@@ -150,6 +154,8 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.qemu-arm64",
+    # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
+    # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
     main = ":image_with_tests.qemu-arm64",
     product_bundle_name = "bringup_with_tests.qemu-arm64",
@@ -187,6 +193,8 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.vim3",
+    # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
+    # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
     main = ":image_with_tests.vim3",
     product_bundle_name = "bringup_with_tests.vim3",
@@ -219,6 +227,8 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.riscv64",
+    # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
+    # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
     main = ":image_with_tests.riscv64",
     product_bundle_name = "bringup_with_tests.riscv64",

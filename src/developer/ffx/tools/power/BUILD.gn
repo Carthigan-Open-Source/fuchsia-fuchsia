@@ -84,6 +84,9 @@ if (target_cpu == "riscv64") {
 
       system_a = files.outdir
 
+      # Emulator-only host e2e test bundle; never flashed to physical storage.
+      generate_size_report = false
+
       deps = [ ":assembly" ]
     }
 

@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "build_info_version", "use_vim3_dml")
+load("@fuchsia_build_info//:args.bzl", "build_info_version", "compilation_mode", "use_vim3_dml")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
@@ -127,6 +127,10 @@ fuchsia_board_configuration(
     partitions_configuration = "//boards/partitions/vim3",
     platform = COMMON_PLATFORM,
     provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES,
+    # Unoptimized debug (-O0) bootfs binaries push VIM3 main and recovery ZBIs
+    # (~38.8 MiB) past its 32 MiB flash partition on build-only debug builders
+    # (such as fuchsia.arm64-debug); balanced and release builds enforce it.
+    skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
 )
 
@@ -152,6 +156,9 @@ fuchsia_board_configuration(
     platform = COMMON_PLATFORM,
     provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES,
     release_info_name = "vim3_reduced_perf_variation",
+    # Unoptimized debug (-O0) bootfs binaries exceed VIM3's 32 MiB partition on
+    # build-only debug builders; balanced and release builds enforce it.
+    skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
 )
 
@@ -171,5 +178,6 @@ fuchsia_board_configuration(
     partitions_configuration = "//boards/partitions/vim3",
     platform = COMMON_PLATFORM,
     provided_features = BASE_PROVIDED_FEATURES,
+    skip_zbi_size_check = compilation_mode == "debug",
     version = build_info_version,
 )
