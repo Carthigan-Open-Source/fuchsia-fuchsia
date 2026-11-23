@@ -543,7 +543,6 @@ measure_tape(
 # and infra builders through the `bazel_test_suite()` targets in BUILD.gn.
 test_suite(
     name = "component_manager_target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/sys/component_manager/tests/bootfs:bootfs-tests",
         "//src/sys/component_manager/tests/capability_provider_vfs_compliance:capability-provider-vfs-compliance-integration-test",
@@ -552,12 +551,12 @@ test_suite(
         "//src/sys/component_manager/tests/security_policy/ambient_mark_vmo_exec:security-policy-vmex-integration-test",
         "//src/sys/component_manager/tests/security_policy/create_raw_processes:security-policy-create-raw-processes-test",
         "//src/sys/component_manager/tests/security_policy/main_process_critical:security-policy-critical-integration-test",
+        "//src/sys/component_manager/tests/structured_config/capabilities/same_cml:tests",
     ],
 )
 
 test_suite(
     name = "component_manager_hermetic_target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/sys/component_manager/stress_tests:component-manager-stress-tests",
         "//src/sys/component_manager/stress_tests_alt:tests",
