@@ -122,7 +122,6 @@ TestConfig CreateDefaultConfig() {
     "enable_data_redaction": false,
     "enable_hourly_snapshots": false,
     "enable_limit_inspect_data": false,
-    "disk_endurance": "high",
     "remote_device_id_provider": false,
     "supports_user_initiated_poweroffs": false
   })");
@@ -164,12 +163,6 @@ TEST_F(FeedbackConfigTest, MissingEnableHourlySnapshots) {
 TEST_F(FeedbackConfigTest, MissingEnableLimitInspectData) {
   TestConfig config = CreateDefaultConfig();
   config.EraseMember("enable_limit_inspect_data");
-  EXPECT_FALSE(ParseConfig(config).has_value());
-}
-
-TEST_F(FeedbackConfigTest, MissingDiskEndurance) {
-  TestConfig config = CreateDefaultConfig();
-  config.EraseMember("disk_endurance");
   EXPECT_FALSE(ParseConfig(config).has_value());
 }
 
@@ -317,34 +310,6 @@ TEST_F(FeedbackConfigTest, EnableLimitInspectDataFalse) {
 TEST_F(FeedbackConfigTest, EnableLimitInspectDataNotBoolean) {
   TestConfig config = CreateDefaultConfig();
   config.Set("enable_limit_inspect_data", "");
-  EXPECT_FALSE(ParseConfig(config).has_value());
-}
-
-TEST_F(FeedbackConfigTest, DiskEnduranceHigh) {
-  TestConfig config = CreateDefaultConfig();
-  config.Set("disk_endurance", "high");
-  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
-  ASSERT_TRUE(feedback_config.has_value());
-  EXPECT_EQ(feedback_config->disk_endurance, DiskEndurance::kHigh);
-}
-
-TEST_F(FeedbackConfigTest, DiskEnduranceLow) {
-  TestConfig config = CreateDefaultConfig();
-  config.Set("disk_endurance", "low");
-  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
-  ASSERT_TRUE(feedback_config.has_value());
-  EXPECT_EQ(feedback_config->disk_endurance, DiskEndurance::kLow);
-}
-
-TEST_F(FeedbackConfigTest, DiskEnduranceNotAllowedValue) {
-  TestConfig config = CreateDefaultConfig();
-  config.Set("disk_endurance", "not_allowed");
-  EXPECT_FALSE(ParseConfig(config).has_value());
-}
-
-TEST_F(FeedbackConfigTest, DiskEnduranceNotString) {
-  TestConfig config = CreateDefaultConfig();
-  config.Set("disk_endurance", 0);
   EXPECT_FALSE(ParseConfig(config).has_value());
 }
 
@@ -977,22 +942,6 @@ TEST_F(InspectConfigTest, ExposeConfig_SnapshotPersistenceMaxCacheSizePositive) 
               BuildConfigMatcher({StringIs(kSnapshotPersistenceMaxCacheSizeKey, "1")}));
 }
 
-TEST_F(InspectConfigTest, ExposeConfig_DiskEnduranceHigh) {
-  ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .disk_endurance = DiskEndurance::kHigh,
-                              });
-
-  EXPECT_THAT(InspectTree(), BuildConfigMatcher({StringIs(kDiskEnduranceKey, "HIGH")}));
-}
-
-TEST_F(InspectConfigTest, ExposeConfig_DiskEnduranceLow) {
-  ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .disk_endurance = DiskEndurance::kLow,
-                              });
-
-  EXPECT_THAT(InspectTree(), BuildConfigMatcher({StringIs(kDiskEnduranceKey, "LOW")}));
-}
-
 TEST_F(InspectConfigTest, ExposeConfig_SupportsUserInitiatedPoweroffsFalse) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
                                   .supports_user_initiated_poweroffs = false,
@@ -1030,7 +979,6 @@ TEST_F(InspectConfigTest, ExposeConfig_FeedbackConfigEnableAll) {
                                  UintIs(kPersistedLogsTotalSizeKey, 512),
                                  StringIs(kSnapshotPersistenceMaxTmpSizeKey, "1"),
                                  StringIs(kSnapshotPersistenceMaxCacheSizeKey, "1"),
-                                 StringIs(kDiskEnduranceKey, "HIGH"),
                                  BoolIs(kSupportsUserInitiatedPoweroffsKey, false),
                              }));
 }
@@ -1040,7 +988,6 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableAll) {
                                   .persisted_logs_total_size = StorageSize::Kilobytes(512),
                                   .snapshot_persistence_max_cache_size = StorageSize::Megabytes(1),
                                   .snapshot_persistence_max_tmp_size = StorageSize::Megabytes(1),
-                                  .disk_endurance = DiskEndurance::kLow,
                                   .supports_user_initiated_poweroffs = true,
                                   .build_type_config =
                                       BuildTypeConfig{
@@ -1056,7 +1003,6 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableAll) {
                                  UintIs(kPersistedLogsTotalSizeKey, 512),
                                  StringIs(kCrashReportUploadPolicyKey, ToString(kConfigEnabled)),
                                  StringIs(kDailyPerProductCrashReportQuotaKey, "1"),
-                                 StringIs(kDiskEnduranceKey, "LOW"),
                                  BoolIs(kEnableDataRedactionKey, true),
                                  BoolIs(kEnableHourlySnapshotsKey, true),
                                  BoolIs(kEnableLimitInspectDataKey, true),
