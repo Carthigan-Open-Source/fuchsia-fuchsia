@@ -3512,14 +3512,14 @@ alias(
 )
 
 alias(
-    name = "uuid-1.29.0",
-    actual = "//third_party/rust_crates/vendor/uuid-1.29.0:uuid",
+    name = "uuid-1.29.2",
+    actual = "//third_party/rust_crates/vendor/uuid-1.29.2:uuid",
     tags = ["manual"],
 )
 
 alias(
     name = "uuid",
-    actual = "//third_party/rust_crates/vendor/uuid-1.29.0:uuid",
+    actual = "//third_party/rust_crates/vendor/uuid-1.29.2:uuid",
     tags = ["manual"],
 )
 
