@@ -37,12 +37,11 @@ int cache_flush_syscall(char* start, char* end) {
 
 TEST(CacheFlush, Simple) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  void* mapping = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
-  char* start = static_cast<char*>(mapping);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ));
+  char* start = mapping.as<char>();
   int rv = cache_flush_syscall(start, &start[page_size]);
   EXPECT_EQ(rv, 0);
-  SAFE_SYSCALL(munmap(mapping, page_size));
 }
 
 TEST(CacheFlush, FlushNullPtr) {
@@ -55,47 +54,43 @@ TEST(CacheFlush, FlushNullPtr) {
 
 TEST(CacheFlush, FlushUnmapped) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  void* mapping = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
-  SAFE_SYSCALL(munmap(mapping, page_size));
-  char* start = static_cast<char*>(mapping);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ));
+  char* start = mapping.as<char>();
+  mapping.Unmap();
   int rv = cache_flush_syscall(start, &start[page_size]);
   EXPECT_EQ(rv, -EFAULT);
 }
 
 TEST(CacheFlush, InvalidRange) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  void* mapping = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
-  char* start = static_cast<char*>(mapping);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ));
+  char* start = mapping.as<char>();
   // Flip the start and end addresses
   int rv = cache_flush_syscall(&start[page_size], start);
   EXPECT_EQ(rv, -EINVAL);
-  SAFE_SYSCALL(munmap(mapping, page_size));
 }
 
 TEST(CacheFlush, RangeWithGap) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  void* mapping = mmap(nullptr, 3 * page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
-  void* second_page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mapping) + page_size);
-  SAFE_SYSCALL(munmap(second_page, page_size));
-  char* start = static_cast<char*>(mapping);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size, PROT_READ));
+  char* start = mapping.as<char>();
+  SAFE_SYSCALL(munmap(mapping.at(page_size), page_size));
   // Try to flush the full original mapping. This will span the first mapped page and
   // the second unmapped page.
   int rv = cache_flush_syscall(start, &start[page_size * 3]);
   EXPECT_EQ(rv, -EFAULT);
-  SAFE_SYSCALL(munmap(mapping, 3 * page_size));
 }
 
 TEST(CacheFlush, ProtNone) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  void* mapping = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
-  char* start = static_cast<char*>(mapping);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE));
+  char* start = mapping.as<char>();
   int rv = cache_flush_syscall(start, &start[page_size]);
   EXPECT_EQ(rv, -EFAULT);
-  SAFE_SYSCALL(munmap(mapping, page_size));
 }
 
 TEST(CacheFlush, EmptyRange) {

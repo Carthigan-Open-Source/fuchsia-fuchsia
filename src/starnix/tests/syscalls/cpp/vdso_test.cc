@@ -116,8 +116,9 @@ TEST_F(VdsoProcTest, VdsoMappingCannotBeSplit) {
   });
   EXPECT_TRUE(helper.WaitForChildren());
 
-  void* new_addr = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(new_addr, MAP_FAILED);
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE));
+  void* new_addr = mapping.mapping();
 
   // We cannot mremap one page of the vdso somewhere else.
   helper.RunInForkedProcess([&, new_addr] {
@@ -134,8 +135,6 @@ TEST_F(VdsoProcTest, VdsoMappingCannotBeSplit) {
     EXPECT_EQ(errno, EINVAL);
   });
   EXPECT_TRUE(helper.WaitForChildren());
-
-  ASSERT_EQ(munmap(new_addr, page_size), 0);
 }
 
 TEST_F(VdsoProcTest, VdsoCanBeUnmapped) {

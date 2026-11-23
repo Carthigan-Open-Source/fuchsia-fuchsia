@@ -20,6 +20,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -498,6 +499,12 @@ class ScopedMMap {
     return fit::ok(ScopedMMap(mapping, length));
   }
 
+  // Maps an anonymous region of `length` bytes with `prot` and `flags | MAP_ANONYMOUS`.
+  static fit::result<int, ScopedMMap> MMapAnon(size_t length, int prot = PROT_READ | PROT_WRITE,
+                                               int flags = MAP_PRIVATE) {
+    return MMap(nullptr, length, prot, flags | MAP_ANONYMOUS, -1, 0);
+  }
+
   ScopedMMap() = default;
   ScopedMMap(const ScopedMMap &) = delete;
   ScopedMMap &operator=(const ScopedMMap &) = delete;
@@ -531,7 +538,36 @@ class ScopedMMap {
 
   explicit operator bool() const { return is_valid(); }
 
+  // Returns the raw mapping pointer, or MAP_FAILED if unmapped.
   void *mapping() const { return mapping_; }
+
+  // Returns the mapping start address, or 0 if unmapped.
+  uintptr_t address() const { return is_valid() ? reinterpret_cast<uintptr_t>(mapping_) : 0; }
+
+  // Returns a typed pointer to the start of the mapping, or nullptr if unmapped.
+  template <typename T>
+  T *as() const {
+    return is_valid() ? static_cast<T *>(mapping_) : nullptr;
+  }
+
+  // Returns a typed pointer at `offset` bytes from the start of the mapping. Emits a GTest
+  // failure and returns nullptr if unmapped or out of range.
+  template <typename T = void>
+  T *at(size_t offset) const {
+    constexpr size_t kElemSize = [] {
+      if constexpr (std::is_void_v<T>) {
+        return size_t{1};
+      } else {
+        return sizeof(T);
+      }
+    }();
+    if (!is_valid() || kElemSize > length_ || offset > length_ - kElemSize) {
+      ADD_FAILURE() << "ScopedMMap::at(" << offset << ") out of range (is_valid=" << is_valid()
+                    << ", length=" << length_ << ", elem_size=" << kElemSize << ")";
+      return nullptr;
+    }
+    return static_cast<T *>(static_cast<void *>(static_cast<uint8_t *>(mapping_) + offset));
+  }
 
  private:
   explicit ScopedMMap(void *mapping, size_t length) : mapping_(mapping), length_(length) {}

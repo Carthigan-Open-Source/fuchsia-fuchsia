@@ -451,15 +451,30 @@ TEST(TestHelperTest, ScopedSocketPairLifecycleAndAccessors) {
               SyscallResultIsErrno(EAFNOSUPPORT));
 }
 
-TEST(TestHelperTest, ScopedMMapDefaultAndSelfMove) {
+TEST(TestHelperTest, ScopedMMapLifecycleAndAccessors) {
   test_helper::ScopedMMap empty;
   EXPECT_FALSE(empty.is_valid());
   EXPECT_FALSE(static_cast<bool>(empty));
+  EXPECT_EQ(empty.address(), 0u);
+  EXPECT_EQ(empty.as<uint8_t>(), nullptr);
+  EXPECT_NONFATAL_FAILURE(EXPECT_EQ(empty.at(0), nullptr), "out of range");
 
   const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
-      nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  EXPECT_TRUE(mapped.is_valid());
+  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(2 * page_size));
+  ASSERT_TRUE(mapped.is_valid());
+  EXPECT_EQ(mapped.address(), reinterpret_cast<uintptr_t>(mapped.mapping()));
+
+  auto* second_page = mapped.at<uint8_t>(page_size);
+  ASSERT_NE(second_page, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(second_page), mapped.address() + page_size);
+  EXPECT_EQ(mapped.at(page_size), static_cast<void*>(second_page));
+  EXPECT_NONFATAL_FAILURE(EXPECT_EQ(mapped.at(2 * page_size), nullptr), "out of range");
+  EXPECT_NONFATAL_FAILURE(EXPECT_EQ(mapped.at<uint32_t>(2 * page_size - 2), nullptr),
+                          "out of range");
+  mapped.as<uint8_t>()[0] = 0xAB;
+  *second_page = 0xCD;
+  EXPECT_EQ(mapped.as<uint8_t>()[0], 0xAB);
+  EXPECT_EQ(mapped.as<uint8_t>()[page_size], 0xCD);
 
   test_helper::ScopedMMap* self = &mapped;
   mapped = std::move(*self);

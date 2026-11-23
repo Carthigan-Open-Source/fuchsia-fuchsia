@@ -47,12 +47,11 @@ class MlockProcTest : public ProcTestBase {
   // of the read-write memory in `start`.
   static fit::result<int, test_helper::ScopedMMap> MapIsolated(size_t size, uint8_t** start) {
     const size_t page_size = sysconf(_SC_PAGE_SIZE);
-    auto mapping = test_helper::ScopedMMap::MMap(nullptr, size + 2 * page_size, PROT_NONE,
-                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto mapping = test_helper::ScopedMMap::MMapAnon(size + 2 * page_size, PROT_NONE);
     if (mapping.is_error()) {
       return mapping;
     }
-    *start = reinterpret_cast<uint8_t*>(mapping->mapping()) + page_size;
+    *start = mapping->as<uint8_t>() + page_size;
     if (mprotect(*start, size, PROT_READ | PROT_WRITE) != 0) {
       return fit::error(errno);
     }
@@ -64,12 +63,11 @@ class MlockProcTest : public ProcTestBase {
 
 TEST_F(MlockProcTest, UnalignedAddress) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
-  auto mapped_page = reinterpret_cast<uint8_t*>(mapping->mapping());
-  ASSERT_EQ(mlock(reinterpret_cast<void*>(mapped_page + 10), page_size - 10), 0) << strerror(errno);
+  auto mapped_page = mapping->as<uint8_t>();
+  ASSERT_EQ(mlock(mapped_page + 10, page_size - 10), 0) << strerror(errno);
 
   auto smap = FindMemoryMappingExt(mapping->mapping());
   ASSERT_NE(smap, std::nullopt);
@@ -78,8 +76,7 @@ TEST_F(MlockProcTest, UnalignedAddress) {
 
 TEST_F(MlockProcTest, UnlignedLength) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   ASSERT_EQ(mlock(mapping->mapping(), page_size - 10), 0) << strerror(errno);
@@ -91,19 +88,18 @@ TEST_F(MlockProcTest, UnlignedLength) {
 
 TEST_F(MlockProcTest, RoundingIsCorrect) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size * 2, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size * 2, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   // Ask to lock two bytes, starting one byte before the page boundary. This should produce a 2-page
   // lock.
-  auto midpoint = reinterpret_cast<uint8_t*>(mapping->mapping()) + page_size;
+  auto midpoint = mapping->as<uint8_t>() + page_size;
   ASSERT_EQ(mlock(midpoint - 1, 2), 0) << strerror(errno);
 
   auto smap = FindMemoryMappingExt(mapping->mapping());
   ASSERT_NE(smap, std::nullopt);
-  ASSERT_EQ(smap->start, reinterpret_cast<uintptr_t>(mapping->mapping()));
-  ASSERT_EQ(smap->end, reinterpret_cast<uintptr_t>(mapping->mapping()) + (2 * page_size));
+  ASSERT_EQ(smap->start, mapping->address());
+  ASSERT_EQ(smap->end, mapping->address() + (2 * page_size));
   ASSERT_TRUE(smap->ContainsFlag("lo")) << *smap;
 }
 
@@ -251,14 +247,12 @@ TEST_F(MlockProcTest, ZeroLengthExceedingRlimitMemlock) {
 
 TEST_F(MlockProcTest, SplitMapping) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size * 3, PROT_READ,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(page_size * 3, PROT_READ);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
-  auto first_page = reinterpret_cast<uint8_t*>(mapping->mapping());
-  auto first_addr = reinterpret_cast<uintptr_t>(first_page);
-  auto second_page = reinterpret_cast<void*>(first_page + page_size);
-  auto second_addr = reinterpret_cast<uintptr_t>(second_page);
+  auto first_addr = mapping->address();
+  auto second_page = mapping->at(page_size);
+  auto second_addr = first_addr + page_size;
   auto third_addr = second_addr + page_size;
 
   // Lock the middle page of the mapping.
@@ -288,23 +282,21 @@ TEST_F(MlockProcTest, MlockOnePageIncreasesVmLck) {
   const size_t map_size = 2 * page_size;
 
   // Map 2 private-anonymous pages.
-  auto mapping = test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE,
-                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto mapping = test_helper::ScopedMMap::MMapAnon(map_size);
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   // Touch them to ensure non-zero number of committed bytes.
-  reinterpret_cast<volatile char*>(mapping->mapping())[0] = 'a';
-  reinterpret_cast<volatile char*>(mapping->mapping())[page_size] = 'a';
+  mapping->as<volatile char>()[0] = 'a';
+  mapping->as<volatile char>()[page_size] = 'a';
 
   // Record the `VmLck` value.
   auto vmlck_before = GetVmLckInKb();
   ASSERT_NE(vmlck_before, std::nullopt);
 
   // Test that locking any of the two pages results in the increase of VmLck by one page
-  for (int i = 0; i < 2; i++) {
+  for (size_t i = 0; i < 2; i++) {
     // Lock one page.
-    ASSERT_EQ(mlock(reinterpret_cast<uint8_t*>(mapping->mapping()) + (i * page_size), page_size), 0)
-        << strerror(errno);
+    ASSERT_EQ(mlock(mapping->at(i * page_size), page_size), 0) << strerror(errno);
 
     // Record the `VmLck` value again.
     auto vmlck_after = GetVmLckInKb();
@@ -314,9 +306,7 @@ TEST_F(MlockProcTest, MlockOnePageIncreasesVmLck) {
     EXPECT_GT(*vmlck_after, *vmlck_before);
     EXPECT_EQ(*vmlck_after - *vmlck_before, page_size / 1024);
 
-    ASSERT_EQ(munlock(reinterpret_cast<uint8_t*>(mapping->mapping()) + (i * page_size), page_size),
-              0)
-        << strerror(errno);
+    ASSERT_EQ(munlock(mapping->at(i * page_size), page_size), 0) << strerror(errno);
   }
 }
 

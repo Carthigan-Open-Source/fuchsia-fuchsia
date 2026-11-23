@@ -69,13 +69,13 @@ TEST(ReadWriteTest, DISABLED_PartialWrite) {
   ASSERT_TRUE(temp_file);
 
   // Allocate 2 pages and remove permission from the second.
-  constexpr size_t kPageSize = 4096;
-  const size_t size = 2 * kPageSize;
-  void* addr = mmap(0, size, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
-  ASSERT_TRUE(addr);
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t size = 2 * page_size;
+  auto mapping =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(size, PROT_READ));
 
-  void* bad_addr = reinterpret_cast<char*>(addr) + kPageSize;
-  ASSERT_EQ(0, mprotect(bad_addr, kPageSize, PROT_NONE));
+  void* bad_addr = mapping.at(page_size);
+  ASSERT_EQ(0, mprotect(bad_addr, page_size, PROT_NONE));
 
   // Complete bad write.
   errno = 0;
@@ -85,15 +85,13 @@ TEST(ReadWriteTest, DISABLED_PartialWrite) {
 
   // Partial write, should write the first page and stop on the (invalid) second one.
   errno = 0;
-  sresult = write(temp_file.fd(), addr, size);
-  EXPECT_EQ(ssize_t(kPageSize), sresult);
+  sresult = write(temp_file.fd(), mapping.mapping(), size);
+  EXPECT_EQ(ssize_t(page_size), sresult);
   EXPECT_EQ(0, errno);
 
   // The seek offset should reflect the last partial write.
   off_t off = lseek(temp_file.fd(), 0, SEEK_CUR);
-  EXPECT_EQ(off_t(kPageSize), off);
-
-  munmap(addr, size);
+  EXPECT_EQ(off_t(page_size), off);
 }
 
 TEST(ReadWriteTest, PwriteOAppendAtomicity) {
