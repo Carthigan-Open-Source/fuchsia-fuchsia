@@ -226,6 +226,9 @@ pub struct DriverDml {
     pub composite_name: Option<String>,
     #[serde(default)]
     pub include: Vec<String>,
+    /// Whether the generated CML includes `inspect/client.shard.cml`. Defaults to true.
+    #[serde(default = "default_true")]
+    pub include_inspect: bool,
     #[serde(default)]
     pub program: Value,
     #[serde(default)]
@@ -242,6 +245,10 @@ pub struct DriverDml {
     pub driver_configs: Vec<DriverConfigDef>,
     #[serde(default)]
     pub service_constraints: Vec<ServiceConstraintDef>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]

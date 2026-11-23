@@ -21,6 +21,11 @@
             },
             "default": []
         },
+        "include_inspect": {
+            "type": "boolean",
+            "description": "Driver manifest only: whether the generated CML includes 'inspect/client.shard.cml' (default: true). 'syslog/client.shard.cml' is always included.",
+            "default": true
+        },
         "program": {
             "$ref": "#/definitions/Program",
             "description": "Execution parameters, binary paths, driver dispatcher options, and bind rules for the driver component."
@@ -155,8 +160,19 @@
                     "type": "object",
                     "properties": {
                         "neq": {
-                            "$ref": "#/definitions/PropertyValue",
-                            "description": "Inequality value to match (generates '<key> != <value>;')."
+                            "description": "Inequality value to match (generates '<key> != <value>;'). A list generates one inequality per value.",
+                            "oneOf": [
+                                {
+                                    "$ref": "#/definitions/PropertyValue"
+                                },
+                                {
+                                    "type": "array",
+                                    "items": {
+                                        "$ref": "#/definitions/PropertyValue"
+                                    },
+                                    "minItems": 1
+                                }
+                            ]
                         }
                     },
                     "required": [
@@ -314,10 +330,11 @@
                 },
                 "one_of": {
                     "type": "array",
-                    "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...').",
+                    "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...'). An alternative may contain its own 'one_of' to emit a nested conditional inside its branch.",
                     "items": {
                         "$ref": "#/definitions/DmlBind"
-                    }
+                    },
+                    "minItems": 1
                 },
                 "rules": {
                     "type": "object",
@@ -392,7 +409,8 @@
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/DmlBind"
-                    }
+                    },
+                    "minItems": 1
                 },
                 "rules": {
                     "type": "object",
@@ -437,12 +455,26 @@
                     }
                 },
                 "bind": {
-                    "$ref": "#/definitions/DmlBind",
-                    "description": "Structured bind rules for non-composite drivers. Note: string bind file paths are not supported."
+                    "description": "Structured bind rules for non-composite drivers, or (driver manifests only) false for a driver without bind rules (no bind file is generated and the CML has no 'program.bind'; requires 'disable_autobind = true' on the GN fuchsia_driver_dml target). Note: string bind file paths are not supported.",
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/DmlBind"
+                        },
+                        {
+                            "const": false
+                        }
+                    ]
                 },
                 "requirements": {
-                    "$ref": "#/definitions/DmlBind",
-                    "description": "Alias for 'bind'."
+                    "description": "Alias for 'bind'.",
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/DmlBind"
+                        },
+                        {
+                            "const": false
+                        }
+                    ]
                 },
                 "driver_name": {
                     "type": "string",

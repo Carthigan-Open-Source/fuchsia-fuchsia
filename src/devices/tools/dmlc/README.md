@@ -20,7 +20,9 @@ board FIDL binaries, and auto-generated C++ / Rust metadata parser libraries.
 * **Unified Manifests**: Define component lifecycle, service capabilities, and hardware bind rules in one file.
 * **Hardware Bus Blocks**: Native support for **Platform Bus**, **PCI**, **USB**, **ACPI**, and **Devicetree**.
 * **Composite Binding**: Automatic parent node binding, optional parents, and `match_name: true` matching.
-* **Conditional Branching**: Declarative `one_of` branches and `accept` value lists.
+* **Conditional Branching**: Declarative `one_of` branches (which can be nested), `accept` value lists, and `neq` inequality rules (a single value or a list).
+* **Drivers Without Bind Rules**: `program: { bind: false }` omits `program.bind` from the CML (pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target; the Bazel rule does not support this yet).
+* **Default Shards**: The generated CML includes `syslog/client.shard.cml` and, unless `include_inspect: false` is set, `inspect/client.shard.cml`.
 * **Automatic Init Step Filtering**: Automatically configures init step bind rules (`fuchsia.gpio.Init`, etc.) and filters them out of runtime CML.
 * **Schema-Driven Metadata Parsers**: Auto-generates type-safe C++ and Rust parsers from embedded Draft-07 JSON Schemas.
 * **Board Topology Compilation**: Compiles board manifests, capability offers, and metadata mappings directly to FIDL board configs.

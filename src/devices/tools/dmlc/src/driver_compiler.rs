@@ -32,6 +32,17 @@ fn check_no_legacy_pci_fields(val: &Value) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Sets `node_name` to the parent's name for `match_name: true`, including in nested `one_of`
+/// alternatives.
+fn fill_match_name(bind: &mut DmlBind, parent_name: &str) {
+    if bind.match_name == Some(true) && bind.node_name.is_none() {
+        bind.node_name = Some(Value::String(parent_name.to_string()));
+    }
+    for alt in bind.one_of.iter_mut().flatten() {
+        fill_match_name(alt, parent_name);
+    }
+}
+
 pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow::Error> {
     let driver_dml = load_driver_dml(Path::new(&args.input_file))?;
     let driver_name = &driver_dml.name;
@@ -118,6 +129,9 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         bind_config.composite_name = Some(comp_name.clone());
     }
     let mut has_explicit_bind_block = false;
+    // `program.bind: false` declares a driver without bind rules: no bind file is generated and
+    // the CML has no `program.bind`.
+    let mut has_bind_rules = true;
     if let Some(obj) = driver_dml.program.as_object() {
         if let Some(bind_val) = obj.get("requirements").or_else(|| obj.get("bind")) {
             if bind_val.is_string() {
@@ -125,17 +139,25 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                     "DML does not support string 'program.bind'. Bind rules should be specified as a structured object or under 'use' for composite drivers."
                 );
             }
-            check_no_legacy_pci_fields(bind_val)?;
-            bind_config = serde_json::from_value(bind_val.clone())
-                .context("Failed to parse structured 'requirements' block in DML program")?;
-            if bind_config.protocol.is_none() {
-                if let Some(usb) = &bind_config.usb {
-                    if let Some(bp) = &usb.bind_protocol {
-                        bind_config.protocol = Some(bp.clone());
+            if *bind_val == Value::Bool(false) {
+                has_bind_rules = false;
+            } else if bind_val.is_boolean() {
+                anyhow::bail!(
+                    "'program.bind' (or 'program.requirements') accepts a structured object, or `false` for a driver without bind rules."
+                );
+            } else {
+                check_no_legacy_pci_fields(bind_val)?;
+                bind_config = serde_json::from_value(bind_val.clone())
+                    .context("Failed to parse structured 'requirements' block in DML program")?;
+                if bind_config.protocol.is_none() {
+                    if let Some(usb) = &bind_config.usb {
+                        if let Some(bp) = &usb.bind_protocol {
+                            bind_config.protocol = Some(bp.clone());
+                        }
                     }
                 }
+                has_explicit_bind_block = true;
             }
-            has_explicit_bind_block = true;
         }
     }
 
@@ -212,17 +234,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                         .context("Failed to parse 'bind' block in use entry")?;
 
                     if let Some(b) = &mut bind {
-                        if b.match_name == Some(true) && b.node_name.is_none() {
-                            b.node_name = Some(serde_json::Value::String(parent_name.to_string()));
-                        }
-                        if let Some(alts) = &mut b.one_of {
-                            for alt in alts {
-                                if alt.match_name == Some(true) && alt.node_name.is_none() {
-                                    alt.node_name =
-                                        Some(serde_json::Value::String(parent_name.to_string()));
-                                }
-                            }
-                        }
+                        fill_match_name(b, parent_name);
                     }
 
                     if primary {
@@ -359,6 +371,18 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             "Composite drivers cannot use 'program.requirements'. Move bind rules to the corresponding 'use' entry."
         ));
     }
+    if !has_bind_rules {
+        if is_composite {
+            return Err(anyhow::anyhow!(
+                "'program.bind: false' (no bind rules) cannot be combined with composite parent 'use' entries, which generate bind rules."
+            ));
+        }
+        if args.bind_output.is_some() {
+            return Err(anyhow::anyhow!(
+                "'program.bind: false' declares a driver without bind rules, but a bind output was requested. Set 'disable_autobind = true' on the GN fuchsia_driver_dml target (the Bazel rule does not support drivers without bind rules)."
+            ));
+        }
+    }
 
     let final_use_entries = de_duplicate_use_entries(&cleaned_use_entries);
 
@@ -381,10 +405,12 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                     Value::String(format!("driver/{}.so", driver_name)),
                 );
             }
-            obj.insert(
-                "bind".to_string(),
-                Value::String(format!("meta/bind/{}.bindbc", driver_name)),
-            );
+            if has_bind_rules {
+                obj.insert(
+                    "bind".to_string(),
+                    Value::String(format!("meta/bind/{}.bindbc", driver_name)),
+                );
+            }
         }
 
         let expose = driver_dml.expose.clone();
@@ -401,8 +427,11 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             }
         }
 
-        let mut includes =
-            vec!["inspect/client.shard.cml".to_string(), "syslog/client.shard.cml".to_string()];
+        let mut includes = Vec::new();
+        if driver_dml.include_inspect {
+            includes.push("inspect/client.shard.cml".to_string());
+        }
+        includes.push("syslog/client.shard.cml".to_string());
         includes.extend(driver_dml.include.clone());
 
         let mut cml = serde_json::json!({
@@ -1261,6 +1290,174 @@ mod tests {
         let parsed_no_facets_cml: Value = serde_json5::from_str(&no_facets_cml_content).unwrap();
         assert!(parsed_no_facets_cml.get("facets").is_none());
         assert!(!no_facets_cml_content.contains("facets:"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn compile_to_cml(test_name: &str, dml_content: &str) -> Result<Value, anyhow::Error> {
+        let temp_dir = std::env::temp_dir().join(test_name);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        std::fs::write(&dml_path, dml_content).unwrap();
+        let cml_path = temp_dir.join("sample.cml");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: None,
+            namespace: None,
+        };
+        let result = compile_driver(&args, "2026")
+            .map(|()| serde_json5::from_str(&std::fs::read_to_string(&cml_path).unwrap()).unwrap());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        result
+    }
+
+    #[test]
+    fn test_compile_driver_include_inspect() {
+        let default_cml =
+            compile_to_cml("test_temp_include_inspect_default", r#"{ name: "sample" }"#).unwrap();
+        assert_eq!(
+            default_cml["include"],
+            serde_json::json!(["inspect/client.shard.cml", "syslog/client.shard.cml"])
+        );
+
+        let no_inspect_cml = compile_to_cml(
+            "test_temp_include_inspect_false",
+            r#"{
+                name: "sample",
+                include_inspect: false,
+                include: [ "driver_component/driver.shard.cml" ],
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            no_inspect_cml["include"],
+            serde_json::json!(["syslog/client.shard.cml", "driver_component/driver.shard.cml"])
+        );
+    }
+
+    #[test]
+    fn test_compile_driver_program_bind_false() {
+        let cml = compile_to_cml(
+            "test_temp_program_bind_false",
+            r#"{
+                name: "sample",
+                program: { bind: false },
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cml["program"],
+            serde_json::json!({ "runner": "driver", "binary": "driver/sample.so" })
+        );
+
+        // `requirements` is an alias of `bind`.
+        let cml = compile_to_cml(
+            "test_temp_program_requirements_false",
+            r#"{
+                name: "sample",
+                program: { requirements: false },
+            }"#,
+        )
+        .unwrap();
+        assert!(cml["program"].get("bind").is_none());
+    }
+
+    #[test]
+    fn test_compile_driver_program_bind_false_errors() {
+        let temp_dir = std::env::temp_dir().join("test_temp_program_bind_false_errors");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let mut args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: Some(temp_dir.join("sample.bind").to_str().unwrap().to_string()),
+            namespace: None,
+        };
+
+        // A bind output cannot be generated for a driver without bind rules.
+        std::fs::write(&dml_path, r#"{ name: "sample", program: { bind: false } }"#).unwrap();
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(err.contains("Set 'disable_autobind = true'"), "Unexpected error: {err}");
+
+        // Composite parents generate bind rules, so they conflict with `bind: false`.
+        args.bind_output = None;
+        std::fs::write(
+            &dml_path,
+            r#"{
+                name: "sample",
+                program: { bind: false },
+                use: [ { service: "fuchsia.hardware.gpio.Service", name: "gpio" } ],
+            }"#,
+        )
+        .unwrap();
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be combined with composite parent"),
+            "Unexpected error: {err}"
+        );
+
+        // Only `false` is accepted as a non-object bind value.
+        std::fs::write(&dml_path, r#"{ name: "sample", program: { bind: true } }"#).unwrap();
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(err.contains("accepts a structured object, or `false`"), "Unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_match_name_nested_one_of() {
+        let temp_dir = std::env::temp_dir().join("test_temp_match_name_nested_one_of");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let dml_content = r#"{
+            name: "sample_match_name_nested",
+            use: [
+                {
+                    service: "fuchsia.hardware.gpio.Service",
+                    name: "gpio-a",
+                    bind: {
+                        one_of: [
+                            {
+                                vid: 1,
+                                one_of: [ { did: 2 }, { match_name: true } ],
+                            },
+                            { vid: 3 },
+                        ],
+                    },
+                },
+            ],
+        }"#;
+
+        let dml_path = temp_dir.join("sample.dml");
+        std::fs::write(&dml_path, dml_content).unwrap();
+        let bind_path = temp_dir.join("sample.bind");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+        };
+
+        compile_driver(&args, "2026").unwrap();
+
+        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
+        assert!(
+            bind_content.contains("        fuchsia.NAME == \"gpio-a\";\n"),
+            "Unexpected bind:\n{bind_content}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

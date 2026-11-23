@@ -204,17 +204,31 @@ fn generate_simple_bind_statements_excluding(
                     }
                     content.push_str("}\n");
                 }
-                Value::Object(map) => {
-                    if let Some(neq_val) = map.get("neq") {
+                Value::Object(map) => match map.get("neq") {
+                    // A list of values emits one inequality per value.
+                    Some(Value::Array(neq_vals)) => {
+                        if neq_vals.is_empty() {
+                            return Err(anyhow!("Empty 'neq' list for rule '{}'", key));
+                        }
+                        for neq_val in neq_vals {
+                            content.push_str(&format!(
+                                "{} != {};\n",
+                                key,
+                                format_bind_val(neq_val)?
+                            ));
+                        }
+                    }
+                    Some(neq_val) => {
                         content.push_str(&format!("{} != {};\n", key, format_bind_val(neq_val)?));
-                    } else {
+                    }
+                    None => {
                         return Err(anyhow!(
                             "Unsupported rule object operator for '{}': {:?} (expected 'neq')",
                             key,
                             map
                         ));
                     }
-                }
+                },
                 _ => {
                     content.push_str(&format!("{} == {};\n", key, format_bind_val(val)?));
                 }
@@ -222,10 +236,6 @@ fn generate_simple_bind_statements_excluding(
         }
     }
     Ok(content)
-}
-
-fn generate_simple_bind_statements(bind: &DmlBind) -> Result<String, anyhow::Error> {
-    generate_simple_bind_statements_excluding(bind, None)
 }
 
 enum TriggerKind {
@@ -434,9 +444,22 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
 }
 
 fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
+    generate_simple_bind_rules_excluding(bind, None)
+}
+
+/// Generates the statements for `bind` (except `trigger`), followed by an `if`/`else` chain for
+/// its `one_of` alternatives. An alternative may itself contain `one_of`, which emits a nested
+/// chain inside that alternative's branch.
+fn generate_simple_bind_rules_excluding(
+    bind: &DmlBind,
+    trigger: Option<&TriggerKind>,
+) -> Result<String, anyhow::Error> {
     let mut content = String::new();
     if let Some(alternatives) = &bind.one_of {
-        content.push_str(&generate_simple_bind_statements(bind)?);
+        if alternatives.is_empty() {
+            return Err(anyhow!("'one_of' must list at least one alternative"));
+        }
+        content.push_str(&generate_simple_bind_statements_excluding(bind, trigger)?);
 
         let mut last_had_trigger = false;
         let num_alts = alternatives.len();
@@ -445,12 +468,24 @@ fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
             let trigger_opt = if is_last { None } else { get_trigger(alt)? };
             let has_trigger = trigger_opt.is_some();
 
+            // Only the last alternative becomes an unconditional `else`; any other alternative
+            // needs a condition, or the alternatives after it would be dropped.
+            if !has_trigger && num_alts > 1 && !is_last {
+                return Err(anyhow!(
+                    "'one_of' alternative {} has no single-valued property to use as its branch condition (only the last alternative may omit one): {:?}",
+                    i,
+                    alt
+                ));
+            }
+
             if i == 0 {
                 if let Some(trigger) = &trigger_opt {
                     content.push_str(&format!("if {} {{\n", trigger.condition_str()));
                     last_had_trigger = true;
                 } else {
-                    return generate_simple_bind_statements(alt);
+                    // A single alternative without a condition is unconditional.
+                    content.push_str(&generate_simple_bind_rules(alt)?);
+                    return Ok(content);
                 }
             } else {
                 if let Some(trigger) = &trigger_opt {
@@ -462,7 +497,7 @@ fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
                 }
             }
 
-            let statements = generate_simple_bind_statements_excluding(alt, trigger_opt.as_ref())?;
+            let statements = generate_simple_bind_rules_excluding(alt, trigger_opt.as_ref())?;
 
             if statements.trim().is_empty() {
                 content.push_str("    true;\n");
@@ -484,7 +519,7 @@ fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
             content.push_str("}\n");
         }
     } else {
-        content.push_str(&generate_simple_bind_statements(bind)?);
+        content.push_str(&generate_simple_bind_statements_excluding(bind, trigger)?);
     }
     Ok(content)
 }
@@ -1057,5 +1092,148 @@ mod tests {
         let content = generate_bind_file("acpi_driver", &bind, &[], "2026").unwrap();
         let expected = "if fuchsia.acpi.HID == \"PNP0C0A\" {\n    fuchsia.BIND_PLATFORM_DEV_VID == 10;\n} else {\n    fuchsia.BIND_PLATFORM_DEV_VID == 20;\n    fuchsia.BIND_ACPI_BUS_TYPE == fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C;\n}";
         assert!(content.contains(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
+    }
+
+    #[test]
+    fn test_generate_bind_file_non_equality_rule_list() {
+        let mut rules = std::collections::HashMap::new();
+        rules.insert(
+            "fuchsia.BIND_PCI_DID".to_string(),
+            serde_json::json!({ "neq": ["0x191b", "0x1912", 7] }),
+        );
+        let bind = DmlBind {
+            pci: Some(crate::parser::PciBind {
+                vid: Some(Value::String("fuchsia.pci.BIND_PCI_VID.INTEL".to_string())),
+                ..Default::default()
+            }),
+            rules: Some(rules),
+            ..Default::default()
+        };
+
+        let content = generate_bind_file("display", &bind, &[], "2026").unwrap();
+        let expected = "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\nfuchsia.BIND_PCI_DID != 0x191b;\nfuchsia.BIND_PCI_DID != 0x1912;\nfuchsia.BIND_PCI_DID != 7;\n";
+        assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
+    }
+
+    #[test]
+    fn test_generate_bind_file_non_equality_rule_empty_list_errors() {
+        let mut rules = std::collections::HashMap::new();
+        rules.insert("fuchsia.BIND_PCI_DID".to_string(), serde_json::json!({ "neq": [] }));
+        let bind = DmlBind { rules: Some(rules), ..Default::default() };
+
+        let err = generate_bind_file("display", &bind, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("Empty 'neq' list for rule 'fuchsia.BIND_PCI_DID'"), "{err}");
+    }
+
+    #[test]
+    fn test_generate_bind_file_nested_one_of() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "service": "fuchsia.hardware.usb.dci.UsbDciService",
+                    "one_of": [
+                        {
+                            "vid": "vendor.VID.DESIGNWARE",
+                            "did": ["vendor.DID.DWC2", "vendor.DID.DWC3"],
+                        },
+                        {
+                            "vid": "vendor.VID.TEST",
+                            "pid": "vendor.PID.USB",
+                            "did": "vendor.DID.VIRTUAL",
+                        },
+                    ],
+                },
+                { "protocol": "fuchsia.usb.BIND_PROTOCOL.DCI" },
+            ],
+        }))
+        .unwrap();
+
+        let content = generate_bind_file("usb_peripheral", &bind, &[], "2026").unwrap();
+        let expected = r#"using fuchsia;
+
+if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
+    if fuchsia.BIND_PLATFORM_DEV_VID == vendor.VID.DESIGNWARE {
+        accept fuchsia.BIND_PLATFORM_DEV_DID {
+          vendor.DID.DWC2,
+          vendor.DID.DWC3,
+        }
+    } else {
+        fuchsia.BIND_PLATFORM_DEV_VID == vendor.VID.TEST;
+        fuchsia.BIND_PLATFORM_DEV_PID == vendor.PID.USB;
+        fuchsia.BIND_PLATFORM_DEV_DID == vendor.DID.VIRTUAL;
+    }
+} else {
+    fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.DCI;
+}
+"#;
+        assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
+    }
+
+    #[test]
+    fn test_generate_bind_file_nested_one_of_keeps_parent_statements() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "compat": "vendor,device",
+                    "rules": { "fuchsia.BIND_COMPOSITE": { "neq": 1 } },
+                    "one_of": [
+                        { "vid": 1 },
+                        { "vid": 2 },
+                    ],
+                },
+                { "vid": 3 },
+            ],
+        }))
+        .unwrap();
+
+        let content = generate_bind_file("nested", &bind, &[], "2026").unwrap();
+        let expected = "if fuchsia.COMPATIBLE == \"vendor,device\" {\n    fuchsia.BIND_COMPOSITE != 1;\n    if fuchsia.BIND_PLATFORM_DEV_VID == 1 {\n        true;\n    } else {\n        fuchsia.BIND_PLATFORM_DEV_VID == 2;\n    }\n} else {\n    fuchsia.BIND_PLATFORM_DEV_VID == 3;\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
+    }
+
+    #[test]
+    fn test_generate_bind_file_one_of_alternative_without_condition_errors() {
+        // A non-last alternative without a single-valued property cannot be a branch condition.
+        for bind_json in [
+            serde_json::json!({
+                "one_of": [ { "did": ["a", "b"] }, { "did": "c" } ],
+            }),
+            serde_json::json!({
+                "one_of": [ { "vid": 1 }, { "one_of": [ { "vid": 2 }, { "vid": 4 } ] }, { "vid": 3 } ],
+            }),
+            serde_json::json!({
+                "one_of": [
+                    {
+                        "service": "fuchsia.sample.Service",
+                        "one_of": [ { "did": ["a", "b"] }, { "did": "c" } ],
+                    },
+                    { "vid": 3 },
+                ],
+            }),
+        ] {
+            let bind: DmlBind = serde_json::from_value(bind_json).unwrap();
+            let err = generate_bind_file("nested", &bind, &[], "2026").unwrap_err().to_string();
+            assert!(err.contains("has no single-valued property"), "Unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn test_generate_bind_file_single_alternative_without_condition() {
+        // A single alternative without a condition keeps the enclosing statements.
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "vid": 1,
+            "one_of": [ { "did": ["x.DID.A", "x.DID.B"] } ],
+        }))
+        .unwrap();
+        let content = generate_bind_file("single", &bind, &[], "2026").unwrap();
+        let expected = "fuchsia.BIND_PLATFORM_DEV_VID == 1;\naccept fuchsia.BIND_PLATFORM_DEV_DID {\n  x.DID.A,\n  x.DID.B,\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
+    }
+
+    #[test]
+    fn test_generate_bind_file_empty_one_of_errors() {
+        let bind = DmlBind { one_of: Some(vec![]), ..Default::default() };
+        let err = generate_bind_file("empty", &bind, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("at least one alternative"), "Unexpected error: {err}");
     }
 }
