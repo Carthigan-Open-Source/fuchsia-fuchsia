@@ -36,7 +36,6 @@ rustc_binary(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "fake_lutex_controller_packaged_bin",
     testonly = True,
@@ -44,7 +43,6 @@ fx_packaged_binary(
     binary_name = "fake_lutex_controller",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "fake_lutex_controller_manifest",
     testonly = True,
@@ -53,7 +51,6 @@ fx_component_manifest(
     manifest = "meta/fake_lutex_controller.cml",
 )
 
-# @bazel2gn:skip
 fx_component(
     name = "fake_lutex_controller",
     testonly = True,

@@ -2,9 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":loom_tests"],
+    visibility = ["//sdk/lib:__pkg__"],
+)
 
 rustc_library(
     name = "fuchsia-loom",
@@ -15,4 +23,28 @@ rustc_library(
     deps = [
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+rustc_library(
+    name = "loom",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_name = "fuchsia_loom",
+    edition = "2024",
+    rustc_flags = ["--cfg=loom"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/lib/fidl/rust_next/fidl_next_protocol:__pkg__"],
+    deps = [
+        "//third_party/rust_crates/vendor:loom",
+    ],
+)
+
+host_rustc_test(
+    name = "loom_tests",
+    srcs = ["tests/loom.rs"],
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_root = "tests/loom.rs",
+    edition = "2024",
+    deps = [":loom"],
 )

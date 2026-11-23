@@ -2,60 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_component("passing_test_component") {
-  component_name = "passing_test"
+# Kept in GN because `//src/sys/test_runners/elf/tests` still subpackages
+# `:elf-test-runner-example-tests` in GN.
+bazel_fuchsia_package("elf-test-runner-example-tests") {
   testonly = true
-  manifest = "meta/passing_test.cml"
-  deps = [ ":passing_test" ]
-}
-
-fuchsia_component("failing_test_component") {
-  component_name = "failing_test"
-  testonly = true
-  manifest = "meta/failing_test.cml"
-  deps = [ ":failing_test" ]
-}
-
-fuchsia_component("arg_test_component") {
-  component_name = "arg_test"
-  testonly = true
-  manifest = "meta/arg_test.cml"
-  deps = [ ":arg_test" ]
-}
-
-fuchsia_component("environ_test_component") {
-  component_name = "environ_test"
-  testonly = true
-  manifest = "meta/environ_test.cml"
-  deps = [ ":environ_test" ]
-}
-
-fuchsia_component("ambient_exec_test_component") {
-  component_name = "ambient_exec_test"
-  testonly = true
-  manifest = "meta/ambient_exec_test.cml"
-  deps = [ ":ambient_exec_test" ]
-}
-
-fuchsia_component("ambient_exec_test_fail_component") {
-  component_name = "ambient_exec_test_fail"
-  testonly = true
-  manifest = "meta/ambient_exec_test_fail.cml"
-  deps = [ ":ambient_exec_test" ]
-}
-
-fuchsia_package("elf-test-runner-example-tests") {
-  testonly = true
-  deps = [
-    ":ambient_exec_test_component",
-    ":ambient_exec_test_fail_component",
-    ":arg_test_component",
-    ":environ_test_component",
-    ":failing_test_component",
-    ":passing_test_component",
-  ]
+  bazel_config = "fuchsia_platform"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -89,10 +42,34 @@ executable("passing_test") {
   configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
 }
 
+fuchsia_component_manifest("passing_test_component-manifest") {
+  testonly = true
+  component_name = "passing_test"
+  manifest = "meta/passing_test.cml"
+}
+
+fuchsia_component("passing_test_component") {
+  testonly = true
+  cm_label = ":passing_test_component-manifest"
+  deps = [ ":passing_test" ]
+}
+
 executable("failing_test") {
   testonly = true
   sources = [ "failing_test.cc" ]
   configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
+}
+
+fuchsia_component_manifest("failing_test_component-manifest") {
+  testonly = true
+  component_name = "failing_test"
+  manifest = "meta/failing_test.cml"
+}
+
+fuchsia_component("failing_test_component") {
+  testonly = true
+  cm_label = ":failing_test_component-manifest"
+  deps = [ ":failing_test" ]
 }
 
 executable("arg_test") {
@@ -101,10 +78,34 @@ executable("arg_test") {
   configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
 }
 
+fuchsia_component_manifest("arg_test_component-manifest") {
+  testonly = true
+  component_name = "arg_test"
+  manifest = "meta/arg_test.cml"
+}
+
+fuchsia_component("arg_test_component") {
+  testonly = true
+  cm_label = ":arg_test_component-manifest"
+  deps = [ ":arg_test" ]
+}
+
 executable("environ_test") {
   testonly = true
   sources = [ "environ_test.cc" ]
   configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
+}
+
+fuchsia_component_manifest("environ_test_component-manifest") {
+  testonly = true
+  component_name = "environ_test"
+  manifest = "meta/environ_test.cml"
+}
+
+fuchsia_component("environ_test_component") {
+  testonly = true
+  cm_label = ":environ_test_component-manifest"
+  deps = [ ":environ_test" ]
 }
 if (is_fuchsia) {
   executable("ambient_exec_test") {
@@ -113,4 +114,28 @@ if (is_fuchsia) {
     configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
     deps = [ "//zircon/system/ulib/zx" ]
   }
+}
+
+fuchsia_component_manifest("ambient_exec_test_component-manifest") {
+  testonly = true
+  component_name = "ambient_exec_test"
+  manifest = "meta/ambient_exec_test.cml"
+}
+
+fuchsia_component("ambient_exec_test_component") {
+  testonly = true
+  cm_label = ":ambient_exec_test_component-manifest"
+  deps = [ ":ambient_exec_test" ]
+}
+
+fuchsia_component_manifest("ambient_exec_test_fail_component-manifest") {
+  testonly = true
+  component_name = "ambient_exec_test_fail"
+  manifest = "meta/ambient_exec_test_fail.cml"
+}
+
+fuchsia_component("ambient_exec_test_fail_component") {
+  testonly = true
+  cm_label = ":ambient_exec_test_fail_component-manifest"
+  deps = [ ":ambient_exec_test" ]
 }

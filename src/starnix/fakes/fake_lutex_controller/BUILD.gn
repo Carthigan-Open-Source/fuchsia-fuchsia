@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-fuchsia_component("fake_lutex_controller") {
-  testonly = true
-  manifest = "meta/fake_lutex_controller.cml"
-  deps = [ ":bin" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -53,4 +45,21 @@ rustc_binary("bin") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
+}
+
+fuchsia_component_manifest("fake_lutex_controller_manifest") {
+  testonly = true
+  component_name = "fake_lutex_controller"
+  manifest = "meta/fake_lutex_controller.cml"
+}
+
+fuchsia_component("fake_lutex_controller") {
+  testonly = true
+  cm_label = ":fake_lutex_controller_manifest"
+  visibility = [
+    ":*",
+    "//src/starnix/fakes:*",
+    "//vendor/google/*",
+  ]
+  deps = [ ":bin" ]
 }

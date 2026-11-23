@@ -12,6 +12,7 @@ test_suite(
         "//sdk/lib/fidl/cpp/tests/conversion:fidl_cpp_conversion_tests_host_test",
         "//sdk/lib/fit-promise/tests:host_tests",
         "//sdk/lib/fit/test:host_tests",
+        "//sdk/lib/fuchsia-loom:host_tests",
         "//sdk/lib/fuzzing/cpp:host_tests",
         "//sdk/lib/stdcompat/test:host_tests",
         "//sdk/lib/syslog/cpp:host_tests",
