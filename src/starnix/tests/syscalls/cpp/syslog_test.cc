@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <lib/stdcompat/string_view.h>
 #include <poll.h>
@@ -42,6 +43,27 @@ constexpr int SYSLOG_ACTION_CONSOLE_LEVEL = 8;
 constexpr int SYSLOG_ACTION_SIZE_UNREAD = 9;
 constexpr int SYSLOG_ACTION_SIZE_BUFFER = 10;
 
+// Reads a single record from `/dev/kmsg`, retrying on `EINTR` and `EPIPE` up to
+// a fixed attempt limit. Per Linux's Documentation/ABI/testing/dev-kmsg, when
+// messages get overwritten in the circular buffer while `/dev/kmsg` is kept
+// open, the next `read()` returns `-1` with `errno == EPIPE` and updates the
+// seek position to the next available record for subsequent reads.
+ssize_t ReadDevKmsgRecord(int fd, char *buf, size_t buf_size) {
+  constexpr int kMaxAttempts = 10;
+  int attempts = 0;
+  while (attempts < kMaxAttempts) {
+    ssize_t size_read = read(fd, buf, buf_size);
+    if (size_read != -1) {
+      return size_read;
+    }
+    if (errno != EINTR && errno != EPIPE) {
+      break;
+    }
+    ++attempts;
+  }
+  return -1;
+}
+
 class SyslogTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -63,8 +85,8 @@ TEST_F(SyslogTest, ReadDevKmsg) {
 
   char read_buffer[4096];
   do {
-    ssize_t size_read = read(kmsg_fd, read_buffer, sizeof(read_buffer) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(kmsg_fd, read_buffer, sizeof(read_buffer) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     read_buffer[size_read] = '\0';
   } while (strstr(read_buffer, "Hello from the dev/kmsg test") == nullptr);
 
@@ -128,14 +150,14 @@ TEST_F(SyslogTest, Read) {
 
   // Check that all logs are present when reading from /dev/kmsg.
   do {
-    ssize_t size_read = read(kmsg_fd, buf, sizeof(buf) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(kmsg_fd, buf, sizeof(buf) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
   } while (strstr(buf, "SyslogRead -- first") == nullptr);
 
   while (strstr(buf, "SyslogRead -- second") == nullptr) {
-    ssize_t size_read = read(kmsg_fd, buf, sizeof(buf) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(kmsg_fd, buf, sizeof(buf) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
   }
 
@@ -199,8 +221,8 @@ TEST_F(SyslogTest, NonBlockingRead) {
   char buf[4096];
   ssize_t size_read;
   do {
-    size_read = read(fd, buf, sizeof(buf));
-  } while (size_read >= 0 || (size_read == -1 && errno == EINTR));
+    size_read = ReadDevKmsgRecord(fd, buf, sizeof(buf));
+  } while (size_read > 0);
   EXPECT_EQ(size_read, -1);
   EXPECT_EQ(errno, EAGAIN);
   close(fd);
@@ -274,8 +296,8 @@ TEST_F(SyslogTest, DevKmsgSeekSet) {
   // Advance until we have read the log written above.
   char buf[4096];
   do {
-    ssize_t size_read = read(fd, buf, sizeof(buf) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(fd, buf, sizeof(buf) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
   } while (strstr(buf, "DevKmsgSeekSet: hello") == nullptr);
 
@@ -285,8 +307,8 @@ TEST_F(SyslogTest, DevKmsgSeekSet) {
   // We see the previous log again. If we had not done SEEK_SET,0. This would hang until some
   // unseen log arrives.
   do {
-    ssize_t size_read = read(fd, buf, sizeof(buf) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(fd, buf, sizeof(buf) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
   } while (strstr(buf, "DevKmsgSeekSet: hello") == nullptr);
 
@@ -305,8 +327,8 @@ TEST_F(SyslogTest, DevKmsgSeekEnd) {
   // Ensure the log has been written.
   char buf[4096];
   do {
-    ssize_t size_read = read(fd, buf, sizeof(buf) - 1);
-    ASSERT_GT(size_read, 0);
+    ssize_t size_read = ReadDevKmsgRecord(fd, buf, sizeof(buf) - 1);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
   } while (strstr(buf, "DevKmsgSeekEnd: hello") == nullptr);
   close(fd);
@@ -324,14 +346,19 @@ TEST_F(SyslogTest, DevKmsgSeekEnd) {
   write(fd, bye_message, strlen(bye_message));
 
   // We should see the second log but never the first one.
+  // Do not swallow EPIPE here: because we sought to SEEK_END right before
+  // writing `bye_message`, EPIPE would indicate records after SEEK_END (and
+  // potentially `bye_message` itself) were overwritten.
   buf[0] = '\0';
   do {
     ssize_t size_read = read(fd, buf, sizeof(buf) - 1);
     if (size_read < 0 && (errno == EAGAIN || errno == EINTR)) {
-      usleep(1000);
+      if (errno == EAGAIN) {
+        usleep(1000);
+      }
       continue;
     }
-    ASSERT_GT(size_read, 0);
+    ASSERT_GT(size_read, 0) << (size_read < 0 ? strerror(errno) : "unexpected EOF");
     buf[size_read] = '\0';
     EXPECT_EQ(strstr(buf, "DevKmsgSeekEnd: hello"), nullptr);
   } while (strstr(buf, "DevKmsgSeekEnd: bye") == nullptr);
@@ -465,8 +492,8 @@ TEST_P(SyslogAccessTest, DevKmsgRead) {
 
     test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
     char buf[4096];
-    EXPECT_THAT(read(fd.get(), &buf, 4096),
-                AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN)));
+    EXPECT_THAT(read(fd.get(), &buf, 4096), AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN),
+                                                  SyscallFailsWithErrno(EPIPE)));
   } else {
     EXPECT_FALSE(fd);
   }
