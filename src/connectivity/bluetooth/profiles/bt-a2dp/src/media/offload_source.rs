@@ -138,7 +138,8 @@ impl Builder {
                     sampling_frequency: Some(sampling_frequency),
                     bits_per_sample: Some(bredr::AudioBitsPerSample::Bps16),
                     channel_mode: Some(channel_mode),
-                    encoded_bit_rate: Some(328),
+                    // TODO(https://fxbug.dev/589723337): Compute SBC bitrate from codec settings.
+                    encoded_bit_rate: Some(328_000),
                     encoder_settings: Some(bredr::AudioEncoderSettings::Sbc(settings)),
                     ..Default::default()
                 }
@@ -538,6 +539,7 @@ mod tests {
                     Some(bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default())),
                     configuration.codec
                 );
+                assert_eq!(Some(328_000), configuration.encoded_bit_rate);
                 controller
             }
             x => panic!("expected to start audio offload, got {x:?}"),

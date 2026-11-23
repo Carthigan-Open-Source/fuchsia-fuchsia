@@ -136,13 +136,31 @@ type AudioEncoderSettings = flexible union {
 };
 
 type AudioOffloadConfiguration = table {
+    /// The audio codec to use for offloading.
+    /// Required.
     1: codec AudioOffloadFeatures;
+    /// Maximum latency allowed in milliseconds before queued packets are
+    /// flushed.
+    /// Optional. If omitted, automatic flushing is disabled.
     2: max_latency uint16;
+    /// Whether SCMS-T content protection is enabled.
+    /// Optional. If omitted, SCMS-T content protection is disabled.
     3: scms_t_enable bool;
+    /// The sampling frequency of the audio stream.
+    /// Required.
     4: sampling_frequency AudioSamplingFrequency;
+    /// The number of bits per sample of the audio stream.
+    /// Required.
     5: bits_per_sample AudioBitsPerSample;
+    /// The channel mode of the audio stream.
+    /// Required.
     6: channel_mode AudioChannelMode;
+    /// The encoded audio bitrate in bits per second. Must be at most
+    /// 16,777,215.
+    /// Optional. If omitted, the bitrate is unspecified/unused.
     7: encoded_bit_rate uint32;
+    /// Codec-specific encoder settings.
+    /// Required.
     8: encoder_settings AudioEncoderSettings;
 };
 
