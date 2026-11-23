@@ -135,14 +135,23 @@ impl CommandQueueWithWaitQueue {
         Some(queued)
     }
 
+    /// Enqueues `command` without notifying waiters.
+    ///
+    /// Returns `true` if waiters should be notified (i.e., `command` is not
+    /// `DeferredTransactionComplete`), in which case callers must notify `command_event` and
+    /// `poll_waiters` after dropping outer locks.
+    pub fn push_back_without_notify(&mut self, command: QueuedCommand) -> bool {
+        let notify = !matches!(command.command, Command::DeferredTransactionComplete);
+        crate::trace::on_command_enqueued(&command.command, command.trace_id);
+        self.commands.push_back(command);
+        notify
+    }
+
     /// Enqueues `command` and notifies the waiters, unless `command` is a
     /// `DeferredTransactionComplete`: it is only read along with the next command, so it does not
     /// make the binder readable on its own.
     pub fn push_back(&mut self, command: QueuedCommand) {
-        crate::trace::on_command_enqueued(&command.command, command.trace_id);
-        let notify = !matches!(command.command, Command::DeferredTransactionComplete);
-        self.commands.push_back(command);
-        if notify {
+        if self.push_back_without_notify(command) {
             self.notify_waiters();
         }
     }
@@ -333,6 +342,12 @@ impl BinderThread {
     /// transaction.
     pub fn try_assign_owner(&self, worker_thread: &Arc<zx::Thread>) {
         let _ = self.command_event.assign_new_owner(worker_thread);
+    }
+
+    /// Notifies this thread and its FD pollers that a command is readable.
+    pub fn notify_command_waiters(&self) {
+        self.command_event.notify();
+        self.command_queue_poll_waiters.notify_fd_events(FdEvents::POLLIN);
     }
 
     /// Acquire the lock to the binder thread's mutable state.

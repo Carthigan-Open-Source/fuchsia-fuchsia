@@ -633,18 +633,13 @@ impl BinderDriver {
 
                 let wait_state =
                     release_iter_after!(target_binder_procs, current_task.kernel(), {
-                        let freeze_locks =
-                            target_binder_procs.iter().map(|p| &p.freeze_state).collect::<Vec<_>>();
-                        // Do not allow freezing process with more than 16 binders as lockdep
-                        // doesn't support it.
-                        if freeze_locks.len() > 16 {
-                            return error!(ENOTSUP);
-                        }
                         let state_locks =
                             target_binder_procs.iter().map(|p| &p.state).collect::<Vec<_>>();
+                        let freeze_locks =
+                            target_binder_procs.iter().map(|p| &p.freeze_state).collect::<Vec<_>>();
 
-                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
                         let mut target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
                         if !freezing {
                             let mut procs_to_wake = Vec::new();
                             for (proc, (bp_freeze, bp_state)) in target_binder_procs.iter().zip(
@@ -652,14 +647,15 @@ impl BinderDriver {
                                     .iter_mut()
                                     .zip(target_binder_procs_state_locked.iter_mut()),
                             ) {
-                                let (notifications, should_wake) = bp_freeze.thaw(bp_state);
+                                let (notifications, should_wake) =
+                                    bp_freeze.thaw(&proc.weak_self, bp_state);
                                 pending_notifications.extend(notifications);
                                 if should_wake {
                                     procs_to_wake.push(proc);
                                 }
                             }
-                            drop(target_binder_procs_state_locked);
                             drop(target_binder_procs_freeze_locked);
+                            drop(target_binder_procs_state_locked);
                             for proc in &target_binder_procs {
                                 proc.freeze_waiters.notify_all();
                             }
@@ -682,9 +678,12 @@ impl BinderDriver {
                             .zip(target_binder_procs_state_locked.iter())
                             .any(|(proc, state)| proc.has_pending_transactions(state))
                         {
-                            for bp in target_binder_procs_freeze_locked.iter_mut() {
+                            for (proc, bp) in target_binder_procs
+                                .iter()
+                                .zip(target_binder_procs_freeze_locked.iter_mut())
+                            {
                                 bp.begin_freeze();
-                                pending_notifications.extend(bp.notify_frozen());
+                                pending_notifications.extend(bp.notify_frozen(&proc.weak_self));
                             }
                             return Ok(None);
                         }
@@ -723,8 +722,8 @@ impl BinderDriver {
                                 procs_to_wake.push(proc.deref());
                             }
                         }
-                        drop(state_locked);
                         drop(freeze_locked);
+                        drop(state_locked);
                         for proc in procs_to_wake {
                             proc.wake_process_and_available_thread();
                         }
@@ -739,12 +738,12 @@ impl BinderDriver {
                                 Some((proc.upgrade()?, *expected_gen))
                             })
                             .collect::<Vec<_>>();
-                        let freeze_locks =
-                            live_procs.iter().map(|(p, _)| &p.freeze_state).collect::<Vec<_>>();
                         let state_locks =
                             live_procs.iter().map(|(p, _)| &p.state).collect::<Vec<_>>();
-                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
+                        let freeze_locks =
+                            live_procs.iter().map(|(p, _)| &p.freeze_state).collect::<Vec<_>>();
                         let target_binder_procs_state_locked = ordered_lock_vec(&state_locks);
+                        let mut target_binder_procs_freeze_locked = ordered_lock_vec(&freeze_locks);
 
                         let timed_out = match wait_res {
                             Ok(()) => false,
@@ -780,9 +779,12 @@ impl BinderDriver {
                                 .zip(target_binder_procs_state_locked.iter())
                                 .any(|((proc, _), state)| proc.has_pending_transactions(state))
                         {
-                            target_binder_procs_freeze_locked.iter_mut().for_each(|bp| {
-                                pending_notifications.extend(bp.notify_frozen());
-                            });
+                            live_procs
+                                .iter()
+                                .zip(target_binder_procs_freeze_locked.iter_mut())
+                                .for_each(|((proc, _), bp)| {
+                                    pending_notifications.extend(bp.notify_frozen(&proc.weak_self));
+                                });
                             break;
                         } else if thawed || timed_out {
                             rollback_freezes(
@@ -795,9 +797,8 @@ impl BinderDriver {
                     }
                 }
 
-                for (proc, cmd) in pending_notifications {
-                    proc.enqueue_command(cmd.into());
-                    proc.release(current_task.kernel());
+                for notification in pending_notifications {
+                    notification.dispatch(current_task.kernel());
                 }
                 return Ok(SUCCESS);
             }
@@ -823,8 +824,8 @@ impl BinderDriver {
                 let mut has_pending_txns = false;
                 release_iter_after!(target_binder_procs, current_task.kernel(), {
                     target_binder_procs.iter().for_each(|binder_proc| {
-                        let freeze_state = binder_proc.freeze_state.lock();
                         let proc_state = binder_proc.state.lock();
+                        let freeze_state = binder_proc.freeze_state.lock();
                         has_sync_recv |= freeze_state.freeze_status.has_sync_recv;
                         has_async_recv |= freeze_state.freeze_status.has_async_recv;
                         has_pending_txns |= binder_proc.has_pending_transactions(&proc_state);
@@ -1307,21 +1308,24 @@ impl BinderDriver {
                 // Re-check `target_proc.freeze_state` while holding `target_proc.state` to avoid
                 // racing with a concurrent `BINDER_FREEZE` during `copy_transaction_buffers`.
                 {
-                    let mut freeze_state = target_proc.freeze_state.lock();
-                    let is_target_frozen = freeze_state.freeze_status.frozen;
-                    if is_target_frozen {
-                        freeze_state.freeze_status.has_sync_recv |= !oneway;
-                        freeze_state.freeze_status.has_async_recv |= oneway;
-                        if !oneway {
-                            drop(freeze_state);
-                            transaction_state.release(());
-                            if let Some(shared_memory) = target_proc.shared_memory.lock().as_mut() {
-                                let _ = shared_memory.free_buffer(buffers.data.address);
-                            }
-                            return Err(TransactionError::Frozen);
-                        }
-                    }
                     let mut target_proc_state = target_proc.lock();
+                    let is_target_frozen = {
+                        let mut freeze_state = target_proc.freeze_state.lock();
+                        let is_target_frozen = freeze_state.freeze_status.frozen;
+                        if is_target_frozen {
+                            freeze_state.freeze_status.has_sync_recv |= !oneway;
+                            freeze_state.freeze_status.has_async_recv |= oneway;
+                        }
+                        is_target_frozen
+                    };
+                    if is_target_frozen && !oneway {
+                        drop(target_proc_state);
+                        transaction_state.release(());
+                        if let Some(shared_memory) = target_proc.shared_memory.lock().as_mut() {
+                            let _ = shared_memory.free_buffer(buffers.data.address);
+                        }
+                        return Err(TransactionError::Frozen);
+                    }
 
                     // Register the transaction buffer. Oneway transactions sent to an already
                     // frozen process are buffered until thaw/unfreeze and do not count as pending
@@ -1352,9 +1356,11 @@ impl BinderDriver {
                         );
 
                         // Oneway transactions are enqueued on the binder object and processed one
-                        // at a time. Keep `freeze_state` and `target_proc_state` locked while
-                        // locking `object` and enqueueing so a post-freeze oneway transaction
-                        // cannot overtake a pre-freeze oneway transaction.
+                        // at a time. Keep `target_proc_state` locked while locking `object` and
+                        // enqueueing so a concurrent `BINDER_FREEZE`/`thaw`/`cancel_freeze` (which
+                        // acquires `state` before `freeze_state`) and `handle_free_buffer` cannot
+                        // interleave and a post-freeze oneway transaction cannot overtake a
+                        // pre-freeze oneway transaction.
                         let mut object_state = object.lock();
                         if object_state.handling_oneway_transaction {
                             // Currently, a oneway transaction is being handled. Queue this one so
@@ -1376,7 +1382,6 @@ impl BinderDriver {
                         on_command_enqueued(&queued.command, queued.trace_id);
                         target_proc_state.command_queue.push_back(queued);
                         drop(target_proc_state);
-                        drop(freeze_state);
 
                         if !is_target_frozen {
                             target_proc.wake_process_and_available_thread();

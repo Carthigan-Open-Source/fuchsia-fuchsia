@@ -1190,6 +1190,49 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST_F(BinderTest, FreezeWithMoreThan16BinderFds) {
+  using namespace starnix_binder;
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  auto ready = test_helper::MakeRendezvous();
+  test_helper::ScopedPipe done;
+
+  pid_t target_pid = fork_helper.RunInForkedProcess([&] {
+    constexpr size_t kBinderFdCount = 20;
+    std::vector<fbl::unique_fd> binders;
+    binders.reserve(kBinderFdCount);
+    for (size_t i = 0; i < kBinderFdCount; ++i) {
+      fbl::unique_fd fd = OpenBinder(TestPath("binderfs"));
+      ASSERT_TRUE(fd) << strerror(errno);
+      binders.push_back(std::move(fd));
+    }
+
+    done.WriteSide().reset();
+    ready.poker.poke();
+    WaitUntilReadable(done.ReadSide());
+  });
+  ready.poker = test_helper::Poker();
+  ready.holder.hold();
+  ASSERT_GT(target_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  fbl::unique_fd binder = OpenBinder(TestPath("binderfs"));
+  ASSERT_TRUE(binder) << strerror(errno);
+
+  binder_freeze_info freeze_info = {
+      .pid = static_cast<uint32_t>(target_pid),
+      .enable = 1,
+      .timeout_ms = 0,
+  };
+  EXPECT_THAT(ioctl(binder.get(), BINDER_FREEZE, &freeze_info), SyscallSucceeds());
+
+  freeze_info.enable = 0;
+  EXPECT_THAT(ioctl(binder.get(), BINDER_FREEZE, &freeze_info), SyscallSucceeds());
+
+  ASSERT_THAT(write(done.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
 TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;

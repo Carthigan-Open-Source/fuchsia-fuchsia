@@ -5845,7 +5845,7 @@ pub mod tests {
             );
 
             // Freeze the receiver process.
-            receiver.proc.freeze_state.lock().freeze();
+            receiver.proc.freeze_state.lock().freeze(&receiver.proc.weak_self);
 
             // Check that there is a frozen reply command for the sending thread.
             assert!(sender.thread.lock().command_queue.commands.is_empty());
@@ -6361,6 +6361,229 @@ pub mod tests {
     }
 
     #[fuchsia::test]
+    async fn freeze_timeout_rolls_back_with_pending_transaction() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+            let (_, guard) =
+                register_binder_object(&receiver.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle = sender
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            let transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 1,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_transaction(&sender.context(current_task), &mut Vec::new(), transaction)
+                .expect("handle_transaction");
+
+            let freeze_info_address = map_object_anywhere(
+                current_task,
+                &binder_freeze_info { pid: receiver.proc.key.id as u32, enable: 1, timeout_ms: 1 },
+            );
+            assert_eq!(
+                device.ioctl(
+                    current_task,
+                    &receiver.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    freeze_info_address.into(),
+                    Vec::new(),
+                ),
+                Err(errno!(EAGAIN))
+            );
+            assert!(!receiver.proc.freeze_state.lock().freeze_status.frozen);
+            assert_eq!(receiver.proc.freeze_state.lock().freezing_count, 0);
+        })
+        .await;
+    }
+
+    async fn run_freeze_with_buffered_oneway(concurrent_thaw: bool) {
+        spawn_kernel_and_run(async move |current_task| {
+            let device = BinderDevice::default();
+            let sender = BinderProcessFixture::new_current(current_task, &device);
+            let receiver = BinderProcessFixture::new(current_task, &device);
+
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+            let (_, guard) =
+                register_binder_object(&receiver.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+            let handle = sender
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            // Submit a two-way transaction and pop it from `command_queue` so `receiver` has an
+            // active pending transaction while its queues are otherwise empty.
+            let two_way_transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 1,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_transaction(
+                    &sender.context(current_task),
+                    &mut Vec::new(),
+                    two_way_transaction,
+                )
+                .expect("two-way handle_transaction");
+            assert_matches!(
+                receiver.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand { command: Command::Transaction { .. }, .. })
+            );
+            assert_matches!(
+                sender.thread.lock().command_queue.pop_front(),
+                Some(QueuedCommand { command: Command::TwoWayTransactionComplete, .. })
+            );
+
+            let process_poll_waiter = Waiter::new();
+            let _process_poll_canceler = receiver.proc.process_waiters.wait_async_fd_events(
+                &process_poll_waiter,
+                FdEvents::POLLIN,
+                EventHandler::None,
+            );
+            let wait_guard = {
+                let mut state = receiver.thread.lock();
+                state.registration = RegistrationState::Main;
+                state.begin_wait()
+            };
+
+            let target_pid = receiver.proc.key.id as u32;
+            let timeout_ms = if concurrent_thaw { 5000 } else { 1000 };
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let device_clone = device.clone();
+            let freezer_task_builder = current_task
+                .clone_task(0, None, UserRef::default(), UserRef::default(), UserRef::default())
+                .expect("clone freezer task");
+            execute_task(
+                freezer_task_builder,
+                move |spawned_task| {
+                    let freezer = BinderProcessFixture::new_current(spawned_task, &device_clone);
+                    let freeze_addr = map_object_anywhere(
+                        spawned_task,
+                        &binder_freeze_info { pid: target_pid, enable: 1, timeout_ms },
+                    );
+                    ready_tx.send(spawned_task.weak_task()).expect("send freezer task");
+                    let res = device_clone.ioctl(
+                        spawned_task,
+                        &freezer.proc,
+                        None,
+                        uapi::BINDER_FREEZE,
+                        freeze_addr.into(),
+                        Vec::new(),
+                    );
+                    drop(freezer);
+                    let _ = result_tx.send(res);
+                    spawned_task.write().set_exiting(ExitStatus::Exit(0));
+                    Err(errno!(EHWPOISON))
+                },
+                |_| {},
+            )
+            .expect("execute freezer task");
+
+            let freezer_task = ready_rx.recv().expect("recv freezer task");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !freezer_task
+                .upgrade()
+                .expect("freezer task exited before blocking")
+                .read()
+                .is_blocked()
+                || !receiver.proc.freeze_state.lock().freeze_status.frozen
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for freezer task to block"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            // Buffer a oneway transaction while `BINDER_FREEZE` is waiting.
+            let oneway_transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 2,
+                    flags: transaction_flags_TF_ONE_WAY,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_transaction(
+                    &sender.context(current_task),
+                    &mut Vec::new(),
+                    oneway_transaction,
+                )
+                .expect("oneway handle_transaction");
+            assert_matches!(
+                sender.thread.lock().command_queue.pop_front(),
+                Some(QueuedCommand { command: Command::PendingFrozen, .. })
+            );
+            assert!(!receiver.proc.lock().has_runnable_commands());
+            assert_eq!(
+                process_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Err(errno!(ETIMEDOUT))
+            );
+
+            if concurrent_thaw {
+                let thaw_addr = map_object_anywhere(
+                    current_task,
+                    &binder_freeze_info { pid: target_pid, enable: 0, timeout_ms: 0 },
+                );
+                device
+                    .ioctl(
+                        current_task,
+                        &sender.proc,
+                        None,
+                        uapi::BINDER_FREEZE,
+                        thaw_addr.into(),
+                        Vec::new(),
+                    )
+                    .expect("concurrent thaw");
+            }
+
+            assert_eq!(result_rx.recv().expect("recv freezer result"), Err(errno!(EAGAIN)));
+            {
+                let freeze_state = receiver.proc.freeze_state.lock();
+                assert!(!freeze_state.freeze_status.frozen);
+                assert!(!freeze_state.committed_frozen);
+                assert_eq!(freeze_state.freezing_count, 0);
+            }
+            assert!(receiver.proc.lock().has_runnable_commands());
+            assert_eq!(
+                process_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+                Ok(())
+            );
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn freeze_timeout_unfreezes_buffered_oneway_and_wakes_waiters() {
+        run_freeze_with_buffered_oneway(false).await;
+    }
+
+    #[fuchsia::test]
+    async fn freeze_concurrent_thaw_cancels_wait_loop_with_buffered_oneway() {
+        run_freeze_with_buffered_oneway(true).await;
+    }
+
+    #[fuchsia::test]
     async fn freeze_notification_fires_when_process_frozen() {
         spawn_kernel_and_run(async |current_task| {
             let device = BinderDevice::default();
@@ -6393,16 +6616,23 @@ pub mod tests {
             // Start an in-flight freeze, then thaw, then start a second in-flight freeze. A late
             // `cancel_freeze` from the pre-thaw generation must not cancel the new freeze.
             let stale_gen = owner.proc.freeze_state.lock().begin_freeze();
-            owner.proc.freeze_state.lock().thaw(&mut owner.proc.lock());
+            {
+                let mut owner_state = owner.proc.lock();
+                owner.proc.freeze_state.lock().thaw(&owner.proc.weak_self, &mut owner_state);
+            }
             let active_gen = owner.proc.freeze_state.lock().begin_freeze();
-            assert!(
-                !owner.proc.freeze_state.lock().cancel_freeze(stale_gen, &mut owner.proc.lock())
-            );
+            {
+                let mut owner_state = owner.proc.lock();
+                assert!(!owner.proc.freeze_state.lock().cancel_freeze(stale_gen, &mut owner_state));
+            }
             assert!(owner.proc.freeze_state.lock().freeze_status.frozen);
             assert_eq!(owner.proc.freeze_state.lock().freezing_count, 1);
-            assert!(
-                !owner.proc.freeze_state.lock().cancel_freeze(active_gen, &mut owner.proc.lock())
-            );
+            {
+                let mut owner_state = owner.proc.lock();
+                assert!(
+                    !owner.proc.freeze_state.lock().cancel_freeze(active_gen, &mut owner_state)
+                );
+            }
             assert!(!owner.proc.freeze_state.lock().freeze_status.frozen);
             assert_eq!(owner.proc.freeze_state.lock().freezing_count, 0);
 
@@ -6425,10 +6655,10 @@ pub mod tests {
                 })
             );
 
-            let pending_notifications = owner.proc.freeze_state.lock().notify_frozen();
-            for (proc, cmd) in pending_notifications {
-                proc.enqueue_command(cmd.into());
-                proc.release(current_task.kernel());
+            let pending_notifications =
+                owner.proc.freeze_state.lock().notify_frozen(&owner.proc.weak_self);
+            for notification in pending_notifications {
+                notification.dispatch(current_task.kernel());
             }
 
             // The client process should have a notification waiting.
@@ -6505,7 +6735,7 @@ pub mod tests {
                 state.begin_wait()
             };
 
-            owner.proc.freeze_state.lock().freeze();
+            owner.proc.freeze_state.lock().freeze(&owner.proc.weak_self);
 
             // The client thread should have no notification.
             assert!(client.thread.lock().command_queue.is_empty());
@@ -6648,6 +6878,464 @@ pub mod tests {
                     ..
                 })
             );
+        })
+        .await;
+    }
+
+    fn assert_freeze_notification_enqueues_on_available_thread(
+        current_task: &CurrentTask,
+        freeze_before_subscribe: bool,
+        cookie: binder_uintptr_t,
+    ) -> (BinderDevice, BinderProcessFixture, BinderProcessFixture, Handle) {
+        let device = BinderDevice::default();
+        let owner = BinderProcessFixture::new(current_task, &device);
+        let client = BinderProcessFixture::new(current_task, &device);
+
+        let guard = owner
+            .proc
+            .lock()
+            .find_or_register_object(
+                &owner.thread,
+                LocalBinderObject {
+                    weak_ref_addr: UserAddress::from(0x0000000000000001),
+                    strong_ref_addr: UserAddress::from(0x0000000000000002),
+                },
+                BinderObjectFlags::empty(),
+            )
+            .expect("find_or_register_object");
+
+        let handle = client
+            .proc
+            .lock()
+            .handles
+            .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+        if freeze_before_subscribe {
+            owner.proc.freeze_state.lock().freeze(&owner.proc.weak_self);
+        }
+
+        let thread_poll_waiter = Waiter::new();
+        let _thread_poll_canceler = client.thread.lock().command_queue.wait_async_fd_events(
+            &thread_poll_waiter,
+            FdEvents::POLLIN,
+            EventHandler::None,
+        );
+        let process_poll_waiter = Waiter::new();
+        let _process_poll_canceler = client.proc.process_waiters.wait_async_fd_events(
+            &process_poll_waiter,
+            FdEvents::POLLIN,
+            EventHandler::None,
+        );
+
+        let wait_guard = {
+            let mut state = client.thread.lock();
+            state.registration = RegistrationState::Main;
+            state.begin_wait()
+        };
+
+        client
+            .proc
+            .handle_request_freeze_notification(handle, cookie)
+            .expect("request freeze notification");
+
+        assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_eq!(thread_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_eq!(
+            process_poll_waiter.wait_until(current_task, zx::MonotonicInstant::ZERO),
+            Err(errno!(ETIMEDOUT))
+        );
+        assert!(client.proc.lock().command_queue.is_empty());
+        let expected_is_frozen = if freeze_before_subscribe { 1 } else { 0 };
+        assert_matches!(
+            client.thread.lock().command_queue.front(),
+            Some(QueuedCommand {
+                command: Command::FrozenBinder(binder_frozen_state_info {
+                    cookie: queued_cookie,
+                    is_frozen,
+                    ..
+                }),
+                ..
+            }) if *queued_cookie == cookie && *is_frozen == expected_is_frozen
+        );
+
+        (device, owner, client, handle)
+    }
+
+    #[fuchsia::test]
+    async fn freeze_notification_enqueues_on_available_thread_and_clears() {
+        spawn_kernel_and_run(async |current_task| {
+            const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xCCCCCCCC;
+            let (_device, _owner, client, handle) =
+                assert_freeze_notification_enqueues_on_available_thread(
+                    current_task,
+                    false,
+                    FREEZE_NOTIFICATION_COOKIE,
+                );
+
+            // Clearing before the thread reads must purge the thread's queue and emit
+            // ClearFreezeNotificationDone.
+            client
+                .proc
+                .handle_clear_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("clear freeze notification");
+            assert!(client.thread.lock().command_queue.is_empty());
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::ClearFreezeNotificationDone(FREEZE_NOTIFICATION_COOKIE),
+                    ..
+                })
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn freeze_notification_when_already_frozen_enqueues_on_available_thread() {
+        spawn_kernel_and_run(async |current_task| {
+            const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xDDDDDDDD;
+            // Bind `device` first so `owner` and `client` drop before `device` releases `procs`.
+            let (_device, _owner, _client, _handle) =
+                assert_freeze_notification_enqueues_on_available_thread(
+                    current_task,
+                    true,
+                    FREEZE_NOTIFICATION_COOKIE,
+                );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn pending_freeze_notification_skips_superseded_and_cleared() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let owner = BinderProcessFixture::new(current_task, &device);
+            let client = BinderProcessFixture::new(current_task, &device);
+
+            let guard = owner
+                .proc
+                .lock()
+                .find_or_register_object(
+                    &owner.thread,
+                    LocalBinderObject {
+                        weak_ref_addr: UserAddress::from(0x0000000000000001),
+                        strong_ref_addr: UserAddress::from(0x0000000000000002),
+                    },
+                    BinderObjectFlags::empty(),
+                )
+                .expect("find_or_register_object");
+
+            let handle = client
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xEEEEEEEE;
+            client
+                .proc
+                .handle_request_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("request freeze notification");
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info { is_frozen: 0, .. }),
+                    ..
+                })
+            );
+
+            // Capture freeze notifications, then supersede with a thaw before dispatching.
+            let stale_freeze = owner.proc.freeze_state.lock().freeze(&owner.proc.weak_self);
+            let (thaw_notifications, _) = {
+                let mut owner_state = owner.proc.lock();
+                owner.proc.freeze_state.lock().thaw(&owner.proc.weak_self, &mut owner_state)
+            };
+            for notification in stale_freeze {
+                notification.dispatch(current_task.kernel());
+            }
+            assert!(client.proc.lock().command_queue.is_empty());
+
+            for notification in thaw_notifications {
+                notification.dispatch(current_task.kernel());
+            }
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info { is_frozen: 0, .. }),
+                    ..
+                })
+            );
+
+            // Capture another freeze notification, then clear before dispatching.
+            let cleared_freeze = owner.proc.freeze_state.lock().freeze(&owner.proc.weak_self);
+            client
+                .proc
+                .handle_clear_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("clear freeze notification");
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::ClearFreezeNotificationDone(FREEZE_NOTIFICATION_COOKIE),
+                    ..
+                })
+            );
+            for notification in cleared_freeze {
+                notification.dispatch(current_task.kernel());
+            }
+            assert!(client.proc.lock().command_queue.is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn pending_freeze_notification_skips_cleared_and_resubscribed() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let owner = BinderProcessFixture::new(current_task, &device);
+            let client = BinderProcessFixture::new(current_task, &device);
+
+            let guard = owner
+                .proc
+                .lock()
+                .find_or_register_object(
+                    &owner.thread,
+                    LocalBinderObject {
+                        weak_ref_addr: UserAddress::from(0x0000000000000001),
+                        strong_ref_addr: UserAddress::from(0x0000000000000002),
+                    },
+                    BinderObjectFlags::empty(),
+                )
+                .expect("find_or_register_object");
+
+            let handle = client
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xEFEFEFEF;
+            client
+                .proc
+                .handle_request_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("request freeze notification");
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info { is_frozen: 0, .. }),
+                    ..
+                })
+            );
+
+            // Capture freeze notifications, then clear and immediately re-subscribe with the same
+            // `(handle, cookie)` before dispatching. `state_seq` is unchanged, so only the
+            // per-subscription ID prevents the stale pre-clear notification from matching.
+            let stale_freeze = owner.proc.freeze_state.lock().freeze(&owner.proc.weak_self);
+            client
+                .proc
+                .handle_clear_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("clear freeze notification");
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::ClearFreezeNotificationDone(FREEZE_NOTIFICATION_COOKIE),
+                    ..
+                })
+            );
+            client
+                .proc
+                .handle_request_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("re-request freeze notification");
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info { is_frozen: 1, .. }),
+                    ..
+                })
+            );
+
+            for notification in stale_freeze {
+                notification.dispatch(current_task.kernel());
+            }
+            assert!(client.proc.lock().command_queue.is_empty());
+
+            // Subsequent transitions notify the new subscription normally.
+            let (thaw_notifications, _) = {
+                let mut owner_state = owner.proc.lock();
+                owner.proc.freeze_state.lock().thaw(&owner.proc.weak_self, &mut owner_state)
+            };
+            for notification in thaw_notifications {
+                notification.dispatch(current_task.kernel());
+            }
+            assert_matches!(
+                client.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info { is_frozen: 0, .. }),
+                    ..
+                })
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn freeze_and_thaw_pid_with_more_than_16_binders() {
+        spawn_kernel_and_run(async |current_task| {
+            const NUM_BINDER_PROCS: usize = 20;
+            const FREEZE_NOTIFICATION_COOKIE: binder_uintptr_t = 0xF0F0F0F0;
+
+            let device = BinderDevice::default();
+            let caller = BinderProcessFixture::new_current(current_task, &device);
+            let target_task = create_task(current_task.kernel(), "target");
+            let target_procs: Vec<BinderProcessFixture> = (0..NUM_BINDER_PROCS)
+                .map(|_| {
+                    BinderProcessFixture::new_current_without_shared_memory(&target_task, &device)
+                })
+                .collect();
+
+            let last_target = target_procs.last().expect("non-empty target_procs");
+            mmap_shared_memory(&device, &target_task, &last_target.proc);
+
+            const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+            let (_, guard) = register_binder_object(
+                &last_target.proc,
+                OBJECT_ADDR,
+                (OBJECT_ADDR + 1u64).unwrap(),
+            );
+            let handle = caller
+                .proc
+                .lock()
+                .handles
+                .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+            caller
+                .proc
+                .handle_request_freeze_notification(handle, FREEZE_NOTIFICATION_COOKIE)
+                .expect("request freeze notification");
+            assert_matches!(
+                caller.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info {
+                        cookie: FREEZE_NOTIFICATION_COOKIE,
+                        is_frozen: 0,
+                        ..
+                    }),
+                    ..
+                })
+            );
+
+            // Queue a pending oneway transaction on one of the >16 BinderProcess instances to
+            // exercise the timeout wait and rollback path across all instances.
+            let transaction = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 1,
+                    flags: transaction_flags_TF_ONE_WAY,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            device
+                .handle_transaction(&caller.context(current_task), &mut Vec::new(), transaction)
+                .expect("handle_transaction");
+
+            let freeze_with_timeout_addr = map_object_anywhere(
+                current_task,
+                &binder_freeze_info { pid: target_task.pid.id as u32, enable: 1, timeout_ms: 1 },
+            );
+            assert_eq!(
+                device.ioctl(
+                    current_task,
+                    &caller.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    freeze_with_timeout_addr.into(),
+                    Vec::new(),
+                ),
+                Err(errno!(EAGAIN))
+            );
+            for target in &target_procs {
+                let freeze_state = target.proc.freeze_state.lock();
+                assert!(!freeze_state.freeze_status.frozen);
+                assert!(!freeze_state.committed_frozen);
+                assert_eq!(freeze_state.freezing_count, 0);
+            }
+            assert!(caller.proc.lock().command_queue.is_empty());
+
+            // Drain the pending oneway transaction, then freeze and thaw all >16 BinderProcess
+            // instances for the PID.
+            let buffer_addr = match last_target.proc.lock().command_queue.pop_front() {
+                Some(QueuedCommand { command: Command::OnewayTransaction(data), .. }) => {
+                    data.buffers.data.address
+                }
+                other => panic!("expected OnewayTransaction, got {other:?}"),
+            };
+            last_target.proc.handle_free_buffer(buffer_addr).expect("free buffer");
+
+            let freeze_addr = map_object_anywhere(
+                current_task,
+                &binder_freeze_info { pid: target_task.pid.id as u32, enable: 1, timeout_ms: 0 },
+            );
+            device
+                .ioctl(
+                    current_task,
+                    &caller.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    freeze_addr.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_FREEZE enable=1 with >16 binders");
+            for target in &target_procs {
+                let freeze_state = target.proc.freeze_state.lock();
+                assert!(freeze_state.freeze_status.frozen);
+                assert!(freeze_state.committed_frozen);
+            }
+            assert_matches!(
+                caller.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info {
+                        cookie: FREEZE_NOTIFICATION_COOKIE,
+                        is_frozen: 1,
+                        ..
+                    }),
+                    ..
+                })
+            );
+
+            let thaw_addr = map_object_anywhere(
+                current_task,
+                &binder_freeze_info { pid: target_task.pid.id as u32, enable: 0, timeout_ms: 0 },
+            );
+            device
+                .ioctl(
+                    current_task,
+                    &caller.proc,
+                    None,
+                    uapi::BINDER_FREEZE,
+                    thaw_addr.into(),
+                    Vec::new(),
+                )
+                .expect("BINDER_FREEZE enable=0 with >16 binders");
+            for target in &target_procs {
+                let freeze_state = target.proc.freeze_state.lock();
+                assert!(!freeze_state.freeze_status.frozen);
+                assert!(!freeze_state.committed_frozen);
+            }
+            assert_matches!(
+                caller.proc.lock().command_queue.pop_front(),
+                Some(QueuedCommand {
+                    command: Command::FrozenBinder(binder_frozen_state_info {
+                        cookie: FREEZE_NOTIFICATION_COOKIE,
+                        is_frozen: 0,
+                        ..
+                    }),
+                    ..
+                })
+            );
+
+            drop(target_procs);
+            drop(caller);
+            target_task.write().set_exiting(ExitStatus::Exit(0));
         })
         .await;
     }

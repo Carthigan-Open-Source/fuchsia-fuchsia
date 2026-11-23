@@ -120,10 +120,19 @@ impl DeathNotificationState {
     }
 }
 
+#[derive(Debug)]
+pub struct FreezeSubscriber {
+    pub proc: WeakRef<BinderProcess>,
+    pub cookie: binder_uintptr_t,
+    pub id: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct BinderFreezeState {
     /// The list of processes that should be notified if this process is frozen.
-    pub freeze_subscribers: Vec<(WeakRef<BinderProcess>, binder_uintptr_t)>,
+    pub freeze_subscribers: Vec<FreezeSubscriber>,
+    /// Monotonic counter used to assign a unique ID to each freeze notification subscription.
+    pub next_subscription_id: u64,
     /// Status of the binder freeze.
     pub freeze_status: FreezeStatus,
     /// Number of in-flight `BINDER_FREEZE(enable=1)` operations waiting for transactions to drain
@@ -132,8 +141,57 @@ pub struct BinderFreezeState {
     /// Monotonic counter incremented on every `thaw()` to invalidate any in-flight
     /// `BINDER_FREEZE(enable=1)` waiters that started before the thaw.
     pub thaw_generation: u64,
+    /// Monotonic sequence number incremented on every committed freeze/thaw transition so deferred
+    /// notification dispatch can detect superseded transitions.
+    pub state_seq: u64,
     /// Whether a `BINDER_FREEZE(enable=1)` operation has completed without a subsequent `thaw()`.
     pub committed_frozen: bool,
+}
+
+/// A pending freeze state notification recorded while holding `owner.freeze_state`.
+///
+/// Dispatched after dropping target locks by re-acquiring `(proc.state, owner.freeze_state)` in
+/// lock order to verify the subscription is still active and has not been superseded before
+/// enqueuing `BR_FROZEN_BINDER`.
+#[derive(Debug)]
+pub struct PendingFreezeNotification {
+    owner: WeakRef<BinderProcess>,
+    proc: OwnedRef<BinderProcess>,
+    subscription_id: u64,
+    state_seq: u64,
+}
+
+impl PendingFreezeNotification {
+    /// Verifies under `(proc.state, owner.freeze_state)` that the transition has not been
+    /// superseded and the subscription is still active, then enqueues `BR_FROZEN_BINDER` and
+    /// notifies waiters after dropping locks.
+    pub fn dispatch(self, kernel: &Kernel) {
+        let notifier = if let Some(owner) = self.owner.upgrade() {
+            let mut proc_state = self.proc.lock();
+            let owner_freeze_state = owner.freeze_state.lock();
+            if owner_freeze_state.state_seq == self.state_seq
+                && let Some(sub) = owner_freeze_state
+                    .freeze_subscribers
+                    .iter()
+                    .find(|sub| sub.id == self.subscription_id)
+            {
+                let info = binder_frozen_state_info {
+                    cookie: sub.cookie,
+                    is_frozen: if owner_freeze_state.committed_frozen { 1 } else { 0 },
+                    reserved: 0,
+                };
+                Some(proc_state.enqueue_command_without_notify(Command::FrozenBinder(info).into()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify();
+        }
+        self.proc.release(kernel);
+    }
 }
 
 impl BinderFreezeState {
@@ -161,21 +219,21 @@ impl BinderFreezeState {
         false
     }
 
-    pub fn notify_frozen(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
-        self.freezing_count = self.freezing_count.saturating_sub(1);
-        self.committed_frozen = true;
-        self.freeze_status.frozen = true;
+    fn collect_pending_notifications(
+        &mut self,
+        owner: &WeakRef<BinderProcess>,
+    ) -> Vec<PendingFreezeNotification> {
+        self.state_seq += 1;
+        let state_seq = self.state_seq;
         let mut pending_notifications = Vec::new();
-        self.freeze_subscribers.retain(|(proc, cookie)| {
-            if let Some(p) = proc.re_own() {
-                pending_notifications.push((
-                    p,
-                    Command::FrozenBinder(binder_frozen_state_info {
-                        cookie: *cookie,
-                        is_frozen: 1,
-                        reserved: 0,
-                    }),
-                ));
+        self.freeze_subscribers.retain(|sub| {
+            if let Some(proc) = sub.proc.re_own() {
+                pending_notifications.push(PendingFreezeNotification {
+                    owner: owner.clone(),
+                    proc,
+                    subscription_id: sub.id,
+                    state_seq,
+                });
                 true
             } else {
                 false
@@ -184,16 +242,27 @@ impl BinderFreezeState {
         pending_notifications
     }
 
+    pub fn notify_frozen(
+        &mut self,
+        owner: &WeakRef<BinderProcess>,
+    ) -> Vec<PendingFreezeNotification> {
+        self.freezing_count = self.freezing_count.saturating_sub(1);
+        self.committed_frozen = true;
+        self.freeze_status.frozen = true;
+        self.collect_pending_notifications(owner)
+    }
+
     #[cfg(test)]
-    pub fn freeze(&mut self) -> Vec<(OwnedRef<BinderProcess>, Command)> {
+    pub fn freeze(&mut self, owner: &WeakRef<BinderProcess>) -> Vec<PendingFreezeNotification> {
         self.begin_freeze();
-        self.notify_frozen()
+        self.notify_frozen(owner)
     }
 
     pub fn thaw(
         &mut self,
+        owner: &WeakRef<BinderProcess>,
         state: &mut BinderProcessState,
-    ) -> (Vec<(OwnedRef<BinderProcess>, Command)>, bool) {
+    ) -> (Vec<PendingFreezeNotification>, bool) {
         self.thaw_generation += 1;
         self.freezing_count = 0;
         self.committed_frozen = false;
@@ -201,22 +270,7 @@ impl BinderFreezeState {
         self.freeze_status.has_async_recv = false;
         self.freeze_status.has_sync_recv = false;
         let should_wake = state.unfreeze_oneway_transactions();
-        let mut pending_notifications = Vec::new();
-        self.freeze_subscribers.retain(|(proc, cookie)| {
-            if let Some(p) = proc.re_own() {
-                pending_notifications.push((
-                    p,
-                    Command::FrozenBinder(binder_frozen_state_info {
-                        cookie: *cookie,
-                        is_frozen: 0,
-                        reserved: 0,
-                    }),
-                ));
-                true
-            } else {
-                false
-            }
-        });
+        let pending_notifications = self.collect_pending_notifications(owner);
         (pending_notifications, should_wake)
     }
 }
@@ -542,13 +596,12 @@ impl AvailableThreads {
     /// May briefly block while acquiring the inner lock.
     ///
     /// # Concurrency Notes
-    /// - In [`BinderProcess::enqueue_command`], which avoids locking [`BinderProcess::state`] on
-    ///   the fast path, this is called after locking [`BinderProcess::state`] on the fallback path
-    ///   to check whether a thread became available after
-    ///   [`BinderProcess::try_enqueue_on_available_thread`] returned `Err`. Because
+    /// - In [`BinderProcessGuard::should_request_thread_locked`], this is called while holding
+    ///   [`BinderProcess::state`]. Similarly, [`BinderProcessGuard::enqueue_command_without_notify`]
+    ///   pops `available_threads` while holding [`BinderProcess::state`]. Because
     ///   `BinderDriver::handle_thread_read` drops `thread_state` (which calls [`push`](Self::push))
     ///   before dropping `proc_state`, any `push` ordered before `BinderProcess::state` is
-    ///   acquired is guaranteed to be visible to this check.
+    ///   acquired is guaranteed to be visible.
     /// - A `false` return indicates entries are present in the stack, but queued entries may be
     ///   dead [`WeakRef`]s (if the target thread has exited) or live threads that are no longer
     ///   available.
@@ -581,21 +634,21 @@ pub struct BinderProcess {
     pub creds: Arc<Credentials>,
 
     // The mutable state of `BinderProcess` is protected by 4 locks: `shared_memory`,
-    // `freeze_state`, `state`, and `thread_pool`. For ordering purposes, locks must be taken in
+    // `state`, `freeze_state`, and `thread_pool`. For ordering purposes, locks must be taken in
     // the order they are defined in this struct, even across `BinderProcess` instances.
-    // Moreover, any `BinderThread` lock must be ordered after `state` and `thread_pool` from a
-    // `BinderProcess`. `available_threads` has its own terminal lock. It may be taken while
-    // holding any of the above or a `BinderThread` lock, and no lock may be taken while holding
-    // it.
+    // Moreover, any `BinderThread` lock must be ordered after `state`, `freeze_state`, and
+    // `thread_pool` from a `BinderProcess`. `available_threads` has its own terminal lock. It may
+    // be taken while holding any of the above or a `BinderThread` lock, and no lock may be taken
+    // while holding it.
     /// The [`SharedMemory`] region mapped in both the driver and the binder process. Allows for
     /// transactions to copy data once from the sender process into the receiver process.
     pub shared_memory: LockDepMutex<Option<SharedMemory>, BinderProcessSharedMemoryLevel>,
 
-    /// The freeze state of the `BinderProcess`.
-    pub freeze_state: LockDepMutex<BinderFreezeState, BinderFreezeLevel>,
-
     /// The main mutable state of the `BinderProcess`.
     pub state: LockDepMutex<BinderProcessState, BinderProcessStateLevel>,
+
+    /// The freeze state of the `BinderProcess`.
+    pub freeze_state: LockDepMutex<BinderFreezeState, BinderFreezeLevel>,
 
     /// A WaitQueue used solely to notify process-level waiters (like `epoll` waiters) about
     /// FD events when commands are available.
@@ -643,8 +696,8 @@ impl BinderProcess {
             remote_resource_accessor,
             creds,
             shared_memory: Default::default(),
-            freeze_state: Default::default(),
             state: Default::default(),
+            freeze_state: Default::default(),
             process_waiters: Default::default(),
             freeze_waiters: Default::default(),
             available_threads: Default::default(),
@@ -766,24 +819,39 @@ impl BinderProcess {
         }
     }
 
-    /// Attempts to enqueue a command on an available thread.
+    /// Attempts to enqueue a command on an available thread without notifying waiters.
     /// Pops threads from `available_threads` until one is found that is truly available,
     /// and enqueues the command on it.
     ///
-    /// Returns `Ok(thread)` if it found a thread to schedule one.
-    /// `Err(queued)` if no available threads are found.
+    /// Returns `Ok(notifier)` if it found a thread to schedule on, or `Err(command)` if no
+    /// available threads are found.
     #[expect(clippy::result_large_err)]
-    pub fn try_enqueue_on_available_thread(
+    fn try_enqueue_on_available_thread_without_notify(
         &self,
         command: QueuedCommand,
-    ) -> Result<TempRef<'static, BinderThread>, QueuedCommand> {
+    ) -> Result<CommandNotifier<'static>, QueuedCommand> {
+        // Oneway transactions must always target the process queue to avoid handling them during
+        // an ongoing transaction.
+        if matches!(command.command, Command::OnewayTransaction(_)) {
+            return Err(command);
+        }
         while let Some(weak_thread) = self.available_threads.pop() {
             if let Some(thread) = weak_thread.upgrade() {
                 let mut thread_guard = thread.lock();
                 if thread_guard.is_available() {
-                    thread_guard.enqueue_command(command);
+                    log_trace!(
+                        "BinderProcess id={} enqueuing command {:?} on thread id={}",
+                        self.identifier(),
+                        command.command,
+                        thread_guard.tid
+                    );
+                    let should_notify =
+                        thread_guard.command_queue.push_back_without_notify(command);
                     drop(thread_guard);
-                    return Ok(TempRef::into_static(thread));
+                    return Ok(CommandNotifier {
+                        target: CommandNotificationTarget::Thread(TempRef::into_static(thread)),
+                        should_notify,
+                    });
                 }
             }
         }
@@ -792,56 +860,18 @@ impl BinderProcess {
 
     /// Enqueues `command` for the process and wakes up any thread that is waiting for commands.
     ///
-    /// Returns Some(thread) if we successfully enqueue the command on a thread, or None if it was
+    /// Returns `Some(thread)` if the command was enqueued on a thread, or `None` if it was
     /// enqueued in the process's queue.
     pub fn enqueue_command(
         &self,
         command: QueuedCommand,
     ) -> Option<TempRef<'static, BinderThread>> {
-        log_trace!(
-            "BinderProcess id={} enqueuing command {:?}",
-            self.identifier(),
-            command.command
-        );
-        // Handle oneway transactions explicitly. They should always target the process queue to
-        // avoid accidentally handling them during an ongoing transaction.
-        if matches!(command.command, Command::OnewayTransaction(_)) {
-            let should_wake = self.lock().enqueue_command(command);
-
-            // Since OnewayTransactions are routed to the process queue, we must explicitly
-            // wake waiters and available threads so it can grab the command, rather than letting it stall.
-            if should_wake {
-                self.wake_process_and_available_thread();
-            }
-            return None;
-        }
-
-        let mut queued = command;
-        loop {
-            match self.try_enqueue_on_available_thread(queued) {
-                Ok(thread) => return Some(thread),
-                Err(returned_queued) => {
-                    {
-                        let mut state = self.lock();
-                        // Re-check `available_threads` under `state`: a worker may have pushed
-                        // itself in `handle_thread_read` (before releasing `proc_state`) after
-                        // `try_enqueue_on_available_thread` returned `Err`. Retrying after dropping
-                        // `state` keeps thread selection off the process lock.
-                        if !self.available_threads.is_empty() {
-                            queued = returned_queued;
-                            continue;
-                        }
-                        crate::trace::on_command_enqueued(
-                            &returned_queued.command,
-                            returned_queued.trace_id,
-                        );
-                        state.command_queue.push_back(returned_queued);
-                    }
-                    self.wake_process_and_available_thread();
-                    return None;
-                }
-            }
-        }
+        let command = match self.try_enqueue_on_available_thread_without_notify(command) {
+            Ok(notifier) => return notifier.notify(),
+            Err(returned_queued) => returned_queued,
+        };
+        let notifier = self.lock().enqueue_on_process_queue_without_notify(command);
+        notifier.notify()
     }
 
     /// Wakes up process waiters and an available thread if any exists in `available_threads`.
@@ -1160,23 +1190,35 @@ impl BinderProcess {
             }
         };
         let owner = proxy.owner.upgrade().ok_or_else(|| errno!(ENOENT))?;
+        let mut state = self.lock();
         let mut owner_freeze_state = owner.freeze_state.lock();
         // Check if the subscriber already exists
         if owner_freeze_state
             .freeze_subscribers
             .iter()
-            .find(|(bp, c)| bp.as_ptr() == self.weak_self.as_ptr() && *c == cookie)
-            .is_some()
+            .any(|sub| sub.proc.as_ptr() == self.weak_self.as_ptr() && sub.cookie == cookie)
         {
             return error!(EINVAL);
         }
-        owner_freeze_state.freeze_subscribers.push((self.weak_self.clone(), cookie));
+        let subscription_id = owner_freeze_state.next_subscription_id;
+        owner_freeze_state.next_subscription_id += 1;
+        owner_freeze_state.freeze_subscribers.push(FreezeSubscriber {
+            proc: self.weak_self.clone(),
+            cookie,
+            id: subscription_id,
+        });
         let info = binder_frozen_state_info {
             cookie,
             is_frozen: if owner_freeze_state.committed_frozen { 1 } else { 0 },
             reserved: 0,
         };
-        self.enqueue_command(Command::FrozenBinder(info).into());
+        // Enqueue while holding both `self.state` and `owner.freeze_state` so neither a
+        // concurrent `BINDER_FREEZE` nor `handle_clear_freeze_notification` can overtake or miss
+        // this initial `BR_FROZEN_BINDER`, then drop both locks before waking waiters.
+        let notifier = state.enqueue_command_without_notify(Command::FrozenBinder(info).into());
+        drop(owner_freeze_state);
+        drop(state);
+        notifier.notify();
         Ok(())
     }
 
@@ -1186,6 +1228,7 @@ impl BinderProcess {
         handle: Handle,
         cookie: binder_uintptr_t,
     ) -> Result<(), Errno> {
+        let mut state = self.lock();
         let owner = match handle {
             Handle::ContextManager => {
                 track_stub!(
@@ -1195,21 +1238,20 @@ impl BinderProcess {
                 None
             }
             Handle::Object { index } => {
-                Some(self.lock().handles.get_owner(index).ok_or_else(|| errno!(ENOENT))?)
+                Some(state.handles.get_owner(index).ok_or_else(|| errno!(ENOENT))?)
             }
         };
         if let Some(owner) = owner.as_ref().and_then(|o| o.upgrade()) {
             let mut owner_freeze_state = owner.freeze_state.lock();
             if let Some((idx, _)) =
-                owner_freeze_state.freeze_subscribers.iter().enumerate().find(
-                    |(_idx, (proc, c))| proc.as_ptr() == self.weak_self.as_ptr() && *c == cookie,
-                )
+                owner_freeze_state.freeze_subscribers.iter().enumerate().find(|(_idx, sub)| {
+                    sub.proc.as_ptr() == self.weak_self.as_ptr() && sub.cookie == cookie
+                })
             {
                 owner_freeze_state.freeze_subscribers.swap_remove(idx);
             }
         }
 
-        let mut state = self.lock();
         // Purge any pending FrozenBinder commands matching this cookie from the command queues.
         state.command_queue.retain(
             |queued| !matches!(queued.command, Command::FrozenBinder(info) if info.cookie == cookie),
@@ -1226,19 +1268,26 @@ impl BinderProcess {
             state.pending_clear_freeze_notifications.insert(cookie);
             return Ok(());
         }
+        let notifier = state
+            .enqueue_command_without_notify(Command::ClearFreezeNotificationDone(cookie).into());
         drop(state);
-
-        self.enqueue_command(Command::ClearFreezeNotificationDone(cookie).into());
+        notifier.notify();
         Ok(())
     }
 
     /// Acknowledge that userspace finished processing a freeze notification.
     pub fn handle_freeze_notification_done(&self, cookie: binder_uintptr_t) {
-        let mut state = self.lock();
-        state.in_flight_freeze_notifications.remove(&cookie);
-        if state.pending_clear_freeze_notifications.remove(&cookie) {
-            drop(state);
-            self.enqueue_command(Command::ClearFreezeNotificationDone(cookie).into());
+        let notifier = {
+            let mut state = self.lock();
+            state.in_flight_freeze_notifications.remove(&cookie);
+            state.pending_clear_freeze_notifications.remove(&cookie).then(|| {
+                state.enqueue_command_without_notify(
+                    Command::ClearFreezeNotificationDone(cookie).into(),
+                )
+            })
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify();
         }
     }
 
@@ -1280,6 +1329,41 @@ impl BinderProcess {
     /// Returns a task in the process
     pub fn get_task(&self) -> Option<Arc<Task>> {
         get_task_for_thread_group(&self.key)
+    }
+}
+
+/// Deferred waiter notification for a command enqueued while holding `BinderProcess::state`.
+#[must_use = "call `notify` after dropping locks to notify waiters"]
+pub struct CommandNotifier<'a> {
+    target: CommandNotificationTarget<'a>,
+    should_notify: bool,
+}
+
+enum CommandNotificationTarget<'a> {
+    Thread(TempRef<'static, BinderThread>),
+    Process(&'a BinderProcess),
+}
+
+impl<'a> CommandNotifier<'a> {
+    /// Notifies waiters for the enqueued command, returning the target thread if the command was
+    /// scheduled directly on an available thread.
+    ///
+    /// Callers must drop any `BinderProcess` or `BinderThread` locks before calling this method.
+    pub fn notify(self) -> Option<TempRef<'static, BinderThread>> {
+        match self.target {
+            CommandNotificationTarget::Thread(thread) => {
+                if self.should_notify {
+                    thread.notify_command_waiters();
+                }
+                Some(thread)
+            }
+            CommandNotificationTarget::Process(process) => {
+                if self.should_notify {
+                    process.wake_process_and_available_thread();
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1416,6 +1500,37 @@ impl<'a> BinderProcessGuard<'a> {
     /// Called back when the driver successfully asked the client to start a new thread.
     pub fn did_request_thread(&mut self) {
         self.thread_requested = true;
+    }
+
+    fn enqueue_on_process_queue_without_notify(
+        &mut self,
+        command: QueuedCommand,
+    ) -> CommandNotifier<'a> {
+        let process = self.base;
+        log_trace!(
+            "BinderProcess id={} enqueuing command {:?}",
+            process.identifier(),
+            command.command
+        );
+        let should_notify = self.enqueue_command(command);
+        CommandNotifier { target: CommandNotificationTarget::Process(process), should_notify }
+    }
+
+    /// Enqueues `command` onto an available thread (unless it is a `OnewayTransaction`) or
+    /// `self.command_queue` without notifying waiters, returning a [`CommandNotifier`] that notifies
+    /// waiters and returns the target thread if one was selected.
+    ///
+    /// Callers must drop this guard (and any outer locks) before calling [`CommandNotifier::notify`].
+    pub fn enqueue_command_without_notify(
+        &mut self,
+        command: QueuedCommand,
+    ) -> CommandNotifier<'a> {
+        debug_assert!(!matches!(command.command, Command::DeferredTransactionComplete));
+        let command = match self.base.try_enqueue_on_available_thread_without_notify(command) {
+            Ok(notifier) => return notifier,
+            Err(returned_command) => returned_command,
+        };
+        self.enqueue_on_process_queue_without_notify(command)
     }
 
     /// Enqueues a batch of non-terminal commands (such as `IncRef`, `ReleaseRef`, `DecRef`) for the
