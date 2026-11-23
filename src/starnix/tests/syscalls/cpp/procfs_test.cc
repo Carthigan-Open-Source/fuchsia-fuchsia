@@ -194,7 +194,17 @@ class ProcLoadavgTest : public ProcTestBase {
   }
 };
 
-TEST_F(ProcLoadavgTest, ReadFormat) { ReadLoadavg(); }
+TEST_F(ProcLoadavgTest, ReadFormat) {
+  // Other system tasks or kernel threads may be transiently runnable, so poll briefly for at
+  // least one non-runnable task (`kthreadd` / `init` on Starnix, idle tasks on Linux).
+  Loadavg sample = ReadLoadavg();
+  for (int i = 0; i < 200 && !(sample.runnable >= 1 && sample.runnable < sample.existing); ++i) {
+    usleep(10000);
+    sample = ReadLoadavg();
+  }
+  EXPECT_GE(sample.runnable, 1u);
+  EXPECT_LT(sample.runnable, sample.existing);
+}
 
 TEST_F(ProcLoadavgTest, TaskCountTracksProcessesAndThreads) {
   if (!test_helper::IsStarnix()) {
@@ -292,6 +302,15 @@ TEST_F(ProcLoadavgTest, TaskCountTracksProcessesAndThreads) {
 
   const Loadavg with_threads = ReadLoadavg();
   EXPECT_EQ(with_threads.existing, with_children.existing + kNumThreads);
+
+  // Blocked children and threads wait on pipe reads, and `init` and the kernel threads are idle,
+  // so once settled only the thread that reads the file is runnable.
+  Loadavg settled = with_threads;
+  for (int i = 0; i < 200 && settled.runnable != 1; ++i) {
+    usleep(10000);
+    settled = ReadLoadavg();
+  }
+  EXPECT_EQ(settled.runnable, 1u) << "existing=" << settled.existing;
 
   cleanup_threads.call();
   for (pid_t tid : thread_tids) {
