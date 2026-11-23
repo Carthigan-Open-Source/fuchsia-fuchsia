@@ -53,14 +53,13 @@ type EndpointInfo = flexible union {
 
 /// DMA alignment and boundary constraints for client-supplied VMOs registered via `RegisterVmos()`.
 type AlignmentInfo = table {
-    /// Minimum byte alignment required for DMA buffer addresses (and VMO offsets/sizes).
-    /// Must be a non-zero power of two (e.g. 1 for byte-aligned, 4 for 32-bit word-aligned,
-    /// or the system page size).
-    1: buffer_alignment uint64;
-    /// Physical address boundary (in bytes) that a single DMA transfer segment must not cross,
-    /// or 0 if there is no boundary constraint (e.g. 65536 for a 64 KiB boundary).
-    /// Must be 0 or a power of two.
-    2: dma_boundary_alignment uint64;
+    /// Required byte alignment as a base-2 exponent (e.g. 13 for an 8KiB alignment). If given,
+    /// will be nonzero. If not given, no alignment constraints exist.
+    1: alignment_log2 uint32;
+    /// Physical address boundary (in bytes) that a single DMA transfer segment must not cross. If
+    /// given, will be a nonzero power of two (e.g. 65536 for a 64KiB boundary). If not given, no
+    /// boundary constraints exist.
+    2: boundary uint64;
 };
 
 /// Limit on the number of VMOs in one call to `RegisterVmos()` or `UnregisterVmos()`.
