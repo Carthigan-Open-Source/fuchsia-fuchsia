@@ -1,0 +1,66 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-pwm",
+    composite_name: "amlogic_pwm",
+    include: [
+        "driver/platform-device.shard.cml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: [
+                "fuchsia.hardware.pwm.PwmChannelsMetadata",
+                "fuchsia.hardware.pwmimpl.Service",
+            ],
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            primary: true,
+            bind: {
+                one_of: [
+                    {
+                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                        rules: { "fuchsia.COMPATIBLE": "amlogic,meson-g12a-ee-pwm" },
+                    },
+                    {
+                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        pid: [
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A113",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D2",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D3",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
+                        ],
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.PWM",
+                    },
+                ],
+            },
+        },
+        {
+            // Bind-only parent; the driver does not use this service directly.
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.hardware.pwm.PwmChannelsMetadata",
+                "fuchsia.hardware.pwmimpl.Service",
+            ],
+            from: "self",
+        },
+    ],
+}

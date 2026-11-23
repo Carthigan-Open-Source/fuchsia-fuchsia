@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("aml-thermal-s905d2g-legacy-dml") {
+  dml = "meta/aml-thermal-s905d2g-legacy.dml"
+  driver_name = "aml-thermal-s905d2g-legacy"
+}
+
 driver_bind_rules("aml-thermal-s905d2g-legacy-bind") {
-  rules = "meta/aml-thermal-s905d2g-legacy.bind"
+  dml_label = ":aml-thermal-s905d2g-legacy-dml"
   bind_output = "aml-thermal-s905d2g-legacy.bindbc"
   tests = "meta/aml-thermal-s905d2g-legacy-bind-test.json"
   deps = [
@@ -65,7 +70,7 @@ fuchsia_cc_driver("aml-thermal-s905d2g-legacy-driver") {
 fuchsia_driver_component("aml-thermal-s905d2g-legacy") {
   component_name = "aml-thermal-s905d2g-legacy"
   deps = [ ":aml-thermal-s905d2g-legacy-driver" ]
-  manifest = "meta/aml-thermal-s905d2g-legacy.cml"
+  dml_label = ":aml-thermal-s905d2g-legacy-dml"
 }
 
 fuchsia_driver_package("package") {

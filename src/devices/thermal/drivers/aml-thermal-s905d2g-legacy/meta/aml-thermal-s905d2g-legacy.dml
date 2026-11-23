@@ -1,0 +1,90 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-thermal-s905d2g-legacy",
+    composite_name: "aml_thermal_pll",
+    include: [
+        "//sdk/lib/driver/compat/compat.shard.cml",
+        "driver/platform-device.shard.cml",
+    ],
+    program: {
+        compat: "driver/aml-thermal-s905d2g-legacy.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.thermal.Service" },
+    ],
+    use: [
+        { protocol: "fuchsia.kernel.MmioResource" },
+        {
+            name: "pdev",
+            primary: true,
+            bind: {
+                one_of: [
+                    { compat: "amlogic,t931-thermal-pll" },
+                    {
+                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        pid: [
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D3",
+                        ],
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL",
+                        rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
+                    },
+                ],
+            },
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pwm-big-cluster",
+            service: "fuchsia.hardware.pwm.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "pwm-little-cluster",
+            service: "fuchsia.hardware.pwm.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-pll-div16",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpu-div16",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-pllb-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpub-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            // Bind-only parent; the driver does not use this service directly.
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.thermal.Service",
+            from: "self",
+        },
+    ],
+}

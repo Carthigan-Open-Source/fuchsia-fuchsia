@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("aml-cpu-dml") {
+  dml = "meta/aml-cpu.dml"
+  driver_name = "aml-cpu"
+}
+
 driver_bind_rules("aml-cpu-bind") {
-  rules = "meta/aml-cpu.bind"
+  dml_label = ":aml-cpu-dml"
   bind_output = "aml-cpu.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -62,7 +67,7 @@ fuchsia_driver_component("aml-cpu") {
     ":aml-cpu-bind",
     ":aml-cpu-driver",
   ]
-  manifest = "meta/aml-cpu.cml"
+  dml_label = ":aml-cpu-dml"
 }
 
 fuchsia_driver_package("package") {

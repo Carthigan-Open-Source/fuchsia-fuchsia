@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("aml-pwm-dml") {
+  dml = "meta/aml-pwm.dml"
+  driver_name = "aml-pwm"
+}
+
 driver_bind_rules("aml-pwm-bind") {
-  rules = "meta/aml-pwm.bind"
+  dml_label = ":aml-pwm-dml"
   bind_output = "aml-pwm.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -36,7 +41,7 @@ fuchsia_driver_component("aml-pwm") {
     ":aml-pwm-bind",
     ":aml-pwm-driver",
   ]
-  manifest = "meta/aml-pwm.cml"
+  dml_label = ":aml-pwm-dml"
 }
 
 fuchsia_driver_package("package") {

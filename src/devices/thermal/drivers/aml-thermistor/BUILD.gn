@@ -7,8 +7,16 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("aml-thermistor-dml") {
+  dml = "meta/aml-thermistor.dml"
+  driver_name = "aml-aml-thermistor"
+  component_name = "aml-thermistor"
+  golden_cml = "meta/aml-thermistor.cml"
+  golden_bind = "meta/aml-thermistor.bind"
+}
+
 driver_bind_rules("aml-thermistor-bind") {
-  rules = "meta/aml-thermistor.bind"
+  dml_label = ":aml-thermistor-dml"
   bind_output = "aml-aml-thermistor.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -53,7 +61,7 @@ fuchsia_driver_component("aml-thermistor") {
     ":aml-thermistor-bind",
     ":aml-thermistor-driver",
   ]
-  manifest = "meta/aml-thermistor.cml"
+  dml_label = ":aml-thermistor-dml"
 }
 
 fuchsia_driver_package("package") {

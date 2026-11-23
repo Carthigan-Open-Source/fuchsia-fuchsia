@@ -1,0 +1,74 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-thermal",
+    include: [
+        "//sdk/lib/driver/compat/compat.shard.cml",
+        "driver/platform-device.shard.cml",
+    ],
+    program: {
+        compat: "driver/aml-thermal.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        { service: "fuchsia.hardware.pwm.Service" },
+        {
+            name: "pdev",
+            primary: true,
+            bind: {
+                // BIND_PROTOCOL and BIND_PLATFORM_DEV_VID are listed under `rules` so that the PID
+                // is used as the condition of each per-SoC branch.
+                one_of: [
+                    { compat: "amlogic,g12a-thermal" },
+                    {
+                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D2",
+                        did: [
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_DDR",
+                        ],
+                        rules: {
+                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        },
+                    },
+                    {
+                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_DDR",
+                        rules: {
+                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        },
+                    },
+                    {
+                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
+                        did: [
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_DDR",
+                        ],
+                        rules: {
+                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        },
+                    },
+                    {
+                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL",
+                        rules: {
+                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        },
+                    },
+                    {
+                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.THERMAL_PLL",
+                        rules: {
+                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        },
+                    },
+                ],
+            },
+        },
+    ],
+}

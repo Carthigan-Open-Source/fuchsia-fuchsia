@@ -1,0 +1,114 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-cpu",
+    include: [ "driver/platform-device.shard.cml" ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.cpu.ctrl.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            bind: {
+                one_of: [
+                    { compat: "amlogic,cpu" },
+                    {
+                        vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
+                        did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOOGLE_AMLOGIC_CPU",
+                        pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.ASTRO",
+                    },
+                    {
+                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.CPU",
+                        pid: [
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
+                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            name: "power-01",
+            service: "fuchsia.hardware.power.Service",
+            primary: true,
+            bind: {
+                one_of: [
+                    { match_name: true },
+                    {
+                        rules: { "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_BIG" },
+                    },
+                ],
+            },
+        },
+        {
+            name: "sys-pll-div16",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpu-div16",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpu-big-clk",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "power-02",
+            service: "fuchsia.hardware.power.Service",
+            availability: "optional",
+            bind: {
+                one_of: [
+                    { match_name: true },
+                    {
+                        rules: { "fuchsia.power.POWER_DOMAIN": "fuchsia.amlogic.platform.POWER_DOMAIN.ARM_CORE_LITTLE" },
+                    },
+                ],
+            },
+        },
+        {
+            name: "sys-pllb-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpub-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "sys-cpu-little-clk",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            // Bind-only parent; the driver does not use this service directly.
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.cpu.ctrl.Service",
+            from: "self",
+        },
+    ],
+}

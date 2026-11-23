@@ -14,8 +14,13 @@ group("tests") {
   deps = [ ":amlogic-clk-test" ]
 }
 
+fuchsia_driver_dml("amlogic-clk-dml") {
+  dml = "meta/amlogic-clk.dml"
+  driver_name = "amlogic-clk"
+}
+
 driver_bind_rules("aml-clk-bind") {
-  rules = "meta/amlogic-clk.bind"
+  dml_label = ":amlogic-clk-dml"
   bind_output = "amlogic-clk.bindbc"
 
   tests = "meta/bind-tests.json"
@@ -86,7 +91,7 @@ fuchsia_cc_driver("amlogic-clk-driver") {
 fuchsia_driver_component("amlogic-clk") {
   component_name = "amlogic-clk"
   deps = [ ":amlogic-clk-driver" ]
-  manifest = "meta/amlogic-clk.cml"
+  dml_label = ":amlogic-clk-dml"
 }
 
 fuchsia_driver_package("package") {

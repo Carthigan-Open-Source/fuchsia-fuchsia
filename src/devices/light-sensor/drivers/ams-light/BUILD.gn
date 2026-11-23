@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("ams-light-dml") {
+  dml = "meta/ams-light.dml"
+  driver_name = "ams-light"
+}
+
 driver_bind_rules("tcs3400_light_bind") {
-  rules = "meta/ams-light.bind"
+  dml_label = ":ams-light-dml"
   bind_output = "ams-light.bindbc"
   tests = "meta/bind_tests.json"
   deps = [
@@ -60,7 +65,7 @@ fuchsia_driver_component("ams-light") {
     ":ams-light-driver",
     ":tcs3400_light_bind",
   ]
-  manifest = "meta/ams-light.cml"
+  dml_label = ":ams-light-dml"
 }
 
 fuchsia_driver_package("package") {

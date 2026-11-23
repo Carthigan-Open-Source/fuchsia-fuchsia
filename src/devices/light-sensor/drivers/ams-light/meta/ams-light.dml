@@ -1,0 +1,56 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ams-light",
+    composite_name: "tcs3400_light",
+    include: [ "driver/platform-device.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "pdev",
+            bind: {
+                vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+                one_of: [
+                    {
+                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                        rules: { "fuchsia.COMPATIBLE": "ams,tcs3400" },
+                    },
+                    { did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.TCS3400_LIGHT" },
+                ],
+            },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            // Bind-only parent; the driver does not use this service directly.
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

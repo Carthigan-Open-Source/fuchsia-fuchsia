@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("aml-saradc-dml") {
+  dml = "meta/aml-saradc.dml"
+  driver_name = "aml-saradc"
+}
+
 driver_bind_rules("aml_saradc_bind") {
-  rules = "meta/aml-saradc.bind"
+  dml_label = ":aml-saradc-dml"
   bind_output = "aml-saradc.bindbc"
   tests = "meta/test_bind.json"
   deps = [
@@ -62,7 +67,7 @@ fuchsia_driver_component("aml-saradc") {
     ":aml-saradc-driver",
     ":aml_saradc_bind",
   ]
-  manifest = "meta/aml-saradc.cml"
+  dml_label = ":aml-saradc-dml"
 }
 
 fuchsia_driver_package("package") {
