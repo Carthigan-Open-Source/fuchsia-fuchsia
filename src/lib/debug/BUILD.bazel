@@ -52,7 +52,6 @@ cc_library(
     implementation_deps = [":backtrace-request"],
     visibility = [
         "//src/bringup/bin/critical-services/crashsvc:__pkg__",
-        "//src/bringup/bin/kernel_debug_broker:__pkg__",
         "//src/lib/debug/test:__pkg__",
         "//zircon/system/ulib/inspector:__pkg__",
     ],

@@ -43,6 +43,7 @@ rustc_library("kcounter-lib") {
     ":*",
     "//src/zircon/bin/kcounter:*",
     "//src/zircon/tests/kcounter:*",
+    "//zircon/system/ulib/kcounter:*",
   ]
   if (is_fuchsia) {
     deps = [

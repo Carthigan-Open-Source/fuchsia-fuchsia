@@ -27,6 +27,7 @@ rustc_library(
     visibility = [
         "//src/zircon/bin/kcounter:__pkg__",
         "//src/zircon/tests/kcounter:__pkg__",
+        "//zircon/system/ulib/kcounter:__pkg__",
     ],
     deps = select({
         "@platforms//os:fuchsia": [

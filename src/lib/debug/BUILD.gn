@@ -77,7 +77,6 @@ static_library("backtrace-request-utils") {
   visibility = [
     ":*",
     "//src/bringup/bin/critical-services/crashsvc:*",
-    "//src/bringup/bin/kernel_debug_broker:*",
     "//src/lib/debug/test:*",
     "//zircon/system/ulib/inspector:*",
   ]
