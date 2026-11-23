@@ -111,6 +111,7 @@ fx_component_manifest(
     name = "manifest",
     component_name = "http-client",
     includes = [
+        "meta/http_client.shard.cml",
         "//sdk/lib/inspect:client.shard",
         "//sdk/lib/syslog:client.shard",
         "//sdk/lib/trace:use.shard.cml",
@@ -131,6 +132,7 @@ fx_component_manifest(
     name = "google_manifest",
     component_name = "google-http-client",
     includes = [
+        "meta/http_client.shard.cml",
         "//sdk/lib/inspect:client.shard",
         "//sdk/lib/syslog:client.shard",
         "//sdk/lib/trace:use.shard.cml",
