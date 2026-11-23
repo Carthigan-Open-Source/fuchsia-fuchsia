@@ -1,6 +1,13 @@
 {
     "entries": [
         {
+            "path": "examples/diagnostics/inspect/codelab/cpp/testing/BUILD.bazel",
+            "bug": "https://fxbug.dev/584376026",
+            "targets": [
+                "inspect-cpp-codelab-testing"
+            ]
+        },
+        {
             "bug": "https://fxbug.dev/584376026",
             "path": "sdk/lib/driver/component/rust/BUILD.bazel",
             "targets": [
@@ -395,6 +402,23 @@
             "path": "src/testing/end_to_end/honeydew/honeydew/affordances/ui/screenshot/tests/unit_tests/resources/BUILD.bazel",
             "targets": [
                 "resources"
+            ]
+        },
+        {
+            "path": "src/ui/a11y/lib/testing/BUILD.bazel",
+            "bug": "https://fxbug.dev/584376026",
+            "targets": [
+                "formatting",
+                "input",
+                "input_v2"
+            ]
+        },
+        {
+            "path": "src/ui/bin/scene_manager/BUILD.bazel",
+            "bug": "https://fxbug.dev/584376026",
+            "targets": [
+                "bin",
+                "dso"
             ]
         },
         {

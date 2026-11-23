@@ -89,6 +89,7 @@
                 "guest_product",
                 "main_bundle",
                 "product_assembly_config",
+                "virt_drivers",
                 "x64_drivers"
             ]
         },

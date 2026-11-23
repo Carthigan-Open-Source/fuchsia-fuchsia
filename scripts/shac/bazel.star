@@ -468,11 +468,9 @@ _bazel_disallowed_workspace_root_package_labels = _make_bazel_lint_check(
 
 # Reports an error when upstream C/C++ or Rust rules are loaded or called
 # instead of their Fuchsia-specific wrapper macros.
-# TODO(https://fxbug.dev/570203009): Switch to "all" once rolled out.
 _bazel_fuchsia_wrappers = _make_bazel_lint_check(
     "bazel_fuchsia_wrappers",
     applies_to_globs = _BUILD_AND_BZL_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when `HOST_CONSTRAINTS` is loaded from
@@ -490,11 +488,9 @@ _bazel_load_visibility = _make_bazel_lint_check(
 )
 
 # Requires //build/bazel/BAZEL_OWNERS review of `# @bazel2gn:*_overwrite` comment annotations.
-# TODO(https://fxbug.dev/584376026): Switch to "all" once rolled out.
 _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
     "bazel_migration_bazel2gn_overwrites",
     applies_to_globs = _BUILD_AND_BZL_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when default_visibility in package() uses broad visibility
@@ -506,11 +502,9 @@ _bazel_package_default_visibility = _make_bazel_lint_check(
 
 # Reports an error when Fuchsia Bazel SDK repository paths or `bazel_sdk`
 # label paths are used in platform code.
-# TODO(https://fxbug.dev/570203009): Switch to "all" once rolled out.
 _bazel_repository_paths = _make_bazel_lint_check(
     "bazel_repository_paths",
     applies_to_globs = _BUILD_AND_BZL_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when "//visibility:public" is used on targets outside
