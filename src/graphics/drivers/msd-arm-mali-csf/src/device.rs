@@ -11,7 +11,7 @@ use fdf_component::DriverError;
 use fidl_next_fuchsia_hardware_platform_device as fpdev;
 use futures::StreamExt;
 use mmio::{ReadableRegister, WritableRegister};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use mmio::region::MmioRegion;
 use mmio::vmo::VmoMemory;
@@ -318,8 +318,7 @@ impl DeviceInterrupts {
 
 pub struct DeviceClient {
     pub device_task_sender: DeviceTaskSender,
-    // This has Cell<Option<>> so it can be taken and joined.
-    pub device_thread: Cell<Option<std::thread::JoinHandle<()>>>,
+    pub device_thread: std::thread::JoinHandle<()>,
 }
 
 impl DeviceClient {
@@ -333,7 +332,7 @@ impl DeviceClient {
             })
             .unwrap();
 
-        DeviceClient { device_task_sender, device_thread: Cell::new(Some(device_thread)) }
+        DeviceClient { device_task_sender, device_thread }
     }
 }
 

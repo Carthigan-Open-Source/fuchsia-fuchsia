@@ -92,10 +92,7 @@ impl Driver for MsdArmMaliCsf {
         self.device_client.device_task_sender.send(Box::new(move |state| {
             state.borrow_mut().should_shutdown = true;
         }));
-        let Some(handle) = self.device_client.device_thread.take() else {
-            return;
-        };
-        let _ = handle.join();
+        let _ = self.device_client.device_thread.join();
         log::info!("Finished stopping driver");
     }
 }
