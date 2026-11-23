@@ -1,0 +1,40 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "virtio-pmem",
+    composite_name: "virtio_pmem",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/virtio_pmem.so",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.virtio.pmem.Service" },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                service: "fuchsia.hardware.pci.Service",
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_PMEM",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            availability: "optional",
+            bind: { protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
+        },
+        { protocol: "fuchsia.kernel.MmioResource" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.virtio.pmem.Service",
+            from: "self",
+        },
+    ],
+}

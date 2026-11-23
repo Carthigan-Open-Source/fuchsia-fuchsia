@@ -7,8 +7,14 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("virtio_socket-dml") {
+  dml = "meta/virtio-socket.dml"
+  driver_name = "virtio-socket"
+  component_name = "virtio_socket"
+}
+
 driver_bind_rules("virtio_socket_bind") {
-  rules = "meta/virtio-socket.bind"
+  dml_label = ":virtio_socket-dml"
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -50,7 +56,7 @@ fuchsia_cc_driver("virtio_socket-driver") {
 
 fuchsia_driver_component("virtio_socket") {
   component_name = "virtio_socket"
-  manifest = "meta/virtio-socket.cml"
+  dml_label = ":virtio_socket-dml"
   deps = [ ":virtio_socket-driver" ]
 }
 

@@ -7,8 +7,14 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("virtio_netdevice-dml") {
+  dml = "meta/virtio.dml"
+  driver_name = "virtio"
+  component_name = "virtio_netdevice"
+}
+
 driver_bind_rules("virtio_ethernet_bind") {
-  rules = "meta/virtio.bind"
+  dml_label = ":virtio_netdevice-dml"
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -79,7 +85,7 @@ fuchsia_cc_driver("virtio_netdevice-driver") {
 fuchsia_driver_component("virtio_netdevice") {
   component_name = "virtio_netdevice"
   deps = [ ":virtio_netdevice-driver" ]
-  manifest = "meta/virtio.cml"
+  dml_label = ":virtio_netdevice-dml"
 }
 
 fuchsia_driver_package("package") {

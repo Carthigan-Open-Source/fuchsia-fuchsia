@@ -16,9 +16,15 @@ group("tests") {
   ]
 }
 
+fuchsia_driver_dml("virtio_pmem-dml") {
+  dml = "meta/virtio-pmem.dml"
+  driver_name = "virtio-pmem"
+  component_name = "virtio_pmem"
+}
+
 driver_bind_rules("virtio_pmem_bind") {
   bind_output = "virtio-pmem.bindbc"
-  rules = "meta/virtio-pmem.bind"
+  dml_label = ":virtio_pmem-dml"
   tests = "tests/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -61,7 +67,7 @@ fuchsia_driver_component("component") {
     ":driver",
     ":virtio_pmem_bind",
   ]
-  manifest = "meta/virtio-pmem.cml"
+  dml_label = ":virtio_pmem-dml"
 }
 
 fuchsia_driver_package("package") {

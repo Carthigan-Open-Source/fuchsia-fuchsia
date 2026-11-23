@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("virtio_block-dml") {
+  dml = "meta/virtio_block.dml"
+  driver_name = "virtio_block"
+}
+
 driver_bind_rules("virtio_block_bind") {
-  rules = "meta/virtio_block.bind"
+  dml_label = ":virtio_block-dml"
   tests = "meta/block_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -36,7 +41,7 @@ fuchsia_driver_component("virtio_block") {
     ":virtio_block-driver",
     ":virtio_block_bind",
   ]
-  manifest = "meta/virtio_block.cml"
+  dml_label = ":virtio_block-dml"
 }
 
 fuchsia_driver_package("virtio_block_package") {
@@ -80,8 +85,13 @@ source_set("scsi_lib") {
   ]
 }
 
+fuchsia_driver_dml("virtio_scsi-dml") {
+  dml = "meta/virtio_scsi.dml"
+  driver_name = "virtio_scsi"
+}
+
 driver_bind_rules("virtio_scsi_bind") {
-  rules = "meta/virtio_scsi.bind"
+  dml_label = ":virtio_scsi-dml"
   tests = "meta/scsi_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -107,7 +117,7 @@ fuchsia_cc_driver("virtio_scsi-driver") {
 fuchsia_driver_component("virtio_scsi") {
   component_name = "virtio_scsi"
   deps = [ ":virtio_scsi-driver" ]
-  manifest = "meta/virtio_scsi.cml"
+  dml_label = ":virtio_scsi-dml"
 }
 
 fuchsia_driver_package("virtio_scsi_package") {

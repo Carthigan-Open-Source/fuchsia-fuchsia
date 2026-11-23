@@ -1,0 +1,41 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "virtio_socket_bind",
+    composite_name: "virtio_socket",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/virtio_socket.so",
+    },
+    capabilities: [
+        {
+            service: [ "fuchsia.hardware.vsock.Service" ],
+        },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                service: "fuchsia.hardware.pci.Service",
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+                    did: "fuchsia.pci.BIND_PCI_DID.VIRTIO_DEV_TYPE_SOCKET",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            availability: "optional",
+            bind: { protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
+        },
+    ],
+    expose: [
+        {
+            service: [ "fuchsia.hardware.vsock.Service" ],
+            from: "self",
+        },
+    ],
+}
