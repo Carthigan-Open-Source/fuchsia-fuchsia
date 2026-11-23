@@ -55,14 +55,16 @@ constexpr zx::duration kModuleTimeout = zx::sec(2);
 constexpr size_t kMaxFrames = 48;
 constexpr size_t kMaxStarnixThreads = 64;
 // stdout goes to the debuglog, one record (40 byte header + text) per line. The crashlog keeps
-// only the newest 128 KiB of the debuglog, so the dump must stay well below that (~40 KiB of
-// headroom) so critical-process teardown and kernel page-fault diagnostics during root-job kill
-// cannot evict the start of the dump. Runtime deltas are capped at kMaxRuntimeDebuglogBytes so
-// primary stacks always fit within kMaxStackDebuglogBytes; logs and Inspect get what's left of
-// kMaxDebuglogBytes.
+// only the newest 128 KiB of the debuglog, so the dump must stay well below that (~64 KiB of
+// headroom) so critical-process teardown across large containers and kernel page-fault diagnostics
+// during root-job kill cannot evict the start of the dump. Runtime deltas are capped at
+// kMaxRuntimeDebuglogBytes so primary stacks always fit within kMaxStackDebuglogBytes; logs and
+// Inspect get what's left of kMaxDebuglogBytes.
 constexpr size_t kMaxRuntimeDebuglogBytes = 16ULL * 1024;
-constexpr size_t kMaxStackDebuglogBytes = 56ULL * 1024;
-constexpr size_t kMaxDebuglogBytes = 88ULL * 1024;
+constexpr size_t kMaxStackDebuglogBytes = 48ULL * 1024;
+constexpr size_t kMaxDebuglogBytes = 64ULL * 1024;
+static_assert(kMaxRuntimeDebuglogBytes < kMaxStackDebuglogBytes);
+static_assert(kMaxStackDebuglogBytes < kMaxDebuglogBytes);
 constexpr zx::duration kArchivistTimeout = zx::sec(10);
 
 size_t debuglog_used = 0;
