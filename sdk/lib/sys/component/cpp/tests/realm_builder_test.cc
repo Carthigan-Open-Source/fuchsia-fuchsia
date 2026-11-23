@@ -98,6 +98,8 @@ TEST_F(RealmBuilderTest, PackagedConfigValuesOnly) {
                 "hello][1,0,][1,2,][2,3,][3,4,][4,5,][-1,-2,][-2,-3,][-3,-4,][-4,-5,][foo,bar,]"));
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 TEST_F(RealmBuilderTest, SetConfigValuesOnly) {
   static constexpr char kEchoServerSc[] = "echo_server_sc";
 
@@ -214,6 +216,7 @@ TEST_F(RealmBuilderTest, SetConfigValueFails) {
       },
       "");
 }
+#pragma clang diagnostic pop
 
 TEST_F(RealmBuilderTest, ConfigCapabilityDefaultValuesOnly) {
   static constexpr char kEchoServerConfigCap[] = "echo_server_config_cap";

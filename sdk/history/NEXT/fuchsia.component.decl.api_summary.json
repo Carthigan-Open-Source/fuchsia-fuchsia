@@ -445,6 +445,10 @@
         "strictness": "flexible"
     },
     {
+        "kind": "table",
+        "name": "fuchsia.component.decl/ConfigSourceCapabilities"
+    },
+    {
         "kind": "struct/member",
         "name": "fuchsia.component.decl/ConfigType.constraints",
         "ordinal": "3",
@@ -543,6 +547,12 @@
         "kind": "union",
         "name": "fuchsia.component.decl/ConfigValue",
         "strictness": "flexible"
+    },
+    {
+        "kind": "union/member",
+        "name": "fuchsia.component.decl/ConfigValueSource.capabilities",
+        "ordinal": "2",
+        "type": "fuchsia.component.decl/ConfigSourceCapabilities"
     },
     {
         "kind": "union/member",

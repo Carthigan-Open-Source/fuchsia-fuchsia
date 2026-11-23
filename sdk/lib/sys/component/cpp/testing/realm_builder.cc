@@ -431,6 +431,8 @@ RealmBuilder& RealmBuilder::RouteReadOnlyDirectory(const std::string& name, std:
   return *this;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 RealmBuilder& RealmBuilder::InitMutableConfigFromPackage(const std::string& name) {
   root_.InitMutableConfigFromPackage(name);
   return *this;
@@ -440,6 +442,7 @@ RealmBuilder& RealmBuilder::InitMutableConfigToEmpty(const std::string& name) {
   root_.InitMutableConfigToEmpty(name);
   return *this;
 }
+#pragma clang diagnostic pop
 
 RealmBuilder& RealmBuilder::AddConfiguration(std::vector<ConfigCapability> configurations) {
   root_.AddConfiguration(std::move(configurations));
@@ -471,11 +474,14 @@ RealmBuilder& RealmBuilder::AddEnvironment(fuchsia_component_decl::Environment e
   return *this;
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 RealmBuilder& RealmBuilder::SetConfigValue(const std::string& name, const std::string& key,
                                            ConfigValue value) {
   root_.SetConfigValue(name, key, std::move(value));
   return *this;
 }
+#pragma clang diagnostic pop
 
 void RealmBuilder::ReplaceComponentDecl(const std::string& child_name,
                                         fuchsia::component::decl::Component decl) {

@@ -37,7 +37,10 @@ type Component = resource table {
     3: package Package;
 
     /// Binary representation of the component's configuration values
-    /// (`fuchsia.component.config.ValuesData`).
+    /// (`fuchsia.component.decl.ConfigValuesData`).
+    @available(
+            deprecated=NEXT,
+            note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
     4: config_values fuchsia.mem.Data;
 
     /// The context used to resolve `component_url`s relative to this

@@ -463,7 +463,10 @@ type ChildOptions = table {
     /// Only keys declared by the child component as overridable by parent may
     /// be provided. For information on overrides, see
     /// [fuchsia.component.decl/ConfigOverride].
-    @available(added=13)
+    @available(
+            added=13,
+            deprecated=NEXT,
+            note="Use AddConfiguration and AddRoute instead (https://fxbug.dev/575878080)")
     4: config_overrides vector<fuchsia.component.decl.ConfigOverride>:MAX;
 };
 
@@ -813,7 +816,10 @@ closed protocol Realm {
     /// the builder.
     ///
     /// Allows calling `SetConfigValue` to override packaged configuration.
-    @available(added=9)
+    @available(
+            added=9,
+            deprecated=NEXT,
+            note="Use AddConfiguration and AddRoute instead (https://fxbug.dev/575878080)")
     strict InitMutableConfigFromPackage(struct {
         name fuchsia.component.name;
     }) -> () error RealmBuilderError;
@@ -821,7 +827,10 @@ closed protocol Realm {
     /// Use only values provided to the builder for `name`'s configuration.
     ///
     /// Allows calling `SetConfigValue` to provide configuration.
-    @available(added=9)
+    @available(
+            added=9,
+            deprecated=NEXT,
+            note="Use AddConfiguration and AddRoute instead (https://fxbug.dev/575878080)")
     strict InitMutableConfigToEmpty(struct {
         name fuchsia.component.name;
     }) -> () error RealmBuilderError;
@@ -855,7 +864,10 @@ closed protocol Realm {
     /// - `NO_CONFIG_SCHEMA`: component does not have a config schema
     /// - `NO_SUCH_CONFIG_FIELD`: `key` could not be found in component's config schema
     /// - `CONFIG_VALUE_INVALID`: `value` does not meet config schema constraints
-    @available(added=9)
+    @available(
+            added=9,
+            deprecated=NEXT,
+            note="Use AddConfiguration and AddRoute instead (https://fxbug.dev/575878080)")
     strict SetConfigValue(struct {
         /// The name of the component whose config value is being replaced.
         name fuchsia.component.name;

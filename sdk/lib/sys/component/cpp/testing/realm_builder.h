@@ -165,13 +165,16 @@ class Realm final {
                                 DirectoryContents directory);
 
   // Load the packaged configuration of the component if available.
-  Realm& InitMutableConfigFromPackage(const std::string& name);
+  Realm& InitMutableConfigFromPackage(const std::string& name)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Allow setting configuration values without loading packaged configuration.
-  Realm& InitMutableConfigToEmpty(const std::string& name);
+  Realm& InitMutableConfigToEmpty(const std::string& name)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Replaces the value of a given configuration field
-  Realm& SetConfigValue(const std::string& name, const std::string& key, ConfigValue value);
+  Realm& SetConfigValue(const std::string& name, const std::string& key, ConfigValue value)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Adds Configuration Capabilities to the root realm.
   Realm& AddConfiguration(std::vector<ConfigCapability> configurations);
@@ -314,10 +317,12 @@ class RealmBuilder final {
                                        DirectoryContents directory);
 
   // Load the packaged configuration of the component if available.
-  RealmBuilder& InitMutableConfigFromPackage(const std::string& name);
+  RealmBuilder& InitMutableConfigFromPackage(const std::string& name)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Allow setting configuration values without loading packaged configuration.
-  RealmBuilder& InitMutableConfigToEmpty(const std::string& name);
+  RealmBuilder& InitMutableConfigToEmpty(const std::string& name)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Adds Configuration Capabilities to the root realm.
   RealmBuilder& AddConfiguration(std::vector<ConfigCapability> configurations);
@@ -339,7 +344,8 @@ class RealmBuilder final {
       ZX_AVAILABLE_SINCE(NEXT);
 
   // Replaces the value of a given configuration field for the root realm.
-  RealmBuilder& SetConfigValue(const std::string& name, const std::string& key, ConfigValue value);
+  RealmBuilder& SetConfigValue(const std::string& name, const std::string& key, ConfigValue value)
+      ZX_DEPRECATED_SINCE(9, NEXT, "Use AddConfiguration and AddRoute instead.");
 
   // Fetches the Component decl of the given child of the root realm.
   // See |Realm.GetComponentDecl| for more details.

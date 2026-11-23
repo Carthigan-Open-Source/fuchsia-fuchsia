@@ -41,7 +41,10 @@ type Child = table {
     ///
     /// Parents must pass `ConfigOverride` values which match the child's declared schema types
     /// exactly.
-    @available(added=12)
+    @available(
+            added=12,
+            deprecated=NEXT,
+            note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
     6: config_overrides vector<ConfigOverride>:MAX;
 };
 

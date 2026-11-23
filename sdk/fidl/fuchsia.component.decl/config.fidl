@@ -29,15 +29,18 @@ type ConfigSchema = table {
     3: value_source ConfigValueSource;
 };
 
-@available(added=HEAD)
+@available(added=NEXT)
 type ConfigSourceCapabilities = table {};
 
 /// Strategies available for resolving configuration values.
 type ConfigValueSource = flexible union {
     /// (Required) The path within the component's package at which to find config value files.
+    @available(
+            deprecated=NEXT,
+            note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
     1: package_path string:MAX;
     /// If this is set, then all of the config values are found through CML files.
-    @available(added=HEAD)
+    @available(added=NEXT)
     2: capabilities ConfigSourceCapabilities;
 };
 
@@ -52,7 +55,10 @@ type ConfigField = table {
     2: type ConfigType;
 
     /// Allowed sources for runtime overrides of this field's value.
-    @available(added=12)
+    @available(
+            added=12,
+            deprecated=NEXT,
+            note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
     3: mutability ConfigMutability;
 };
 
@@ -95,7 +101,10 @@ type LayoutConstraint = flexible union {
 };
 
 /// Allowed sources for runtime overrides of a config field's value.
-@available(added=12)
+@available(
+        added=12,
+        deprecated=NEXT,
+        note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
 type ConfigMutability = flexible bits {
     /// Allow parent components to provide overrides for the configuration field.
     PARENT = 1;
@@ -138,7 +147,10 @@ type ConfigVectorValue = flexible union {
 };
 
 /// Contents of the configuration value file. Defines the base values for a component's config.
-@available(added=12)
+@available(
+        added=12,
+        deprecated=NEXT,
+        note="Use configuration capabilities instead (https://fxbug.dev/575878080)")
 type ConfigValuesData = table {
     /// The concrete values for the component's configuration.
     1: values vector<ConfigValueSpec>:MAX;
