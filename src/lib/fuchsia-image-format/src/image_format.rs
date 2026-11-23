@@ -418,6 +418,13 @@ fn first_pixel_format_and_modifier_from_constraints(
 ///
 /// Returns an error if the width is invalid given the constraints, or the constraint pixel format
 /// modifier is invalid.
+///
+/// Note: Prefer `image_format::minimum_row_bytes` (`//zircon/system/ulib/image-format/rust/fidl`).
+/// This legacy helper only supports `Linear` and `PvrFbcdc*` modifiers, omits
+/// `size_alignment.width`, sample alignment, and `max_bytes_per_row`, and casts `usize as u32`
+/// without overflow checks.
+// TODO(https://fxbug.dev/585843067): Migrate remaining callers (such as display-tool) to
+// `image_format::minimum_row_bytes` and delete this function.
 pub fn image_format_minimum_row_bytes_2(
     constraints: &fsysmem2::ImageFormatConstraints,
     width: u32,
@@ -482,6 +489,13 @@ pub fn image_format_minimum_row_bytes_2(
 ///
 /// Returns an error if the width is invalid given the constraints, or the constraint pixel format
 /// modifier is invalid.
+///
+/// Note: Prefer migrating to `fuchsia.sysmem2` and `image_format::minimum_row_bytes`
+/// (`//zircon/system/ulib/image-format/rust/fidl`). This legacy v1 helper only supports
+/// `DRM_FORMAT_MOD_LINEAR`, omits `coded_width_divisor`, sample alignment, and `max_bytes_per_row`,
+/// and casts `usize as u32` without overflow checks.
+// TODO(https://fxbug.dev/585843067): Delete this legacy v1 helper along with the rest of
+// `fuchsia-image-format` once remaining callers are migrated to `image_format`.
 pub fn image_format_minimum_row_bytes(
     constraints: &fsysmem::ImageFormatConstraints,
     width: u32,
