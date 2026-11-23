@@ -901,6 +901,29 @@ where
         bindings_ctx,
     );
 
+    // Sending can also close the connection (e.g. if its user timeout expired
+    // before its timer fired). Handle it the same way as a connection closed by
+    // the incoming segment above: a connection that hasn't been accepted yet is
+    // removed from the accept queue and destroyed (otherwise it would occupy a
+    // backlog slot forever), a defunct connection is destroyed, and otherwise
+    // the handshake status is updated.
+    if let State::Closed(Closed { reason }) = &conn.state {
+        // A connection that just completed the handshake can't be closed by
+        // sending.
+        debug_assert!(passive_open.is_none());
+        if conn.accept_queue.as_ref().is_some_and(|q| q.remove(&conn_id)) {
+            conn.defunct = true;
+        }
+        if conn.defunct {
+            return ConnectionIncomingSegmentDisposition::Destroy;
+        }
+        let _: bool = conn.handshake_status.update_if_pending(match reason {
+            None => HandshakeStatus::Completed { reported: conn.accept_queue.is_some() },
+            Some(_err) => HandshakeStatus::Aborted,
+        });
+        return ConnectionIncomingSegmentDisposition::FoundSocket;
+    }
+
     // Enqueue the connection to the associated listener
     // socket's accept queue.
     if let Some(passive_open) = passive_open {

@@ -3902,6 +3902,17 @@ where
                                 },
                                 Some(_err) => HandshakeStatus::Aborted,
                             });
+                            // A connection that hasn't been accepted yet is not
+                            // reachable by the user, so nobody else will ever
+                            // close it. Remove it from the listener's accept
+                            // queue and mark it defunct so it's destroyed
+                            // below, otherwise it would occupy a backlog slot
+                            // forever. If it's no longer in the queue, it was
+                            // just accepted or the listener is being closed,
+                            // and that path owns the socket instead.
+                            if conn.accept_queue.as_ref().is_some_and(|q| q.remove(id)) {
+                                conn.defunct = true;
+                            }
                         }
                         (NewlyClosed::No, _) => {}
                     }
@@ -5982,6 +5993,7 @@ mod tests {
         Icmpv6TimeExceededCode,
     };
     use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilder};
+    use packet_formats::utils::NonZeroDuration;
     use rand::RngExt as _;
     use test_case::test_case;
 
@@ -9882,6 +9894,286 @@ mod tests {
                 assert_eq!(all_sockets.keys().collect::<Vec<_>>(), [&server]);
             })
         })
+    }
+
+    /// Delivers an empty segment with sequence number `seq` and no ACK from
+    /// `src_port` on the remote test address to `dst_port` on the local test
+    /// address, with the SYN flag set if `syn` is true.
+    fn deliver_segment<I: TcpTestIpExt>(
+        ctx: &mut TcpCtx<FakeDeviceId>,
+        src_port: NonZeroU16,
+        dst_port: NonZeroU16,
+        seq: u32,
+        syn: bool,
+    ) where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
+            + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        let mut builder = TcpSegmentBuilder::new(
+            *I::TEST_ADDRS.remote_ip,
+            *I::TEST_ADDRS.local_ip,
+            src_port,
+            dst_port,
+            seq,
+            None,
+            u16::MAX,
+        );
+        builder.syn(syn);
+        let segment = builder
+            .wrap_body(Buf::new(vec![], ..))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap()
+            .into_inner();
+        <TcpIpTransportContext as IpTransportContext<I, _, _>>::receive_ip_packet(
+            &mut ctx.core_ctx,
+            &mut ctx.bindings_ctx,
+            &FakeDeviceId,
+            I::recv_src_addr(*I::TEST_ADDRS.remote_ip),
+            I::TEST_ADDRS.local_ip,
+            segment,
+            &mut Default::default(),
+            None,
+        )
+        .expect("failed to deliver bytes");
+    }
+
+    /// Delivers a SYN from `src_port` on the remote test address to `dst_port`
+    /// on the local test address.
+    fn deliver_syn<I: TcpTestIpExt>(
+        ctx: &mut TcpCtx<FakeDeviceId>,
+        src_port: NonZeroU16,
+        dst_port: NonZeroU16,
+    ) where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
+            + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        deliver_segment::<I>(ctx, src_port, dst_port, 1, true)
+    }
+
+    /// Asserts the number of ready and pending entries in `listener`'s accept
+    /// queue.
+    fn assert_accept_queue_len<I: TcpTestIpExt>(
+        listener: &TcpSocketId<I, FakeWeakDeviceId<FakeDeviceId>, TcpBindingsCtx<FakeDeviceId>>,
+        expected_ready: usize,
+        expected_pending: usize,
+    ) {
+        assert_matches!(
+            &listener.get().deref().socket_state,
+            TcpSocketStateInner::Listener(Listener { accept_queue, .. }) => {
+                assert_eq!(accept_queue.ready_len(), expected_ready);
+                assert_eq!(accept_queue.pending_len(), expected_pending);
+            }
+        );
+    }
+
+    // Regression test for a leak where a pending connection that was closed by
+    // its timer (SYN-ACK retransmissions exhausted or user timeout expired)
+    // stayed in the listener's accept queue forever, eventually filling up the
+    // backlog.
+    #[ip_test(I)]
+    #[test_case(None, 5; "syn-ack retransmissions exhausted")]
+    #[test_case(Some(Duration::from_millis(500)), 0; "user timeout expired")]
+    fn tcp_accept_queue_clean_up_syn_rcvd_timeout<I: TcpTestIpExt>(
+        user_timeout: Option<Duration>,
+        expected_retransmits: usize,
+    ) where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
+            + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new::<I>(
+            I::TEST_ADDRS.local_ip,
+            I::TEST_ADDRS.remote_ip,
+        ));
+        let mut api = ctx.tcp_api::<I>();
+        let listener = api.create(Default::default());
+        api.with_socket_options_mut(&listener, |so| {
+            so.user_timeout = user_timeout.map(|t| NonZeroDuration::new(t).unwrap())
+        });
+        api.bind(&listener, None, Some(PORT_1)).expect("bind should succeed");
+        api.listen(&listener, NonZeroUsize::new(1).unwrap()).expect("listen should succeed");
+
+        deliver_syn::<I>(&mut ctx, PORT_2, PORT_1);
+        assert_accept_queue_len(&listener, 0, 1);
+        // The listener replies with the initial SYN-ACK.
+        assert_eq!(ctx.core_ctx.ip_socket_ctx.take_frames().len(), 1);
+
+        // None of the SYN-ACKs are delivered, so the handshake never completes.
+        // Fire the pending connection's timer until it gives up.
+        while let Some(id) = ctx.bindings_ctx.timers.pop_next_timer_and_advance_time() {
+            ctx.tcp_api::<I>().handle_timer(id.assert_ip_version());
+        }
+        assert_eq!(ctx.core_ctx.ip_socket_ctx.take_frames().len(), expected_retransmits);
+
+        // The timed out connection must be removed from the accept queue and
+        // destroyed.
+        assert_accept_queue_len(&listener, 0, 0);
+        TcpContext::<I, _>::with_all_sockets_mut(&mut ctx.core_ctx, |all_sockets| {
+            assert_eq!(all_sockets.keys().collect::<Vec<_>>(), [&listener]);
+        });
+
+        // The freed up backlog slot can be used by a new connection.
+        deliver_syn::<I>(&mut ctx, PORT_2.checked_add(1).unwrap(), PORT_1);
+        assert_accept_queue_len(&listener, 0, 1);
+        assert_eq!(listener.counters().listener_queue_overflow.get(), 0);
+    }
+
+    // Regression test for a leak where a pending connection that was closed
+    // while sending in response to an incoming segment (because its user
+    // timeout had expired before its timer fired) stayed in the listener's
+    // accept queue forever.
+    #[ip_test(I)]
+    fn tcp_accept_queue_clean_up_closed_by_segment_after_user_timeout<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
+            + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        const USER_TIMEOUT: Duration = Duration::from_millis(500);
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new::<I>(
+            I::TEST_ADDRS.local_ip,
+            I::TEST_ADDRS.remote_ip,
+        ));
+        let mut api = ctx.tcp_api::<I>();
+        let listener = api.create(Default::default());
+        api.with_socket_options_mut(&listener, |so| {
+            so.user_timeout = Some(NonZeroDuration::new(USER_TIMEOUT).unwrap())
+        });
+        api.bind(&listener, None, Some(PORT_1)).expect("bind should succeed");
+        api.listen(&listener, NonZeroUsize::new(1).unwrap()).expect("listen should succeed");
+
+        deliver_syn::<I>(&mut ctx, PORT_2, PORT_1);
+        assert_accept_queue_len(&listener, 0, 1);
+
+        // Move time past the user timeout without firing the pending
+        // connection's timer, then deliver a duplicate SYN. The duplicate SYN
+        // doesn't close the connection by itself, but the send that follows
+        // notices the expired user timeout.
+        ctx.bindings_ctx.timers.instant.sleep(USER_TIMEOUT * 2);
+        deliver_syn::<I>(&mut ctx, PORT_2, PORT_1);
+
+        // The closed connection must be removed from the accept queue and
+        // destroyed, and its timer must be cancelled.
+        assert_accept_queue_len(&listener, 0, 0);
+        TcpContext::<I, _>::with_all_sockets_mut(&mut ctx.core_ctx, |all_sockets| {
+            assert_eq!(all_sockets.keys().collect::<Vec<_>>(), [&listener]);
+        });
+        ctx.bindings_ctx.timers.assert_no_timers_installed();
+    }
+
+    // Regression test for a leak where a defunct connection that was closed
+    // while sending in response to an incoming segment (because its user
+    // timeout had expired before its timer fired) was removed from the demux
+    // but never destroyed.
+    #[ip_test(I)]
+    fn tcp_defunct_closed_by_segment_after_user_timeout<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        const USER_TIMEOUT: Duration = Duration::from_millis(500);
+        let mut net = new_test_net::<I>();
+        let _server = net.with_context(REMOTE, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let server = api.create(Default::default());
+            api.bind(&server, None, Some(PORT_1)).expect("failed to bind the server socket");
+            api.listen(&server, NonZeroUsize::new(1).unwrap()).expect("can listen");
+            server
+        });
+        let client = net.with_context(LOCAL, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let socket = api.create(Default::default());
+            api.with_socket_options_mut(&socket, |so| {
+                so.user_timeout = Some(NonZeroDuration::new(USER_TIMEOUT).unwrap())
+            });
+            api.bind(&socket, None, Some(PORT_2)).expect("failed to bind the client socket");
+            api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
+                .expect("failed to connect");
+            socket
+        });
+        net.run_until_idle();
+        let rcv_nxt = assert_matches!(
+            &client.get().deref().socket_state,
+            TcpSocketStateInner::Connected { conn, .. } => {
+                let (conn, _addr) =
+                    assert_this_stack_conn::<I, _, TcpCoreCtx<_, _>>(conn, &I::converter());
+                assert_matches!(&conn.state, State::Established(Established { rcv, .. }) => rcv.nxt())
+            }
+        );
+
+        // Close the client and stop delivering frames, so its FIN is never
+        // acknowledged and it stays defunct in FIN-WAIT-1. Move time past the
+        // user timeout without firing its timer, then deliver a segment that
+        // doesn't close the connection by itself (it carries no new data and
+        // no ACK); the send that follows notices the expired user timeout.
+        let weak_client = client.downgrade();
+        net.with_context(LOCAL, |ctx| {
+            ctx.tcp_api::<I>().close(client);
+            ctx.bindings_ctx.timers.instant.sleep(USER_TIMEOUT * 2);
+            deliver_segment::<I>(ctx, PORT_1, PORT_2, rcv_nxt.into(), false);
+
+            // The closed connection must be destroyed, and its timer must be
+            // cancelled.
+            assert_eq!(weak_client.upgrade(), None);
+            ctx.bindings_ctx.timers.assert_no_timers_installed();
+        });
+    }
+
+    // Verifies that a connection that completed the handshake but was never
+    // accepted is removed from the accept queue and destroyed when it is
+    // closed by its timer, the same as when it is reset by the peer.
+    #[ip_test(I)]
+    fn tcp_accept_queue_clean_up_ready_timeout<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>:
+            TcpContext<I, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        let mut net = new_test_net::<I>();
+        let server = net.with_context(REMOTE, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let server = api.create(Default::default());
+            // Accepted connections inherit the listener's keep-alive setting.
+            api.with_socket_options_mut(&server, |so| so.keep_alive.enabled = true);
+            api.bind(&server, None, Some(PORT_1)).expect("failed to bind the server socket");
+            api.listen(&server, NonZeroUsize::new(1).unwrap()).expect("can listen");
+            server
+        });
+        let _client = net.with_context(LOCAL, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let socket = api.create(Default::default());
+            api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
+                .expect("failed to connect");
+            socket
+        });
+
+        // Complete the handshake, but don't accept the connection.
+        while !matches!(
+            &server.get().deref().socket_state,
+            TcpSocketStateInner::Listener(Listener { accept_queue, .. })
+                if accept_queue.ready_len() == 1
+        ) {
+            assert!(!net.step().is_idle());
+        }
+        assert_accept_queue_len(&server, 1, 0);
+
+        // Stop delivering frames and fire the server's timers until the
+        // unanswered keep-alive probes time out the connection.
+        net.with_context(REMOTE, |ctx| {
+            while let Some(id) = ctx.bindings_ctx.timers.pop_next_timer_and_advance_time() {
+                ctx.tcp_api::<I>().handle_timer(id.assert_ip_version());
+            }
+            assert_accept_queue_len(&server, 0, 0);
+            ctx.core_ctx.with_all_sockets_mut(|all_sockets| {
+                assert_eq!(all_sockets.keys().collect::<Vec<_>>(), [&server]);
+            });
+            assert_matches!(ctx.tcp_api::<I>().accept(&server), Err(AcceptError::WouldBlock));
+        });
     }
 
     #[ip_test(I, test = false)]
