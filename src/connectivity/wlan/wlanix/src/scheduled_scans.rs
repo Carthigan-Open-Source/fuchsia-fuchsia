@@ -110,10 +110,10 @@ impl ScheduledScanController {
             self.telemetry_sender.send(TelemetryEvent::PnoScanDisabled {
                 reason: wlan_telemetry::PnoScanDisabledReason::Internal,
             });
-            let wake_lease = self.power_manager.take_wake_lease("wlanix-sched-scan-stopped").await;
-            let _ = self
-                .event_sender
-                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease });
+            // Don't report the replaced scan as stopped. SchedScanStopped does not identify which
+            // scan stopped, so emitting it during replacement can arrive after the new start
+            // succeeds, clearing a client's active scheduled-scan flag and needlessly waking
+            // multicast listeners.
         }
 
         // Attempt to start firmware scheduled scan.
@@ -527,6 +527,7 @@ mod test {
     use super::*;
 
     use assert_matches::assert_matches;
+    use fidl::endpoints::ControlHandle as _;
     use futures::SinkExt;
     use futures::channel::mpsc;
     use futures::task::Poll;
@@ -1062,9 +1063,10 @@ mod test {
         assert!(power_manager.is_lease_dropped("wlanix-software-sched-scan"));
     }
 
-    // Verifies that stopping an active scheduled scan via `on_stop_sched_scan` or replacing an
-    // existing scheduled scan via `on_start_sched_scan` acquires a `"wlanix-sched-scan-stopped"`
-    // wake lease and attaches it to `ScheduledScanEvent::Stopped`.
+    // Verifies that replacing an existing scheduled scan via `on_start_sched_scan` closes the old
+    // transaction without emitting `ScheduledScanEvent::Stopped`, and that stopping an active scan
+    // via `on_stop_sched_scan` acquires a `"wlanix-sched-scan-stopped"` wake lease and attaches it
+    // to `ScheduledScanEvent::Stopped`.
     #[fuchsia::test]
     fn test_client_stop_and_replace_sched_scan_wake_lease() {
         let mut exec = fasync::TestExecutor::new();
@@ -1090,24 +1092,23 @@ mod test {
             pin!(controller.on_start_sched_scan(request.clone(), 1, iface.clone()));
         assert_matches!(exec.run_until_stalled(&mut start_fut_1), Poll::Ready(Ok(())));
         assert!(event_receiver.try_recv().is_err());
+        let first_transaction =
+            iface.pno_transaction_handle.lock().take().expect("Expected first transaction");
 
-        // 2. Starting another scheduled scan on the same interface stops the previous one and
-        //    emits `ScheduledScanEvent::Stopped` with a wake lease.
+        // 2. Starting another scheduled scan on the same interface stops the previous one without
+        //    reporting `ScheduledScanEvent::Stopped` or acquiring a wake lease.
         let mut start_fut_2 = pin!(controller.on_start_sched_scan(request, 1, iface));
         assert_matches!(exec.run_until_stalled(&mut start_fut_2), Poll::Ready(Ok(())));
-
-        let event = event_receiver.try_recv().expect("Expected Stopped event on replacement");
-        let (iface_id, wake_lease) = assert_matches!(
-            event,
-            ScheduledScanEvent::Stopped { iface_id, wake_lease } => (iface_id, wake_lease)
+        let mut first_transaction_closed = pin!(first_transaction.on_closed());
+        assert_matches!(exec.run_until_stalled(&mut first_transaction_closed), Poll::Ready(Ok(_)));
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
         );
-        assert_eq!(iface_id, 1);
-        assert!(wake_lease.is_some());
-        assert!(!power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
-        drop(wake_lease);
-        assert!(power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+        assert!(event_receiver.try_recv().is_err());
+        assert!(!power_manager.calls.lock().contains(&"wlanix-sched-scan-stopped".to_string()));
 
-        // 3. Explicitly stopping the active scan via `on_stop_sched_scan` also emits
+        // 3. Explicitly stopping the active scan via `on_stop_sched_scan` emits
         //    `ScheduledScanEvent::Stopped` with a wake lease.
         let mut stop_fut = pin!(controller.on_stop_sched_scan(1));
         assert_matches!(exec.run_until_stalled(&mut stop_fut), Poll::Ready(()));
@@ -1122,5 +1123,10 @@ mod test {
         assert!(!power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
         drop(wake_lease);
         assert!(power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+
+        // 4. Stopping again when no scan is active emits no event.
+        let mut idle_stop_fut = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut idle_stop_fut), Poll::Ready(()));
+        assert!(event_receiver.try_recv().is_err());
     }
 }

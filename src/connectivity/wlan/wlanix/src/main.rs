@@ -6648,6 +6648,73 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn restart_and_explicit_stop_sched_scan_multicast_and_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+        let mut stream = test.get_nl80211_multicast(&nl80211, "scan");
+        test.run_daemon_until_stalled(&mut exec);
+
+        let start_sched_scan_message = build_nl80211_message(
+            Nl80211Cmd::StartSchedScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(vec![b"TestSSID".to_vec()]),
+                Nl80211Attr::SchedScanInterval(40000),
+            ],
+        );
+
+        // Start a scheduled scan, then replace it with a second StartSchedScan.
+        for _ in 0..2 {
+            let responses = deserialize(
+                test.run(&mut exec, nl80211.message_v2(&start_sched_scan_message))
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(responses.len(), 1);
+            assert_matches!(responses[0], fidl_wlanix::Nl80211Message::Ack(_));
+        }
+
+        // Replacing a scheduled scan does not emit SchedScanStopped or acquire a stop wake lease.
+        let mut next_mcast_raw = stream.next();
+        assert_matches!(exec.run_until_stalled(&mut next_mcast_raw), Poll::Pending);
+        assert!(
+            !test.power_manager.calls.lock().contains(&"wlanix-sched-scan-stopped".to_string())
+        );
+
+        // An explicit StopSchedScan sends the unicast ACK and emits SchedScanStopped with a
+        // wake lease.
+        let stop_sched_scan_message = build_nl80211_message(
+            Nl80211Cmd::StopSchedScan,
+            vec![Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into())],
+        );
+        let stop_responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&stop_sched_scan_message)).unwrap().unwrap(),
+        );
+        assert_eq!(stop_responses.len(), 1);
+        assert_matches!(stop_responses[0], fidl_wlanix::Nl80211Message::Ack(_));
+
+        let payload = assert_matches!(
+            exec.run_until_stalled(&mut next_mcast_raw),
+            Poll::Ready(Some(Ok(fidl_wlanix::Nl80211MulticastRequest::Message { payload, .. }))) => payload
+        );
+        assert!(payload.wake_lease.is_some());
+        let mcast_msg = payload.message.as_ref().expect("Expected multicast message");
+        let genl_msg = expect_nl80211_message(mcast_msg);
+        assert_eq!(genl_msg.header.cmd, Nl80211Cmd::SchedScanStopped as u8);
+        assert!(test.power_manager.calls.lock().contains(&"wlanix-sched-scan-stopped".to_string()));
+
+        // A second StopSchedScan when no scan is active ACKs without emitting SchedScanStopped.
+        let idle_stop_responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&stop_sched_scan_message)).unwrap().unwrap(),
+        );
+        assert_eq!(idle_stop_responses.len(), 1);
+        assert_matches!(idle_stop_responses[0], fidl_wlanix::Nl80211Message::Ack(_));
+        let mut next_mcast_raw = stream.next();
+        assert_matches!(exec.run_until_stalled(&mut next_mcast_raw), Poll::Pending);
+    }
+
+    #[fuchsia::test]
     fn test_on_scheduled_scan_results() {
         let mut exec = fasync::TestExecutor::new();
         let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
