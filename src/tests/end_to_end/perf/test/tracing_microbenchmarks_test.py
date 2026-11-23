@@ -66,6 +66,7 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 # DurationEnd records pair with DurationBegin records to create DurationBegin events
                 # so we need them too.
                 patterns=userspace_events | {"DurationEnd"} | syscall_events,
+                without_json_conversion=True,
             )
 
             events = list(
@@ -117,7 +118,8 @@ class TracingMicrobenchmarksTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             )
             model = trace_importing.create_model_from_trace_file_path(
-                os.path.join(self.test_case_path, "trace.fxt")
+                os.path.join(self.test_case_path, "trace.fxt"),
+                without_json_conversion=True,
             )
             # All the real tracing categories are disabled, so we should get no trace events.
             asserts.assert_equal(list(model.all_events()), [])

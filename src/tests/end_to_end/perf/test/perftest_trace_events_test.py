@@ -121,6 +121,7 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
         model = trace_importing.create_model_from_trace_file_path(
             os.path.join(self.log_path, "trace.fxt"),
             patterns=set(expected_event_names),
+            without_json_conversion=True,
         )
         event_names = [
             event.name
