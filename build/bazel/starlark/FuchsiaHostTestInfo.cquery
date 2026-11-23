@@ -24,7 +24,7 @@ def format(target):
             "incompatible": True,
             "label": str(target.label),
         })
-    host_test_info = p.get("//build/bazel/rules/host_tests:host_test.bzl%FuchsiaHostTestInfo")
+    host_test_info = p.get("//build/bazel/rules/host_tests:host_test_impl.bzl%FuchsiaHostTestInfo")
     if not host_test_info:
         return json.encode({
             "error": "missing_fuchsia_host_test_info",

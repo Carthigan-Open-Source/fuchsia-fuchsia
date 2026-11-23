@@ -883,7 +883,7 @@ _DEVICE_TEST_RULE_KINDS = ("fx_test",)
 _HOST_TEST_RULE_KINDS = ("host_test",)
 # LINT.ThenChange(
 #     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
-#     //build/bazel/rules/host_tests/host_test.bzl:host_test_rule_kind,
+#     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
 # )
 
 _UNQUOTED_QUERY_WORD = re.compile(r"^[A-Za-z0-9_/.:@-]+$")
