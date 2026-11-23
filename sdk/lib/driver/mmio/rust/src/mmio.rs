@@ -258,9 +258,9 @@ pub trait Mmio {
     /// permits early write acknowledgement. This means that this barrier may complete before the
     /// store physically reaches the target device. If a later access to a different device depends
     /// on the store, rather than relying on this barrier alone, callers must load from the device
-    /// that was stored to and call [`Mmio::read_barrier`] before the later access. The load will
-    /// return only after the device has received the stores issued prior to it, and the read
-    /// barrier makes the later access wait for it.
+    /// that was stored to and call [`Mmio::read_barrier`] ([`MmioExt::read_back`] does both)
+    /// before the later access. The load will return only after the device has received the stores
+    /// issued prior to it, and the read barrier makes the later access wait for it.
     ///
     /// The load must target the same peripheral (register block) that received the stores and a
     /// register whose read has no side effects (not a clear-on-read status register or a FIFO).
@@ -510,6 +510,37 @@ pub trait MmioExt: Mmio {
         self.try_load(offset).unwrap()
     }
 
+    /// Loads an [MmioOperand] from the MMIO region at the given offset and then issues
+    /// [`Mmio::read_barrier`], returning the loaded value.
+    ///
+    /// Use this after stores to one device when the next access goes to a different device (or
+    /// register block) and depends on those stores having arrived. On AArch64, Device-nGnRE keeps
+    /// accesses to one device in order, but early write acknowledgement lets an access to a second
+    /// device overtake stores still in flight to the first. The read-back returns only after this
+    /// device has received the stores, and [`Mmio::read_barrier`] makes later accesses wait for it.
+    ///
+    /// See [`Mmio::write_barrier`] for what register to read back and an example.
+    ///
+    /// # Errors
+    /// - [MmioError::OutOfRange]: if the load would exceed the bounds of this MMIO region.
+    /// - [MmioError::Unaligned]: if the offset is not suitably aligned.
+    fn try_read_back<T: MmioOperand>(&self, offset: usize) -> Result<T, MmioError> {
+        let value = self.try_load::<T>(offset)?;
+        self.read_barrier();
+        Ok(value)
+    }
+
+    /// Loads an [MmioOperand] from the MMIO region at the given offset and then issues
+    /// [`Mmio::read_barrier`], returning the loaded value.
+    ///
+    /// # Panics
+    /// If `self.check_suitable_for::<T>(offset)` would fail.
+    ///
+    /// See [MmioExt::try_read_back] for when to use this and a non-panicking version.
+    fn read_back<T: MmioOperand>(&self, offset: usize) -> T {
+        self.try_read_back(offset).unwrap()
+    }
+
     /// Stores an [MmioOperand] to the MMIO region at the given offset.
     ///
     /// # Errors
@@ -666,8 +697,72 @@ impl<M: Mmio + ?Sized> MmioExt for M {}
 mod tests {
     use super::*;
     use crate::memory::Memory;
+    use core::cell::RefCell;
     use core::mem::MaybeUninit;
     use zerocopy::byteorder::{big_endian as be, little_endian as le};
+
+    #[test]
+    fn test_read_back() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            Load32(usize),
+            ReadBarrier,
+        }
+        struct FakeMmio(RefCell<Vec<Op>>);
+        impl Mmio for FakeMmio {
+            fn len(&self) -> usize {
+                8
+            }
+            fn align_offset(&self, _: usize) -> usize {
+                0
+            }
+            fn try_load32(&self, offset: usize) -> Result<u32, MmioError> {
+                self.check_suitable_for::<u32>(offset)?;
+                self.0.borrow_mut().push(Op::Load32(offset));
+                Ok(0x1234_5678)
+            }
+            fn read_barrier(&self) {
+                self.0.borrow_mut().push(Op::ReadBarrier);
+            }
+            fn try_load8(&self, _: usize) -> Result<u8, MmioError> {
+                unreachable!()
+            }
+            fn try_load16(&self, _: usize) -> Result<u16, MmioError> {
+                unreachable!()
+            }
+            fn try_load64(&self, _: usize) -> Result<u64, MmioError> {
+                unreachable!()
+            }
+            fn try_store8(&mut self, _: usize, _: u8) -> Result<(), MmioError> {
+                unreachable!()
+            }
+            fn try_store16(&mut self, _: usize, _: u16) -> Result<(), MmioError> {
+                unreachable!()
+            }
+            fn try_store32(&mut self, _: usize, _: u32) -> Result<(), MmioError> {
+                unreachable!()
+            }
+            fn try_store64(&mut self, _: usize, _: u64) -> Result<(), MmioError> {
+                unreachable!()
+            }
+            fn write_barrier(&self) {
+                unreachable!()
+            }
+        }
+
+        let mmio = FakeMmio(RefCell::new(Vec::new()));
+        assert_eq!(mmio.read_back::<u32>(4), 0x1234_5678);
+        assert_eq!(*mmio.0.borrow(), [Op::Load32(4), Op::ReadBarrier]);
+
+        mmio.0.borrow_mut().clear();
+        assert_eq!(mmio.try_read_back::<u32>(2), Err(MmioError::Unaligned));
+        assert_eq!(mmio.try_read_back::<u32>(8), Err(MmioError::OutOfRange));
+        assert!(mmio.0.borrow().is_empty());
+
+        let dyn_mmio: &dyn Mmio = &mmio;
+        assert_eq!(dyn_mmio.read_back::<u32>(4), 0x1234_5678);
+        assert_eq!(*mmio.0.borrow(), [Op::Load32(4), Op::ReadBarrier]);
+    }
 
     #[test]
     fn test_byteorder_operands() {
