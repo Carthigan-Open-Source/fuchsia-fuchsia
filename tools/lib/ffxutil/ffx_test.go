@@ -517,7 +517,7 @@ func TestFFXInvokerSurfacesMachineJSONError(t *testing.T) {
 	ffx, _ := newStrictTestFFX(t, script, "id:11271J3DA017M8")
 	ctx := t.Context()
 
-	flashErr := ffx.Flash(ctx, "id:11271J3DA017M8", "", "product_bundles.json", false)
+	flashErr := ffx.Flash(ctx, "id:11271J3DA017M8", "", "product_bundles.json", false, nil)
 	if flashErr == nil {
 		t.Fatal("expected Flash to fail")
 	}
@@ -542,6 +542,23 @@ func TestFFXInvokerSurfacesMachineJSONError(t *testing.T) {
 	wantWait := "FFX command failed (ffx --config log.level=debug target wait -t 90): Fastboot interface error: Failed to stage file Failed to upload boot_a: failed to flash partition (boot_a): not big enough: exit status 1"
 	if waitErr.Error() != wantWait {
 		t.Errorf("TargetWait error = %q, want %q", waitErr.Error(), wantWait)
+	}
+}
+
+func TestFlashSkipPartitions(t *testing.T) {
+	script := "#!/bin/bash\nif [[ \"$*\" == *\"target flash\"* ]]; then\n  echo \"$*\" > \"$(dirname \"$0\")/flash_args\"\nfi\nexit 0\n"
+	ffx, tmpDir := newStrictTestFFX(t, script, "id:11271J3DA017M8")
+
+	if err := ffx.Flash(t.Context(), "id:11271J3DA017M8", "", "product_bundles.json", false, []string{"gdmc", "cpm"}); err != nil {
+		t.Fatalf("Flash() failed: %s", err)
+	}
+	got, err := os.ReadFile(filepath.Join(tmpDir, "flash_args"))
+	if err != nil {
+		t.Fatalf("failed to read recorded flash args: %s", err)
+	}
+	want := "target flash --product-bundle product_bundles.json --skip-partition gdmc --skip-partition cpm"
+	if !strings.Contains(string(got), want) {
+		t.Errorf("flash args = %q, want them to contain %q", strings.TrimSpace(string(got)), want)
 	}
 }
 

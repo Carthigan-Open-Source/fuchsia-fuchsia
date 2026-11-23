@@ -13,7 +13,10 @@ import (
 )
 
 // Flash flashes the target.
-func (f *FFXInstance) Flash(ctx context.Context, target, sshKey, productBundle string, tcp bool) error {
+//
+// skipPartitions lists base partition names (without slot suffix) that ffx
+// should not flash, leaving the images already on the device in place.
+func (f *FFXInstance) Flash(ctx context.Context, target, sshKey, productBundle string, tcp bool, skipPartitions []string) error {
 	configs := map[string]any{
 		"discovery.mdns.enabled":          false,
 		"fastboot.usb.disabled":           true,
@@ -32,6 +35,9 @@ func (f *FFXInstance) Flash(ctx context.Context, target, sshKey, productBundle s
 	}
 	if sshKey != "" {
 		args = append(args, "--authorized-keys", sshKey)
+	}
+	for _, p := range skipPartitions {
+		args = append(args, "--skip-partition", p)
 	}
 	i := f.invoker(args).setConfigs(configs).setTarget(target).setCaptureOutput().setTimeout(0)
 	err := i.run(ctx)

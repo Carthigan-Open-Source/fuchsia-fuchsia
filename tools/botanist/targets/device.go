@@ -95,6 +95,13 @@ type DeviceConfig struct {
 
 	// Metadata for a monsoon device attached to test device
 	Monsoon *targetMonsoon `json:"monsoon,omitempty"`
+
+	// SkipFlashPartitions is an optional list of base partition names
+	// (without slot suffix, e.g. "gdmc") that botanist should not flash,
+	// leaving the images already on the device in place. Used for lab
+	// devices whose infrastructure depends on custom firmware that the
+	// product bundle would otherwise overwrite.
+	SkipFlashPartitions []string `json:"skip_flash_partitions,omitempty"`
 }
 
 // usesFastboot reports whether botanist flashes the device with fastboot
@@ -429,7 +436,7 @@ func (t *Device) flash(ctx context.Context, productBundle, target string, tcpFla
 	}()
 
 	// TODO(https://fxbug.dev/42168777): Need support for ffx target flash for cuckoo tests.
-	return t.ffx.Flash(ctx, target, "", productBundle, tcpFlash)
+	return t.ffx.Flash(ctx, target, "", productBundle, tcpFlash, t.config.SkipFlashPartitions)
 }
 
 type dmcHealthCheckResult struct {
