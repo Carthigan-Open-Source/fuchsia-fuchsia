@@ -1,0 +1,29 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "intel_spi_flash_bind",
+    composite_name: "intel_spi_flash",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/intel-spi-flash.so",
+    },
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.INTEL",
+                    did: "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_SPIFLASH",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            availability: "optional",
+            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+        },
+    ],
+}

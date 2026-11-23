@@ -1,0 +1,23 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules (and bind program, meta/bind/sherlock.bindbc) of
+    // the regular sherlock board driver.
+    name: "sherlock",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        compat: "driver/sherlock-factory.so",
+        colocate: "true",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
+            pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.SHERLOCK",
+        },
+    },
+    use: [
+        { protocol: "fuchsia.kernel.MmioResource" },
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+}

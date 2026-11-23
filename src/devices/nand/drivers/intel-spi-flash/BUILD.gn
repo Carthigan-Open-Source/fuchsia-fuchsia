@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("intel-spi-flash-dml") {
+  dml = "meta/intel-spi-flash.dml"
+  driver_name = "intel-spi-flash"
+}
+
 driver_bind_rules("intel_spi_flash_bind") {
-  rules = "meta/intel-spi-flash.bind"
+  dml_label = ":intel-spi-flash-dml"
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -55,8 +60,7 @@ fuchsia_cc_driver("fuchsia_driver") {
 }
 
 fuchsia_driver_component("driver") {
-  component_name = "intel-spi-flash"
-  manifest = "meta/intel-spi-flash.cml"
+  dml_label = ":intel-spi-flash-dml"
   deps = [ ":fuchsia_driver" ]
 }
 

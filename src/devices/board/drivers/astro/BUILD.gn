@@ -18,8 +18,13 @@ if (internal_access) {
   }
 }
 
+fuchsia_driver_dml("astro-dml") {
+  dml = "meta/astro.dml"
+  driver_name = "astro"
+}
+
 driver_bind_rules("astro-bind") {
-  rules = "meta/astro.bind"
+  dml_label = ":astro-dml"
   bind_output = "astro.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -136,9 +141,8 @@ fuchsia_cc_driver("astro-driver") {
 }
 
 fuchsia_driver_component("astro-component") {
-  component_name = "astro"
+  dml_label = ":astro-dml"
   deps = [ ":astro-driver" ]
-  manifest = "meta/astro.cml"
 }
 
 fuchsia_driver_package("package") {

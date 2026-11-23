@@ -12,17 +12,24 @@ config("factory") {
   defines = [ "FACTORY_BUILD" ]
 }
 
-driver_bind_rules("sherlock-bind") {
-  rules = "meta/sherlock.bind"
-  bind_output = "sherlock.bindbc"
-  tests = "meta/sherlock-bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.google.platform",
-  ]
-}
-
 template("sherlock_driver") {
+  _name = target_name
+
+  # sherlock and sherlock-factory share the same bind rules
+  # (meta/sherlock.bind), which are compiled once by ":sherlock-bind".
+  # Only emit and verify the bind golden on the non-factory target to avoid
+  # racing writes under update_goldens = true.
+  fuchsia_driver_dml("${_name}-dml") {
+    dml = "meta/${_name}.dml"
+    driver_name = _name
+    component_name = "${_name}-component"
+    if (invoker.use_factory) {
+      disable_autobind = true
+    } else {
+      golden_bind = "meta/sherlock.bind"
+    }
+  }
+
   fuchsia_cc_driver(target_name + "-driver") {
     legacy = true
     output_name = invoker.target_name
@@ -143,8 +150,8 @@ template("sherlock_driver") {
   }
 
   fuchsia_driver_component("${invoker.target_name}-component") {
+    dml_label = ":${_name}-dml"
     deps = [ ":${invoker.target_name}-driver" ]
-    manifest = "meta/${invoker.target_name}.cml"
   }
 
   fuchsia_driver_package("${invoker.target_name}-package") {
@@ -170,6 +177,18 @@ sherlock_driver("sherlock") {
 
 sherlock_driver("sherlock-factory") {
   use_factory = true
+}
+
+# Defined after the sherlock_driver() instances because `dml_label` must refer
+# to an already-defined target.
+driver_bind_rules("sherlock-bind") {
+  dml_label = ":sherlock-dml"
+  bind_output = "sherlock.bindbc"
+  tests = "meta/sherlock-bind-tests.json"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.google.platform",
+  ]
 }
 
 rustc_binary("driver-host-enumeration-test-sherlock-bin") {

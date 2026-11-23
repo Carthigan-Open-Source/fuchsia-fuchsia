@@ -12,8 +12,13 @@ group("tests") {
   deps = [ ":chromiumos-ec-lpc-tests" ]
 }
 
+fuchsia_driver_dml("chromiumos-ec-lpc-dml") {
+  dml = "meta/chromiumos-ec-lpc.dml"
+  driver_name = "chromiumos-ec-lpc"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/chromiumos-ec-lpc.bind"
+  dml_label = ":chromiumos-ec-lpc-dml"
   bind_output = "chromiumos-ec-lpc.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -46,9 +51,8 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "chromiumos-ec-lpc"
+  dml_label = ":chromiumos-ec-lpc-dml"
   deps = [ ":driver" ]
-  manifest = "meta/chromiumos-ec-lpc.cml"
 }
 
 fuchsia_driver_package("chromiumos-ec-lpc") {

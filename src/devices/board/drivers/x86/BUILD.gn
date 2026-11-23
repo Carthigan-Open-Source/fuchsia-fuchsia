@@ -24,8 +24,14 @@ config("config") {
   cflags_c = [ "-fno-strict-aliasing" ]
 }
 
+fuchsia_driver_dml("x86-dml") {
+  dml = "meta/x86.dml"
+  driver_name = "x86"
+  component_name = "platform-bus-x86"
+}
+
 driver_bind_rules("x64-bind") {
-  rules = "meta/x86.bind"
+  dml_label = ":x86-dml"
   bind_output = "platform-bus-x86.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -97,17 +103,12 @@ fuchsia_cc_driver("platform-bus-x86-driver") {
   configs += [ "//build/config:Wno-conversion" ]
 }
 
-fuchsia_component_manifest("manifest") {
-  component_name = "platform-bus-x86"
-  manifest = "meta/x86.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("x86-config") {
-  cm_label = ":manifest"
+  cm_label = ":x86-dml_manifest"
 }
 
 fuchsia_driver_component("platform-bus-x86") {
-  cm_label = ":manifest"
+  dml_label = ":x86-dml"
   deps = [ ":platform-bus-x86-driver" ]
 }
 

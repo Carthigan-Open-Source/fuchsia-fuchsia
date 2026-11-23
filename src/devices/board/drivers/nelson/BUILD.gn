@@ -31,8 +31,14 @@ if (internal_access) {
   }
 }
 
+fuchsia_driver_dml("nelson-dml") {
+  dml = "meta/nelson.dml"
+  driver_name = "nelson"
+  component_name = "nelson-module"
+}
+
 driver_bind_rules("nelson-bind") {
-  rules = "meta/nelson.bind"
+  dml_label = ":nelson-dml"
   tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -156,9 +162,8 @@ fuchsia_cc_driver("nelson-module-driver") {
 }
 
 fuchsia_driver_component("nelson-module") {
-  component_name = "nelson-module"
+  dml_label = ":nelson-dml"
   deps = [ ":nelson-module-driver" ]
-  manifest = "meta/nelson.cml"
 }
 
 fuchsia_driver_package("package") {
