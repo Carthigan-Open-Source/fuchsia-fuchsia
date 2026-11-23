@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).parent
@@ -16,6 +17,34 @@ _SCRIPT_DIR = Path(__file__).parent
 from build.bazel.scripts import bazel_tests_utils, build_utils
 from build.bazel.scripts.bazel_test_packages import export_path_for_manifest
 from build.bazel.scripts.build_utils import BazelPaths, MockCommandRunner
+
+
+def _make_jsonproto_rule(
+    name: str,
+    rule_class: str,
+    constraints: Sequence[str] | None = None,
+) -> Mapping[str, object]:
+    attrs: tuple[Mapping[str, object], ...] = (
+        (
+            {
+                "name": "target_compatible_with",
+                "type": "LABEL_LIST",
+                "stringListValue": constraints,
+            },
+        )
+        if constraints is not None
+        else ()
+    )
+    return {
+        "target": {
+            "type": "RULE",
+            "rule": {
+                "name": name,
+                "ruleClass": rule_class,
+                "attribute": attrs,
+            },
+        }
+    }
 
 
 class BazelTestsUtilsTest(unittest.TestCase):
@@ -291,7 +320,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
             ],
         )
 
-    def _setUpDeviceTests(self, suites: list[str]) -> None:
+    def _setUpDeviceTests(self, suites: Sequence[str]) -> None:
         """Make only the device cquery run, over the given test suite labels."""
         (
             self.bazel_paths.ninja_build_dir / "bazel_host_test_suites.txt"
@@ -1311,6 +1340,216 @@ class BazelTestsUtilsTest(unittest.TestCase):
             bazel_tests_utils.generate_tests_json(
                 self.bazel_paths, command_runner=mock_runner
             )
+
+    def test_generate_device_tests_json_skips_own_incompatible(self) -> None:
+        self._setUpDeviceTests(("//fake/device_tests",))
+        test_build = self.fuchsia_dir / "src/my_test/BUILD.bazel"
+        test_build.parent.mkdir(parents=True, exist_ok=True)
+        test_build.write_text("# BUILD")
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "incompatible": True,
+                    "label": "@@//src/my_test:my_test",
+                }
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "results": (
+                        _make_jsonproto_rule(
+                            "//src/my_test:my_test",
+                            "fx_test",
+                            ("@platforms//:incompatible",),
+                        ),
+                    )
+                }
+            )
+        )
+
+        result = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        )
+        self.assertSequenceEqual(result.tests, ())
+        self.assertIn(test_build, result.inputs)
+
+    def test_generate_device_tests_json_fails_on_dep_incompatible(self) -> None:
+        self._setUpDeviceTests(("//fake/device_tests",))
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "incompatible": True,
+                    "label": "@@//src/my_test:my_test",
+                }
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "results": (
+                        _make_jsonproto_rule(
+                            "//src/my_test:my_test", "fx_test"
+                        ),
+                    )
+                }
+            )
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"(?s)due to an incompatible dependency.*//src/my_test:my_test",
+        ):
+            bazel_tests_utils.generate_tests_json(
+                self.bazel_paths, command_runner=mock_runner
+            )
+
+    def test_generate_host_tests_json_dep_incompatible_vs_own(self) -> None:
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout="\n".join(
+                (
+                    json.dumps(
+                        {
+                            "incompatible": True,
+                            "label": "@@//src/host:own_incompatible",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "incompatible": True,
+                            "label": "@@//src/host:dep_incompatible",
+                        }
+                    ),
+                )
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "results": (
+                        _make_jsonproto_rule(
+                            "//src/host:own_incompatible",
+                            "host_test",
+                            ("@platforms//:incompatible",),
+                        ),
+                        _make_jsonproto_rule(
+                            "//src/host:dep_incompatible",
+                            "host_test",
+                            ("@platforms//os:linux",),
+                        ),
+                    )
+                }
+            )
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"due to an incompatible dependency.*\n  - //src/host:dep_incompatible$",
+        ):
+            bazel_tests_utils.generate_tests_json(
+                self.bazel_paths, command_runner=mock_runner
+            )
+
+    def test_generate_device_tests_json_incompatible_wrong_rule_class(
+        self,
+    ) -> None:
+        self._setUpDeviceTests(("//fake/device_tests",))
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "incompatible": True,
+                    "label": "@@//src/my_test:misplaced_host_test",
+                }
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "results": (
+                        _make_jsonproto_rule(
+                            "//src/my_test:misplaced_host_test",
+                            "host_test",
+                            ("@platforms//:incompatible",),
+                        ),
+                    )
+                }
+            )
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"do not provide FuchsiaTestInfo:\n  - //src/my_test:misplaced_host_test",
+        ):
+            bazel_tests_utils.generate_tests_json(
+                self.bazel_paths, command_runner=mock_runner
+            )
+
+    def test_generate_device_tests_json_skipped_pb_leaf_no_extra_query(
+        self,
+    ) -> None:
+        pb_suite_file = self.build_dir / "pb_suites.txt"
+        pb_suite_file.write_text("//src/my_test:skipped_test\n")
+        self._setUpDeviceTests(("//src/my_test:other_test",))
+
+        mock_runner = MockCommandRunner()
+        mock_runner.push_result(
+            stdout="\n".join(
+                (
+                    json.dumps(
+                        {
+                            "label": "@@//src/my_test:other_test",
+                            "package_manifest_execroot_path": "bazel-out/other_test/package_manifest.json",
+                            "os": "fuchsia",
+                            "cpu": "x64",
+                            "test_components": (
+                                {
+                                    "component_name": "other_test",
+                                    "package_url": "fuchsia-pkg://fuchsia.com/other-test#meta/other_test.cm",
+                                },
+                            ),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "incompatible": True,
+                            "label": "@@//src/my_test:skipped_test",
+                        }
+                    ),
+                )
+            )
+        )
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "results": (
+                        _make_jsonproto_rule(
+                            "//src/my_test:skipped_test",
+                            "fx_test",
+                            ("@platforms//:incompatible",),
+                        ),
+                    )
+                }
+            )
+        )
+
+        result = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths,
+            command_runner=mock_runner,
+            extra_device_suite_files=(pb_suite_file,),
+        )
+        self.assertSequenceEqual(
+            [t["test"]["source_label"] for t in result.tests],
+            ("//src/my_test:other_test",),
+        )
+        self.assertSequenceEqual(result.grouped_tests[pb_suite_file], ())
+        self.assertEqual(len(mock_runner.commands), 2)
 
     def test_bazel_test_packages_list_written_when_no_device_tests(
         self,

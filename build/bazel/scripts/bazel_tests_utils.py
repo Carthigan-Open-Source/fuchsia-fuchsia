@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import typing as T
+from collections.abc import Sequence, Set
 from pathlib import Path
 
 from build.bazel.scripts import (
@@ -215,6 +216,96 @@ def _run_starlark_cquery(
     return ret
 
 
+def _normalize_jsonproto_label(label: str) -> str:
+    normalized = normalize_label(label)
+    # jsonproto/Starlark may emit external labels as "@@repo//..."; match "@repo//...".
+    if normalized.startswith("@@"):
+        return normalized[1:]
+    return normalized
+
+
+def _check_incompatible_tests(
+    bazel_launcher: BazelLauncher,
+    config_flag: str,
+    test_kind_desc: str,
+    expected_rule_class: str,
+    incompatible_targets: Set[str],
+) -> tuple[Set[str], Set[str]]:
+    """Return `(own_incompatible, wrong_rule_class)` for incompatible tests.
+
+    Starlark cquery formatters cannot read `IncompatiblePlatformProvider` reasons
+    or `target_compatible_with`, so when any test is incompatible, run a small
+    `jsonproto` cquery over just those targets. A test is skipped only when its
+    `ruleClass` matches `expected_rule_class` and its resolved
+    `target_compatible_with` contains `@platforms//:incompatible`. Wrong-kind
+    tests are returned for the caller to report as missing test info, and tests
+    incompatible due to a dependency (or another unsatisfied constraint) fail
+    `fx gen`.
+    """
+    # Most builds have no incompatible tests, so return early and avoid running
+    # a second Bazel invocation during `fx gen`.
+    if not incompatible_targets:
+        return set(), set()
+
+    with tempfile.NamedTemporaryFile(mode="w") as query_file:
+        query_file.write(f"set({' '.join(sorted(incompatible_targets))})")
+        query_file.flush()
+        ret = bazel_launcher.run_query(
+            "cquery",
+            [
+                config_flag,
+                "--output=jsonproto",
+                f"--query_file={query_file.name}",
+            ],
+            False,
+        )
+    if ret.returncode != 0:
+        raise RuntimeError(f"Failed to run bazel cquery: {ret.stderr}")
+
+    rules_by_label: dict[str, tuple[str, Sequence[str]]] = {}
+    for result in json.loads(ret.stdout).get("results", ()):
+        rule = result.get("target", {}).get("rule")
+        if not rule:
+            continue
+        name = _normalize_jsonproto_label(rule["name"])
+        attrs = {a["name"]: a for a in rule.get("attribute", ())}
+        constraints = tuple(
+            _normalize_jsonproto_label(v)
+            for v in (
+                attrs.get("target_compatible_with", {}).get("stringListValue")
+                or ()
+            )
+        )
+        rules_by_label[name] = (rule["ruleClass"], constraints)
+
+    own_incompatible: set[str] = set()
+    dep_incompatible: set[str] = set()
+    wrong_rule_class: set[str] = set()
+    for label in sorted(incompatible_targets):
+        if (
+            rule_info := rules_by_label.get(_normalize_jsonproto_label(label))
+        ) is None:
+            raise RuntimeError(
+                f"Incompatible target '{label}' missing from cquery jsonproto results"
+            )
+        rule_class, target_constraints = rule_info
+        if rule_class != expected_rule_class:
+            wrong_rule_class.add(label)
+        elif "@platforms//:incompatible" in target_constraints:
+            own_incompatible.add(label)
+        else:
+            dep_incompatible.add(label)
+
+    if dep_incompatible:
+        targets_list = "\n".join(f"  - {t}" for t in sorted(dep_incompatible))
+        raise RuntimeError(
+            f"The following {test_kind_desc} test targets are incompatible with the target platform "
+            "due to an incompatible dependency (or a constraint other than `@platforms//:incompatible`):\n"
+            f"{targets_list}"
+        )
+    return own_incompatible, wrong_rule_class
+
+
 def _query_tests(
     bazel_launcher: BazelLauncher, labels: T.Sequence[str]
 ) -> set[str]:
@@ -305,7 +396,14 @@ def _generate_host_tests_json(
         targets_missing_test_info,
         incompatible_targets,
     ) = _parse_host_cquery_output(bazel_paths, ret.stdout)
-    targets_missing_test_info |= incompatible_targets
+    _, wrong_kind_targets = _check_incompatible_tests(
+        bazel_launcher,
+        "--config=host",
+        "host",
+        "host_test",
+        incompatible_targets,
+    )
+    targets_missing_test_info |= wrong_kind_targets
 
     # Write out the top-level debug_symbols.json manifest for all Bazel host
     # tests so GN debug_symbol_manifests metadata on //:bazel_host_test_suites
@@ -557,7 +655,14 @@ def _generate_device_tests_json(
         incompatible_targets,
         device_test_debug_manifests,
     ) = _parse_device_cquery_output(bazel_paths, ret.stdout)
-    targets_missing_test_info |= incompatible_targets
+    skipped_incompatible_labels, wrong_kind_targets = _check_incompatible_tests(
+        bazel_launcher,
+        "--config=fuchsia_platform",
+        "device",
+        "fx_test",
+        incompatible_targets,
+    )
+    targets_missing_test_info |= wrong_kind_targets
     all_tests_json = [
         test for tests in tests_by_label.values() for test in tests
     ]
@@ -588,7 +693,7 @@ def _generate_device_tests_json(
     # BUILD file than its `fx_test()`.
     build_files = _main_workspace_build_files(
         bazel_paths.fuchsia_dir,
-        all_suites + list(tests_by_label.keys()),
+        (*all_suites, *tests_by_label, *skipped_incompatible_labels),
     )
 
     all_suites_set = {normalize_label(s) for s in all_suites}
@@ -599,7 +704,10 @@ def _generate_device_tests_json(
             tests_by_suites[suites] = all_tests_json
             continue
 
-        if all(s in tests_by_label for s in normalized_suites):
+        if all(
+            s in tests_by_label or s in skipped_incompatible_labels
+            for s in normalized_suites
+        ):
             # `bazel_test_suite()` lists `fx_test()` labels directly, so
             # there's nothing to expand.
             suite_test_labels = normalized_suites
