@@ -235,14 +235,17 @@ libraries (`fuchsia_cc_dso()` and `fuchsia_rust_dso()` from
     `ldflags`.
 *   On `rustc_cdylib()`, `hdrs` maps to GN `public`, and `public_deps` passes
     through.
-*   To include a `rustc_cdylib()`, `fuchsia_cc_dso()`, or `fuchsia_rust_dso()`
-    in an `fx_component()` (or converted `fx_test_component()`), wrap it with
-    `fx_packaged_binary(binary = ":<dso>", binary_name = "lib<output_name>.so",
-    install_root = "lib/")`. Because `"lib/lib<output_name>.so"` matches the GN
-    shared library's default `distribution_entries` destination, `bazel2gn`
-    unwraps `:<packaged_dso>` in component `deps` directly to `:<dso>`.
-    (`fuchsia_cc_dso()` builds in GN's `$shlib_toolchain`, so non-default
-    `fx_packaged_binary` destinations on `fuchsia_cc_dso()` are rejected.)
+*   To include an `fx_cc_shared_library()`, `cc_binary(..., linkshared = True)`
+    / `fx_cc_binary(..., linkshared = True)`, `rustc_cdylib()`,
+    `fuchsia_cc_dso()`, or `fuchsia_rust_dso()` in an `fx_component()` (or
+    converted `fx_test_component()` / `fx_unittest_package()`), wrap it with
+    `fx_packaged_binary(binary = ":<shlib>", binary_name = "<so_file>",
+    install_root = "lib/")`. Because `"lib/<so_file>"` matches the GN target's
+    default `distribution_entries` destination, `bazel2gn` unwraps
+    `:<packaged_shlib>` directly to `:<shlib>`. (`fx_cc_shared_library()`,
+    `fuchsia_cc_dso()`, and `linkshared = True` C++ binaries build in GN's
+    `$shlib_toolchain`, so non-default `fx_packaged_binary` destinations on them
+    are rejected.)
 
 #### `cc_link_stub_from_ifs_file()`
 
@@ -308,14 +311,17 @@ provided at runtime by something else:
     same file:
     *   If `install_root + binary_name` matches the GN target's default
         distribution destination (`"bin/<output_name>"` for executables,
-        including `fx_cc_test_binary()`, or
+        including `fx_cc_test_binary()`, `"lib/<output_name>.so"` for
+        `cc_binary()` / `fx_cc_binary()` with `linkshared = True`,
+        `"lib/<shared_lib_name>"` for `fx_cc_shared_library()`, or
         `"lib/lib<output_name>.so"` for `rustc_cdylib()`, `fuchsia_cc_dso()`,
-        and `fuchsia_rust_dso()`), `:<packaged_bin>` in `deps` unwraps directly
-        to the underlying `:<binary>` target.
+        and `fuchsia_rust_dso()`), `:<packaged_bin>` unwraps directly to the
+        underlying `:<binary>` target.
     *   Otherwise, `bazel2gn` emits a GN `renamed_binary("<packaged_bin>")`
         target and keeps `:<packaged_bin>` in `deps` (except for
-        `fuchsia_cc_dso()`, which builds in `$shlib_toolchain` and only supports
-        its default `"lib/lib<output_name>.so"` destination).
+        `fx_cc_shared_library()`, `fuchsia_cc_dso()`, and `linkshared = True`
+        `cc_binary()` / `fx_cc_binary()`, which build in `$shlib_toolchain` and
+        only support their default `"lib/..."` destination).
 
 Put `# @bazel2gn:skip` (with a brief explanatory comment) on an `fx_component()`
 when its package is Bazel-only and has no GN consumer (its

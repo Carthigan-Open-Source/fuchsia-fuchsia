@@ -51,7 +51,8 @@ motivation, and comment annotations.
 -   [`fx_cc_shared_library.go`](./fx_cc_shared_library.go): Converts the
     `fx_cc_shared_library` output file name (`shared_lib_name`, or the
     default derived from `name`) into GN `shared_library` `output_name`,
-    `output_extension`, and `output_prefix_override`.
+    `output_extension`, and `output_prefix_override`, and computes the `.so`
+    file name for `fx_packaged_binary` unwrapping.
 -   [`fx_component.go`](./fx_component.go): Validates component manifest and
     component rules (`fx_component_manifest`,
     `fx_component_manifest_with_expectations`, `fx_component`, and converted

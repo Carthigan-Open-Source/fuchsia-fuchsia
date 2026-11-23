@@ -288,6 +288,9 @@ func TestDepsConversion(t *testing.T) {
 		"@zlib//:zlib",
 		"@rapidjson//:rapidjson",
 		"@com_google_protobuf//:protobuf",
+		"@com_google_protobuf//:protobuf_lite",
+		"@com_google_protobuf//:protoc",
+		"@com_google_protobuf//:protoc_lib",
 	],
 )`,
 			wantGN: `static_library("test") {
@@ -304,7 +307,10 @@ func TestDepsConversion(t *testing.T) {
 		"//third_party/double-conversion",
 		"//third_party/zlib",
 		"//third_party/rapidjson",
-		"//third_party/protobuf:protobuf",
+		"//third_party/protobuf:protobuf_full",
+		"//third_party/protobuf:protobuf_lite",
+		"//third_party/protobuf:protoc",
+		"//third_party/protobuf:protoc_lib",
 	]
 }`,
 		},

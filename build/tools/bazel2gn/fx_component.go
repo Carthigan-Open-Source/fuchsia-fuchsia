@@ -386,13 +386,15 @@ type packagedBinaryRecord struct {
 //     `:manifest`, since GN's `get_target_outputs(cm_label)` requires the
 //     manifest target to be evaluated earlier in `BUILD.gn`.
 //  3. Resolves `fx_packaged_binary()` targets referenced by converted
-//     component `deps`: unwrapping directly to `:<binary>` when
-//     `install_root + binary_name` matches the GN target's default
-//     distribution destination (e.g. `"bin/<output_name>"` for executables,
-//     including `fx_cc_test_binary()`, or `"lib/lib<output_name>.so"`
-//     for `rustc_cdylib`, `fuchsia_cc_dso`, and `fuchsia_rust_dso`), or
-//     rewriting the `fx_packaged_binary()` into a GN `renamed_binary()` target
-//     otherwise (when supported by the rule).
+//     component `deps` (or package `resources` / `data_deps`): unwrapping
+//     directly to `:<binary>` when `install_root + binary_name` matches the GN
+//     target's default distribution destination (e.g. `"bin/<output_name>"`
+//     for executables, including `fx_cc_test_binary()`, `"lib/<output_name>.so"`
+//     for `cc_binary` / `fx_cc_binary` with `linkshared = True`, or
+//     `"lib/<shared_lib_name>"` for `fx_cc_shared_library`, `rustc_cdylib`,
+//     `fuchsia_cc_dso`, and `fuchsia_rust_dso`), or rewriting the
+//     `fx_packaged_binary()` into a GN `renamed_binary()` target otherwise
+//     (when supported by the rule).
 func resolveComponentTargets(f *syntax.File) error {
 	return resolveComponentTargetsWithConfig(f, nil)
 }
@@ -764,10 +766,18 @@ type gnBinaryOutput struct {
 	ruleName string
 	// allowRenamed reports whether a non-default `fx_packaged_binary`
 	// destination can be emitted as a GN `renamed_binary()` reading
-	// `"$root_out_dir/" + outFile`. C++ `shared_library()` targets
-	// (`fuchsia_cc_dso`) redirect to `$shlib_toolchain`, so they cannot use a
-	// `$root_out_dir` `renamed_binary()`.
+	// `"$root_out_dir/" + outFile` (and whether `linux_resource` can pass
+	// `bin_output_name`). C++ `shared_library()` targets
+	// (`fx_cc_shared_library` and `fuchsia_cc_dso`) redirect to
+	// `$shlib_toolchain`, so they cannot use a `$root_out_dir`
+	// `renamed_binary()`.
 	allowRenamed bool
+	// disallowPackagedRename rejects non-default `fx_packaged_binary`
+	// destinations on rules (such as C++ `loadable_module` targets converted
+	// from `cc_binary` / `fx_cc_binary` with `linkshared = True`) that redirect
+	// to `$shlib_toolchain` in Fuchsia packages while still allowing
+	// `linux_resource` to inspect `outFile` in Linux toolchains.
+	disallowPackagedRename bool
 }
 
 // indexGNBinaries maps each un-skipped binary or shared-object target name
@@ -816,19 +826,26 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 		switch fn.Name {
 		case "cc_binary", "fx_cc_binary", "fx_cc_test_binary", "icu_executable", "vulkan_executable", "vulkan_test":
 			// GN `executable()` and `cc_test_executable()` (which
-			// `fx_cc_test_binary()` becomes) both install to `"bin/"`.
+			// `fx_cc_test_binary()` becomes) both install to `"bin/"`, while
+			// `linkshared = True` on `cc_binary()` / `fx_cc_binary()` converts to
+			// GN `loadable_module()`, which installs to `"lib/"` and redirects to
+			// `$shlib_toolchain` on Fuchsia.
 			outName := name
 			if hasRawOut {
 				outName = rawOut
 			}
-			if unskippedCallBoolTrue(call, "linkshared") {
+			defaultDest := "bin/" + outName
+			isLoadableModule := (fn.Name == "cc_binary" || fn.Name == "fx_cc_binary") && unskippedCallBoolTrue(call, "linkshared")
+			if isLoadableModule {
 				outName = strings.TrimSuffix(outName, ".so") + ".so"
+				defaultDest = "lib/" + outName
 			}
 			outputs[name] = gnBinaryOutput{
-				outFile:      outName,
-				defaultDest:  "bin/" + outName,
-				ruleName:     fn.Name,
-				allowRenamed: true,
+				outFile:                outName,
+				defaultDest:            defaultDest,
+				ruleName:               fn.Name,
+				allowRenamed:           true,
+				disallowPackagedRename: isLoadableModule,
 			}
 		case "cc_binary_host_tool", "idk_cc_binary_host_tool",
 			"go_binary", "go_binary_host_tool", "idk_go_binary_host_tool":
@@ -897,6 +914,14 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 					ruleName:     fn.Name,
 					allowRenamed: true,
 				}
+			}
+		case "fx_cc_shared_library":
+			soFile := fxCcSharedLibraryFileName(name, call, rawOut, hasRawOut)
+			outputs[name] = gnBinaryOutput{
+				outFile:      soFile,
+				defaultDest:  "lib/" + soFile,
+				ruleName:     fn.Name,
+				allowRenamed: false,
 			}
 		case "fuchsia_cc_dso":
 			outName := name
@@ -1170,7 +1195,7 @@ func resolvePackagedBinaryRecord(
 	if dest == gnOut.defaultDest {
 		return ":" + binTarget, nil
 	}
-	if !gnOut.allowRenamed {
+	if !gnOut.allowRenamed || gnOut.disallowPackagedRename {
 		return "", fmt.Errorf("fx_packaged_binary %q (wrapping %s %q, used by fx_component %q) installs to %q, but GN %s only supports its default destination %q (set install_root = \"lib/\" and binary_name = %q)", pkgBinName, gnOut.ruleName, binaryLabel, compName, dest, gnOut.ruleName, gnOut.defaultDest, gnOut.outFile)
 	}
 

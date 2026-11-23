@@ -815,6 +815,202 @@ fuchsia_test_package("foo_test_pkg") {
 	]
 }`,
 		},
+		{
+			name: "fx_cc_shared_library and linkshared fx_cc_binary fx_packaged_binary unwrapping",
+			bazel: `fx_cc_shared_library(
+	name = "default_shlib",
+	deps = [":default_shlib_impl"],
+)
+
+fx_packaged_binary(
+	name = "default_shlib_packaged",
+	binary = ":default_shlib",
+	binary_name = "libdefault_shlib.so",
+	install_root = "lib/",
+)
+
+fx_cc_shared_library(
+	name = "custom_shlib",
+	shared_lib_name = "libcustom_name.so",
+	deps = [":custom_shlib_impl"],
+)
+
+fx_packaged_binary(
+	name = "custom_shlib_packaged",
+	binary = ":custom_shlib",
+	binary_name = "libcustom_name.so",
+	install_root = "lib/",
+)
+
+fx_cc_shared_library(
+	name = "libdot_so.so",
+	deps = [":dot_so_impl"],
+)
+
+fx_packaged_binary(
+	name = "dot_so_packaged",
+	binary = ":libdot_so.so",
+	binary_name = "libdot_so.so",
+	install_root = "lib/",
+)
+
+# @bazel2gn:raw_attribute:output_name = "raw_shlib"
+fx_cc_shared_library(
+	name = "raw_out_shlib",
+	deps = [":raw_shlib_impl"],
+)
+
+fx_packaged_binary(
+	name = "raw_out_shlib_packaged",
+	binary = ":raw_out_shlib",
+	binary_name = "libraw_shlib.so",
+	install_root = "lib/",
+)
+
+fx_cc_binary(
+	name = "audio_effects",
+	srcs = ["effects.cc"],
+	linkshared = True,
+)
+
+fx_packaged_binary(
+	name = "audio_effects_packaged",
+	binary = ":audio_effects",
+	binary_name = "audio_effects.so",
+	install_root = "lib/",
+)
+
+fx_cc_binary(
+	name = "swapchain",
+	srcs = ["swapchain.cc"],
+	gn_output_name = "VkLayer_swapchain",
+	linkshared = True,
+)
+
+fx_packaged_binary(
+	name = "swapchain_packaged",
+	binary = ":swapchain",
+	binary_name = "VkLayer_swapchain.so",
+	install_root = "lib/",
+)
+
+cc_binary(
+	name = "libplugin.so",
+	srcs = ["plugin.cc"],
+	linkshared = True,
+)
+
+fx_packaged_binary(
+	name = "plugin_packaged",
+	binary = ":libplugin.so",
+	binary_name = "libplugin.so",
+	install_root = "lib/",
+)
+
+fx_component_manifest(
+	name = "shlib_manifest",
+	manifest = "meta/shlib.cml",
+)
+
+fx_component(
+	name = "shlib_component",
+	compiled_manifest = ":shlib_manifest",
+	deps = [
+		":default_shlib_packaged",
+		":custom_shlib_packaged",
+		":dot_so_packaged",
+		":raw_out_shlib_packaged",
+		":audio_effects_packaged",
+		":swapchain_packaged",
+		":plugin_packaged",
+	],
+)
+
+fx_cc_test_binary(
+	name = "effects_unittest_bin",
+	srcs = ["effects_unittest.cc"],
+)
+
+fx_unittest_package(
+	name = "effects_tests",
+	resources = [
+		":default_shlib_packaged",
+		":audio_effects_packaged",
+	],
+	unit_tests = [":effects_unittest_bin"],
+)`,
+			wantGN: `shared_library("default_shlib") {
+	deps = [
+		":default_shlib_impl",
+	]
+}
+shared_library("custom_shlib") {
+	output_name = "libcustom_name"
+	deps = [
+		":custom_shlib_impl",
+	]
+}
+shared_library("libdot_so.so") {
+	output_name = "libdot_so"
+	deps = [
+		":dot_so_impl",
+	]
+}
+shared_library("raw_out_shlib") {
+	deps = [
+		":raw_shlib_impl",
+	]
+	output_name = "raw_shlib"
+}
+loadable_module("audio_effects") {
+	sources = [
+		"effects.cc",
+	]
+}
+loadable_module("swapchain") {
+	sources = [
+		"swapchain.cc",
+	]
+	output_name = "VkLayer_swapchain"
+}
+loadable_module("libplugin.so") {
+	output_name = "libplugin"
+	sources = [
+		"plugin.cc",
+	]
+}
+fuchsia_component_manifest("shlib_manifest") {
+	manifest = "meta/shlib.cml"
+}
+fuchsia_component("shlib_component") {
+	cm_label = ":shlib_manifest"
+	deps = [
+		":default_shlib",
+		":custom_shlib",
+		":libdot_so.so",
+		":raw_out_shlib",
+		":audio_effects",
+		":swapchain",
+		":libplugin.so",
+	]
+}
+cc_test_executable("effects_unittest_bin") {
+	sources = [
+		"effects_unittest.cc",
+	]
+	testonly = true
+	emit_tool_path = false
+}
+fuchsia_unittest_package("effects_tests") {
+	package_name = "effects_tests-gn"
+	component_name = "effects_tests"
+	deps = [
+		":effects_unittest_bin",
+		":default_shlib",
+		":audio_effects",
+	]
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -983,6 +1179,55 @@ fx_component(
 	name = "component",
 	compiled_manifest = ":manifest",
 	deps = [":my_dso_packaged"],
+)`,
+		},
+		{
+			name: "fx_packaged_binary with non-default destination for fx_cc_shared_library",
+			bazel: `fx_cc_shared_library(
+	name = "my_shlib",
+	deps = [":my_shlib_impl"],
+)
+
+fx_packaged_binary(
+	name = "my_shlib_packaged",
+	binary = ":my_shlib",
+	binary_name = "libmy_shlib.so",
+)
+
+fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/shlib.cml",
+)
+
+fx_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+	deps = [":my_shlib_packaged"],
+)`,
+		},
+		{
+			name: "fx_packaged_binary with non-default destination for linkshared fx_cc_binary",
+			bazel: `fx_cc_binary(
+	name = "my_module",
+	srcs = ["mod.cc"],
+	linkshared = True,
+)
+
+fx_packaged_binary(
+	name = "my_module_packaged",
+	binary = ":my_module",
+	binary_name = "my_module.so",
+)
+
+fx_component_manifest(
+	name = "manifest",
+	manifest = "meta/mod.cml",
+)
+
+fx_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+	deps = [":my_module_packaged"],
 )`,
 		},
 		{

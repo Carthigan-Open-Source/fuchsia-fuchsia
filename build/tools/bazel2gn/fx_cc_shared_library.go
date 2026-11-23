@@ -90,3 +90,22 @@ func fxCcSharedLibraryOutputNameToGN(nameExpr, sharedLibNameExpr syntax.Expr, ra
 	}
 	return ret, nil
 }
+
+// fxCcSharedLibraryFileName returns the output shared library file name
+// produced by an `fx_cc_shared_library()` target and its converted GN
+// `shared_library()` target.
+func fxCcSharedLibraryFileName(name string, call *syntax.CallExpr, rawOut string, hasRawOut bool) string {
+	if sn, ok := unskippedCallStringAttr(call, "shared_lib_name"); ok && sn != "" {
+		return sn
+	}
+	if hasRawOut {
+		if strings.HasPrefix(rawOut, "lib") {
+			return rawOut + ".so"
+		}
+		return "lib" + rawOut + ".so"
+	}
+	if strings.HasSuffix(name, ".so") || strings.Contains(name, ".so.") {
+		return name
+	}
+	return "lib" + name + ".so"
+}
