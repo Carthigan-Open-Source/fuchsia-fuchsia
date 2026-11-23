@@ -2,15 +2,35 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <dap/protocol.h>
 #include <dap/typeof.h>
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/ipc/protocol.h"
+#include "src/developer/debug/shared/test_stream_buffer.h"
+#include "src/developer/debug/zxdb/client/analytics_event.h"
+#include "src/developer/debug/zxdb/client/analytics_reporter.h"
 #include "src/developer/debug/zxdb/client/breakpoint.h"
 #include "src/developer/debug/zxdb/client/mock_remote_api.h"
 #include "src/developer/debug/zxdb/client/target_impl.h"
+#include "src/developer/debug/zxdb/console/mock_console.h"
+#include "src/developer/debug/zxdb/debug_adapter/async_backtrace_subscription.h"
 #include "src/developer/debug/zxdb/debug_adapter/context_test.h"
+#include "src/developer/debug/zxdb/debug_adapter/dap_session_decorator.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_attach.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_launch.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_pause.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_threads.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h"
 
 namespace zxdb {
 
@@ -36,6 +56,12 @@ class FakeRemoteAPI : public MockRemoteAPI {
 class ContextTest : public DebugAdapterContextTest {
  public:
   FakeRemoteAPI* remote_api() { return remote_api_; }
+
+  void TearDown() override {
+    session().analytics().SetDapRequestObserverForTesting({});
+    session().analytics().SetDapEventSummaryObserverForTesting({});
+    DebugAdapterContextTest::TearDown();
+  }
 
  protected:
   std::unique_ptr<RemoteAPI> GetRemoteAPIImpl() override {
@@ -607,5 +633,488 @@ TEST_F(ContextTest, ThreadStartRunningDoesNotSendStoppedEvent) {
   EXPECT_FALSE(HasPendingClientCalls());
 }
 
+class AnalyticsTestRemoteAPI : public FakeRemoteAPI {
+ public:
+  void Detach(const debug_ipc::DetachRequest& request,
+              fit::callback<void(const Err&, debug_ipc::DetachReply)> cb) override {
+    cb(Err(), debug_ipc::DetachReply{});
+  }
+};
+
+class ContextAnalyticsTest : public RemoteAPITest {
+ public:
+  static constexpr uint64_t kProcessKoid = DebugAdapterContextTest::kProcessKoid;
+  static constexpr uint64_t kThreadKoid = DebugAdapterContextTest::kThreadKoid;
+
+  AnalyticsTestRemoteAPI* remote_api() const { return remote_api_; }
+  DebugAdapterContext& context() { return *context_; }
+  dap::Session& client() { return *client_; }
+
+  void SetUp() override {
+    RemoteAPITest::SetUp();
+    session().set_stream(&session_stream_.stream());
+    console_ = std::make_unique<MockConsole>(&session());
+    console_->Init();
+    context_ = std::make_unique<DebugAdapterContext>(console_.get(), pipe_.end1());
+    client_ = dap::Session::create();
+    client_->connect(std::make_shared<DebugAdapterReader>(pipe_.end2()),
+                     std::make_shared<DebugAdapterWriter>(pipe_.end2()));
+  }
+
+  void TearDown() override {
+    session().analytics().SetDapRequestObserverForTesting({});
+    session().analytics().SetDapEventSummaryObserverForTesting({});
+    ResetContext();
+    client_.reset();
+    console_.reset();
+    session().set_stream(nullptr);
+    RemoteAPITest::TearDown();
+  }
+
+  void ResetContext() { context_.reset(); }
+
+  void RunPendingClientCalls() {
+    while (pipe_.end2()->IsAvailable(1)) {
+      if (auto payload = client_->getPayload()) {
+        payload();
+      }
+    }
+  }
+
+  void InitializeSession(bool supports_run_in_terminal = false) {
+    dap::InitializeRequest req;
+    req.supportsRunInTerminalRequest = supports_run_in_terminal;
+    auto response = client().send(req);
+    context().OnStreamReadable();
+    loop().RunUntilNoTasks();
+    RunPendingClientCalls();
+    ASSERT_FALSE(response.get().error);
+    context().DeinitializeAsyncBacktraceSubscriptionForTesting();
+  }
+
+ protected:
+  std::unique_ptr<RemoteAPI> GetRemoteAPIImpl() override {
+    auto remote_api = std::make_unique<AnalyticsTestRemoteAPI>();
+    remote_api_ = remote_api.get();
+    return remote_api;
+  }
+
+ private:
+  AnalyticsTestRemoteAPI* remote_api_ = nullptr;
+  debug::TestStreamBuffer session_stream_;
+  TestPipe pipe_;
+  std::unique_ptr<MockConsole> console_;
+  std::unique_ptr<DebugAdapterContext> context_;
+  std::unique_ptr<dap::Session> client_;
+};
+
+TEST_F(ContextTest, CompletedProtocolRequestsEmitDapRequestReports) {
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  SetUpConnectedContext();
+
+  auto init_resp = client().send(dap::InitializeRequest{});
+  context().OnStreamReadable();
+  RunPendingClientCalls();
+  ASSERT_FALSE(init_resp.get().error);
+  DeinitializeAsyncBacktraceSubscription();
+
+  auto config_resp = client().send(dap::ConfigurationDoneRequest{});
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+  RunPendingClientCalls();
+  ASSERT_FALSE(config_resp.get().error);
+
+  auto exc_bp_resp = client().send(dap::SetExceptionBreakpointsRequest{});
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+  RunPendingClientCalls();
+  ASSERT_FALSE(exc_bp_resp.get().error);
+
+  auto disconnect_resp = client().send(dap::DisconnectRequest{});
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+  RunPendingClientCalls();
+  ASSERT_FALSE(disconnect_resp.get().error);
+
+  ASSERT_EQ(reports.size(), 4u);
+  const std::vector<std::string> kExpectedNames = {
+      "initialize",
+      "configurationDone",
+      "setExceptionBreakpoints",
+      "disconnect",
+  };
+  for (size_t i = 0; i < kExpectedNames.size(); ++i) {
+    EXPECT_EQ(reports[i].request, kExpectedNames[i]);
+    EXPECT_FALSE(reports[i].has_error);
+    EXPECT_FALSE(reports[i].cancelled);
+    EXPECT_GE(reports[i].duration, std::chrono::milliseconds{0});
+  }
+}
+
+TEST_F(ContextTest, FailingRequestEmitsErrorReport) {
+  InitializeDebugging();
+
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  dap::AttachRequestZxdb req = {};
+  req.process = "0";
+  auto response = client().send(req);
+  context().OnStreamReadable();
+  RunClient();
+  ASSERT_TRUE(response.get().error);
+
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_EQ(reports[0].request, "attach");
+  EXPECT_TRUE(reports[0].has_error);
+  EXPECT_FALSE(reports[0].cancelled);
+  EXPECT_GE(reports[0].duration, std::chrono::milliseconds{0});
+}
+
+TEST_F(ContextAnalyticsTest, InFlightAsyncRequestCancelledOnTeardownAndLateCallbackSafe) {
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  InitializeSession();
+  reports.clear();
+
+  std::vector<std::function<void(dap::ResponseOrError<dap::LoadedSourcesResponse>)>> deferred_cbs;
+  context().dap().registerHandler(
+      [&deferred_cbs](const dap::LoadedSourcesRequest&,
+                      std::function<void(dap::ResponseOrError<dap::LoadedSourcesResponse>)> cb) {
+        deferred_cbs.push_back(std::move(cb));
+      });
+
+  auto response1 = client().send(dap::LoadedSourcesRequest{});
+  context().OnStreamReadable();
+  auto response2 = client().send(dap::LoadedSourcesRequest{});
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+
+  ASSERT_EQ(deferred_cbs.size(), 2u);
+  EXPECT_TRUE(reports.empty());
+
+  ResetContext();
+
+  // Context teardown must immediately emit cancellation reports even while callbacks remain held.
+  ASSERT_EQ(reports.size(), 2u);
+  for (const auto& report : reports) {
+    EXPECT_EQ(report.request, "loadedSources");
+    EXPECT_FALSE(report.has_error);
+    EXPECT_TRUE(report.cancelled);
+    EXPECT_GE(report.duration, std::chrono::milliseconds{0});
+  }
+
+  // Invoking or dropping held callbacks after context destruction must not UAF or emit again.
+  deferred_cbs[0](dap::Error("late failure"));
+  deferred_cbs[0] = nullptr;
+  deferred_cbs[1] = nullptr;
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(reports.size(), 2u);
+}
+
+TEST_F(ContextTest, InitializeFailureEmitsErrorReport) {
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  bool connect_resolved = false;
+  session().Connect({.type = SessionConnectionType::kUnix, .host = "/dev/null/nonexistent.sock"},
+                    [this, &connect_resolved](const Err&) {
+                      connect_resolved = true;
+                      loop().QuitNow();
+                    });
+  auto cleanup_connect = fit::defer([this, &connect_resolved] {
+    if (!connect_resolved) {
+      loop().Run();
+    }
+    (void)session().Disconnect();
+  });
+  ASSERT_TRUE(session().HasPendingConnection());
+
+  auto init_resp = client().send(dap::InitializeRequest{});
+  context().OnStreamReadable();
+  EXPECT_TRUE(reports.empty());
+
+  const std::string kHostError =
+      "Failed to resolve secret-host.corp.example: Name or service not known.";
+  context().DidResolveConnection(Err(kHostError));
+  RunPendingClientCalls();
+
+  auto got = init_resp.get();
+  ASSERT_TRUE(got.error);
+  EXPECT_EQ(got.error.message, kHostError);
+
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_EQ(reports[0].request, "initialize");
+  EXPECT_TRUE(reports[0].has_error);
+  EXPECT_FALSE(reports[0].cancelled);
+  EXPECT_GE(reports[0].duration, std::chrono::milliseconds{0});
+}
+
+TEST_F(ContextAnalyticsTest, DeferredInitializeCancelledOnContextTeardown) {
+  Console* shared_console = context().console();
+  ResetContext();
+  session().set_stream(nullptr);
+
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  bool connect_resolved = false;
+  session().Connect({.type = SessionConnectionType::kUnix, .host = "/dev/null/nonexistent.sock"},
+                    [this, &connect_resolved](const Err&) {
+                      connect_resolved = true;
+                      loop().QuitNow();
+                    });
+  auto cleanup_connect = fit::defer([this, &connect_resolved] {
+    if (!connect_resolved) {
+      loop().Run();
+    }
+    (void)session().Disconnect();
+  });
+  ASSERT_TRUE(session().HasPendingConnection());
+
+  TestPipe pending_pipe;
+  auto pending_context = std::make_unique<DebugAdapterContext>(shared_console, pending_pipe.end1());
+  auto pending_client = dap::Session::create();
+  pending_client->connect(std::make_shared<DebugAdapterReader>(pending_pipe.end2()),
+                          std::make_shared<DebugAdapterWriter>(pending_pipe.end2()));
+
+  auto init_resp = pending_client->send(dap::InitializeRequest{});
+  pending_context->OnStreamReadable();
+  EXPECT_TRUE(reports.empty());
+
+  pending_context.reset();
+
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_EQ(reports[0].request, "initialize");
+  EXPECT_FALSE(reports[0].has_error);
+  EXPECT_TRUE(reports[0].cancelled);
+  EXPECT_GE(reports[0].duration, std::chrono::milliseconds{0});
+}
+
+TEST_F(ContextAnalyticsTest, DroppedHandlerCallbackEmitsCancelledReportWithoutTeardown) {
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  InitializeSession();
+  reports.clear();
+
+  context().dap().registerHandler(
+      [](const dap::LoadedSourcesRequest&,
+         std::function<void(dap::ResponseOrError<dap::LoadedSourcesResponse>)> cb) { cb = {}; });
+
+  auto response = client().send(dap::LoadedSourcesRequest{});
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_EQ(reports[0].request, "loadedSources");
+  EXPECT_FALSE(reports[0].has_error);
+  EXPECT_TRUE(reports[0].cancelled);
+  EXPECT_GE(reports[0].duration, std::chrono::milliseconds{0});
+}
+
+TEST_F(ContextAnalyticsTest,
+       DecoratorReadsContextAtDispatchAndMarksExpiredContextCompleteAsCancelled) {
+  std::vector<DapRequestReport> reports;
+  session().analytics().SetDapRequestObserverForTesting(
+      [&reports](const DapRequestReport& report) { reports.push_back(report); });
+
+  TestPipe local_pipe;
+  DapSessionDecorator decorator(dap::Session::create(), session().GetWeakPtr());
+  auto local_client = dap::Session::create();
+  decorator.connect(std::make_shared<DebugAdapterReader>(local_pipe.end1()),
+                    std::make_shared<DebugAdapterWriter>(local_pipe.end1()));
+  local_client->connect(std::make_shared<DebugAdapterReader>(local_pipe.end2()),
+                        std::make_shared<DebugAdapterWriter>(local_pipe.end2()));
+
+  // Register handlers before calling SetContext to verify dispatch-time context lookup.
+  decorator.registerHandler(
+      [](const dap::ConfigurationDoneRequest&) { return dap::ConfigurationDoneResponse{}; });
+  std::function<void(dap::ResponseOrError<dap::LoadedSourcesResponse>)> deferred_cb;
+  decorator.registerHandler(
+      [&deferred_cb](const dap::LoadedSourcesRequest&,
+                     std::function<void(dap::ResponseOrError<dap::LoadedSourcesResponse>)> cb) {
+        deferred_cb = std::move(cb);
+      });
+
+  decorator.SetContext(context().GetWeakPtr());
+
+  auto config_resp = local_client->send(dap::ConfigurationDoneRequest{});
+  if (auto payload = decorator.getPayload()) {
+    payload();
+  }
+  if (auto payload = local_client->getPayload()) {
+    payload();
+  }
+  ASSERT_FALSE(config_resp.get().error);
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_EQ(reports[0].request, "configurationDone");
+  EXPECT_FALSE(reports[0].has_error);
+  EXPECT_FALSE(reports[0].cancelled);
+
+  auto loaded_resp = local_client->send(dap::LoadedSourcesRequest{});
+  if (auto payload = decorator.getPayload()) {
+    payload();
+  }
+  ASSERT_TRUE(static_cast<bool>(deferred_cb));
+  EXPECT_EQ(reports.size(), 1u);
+
+  // Destroy DebugAdapterContext without calling decorator.CancelInFlightRequests() so Complete()
+  // exercises the expired weak_context_ path directly.
+  ResetContext();
+  EXPECT_EQ(reports.size(), 1u);
+
+  deferred_cb(dap::Error("late failure"));
+  ASSERT_EQ(reports.size(), 2u);
+  EXPECT_EQ(reports[1].request, "loadedSources");
+  EXPECT_FALSE(reports[1].has_error);
+  EXPECT_TRUE(reports[1].cancelled);
+  EXPECT_GE(reports[1].duration, std::chrono::milliseconds{0});
+  EXPECT_FALSE(local_pipe.end2()->IsAvailable(1));
+}
+
+TEST_F(ContextAnalyticsTest, OutboundEventsAccumulateAndEmitSummaryOnTeardown) {
+  std::vector<DapEventSummaryReport> summaries;
+  session().analytics().SetDapEventSummaryObserverForTesting(
+      [&summaries](const DapEventSummaryReport& report) { summaries.push_back(report); });
+
+  bool run_in_terminal_received = false;
+  client().registerHandler([&run_in_terminal_received](const dap::RunInTerminalRequest&) {
+    run_in_terminal_received = true;
+    return dap::RunInTerminalResponse();
+  });
+
+  InitializeSession(/*supports_run_in_terminal=*/true);
+
+  dap::LaunchRequestZxdb launch_req = {};
+  launch_req.process = "test";
+  launch_req.launchCommand = "fx run test";
+  auto launch_resp = client().send(launch_req);
+  context().OnStreamReadable();
+  RunPendingClientCalls();
+  ASSERT_FALSE(launch_resp.get().error);
+  EXPECT_TRUE(run_in_terminal_received);
+
+  InjectProcessWithModule(kProcessKoid);
+  RunPendingClientCalls();
+  InjectThread(kProcessKoid, kThreadKoid);
+  RunPendingClientCalls();
+
+  constexpr uint64_t kAddress = 0x12345678;
+  constexpr uint64_t kStack = 0x7890;
+
+  Breakpoint* bp = session().system().CreateNewBreakpoint();
+  BreakpointSettings settings;
+  settings.enabled = true;
+  settings.locations.emplace_back(kAddress);
+  bp->SetSettings(settings);
+  RunPendingClientCalls();
+
+  ASSERT_FALSE(remote_api()->added_breakpoint_ids().empty());
+  debug_ipc::NotifyException break_notification;
+  break_notification.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  break_notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  break_notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  break_notification.thread.frames.emplace_back(kAddress, kStack, kStack);
+  break_notification.hit_breakpoints.push_back({.id = remote_api()->added_breakpoint_ids().back()});
+  InjectException(break_notification);
+  RunPendingClientCalls();
+
+  debug_ipc::NotifyException general_notification;
+  general_notification.type = debug_ipc::ExceptionType::kGeneral;
+  general_notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  general_notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  general_notification.thread.frames.emplace_back(kAddress, kStack, kStack);
+  InjectException(general_notification);
+  RunPendingClientCalls();
+
+  for (const char* reason : {"data breakpoint", "exception", "pause", "step"}) {
+    dap::StoppedEvent stopped;
+    stopped.reason = reason;
+    context().dap().send(stopped);
+  }
+  dap::ProcessStoppedEventZxdb process_stopped;
+  process_stopped.processId = kProcessKoid;
+  context().dap().send(process_stopped);
+  context().dap().send(dap::ZxdbTracepointEvent{});
+  dap::AsyncBacktraceUpdate abt_update;
+  abt_update.id = kThreadKoid;
+  abt_update.processId = kProcessKoid;
+  context().dap().send(abt_update);
+  dap::ThreadEvent thread_event;
+  thread_event.reason = "started";
+  thread_event.threadId = kThreadKoid;
+  context().dap().send(thread_event);
+  context().dap().send(dap::InvalidatedEvent{});
+  context().dap().send(dap::ExitedEvent{});
+  RunPendingClientCalls();
+
+  debug_ipc::NotifyThreadExiting thread_exit;
+  thread_exit.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  thread_exit.record.state = debug_ipc::ThreadRecord::State::kDying;
+  session().DispatchNotifyThreadExiting(thread_exit);
+  RunPendingClientCalls();
+
+  auto targets = session().system().GetTargetImpls();
+  ASSERT_EQ(targets.size(), 1u);
+  targets[0]->Detach([](const fxl::WeakPtr<Target>&, const Err&) {});
+  RunPendingClientCalls();
+
+  EXPECT_TRUE(summaries.empty());
+
+  ResetContext();
+
+  ASSERT_EQ(summaries.size(), 1u);
+  const auto& summary = summaries[0];
+  EXPECT_EQ(summary.initialized_count, 1);
+  EXPECT_EQ(summary.process_count, 1);
+  EXPECT_EQ(summary.stopped_breakpoint_count, 2);
+  EXPECT_EQ(summary.stopped_exception_count, 1);
+  EXPECT_EQ(summary.stopped_pause_count, 1);
+  EXPECT_EQ(summary.stopped_step_count, 1);
+  EXPECT_EQ(summary.stopped_other_count, 1);
+  EXPECT_EQ(summary.process_stopped_count, 1);
+  EXPECT_EQ(summary.thread_event_count, 3);
+  EXPECT_EQ(summary.breakpoint_event_count, 1);
+  EXPECT_EQ(summary.tracepoint_hit_count, 1);
+  EXPECT_EQ(summary.async_backtrace_update_count, 1);
+  EXPECT_EQ(summary.invalidated_count, 1);
+  EXPECT_EQ(summary.exited_count, 1);
+  EXPECT_EQ(summary.terminated_count, 1);
+  EXPECT_EQ(summary.TotalCount(), 18);
+}
+
+TEST_F(ContextAnalyticsTest, UnsentOutboundEventsAreNotCountedInSummary) {
+  Console* shared_console = context().console();
+  ResetContext();
+
+  std::vector<DapEventSummaryReport> summaries;
+  session().analytics().SetDapEventSummaryObserverForTesting(
+      [&summaries](const DapEventSummaryReport& report) { summaries.push_back(report); });
+
+  auto disconnected_context = std::make_unique<DebugAdapterContext>(shared_console, nullptr);
+
+  dap::StoppedEvent stopped;
+  stopped.reason = "breakpoint";
+  disconnected_context->dap().send(stopped);
+  dap::TerminatedEvent terminated;
+  EXPECT_FALSE(
+      disconnected_context->dap().send(dap::TypeOf<dap::TerminatedEvent>::type(), &terminated));
+
+  disconnected_context.reset();
+  EXPECT_TRUE(summaries.empty());
+}
+
 }  // namespace
+
 }  // namespace zxdb

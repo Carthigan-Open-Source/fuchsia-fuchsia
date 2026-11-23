@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <utility>
 
 #include <dap/protocol.h>
@@ -32,6 +33,7 @@ class Breakpoint;
 class Filter;
 class Tracepoint;
 
+class DapSessionDecorator;
 class DebugAdapterServer;
 class DebugAdapterReader;
 class DebugAdapterWriter;
@@ -71,7 +73,7 @@ class DebugAdapterContext : public ThreadObserver,  // NOLINT(misc-multiple-inhe
 
   Console* console() { return console_; }
   Session* session() { return console_->context().session(); }
-  dap::Session& dap() { return *dap_; }
+  dap::Session& dap();
   debug::StreamBuffer* stream() { return stream_; }
   bool supports_run_in_terminal() const { return supports_run_in_terminal_; }
 
@@ -185,7 +187,7 @@ class DebugAdapterContext : public ThreadObserver,  // NOLINT(misc-multiple-inhe
 
  private:
   Console* const console_;
-  const std::shared_ptr<dap::Session> dap_;
+  const std::shared_ptr<DapSessionDecorator> dap_;
   std::shared_ptr<DebugAdapterReader> reader_;
   std::shared_ptr<DebugAdapterWriter> writer_;
 

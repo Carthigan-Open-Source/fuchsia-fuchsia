@@ -7,13 +7,16 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/logging/logging.h"
+#include "src/developer/debug/zxdb/client/analytics_event.h"
 #include "src/developer/debug/zxdb/client/breakpoint.h"
 #include "src/developer/debug/zxdb/client/filter.h"
 #include "src/developer/debug/zxdb/client/pretty_stack_manager.h"
@@ -24,6 +27,7 @@
 #include "src/developer/debug/zxdb/client/thread.h"
 #include "src/developer/debug/zxdb/client/tracepoint.h"
 #include "src/developer/debug/zxdb/client/tracepoint_capture.h"
+#include "src/developer/debug/zxdb/debug_adapter/dap_session_decorator.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_async_backtrace.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_attach.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_breakpoint.h"
@@ -79,7 +83,10 @@ std::string EscapeNewlines(std::string_view sv) {
 }  // namespace
 
 DebugAdapterContext::DebugAdapterContext(Console* console, debug::StreamBuffer* stream)
-    : console_(console), dap_(dap::Session::create()), stream_(stream) {
+    : console_(console),
+      dap_(std::make_shared<DapSessionDecorator>(dap::Session::create(), session()->GetWeakPtr())),
+      stream_(stream) {
+  dap_->SetContext(GetWeakPtr());
   reader_ = std::make_shared<DebugAdapterReader>(stream);
   writer_ = std::make_shared<DebugAdapterWriter>(stream);
 
@@ -128,6 +135,8 @@ DebugAdapterContext::DebugAdapterContext(Console* console, debug::StreamBuffer* 
 }
 
 DebugAdapterContext::~DebugAdapterContext() {
+  weak_factory_.InvalidateWeakPtrs();
+  send_initialize_response_ = {};
   if (init_done_) {
     session()->thread_observers().RemoveObserver(this);
     session()->process_observers().RemoveObserver(this);
@@ -137,8 +146,15 @@ DebugAdapterContext::~DebugAdapterContext() {
   DeleteAllBreakpoints();
   DeleteAllFilters();
   DeleteDapTracepoints();
+  async_backtrace_subscription_.reset();
+  reader_->close();
+  writer_->close();
+  dap_->CancelInFlightRequests();
+  session()->analytics().ReportDapEventSummary(dap_->event_summary());
   session()->RemoveObserver(this);
 }
+
+dap::Session& DebugAdapterContext::dap() { return *dap_; }
 
 void DebugAdapterContext::DidResolveConnection(const Err& err) {
   if (!send_initialize_response_) {

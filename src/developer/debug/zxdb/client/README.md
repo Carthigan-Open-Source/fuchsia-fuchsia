@@ -109,6 +109,14 @@ still stop when the outer step-over finishes.
 normally get this `EvalContext` from `Frame::GetEvalContext()`, which provides
 access to local variables, registers, and process memory.
 
+## Analytics
+
+`AnalyticsReporter` emits GA4 telemetry for console commands and DAP sessions.
+For DAP sessions, `DapRequestEvent` records request wire names, millisecond
+durations, failure flags, and cancellation flags without serializing request
+arguments or error messages, and `DapEventSummary` aggregates outbound DAP event
+counts for the connection.
+
 ## Interface
 
 Public headers expose these client classes and observers:
@@ -180,6 +188,11 @@ Public headers expose these client classes and observers:
   `zxdb::ArchInfo`, `zxdb::PrettyStackManager`: Memory dump container, LLVM
   instruction disassembler, symbol server client, architecture descriptor, and
   frame globbing manager.
+- `zxdb::AnalyticsReporter`, `zxdb::DapRequestReport`, `zxdb::DapRequestEvent`,
+  `zxdb::DapEventSummaryReport`, `zxdb::DapEventSummary`,
+  `zxdb::ObfuscateUser`: Session telemetry reporter, DAP request and event
+  summary GA4 events, and `$USER` obfuscation helper (`analytics_reporter.h`,
+  `analytics_event.h`).
 
 ## Invariants
 
@@ -219,6 +232,8 @@ Callers and implementations must preserve these invariants:
   helpers instead of hardcoded struct byte offsets. When a caller-saved `this`
   register is unavailable in an inner stack frame, examine outer candidate
   frames on the stack.
+- `AnalyticsReporter::ReportDapEventSummary` skips empty summaries with
+  `TotalCount() <= 0`.
 
 ## Side Effects
 
@@ -237,7 +252,8 @@ Callers and implementations must preserve these invariants:
 - Posts asynchronous tasks to `debug::MessageLoop` and notifies `Session`,
   `System`, `Target`, `Process`, `Thread`, `Breakpoint`, `Download`,
   `Component`, and `SettingStore` observers.
-- Emits debugger usage telemetry events through `AnalyticsReporter`.
+- Emits debugger console and DAP usage telemetry events through
+  `AnalyticsReporter`, and notifies registered test observers.
 
 ## Verification
 

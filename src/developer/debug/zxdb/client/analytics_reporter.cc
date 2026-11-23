@@ -5,6 +5,7 @@
 #include "src/developer/debug/zxdb/client/analytics_reporter.h"
 
 #include <chrono>
+#include <utility>
 
 #include "src/developer/debug/zxdb/client/analytics.h"
 #include "src/developer/debug/zxdb/client/analytics_event.h"
@@ -70,6 +71,39 @@ void AnalyticsReporter::ReportConsoleType(ConsoleType::Type type) const {
   console_type->SetConsoleType(type);
 
   Analytics::IfEnabledSendEvent(session_, std::move(console_type));
+}
+
+void AnalyticsReporter::ReportDapRequest(const DapRequestReport& report) const {
+  if (dap_request_observer_) {
+    dap_request_observer_(report);
+  }
+
+  auto event = std::make_unique<DapRequestEvent>(session_id_);
+  event->FromDapRequestReport(report);
+  Analytics::IfEnabledSendEvent(session_, std::move(event));
+}
+
+void AnalyticsReporter::ReportDapEventSummary(const DapEventSummaryReport& report) const {
+  if (report.TotalCount() <= 0) {
+    return;
+  }
+  if (dap_event_summary_observer_) {
+    dap_event_summary_observer_(report);
+  }
+
+  auto event = std::make_unique<DapEventSummary>(session_id_);
+  event->FromDapEventSummaryReport(report);
+  Analytics::IfEnabledSendEvent(session_, std::move(event));
+}
+
+void AnalyticsReporter::SetDapRequestObserverForTesting(
+    fit::function<void(const DapRequestReport&)> observer) {
+  dap_request_observer_ = std::move(observer);
+}
+
+void AnalyticsReporter::SetDapEventSummaryObserverForTesting(
+    fit::function<void(const DapEventSummaryReport&)> observer) {
+  dap_event_summary_observer_ = std::move(observer);
 }
 
 }  // namespace zxdb

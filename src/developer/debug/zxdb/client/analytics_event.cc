@@ -136,4 +136,45 @@ void ConsoleType::SetConsoleType(Type type) {
   SetParameter("type", console_type_string);
 }
 
+// DapRequestEvent ---------------------------------------------------------------------------------
+DapRequestEvent::DapRequestEvent(const std::string& session_id)
+    : AnalyticsEvent("dap_request", session_id) {}
+
+void DapRequestEvent::FromDapRequestReport(const DapRequestReport& report) {
+  SetParameter("request", report.request);
+  SetParameter("duration_ms", report.duration.count());
+  SetParameter("has_error", report.has_error);
+  SetParameter("cancelled", report.cancelled);
+}
+
+// DapEventSummaryReport ---------------------------------------------------------------------------
+int64_t DapEventSummaryReport::TotalCount() const {
+  return initialized_count + process_count + stopped_breakpoint_count + stopped_exception_count +
+         stopped_pause_count + stopped_step_count + stopped_other_count + process_stopped_count +
+         thread_event_count + breakpoint_event_count + tracepoint_hit_count +
+         async_backtrace_update_count + invalidated_count + exited_count + terminated_count;
+}
+
+// DapEventSummary ---------------------------------------------------------------------------------
+DapEventSummary::DapEventSummary(const std::string& session_id)
+    : AnalyticsEvent("dap_event_summary", session_id) {}
+
+void DapEventSummary::FromDapEventSummaryReport(const DapEventSummaryReport& report) {
+  SetParameter("initialized_count", report.initialized_count);
+  SetParameter("process_count", report.process_count);
+  SetParameter("stopped_breakpoint_count", report.stopped_breakpoint_count);
+  SetParameter("stopped_exception_count", report.stopped_exception_count);
+  SetParameter("stopped_pause_count", report.stopped_pause_count);
+  SetParameter("stopped_step_count", report.stopped_step_count);
+  SetParameter("stopped_other_count", report.stopped_other_count);
+  SetParameter("process_stopped_count", report.process_stopped_count);
+  SetParameter("thread_event_count", report.thread_event_count);
+  SetParameter("breakpoint_event_count", report.breakpoint_event_count);
+  SetParameter("tracepoint_hit_count", report.tracepoint_hit_count);
+  SetParameter("async_backtrace_update_count", report.async_backtrace_update_count);
+  SetParameter("invalidated_count", report.invalidated_count);
+  SetParameter("exited_count", report.exited_count);
+  SetParameter("terminated_count", report.terminated_count);
+}
+
 }  // namespace zxdb

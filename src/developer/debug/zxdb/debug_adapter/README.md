@@ -46,8 +46,9 @@ Public headers and subdirectories expose these DAP server and context types:
 
 - `zxdb::DebugAdapterServer`, `zxdb::DebugAdapterServerObserver`: TCP server and
   connection lifecycle observer (`server.h`).
-- `zxdb::DebugAdapterContext`: Per-connection DAP session controller, observer,
-  and frame/variable ID table manager (`context.h`).
+- `zxdb::DebugAdapterContext`, `zxdb::DapSessionDecorator`: Per-connection DAP
+  session controller, observer, frame/variable ID table manager, and
+  `dap::Session` telemetry decorator (`context.h`, `dap_session_decorator.h`).
 - `zxdb::DebugAdapterReader`, `zxdb::DebugAdapterWriter`: `cppdap::Reader` and
   `cppdap::Writer` adapters over `debug::StreamBuffer` (`context.h`).
 - `zxdb::VariablesType`, `zxdb::VariablesRecord`: Scope categories (`kLocal`,
@@ -93,6 +94,15 @@ Callers and implementations must preserve these invariants:
   and startup filters.
 - When `stack.empty()` is `true`, `DebugAdapterContext::GetElidedFrames`
   returns an empty vector immediately.
+- `DebugAdapterContext` wraps `dap::Session` in an internal single-threaded
+  decorator to record `dap_request` timing, failure flags, and cancellations,
+  and guards late async callbacks with a weak `DebugAdapterContext` pointer.
+- On teardown, `DebugAdapterContext` invalidates its weak pointers, clears any
+  deferred initialize callback, removes observers, resets
+  `AsyncBacktraceSubscription`, closes the reader and writer, cancels active
+  in-flight requests while `Session` is still valid, and then emits a single
+  `DapEventSummaryReport` for outbound DAP events (excluding 4-argument reverse
+  requests) when at least one event was sent.
 
 ## Side Effects
 
@@ -112,8 +122,9 @@ Callers and implementations must preserve these invariants:
   `ZxdbTracepointEvent`) over the client stream.
 - `GetElidedFrames` sets a `Process` kind to `Process::Kind::kTest` when
   `TestFailureStackMatcher` matches frames on the stack.
-- Reports `ConsoleType::Type::kDebugAdapter` to `zxdb` session analytics on
-  initialization.
+- Reports `ConsoleType::Type::kDebugAdapter`, per-request `DapRequestReport`
+  telemetry, and teardown `DapEventSummaryReport` counts to `zxdb` session
+  analytics.
 
 ## Verification
 

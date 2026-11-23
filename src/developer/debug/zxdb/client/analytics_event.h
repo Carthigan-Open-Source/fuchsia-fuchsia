@@ -6,6 +6,7 @@
 #define SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ANALYTICS_EVENT_H_
 
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -141,6 +142,51 @@ class ConsoleType final : public AnalyticsEvent {
   };
 
   void SetConsoleType(Type type);
+};
+
+// Summarizes the outcome and timing of a single DAP request without capturing arguments or error
+// text.
+struct DapRequestReport {
+  std::string request;
+  std::chrono::milliseconds duration{0};
+  bool has_error = false;
+  bool cancelled = false;
+};
+
+class DapRequestEvent final : public AnalyticsEvent {
+ public:
+  explicit DapRequestEvent(const std::string& session_id);
+
+  void FromDapRequestReport(const DapRequestReport& report);
+};
+
+// Aggregates counts of outbound DAP events emitted during a DebugAdapterContext connection.
+struct DapEventSummaryReport {
+  // Ga4Event::SetParameter accepts int64_t as its only integer variant.
+  int64_t initialized_count = 0;
+  int64_t process_count = 0;
+  int64_t stopped_breakpoint_count = 0;
+  int64_t stopped_exception_count = 0;
+  int64_t stopped_pause_count = 0;
+  int64_t stopped_step_count = 0;
+  int64_t stopped_other_count = 0;
+  int64_t process_stopped_count = 0;
+  int64_t thread_event_count = 0;
+  int64_t breakpoint_event_count = 0;
+  int64_t tracepoint_hit_count = 0;
+  int64_t async_backtrace_update_count = 0;
+  int64_t invalidated_count = 0;
+  int64_t exited_count = 0;
+  int64_t terminated_count = 0;
+
+  int64_t TotalCount() const;
+};
+
+class DapEventSummary final : public AnalyticsEvent {
+ public:
+  explicit DapEventSummary(const std::string& session_id);
+
+  void FromDapEventSummaryReport(const DapEventSummaryReport& report);
 };
 
 }  // namespace zxdb

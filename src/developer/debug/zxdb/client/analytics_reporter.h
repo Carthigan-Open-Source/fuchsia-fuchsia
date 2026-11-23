@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ANALYTICS_REPORTER_H_
 #define SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ANALYTICS_REPORTER_H_
 
+#include <lib/fit/function.h>
+
 #include <chrono>
 #include <string>
 
@@ -45,12 +47,20 @@ class AnalyticsReporter {
   void ReportSessionEnded() const;
   void ReportCommand(const CommandReport& report) const;
   void ReportConsoleType(ConsoleType::Type type) const;
+  void ReportDapRequest(const DapRequestReport& report) const;
+  void ReportDapEventSummary(const DapEventSummaryReport& report) const;
+
+  void SetDapRequestObserverForTesting(fit::function<void(const DapRequestReport&)> observer);
+  void SetDapEventSummaryObserverForTesting(
+      fit::function<void(const DapEventSummaryReport&)> observer);
 
  private:
   Session* session_ = nullptr;  // non-owning.
   const std::string session_id_;
   // This is set when Init is called.
   std::chrono::time_point<std::chrono::steady_clock> start_time_;
+  fit::function<void(const DapRequestReport&)> dap_request_observer_;
+  fit::function<void(const DapEventSummaryReport&)> dap_event_summary_observer_;
 };
 
 }  // namespace zxdb
