@@ -97,7 +97,7 @@ type compiledActionOutputRecord struct {
 }
 
 // resolveResourceTargets rewrites references to outputs of same-file
-// `compiled_action()` and `dtb()` targets in `resource()`,
+// `compiled_action()`, `dtb()`, and `write_file()` targets in `resource()`,
 // `fuchsia_package_resource()`, `resource_group()`,
 // `fuchsia_package_resource_group()`, and `resource_tree()` targets into
 // `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the generating
@@ -152,6 +152,18 @@ func resolveResourceTargets(f *syntax.File) error {
 					actionName: actionName,
 					gnPath:     gnPath,
 				}
+			}
+		case writeFileRule:
+			// An invalid `out` is reported when converting the `write_file()`.
+			if gnPath, err := writeFileOutGNPath(call); err == nil {
+				rec := compiledActionOutputRecord{
+					actionName: actionName,
+					gnPath:     gnPath,
+				}
+				relOut := strings.TrimPrefix(gnPath, "$target_gen_dir/")
+				actionOuts[relOut] = rec
+				actionOuts[":"+relOut] = rec
+				actionOuts[":"+actionName] = rec
 			}
 		}
 	}

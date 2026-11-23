@@ -214,6 +214,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	// built with Bazel, see `ctfFxPackageToGN()`.
 	"ctf_fx_package": "ctf_fuchsia_package",
 
+	// Skylib's `write_file()` writes a file at build time, like GN's
+	// `generated_file()`, see `writeFileToGN()`.
+	"write_file": "generated_file",
+
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
 	// https://fuchsia.dev/fuchsia-src/development/build/bazel_concepts/tests#tests-in-both-build-systems

@@ -188,6 +188,54 @@ compiled_action("generate") {
 `mnemonic`, `testonly`, `visibility`, and `tool_output_name` are forwarded as
 well.
 
+#### `write_file()`
+
+Skylib's `write_file()` (from `@bazel_skylib//rules:write_file.bzl`) maps to
+GN's `generated_file()`, which writes the same bytes to
+`$target_gen_dir/<out>`:
+
+```bzl
+_SHEBANG = "#!resolve fuchsia-pkg://fuchsia.com/foo"
+
+write_file(
+    name = "script",
+    out = "test_bins/script",
+    content = [_SHEBANG + "#bin/tool"],
+)
+
+resource(
+    name = "script-bin",
+    src = ":script",
+    dest = "bin/script",
+)
+```
+
+is synced to:
+
+```gn
+_SHEBANG = "#!resolve fuchsia-pkg://fuchsia.com/foo"
+not_needed([ "_SHEBANG" ])
+
+generated_file("script") {
+  outputs = [ "$target_gen_dir/test_bins/script" ]
+  contents = _SHEBANG + "#bin/tool"
+}
+
+resource("script-bin") {
+  sources = [ "$target_gen_dir/test_bins/script" ]
+  outputs = [ "bin/script" ]
+  deps = [ ":script" ]
+}
+```
+
+Like Skylib, the lines of `content` are joined with newlines, without a
+trailing newline. Each line must be a string literal, a top-level string
+variable (double-quoted single-line strings without `$` or newlines), or a `+`
+concatenation of those. `newline` may only be `"auto"` or `"unix"`, `testonly`,
+`visibility`, and `target_compatible_with` are passed through (wrapping the
+generated target in an `if` block when `target_compatible_with` is set), and
+`tags` is ignored. Any other attribute (such as `is_executable`) is an error.
+
 #### Large RBE workers
 
 Rust targets that need a lot of memory to compile run on large RBE workers with
@@ -341,9 +389,9 @@ another un-skipped target).
 *   `resource()` supports both `src` + `dest` (converted to single-element
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
-    refers to an output of a `compiled_action()` in the same `BUILD.bazel`,
-    `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds the
-    `compiled_action()` target to `deps`.
+    refers to an output of a `compiled_action()` or `write_file()` in the same
+    `BUILD.bazel`, `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds
+    the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or
     `resource_group()` with `srcs` and `dest`) converts to GN `resource()` with

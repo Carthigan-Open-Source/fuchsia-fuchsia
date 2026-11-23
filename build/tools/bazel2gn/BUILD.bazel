@@ -33,6 +33,7 @@ go_library(
         "sentinel.go",
         "tags.go",
         "transformers.go",
+        "write_file.go",
     ],
     embedsrcs = [
         "third_party_target_map.json",
@@ -86,6 +87,7 @@ host_go_test(
         "sentinel_test.go",
         "tags_test.go",
         "transformers_test.go",
+        "write_file_test.go",
     ],
     embed = [
         ":bazel2gn_lib",

@@ -80,9 +80,21 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := resolveResourceTargets(f); err != nil {
 		return nil, err
 	}
+	varStmts := map[string]*syntax.AssignStmt{}
+	for _, stmt := range f.Stmts {
+		if assign, ok := stmt.(*syntax.AssignStmt); ok {
+			if skip, err := hasSkipAnnotation(assign); err != nil {
+				return nil, stmtError(stmt, err)
+			} else if !skip {
+				if ident, ok := assign.LHS.(*syntax.Ident); ok {
+					varStmts[ident.Name] = assign
+				}
+			}
+		}
+	}
 	var lines []string
 	for _, stmt := range f.Stmts {
-		stmtLines, err := stmtToGN(stmt, pkgPath, hasPkgPath, cfg)
+		stmtLines, err := stmtToGN(stmt, pkgPath, hasPkgPath, cfg, varStmts)
 		if err != nil {
 			return nil, stmtError(stmt, err)
 		}
@@ -123,10 +135,10 @@ func (e *FileError) Unwrap() error {
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#statements
 func StmtToGN(stmt syntax.Stmt) ([]string, error) {
-	return stmtToGN(stmt, "", false, nil)
+	return stmtToGN(stmt, "", false, nil, nil)
 }
 
-func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config) ([]string, error) {
+func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config, varStmts map[string]*syntax.AssignStmt) ([]string, error) {
 	// Skip the statement if it is mark for skipping by users.
 	shouldSkip, err := hasSkipAnnotation(stmt)
 	if err != nil {
@@ -145,7 +157,7 @@ func stmtToGN(stmt syntax.Stmt, pkgPath string, hasPkgPath bool, cfg *Config) ([
 		return nil, nil
 	case *syntax.ExprStmt:
 		if call, ok := v.X.(*syntax.CallExpr); ok {
-			return callExprToGNWithConfig(call, v.Comments(), pkgPath, hasPkgPath, cfg)
+			return callExprToGNWithConfig(call, v.Comments(), pkgPath, hasPkgPath, cfg, varStmts)
 		}
 		if hasRawAttributeAnnotation(v) {
 			return nil, fmt.Errorf("found raw_attribute annotation in unexpected location, it should be right above a target definition to take effect")
@@ -181,7 +193,7 @@ func exprToGN(expr syntax.Expr, transformers []transformer) ([]string, error) {
 		// NOTE: I'm not sure whether we need to plumb transformers here, so far it
 		// is not necessary. callExprToGN should be a top-level entry point for
 		// macro and rules.
-		return callExprToGN(v, v.Comments(), "", false)
+		return callExprToGNWithConfig(v, v.Comments(), "", false, nil, nil)
 	case *syntax.BinaryExpr:
 		return binaryExprToGN(v, transformers)
 	case *syntax.Ident:
@@ -309,10 +321,10 @@ func targetCompatibleWithToGNConditions(expr syntax.Expr) ([]string, error) {
 //
 // [0] https://github.com/bazelbuild/starlark/blob/master/spec.md#function-and-method-calls
 func callExprToGN(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath string, hasPkgPath bool) ([]string, error) {
-	return callExprToGNWithConfig(expr, stmtComments, pkgPath, hasPkgPath, nil)
+	return callExprToGNWithConfig(expr, stmtComments, pkgPath, hasPkgPath, nil, nil)
 }
 
-func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath string, hasPkgPath bool, cfg *Config) ([]string, error) {
+func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments, pkgPath string, hasPkgPath bool, cfg *Config, varStmts map[string]*syntax.AssignStmt) ([]string, error) {
 	fn, ok := expr.Fn.(*syntax.Ident)
 	if !ok {
 		return nil, fmt.Errorf("expected identifier for call expression, got %T", expr.Fn)
@@ -419,6 +431,12 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
 		}
 		return ctfFxPackageToGN(expr)
+	}
+	if bazelRule == writeFileRule {
+		if len(rawAttrs) > 0 {
+			return nil, fmt.Errorf("raw_attribute annotation is not supported on %s", bazelRule)
+		}
+		return writeFileToGN(expr, varStmts)
 	}
 	if bazelRule == "linux_resource" {
 		if len(rawAttrs) > 0 {
