@@ -3,10 +3,6 @@
 // found in the LICENSE file.
 
 use crate::CapabilityBound;
-#[cfg(target_os = "fuchsia")]
-use crate::RemoteError;
-#[cfg(target_os = "fuchsia")]
-use fidl_fuchsia_component_sandbox as fsandbox;
 use flyweights::{FlyByteStr, FlyStr};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -27,40 +23,6 @@ pub enum Data {
 impl CapabilityBound for Data {
     fn debug_typename() -> &'static str {
         "Data"
-    }
-}
-
-#[cfg(target_os = "fuchsia")]
-impl TryFrom<fsandbox::Data> for Data {
-    type Error = RemoteError;
-
-    fn try_from(data_capability: fsandbox::Data) -> Result<Self, Self::Error> {
-        match data_capability {
-            fsandbox::Data::Bytes(bytes) => Ok(Self::Bytes(bytes.into())),
-            fsandbox::Data::String(string) => Ok(Self::String(string.into())),
-            fsandbox::Data::Int64(num) => Ok(Self::Int64(num)),
-            fsandbox::Data::Uint64(num) => Ok(Self::Uint64(num)),
-            fsandbox::DataUnknown!() => Err(RemoteError::UnknownVariant),
-        }
-    }
-}
-
-#[cfg(target_os = "fuchsia")]
-impl From<Data> for fsandbox::Data {
-    fn from(data: Data) -> Self {
-        match data {
-            Data::Bytes(bytes) => fsandbox::Data::Bytes(bytes.into()),
-            Data::String(string) => fsandbox::Data::String(string.into()),
-            Data::Int64(num) => fsandbox::Data::Int64(num),
-            Data::Uint64(num) => fsandbox::Data::Uint64(num),
-        }
-    }
-}
-
-#[cfg(target_os = "fuchsia")]
-impl From<Data> for fsandbox::Capability {
-    fn from(data: Data) -> Self {
-        Self::Data(data.into())
     }
 }
 

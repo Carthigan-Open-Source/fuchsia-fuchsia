@@ -27,9 +27,7 @@ use crate::builtin::runner::{BuiltinRunner, BuiltinRunnerFactory};
 use crate::builtin::svc_stash_provider::SvcStashCapability;
 use crate::builtin::system_controller::SystemController;
 use crate::builtin::time::{UtcInstantMaintainer, create_utc_clock};
-use crate::framework::{
-    capabilities, capability_store, config_override, lifecycle_controller, realm_query,
-};
+use crate::framework::{capabilities, config_override, lifecycle_controller, realm_query};
 use crate::model::component::WeakComponentInstance;
 use crate::model::component::manager::ComponentManagerInstance;
 use crate::model::event_logger::EventLogger;
@@ -79,7 +77,6 @@ use fidl_fuchsia_component_internal::BuiltinBootResolver;
 use fidl_fuchsia_component_resolution as fresolution;
 use fidl_fuchsia_component_runner::Task as DiagnosticsTask;
 use fidl_fuchsia_component_runtime as fruntime;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_kernel as fkernel;
 use fidl_fuchsia_pkg as fpkg;
@@ -781,10 +778,6 @@ impl BuiltinEnvironment {
             lifecycle_controller::serve,
         );
         self.add_exposed_protocol::<fsys::RealmQueryMarker>(&mut service_fs, realm_query::serve);
-        self.add_exposed_protocol::<fsandbox::CapabilityStoreMarker>(
-            &mut service_fs,
-            capability_store::serve,
-        );
         self.add_exposed_protocol::<fruntime::CapabilitiesMarker>(
             &mut service_fs,
             capabilities::serve,

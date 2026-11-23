@@ -4,39 +4,14 @@
 
 use crate::Router;
 use from_enum::FromEnum;
-use router_error::Explain;
 use std::fmt::Debug;
 use std::sync::Arc;
 use thiserror::Error;
-use zx_status;
 
 #[derive(Error, Debug, Clone)]
 pub enum ConversionError {
     #[error("conversion to type is not supported")]
     NotSupported,
-}
-
-/// Errors arising from conversion between Rust and FIDL types.
-#[derive(Error, Debug)]
-pub enum RemoteError {
-    #[error("unknown FIDL variant")]
-    UnknownVariant,
-
-    #[error("unregistered capability; only capabilities created by sandbox are allowed")]
-    Unregistered,
-
-    #[error("registered capability had the wrong type")]
-    BadCapability,
-}
-
-impl Explain for RemoteError {
-    fn as_zx_status(&self) -> zx_status::Status {
-        match self {
-            RemoteError::UnknownVariant => zx_status::Status::NOT_SUPPORTED,
-            RemoteError::Unregistered => zx_status::Status::INVALID_ARGS,
-            RemoteError::BadCapability => zx_status::Status::INVALID_ARGS,
-        }
-    }
 }
 
 #[derive(FromEnum, Debug, Clone)]

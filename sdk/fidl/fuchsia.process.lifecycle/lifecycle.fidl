@@ -5,7 +5,6 @@
 library fuchsia.process.lifecycle;
 
 using fuchsia.io;
-using fuchsia.component.sandbox;
 using zx;
 
 /// A component can implement the Lifecycle protocol to be notified of lifecycle
@@ -40,23 +39,6 @@ closed protocol Lifecycle {
         /// component is started again, this will be returned as the
         /// `PA_DIRECTORY_REQUEST` processargs entry.
         1: outgoing_dir server_end:fuchsia.io.Directory;
-
-        /// Escrow some user defined state. Whenever the component is started
-        /// again, this will be returned as the `PA_ESCROWED_DICTIONARY`
-        /// processargs entry.
-        ///
-        /// The framework will not wait for any signals on these objects.
-        ///
-        /// ## Example
-        ///
-        /// Let's say a component needs to escrow an event pair that represents
-        /// the result of some expensive calculation. It can create a
-        /// dictionary, put the event pair inside with an appropriate key
-        /// (e.g. `"my_event_pair"`), then check for that entry on startup.
-        /// Note that this is deprecated, please use
-        /// `escrowed_dictionary_handle` instead.
-        // TODO(https://fxbug.dev/474049293): delete this
-        2: escrowed_dictionary fuchsia.component.sandbox.DictionaryRef;
 
         /// Escrow some user defined state. Whenever the component is started
         /// again, this will be returned as the `PA_ESCROWED_DICTIONARY`

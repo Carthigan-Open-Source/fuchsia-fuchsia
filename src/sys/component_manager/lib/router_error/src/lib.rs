@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use fidl_fuchsia_component_runtime_common as fruntime;
-use fidl_fuchsia_component_sandbox_common as fsandbox;
 use moniker::Moniker;
 use std::fmt::{self, Debug, Display};
 use std::sync::Arc;
@@ -48,29 +47,6 @@ impl From<RouterError> for fruntime::RouterError {
             RouterError::RemotedAt { .. } => fruntime::RouterError::NotSupported,
             RouterError::Internal => fruntime::RouterError::Internal,
             RouterError::Unknown => fruntime::RouterError::Unknown,
-        }
-    }
-}
-
-impl From<fsandbox::RouterError> for RouterError {
-    fn from(err: fsandbox::RouterError) -> Self {
-        match err {
-            fsandbox::RouterError::NotFound => Self::NotFound(Arc::new(ExternalNotFoundError {})),
-            fsandbox::RouterError::NotSupported => Self::NotSupported,
-            fsandbox::RouterError::Internal => Self::Internal,
-            fsandbox::RouterErrorUnknown!() => Self::Unknown,
-        }
-    }
-}
-
-impl From<RouterError> for fsandbox::RouterError {
-    fn from(err: RouterError) -> Self {
-        match err {
-            RouterError::NotFound(_) => Self::NotFound,
-            RouterError::NotSupported => Self::NotSupported,
-            RouterError::RemotedAt { .. } => Self::NotSupported,
-            RouterError::Internal => Self::Internal,
-            RouterError::Unknown => Self::unknown(),
         }
     }
 }

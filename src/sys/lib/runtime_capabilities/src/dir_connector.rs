@@ -269,47 +269,9 @@ impl DirConnectable for DirectoryProxyForwarder {
 #[cfg(all(test, target_os = "fuchsia"))]
 mod tests {
     use super::*;
-    use fidl::endpoints;
-    use fidl::handle::Rights;
-    use fidl_fuchsia_component_sandbox as fsandbox;
     use futures::StreamExt;
 
     // NOTE: sending-and-receiving tests are written in `receiver.rs`.
-
-    /// Tests that a DirConnector can be cloned by cloning its FIDL token.
-    /// and capabilities sent to the original and clone arrive at the same Receiver.
-    #[fuchsia::test]
-    async fn fidl_clone() {
-        let (receiver, sender) = DirConnector::new();
-
-        // Send a channel through the DirConnector.
-        let (_ch1, ch2) = endpoints::create_endpoints::<fio::DirectoryMarker>();
-        sender.send(ch2, RelativePath::dot(), None).unwrap();
-
-        // Convert the Sender to a FIDL token.
-        let connector: fsandbox::DirConnector = sender.to_fsandbox();
-
-        // Clone the Sender by cloning the token.
-        let token_clone = fsandbox::DirConnector {
-            token: connector.token.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
-        };
-        let connector_clone =
-            match crate::Capability::try_from(fsandbox::Capability::DirConnector(token_clone))
-                .unwrap()
-            {
-                crate::Capability::DirConnector(connector) => connector,
-                capability @ _ => panic!("wrong type {capability:?}"),
-            };
-
-        // Send a channel through the cloned Sender.
-        let (_ch1, ch2) = endpoints::create_endpoints::<fio::DirectoryMarker>();
-        connector_clone.send(ch2, RelativePath::dot(), None).unwrap();
-
-        // The Receiver should receive two channels, one from each connector.
-        for _ in 0..2 {
-            let _ch = receiver.receive().await.unwrap();
-        }
-    }
 
     #[fuchsia::test]
     async fn flags_check() {

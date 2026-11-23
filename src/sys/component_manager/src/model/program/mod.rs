@@ -10,7 +10,6 @@ use errors::{StartError, StopError};
 use fidl::endpoints;
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_component_runner as fcrunner;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_data as fdata;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
@@ -325,12 +324,8 @@ impl StartInfo {
         escrowed_state: EscrowedState,
         runtime_server_end: ServerEnd<fio::DirectoryMarker>,
     ) -> Result<fcrunner::ComponentStartInfo, StartError> {
-        let EscrowedState {
-            outgoing_dir,
-            escrowed_dictionary,
-            escrowed_dictionary_handle,
-            _recoverable_bytes,
-        } = escrowed_state;
+        let EscrowedState { outgoing_dir, escrowed_dictionary_handle, _recoverable_bytes } =
+            escrowed_state;
         let ns = self.namespace.serve().map_err(StartError::ServeNamespace)?;
         Ok(fcrunner::ComponentStartInfo {
             resolved_url: Some(self.url),
@@ -342,7 +337,6 @@ impl StartInfo {
             encoded_config: self.encoded_config,
             break_on_start: self.break_on_start,
             component_instance: Some(self.component_instance.into()),
-            escrowed_dictionary,
             escrowed_dictionary_handle,
             ..Default::default()
         })
@@ -360,12 +354,7 @@ pub struct EscrowRequest {
 
     /// Escrow some user defined state. Whenever the component is started,
     /// the framework will return these handles via
-    /// `ComponentStartInfo.escrowed_dictionary`.
-    pub escrowed_dictionary: Option<fsandbox::DictionaryRef>,
-
-    /// Escrow some user defined state. Whenever the component is started,
-    /// the framework will return these handles via
-    /// `ComponentStartInfo.escrowed_dictionary`.
+    /// `ComponentStartInfo.escrowed_dictionary_handle`.
     pub escrowed_dictionary_handle: Option<zx::EventPair>,
 
     /// The inspect property of the number of bytes of memory which are reclaimed when this
@@ -382,7 +371,6 @@ impl EscrowRequest {
         log::warn!("escrowed {moniker}, saved {:?} bytes", value.recoverable_bytes);
         Self {
             outgoing_dir: value.outgoing_dir,
-            escrowed_dictionary: value.escrowed_dictionary,
             escrowed_dictionary_handle: value.escrowed_dictionary_handle,
             recoverable_bytes: value
                 .recoverable_bytes

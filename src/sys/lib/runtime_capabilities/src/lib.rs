@@ -17,7 +17,7 @@ mod router;
 #[cfg(target_os = "fuchsia")]
 pub mod fidl;
 
-pub use self::capability::{Capability, CapabilityBound, ConversionError, RemoteError};
+pub use self::capability::{Capability, CapabilityBound, ConversionError};
 pub use self::connector::{Connectable, Connector};
 pub use self::data::Data;
 pub use self::dictionary::{
@@ -28,6 +28,3 @@ pub use self::handle::Handle;
 pub use self::instance_token::{WeakInstanceToken, WeakInstanceTokenAny};
 pub use self::receiver::{DirReceiver, Receiver};
 pub use self::router::{Routable, Router, RouterErrorInfo};
-
-#[cfg(target_os = "fuchsia")]
-pub use self::fidl::store::serve_capability_store;

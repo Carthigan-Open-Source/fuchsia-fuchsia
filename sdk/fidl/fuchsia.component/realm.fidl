@@ -6,7 +6,6 @@ library fuchsia.component;
 using fuchsia.io;
 using fuchsia.process;
 using fuchsia.component.decl;
-using fuchsia.component.sandbox;
 using fuchsia.component.resolution;
 using zx;
 
@@ -131,13 +130,6 @@ closed protocol Realm {
         resolved_info fuchsia.component.resolution.Component;
     }) error Error;
 
-    @available(added=HEAD)
-    strict GetChildOutputDictionaryDeprecated(resource struct {
-        child fuchsia.component.decl.ChildRef;
-    }) -> (resource struct {
-        dictionary fuchsia.component.sandbox.DictionaryRef;
-    }) error Error;
-
     /// Returns a reference to a child's output dictionary, which may be
     /// interacted with by using the fuchsia.component.runtime.Capabilities API.
     @available(added=HEAD)
@@ -184,14 +176,6 @@ type CreateChildArgs = resource table {
     /// component's lifecycle.
     @available(added=14)
     3: controller server_end:Controller;
-
-    /// A dictionary that contains extra capabilities for the component instance.
-    /// This field should be considered deprecated in favor of
-    /// `additional_inputs`. If both are set, an `INVALID_ARGUMENTS` error will
-    /// be returned.
-    // TODO(https://fxbug.dev/474049293): delete this
-    @available(added=HEAD)
-    4: dictionary fuchsia.component.sandbox.DictionaryRef;
 
     /// A handle to a dictionary created using
     /// fuchsia.component.runtime.Capabilities that contains additional

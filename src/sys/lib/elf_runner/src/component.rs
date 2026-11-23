@@ -284,7 +284,6 @@ impl Controllable for ElfComponent {
                     Ok(LifecycleEvent::OnEscrow { payload }) => {
                         Some(ComponentControllerOnEscrowRequest {
                             outgoing_dir: payload.outgoing_dir,
-                            escrowed_dictionary: payload.escrowed_dictionary,
                             escrowed_dictionary_handle: payload.escrowed_dictionary_handle,
                             recoverable_bytes: payload.recoverable_bytes,
                             ..Default::default()

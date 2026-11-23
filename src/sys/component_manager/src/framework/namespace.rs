@@ -7,10 +7,7 @@ use crate::model::component::WeakComponentInstance;
 use crate::sandbox_util::take_handle_as_stream;
 use ::routing::component_instance::ComponentInstanceInterface;
 use cm_types::Path;
-use fidl::endpoints;
 use fidl_fuchsia_component as fcomponent;
-use fidl_fuchsia_component_sandbox as fsandbox;
-use fuchsia_async as fasync;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::BoxFuture;
 use futures::prelude::*;
@@ -44,23 +41,10 @@ async fn serve_inner(
     mut stream: fcomponent::NamespaceRequestStream,
     target: Arc<WeakInstanceToken>,
 ) -> Result<(), fidl::Error> {
-    let (store, store_stream) =
-        endpoints::create_proxy_and_stream::<fsandbox::CapabilityStoreMarker>();
-    let target_clone = target.clone();
-    let _store_task = fasync::Task::spawn(async move {
-        let receiver_scope = fasync::Scope::new();
-        let _ = runtime_capabilities::serve_capability_store(
-            store_stream,
-            &receiver_scope,
-            target_clone,
-        )
-        .await;
-    });
     while let Some(request) = stream.try_next().await? {
         let method_name = request.method_name();
         let result =
-            handle_request(&namespace_scope, &store, &remote_capabilities, request, target.clone())
-                .await;
+            handle_request(&namespace_scope, &remote_capabilities, request, target.clone()).await;
         match result {
             // If the error was PEER_CLOSED then we don't need to log it as a client can
             // disconnect while we are processing its request.
@@ -75,14 +59,13 @@ async fn serve_inner(
 
 async fn handle_request(
     namespace_scope: &ExecutionScope,
-    store: &fsandbox::CapabilityStoreProxy,
     remote_capabilities: &Arc<RemotedRuntimeCapabilities>,
     request: fcomponent::NamespaceRequest,
     target: Arc<WeakInstanceToken>,
 ) -> Result<(), fidl::Error> {
     match request {
         fcomponent::NamespaceRequest::Create { entries, responder } => {
-            let res = create(namespace_scope, store, remote_capabilities, entries, target).await;
+            let res = create(namespace_scope, remote_capabilities, entries, target).await;
             responder.send(res)?;
         }
         #[cfg(fuchsia_api_level_at_least = "HEAD")]
@@ -99,7 +82,6 @@ async fn handle_request(
 
 async fn create(
     namespace_scope: &ExecutionScope,
-    store: &fsandbox::CapabilityStoreProxy,
     remote_capabilities: &Arc<RemotedRuntimeCapabilities>,
     entries: Vec<fcomponent::NamespaceInputEntry>,
     target: Arc<WeakInstanceToken>,
@@ -108,32 +90,20 @@ async fn create(
         NamespaceBuilder::new(namespace_scope.clone(), ignore_not_found(), target);
     for entry in entries {
         const ERR: fcomponent::NamespaceError = fcomponent::NamespaceError::DictionaryRead;
-
-        // This API accepts legacy [Dictionary] channel. The channel may have been associated with
-        // a dictionary by either `fuchsia.component.runtime/Capabilities.DictionaryLegacyExport`
-        // or `fuchsia.component.sandbox/CapabilityStore.DictionaryLegacyExport`. Check for the
-        // former first, because that lookup borrows the channel while the latter consumes it.
         let path = entry.path;
-        let dict = match remote_capabilities.get_by_ref::<Dictionary>(&entry.dictionary) {
-            Ok(dict) => dict,
-            Err(_) => {
-                // Round-trip through the import/export CapabilityStore API to convert the
-                // channel to a local Dictionary object that we can enumerate.
-                let dict_id = 1;
-                store
-                    .dictionary_legacy_import(dict_id, entry.dictionary.into())
-                    .await
-                    .map_err(|_| ERR)?
-                    .map_err(|_| ERR)?;
-                let dict = store.export(dict_id).await.map_err(|_| ERR)?.map_err(|_| ERR)?;
-                let dict = runtime_capabilities::Capability::try_from(dict).map_err(|_| ERR)?;
-                let runtime_capabilities::Capability::Dictionary(dict) = dict else {
-                    return Err(ERR);
-                };
-                dict
-            }
+
+        // Runtime capabilities (as in, runtime_capabilities::*) can be associated with zircon
+        // handles, allowing code outside of component manager (as in, components) to hold
+        // references to them and invoke operations on them. Thus in order to look up the
+        // runtime_capabiilities::Dictionary associated with entry.dictionary, we need to convert
+        // entry.dictionary into a bare handle and then try to look up what capability that
+        // references.
+        let dictionary_channel = entry.dictionary.into_channel();
+        let Ok(dictionary) = remote_capabilities.get::<Dictionary>(dictionary_channel) else {
+            return Err(ERR);
         };
-        for (key, capability) in dict.enumerate() {
+
+        for (key, capability) in dictionary.enumerate() {
             let path = Path::new(format!("{}/{}", path, key))
                 .map_err(|_| fcomponent::NamespaceError::BadEntry)?;
             namespace_builder.add_object(capability, &path).map_err(error_to_fidl)?;
@@ -197,16 +167,13 @@ mod tests {
     use ::routing::bedrock::structured_dict::ComponentInput;
     use ::routing::component_instance::ComponentInstanceInterface;
     use assert_matches::assert_matches;
-    use fidl::endpoints::{ProtocolMarker, ServerEnd};
+    use fidl::endpoints::{self, ProtocolMarker, ServerEnd};
     use fidl_fidl_examples_routing_echo as fecho;
     use fuchsia_async as fasync;
     use fuchsia_component::client;
     use futures::TryStreamExt;
     use runtime_capabilities::{Capability, Connector, Dictionary};
     use std::sync::{Arc, Weak};
-
-    #[cfg(fuchsia_api_level_less_than = "HEAD")]
-    use fidl_fuchsia_component_sandbox as fsandbox;
 
     async fn handle_echo_request_stream(response: &str, mut stream: fecho::EchoRequestStream) {
         while let Ok(Some(request)) = stream.try_next().await {
@@ -246,18 +213,7 @@ mod tests {
         let root = new_root().await;
         let (namespace_proxy, _task) = namespace(&root).await;
 
-        let (store, stream) =
-            endpoints::create_proxy_and_stream::<fsandbox::CapabilityStoreMarker>();
-        let root_token = root.as_weak().into();
-        tasks.spawn(async move {
-            let receiver_scope = fasync::Scope::new();
-            runtime_capabilities::serve_capability_store(stream, &receiver_scope, root_token)
-                .await
-                .unwrap()
-        });
-
         let mut namespace_pairs = vec![];
-        let mut next_id = 1;
         for (path, response) in [("/svc", "first"), ("/zzz/svc", "second")] {
             // Initialize the host and sender/receiver pair.
             let (receiver, sender) = Connector::new();
@@ -265,33 +221,23 @@ mod tests {
             // Serve an Echo request handler on the Receiver.
             tasks.spawn(async move {
                 loop {
-                    let msg = receiver.receive().await.unwrap();
+                    let channel = receiver.receive().await.unwrap();
                     let stream: fecho::EchoRequestStream =
-                        ServerEnd::<fecho::EchoMarker>::from(msg.channel).into_stream();
+                        ServerEnd::<fecho::EchoMarker>::from(channel).into_stream();
                     handle_echo_request_stream(response, stream).await;
                 }
             });
 
             // Create a dictionary and add the Sender to it.
             let dict = Dictionary::new();
-            dict.insert(
+            let prev = dict.insert(
                 fecho::EchoMarker::DEBUG_NAME.parse().unwrap(),
                 Capability::Connector(sender),
-            )
-            .expect("dict entry already exists");
+            );
+            assert!(prev.is_none(), "dict entry already exists");
 
-            let dict_id = next_id;
-            next_id += 1;
-            store
-                .import(
-                    dict_id,
-                    Capability::from(dict).into_fsandbox_capability(root.as_weak().into()),
-                )
-                .await
-                .unwrap()
-                .unwrap();
             let (client_end, server_end) = fidl::Channel::create();
-            store.dictionary_legacy_export(dict_id, server_end).await.unwrap().unwrap();
+            root.context.remote_capabilities().store(server_end, dict).unwrap();
 
             namespace_pairs.push(fcomponent::NamespaceInputEntry {
                 path: path.into(),
@@ -434,50 +380,6 @@ mod tests {
         assert_matches!(response, Some(m) if m == "hello");
     }
 
-    /// Tests that `Create` accepts a dictionary channel that was registered with
-    /// `fuchsia.component.sandbox/CapabilityStore.DictionaryLegacyExport`.
-    #[fuchsia::test]
-    async fn namespace_create_with_capability_store_legacy_export() {
-        let tasks = fasync::Scope::new();
-        let root = new_root().await;
-        let (namespace_proxy, _task) = namespace(&root).await;
-
-        let (store, stream) =
-            endpoints::create_proxy_and_stream::<fsandbox::CapabilityStoreMarker>();
-        let root_token: Arc<WeakInstanceToken> = root.as_weak().into();
-        tasks.spawn(async move {
-            let receiver_scope = fasync::Scope::new();
-            runtime_capabilities::serve_capability_store(stream, &receiver_scope, root_token)
-                .await
-                .unwrap()
-        });
-
-        let dict = echo_dictionary(&tasks, "hello");
-        let dict_id = 1;
-        store
-            .import(dict_id, fsandbox::Capability::Dictionary(dict.to_fsandbox()))
-            .await
-            .unwrap()
-            .unwrap();
-        let (client_end, server_end) = fidl::Channel::create();
-        store.dictionary_legacy_export(dict_id, server_end).await.unwrap().unwrap();
-
-        let namespace_pairs = vec![fcomponent::NamespaceInputEntry {
-            path: "/svc".into(),
-            dictionary: client_end.into(),
-        }];
-        let mut namespace_entries = namespace_proxy.create(namespace_pairs).await.unwrap().unwrap();
-
-        // Confirm that we can access the Echo protocol through the namespace entry.
-        let entry = namespace_entries.remove(0);
-        assert!(namespace_entries.is_empty());
-        assert_matches!(entry.path, Some(p) if p == "/svc");
-        let dir = entry.directory.unwrap().into_proxy();
-        let echo = client::connect_to_protocol_at_dir_root::<fecho::EchoMarker>(&dir).unwrap();
-        let response = echo.echo_string(None).await.unwrap();
-        assert_matches!(response, Some(m) if m == "hello");
-    }
-
     #[fuchsia::test]
     async fn namespace_create_err_shadow() {
         let tasks = fasync::Scope::new();
@@ -511,32 +413,8 @@ mod tests {
 
             #[cfg(fuchsia_api_level_less_than = "HEAD")]
             {
-                let (store, stream) =
-                    endpoints::create_proxy_and_stream::<fsandbox::CapabilityStoreMarker>();
-                let root_token = root.as_weak().into();
-                tasks.spawn(async move {
-                    let receiver_scope = fasync::Scope::new();
-                    runtime_capabilities::serve_capability_store(
-                        stream,
-                        &receiver_scope,
-                        root_token,
-                    )
-                    .await
-                    .unwrap()
-                });
-
-                let dict_id = next_id;
-                next_id += 1;
-                store
-                    .import(
-                        dict_id,
-                        Capability::from(dict).into_fsandbox_capability(root.as_weak().into()),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
                 let (client_end, server_end) = fidl::Channel::create();
-                store.dictionary_legacy_export(dict_id, server_end).await.unwrap().unwrap();
+                root.context.remote_capabilities().store(server_end, dict).unwrap();
 
                 namespace_pairs.push(fcomponent::NamespaceInputEntry {
                     path: path.into(),
@@ -573,11 +451,10 @@ mod tests {
         // Create a dictionary and close the server end.
         #[cfg(fuchsia_api_level_less_than = "HEAD")]
         let res = {
-            let (dict_proxy, _stream) =
-                endpoints::create_proxy_and_stream::<fsandbox::DictionaryMarker>();
+            let (client_end, _server_end) = fidl::Channel::create();
             let namespace_pairs = vec![fcomponent::NamespaceInputEntry {
                 path: "/svc".into(),
-                dictionary: dict_proxy.into_channel().unwrap().into_zx_channel().into(),
+                dictionary: client_end.into(),
             }];
             namespace_proxy.create(namespace_pairs).await.unwrap()
         };

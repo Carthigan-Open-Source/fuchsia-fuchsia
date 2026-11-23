@@ -55,9 +55,8 @@ use config_encoder::ConfigFields;
 use derivative::Derivative;
 use directed_graph::DirectedGraph;
 use errors::{
-    AddChildError, AddDynamicChildError, CapabilityProviderError, ComponentProviderError,
-    CreateNamespaceError, DynamicCapabilityError, OpenError, OpenOutgoingDirError,
-    ResolveActionError, StopError,
+    AddChildError, AddDynamicChildError, CreateNamespaceError, DynamicCapabilityError,
+    OpenOutgoingDirError, ResolveActionError, StopError,
 };
 use fidl::endpoints::{DiscoverableProtocolMarker, ServerEnd, create_proxy};
 use fidl_fuchsia_component as fcomponent;
@@ -65,7 +64,6 @@ use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_internal as finternal;
 use fidl_fuchsia_component_runtime as fruntime;
 use fidl_fuchsia_component_runtime::RouteRequest;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use flyweights::FlyStr;
 use fuchsia_async as fasync;
@@ -81,18 +79,13 @@ use runtime_capabilities::{
     WeakInstanceToken,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::{fmt, mem};
 use vfs::ToObjectRequest;
 use vfs::directory::entry::{DirectoryEntry, OpenRequest, SubNode};
 use vfs::directory::immutable::simple as pfs;
 use vfs::execution_scope::ExecutionScope;
 use zx;
-
-static DICTIONARY_ROUTER_PATH: LazyLock<Path> = LazyLock::new(|| {
-    Path::new(format!("/svc/{}", fsandbox::DictionaryRouterMarker::PROTOCOL_NAME))
-        .expect("Dictionary router path is statically known to be valid")
-});
 
 /// The mutable state of a component instance.
 pub enum InstanceState {
@@ -1940,10 +1933,6 @@ impl Routable<Dictionary> for ProgramDictionaryRouter {
         request: RouteRequest,
         target: Arc<WeakInstanceToken>,
     ) -> Result<Option<Arc<Dictionary>>, RouterError> {
-        fn open_error(e: OpenOutgoingDirError) -> OpenError {
-            CapabilityProviderError::from(ComponentProviderError::from(e)).into()
-        }
-
         let component = self.component.upgrade().map_err(|_| {
             RoutingError::from(ComponentInstanceError::instance_not_found(
                 self.component.moniker.clone(),
@@ -1953,33 +1942,6 @@ impl Routable<Dictionary> for ProgramDictionaryRouter {
         const FLAGS: fio::Flags = fio::Flags::PROTOCOL_SERVICE;
         let path = vfs::Path::validate_and_split(self.source_path.to_string())
             .expect("path must be valid");
-        if self.source_path == *DICTIONARY_ROUTER_PATH {
-            let (inner_router, server_end) = create_proxy::<fsandbox::DictionaryRouterMarker>();
-            FLAGS.to_object_request(server_end.into_channel()).handle(|request| {
-                dir_entry.open_entry(OpenRequest::new(ExecutionScope::new(), FLAGS, path, request))
-            });
-
-            let (token_event_pair, server) = zx::EventPair::create();
-            target.clone().register(token_event_pair.koid().unwrap(), server);
-            let request = fsandbox::RouteRequest {
-                requesting: Some(fsandbox::InstanceToken { token: token_event_pair }),
-                ..Default::default()
-            };
-
-            let resp = inner_router
-                .route(request)
-                .await
-                .map_err(|e| open_error(OpenOutgoingDirError::Fidl(e)))?
-                .map_err(RouterError::from)?;
-            match resp {
-                fsandbox::DictionaryRouterRouteResponse::Dictionary(d) => {
-                    let dictionary = Dictionary::try_from_fsandbox(d)
-                        .map_err(|e| RouterError::NotFound(Arc::new(e)))?;
-                    return Ok(Some(dictionary));
-                }
-                fsandbox::DictionaryRouterRouteResponse::Unavailable(_) => return Ok(None),
-            }
-        }
 
         let (inner_router, server_end) = create_proxy::<fruntime::DictionaryRouterMarker>();
         FLAGS.to_object_request(server_end.into_channel()).handle(|request| {

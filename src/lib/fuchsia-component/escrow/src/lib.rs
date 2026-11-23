@@ -11,7 +11,6 @@ pub use everything::*;
 mod everything {
     use anyhow as _;
     use fidl as _;
-    use fidl_fuchsia_component_sandbox as _;
     use fidl_fuchsia_io as _;
     use fidl_fuchsia_process_lifecycle as _;
     use fuchsia_async as _;
@@ -25,7 +24,6 @@ mod everything {
 mod everything {
     use anyhow::{Error, format_err};
     use fidl::endpoints::ServerEnd;
-    use fidl_fuchsia_component_sandbox as fsandbox;
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_process_lifecycle as flifecycle;
     use fuchsia_async::Task;
@@ -48,7 +46,6 @@ mod everything {
 
     #[derive(Default)]
     struct Inner {
-        fsandbox_dictionary: Option<fsandbox::DictionaryRef>,
         lifecycle_control_handle: Option<flifecycle::LifecycleControlHandle>,
         lifecycle_handle: Option<ServerEnd<flifecycle::LifecycleMarker>>,
         watch_for_stop_task: Option<Task<()>>,
@@ -89,14 +86,6 @@ mod everything {
                     ..Default::default()
                 })),
             }
-        }
-
-        /// Adds a dictionary handle to the escrow operation, which will be returned to us when
-        /// if/when we are restarted.
-        ///
-        /// Deprecated, prefer `with_dictionary`.
-        pub fn with_fsandbox_dictionary(&self, fsandbox_dictionary: fsandbox::DictionaryRef) {
-            self.inner.lock().fsandbox_dictionary = Some(fsandbox_dictionary);
         }
 
         /// Adds a dictionary handle to the escrow operation, which will be returned to us when
@@ -163,7 +152,6 @@ mod everything {
             lifecycle_control_handle
                 .send_on_escrow(flifecycle::LifecycleOnEscrowRequest {
                     outgoing_dir: Some(outgoing_directory),
-                    escrowed_dictionary: inner_guard.fsandbox_dictionary.take(),
                     escrowed_dictionary_handle: inner_guard.dictionary.take().map(|d| d.handle),
                     recoverable_bytes: Some(calculate_recoverable_memory()?),
                     ..Default::default()

@@ -199,7 +199,6 @@ cc_test_executable("playback_integration_test_bin") {
   deps = [
     ":serialization",
     "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
-    "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_cpp",
     "//sdk/fidl/fuchsia.hardware.sensors:fuchsia.hardware.sensors_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",

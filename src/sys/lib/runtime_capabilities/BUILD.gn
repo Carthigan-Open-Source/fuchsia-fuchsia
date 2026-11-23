@@ -43,37 +43,23 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("runtime_capabilities") {
-  sources = []
-  sources += [
+  sources = [
     "src/capability.rs",
     "src/connector.rs",
     "src/data.rs",
     "src/dictionary.rs",
     "src/dir_connector.rs",
     "src/fidl/capability.rs",
-    "src/fidl/connector.rs",
-    "src/fidl/connector_router.rs",
-    "src/fidl/data.rs",
-    "src/fidl/data_router.rs",
     "src/fidl/dictionary.rs",
-    "src/fidl/dictionary_router.rs",
     "src/fidl/dir_connector.rs",
-    "src/fidl/dir_connector_router.rs",
-    "src/fidl/handle.rs",
-    "src/fidl/instance_token.rs",
     "src/fidl/mod.rs",
-    "src/fidl/receiver.rs",
     "src/fidl/router.rs",
-    "src/fidl/store.rs",
     "src/handle.rs",
     "src/instance_token.rs",
     "src/lib.rs",
     "src/receiver.rs",
     "src/router.rs",
   ]
-  if (is_fuchsia) {
-    sources += [ "src/fidl/registry.rs" ]
-  }
   edition = "2024"
   proc_macro_deps = [
     "//third_party/rust_crates:async-trait",
@@ -90,7 +76,6 @@ rustc_library("runtime_capabilities") {
   deps += [
     "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
-    "//sdk/rust/zx-status",
     "//src/lib/from-enum",
     "//src/lib/fuchsia-sync",
     "//src/sys/component_manager/lib/router_error",
@@ -105,51 +90,33 @@ rustc_library("runtime_capabilities") {
   ]
   if (is_fuchsia) {
     deps += [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-      "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/rust/zx",
       "//src/lib/fidl/rust/fidl",
-      "//src/lib/fuchsia-async",
       "//src/storage/lib/vfs/rust:vfs",
       "//third_party/rust_crates:log",
-      "//third_party/rust_crates:scopeguard",
     ]
   }
 }
 
 rustc_test("runtime_capabilities_test") {
-  sources = []
-  sources += [
+  sources = [
     "src/capability.rs",
     "src/connector.rs",
     "src/data.rs",
     "src/dictionary.rs",
     "src/dir_connector.rs",
     "src/fidl/capability.rs",
-    "src/fidl/connector.rs",
-    "src/fidl/connector_router.rs",
-    "src/fidl/data.rs",
-    "src/fidl/data_router.rs",
     "src/fidl/dictionary.rs",
-    "src/fidl/dictionary_router.rs",
     "src/fidl/dir_connector.rs",
-    "src/fidl/dir_connector_router.rs",
-    "src/fidl/handle.rs",
-    "src/fidl/instance_token.rs",
     "src/fidl/mod.rs",
-    "src/fidl/receiver.rs",
     "src/fidl/router.rs",
-    "src/fidl/store.rs",
     "src/handle.rs",
     "src/instance_token.rs",
     "src/lib.rs",
     "src/receiver.rs",
     "src/router.rs",
   ]
-  if (is_fuchsia) {
-    sources += [ "src/fidl/registry.rs" ]
-  }
   edition = "2024"
   proc_macro_deps = [
     "//third_party/rust_crates:async-trait",
@@ -159,7 +126,6 @@ rustc_test("runtime_capabilities_test") {
   deps += [
     "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
-    "//sdk/rust/zx-status",
     "//src/lib/from-enum",
     "//src/lib/fuchsia-sync",
     "//src/sys/component_manager/lib/router_error",
@@ -174,22 +140,18 @@ rustc_test("runtime_capabilities_test") {
   ]
   if (is_fuchsia) {
     deps += [
-      "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
-      "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust",
       "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
       "//sdk/rust/zx",
       "//src/lib/fidl/rust/fidl",
-      "//src/lib/fuchsia-async",
       "//src/storage/lib/vfs/rust:vfs",
       "//third_party/rust_crates:log",
-      "//third_party/rust_crates:scopeguard",
     ]
   }
   deps += [
     "//src/lib/fdio/rust:fdio",
     "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-fs",
-    "//src/lib/sandbox",
     "//src/lib/test_util",
     "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:test-case",

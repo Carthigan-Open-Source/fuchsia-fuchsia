@@ -7,9 +7,6 @@ pub mod serde;
 
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_component_runner as fcrunner;
-#[cfg(fuchsia_api_level_at_least = "HEAD")]
-use fidl_fuchsia_component_sandbox as fsandbox;
-use fidl_fuchsia_component_sandbox as _;
 use fidl_fuchsia_data as fdata;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
@@ -360,12 +357,6 @@ pub struct StartInfo {
     /// during its previous execution via
     /// `fuchsia.component.runner/ComponentController.OnEscrow`.
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
-    pub escrowed_dictionary: Option<fsandbox::DictionaryRef>,
-
-    /// A dictionary containing data and handles that the component has escrowed
-    /// during its previous execution via
-    /// `fuchsia.component.runner/ComponentController.OnEscrow`.
-    #[cfg(fuchsia_api_level_at_least = "HEAD")]
     pub escrowed_dictionary_handle: Option<zx::EventPair>,
 }
 
@@ -386,8 +377,6 @@ impl TryFrom<fcrunner::ComponentStartInfo> for StartInfo {
             #[cfg(fuchsia_api_level_at_least = "HEAD")]
             component_instance: start_info.component_instance,
             #[cfg(fuchsia_api_level_at_least = "HEAD")]
-            escrowed_dictionary: start_info.escrowed_dictionary,
-            #[cfg(fuchsia_api_level_at_least = "HEAD")]
             escrowed_dictionary_handle: start_info.escrowed_dictionary_handle,
         })
     }
@@ -407,8 +396,6 @@ impl From<StartInfo> for fcrunner::ComponentStartInfo {
 
             #[cfg(fuchsia_api_level_at_least = "HEAD")]
             component_instance: start_info.component_instance,
-            #[cfg(fuchsia_api_level_at_least = "HEAD")]
-            escrowed_dictionary: start_info.escrowed_dictionary,
             #[cfg(fuchsia_api_level_at_least = "HEAD")]
             escrowed_dictionary_handle: start_info.escrowed_dictionary_handle,
 

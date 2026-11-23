@@ -171,18 +171,20 @@ type Dictionary = table {
     /// Must be `parent`, `self`, or `child`.
     2: source Ref;
 
-    /// (Optional) Path in a dictionary provided by `ref` which contains the contents
-    /// that will be used to initialize the dictionary.
+    /// (Optional) Path in a dictionary provided by `ref` which contains the
+    /// contents that will be used to initialize the dictionary.
     ///
     /// This must be set iff `source` is set.
     3: source_dictionary dictionary_path;
 
     /// (Optional) Path in the component's outgoing directory to a
-    /// [fuchsia.component.sandbox/DictionaryRouter] that returns a
-    /// [fuchsia.component.sandbox/DirectoryRef] for this dictionary.
+    /// [fuchsia.component.runtime/DictionaryRouter] that returns an event pair
+    /// (initialized with fuchsia.component.runtime.Capabilities) for this
+    /// dictionary.
     ///
-    /// If this is set, it means the dictionary is provided by the program directly, not component
-    /// manager. `source` and `source_dictionary` must be `null` if this is set.
+    /// If this is set, it means the dictionary is provided by the program
+    /// directly, not component manager. `source` and `source_dictionary` must
+    /// be `null` if this is set.
     4: source_path string:MAX_PATH_LENGTH;
 };
 

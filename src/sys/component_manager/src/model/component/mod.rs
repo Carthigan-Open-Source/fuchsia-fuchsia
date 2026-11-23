@@ -47,7 +47,6 @@ use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_resolution as fresolution;
 use fidl_fuchsia_component_runtime::RouteRequest;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
 use fidl_fuchsia_process as fprocess;
@@ -235,19 +234,7 @@ impl IncomingCapabilities {
             .try_into()
             .map_err(|_| fcomponent::Error::InvalidArguments)?;
 
-        let dict_1 = if let Some(dict_ref) = args.dictionary {
-            let fidl_capability = fsandbox::Capability::Dictionary(dict_ref);
-            let cap = Capability::try_from(fidl_capability)
-                .map_err(|_| fcomponent::Error::InvalidArguments)?;
-            let Capability::Dictionary(dict) = cap else {
-                return Err(fcomponent::Error::InvalidArguments);
-            };
-            Some(dict)
-        } else {
-            None
-        };
-
-        let dict_2 = if let Some(dictionary_handle) = args.additional_inputs {
+        let dict = if let Some(dictionary_handle) = args.additional_inputs {
             Some(
                 remote_capabilities
                     .get::<Dictionary>(dictionary_handle)
@@ -257,15 +244,7 @@ impl IncomingCapabilities {
             None
         };
 
-        if dict_1.is_some() && dict_2.is_some() {
-            return Err(fcomponent::Error::InvalidArguments);
-        }
-
-        Ok(Self {
-            numbered_handles,
-            additional_namespace_entries: namespace.into(),
-            dict: dict_1.xor(dict_2),
-        })
+        Ok(Self { numbered_handles, additional_namespace_entries: namespace.into(), dict })
     }
 }
 
@@ -505,32 +484,12 @@ impl ComponentInstance {
             .expect("dict missing for declared collection")
             .shallow_copy();
 
-        if child_args.dictionary.is_some() && child_args.additional_inputs.is_some() {
-            return Err(AddDynamicChildError::DictionaryAndAdditionalInputsSet);
-        }
-
-        // Merge `ChildArgs.dictionary` or `ChildArgs.additional_inputs` entries into the child
-        // sandbox.
-        let additional_inputs = if let Some(dictionary_ref) = child_args.dictionary {
-            let fidl_capability = fsandbox::Capability::Dictionary(dictionary_ref);
-            let any: Capability =
-                fidl_capability.try_into().map_err(|_| AddDynamicChildError::InvalidDictionary)?;
-            match any {
-                Capability::Dictionary(d) => Some(d),
-                _ => return Err(AddDynamicChildError::InvalidDictionary),
-            }
-        } else if let Some(dictionary_handle) = child_args.additional_inputs {
-            Some(
-                self.context
-                    .remote_capabilities()
-                    .get(dictionary_handle)
-                    .map_err(|_| AddDynamicChildError::InvalidDictionary)?,
-            )
-        } else {
-            None
-        };
-
-        if let Some(dictionary) = additional_inputs {
+        if let Some(dictionary_handle) = child_args.additional_inputs {
+            let dictionary: Arc<Dictionary> = self
+                .context
+                .remote_capabilities()
+                .get(dictionary_handle)
+                .map_err(|_| AddDynamicChildError::InvalidDictionary)?;
             let child_dict_entries = child_input.capabilities();
             for (key, value) in dictionary.drain() {
                 let router: Capability = match value {

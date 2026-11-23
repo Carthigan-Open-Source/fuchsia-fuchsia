@@ -2,16 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::DirConnector;
 use crate::dir_connector::DirConnectable;
-use crate::fidl::registry;
-use crate::fidl::registry::try_from_handle_in_registry;
-use crate::{Capability, DirConnector, DirReceiver, RemoteError, WeakInstanceToken};
 use cm_types::{Name, RelativePath};
-use fidl::endpoints::{ClientEnd, ServerEnd};
-use fidl_fuchsia_component_sandbox as fsandbox;
+use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_io as fio;
-use fuchsia_async as fasync;
-use futures::channel::mpsc;
 use std::fmt;
 use std::sync::Arc;
 use vfs::directory::entry::{DirectoryEntry, EntryInfo, GetEntryInfo, OpenRequest};
@@ -20,17 +15,6 @@ use vfs::object_request::{ObjectRequest, ObjectRequestRef};
 use vfs::remote::RemoteLike;
 
 impl DirConnector {
-    pub(crate) fn new_with_fidl_receiver(
-        receiver_client: ClientEnd<fsandbox::DirReceiverMarker>,
-        scope: &fasync::Scope,
-    ) -> Arc<Self> {
-        let (sender, receiver) = mpsc::unbounded();
-        let receiver = DirReceiver::new(receiver);
-        // Exits when ServerEnd<DirReceiver> is closed
-        scope.spawn(receiver.handle_receiver(receiver_client.into_proxy()));
-        Self::new_sendable(sender)
-    }
-
     pub fn from_directory_entry(
         directory_entry: Arc<dyn DirectoryEntry>,
         flags: fio::Flags,
@@ -41,20 +25,6 @@ impl DirConnector {
             scope: ExecutionScope::new(),
             flags,
         })
-    }
-
-    pub(crate) fn try_from_fsandbox(
-        dir_connector: fsandbox::DirConnector,
-    ) -> Result<Arc<Self>, RemoteError> {
-        let any = try_from_handle_in_registry(dir_connector.token.as_handle_ref())?;
-        let Capability::DirConnector(dir_connector) = any else {
-            panic!("BUG: registry has a non-dir-connector capability under a dir-connector koid");
-        };
-        Ok(dir_connector)
-    }
-
-    pub(crate) fn to_fsandbox(self: Arc<Self>) -> fsandbox::DirConnector {
-        fsandbox::DirConnector { token: registry::insert_token(self.into()) }
     }
 }
 
@@ -136,13 +106,5 @@ impl DirectoryEntry for DirConnectorDirectoryEntry {
 impl GetEntryInfo for DirConnectorDirectoryEntry {
     fn entry_info(&self) -> EntryInfo {
         EntryInfo::new(fio::INO_UNKNOWN, fio::DirentType::Directory)
-    }
-}
-
-impl crate::fidl::IntoFsandboxCapability for Arc<DirConnector> {
-    fn into_fsandbox_capability(self, _token: Arc<WeakInstanceToken>) -> fsandbox::Capability {
-        fsandbox::Capability::DirConnector(fsandbox::DirConnector {
-            token: registry::insert_token(self.into()),
-        })
     }
 }

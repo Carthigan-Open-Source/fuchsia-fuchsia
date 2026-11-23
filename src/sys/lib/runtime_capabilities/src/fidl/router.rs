@@ -4,39 +4,12 @@
 
 use crate::{CapabilityBound, Router, WeakInstanceToken};
 use fidl_fuchsia_component_runtime_common::RouteRequest;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io_common as fio;
 use router_error::{Explain, RouterError};
 use std::sync::Arc;
 use vfs::directory::entry::{self, DirectoryEntry, DirectoryEntryAsync, EntryInfo, GetEntryInfo};
 use vfs::execution_scope::ExecutionScope;
 use zx;
-
-/// Binds a Route request from fidl to the Rust [Router::Route] API. Shared by
-/// [Router] server implementations.
-pub(crate) async fn route_from_fidl<T>(
-    router: &Router<T>,
-    payload: fsandbox::RouteRequest,
-    token: Arc<WeakInstanceToken>,
-) -> Result<Option<Arc<T>>, fsandbox::RouterError>
-where
-    T: CapabilityBound,
-{
-    let resp = match payload.requesting {
-        Some(token) => {
-            let capability =
-                crate::fidl::registry::get(token.token.as_handle_ref().koid().unwrap());
-            let component = match capability {
-                Some(crate::Capability::Instance(c)) => c,
-                Some(_) => return Err(fsandbox::RouterError::InvalidArgs),
-                None => return Err(fsandbox::RouterError::InvalidArgs),
-            };
-            router.route(RouteRequest::default(), component).await?
-        }
-        None => router.route(RouteRequest::default(), token).await?,
-    };
-    Ok(resp)
-}
 
 impl<T: CapabilityBound> Router<T> {
     pub(crate) fn into_directory_entry(

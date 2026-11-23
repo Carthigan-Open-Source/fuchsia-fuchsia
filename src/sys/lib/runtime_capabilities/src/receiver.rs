@@ -83,13 +83,8 @@ impl DirReceiver {
 mod tests {
     use crate::Connector;
     use assert_matches::assert_matches;
-    use fidl_fuchsia_component_sandbox as fsandbox;
     use fuchsia_async as fasync;
-    use futures::future::{self, Either};
-    use std::pin::pin;
     use zx::{self as zx, Peered};
-
-    use super::*;
 
     #[fuchsia::test]
     async fn send_and_receive() {
@@ -149,33 +144,5 @@ mod tests {
 
         // Receiving again will fail.
         assert!(receiver.receive().await.is_none());
-    }
-
-    #[fuchsia::test]
-    async fn receiver_fidl() {
-        let (receiver, sender) = Connector::new();
-
-        let (ch1, ch2) = zx::Channel::create();
-        sender.send(ch1).unwrap();
-
-        let (receiver_proxy, mut receiver_stream) =
-            fidl::endpoints::create_proxy_and_stream::<fsandbox::ReceiverMarker>();
-
-        let handler_fut = receiver.handle_receiver(receiver_proxy);
-        let receive_fut = receiver_stream.next();
-        let Either::Right((message, _)) =
-            future::select(pin!(handler_fut), pin!(receive_fut)).await
-        else {
-            panic!("Handler should not finish");
-        };
-        let message = message.unwrap().unwrap();
-        match message {
-            fsandbox::ReceiverRequest::Receive { channel, .. } => {
-                // Check connectivity.
-                channel.signal_peer(zx::Signals::empty(), zx::Signals::USER_1).unwrap();
-                ch2.wait_one(zx::Signals::USER_1, zx::MonotonicInstant::INFINITE).unwrap();
-            }
-            _ => panic!("Unexpected message"),
-        }
     }
 }

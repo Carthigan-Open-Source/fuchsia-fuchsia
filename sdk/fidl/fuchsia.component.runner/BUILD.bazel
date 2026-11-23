@@ -20,7 +20,6 @@ fidl_library(
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/fidl/fuchsia.component",
-        "//sdk/fidl/fuchsia.component.sandbox",
         "//sdk/fidl/fuchsia.data",
         "//sdk/fidl/fuchsia.diagnostics.types",
         "//sdk/fidl/fuchsia.io",

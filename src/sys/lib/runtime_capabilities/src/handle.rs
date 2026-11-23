@@ -53,34 +53,7 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fidl::IntoFsandboxCapability;
-    use crate::{Capability, WeakInstanceToken};
     use assert_matches::assert_matches;
-    use fidl_fuchsia_component_sandbox as fsandbox;
-
-    // Tests converting the Handle to FIDL and back.
-    #[fuchsia::test]
-    async fn handle_into_fidl() {
-        let event = zx::Event::create();
-        let expected_koid = event.koid().unwrap();
-
-        let handle = Handle::new(event.into_handle());
-
-        // Convert the OneShotHandle to FIDL and back.
-        let fidl_capability: fsandbox::Capability =
-            handle.into_fsandbox_capability(WeakInstanceToken::new_invalid());
-        assert_matches!(&fidl_capability, fsandbox::Capability::Handle(_));
-
-        let any: Capability = fidl_capability.try_into().unwrap();
-        let handle = assert_matches!(any, Capability::Handle(h) => h);
-
-        // Get the handle.
-        let handle: zx::NullableHandle = handle.take().unwrap();
-
-        // The handle should be for same Event that was in the original OneShotHandle.
-        let got_koid = handle.koid().unwrap();
-        assert_eq!(got_koid, expected_koid);
-    }
 
     /// Tests that a Handle can be cloned by duplicating the handle.
     #[fuchsia::test]

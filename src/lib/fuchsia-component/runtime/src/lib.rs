@@ -807,6 +807,8 @@ mod everything {
                 .expect("failed to clone onto handle, does it have sufficient rights?");
         }
 
+        /// Associates `server_end` (a legacy `fuchsia.component.sandbox.Dictionary` channel)
+        /// with the dictionary referenced by this capability.
         pub async fn legacy_export(&self, chan: zx::Channel) {
             self.capabilities_proxy
                 .dictionary_legacy_export(

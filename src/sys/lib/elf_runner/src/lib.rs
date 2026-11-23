@@ -270,14 +270,7 @@ impl ElfComponentLaunchInfo {
         handle_infos.extend(numbered_handles);
 
         // If the program escrowed a dictionary, give it back via `numbered_handles`.
-        if let Some(escrowed_dictionary) = start_info.escrowed_dictionary.take() {
-            handle_infos.push(fproc::HandleInfo {
-                handle: escrowed_dictionary.token.into_handle().into(),
-                id: HandleInfo::new(HandleType::EscrowedDictionary, 0).as_raw(),
-            });
-        } else if let Some(escrowed_dictionary_handle) =
-            start_info.escrowed_dictionary_handle.take()
-        {
+        if let Some(escrowed_dictionary_handle) = start_info.escrowed_dictionary_handle.take() {
             handle_infos.push(fproc::HandleInfo {
                 handle: escrowed_dictionary_handle.into(),
                 id: HandleInfo::new(HandleType::EscrowedDictionary, 0).as_raw(),

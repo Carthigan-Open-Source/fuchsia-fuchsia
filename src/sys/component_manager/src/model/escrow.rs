@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use fasync::Task;
 use fidl::endpoints::{ServerEnd, create_proxy};
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use futures::channel::{mpsc, oneshot};
@@ -36,7 +35,6 @@ const LIVENESS_CHECK_TIMEOUT_MS: usize = 3000;
 
 pub struct EscrowedState {
     pub outgoing_dir: ServerEnd<fio::DirectoryMarker>,
-    pub escrowed_dictionary: Option<fsandbox::DictionaryRef>,
     pub escrowed_dictionary_handle: Option<zx::EventPair>,
 
     /// The inspect property of the number of bytes of memory which are reclaimed when this
@@ -56,12 +54,7 @@ impl EscrowedState {
     #[cfg(all(test, not(feature = "src_model_tests")))]
     pub fn outgoing_dir_closed() -> Self {
         let (_, outgoing_dir) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
-        Self {
-            outgoing_dir,
-            escrowed_dictionary: None,
-            escrowed_dictionary_handle: None,
-            _recoverable_bytes: None,
-        }
+        Self { outgoing_dir, escrowed_dictionary_handle: None, _recoverable_bytes: None }
     }
 }
 
@@ -69,13 +62,6 @@ impl Debug for EscrowedState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EscrowedState")
             .field("outgoing", &self.outgoing_dir.as_handle_ref().basic_info().unwrap().koid)
-            .field(
-                "escrowed_dictionary",
-                &self
-                    .escrowed_dictionary
-                    .as_ref()
-                    .map(|v| v.token.as_handle_ref().basic_info().unwrap().koid),
-            )
             .field(
                 "escrowed_dictionary_handle",
                 &self.escrowed_dictionary_handle.as_ref().map(|v| v.basic_info().unwrap().koid),
@@ -120,7 +106,6 @@ impl Actor {
         let (client, server) = create_proxy::<fio::DirectoryMarker>();
         let escrow = EscrowedState {
             outgoing_dir: server,
-            escrowed_dictionary: None,
             escrowed_dictionary_handle: None,
             _recoverable_bytes: None,
         };
@@ -348,7 +333,6 @@ impl ActorImpl {
         };
         let escrow = EscrowedState {
             outgoing_dir,
-            escrowed_dictionary: request.escrowed_dictionary,
             escrowed_dictionary_handle: request.escrowed_dictionary_handle,
             _recoverable_bytes: request.recoverable_bytes,
         };
@@ -549,7 +533,6 @@ mod tests {
         // Component stopped with an unread message. It should be started back up.
         actor.did_stop(Some(EscrowRequest {
             outgoing_dir: Some(escrow.unwrap().outgoing_dir),
-            escrowed_dictionary: None,
             escrowed_dictionary_handle: None,
             recoverable_bytes: None,
         }));
@@ -572,7 +555,6 @@ mod tests {
         // Component stopped and then got an unread message. It should be started back up.
         actor.did_stop(Some(EscrowRequest {
             outgoing_dir: Some(escrow.unwrap().outgoing_dir),
-            escrowed_dictionary: None,
             escrowed_dictionary_handle: None,
             recoverable_bytes: None,
         }));

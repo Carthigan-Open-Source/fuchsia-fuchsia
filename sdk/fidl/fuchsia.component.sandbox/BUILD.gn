@@ -29,7 +29,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.component.sandbox") {
   sources = [
-    "availability.fidl",
     "overview.fidl",
     "sandbox.fidl",
   ]
@@ -39,9 +38,4 @@ fidl("fuchsia.component.sandbox") {
   enable_rust_next = true
   stable = true
   visibility = [ "*" ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.component.decl",
-    "//sdk/fidl/fuchsia.io",
-    "//zircon/vdso/zx",
-  ]
 }

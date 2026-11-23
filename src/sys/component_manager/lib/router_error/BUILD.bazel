@@ -18,7 +18,6 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
-        "//sdk/fidl/fuchsia.component.sandbox:fuchsia.component.sandbox_rust_common",
         "//sdk/rust/zx-status",
         "//src/sys/lib/moniker",
         "//third_party/rust_crates/vendor:thiserror",

@@ -15,7 +15,6 @@ use fidl::endpoints::DiscoverableProtocolMarker;
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_internal as finternal;
 use fidl_fuchsia_component_runtime as fruntime;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_sys2 as fsys;
 use futures::FutureExt;
@@ -29,7 +28,6 @@ use std::sync::Arc;
 
 pub mod binder;
 pub mod capabilities;
-pub mod capability_store;
 pub mod component_sandbox_retriever;
 pub mod config_override;
 pub mod controller;
@@ -93,11 +91,6 @@ impl Routable<Dictionary> for FrameworkRouter {
             &component,
             &framework_dictionary,
             capabilities::serve,
-        );
-        add_protocol::<fsandbox::CapabilityStoreMarker>(
-            &component,
-            &framework_dictionary,
-            capability_store::serve,
         );
         if component.context.runtime_config().enable_introspection {
             add_protocol::<fsys::ConfigOverrideMarker>(

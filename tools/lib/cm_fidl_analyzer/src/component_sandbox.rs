@@ -238,7 +238,6 @@ impl Routable<Dictionary> for FrameworkRouter {
         let framework_dict = Dictionary::new();
         for protocol_name in &[
             "fuchsia.component.Binder",
-            "fuchsia.component.sandbox.CapabilityStore",
             "fuchsia.component.Introspector",
             "fuchsia.component.Namespace",
             "fuchsia.component.Realm",

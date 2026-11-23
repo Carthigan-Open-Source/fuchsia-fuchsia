@@ -960,11 +960,13 @@ async fn create_child_with_dict() {
     assert!(prev.is_none(), "dictionary entry already exists");
 
     let test = RoutingTest::new("a", components).await;
+    let (h1, h2) = zx::EventPair::create();
+    test.model.root().context.remote_capabilities().store(h1, dict).unwrap();
     test.create_dynamic_child_with_args(
         &Moniker::root(),
         "coll",
         ChildBuilder::new().name("b"),
-        fcomponent::CreateChildArgs { dictionary: Some(dict.to_fsandbox()), ..Default::default() },
+        fcomponent::CreateChildArgs { additional_inputs: Some(h2), ..Default::default() },
     )
     .await;
 

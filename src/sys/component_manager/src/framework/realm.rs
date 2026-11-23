@@ -14,7 +14,6 @@ use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_resolution as fresolution;
-use fidl_fuchsia_component_sandbox as fsandbox;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
 use futures::future::BoxFuture;
@@ -85,10 +84,6 @@ async fn handle_request(
         }
         fcomponent::RealmRequest::GetResolvedInfo { responder } => {
             let res = get_resolved_info(component).await;
-            responder.send(res)?;
-        }
-        fcomponent::RealmRequest::GetChildOutputDictionaryDeprecated { responder, child } => {
-            let res = get_child_output_dictionary_deprecated(component, child).await;
             responder.send(res)?;
         }
         fcomponent::RealmRequest::GetChildOutputDictionary { responder, child } => {
@@ -292,23 +287,6 @@ async fn get_resolved_info(
         .await
         .map_err(|_| fcomponent::Error::InstanceCannotResolve)?;
     Ok((&resolved_state.resolved_component).into())
-}
-
-async fn get_child_output_dictionary_deprecated(
-    component: &WeakComponentInstance,
-    child: fdecl::ChildRef,
-) -> Result<fsandbox::DictionaryRef, fcomponent::Error> {
-    match get_child(component, &child).await? {
-        Some(child) => Ok(child
-            .get_component_output_dict()
-            .await
-            .map_err(|_| fcomponent::Error::InstanceCannotResolve)?
-            .to_fsandbox()),
-        None => {
-            debug!(child:?; "get_child_output_dictionary_deprecated() failed: instance not found");
-            Err(fcomponent::Error::InstanceNotFound)
-        }
-    }
 }
 
 async fn get_child_output_dictionary(
@@ -1397,46 +1375,6 @@ mod tests {
         assert_eq!(
             fidl_resolved_info.decl.and_then(read_buffer),
             internal_resolved_info.decl.and_then(read_buffer),
-        );
-    }
-
-    #[fuchsia::test]
-    async fn get_child_output_deprecated() {
-        let test = RealmCapabilityTest::new(
-            vec![
-                ("root", ComponentDeclBuilder::new().child_default("system").build()),
-                (
-                    "system",
-                    ComponentDeclBuilder::new()
-                        .protocol_default("fidl.examples.Echo")
-                        .expose(
-                            ExposeBuilder::protocol()
-                                .name("fidl.examples.Echo")
-                                .source(ExposeSource::Self_),
-                        )
-                        .build(),
-                ),
-            ],
-            Moniker::root(),
-        )
-        .await;
-
-        let child_output_dictionary_ref = test
-            .realm_proxy
-            .get_child_output_dictionary_deprecated(&fdecl::ChildRef {
-                name: "system".to_string(),
-                collection: None,
-            })
-            .await
-            .expect("fidl call failed")
-            .expect("get_child_output_deprecated() failed");
-
-        let child_output_dictionary =
-            runtime_capabilities::Dictionary::try_from_fsandbox(child_output_dictionary_ref)
-                .unwrap();
-        assert_eq!(
-            vec!["fidl.examples.Echo".to_string()],
-            child_output_dictionary.snapshot_keys_as_strings(),
         );
     }
 

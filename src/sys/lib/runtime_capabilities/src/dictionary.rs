@@ -10,9 +10,6 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
-#[cfg(target_os = "fuchsia")]
-use fuchsia_async as fasync;
-
 pub type Key = cm_types::Name;
 pub type BorrowedKey = cm_types::BorrowedName;
 
@@ -34,13 +31,6 @@ pub(crate) struct DictInner {
     // Currently this is only used on target, but it's compatible with host.
     #[allow(dead_code)]
     pub(crate) not_found: Option<Box<dyn Fn(&str) -> () + 'static + Send + Sync>>,
-
-    /// Tasks that serve the Dictionary protocol. This is an `Option` because dictionaries are not
-    /// necessarily used in async contexts but a Scope will fail construction if there is no
-    /// async executor.
-    #[cfg(target_os = "fuchsia")]
-    #[derivative(Debug = "ignore")]
-    task_group: Option<fasync::Scope>,
 
     /// Functions that will be invoked whenever the contents of this dictionary changes.
     #[derivative(Debug = "ignore")]
@@ -102,8 +92,6 @@ impl Default for Dictionary {
             inner: Mutex::new(DictInner {
                 entries: HybridMap::default(),
                 not_found: None,
-                #[cfg(target_os = "fuchsia")]
-                task_group: None,
                 update_notifiers: UpdateNotifiers::default(),
             }),
         }
@@ -123,8 +111,6 @@ impl Dictionary {
             inner: Mutex::new(DictInner {
                 entries: HybridMap::default(),
                 not_found: Some(Box::new(not_found)),
-                #[cfg(target_os = "fuchsia")]
-                task_group: None,
                 update_notifiers: UpdateNotifiers::default(),
             }),
         })
@@ -255,13 +241,6 @@ impl Dictionary {
         if let Some(not_found_handler) = &self.lock().not_found {
             not_found_handler(entry);
         }
-    }
-}
-
-impl DictInner {
-    #[cfg(target_os = "fuchsia")]
-    pub(crate) fn tasks(&mut self) -> &mut fasync::Scope {
-        self.task_group.get_or_insert_with(|| fasync::Scope::new())
     }
 }
 
