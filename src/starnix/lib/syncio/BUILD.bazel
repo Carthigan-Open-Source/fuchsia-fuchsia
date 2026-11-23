@@ -2,9 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":starnix_syncio-tests"],
+    visibility = ["//src/starnix/lib:__pkg__"],
+)
 
 rustc_library(
     name = "syncio",
@@ -42,4 +56,39 @@ rustc_library(
         "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+fx_packaged_binary(
+    name = "syncio_lib_test_packaged_bin",
+    testonly = True,
+    binary = ":syncio_test",
+    binary_name = "syncio_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix_syncio-tests-manifest",
+    testonly = True,
+    component_name = "syncio_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/syncio_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix_syncio-tests-component",
+    compiled_manifest = ":starnix_syncio-tests-manifest",
+    deps = [":syncio_lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "starnix_syncio-tests-package",
+    package_name = "starnix_syncio-tests",
+    test_components = [":starnix_syncio-tests-component"],
+)
+
+fx_test(
+    name = "starnix_syncio-tests",
+    package = ":starnix_syncio-tests-package",
 )

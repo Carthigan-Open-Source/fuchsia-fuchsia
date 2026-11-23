@@ -2,16 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("tests") {
   testonly = true
-  deps = [ ":starnix_syncio-tests" ]
-}
-
-fuchsia_unittest_package("starnix_syncio-tests") {
-  manifest = "meta/syncio_tests.cml"
-  deps = [ ":syncio_test" ]
+  deps = [ ":starnix_syncio-tests-package" ]
 }
 
 # zxio is C++, so every binary that links syncio also needs the C++ standard
@@ -85,4 +78,20 @@ rustc_library("syncio") {
     "//third_party/rust_crates:bstr",
     "//third_party/rust_crates:zerocopy",
   ]
+}
+
+fuchsia_component_manifest("starnix_syncio-tests-manifest") {
+  testonly = true
+  component_name = "syncio_tests"
+  manifest = "meta/syncio_tests.cml"
+}
+
+fuchsia_test_component("starnix_syncio-tests-component") {
+  cm_label = ":starnix_syncio-tests-manifest"
+  deps = [ ":syncio_test" ]
+}
+
+fuchsia_test_package("starnix_syncio-tests-package") {
+  package_name = "starnix_syncio-tests-gn"
+  test_components = [ ":starnix_syncio-tests-component" ]
 }
