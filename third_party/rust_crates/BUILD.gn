@@ -9197,18 +9197,18 @@ rustc_library("filetime-v0_2_29") {
   applicable_licenses = [ ":filetime-v0_2_29.license" ]
 }
 
-license("fixedbitset-v0_5_7.license") {
+license("fixedbitset-v0_5_9.license") {
   public_package_name = "fixedbitset"
   license_files = [
-    "//third_party/rust_crates/vendor/fixedbitset-0.5.7/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/fixedbitset-0.5.7/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/fixedbitset-0.5.9/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/fixedbitset-0.5.9/LICENSE-MIT",
   ]
 }
 
-rustc_library("fixedbitset-v0_5_7") {
+rustc_library("fixedbitset-v0_5_9") {
   crate_name = "fixedbitset"
-  source_root = "//third_party/rust_crates/vendor/fixedbitset-0.5.7/src/lib.rs"
-  output_name = "fixedbitset-6382fd70532f352b"
+  source_root = "//third_party/rust_crates/vendor/fixedbitset-0.5.9/src/lib.rs"
+  output_name = "fixedbitset-a39e9e516cde3575"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -9220,13 +9220,13 @@ rustc_library("fixedbitset-v0_5_7") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6382fd70532f352b",
-    "-Cextra-filename=-6382fd70532f352b",
+    "-Cmetadata=a39e9e516cde3575",
+    "-Cextra-filename=-a39e9e516cde3575",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":fixedbitset-v0_5_7.license" ]
+  applicable_licenses = [ ":fixedbitset-v0_5_9.license" ]
 }
 
 license("flagset-v0_4_7.license") {
@@ -15775,7 +15775,7 @@ rustc_library("petgraph-v0_8_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":fixedbitset-v0_5_7" ]
+  deps += [ ":fixedbitset-v0_5_9" ]
   deps += [ ":hashbrown-v0_15_5" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":serde-v1_0_229" ]
