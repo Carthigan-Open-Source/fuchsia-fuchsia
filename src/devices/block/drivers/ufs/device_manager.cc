@@ -1158,6 +1158,22 @@ void DeviceManager::LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, u
       local_max_gear, peer_max_gear, current_pwr_mode);
 }
 
+void DeviceManager::ForgetLinkCapabilities() {
+  cached_avail_tx_lanes_.reset();
+  cached_avail_rx_lanes_.reset();
+  cached_max_rx_hs_gear_.reset();
+  cached_host_granularity_.reset();
+  cached_device_granularity_.reset();
+  cached_initial_host_t_activate_.reset();
+  cached_initial_host_hibern8_time_.reset();
+  unipro_timing_configured_ = false;
+  uic_power_mode_logged_ = false;
+  std::scoped_lock lock(power_lock_);
+  current_power_mode_ = UfsPowerMode::kPowerDown;
+  current_power_condition_ = scsi::PowerCondition::kIdle;
+  current_link_state_ = LinkState::kOff;
+}
+
 zx::result<> DeviceManager::RestoreDeviceAndLinkConfig() {
   // exception_event_control_ caches the device's wExceptionEventControl attribute (which exception
   // events, e.g. urgent background operations, the device flags in response UPIUs) so that

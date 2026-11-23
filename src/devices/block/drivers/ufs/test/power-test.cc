@@ -2606,6 +2606,11 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
     return fuchsia_hardware_ufs_phy::Service::InstanceHandler({
         .phy = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                        fidl::kIgnoreBindingClosure),
+        .inline_crypto =
+            [this](fidl::ServerEnd<fuchsia_hardware_inlineencryption::Controller> server_end) {
+              std::scoped_lock lock(lock_);
+              inline_crypto_server_ends_.push_back(std::move(server_end));
+            },
     });
   }
 
@@ -2624,18 +2629,32 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
     next_error_ = status;
   }
 
+  void SetNextInitError(zx_status_t status) {
+    std::scoped_lock lock(lock_);
+    next_init_error_ = status;
+  }
+
   PhyPowerState current_state() const {
     std::scoped_lock lock(lock_);
     return current_state_;
   }
 
   void Init(InitRequestView request, InitCompleter::Sync& completer) override {
+    zx_status_t status = ZX_OK;
     {
       std::scoped_lock lock(lock_);
       ufshci_client_ = std::move(request->ufs_hci);
+      if (next_init_error_.has_value()) {
+        status = *next_init_error_;
+        next_init_error_.reset();
+      }
     }
-    log_->Record({.kind = PlatformEventKind::kPhyInit});
-    completer.ReplySuccess();
+    log_->Record({.kind = PlatformEventKind::kPhyInit, .status = status});
+    if (status == ZX_OK) {
+      completer.ReplySuccess();
+    } else {
+      completer.ReplyError(status);
+    }
   }
 
   void PrePowerModeChange(PrePowerModeChangeCompleter::Sync& completer) override {
@@ -2699,6 +2718,9 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
   bool supports_suspend_resume_ = true;
   bool reject_runtime_low_power_ = false;
   std::optional<zx_status_t> next_error_;
+  std::optional<zx_status_t> next_init_error_;
+  std::vector<fidl::ServerEnd<fuchsia_hardware_inlineencryption::Controller>>
+      inline_crypto_server_ends_;
   PhyPowerState current_state_ = PhyPowerState::kActive;
 };
 
@@ -2975,6 +2997,17 @@ class UfsPdevPowerTest : public ::testing::Test {
     driver_stopped_ = true;
   }
 
+  void StopDriverAndResetHooks() {
+    if (driver_started_ && !driver_stopped_) {
+      EXPECT_OK(driver_test_.StopDriver());
+      driver_stopped_ = true;
+    }
+    driver_test_.ShutdownAndDestroyDriver();
+    dut_ = nullptr;
+    mock_device_.GetRegisterMmioProcessor().Reset();
+    mock_device_.GetUicCmdProcessor().Reset();
+  }
+
   void SetPowerLevelSync(fuchsia_power_broker::PowerLevel level) {
     auto replied = std::make_shared<libsync::Completion>();
     driver_test_.RunInEnvironmentTypeContext([level, replied](UfsPdevEnvironment& env) {
@@ -3008,6 +3041,7 @@ class UfsPdevPowerTest : public ::testing::Test {
         [](UfsPdevEnvironment& env) { return env.event_log().TakeEvents(); });
   }
 
+  ufs_mock_device::UfsMockDevice& mock_device() { return mock_device_; }
   fdf_testing::ForegroundDriverTest<UfsPdevTestConfig>& driver_test() { return driver_test_; }
   TestUfsPdev* dut() const { return dut_; }
 
@@ -3543,6 +3577,39 @@ TEST_F(PowerTest, PowerDownResumeClearsUecpaAndUecdlAfterLinkStartup) {
   EXPECT_TRUE(cleared_before_is_ue.load());
   EXPECT_EQ(mock_device_.GetRegisters()->Read<uint32_t>(RegisterMap::kUECPA), 0u);
   EXPECT_EQ(mock_device_.GetRegisters()->Read<uint32_t>(RegisterMap::kUECDL), 0u);
+}
+
+TEST_F(UfsPdevPowerTest, RetrySucceedsAfterPreLinkStartupFailure) {
+  CapabilityReg::Get()
+      .ReadFrom(mock_device().GetRegisters())
+      .set_crypto_support(true)
+      .WriteTo(mock_device().GetRegisters());
+  std::atomic<uint32_t> link_startups{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+  mock_device().GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  driver_test().RunInEnvironmentTypeContext(
+      [](UfsPdevEnvironment& env) { env.phy().SetNextInitError(ZX_ERR_TIMED_OUT); });
+
+  ASSERT_NO_FATAL_FAILURE(StartPdevDriver(/*supply_power_framework=*/false));
+
+  const std::vector<PlatformEvent> events = TakeEvents();
+  std::vector<zx_status_t> phy_init_statuses;
+  for (const auto& ev : events) {
+    if (ev.kind == PlatformEventKind::kPhyInit) {
+      phy_init_statuses.push_back(ev.status);
+    }
+  }
+  ASSERT_EQ(phy_init_statuses.size(), 2u);
+  EXPECT_EQ(phy_init_statuses[0], ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(phy_init_statuses[1], ZX_OK);
+  EXPECT_EQ(link_startups.load(), 1u);
+  EXPECT_EQ(ReadUfsInspectUint(*dut(), "bring_up_retries"), 1u);
+  EXPECT_TRUE(HostControllerEnableReg::Get().ReadFrom(&dut()->GetMmio()).crypto_general_enable());
 }
 
 }  // namespace

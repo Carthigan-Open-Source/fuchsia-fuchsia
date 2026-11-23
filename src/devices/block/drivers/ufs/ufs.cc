@@ -12,6 +12,7 @@
 #include <lib/driver/logging/cpp/structured_logger.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/trace/event.h>
 #include <zircon/errors.h>
@@ -338,6 +339,13 @@ zx::result<> Ufs::Isr() {
     // interrupt reported no longer exists.
     return zx::ok();
   }
+  if (interrupts_masked_.load(std::memory_order_acquire)) {
+    // Interrupts are masked while RetryInitDeviceInterface() dumps error registers, resets HCE,
+    // and runs polled link startup with IE = 0. Any interrupt arriving now is stale or shared,
+    // so skip MMIO to avoid racing with DumpErrorRegisters(), reset, or
+    // ClearLinkStartupUicErrors().
+    return zx::ok();
+  }
 
   // Keep the link (and its clocks) up for the duration of the ISR; the idle timer re-arms when the
   // guard and the last allocated slot are released.
@@ -581,6 +589,22 @@ void Ufs::ScheduleTimeoutTask() {
   timeout_task_.PostForTime(io_worker_dispatcher_.async_dispatcher(), zx::time(deadline));
 }
 
+void Ufs::DrainIrqAndAdminWorkers() {
+  for (fdf::Dispatcher* worker : {&irq_worker_dispatcher_, &admin_worker_dispatcher_}) {
+    if (!worker->get()) {
+      continue;
+    }
+    libsync::Completion barrier;
+    zx_status_t status = async::PostTask(
+        worker->async_dispatcher(), [on_destroy = fit::defer([&barrier] { barrier.Signal(); })] {});
+    if (status == ZX_OK) {
+      barrier.Wait();
+    } else {
+      fdf::warn("Failed to post worker barrier: {}", zx_status_get_string(status));
+    }
+  }
+}
+
 void Ufs::SetHardwarePoweredOff(bool powered_off) {
   hardware_powered_off_.store(powered_off, std::memory_order_release);
   if (!powered_off) {
@@ -594,19 +618,7 @@ void Ufs::SetHardwarePoweredOff(bool powered_off) {
   // It stays off the registers because no I/O slot is allocated (SuspendPower() blocked slot
   // allocation and drained the request list before stopping the controller), so neither the
   // completion path nor ReserveSlot() reads the doorbell.
-  for (fdf::Dispatcher* worker : {&irq_worker_dispatcher_, &admin_worker_dispatcher_}) {
-    if (!worker->get()) {
-      continue;
-    }
-    libsync::Completion barrier;
-    zx_status_t status = async::PostTask(
-        worker->async_dispatcher(), [on_destroy = fit::defer([&barrier] { barrier.Signal(); })] {});
-    if (status == ZX_OK) {
-      barrier.Wait();
-    } else {
-      fdf::warn("Failed to post power-down worker barrier: {}", zx_status_get_string(status));
-    }
-  }
+  DrainIrqAndAdminWorkers();
 }
 
 zx_status_t Ufs::StopHostControllerForPowerDown(zx_status_t abort_status) {
@@ -879,6 +891,7 @@ zx_status_t Ufs::Init() {
 
   if (component_inspector_) {
     inspect_node_ = component_inspector_->root().CreateChild("ufs");
+    properties_.bring_up_retries = inspect_node_.CreateUint("bring_up_retries", 0);
     properties_.read_ops = inspect_node_.CreateUint("block.read.count", 0);
     properties_.write_ops = inspect_node_.CreateUint("block.write.count", 0);
     properties_.flush_ops = inspect_node_.CreateUint("block.flush.count", 0);
@@ -919,8 +932,12 @@ zx_status_t Ufs::Init() {
   }
 
   if (zx::result<> result = InitDeviceInterface(controller_node); result.is_error()) {
-    fdf::error("Failed to initialize device interface: {}", result);
-    return result.error_value();
+    if (zx::result<> retry_result =
+            RetryInitDeviceInterface(controller_node, result.status_value());
+        retry_result.is_error()) {
+      fdf::error("Failed to initialize device interface: {}", retry_result);
+      return retry_result.error_value();
+    }
   }
 
   if (zx::result<> result = device_manager_->ConfigureWriteProtect(wp_node); result.is_error()) {
@@ -1180,6 +1197,11 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
 
   // Clear any residual UIC error flags from link startup and configure operational interrupts.
   ClearLinkStartupUicErrors();
+  interrupts_masked_.store(false, std::memory_order_release);
+  // BARRIER: MmioBuffer::Write32 only barriers after the store, and AArch64 stlr does not stop
+  // a later Device-MMIO store from overtaking it; complete the unmask before writing IE so an
+  // interrupt newly enabled by IE never observes interrupts_masked_ == true in Isr().
+  WriteDataSynchronizationBarrier();
   InterruptEnableReg::Get()
       .FromValue(0)
       .set_crypto_engine_fatal_error_enable(true)
@@ -1241,10 +1263,7 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
 
   auto unipro_node = controller_node.CreateChild("unipro");
   auto attributes_node = controller_node.CreateChild("attributes");
-  if (qemu_quirk_) {
-    // Currently, QEMU UFS devices do not support unipro and power mode.
-    device_manager_->SetCurrentPowerMode(UfsPowerMode::kActive);
-  } else {
+  if (!qemu_quirk_) {
     if (zx::result<> result = device_manager_->InitUniproAttributes(unipro_node);
         result.is_error()) {
       fdf::error("Failed to initialize Unipro attributes {}", result);
@@ -1255,14 +1274,11 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
       fdf::error("Failed to initialize UIC power mode {}", result);
       return result.take_error();
     }
-
-    if (zx::result<> result = device_manager_->InitUfsPowerMode(controller_node, attributes_node);
-        result.is_error()) {
-      fdf::error("Failed to initialize UFS power mode {}", result);
-      return result.take_error();
-    }
   }
 
+  // Read bBootLunEn before publishing UfsPowerMode::kActive so IsResumed() stays false across
+  // every fallible bring-up step; otherwise an EVENT_ALERT task could pass !IsResumed() and wait
+  // on admin_slot_lock_ across a retry reset.
   zx::result<uint32_t> result = device_manager_->GetBootLunEnabled();
   if (result.is_error()) {
     fdf::error("Failed to check Boot LUN enabled {}", result);
@@ -1270,7 +1286,19 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
   }
   properties_.b_boot_lun_en = attributes_node.CreateUint("bBootLunEn", result.value());
 
-  // Configure Auto-Hibernate (AH8) if supported by the host controller.
+  if (qemu_quirk_) {
+    // Currently, QEMU UFS devices do not support unipro and power mode.
+    device_manager_->SetCurrentPowerMode(UfsPowerMode::kActive);
+  } else {
+    if (zx::result<> result = device_manager_->InitUfsPowerMode(controller_node, attributes_node);
+        result.is_error()) {
+      fdf::error("Failed to initialize UFS power mode {}", result);
+      return result.take_error();
+    }
+  }
+
+  // Configure Auto-Hibernate (AH8) if supported by the host controller. This step is infallible,
+  // so IsResumed() remains false across every fallible step of InitDeviceInterface().
   if (zx::result<> result = ConfigureAutoHibernate(); result.is_error()) {
     fdf::error("Failed to configure Auto-Hibernate: {}", result);
     return result.take_error();
@@ -1284,6 +1312,76 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
   }
 
   return zx::ok();
+}
+
+zx::result<> Ufs::RetryInitDeviceInterface(inspect::Node& controller_node,
+                                           zx_status_t first_error) {
+  fdf::warn("Initial UFS device bring-up failed ({}); resetting controller to retry once",
+            zx_status_get_string(first_error));
+
+  const fdf::MmioBuffer& mmio = GetMmio();
+  // Mark the link not resumed before taking admin_slot_lock_ (preserving power_lock_ ->
+  // admin_slot_lock_ order), mask interrupts and drain the IRQ/admin workers so Isr() cannot race
+  // on read-to-clear UEC* registers or touch MMIO across HCE 1->0, dump error registers, then stop
+  // the controller and release any timed-out admin slot once HCE=0 stops DMA.
+  auto stop_controller = [&](const char* failure_context) -> zx_status_t {
+    device_manager_->ForgetLinkCapabilities();
+    std::scoped_lock admin_lock(transfer_request_processor_->admin_slot_lock());
+    {
+      std::scoped_lock ah8_lock(ah8_lock_);
+      ah8_enabled_ = false;
+      saved_ahit_reg_ = 0;
+      interrupts_masked_.store(true, std::memory_order_release);
+      InterruptEnableReg::Get().FromValue(0).WriteTo(&mmio);
+      // Read back IE to flush the posted MMIO write before draining the IRQ worker.
+      std::ignore = InterruptEnableReg::Get().ReadFrom(&mmio);
+      // BARRIER: The read-back value is discarded, so this barrier makes the core wait for the load
+      // (and thus the preceding IE = 0 write) to complete before draining the workers.
+      ReadDataSynchronizationBarrier();
+    }
+    DrainIrqAndAdminWorkers();
+    DumpErrorRegisters();
+    // kReset/kInit are unused by ufs_pdev; the retry's kPreLinkStartup resets a live PHY.
+    const zx_status_t disable_status = DisableHostController();
+    if (disable_status != ZX_OK) {
+      fdf::error("Failed to disable host controller {}: {}", failure_context,
+                 zx_status_get_string(disable_status));
+      return disable_status;
+    }
+    transfer_request_processor_->AbortInflightIoRequests(/*controller_stopped=*/true,
+                                                         ZX_ERR_CANCELED);
+    return ZX_OK;
+  };
+
+  if (stop_controller("before bring-up retry") != ZX_OK) {
+    // Do not release any request slot while HCE remains set and DMA may still be active.
+    return zx::error(first_error);
+  }
+
+  if (zx_status_t status = EnableHostController(); status != ZX_OK) {
+    fdf::error("Failed to re-enable host controller for bring-up retry: {}",
+               zx_status_get_string(status));
+    // IE is already 0 from stop_controller(); only HCE needs to be cleared.
+    if (zx_status_t disable_status = DisableHostController(); disable_status != ZX_OK) {
+      fdf::error("Failed to disable host controller after re-enable failure: {}",
+                 zx_status_get_string(disable_status));
+    }
+    return zx::error(status);
+  }
+  if (crypto_supported_) {
+    HostControllerEnableReg::Get().ReadFrom(&mmio).set_crypto_general_enable(true).WriteTo(&mmio);
+  }
+
+  properties_.bring_up_retries.Add(1);
+  zx::result<> retry_result = InitDeviceInterface(controller_node);
+  if (retry_result.is_ok()) {
+    fdf::info("UFS device bring-up succeeded on retry");
+    return zx::ok();
+  }
+
+  fdf::error("UFS device bring-up retry failed: {}", retry_result);
+  std::ignore = stop_controller("after bring-up retry failure");
+  return retry_result.take_error();
 }
 
 zx::result<> Ufs::ConfigureAutoHibernate() {

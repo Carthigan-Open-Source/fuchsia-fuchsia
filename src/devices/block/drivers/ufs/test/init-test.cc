@@ -2,10 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/async/cpp/task.h>
+#include <lib/fit/defer.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/sync/cpp/completion.h>
 
 #include <atomic>
+#include <memory>
 
 #include <fbl/unaligned.h>
 
@@ -133,9 +136,9 @@ TEST_F(InitTest, Inspect) {
   const auto* ufs = hierarchy.value().GetByPath({"ufs"});
   ASSERT_NE(ufs, nullptr);
 
-  for (const char* prop_name :
-       {"block.read.count", "block.write.count", "block.flush.count", "block.trim.count",
-        "block.read.kib", "block.write.kib", "block.flush.kib", "block.trim.kib"}) {
+  for (const char* prop_name : {"bring_up_retries", "block.read.count", "block.write.count",
+                                "block.flush.count", "block.trim.count", "block.read.kib",
+                                "block.write.kib", "block.flush.kib", "block.trim.kib"}) {
     auto prop = ufs->node().get_property<inspect::UintPropertyValue>(prop_name);
     ASSERT_NE(prop, nullptr);
     EXPECT_EQ(prop->value(), 0U);
@@ -592,19 +595,39 @@ TEST_F(InitTest, UniproTimingQuirksGoogleHostAndSamsungDevice) {
 
 namespace {
 
-// Starts the driver with suspend disabled and returns the start result so tests can check that a
-// timing-quirk DME failure aborts initialization.
+// UFSHCI 3.0 section 5.6.3 / MIPI UniPro ConfigResultCode: INVALID_MIB_ATTRIBUTE_VALUE.
+constexpr uint8_t kInvalidMibAttributeValue = 2;
+
+// Starts the driver with suspend disabled and returns the start result so tests can verify
+// failed initialization paths.
 template <typename DriverTest>
 auto StartDriverExpectingResult(ufs_mock_device::UfsMockDevice& mock_device,
-                                DriverTest& driver_test) {
+                                DriverTest& driver_test, uint32_t command_timeout_sec = 0) {
   TestUfs::SetMockDevice(&mock_device);
   return driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
     ufs_config::Config fake_config;
     fake_config.enable_suspend() = false;
     fake_config.storage_power_management_enabled() = false;
+    fake_config.command_timeout_sec() = command_timeout_sec;
     args.config(fake_config.ToVmo());
   });
 }
+
+uint64_t ReadUfsInspectUint(Ufs& dut, const char* name) {
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut.inspect()));
+  EXPECT_TRUE(hierarchy.is_ok());
+  const auto* ufs = hierarchy.value().GetByPath({"ufs"});
+  EXPECT_NE(ufs, nullptr);
+  if (ufs == nullptr) {
+    return 0;
+  }
+  const auto* prop = ufs->node().get_property<inspect::UintPropertyValue>(name);
+  EXPECT_NE(prop, nullptr);
+  return prop != nullptr ? prop->value() : 0;
+}
+
+uint64_t ReadBringUpRetries(Ufs& dut) { return ReadUfsInspectUint(dut, "bring_up_retries"); }
 
 }  // namespace
 
@@ -762,9 +785,6 @@ TEST_F(InitTest, FailedInitControllerWithPendingInterruptDoesNotCrash) {
 }
 
 TEST_F(InitTest, RejectedPowerModeReadsDiagnosticMibsAndDumpsErrorRegisters) {
-  // UFSHCI 3.0 section 5.6.3 / MIPI UniPro ConfigResultCode: INVALID_MIB_ATTRIBUTE_VALUE.
-  constexpr uint8_t kInvalidMibAttributeValue = 2;
-
   auto& uic = mock_device_.GetUicCmdProcessor();
   std::atomic<uint32_t> uecn_reads{0};
   std::atomic<bool> dumped_before_diag_mibs{false};
@@ -798,21 +818,22 @@ TEST_F(InitTest, RejectedPowerModeReadsDiagnosticMibsAndDumpsErrorRegisters) {
   ASSERT_TRUE(result.is_error());
   EXPECT_EQ(result.status_value(), ZX_ERR_INTERNAL);
 
-  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedTxDataLanes), 1u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedRxDataLanes), 1u);
-  // Each attribute is queried once during power-mode setup and once in the rejection diagnostic.
-  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailTxDataLanes), 2u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailRxDataLanes), 2u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear), 2u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear, /*peer=*/true), 1u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 1u);
-  EXPECT_EQ(uecn_reads.load(), 1u);
+  // Initial bring-up and the single retry each hit the rejected PA_PWRMode path once.
+  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedTxDataLanes), 2u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedRxDataLanes), 2u);
+  // Each attribute is queried once during power-mode setup and once in the rejection diagnostic
+  // across both attempts.
+  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailTxDataLanes), 4u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailRxDataLanes), 4u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear), 4u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear, /*peer=*/true), 2u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 2u);
+  // Each attempt dumps error registers once on rejection and once on bring-up teardown.
+  EXPECT_EQ(uecn_reads.load(), 4u);
   EXPECT_TRUE(dumped_before_diag_mibs.load());
 }
 
 TEST_F(InitTest, RejectedPowerModeDumpsErrorRegistersWhenBestEffortReadFails) {
-  constexpr uint8_t kInvalidMibAttributeValue = 2;
-
   auto& uic = mock_device_.GetUicCmdProcessor();
   std::atomic<uint32_t> uecn_reads{0};
   auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
@@ -855,8 +876,8 @@ TEST_F(InitTest, RejectedPowerModeDumpsErrorRegistersWhenBestEffortReadFails) {
   ASSERT_TRUE(result.is_error());
   EXPECT_EQ(result.status_value(), ZX_ERR_INTERNAL);
 
-  EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 1u);
-  EXPECT_EQ(uecn_reads.load(), 1u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 2u);
+  EXPECT_EQ(uecn_reads.load(), 4u);
 }
 
 TEST_F(InitTest, ClearsUecpaAndUecdlAfterLinkStartup) {
@@ -938,21 +959,20 @@ TEST_F(InitTest, RejectedPowerModeSkipsDiagnosticMibsOnTimeout) {
   ASSERT_TRUE(result.is_error());
   EXPECT_EQ(result.status_value(), ZX_ERR_TIMED_OUT);
 
-  // None of the 7 diagnostic MIB reads should run after a UIC timeout.
+  // None of the 7 diagnostic MIB reads should run after a UIC timeout on either attempt.
   EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedTxDataLanes), 0u);
   EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedRxDataLanes), 0u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailTxDataLanes), 1u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailRxDataLanes), 1u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear), 1u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailTxDataLanes), 2u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_AvailRxDataLanes), 2u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear), 2u);
   EXPECT_EQ(uic.GetDmeGetCount(PA_MaxRxHSGear, /*peer=*/true), 0u);
   EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 0u);
-  EXPECT_EQ(uecn_reads.load(), 1u);
+  // Each attempt dumps error registers once on rejection and once on bring-up teardown.
+  EXPECT_EQ(uecn_reads.load(), 4u);
 }
 
 TEST_F(InitTest, RejectedPowerModeStopsDiagnosticReadsAfterFirstTimeout) {
-  constexpr uint8_t kInvalidMibAttributeValue = 2;
   TestUfs::SetUicCommandTimeoutUsec(1000);
-
   auto& uic = mock_device_.GetUicCmdProcessor();
   std::atomic<uint32_t> peer_gear_attempts{0};
   std::atomic<uint32_t> uecn_reads{0};
@@ -997,12 +1017,575 @@ TEST_F(InitTest, RejectedPowerModeStopsDiagnosticReadsAfterFirstTimeout) {
   ASSERT_TRUE(result.is_error());
   EXPECT_EQ(result.status_value(), ZX_ERR_INTERNAL);
 
-  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedTxDataLanes), 1u);
-  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedRxDataLanes), 1u);
-  EXPECT_EQ(peer_gear_attempts.load(), 1u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedTxDataLanes), 2u);
+  EXPECT_EQ(uic.GetDmeGetCount(PA_ConnectedRxDataLanes), 2u);
+  EXPECT_EQ(peer_gear_attempts.load(), 2u);
   // PA_PWRMode comes after peer PA_MaxRxHSGear and must be skipped once a read times out.
   EXPECT_EQ(uic.GetDmeGetCount(PA_PWRMode), 0u);
-  EXPECT_EQ(uecn_reads.load(), 1u);
+  EXPECT_EQ(uecn_reads.load(), 4u);
+}
+
+TEST_F(InitTest, RetrySucceedsAfterPaPwrModeResultCode2) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&pwr_mode_sets](UfsMockDevice& mock_device, uint32_t arg1,
+                                                          uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(
+              static_cast<UicCommandArgument2Reg::GenericErrorCode>(kInvalidMibAttributeValue))
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_TRUE(HostControllerEnableReg::Get().ReadFrom(&dut_->GetMmio()).host_controller_enable());
+}
+
+TEST_F(InitTest, RetrySucceedsAfterPowerModeErrorStatus) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&pwr_mode_sets](UfsMockDevice& mock_device, uint32_t arg1,
+                                                          uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      HostControllerStatusReg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_uic_power_mode_change_request_status(
+              HostControllerStatusReg::PowerModeStatus::kPowerFatalError)
+          .WriteTo(mock_device.GetRegisters());
+      InterruptStatusReg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_uic_power_mode_status(true)
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+}
+
+TEST_F(InitTest, RetrySucceedsAfterPowerModeTimeout) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&pwr_mode_sets](UfsMockDevice& mock_device, uint32_t arg1,
+                                                          uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      // Accept DME_SET without raising IS.UPMS so the switch wait times out.
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+}
+
+TEST_F(InitTest, PersistentPowerModeFailureStopsAfterTwoAttempts) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeSet, [](UfsMockDevice& mock_device, uint32_t arg1,
+                                            uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode) {
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(
+              static_cast<UicCommandArgument2Reg::GenericErrorCode>(kInvalidMibAttributeValue))
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  zx::result<> result = StartDriverExpectingResult(mock_device_, driver_test());
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.status_value(), ZX_ERR_INTERNAL);
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_FALSE(HostControllerEnableReg::Get()
+                   .ReadFrom(mock_device_.GetRegisters())
+                   .host_controller_enable());
+  EXPECT_EQ(InterruptEnableReg::Get().ReadFrom(mock_device_.GetRegisters()).reg_value(), 0u);
+  ASSERT_NE(driver_test().driver(), nullptr);
+  EXPECT_FALSE(driver_test().driver()->GetTransferRequestProcessor().HasAllocatedSlots());
+}
+
+TEST_F(InitTest, RetryRequeriesCachedLinkCapabilities) {
+  HostControllerProdManufIdReg::Get()
+      .FromValue(0)
+      .set_manufacturer_id(kGoogleManufacturerId)
+      .WriteTo(mock_device_.GetRegisters());
+  mock_device_.GetDeviceDesc().wManufacturerID = htobe16(kSamsungManufacturerId);
+
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeGet, [&link_startups](UfsMockDevice& mock_device, uint32_t arg1,
+                                                          uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    const bool first_attempt = link_startups.load() <= 1;
+    if (attr == PA_MaxRxHSGear) {
+      UicCommandArgument3Reg::Get()
+          .FromValue(first_attempt ? 5u : 4u)
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    if (attr == PA_TActivate) {
+      UicCommandArgument3Reg::Get()
+          .FromValue(first_attempt ? 1u : 3u)
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    if (attr == PA_Hibern8Time) {
+      UicCommandArgument3Reg::Get()
+          .FromValue(first_attempt ? 1u : 4u)
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeGetHandler(mock_device, arg1, arg2, arg3);
+  });
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&pwr_mode_sets](UfsMockDevice& mock_device, uint32_t arg1,
+                                                          uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(
+              static_cast<UicCommandArgument2Reg::GenericErrorCode>(kInvalidMibAttributeValue))
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(link_startups.load(), 2u);
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_EQ(uic.GetDmeSets(PA_TxGear), (std::vector<uint32_t>{5u, 4u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_TActivate), (std::vector<uint32_t>{2u, 4u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_Hibern8Time), (std::vector<uint32_t>{2u, 5u}));
+}
+
+TEST_F(InitTest, RetryAbortsWithoutFreeingSlotWhenHceFailsToClear) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<uint32_t> link_startups{0};
+  std::atomic<uint32_t> hce_disable_attempts{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeLinkStartUp,
+      [&link_startups](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        link_startups.fetch_add(1);
+        UicCmdProcessor::DefaultDmeLinkStartUpHandler(mock_device, arg1, arg2, arg3);
+      });
+  mock_device_.GetTransferRequestProcessor().SetHook(
+      UpiuTransactionCodes::kNopOut,
+      [](UfsMockDevice&, CommandDescriptorData) { return ZX_ERR_TIMED_OUT; });
+  mock_device_.GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kHCE,
+      [&link_startups, &hce_disable_attempts](UfsMockDevice& mock_device, uint32_t value) {
+        const bool was_enabled = HostControllerEnableReg::Get()
+                                     .ReadFrom(mock_device.GetRegisters())
+                                     .host_controller_enable();
+        const bool wants_enable =
+            HostControllerEnableReg::Get().FromValue(value).host_controller_enable();
+        if (link_startups.load() > 0 && was_enabled && !wants_enable) {
+          // Refuse HCE 1->0 after link startup so DisableHostController() times out with DMA
+          // potentially active.
+          hce_disable_attempts.fetch_add(1);
+          return;
+        }
+        RegisterMmioProcessor::DefaultHCEHandler(mock_device, value);
+      });
+
+  zx::result<> result =
+      StartDriverExpectingResult(mock_device_, driver_test(), /*command_timeout_sec=*/1);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.status_value(), ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(hce_disable_attempts.load(), 1u);
+  EXPECT_EQ(link_startups.load(), 1u);
+  EXPECT_TRUE(HostControllerEnableReg::Get()
+                  .ReadFrom(mock_device_.GetRegisters())
+                  .host_controller_enable());
+  EXPECT_EQ(InterruptEnableReg::Get().ReadFrom(mock_device_.GetRegisters()).reg_value(), 0u);
+  EXPECT_NE(UtrListDoorBellReg::Get().ReadFrom(mock_device_.GetRegisters()).door_bell() &
+                (1u << kAdminCommandSlotNumber),
+            0u);
+  ASSERT_NE(driver_test().driver(), nullptr);
+  EXPECT_TRUE(driver_test().driver()->GetTransferRequestProcessor().HasAllocatedSlots());
+}
+
+TEST_F(InitTest, RetryMasksInterruptsAndDrainsIrqBeforeReset) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  std::atomic<bool> armed{false};
+  std::atomic<bool> isr_entered{false};
+  std::atomic<bool> isr_done{false};
+  std::atomic<uint32_t> dump_count{0};
+  std::atomic<uint32_t> ie_at_dump{0xffffffffu};
+  std::atomic<bool> isr_done_at_dump{false};
+  std::atomic<uint32_t> remote_ver_reads{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kUECPA, [&](UfsMockDevice& mock_device) {
+        if (armed.exchange(false)) {
+          isr_entered.store(true, std::memory_order_release);
+          zx::nanosleep(zx::deadline_after(zx::msec(50)));
+          isr_done.store(true, std::memory_order_release);
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kUECPA);
+      });
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kAHIT, [&](UfsMockDevice& mock_device) {
+        // Isr() does not read AHIT for a plain IS.UE without PA_INIT, so this read comes from
+        // DumpErrorRegisters() during bring-up retry teardown.
+        if (dump_count.fetch_add(1) == 0) {
+          ie_at_dump.store(
+              InterruptEnableReg::Get().ReadFrom(mock_device.GetRegisters()).reg_value());
+          isr_done_at_dump.store(isr_done.load(std::memory_order_acquire));
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kAHIT);
+      });
+  uic.SetHook(UicCommandOpcode::kDmeGet, [&](UfsMockDevice& mock_device, uint32_t arg1,
+                                             uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_RemoteVerInfo && remote_ver_reads.fetch_add(1) == 0) {
+      armed.store(true, std::memory_order_release);
+      InterruptStatusReg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_uic_error(true)
+          .WriteTo(mock_device.GetRegisters());
+      mock_device.TriggerInterrupt();
+      const zx::time deadline = zx::deadline_after(zx::sec(5));
+      while (!isr_entered.load(std::memory_order_acquire) &&
+             zx::clock::get_monotonic() < deadline) {
+        zx::nanosleep(zx::deadline_after(zx::msec(1)));
+      }
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(UicCommandArgument2Reg::GenericErrorCode::kFailure)
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeGetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_EQ(ReadUfsInspectUint(*dut_, "uic_error_count"), 1u);
+  EXPECT_TRUE(isr_entered.load());
+  EXPECT_EQ(dump_count.load(), 1u);
+  EXPECT_EQ(ie_at_dump.load(), 0u);
+  EXPECT_TRUE(isr_done_at_dump.load());
+}
+
+TEST_F(InitTest, RetryIgnoresLateInterruptDuringReset) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  zx::interrupt irq = mock_device_.GetIrq();
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  std::atomic<bool> ie_masked{false};
+  std::atomic<bool> hce_disable_started{false};
+  std::atomic<bool> ie_readback_after_mask{false};
+  std::atomic<bool> in_hce_disable{false};
+  std::atomic<bool> late_irq_triggered{false};
+  std::atomic<zx_status_t> late_irq_ack_status{ZX_ERR_TIMED_OUT};
+  std::atomic<bool> late_isr_read_is{false};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&](UfsMockDevice& mock_device, uint32_t arg1,
+                                             uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(
+              static_cast<UicCommandArgument2Reg::GenericErrorCode>(kInvalidMibAttributeValue))
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+  mock_device_.GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kIE, [&](UfsMockDevice& mock_device, uint32_t value) {
+        mock_device.GetRegisters()->Write<uint32_t>(value, RegisterMap::kIE);
+        if (pwr_mode_sets.load() >= 1 && value == 0) {
+          ie_masked.store(true, std::memory_order_release);
+        }
+      });
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kIE, [&](UfsMockDevice& mock_device) {
+        if (ie_masked.load(std::memory_order_acquire) &&
+            !hce_disable_started.load(std::memory_order_acquire)) {
+          ie_readback_after_mask.store(true, std::memory_order_release);
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kIE);
+      });
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kIS, [&](UfsMockDevice& mock_device) {
+        if (in_hce_disable.load(std::memory_order_acquire)) {
+          late_isr_read_is.store(true, std::memory_order_release);
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kIS);
+      });
+  mock_device_.GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kHCE, [&](UfsMockDevice& mock_device, uint32_t value) {
+        const bool was_enabled = HostControllerEnableReg::Get()
+                                     .ReadFrom(mock_device.GetRegisters())
+                                     .host_controller_enable();
+        const bool wants_enable =
+            HostControllerEnableReg::Get().FromValue(value).host_controller_enable();
+        if (was_enabled && !wants_enable && pwr_mode_sets.load() >= 1 &&
+            !late_irq_triggered.exchange(true)) {
+          hce_disable_started.store(true, std::memory_order_release);
+          in_hce_disable.store(true, std::memory_order_release);
+          InterruptStatusReg::Get()
+              .ReadFrom(mock_device.GetRegisters())
+              .set_uic_error(true)
+              .WriteTo(mock_device.GetRegisters());
+          mock_device.TriggerInterrupt();
+          late_irq_ack_status.store(irq.wait_one(ZX_VIRTUAL_INTERRUPT_UNTRIGGERED,
+                                                 zx::deadline_after(zx::sec(5)), nullptr),
+                                    std::memory_order_release);
+          in_hce_disable.store(false, std::memory_order_release);
+          // Model HCE=0 clearing IS once the reset completes.
+          mock_device.GetRegisters()->Write<uint32_t>(0, RegisterMap::kIS);
+        }
+        RegisterMmioProcessor::DefaultHCEHandler(mock_device, value);
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_TRUE(ie_readback_after_mask.load());
+  EXPECT_TRUE(late_irq_triggered.load());
+  EXPECT_OK(late_irq_ack_status.load());
+  EXPECT_FALSE(late_isr_read_is.load());
+  EXPECT_EQ(ReadUfsInspectUint(*dut_, "uic_error_count"), 0u);
+}
+
+TEST_F(InitTest, RetryKeepsInterruptsMaskedAcrossLinkStartup) {
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  zx::interrupt irq = mock_device_.GetIrq();
+  std::atomic<uint32_t> pwr_mode_sets{0};
+  std::atomic<uint32_t> post_link_startup_count{0};
+  std::atomic<bool> in_retry_post_link_startup{false};
+  std::atomic<bool> isr_read_mmio_during_retry_link_startup{false};
+  std::atomic<zx_status_t> late_irq_ack_status{ZX_ERR_TIMED_OUT};
+  auto reset_hooks = fit::defer([this] {
+    TestUfs::SetStartupHostControllerCallback(nullptr);
+    if (dut_ != nullptr) {
+      dut_->SetHostControllerCallback(Ufs::NotifyEventCallback);
+    }
+    StopDriverAndResetHooks();
+  });
+
+  uic.SetHook(UicCommandOpcode::kDmeSet, [&](UfsMockDevice& mock_device, uint32_t arg1,
+                                             uint32_t arg2, uint32_t arg3) {
+    const uint16_t attr =
+        static_cast<uint16_t>(UicCommandArgument1Reg::Get().FromValue(arg1).mib_attribute());
+    if (attr == PA_PWRMode && pwr_mode_sets.fetch_add(1) == 0) {
+      UicCommandArgument2Reg::Get()
+          .ReadFrom(mock_device.GetRegisters())
+          .set_result_code(
+              static_cast<UicCommandArgument2Reg::GenericErrorCode>(kInvalidMibAttributeValue))
+          .WriteTo(mock_device.GetRegisters());
+      return;
+    }
+    UicCmdProcessor::DefaultDmeSetHandler(mock_device, arg1, arg2, arg3);
+  });
+
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kIS, [&](UfsMockDevice& mock_device) {
+        if (in_retry_post_link_startup.load(std::memory_order_acquire)) {
+          isr_read_mmio_during_retry_link_startup.store(true, std::memory_order_release);
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kIS);
+      });
+  mock_device_.GetRegisterMmioProcessor().SetReadHook(
+      RegisterMap::kUECPA, [&](UfsMockDevice& mock_device) {
+        if (in_retry_post_link_startup.load(std::memory_order_acquire)) {
+          isr_read_mmio_during_retry_link_startup.store(true, std::memory_order_release);
+        }
+        return mock_device.GetRegisters()->Read<uint32_t>(RegisterMap::kUECPA);
+      });
+
+  TestUfs::SetStartupHostControllerCallback([&](NotifyEvent event, uint64_t data) -> zx::result<> {
+    if (event == NotifyEvent::kPostLinkStartup && post_link_startup_count.fetch_add(1) == 1) {
+      // Latch transient link-startup IS.UE / UECPA and IS.UCCS while IE == 0 on the retry
+      // attempt; Isr() must stay masked until InitDeviceInterface() writes IE.
+      InterruptStatusReg::Get()
+          .ReadFrom(mock_device_.GetRegisters())
+          .set_uic_error(true)
+          .set_uic_command_completion_status(true)
+          .WriteTo(mock_device_.GetRegisters());
+      HostUicErrorCodePhyAdapterLayerReg::Get()
+          .FromValue(0)
+          .set_uic_phy_adapter_layer_error(true)
+          .set_uic_phy_adapter_layer_error_code(0x10)
+          .WriteTo(mock_device_.GetRegisters());
+      in_retry_post_link_startup.store(true, std::memory_order_release);
+      mock_device_.TriggerInterrupt();
+      late_irq_ack_status.store(
+          irq.wait_one(ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx::deadline_after(zx::sec(5)), nullptr),
+          std::memory_order_release);
+      in_retry_post_link_startup.store(false, std::memory_order_release);
+      // Clear polled IS.UCCS (ClearLinkStartupUicErrors() only clears IS.UE / UECPA / UECDL).
+      InterruptStatusReg::Get()
+          .ReadFrom(mock_device_.GetRegisters())
+          .set_uic_command_completion_status(false)
+          .WriteTo(mock_device_.GetRegisters());
+    }
+    return Ufs::NotifyEventCallback(event, data);
+  });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_EQ(post_link_startup_count.load(), 2u);
+  EXPECT_OK(late_irq_ack_status.load());
+  EXPECT_FALSE(isr_read_mmio_during_retry_link_startup.load());
+  EXPECT_EQ(ReadUfsInspectUint(*dut_, "uic_error_count"), 0u);
+}
+
+TEST_F(InitTest, RetryAfterBootLunFailureWithEventAlertDoesNotRaceExceptionHandler) {
+  std::atomic<uint32_t> boot_lun_reads{0};
+  std::atomic<uint32_t> power_mode_reads{0};
+  std::atomic<uint32_t> power_mode_reads_before_first_boot_lun{0};
+  std::atomic<uint32_t> ee_status_reads{0};
+  std::atomic<async_dispatcher_t*> ee_dispatcher{nullptr};
+  std::atomic<bool> ee_barrier_ran{false};
+  std::atomic<zx_status_t> ee_barrier_status{ZX_ERR_TIMED_OUT};
+  auto reset_hooks = fit::defer([this] {
+    TestUfs::SetStartupHostControllerCallback(nullptr);
+    if (dut_ != nullptr) {
+      dut_->SetHostControllerCallback(Ufs::NotifyEventCallback);
+    }
+    StopDriverAndResetHooks();
+    mock_device_.GetQueryRequestProcessor().Reset();
+  });
+
+  // Capture exception_event_dispatcher() on the foreground driver dispatcher before
+  // GetBootLunEnabled() runs so the kUTRLCNR hook (on the worker thread) can barrier behind
+  // HandleExceptionEvents() without calling driver_test().driver() off-dispatcher.
+  TestUfs::SetStartupHostControllerCallback([&](NotifyEvent event, uint64_t data) -> zx::result<> {
+    if (event == NotifyEvent::kPostLinkStartup &&
+        ee_dispatcher.load(std::memory_order_acquire) == nullptr) {
+      ee_dispatcher.store(driver_test().driver()->exception_event_dispatcher().async_dispatcher(),
+                          std::memory_order_release);
+    }
+    return Ufs::NotifyEventCallback(event, data);
+  });
+
+  mock_device_.GetQueryRequestProcessor().SetHook(
+      QueryOpcode::kReadAttribute,
+      [&](UfsMockDevice& mock_device, QueryRequestUpiuData& req_upiu,
+          QueryResponseUpiuData& rsp_upiu) -> zx_status_t {
+        if (req_upiu.idn == static_cast<uint8_t>(Attributes::bCurrentPowerMode)) {
+          power_mode_reads.fetch_add(1, std::memory_order_acq_rel);
+        } else if (req_upiu.idn == static_cast<uint8_t>(Attributes::wExceptionEventStatus)) {
+          ee_status_reads.fetch_add(1, std::memory_order_acq_rel);
+        } else if (req_upiu.idn == static_cast<uint8_t>(Attributes::bBootLunEn) &&
+                   boot_lun_reads.fetch_add(1, std::memory_order_acq_rel) == 0) {
+          power_mode_reads_before_first_boot_lun.store(
+              power_mode_reads.load(std::memory_order_acquire), std::memory_order_release);
+          // Return OCS=kSuccess with EVENT_ALERT and a Query failure response so UpiuCompletion()
+          // posts HandleExceptionEvents() while GetBootLunEnabled() fails and triggers a retry.
+          rsp_upiu.header.set_event_alert(true);
+          rsp_upiu.header.response = static_cast<uint8_t>(QueryResponseCode::kGeneralFailure);
+          return ZX_OK;
+        }
+        return QueryRequestProcessor::DefaultReadAttributeHandler(mock_device, req_upiu, rsp_upiu);
+      });
+
+  mock_device_.GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kUTRLCNR, [&](UfsMockDevice& mock_device, uint32_t value) {
+        RegisterMmioProcessor::DefaultUTRLCNRHandler(mock_device, value);
+        // kUTRLCNR is written right after UpiuCompletion() posts HandleExceptionEvents(), while
+        // GetBootLunEnabled() still holds admin_slot_lock_ and before ForgetLinkCapabilities()
+        // runs. Barrier the synchronized exception_event_dispatcher_ here so
+        // HandleExceptionEvents() is guaranteed to have exited early (!IsResumed()) before attempt
+        // 2 sets kActive.
+        if (boot_lun_reads.load(std::memory_order_acquire) == 1 &&
+            !ee_barrier_ran.exchange(true, std::memory_order_acq_rel)) {
+          async_dispatcher_t* dispatcher = ee_dispatcher.load(std::memory_order_acquire);
+          if (dispatcher == nullptr) {
+            ee_barrier_status.store(ZX_ERR_BAD_STATE, std::memory_order_release);
+            return;
+          }
+          auto done = std::make_shared<libsync::Completion>();
+          zx_status_t post_status = async::PostTask(dispatcher, [done]() { done->Signal(); });
+          ee_barrier_status.store(post_status == ZX_OK ? done->Wait(zx::sec(5)) : post_status,
+                                  std::memory_order_release);
+        }
+      });
+
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  EXPECT_EQ(ReadBringUpRetries(*dut_), 1u);
+  EXPECT_EQ(boot_lun_reads.load(), 2u);
+  EXPECT_EQ(power_mode_reads_before_first_boot_lun.load(), 0u);
+  EXPECT_TRUE(ee_barrier_ran.load());
+  EXPECT_OK(ee_barrier_status.load());
+  EXPECT_EQ(ee_status_reads.load(), 0u);
 }
 
 }  // namespace ufs

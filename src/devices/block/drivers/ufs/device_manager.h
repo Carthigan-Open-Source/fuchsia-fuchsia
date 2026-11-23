@@ -179,6 +179,9 @@ class DeviceManager {
   zx::result<> InitUfsPowerMode(inspect::Node &controller_node, inspect::Node &attributes_node)
       TA_EXCL(power_lock_);
   zx::result<> RestoreDeviceAndLinkConfig();
+  // Clears cached link capabilities and baseline timing attributes so a bring-up retry queries
+  // fresh values from the reset link instead of replaying a rejected configuration.
+  void ForgetLinkCapabilities() TA_EXCL(power_lock_);
 
   zx::result<> SuspendPower() TA_EXCL(power_lock_);
   zx::result<> ResumePower() TA_EXCL(power_lock_);

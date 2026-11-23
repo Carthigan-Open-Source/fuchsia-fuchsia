@@ -115,6 +115,7 @@ struct InspectProperties {
   inspect::ExponentialUintHistogram wake_latency_us;  // Updated whenever the controller powers on.
   inspect::UintProperty suspend_failures;             // Incremented whenever SuspendPower() fails.
   inspect::UintProperty resume_failures;              // Incremented whenever ResumePower() fails.
+  inspect::UintProperty bring_up_retries;             // Incremented when initial bring-up retries.
   inspect::UintProperty auto_hibern8_error_count;     // Incremented on AH8 entry/exit errors.
   inspect::UintProperty uic_error_count;              // Incremented on every UIC error interrupt.
   inspect::UintProperty fatal_error_count;            // Incremented per fatal IS bit in Isr().
@@ -475,6 +476,8 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   // required to handle the completion of the admin command even in a suspended state.
   void ProcessIo();
   void ScheduleTimeoutTask();
+  // Waits for any in-progress ISR or admin completion task to finish after interrupts are masked.
+  void DrainIrqAndAdminWorkers();
 
   // Interrupt service routine. Check that the request is complete.
   zx::result<> Isr();
@@ -497,6 +500,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   zx::result<> InitController();
   zx::result<> InitDeviceInterface(inspect::Node &controller_node);
   void ClearLinkStartupUicErrors();
+  zx::result<> RetryInitDeviceInterface(inspect::Node &controller_node, zx_status_t first_error);
   zx::result<> GetControllerDescriptor();
   zx::result<uint32_t> AddLogicalUnits();
 
@@ -666,6 +670,11 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   // SetHardwarePoweredOff() (ISR / admin completion). The release/acquire pairing orders the
   // PHY power-up that precedes clearing the flag before the register accesses that follow a read.
   std::atomic<bool> hardware_powered_off_{false};
+  // True while interrupts are masked across a bring-up retry reset and link startup so a late
+  // kernel-to-port IRQ delivery returns early in Isr() instead of touching MMIO across
+  // DumpErrorRegisters(), HCE 1->0->1, or polled link startup. Set inside ah8_lock_ when IE is
+  // cleared and cleared right before InitDeviceInterface() re-enables IE.
+  std::atomic<bool> interrupts_masked_{false};
   // See uic_lock().
   std::mutex uic_lock_;
 

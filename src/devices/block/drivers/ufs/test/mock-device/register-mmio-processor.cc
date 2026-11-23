@@ -53,13 +53,20 @@ void RegisterMmioProcessor::DefaultHCEHandler(UfsMockDevice& mock_device, uint32
   auto prev_value = HostControllerEnableReg::Get().ReadFrom(mock_device.GetRegisters());
   auto new_value = HostControllerEnableReg::Get().FromValue(value);
   if (new_value.host_controller_enable() && !prev_value.host_controller_enable()) {
-    prev_value.set_host_controller_enable(true).WriteTo(mock_device.GetRegisters());
+    HostControllerEnableReg::Get()
+        .FromValue(0)
+        .set_host_controller_enable(true)
+        .set_crypto_general_enable(new_value.crypto_general_enable())
+        .WriteTo(mock_device.GetRegisters());
     HostControllerStatusReg::Get()
         .ReadFrom(mock_device.GetRegisters())
         .set_uic_command_ready(true)
         .WriteTo(mock_device.GetRegisters());
+  } else if (new_value.host_controller_enable() && prev_value.host_controller_enable()) {
+    prev_value.set_crypto_general_enable(new_value.crypto_general_enable())
+        .WriteTo(mock_device.GetRegisters());
   } else if ((!new_value.host_controller_enable() && prev_value.host_controller_enable())) {
-    prev_value.set_host_controller_enable(false).WriteTo(mock_device.GetRegisters());
+    HostControllerEnableReg::Get().FromValue(0).WriteTo(mock_device.GetRegisters());
     HostControllerStatusReg::Get().FromValue(0).WriteTo(mock_device.GetRegisters());
     UtrListDoorBellReg::Get().FromValue(0).WriteTo(mock_device.GetRegisters());
     UtrListCompletionNotificationReg::Get().FromValue(0).WriteTo(mock_device.GetRegisters());

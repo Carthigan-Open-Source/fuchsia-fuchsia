@@ -18,7 +18,7 @@ enum DataDirection {
   kDeviceToHost,
 };
 
-enum OverallCommandStatus {
+enum OverallCommandStatus : uint8_t {
   kSuccess = 0x0,
   kInvalidCommandTableAttributes = 0x01,
   kInvalidPrdtAttributes = 0x02,

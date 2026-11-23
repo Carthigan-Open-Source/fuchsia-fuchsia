@@ -861,7 +861,7 @@ zx::result<> TransferRequestProcessor::CheckResponse(uint8_t slot_num,
   auto transaction_type = static_cast<UpiuTransactionCodes>(response.GetHeader().trans_type);
   auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot_num);
   OverallCommandStatus ocs = descriptor->overall_command_status();
-  auto header_response = static_cast<UpiuHeaderResponseCode>(response.GetHeader().response);
+  const uint8_t header_response = response.GetHeader().response;
 
   switch (transaction_type) {
     case UpiuTransactionCodes::kResponse:

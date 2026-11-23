@@ -51,7 +51,7 @@ enum UpiuCommandSetType {
   kVendorSpecificSet = 0x08,
 };
 
-enum UpiuHeaderResponseCode {
+enum UpiuHeaderResponseCode : uint8_t {
   kTargetSuccess = 0x00,
   kTargetFailure = 0x01,
 };
@@ -432,7 +432,7 @@ inline const char* QueryOpcodeToString(QueryOpcode opcode) {
   }
 }
 
-enum class QueryResponseCode {
+enum class QueryResponseCode : uint8_t {
   kSuccess = 0x00,
   kParameterNotReadable = 0xf6,
   kParameterNotWriteable = 0xf7,
