@@ -8,10 +8,6 @@ This plugin audits:
 1. Thread wakeup scheduling delays (Runnable state duration) for binder worker threads.
 2. Delayed and incomplete binder transactions, split into queue, server, and reply delivery time.
 3. SpawnLooper instant events indicating binder waker threads spawned during high contention.
-4. no_available_threads instant events indicating binder thread pool exhaustion.
-5. process_queue_depth counters measuring transaction queue backlog.
-
-Starnix binderfs emits neither of the last two, so those sections are empty on Fuchsia.
 
 A "bottleneck" is when a thread is in the runnable state, but is not run on the CPU due to scheduling constraints, or
 when a slice is longer than some cut-off (e.g. 10ms) indicating it is blocked by another thread or resource.
@@ -30,11 +26,6 @@ from plugins import (
     SectionResult,
 )
 from tp_shell import PerfettoTraceProcessor
-
-NOT_EMITTED_BY_STARNIX_NOTE: str = (
-    "Starnix binderfs (src/starnix/modules/binderfs) does not emit {event}, so this section "
-    "is empty for Fuchsia traces."
-)
 
 CATEGORY_NOT_FOUND_NOTE: str = (
     "The 'starnix:binder' category was not found in this trace. "
@@ -468,146 +459,6 @@ def _analyze_spawn_loopers(
         )
 
 
-def _analyze_no_available_threads(
-    tp: PerfettoTraceProcessor,
-    db_objects: Set[str],
-    has_category: bool = True,
-) -> SectionResult:
-    """Analyzes no_available_threads instant events indicating binder thread pool exhaustion."""
-    name = "No Available Threads Events (Thread Pool Exhaustion)"
-    note = (
-        NOT_EMITTED_BY_STARNIX_NOTE.format(
-            event="'no_available_threads' events"
-        )
-        if has_category
-        else CATEGORY_NOT_FOUND_NOTE
-    )
-    required_tables = {
-        "slice",
-        "thread_track",
-        "thread",
-        "process",
-        "args",
-    }
-    if missing := required_tables - db_objects:
-        return SectionResult(
-            name=name,
-            error=f"Required schema tables/views missing: {', '.join(sorted(missing))}",
-            note=note,
-        )
-
-    if not has_category:
-        return SectionResult(
-            name=name,
-            results=[],
-            note=note,
-        )
-
-    if "process_track" in db_objects:
-        process_join = """
-        LEFT JOIN process_track pt ON s.track_id = pt.id
-        LEFT JOIN process p_proc ON pt.upid = p_proc.upid
-        """
-        proc_name_expr = "COALESCE(p_proc.name, p_thread.name)"
-        pid_expr = "COALESCE(p_proc.pid, p_thread.pid)"
-    else:
-        process_join = ""
-        proc_name_expr = "p_thread.name"
-        pid_expr = "p_thread.pid"
-
-    query = f"""
-    SELECT
-      s.ts AS ts,
-      {proc_name_expr} AS process_name,
-      {pid_expr} AS pid,
-      (SELECT int_value FROM args WHERE arg_set_id = s.arg_set_id AND key = 'target_pid') AS target_pid,
-      (SELECT string_value FROM args WHERE arg_set_id = s.arg_set_id AND key = 'command') AS command
-    FROM slice s
-    {process_join}
-    LEFT JOIN thread_track tt ON s.track_id = tt.id
-    LEFT JOIN thread t ON tt.utid = t.utid
-    LEFT JOIN process p_thread ON t.upid = p_thread.upid
-    WHERE s.category = 'starnix:binder' AND s.name = 'no_available_threads'
-    ORDER BY s.ts ASC
-    """
-    try:
-        events = tp.run_query(query)
-        return SectionResult(
-            name=name,
-            results=events,
-            note=note,
-        )
-    except Exception as e:
-        return SectionResult(
-            name=name,
-            error=f"Query execution failed: {e}",
-            note=note,
-        )
-
-
-def _analyze_process_queue_depth(
-    tp: PerfettoTraceProcessor,
-    db_objects: Set[str],
-    has_category: bool = True,
-) -> SectionResult:
-    """Analyzes process_queue_depth counter tracks to quantify transaction queue backlog."""
-    name = "Binder Process Queue Depth (Counter Summary)"
-    note = (
-        NOT_EMITTED_BY_STARNIX_NOTE.format(
-            event="a 'process_queue_depth' counter"
-        )
-        if has_category
-        else CATEGORY_NOT_FOUND_NOTE
-    )
-    required_tables = {
-        "counter",
-        "process_counter_track",
-        "process",
-    }
-    if missing := required_tables - db_objects:
-        return SectionResult(
-            name=name,
-            error=f"Required schema tables/views missing: {', '.join(sorted(missing))}",
-            note=note,
-        )
-
-    if not has_category:
-        return SectionResult(
-            name=name,
-            results=[],
-            note=note,
-        )
-
-    query = """
-    SELECT
-      p.name AS process_name,
-      p.pid AS pid,
-      MAX(c.value) AS max_queue_depth,
-      AVG(c.value) AS avg_queue_depth,
-      COUNT(*) AS sample_count
-    FROM counter c
-    JOIN process_counter_track pct ON c.track_id = pct.id
-    JOIN process p ON pct.upid = p.upid
-    WHERE pct.name = 'process_queue_depth'
-    GROUP BY p.name, p.pid
-    HAVING MAX(c.value) > 0
-    ORDER BY max_queue_depth DESC
-    """
-    try:
-        queue_depths = tp.run_query(query)
-        return SectionResult(
-            name=name,
-            results=queue_depths,
-            note=note,
-        )
-    except Exception as e:
-        return SectionResult(
-            name=name,
-            error=f"Query execution failed: {e}",
-            note=note,
-        )
-
-
 class BinderPlugin(AnalyzePlugin):
     name: str = "binder"
     description: str = "Analyze Starnix binder delays and missed wakeups"
@@ -677,8 +528,6 @@ class BinderPlugin(AnalyzePlugin):
                         has_category,
                     ),
                     _analyze_spawn_loopers(tp, db_objects, has_category),
-                    _analyze_no_available_threads(tp, db_objects, has_category),
-                    _analyze_process_queue_depth(tp, db_objects, has_category),
                 ]
             )
             return results

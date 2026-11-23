@@ -50,7 +50,7 @@ class BinderPluginTest(unittest.TestCase):
             mock_tp_class.return_value.__enter__.return_value = mock_tp
             results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
 
-        self.assertEqual(len(results), 5)
+        self.assertEqual(len(results), 3)
         self.assertEqual(results[0].name, "Missed Wakeups (Wakeup Latencies)")
         self.assertEqual(results[0].results, [])
         self.assertEqual(
@@ -61,15 +61,6 @@ class BinderPluginTest(unittest.TestCase):
             results[2].name, "Spawn Looper Events (Late-Spawned Wakers)"
         )
         self.assertEqual(results[2].results, [])
-        self.assertEqual(
-            results[3].name,
-            "No Available Threads Events (Thread Pool Exhaustion)",
-        )
-        self.assertEqual(results[3].results, [])
-        self.assertEqual(
-            results[4].name, "Binder Process Queue Depth (Counter Summary)"
-        )
-        self.assertEqual(results[4].results, [])
 
     def test_analyze_normal_waker_delay(self) -> None:
         """Tests identifying wakeups and binder delays without spawning loopers."""
@@ -85,8 +76,6 @@ class BinderPluginTest(unittest.TestCase):
             "flow",
             "args",
             "trace_bounds",
-            "counter",
-            "process_counter_track",
         }
 
         def run_query_mock(sql: str) -> list[dict[str, Any]]:
@@ -128,29 +117,21 @@ class BinderPluginTest(unittest.TestCase):
             mock_tp_class.return_value.__enter__.return_value = mock_tp
             results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
 
-        self.assertEqual(len(results), 5)
+        self.assertEqual(len(results), 3)
         r0 = results[0].results
         r1 = results[1].results
         r2 = results[2].results
-        r3 = results[3].results
-        r4 = results[4].results
-        assert (
-            r0 is not None
-            and r1 is not None
-            and r2 is not None
-            and r3 is not None
-            and r4 is not None
-        )
+        assert r0 is not None
+        assert r1 is not None
+        assert r2 is not None
         self.assertEqual(len(r0), 1)
         self.assertEqual(r0[0]["thread_name"], "binder:100")
         self.assertEqual(len(r1), 1)
         self.assertEqual(r1[0]["queue_latency_ns"], 15000000)
         self.assertEqual(len(r2), 0)
-        self.assertEqual(len(r3), 0)
-        self.assertEqual(len(r4), 0)
 
-    def test_analyze_instant_events_and_queue_depth(self) -> None:
-        """Tests auditing SpawnLooper, no_available_threads, and process_queue_depth."""
+    def test_analyze_spawn_looper_events(self) -> None:
+        """Tests auditing SpawnLooper instant events."""
         plugin = BinderPlugin()
         mock_tp = MagicMock()
         mock_tp.get_tables.return_value = {
@@ -163,8 +144,6 @@ class BinderPluginTest(unittest.TestCase):
             "flow",
             "args",
             "trace_bounds",
-            "counter",
-            "process_counter_track",
         }
 
         def run_query_mock(sql: str) -> list[dict[str, Any]]:
@@ -199,26 +178,6 @@ class BinderPluginTest(unittest.TestCase):
                         "parent_dur_ns": 500000,
                     }
                 ]
-            elif "no_available_threads" in sql:
-                return [
-                    {
-                        "ts": 3500,
-                        "process_name": "target_proc",
-                        "pid": 50,
-                        "target_pid": 50,
-                        "command": "Transaction",
-                    }
-                ]
-            elif "process_queue_depth" in sql:
-                return [
-                    {
-                        "process_name": "target_proc",
-                        "pid": 50,
-                        "max_queue_depth": 4.0,
-                        "avg_queue_depth": 2.5,
-                        "sample_count": 10,
-                    }
-                ]
             return []
 
         mock_tp.run_query.side_effect = run_query_mock
@@ -227,27 +186,17 @@ class BinderPluginTest(unittest.TestCase):
             mock_tp_class.return_value.__enter__.return_value = mock_tp
             results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
 
-        self.assertEqual(len(results), 5)
+        self.assertEqual(len(results), 3)
         r0 = results[0].results
         r1 = results[1].results
         r2 = results[2].results
-        r3 = results[3].results
-        r4 = results[4].results
-        assert (
-            r0 is not None
-            and r1 is not None
-            and r2 is not None
-            and r3 is not None
-            and r4 is not None
-        )
+        assert r0 is not None
+        assert r1 is not None
+        assert r2 is not None
         self.assertEqual(len(r0), 0)
         self.assertEqual(len(r1), 1)
         self.assertEqual(len(r2), 1)
         self.assertEqual(r2[0]["parent_slice_name"], "BinderIoctl")
-        self.assertEqual(len(r3), 1)
-        self.assertEqual(r3[0]["command"], "Transaction")
-        self.assertEqual(len(r4), 1)
-        self.assertEqual(r4[0]["max_queue_depth"], 4.0)
 
     def test_analyze_negative_threshold(self) -> None:
         """Tests that passing a negative threshold raises PluginArgumentError."""
@@ -267,14 +216,12 @@ class BinderPluginTest(unittest.TestCase):
             mock_tp_class.return_value.__enter__.return_value = mock_tp
             results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
 
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 4)
         self.assertEqual(results[0].name, "Trace Category Status")
         expected_names = [
             "Missed Wakeups (Wakeup Latencies)",
             "Binder Delays (Transaction Queue Latencies)",
             "Spawn Looper Events (Late-Spawned Wakers)",
-            "No Available Threads Events (Thread Pool Exhaustion)",
-            "Binder Process Queue Depth (Counter Summary)",
         ]
         self.assertEqual([item.name for item in results[1:]], expected_names)
         for item in results[1:]:
@@ -347,7 +294,7 @@ class BinderPluginTest(unittest.TestCase):
             results_default = plugin.analyze(
                 ["--threshold-ms", "10.0"], "dummy_trace"
             )
-            self.assertEqual(len(results_default), 5)
+            self.assertEqual(len(results_default), 3)
             delays_default = results_default[1].results
             assert delays_default is not None
             self.assertEqual(len(delays_default), 2)
@@ -420,9 +367,7 @@ class BinderPluginTest(unittest.TestCase):
         wakeups = next(q for q in captured if "FROM thread_state" in q)
         self.assertIn("ts.state IN ('R', 'R+', 'W')", wakeups)
         self.assertIn("ts.state as state", wakeups)
-        # Sections Starnix never emits say so.
-        self.assertIn("does not emit", results[3].note or "")
-        self.assertIn("does not emit", results[4].note or "")
+        self.assertEqual(len(results), 3)
 
     def test_has_starnix_binder_category(self) -> None:
         """Tests _has_starnix_binder_category logic."""
@@ -457,8 +402,6 @@ class BinderPluginTest(unittest.TestCase):
             "flow",
             "args",
             "trace_bounds",
-            "counter",
-            "process_counter_track",
         }
 
         queries_executed: list[str] = []
@@ -503,7 +446,7 @@ class BinderPluginTest(unittest.TestCase):
             mock_tp_class.return_value.__enter__.return_value = mock_tp
             results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
 
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 4)
         self.assertEqual(results[0].name, "Trace Category Status")
         self.assertEqual(results[0].note, CATEGORY_NOT_FOUND_NOTE)
         r0 = results[0].results
@@ -529,14 +472,8 @@ class BinderPluginTest(unittest.TestCase):
         self.assertIn("binder_%", delays_query)
         self.assertIn("binder_ioctl", delays_query)
 
-        # Verify SpawnLooper, no_available_threads, and queue_depth queries were skipped
+        # Verify SpawnLooper query was skipped
         self.assertFalse(any("SpawnLooper" in q for q in queries_executed))
-        self.assertFalse(
-            any("no_available_threads" in q for q in queries_executed)
-        )
-        self.assertFalse(
-            any("process_queue_depth" in q for q in queries_executed)
-        )
 
 
 if __name__ == "__main__":
