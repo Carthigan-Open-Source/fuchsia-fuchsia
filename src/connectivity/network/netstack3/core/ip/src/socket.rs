@@ -134,7 +134,7 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// transport payload into multiple segments on egress. In that case,
     /// `body` must be segmentable, i.e. `S`'s implementation of
     /// [`MaybeSegmentableTransportSerializer::try_as_segmentable`] must return
-    /// `Ok`.
+    /// `Some`.
     ///
     /// If the socket is currently unroutable, an error is returned.
     fn send_ip_packet<S, O>(

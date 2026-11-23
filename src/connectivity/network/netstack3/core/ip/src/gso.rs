@@ -269,7 +269,8 @@ where
         gso_info: GsoInfo,
     ) -> Result<GsoSegmenter<I, B::Builder<'_>, S::Builder<'_>, S::Payload<'_>>, GsoError> {
         let ip_builder = self.outer().try_as_segmentable()?;
-        let (transport_builder, payload) = self.inner().try_as_segmentable()?;
+        let (transport_builder, payload) =
+            self.inner().try_as_segmentable().ok_or(GsoError::NotSegmentable)?;
         GsoSegmenter::new(ip_builder, transport_builder, payload, gso_info)
     }
 }
@@ -412,8 +413,8 @@ pub trait MaybeSegmentableTransportSerializer {
         Self: 'a;
 
     /// Attempts to extract the transport header template and the payload to
-    /// split, returning an error if this serializer can't be segmented.
-    fn try_as_segmentable(&self) -> Result<(Self::Builder<'_>, Self::Payload<'_>), GsoError>;
+    /// split, returning `None` if this serializer can't be segmented.
+    fn try_as_segmentable(&self) -> Option<(Self::Builder<'_>, Self::Payload<'_>)>;
 }
 
 impl<A, P, B, O> MaybeSegmentableTransportSerializer
@@ -432,8 +433,8 @@ where
     where
         Self: 'a;
 
-    fn try_as_segmentable(&self) -> Result<(&TcpSegmentBuilderWithOptions<A, O>, P), GsoError> {
-        Ok((self.outer(), *self.inner().inner()))
+    fn try_as_segmentable(&self) -> Option<(&TcpSegmentBuilderWithOptions<A, O>, P)> {
+        Some((self.outer(), *self.inner().inner()))
     }
 }
 
@@ -445,10 +446,8 @@ macro_rules! impl_not_segmentable {
             type Builder<'x> = ! where Self: 'x;
             type Payload<'x> = &'x [u8] where Self: 'x;
 
-            fn try_as_segmentable(
-                &self,
-            ) -> Result<(!, &[u8]), GsoError> {
-                Err(GsoError::NotSegmentable)
+            fn try_as_segmentable(&self) -> Option<(!, &[u8])> {
+                None
             }
         }
     };
