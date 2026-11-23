@@ -493,7 +493,8 @@ void Dwc3::HandleEp0Setup(size_t length) {
       case fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature):
         if (setup.w_value == fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceTestMode)) {
           const uint8_t test_selector = static_cast<uint8_t>(setup.w_index >> 8);
-          if ((setup.w_index & 0xff) != 0 || setup.w_length != 0 ||
+          if (ep0_.cur_speed != fdescriptor::wire::UsbSpeed::kHigh || (setup.w_index & 0xff) != 0 ||
+              setup.w_length != 0 ||
               test_selector < fidl::ToUnderlying(fdescriptor::TestModeSelector::kTestJ) ||
               test_selector > fidl::ToUnderlying(fdescriptor::TestModeSelector::kTestForceEnable)) {
             fail();

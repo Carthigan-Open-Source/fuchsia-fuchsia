@@ -2242,6 +2242,7 @@ TEST_F(UnmanagedTestFixture, SetFeatureTestModeValidSelectors) {
     dut_.RunInDriverContext([&](Dwc3& drv) {
       Dwc3TestHelper::SetEp0OutEnabled(drv, true);
       Dwc3TestHelper::SetEp0InEnabled(drv, true);
+      Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kHigh);
       Dwc3TestHelper::Ep0QueueSetup(drv);
       Dwc3TestHelper::SetControllerStarted(drv, true);
 
@@ -2344,6 +2345,7 @@ TEST_F(UnmanagedTestFixture, SetFeatureTestModeInvalidRequestsStall) {
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::SetEp0OutEnabled(drv, true);
     Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kHigh);
     Dwc3TestHelper::SetControllerStarted(drv, true);
     Dwc3TestHelper::Ep0QueueSetup(drv);
     Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
@@ -2386,6 +2388,7 @@ TEST_F(UnmanagedTestFixture, SetFeatureTestModeClearedOnAbortedTransferAndReset)
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::SetEp0OutEnabled(drv, true);
     Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kHigh);
     Dwc3TestHelper::Ep0QueueSetup(drv);
     Dwc3TestHelper::SetControllerStarted(drv, true);
 
@@ -2435,6 +2438,163 @@ TEST_F(UnmanagedTestFixture, SetFeatureTestModeClearedOnAbortedTransferAndReset)
   });
 
   EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).TSTCTL(), 0u);
+  TearDownAndPowerOffDriver();
+}
+
+// Verifies that SET_FEATURE(DEVICE_TEST_MODE) is rejected with a Request Error (STALL) when the
+// device is not operating at High-Speed (USB 2.0 Section 7.1.20 and Section 9.4.9).
+TEST_F(UnmanagedTestFixture, SetFeatureTestModeRejectedOutsideHighSpeed) {
+  FakeUsbDciInterface fake_dci;
+  SetUpAndPowerOnDriver();
+  auto binding = BindDciInterfaceOnForeground(&fake_dci);
+
+  std::atomic<uint32_t> dctl_write_count{0};
+  std::atomic<uint32_t> ep0_out_stall_count{0};
+  std::atomic<uint32_t> ep0_in_stall_count{0};
+  std::atomic<uint32_t> ep0_in_start_xfer_count{0};
+  auto cleanup_dctl = DeferClearDctlCallback();
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+
+  SetDctlCallback([&dctl_write_count]() { dctl_write_count.fetch_add(1); });
+  dut_.RunInEnvironmentTypeContext([&ep0_out_stall_count, &ep0_in_stall_count,
+                                    &ep0_in_start_xfer_count](Environment& env) {
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([&ep0_out_stall_count](
+                                                                 uint64_t val_raw) {
+      if (DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP() == DEPCMD::DEPSSTALL) {
+        ep0_out_stall_count.fetch_add(1);
+      }
+    });
+    env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback(
+        [&ep0_in_stall_count, &ep0_in_start_xfer_count](uint64_t val_raw) {
+          const uint32_t cmd = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmd == DEPCMD::DEPSSTALL) {
+            ep0_in_stall_count.fetch_add(1);
+          } else if (cmd == DEPCMD::DEPSTRTXFER) {
+            ep0_in_start_xfer_count.fetch_add(1);
+          }
+        });
+  });
+
+  const fdescriptor::wire::UsbSpeed kNonHighSpeeds[] = {
+      fdescriptor::wire::UsbSpeed::kUndefined,     fdescriptor::wire::UsbSpeed::kLow,
+      fdescriptor::wire::UsbSpeed::kFull,          fdescriptor::wire::UsbSpeed::kSuper,
+      fdescriptor::wire::UsbSpeed::kEnhancedSuper,
+  };
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+    Dwc3TestHelper::Ep0QueueSetup(drv);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+
+  auto make_test_mode_setup = [](fdescriptor::TestModeSelector selector, uint16_t w_length = 0) {
+    return MakeSetupPacket(kStandardDeviceOut,
+                           fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+                           fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceTestMode),
+                           static_cast<uint16_t>(fidl::ToUnderlying(selector) << 8), w_length);
+  };
+
+  uint32_t expected_stalls = 0;
+  for (const auto speed : kNonHighSpeeds) {
+    SCOPED_TRACE(fidl::ToUnderlying(speed));
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      Dwc3TestHelper::SetEp0CurSpeed(drv, speed);
+      Dwc3TestHelper::SimulateSetupReceived(
+          drv, make_test_mode_setup(fdescriptor::TestModeSelector::kTestJ));
+
+      EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+      EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+      EXPECT_EQ(Dwc3TestHelper::GetEp0TestMode(drv), 0u);
+
+      dwc3_trb_t* rearmed_trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+      ASSERT_NE(rearmed_trb, nullptr);
+      EXPECT_EQ(TRB_TRBCTL(rearmed_trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+      EXPECT_NE(rearmed_trb->control & TRB_HWO, 0u);
+
+      Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+      Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+      EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+      EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    });
+    ++expected_stalls;
+    EXPECT_EQ(ep0_out_stall_count.load(), expected_stalls);
+  }
+
+  // Non-zero wLength at non-High-Speed must stall immediately without entering DataOut.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kSuper);
+    Dwc3TestHelper::SimulateSetupReceived(
+        drv, make_test_mode_setup(fdescriptor::TestModeSelector::kTestPacket, 8));
+
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0TestMode(drv), 0u);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+  ++expected_stalls;
+  EXPECT_EQ(ep0_out_stall_count.load(), expected_stalls);
+  EXPECT_EQ(ep0_in_stall_count.load(), 0u);
+  EXPECT_EQ(ep0_in_start_xfer_count.load(), 0u);
+  EXPECT_EQ(dctl_write_count.load(), 0u);
+
+  // Verify end-to-end speed propagation via HandleConnectionDoneEvent(): SuperSpeed rejects
+  // TEST_MODE, whereas High-Speed after a bus reset accepts it and writes DCTL.TSTCTL.
+  dsts_val_.store(
+      DSTS::Get().FromValue(dsts_val_.load()).set_CONNECTSPD(DSTS::CONNECTSPD_SUPER).reg_value());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    TriggerConnectionDone(drv);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0CurSpeed(drv), fdescriptor::wire::UsbSpeed::kSuper);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+
+    Dwc3TestHelper::SimulateSetupReceived(
+        drv, make_test_mode_setup(fdescriptor::TestModeSelector::kTestK));
+
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0TestMode(drv), 0u);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+  ++expected_stalls;
+  EXPECT_EQ(ep0_out_stall_count.load(), expected_stalls);
+  EXPECT_EQ(dctl_write_count.load(), 0u);
+
+  dsts_val_.store(
+      DSTS::Get().FromValue(dsts_val_.load()).set_CONNECTSPD(DSTS::CONNECTSPD_HIGH).reg_value());
+  dctl_val_.store(
+      DCTL::Get().FromValue(0).set_RUN_STOP(1).set_ULSTCHNGREQ(8).set_TSTCTL(0).reg_value());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    TriggerConnectionDone(drv);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0CurSpeed(drv), fdescriptor::wire::UsbSpeed::kHigh);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+
+    Dwc3TestHelper::SimulateSetupReceived(
+        drv, make_test_mode_setup(fdescriptor::TestModeSelector::kTestK));
+
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::WaitHost);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0TestMode(drv),
+              fidl::ToUnderlying(fdescriptor::TestModeSelector::kTestK));
+    Dwc3TestHelper::SimulateStatusPhase(drv, /*is_in=*/true);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+  });
+
+  EXPECT_EQ(ep0_out_stall_count.load(), expected_stalls);
+  EXPECT_EQ(ep0_in_stall_count.load(), 0u);
+  EXPECT_EQ(ep0_in_start_xfer_count.load(), 1u);
+  EXPECT_EQ(dctl_write_count.load(), 1u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).TSTCTL(),
+            static_cast<uint32_t>(fidl::ToUnderlying(fdescriptor::TestModeSelector::kTestK)));
+  dut_.runtime().RunUntilIdle();
+  EXPECT_FALSE(fake_dci.control_called());
+
+  binding.call();
+
   TearDownAndPowerOffDriver();
 }
 
@@ -2754,6 +2914,7 @@ TEST_F(UnmanagedTestFixture, Ep0SetupPendingAbortsControlTransferAndRearmsSetup)
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::SetEp0OutEnabled(drv, true);
     Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    Dwc3TestHelper::SetEp0CurSpeed(drv, fdescriptor::wire::UsbSpeed::kHigh);
     Dwc3TestHelper::SetControllerStarted(drv, true);
 
     // 1. Setup interrupted by TRB_TRBSTS_SETUP_PENDING: must discard the superseded Setup packet

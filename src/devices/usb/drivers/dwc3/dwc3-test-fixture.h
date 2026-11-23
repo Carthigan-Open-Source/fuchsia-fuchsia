@@ -1423,6 +1423,20 @@ class UnmanagedTestFixture : public TestFixture<false> {
     return binding;
   }
 
+  [[nodiscard]] fit::deferred_callback BindDciInterfaceOnForeground(
+      fidl::WireServer<fuchsia_hardware_usb_dci::UsbDciInterface>* server) {
+    auto [client_end, server_end] =
+        fidl::Endpoints<fuchsia_hardware_usb_dci::UsbDciInterface>::Create();
+    async_dispatcher_t* dispatcher = dut_.runtime().GetForegroundDispatcher()->async_dispatcher();
+    auto binding = fidl::BindServer(dispatcher, std::move(server_end), server);
+    dut_.RunInDriverContext(
+        [&](Dwc3& drv) { Dwc3TestHelper::BindDciInterface(drv, std::move(client_end)); });
+    return fit::defer_callback([this, binding = std::move(binding)]() mutable {
+      binding.Unbind();
+      dut_.runtime().RunUntilIdle();
+    });
+  }
+
   static fdescriptor::wire::UsbSetup MakeSetupPacket(uint8_t bm_request_type, uint8_t b_request,
                                                      uint16_t w_value, uint16_t w_index,
                                                      uint16_t w_length) {
