@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("virt-dml") {
+  dml = "meta/virt.dml"
+  driver_name = "virt"
+}
+
 driver_bind_rules("virt_bind") {
-  rules = "meta/virt.bind"
+  dml_label = ":virt-dml"
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -59,9 +64,8 @@ if (current_cpu == "arm64" || current_cpu == "riscv64") {
   }
 
   fuchsia_driver_component("virt") {
-    component_name = "virt"
     deps = [ ":virt-driver" ]
-    manifest = "meta/virt.cml"
+    dml_label = ":virt-dml"
   }
 
   test("virt-pciroot-test-bin") {

@@ -6,9 +6,14 @@ import("//build/bind/bind.gni")
 import("//build/devicetree/devicetree.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("crosvm-dml") {
+  dml = "meta/crosvm.dml"
+  driver_name = "crosvm"
+}
+
 driver_bind_rules("crosvm-bind") {
   bind_output = "crosvm.bindbc"
-  rules = "meta/crosvm.bind"
+  dml_label = ":crosvm-dml"
   tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -52,12 +57,11 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "crosvm"
   deps = [
     ":crosvm-bind",
     ":driver",
   ]
-  manifest = "meta/crosvm.cml"
+  dml_label = ":crosvm-dml"
 }
 
 fuchsia_driver_package("package") {

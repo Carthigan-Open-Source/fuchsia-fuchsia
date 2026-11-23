@@ -1,0 +1,101 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "post-init-bind",
+    composite_name: "post_init",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/post-init.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+    },
+    use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.pin.Service" },
+        {
+            name: "pbus",
+            service: "fuchsia.hardware.platform.bus.Service",
+            primary: true,
+            bind: {
+                vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
+                pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.NELSON",
+                rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 1 },
+            },
+        },
+        {
+            name: "hw-id-0",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_7" },
+            },
+        },
+        {
+            name: "hw-id-1",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_8" },
+            },
+        },
+        {
+            name: "hw-id-2",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_3" },
+            },
+        },
+        {
+            name: "hw-id-3",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_0" },
+            },
+        },
+        {
+            name: "hw-id-4",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOAO_PIN_ID.PIN_4" },
+            },
+        },
+        {
+            name: "disp-soc-id0",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_11" },
+            },
+        },
+        {
+            name: "disp-soc-id1",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_12" },
+            },
+        },
+        {
+            name: "selina-osc-en",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOH_PIN_ID.PIN_8" },
+            },
+        },
+        {
+            name: "touch-interrupt",
+            service: "fuchsia.hardware.gpio.Service",
+            bind: {
+                rules: { "fuchsia.ID": "fuchsia.amlogic.platform.s905d3.GPIOZ_PIN_ID.PIN_4" },
+            },
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+}

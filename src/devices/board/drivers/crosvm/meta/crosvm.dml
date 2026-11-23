@@ -1,0 +1,48 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "crosvm",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.CROSVM",
+            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.CROSVM",
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.pci.BoardConfiguration" },
+    ],
+    use: [
+        {
+            protocol: [
+                "fuchsia.driver.framework.CompositeNodeManager",
+                "fuchsia.kernel.IommuResource",
+                "fuchsia.kernel.IoportResource",
+                "fuchsia.kernel.IrqResource",
+                "fuchsia.kernel.MmioResource",
+                "fuchsia.kernel.MsiResource",
+            ],
+        },
+        {
+            service: [
+                "fuchsia.driver.compat.Service",
+                "fuchsia.hardware.platform.bus.Service",
+            ],
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.driver.compat.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.pci.BoardConfiguration",
+            from: "self",
+        },
+    ],
+}

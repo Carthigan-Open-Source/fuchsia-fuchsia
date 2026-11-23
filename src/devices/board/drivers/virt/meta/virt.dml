@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "virt_bind",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/virt.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.QEMU",
+            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.QEMU",
+        },
+    },
+    use: [
+        {
+            protocol: [
+                "fuchsia.kernel.IommuResource",
+                "fuchsia.kernel.IrqResource",
+                "fuchsia.kernel.MmioResource",
+                "fuchsia.kernel.MsiResource",
+            ],
+        },
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+}

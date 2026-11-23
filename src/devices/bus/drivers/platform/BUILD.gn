@@ -12,18 +12,20 @@ group("platform") {
   deps = [ ":platform-bus" ]
 }
 
-driver_bind_rules("platform-bus-bind") {
-  bind_output = "platform-bus.bindbc"
+fuchsia_driver_dml("platform-bus-dml") {
+  dml = "meta/platform-bus.dml"
+  driver_name = "platform-bus"
   disable_autobind = true
 }
 
-fuchsia_component_manifest("manifest") {
-  component_name = "platform-bus"
-  manifest = "meta/platform-bus.cml"
+driver_bind_rules("platform-bus-bind") {
+  bind_output = "platform-bus.bindbc"
+  dml_label = ":platform-bus-dml"
+  disable_autobind = true
 }
 
 fuchsia_structured_config_cpp_elf_lib("platform-bus-config") {
-  cm_label = ":manifest"
+  cm_label = ":platform-bus-dml_manifest"
 }
 
 source_set("common") {
@@ -83,7 +85,7 @@ fuchsia_driver_component("platform-bus") {
     "//src/power/testing/fake-battery:*",
     "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:*",
   ]
-  cm_label = ":manifest"
+  dml_label = ":platform-bus-dml"
   deps = [ ":platform-bus-driver" ]
 }
 

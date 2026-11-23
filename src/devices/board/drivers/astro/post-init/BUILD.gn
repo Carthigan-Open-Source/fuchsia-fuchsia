@@ -6,8 +6,14 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("post-init-dml") {
+  dml = "meta/post-init.dml"
+  driver_name = "post-init"
+  component_name = "astro-post-init"
+}
+
 driver_bind_rules("astro-post-init-bind") {
-  rules = "meta/post-init.bind"
+  dml_label = ":post-init-dml"
   tests = "meta/post-init-bind-test.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -52,9 +58,8 @@ fuchsia_cc_driver("post-init-driver") {
 }
 
 fuchsia_driver_component("post-init") {
-  component_name = "astro-post-init"
   deps = [ ":post-init-driver" ]
-  manifest = "meta/post-init.cml"
+  dml_label = ":post-init-dml"
 }
 
 group("tests") {
