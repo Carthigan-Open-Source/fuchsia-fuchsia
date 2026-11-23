@@ -15678,27 +15678,27 @@ rustc_library("pest_stack_guard-v1_0_1") {
 
   deps = []
   if (current_cpu == "arm64" && current_os == "mac") {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
   if (current_cpu == "arm64" && false) {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
   if (current_cpu == "arm64" && current_os == "linux") {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
   if (current_cpu == "x64" && current_os == "mac") {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
   if (current_cpu == "x64" && false) {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
   if (current_cpu == "x64" && current_os == "linux") {
-    deps += [ ":psm-v0_1_27" ]
+    deps += [ ":psm-v0_1_32" ]
     deps += [ ":stacker-v0_1_25" ]
   }
 
@@ -17210,18 +17210,18 @@ rustc_library("psl-types-v2_0_11") {
   applicable_licenses = [ ":psl-types-v2_0_11.license" ]
 }
 
-license("psm-v0_1_27.license") {
+license("psm-v0_1_32.license") {
   public_package_name = "psm"
   license_files = [
-    "//third_party/rust_crates/vendor/psm-0.1.27/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/psm-0.1.27/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/psm-0.1.32/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/psm-0.1.32/LICENSE-MIT",
   ]
 }
 
-rustc_library("psm-v0_1_27") {
+rustc_library("psm-v0_1_32") {
   crate_name = "psm"
-  source_root = "//third_party/rust_crates/vendor/psm-0.1.27/src/lib.rs"
-  output_name = "psm-a8dd836d3dc99ca8"
+  source_root = "//third_party/rust_crates/vendor/psm-0.1.32/src/lib.rs"
+  output_name = "psm-fde12b8052c08172"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -17233,13 +17233,13 @@ rustc_library("psm-v0_1_27") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a8dd836d3dc99ca8",
-    "-Cextra-filename=-a8dd836d3dc99ca8",
+    "-Cmetadata=fde12b8052c08172",
+    "-Cextra-filename=-fde12b8052c08172",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":psm-v0_1_27.license" ]
+  applicable_licenses = [ ":psm-v0_1_32.license" ]
 }
 
 license("ptr_meta-v0_3_2.license") {
@@ -21919,7 +21919,7 @@ rustc_library("stacker-v0_1_25") {
   deps = []
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":psm-v0_1_27" ]
+  deps += [ ":psm-v0_1_32" ]
   if (false && false) {
     deps += [ ":windows-sys-v0_61_2" ]
   }

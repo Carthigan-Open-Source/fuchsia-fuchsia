@@ -428,6 +428,7 @@ walkdir = { path = "ask2patch/walkdir" }
 ### Empty Forks: empty forks kept only for satisfying cargo's resolution
 # keep-sorted start
 android_system_properties = { path = "empty/android_system_properties" }
+ar_archive_writer = { path = "empty/ar_archive_writer" }
 borsh = { path = "empty/borsh" }
 cc = { path = "empty/cc" }
 cfg_aliases = { path = "empty/cfg_aliases"}
@@ -986,7 +987,7 @@ rustflags = []
 [gn.package.proc-macro2."1.0.107"]
 rustflags = ["--cfg=span_locations", "--cfg=wrap_proc_macro"]
 
-[gn.package.psm."0.1.27"]
+[gn.package.psm."0.1.32"]
 # Has build script but no config needed.
 
 [gn.package.pulldown-cmark."0.13.6"]

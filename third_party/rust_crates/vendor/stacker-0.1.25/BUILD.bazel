@@ -76,6 +76,6 @@ rust_library(
     deps = [
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",
-        "//third_party/rust_crates/vendor/psm-0.1.27:psm",
+        "//third_party/rust_crates/vendor/psm-0.1.32:psm",
     ],
 )

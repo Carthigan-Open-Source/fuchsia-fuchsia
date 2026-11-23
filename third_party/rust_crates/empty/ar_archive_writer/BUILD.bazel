@@ -6,36 +6,23 @@
 #     fx update-rustc-third-party
 ###############################################################################
 
-load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:package_info.bzl", "package_info")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 package(
-    default_package_metadata = [
-        ":license",
-        ":package_info",
-    ],
+    default_package_metadata = [":package_info"],
     default_visibility = ["//visibility:public"],
 )
 
 package_info(
     name = "package_info",
-    package_name = "psm",
-    package_url = "https://github.com/rust-lang/stacker/",
-    package_version = "0.1.27",
-)
-
-license(
-    name = "license",
-    license_kinds = [
-        "@rules_license//licenses/spdx:Apache-2.0",
-        "@rules_license//licenses/spdx:MIT",
-    ],
-    license_text = "LICENSE-APACHE",
+    package_name = "ar_archive_writer",
+    package_url = "",
+    package_version = "0.5.5",
 )
 
 rust_library(
-    name = "psm",
+    name = "ar_archive_writer",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = False,
@@ -53,13 +40,13 @@ rust_library(
         ],
     ),
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     rustc_flags = [
         "--cap-lints=allow",
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=psm",
+        "crate-name=ar_archive_writer",
         "manual",
         "noclippy",
         "norustfmt",
@@ -72,5 +59,5 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.1.27",
+    version = "0.5.5",
 )
