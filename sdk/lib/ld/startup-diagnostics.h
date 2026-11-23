@@ -9,9 +9,7 @@
 
 #include <cassert>
 #include <cstdarg>
-#include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 
 namespace [[gnu::visibility("hidden")]] ld {
@@ -61,7 +59,7 @@ struct Diagnostics : public elfldltl::Diagnostics<DiagnosticsReport, StartupDiag
   using Base = elfldltl::Diagnostics<DiagnosticsReport, StartupDiagnosticsFlags>;
 
 #if __has_feature(undefined_behavior_sanitizer) || LD_UBSAN
-  static DiagnosticsReport* gReport_;
+  static DiagnosticsReport* gReport_ __asm__("_ld_ubsan_report");
 #else
   static constexpr auto gReport_ = std::ignore;
 #endif

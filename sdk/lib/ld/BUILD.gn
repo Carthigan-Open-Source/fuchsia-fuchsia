@@ -3,13 +3,16 @@
 # found in the LICENSE file.
 
 import("//build/config/compiler_config.gni")
+import("//build/config/sanitizers/sanitizer_runtime_symbols.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/cpp/verify_public_symbols.gni")
 import("//build/toolchain/generated_ifs_file.gni")
+import("//build/toolchain/hermetic_source_set.gni")
 import("//build/toolchain/ifs_extract.gni")
 import("//build/toolchain/ifs_shared_library.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/zircon/user_basic_redirect.gni")
+import("//src/zircon/lib/zircon/libzircon.gni")
 import("distribution_manifest_prefix.gni")
 import("testing/test_elf_object.gni")
 
@@ -481,9 +484,11 @@ shared_library("ld-startup") {
     ":standalone",
     ":startup-diagnostics",
     ":startup-load",
-    ":startup-ubsan",
     ":tlsdesc",
   ]
+  if (is_ubsan) {
+    deps += [ ":startup-ubsan" ]
+  }
 
   if (is_fuchsia) {
     sources += [
@@ -536,11 +541,9 @@ source_set("startup-diagnostics.headers") {
 
 source_set("startup-diagnostics") {
   visibility = [ ":*" ]
+  public_deps = [ ":startup-diagnostics.headers" ]
   sources = [ "startup-diagnostics.cc" ]
-  deps = [
-    ":startup-diagnostics.headers",
-    "//sdk/lib/c/stdio/printf_core:wrapper",
-  ]
+  deps = [ "//sdk/lib/c/stdio/printf_core:wrapper" ]
   if (is_fuchsia) {
     deps += [
       ":ld-log-zircon",
@@ -554,25 +557,37 @@ source_set("startup-diagnostics") {
   }
 }
 
-# The full ubsan runtime is likely to depend on more libc functions than
-# the standalone ld-startup build provides.  Instead instantiate
-# ubsan-custom to provide a bespoke ubsan runtime that reuses the normal
-# diagnostics code.
-source_set("startup-ubsan") {
+# The full ubsan runtime is likely to depend on more libc functions than the
+# standalone ld-startup build provides.  Instead instantiate ubsan-custom to
+# provide a bespoke ubsan runtime that reuses the normal diagnostics code.  It
+# gets its own hermetic copy of the starutp-diagnostics code so that the ubsan
+# panic handlers don't reenter the normal code with its own ubsan checks.
+user_basic_redirect("startup-ubsan") {
   visibility = [ ":*" ]
-  if (is_ubsan) {
-    sources = [ "startup-ubsan.cc" ]
+  exclude_toolchain_tags = [ "instrumented" ]
+  public_deps = [ ":startup-ubsan.basic" ]
+}
 
-    deps = [
-      ":abi-headers",
-      ":startup-diagnostics",
-      "//src/lib/ubsan-custom:handlers",
-    ]
+hermetic_source_set("startup-ubsan.basic") {
+  visibility = [ ":*" ]
 
-    # ubsan-custom:handlers confers the no-ubsan config via public_configs so
-    # the headers can't use `#if __has_feature(undefined_behavior_sanitizer)`
-    # alone.  Provide a macro so they can do `#if ... || LD_UBSAN` instead.
-    defines = [ "LD_UBSAN=1" ]
+  sources = [ "startup-ubsan.cc" ]
+  deps = [
+    ":abi-headers",
+    ":standalone",
+    ":startup-diagnostics",
+    "//src/lib/ubsan-custom:handlers",
+  ]
+
+  # ubsan-custom:handlers confers the no-ubsan config via public_configs so
+  # the headers can't use `#if __has_feature(undefined_behavior_sanitizer)`
+  # alone.  Provide a macro so they can do `#if ... || LD_UBSAN` instead.
+  defines = [ "LD_UBSAN=1" ]
+
+  global_symbols = ubsan_runtime_symbols + [ "_ld_ubsan_report" ]
+  undefined_symbols = []
+  if (is_fuchsia) {
+    undefined_symbols += libzircon_linkage_names
   }
 }
 
