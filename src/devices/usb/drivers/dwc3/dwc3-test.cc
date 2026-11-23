@@ -71,7 +71,7 @@ TEST_F(UnmanagedTestFixture, ResourcesManagedInStart) {
   });
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(WaitForPhy(), ZX_OK);
+  WaitForPhy();
 
   EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
 }
@@ -92,6 +92,8 @@ TEST_F(UnmanagedTestFixture, PlatformExtensionBypass) {
 
   dut_.RunInDriverContext(
       [this](Dwc3& drv) { EXPECT_EQ(this->GetPlatformExtension(drv), nullptr); });
+
+  WaitForPhy();
 
   EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
 }
@@ -117,7 +119,7 @@ TEST_F(UnmanagedTestFixture, ConnectResetsHardwareWithoutPlatformExtension) {
   ASSERT_TRUE(start.is_ok());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Init() performs 1 reset at boot, and initial disconnected event performs 1 reset (total 2).
   EXPECT_EQ(2u, reset_count->load());
@@ -127,7 +129,7 @@ TEST_F(UnmanagedTestFixture, ConnectResetsHardwareWithoutPlatformExtension) {
   // Trigger connect event: should trigger ResetHw() when transitioning from !power_on_
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().TriggerConnection(true); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(3u, reset_count->load());
 
   EXPECT_EQ(ZX_OK, dut_.StopDriver().status_value());
@@ -155,7 +157,7 @@ TEST_F(UnmanagedTestFixture, RedundantConnectSkipsHardwareResetWithoutPlatformEx
   ASSERT_TRUE(start.is_ok());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Init() performs 1 reset; initial connected event skips reset since power_on_ is already true.
   EXPECT_EQ(1u, reset_count->load());
@@ -165,7 +167,7 @@ TEST_F(UnmanagedTestFixture, RedundantConnectSkipsHardwareResetWithoutPlatformEx
   // A redundant connect event while already in powered state should not trigger a hardware reset.
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().TriggerConnection(true); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(1u, reset_count->load());
 
   EXPECT_EQ(ZX_OK, dut_.StopDriver().status_value());
@@ -193,7 +195,7 @@ TEST_F(UnmanagedTestFixture, DisconnectResetsHardwareWithoutPlatformExtension) {
   ASSERT_TRUE(start.is_ok());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Init() performs 1 reset; initial connected event skips redundant reset since power_on_ is
   // already true.
@@ -205,7 +207,7 @@ TEST_F(UnmanagedTestFixture, DisconnectResetsHardwareWithoutPlatformExtension) {
   dut_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.usb_phy().TriggerConnection(false); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(2u, reset_count->load());
 
   EXPECT_EQ(ZX_OK, dut_.StopDriver().status_value());
@@ -232,7 +234,7 @@ TEST_F(UnmanagedTestFixture, HotplugCycleResetsHardwareWithoutPlatformExtension)
   ASSERT_TRUE(start.is_ok());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Init() reset (1) + initial disconnected reset (1) = 2.
   EXPECT_EQ(2u, reset_count->load());
@@ -242,7 +244,7 @@ TEST_F(UnmanagedTestFixture, HotplugCycleResetsHardwareWithoutPlatformExtension)
   // 1. Initial connect
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().TriggerConnection(true); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(3u, reset_count->load());
 
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().completion()->Reset(); });
@@ -251,7 +253,7 @@ TEST_F(UnmanagedTestFixture, HotplugCycleResetsHardwareWithoutPlatformExtension)
   dut_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.usb_phy().TriggerConnection(false); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(4u, reset_count->load());
 
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().completion()->Reset(); });
@@ -259,7 +261,7 @@ TEST_F(UnmanagedTestFixture, HotplugCycleResetsHardwareWithoutPlatformExtension)
   // 3. Reconnect (replug)
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().TriggerConnection(true); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
   EXPECT_EQ(5u, reset_count->load());
 
   EXPECT_EQ(ZX_OK, dut_.StopDriver().status_value());
@@ -274,7 +276,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOffAndControllerStopped) {
   ASSERT_OK(StartDriverWithoutPlatformExtension());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Combination 1: power_on_ = false, controller_started_ = false.
   dut_.RunInEnvironmentTypeContext([](Environment& env) {
@@ -282,7 +284,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOffAndControllerStopped) {
     env.usb_phy().TriggerConnection(false);
   });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   gctl_read_count->store(0);
 
@@ -322,7 +324,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOnAndControllerStopped) {
   ASSERT_OK(StartDriverWithoutPlatformExtension());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Combination 2: power_on_ = true, controller_started_ = false.
   dut_.RunInEnvironmentTypeContext([](Environment& env) {
@@ -330,7 +332,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOnAndControllerStopped) {
     env.usb_phy().TriggerConnection(true);
   });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   gctl_read_count->store(0);
 
@@ -370,7 +372,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOffAndControllerStarted) {
   ASSERT_OK(StartDriverWithoutPlatformExtension());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
   ASSERT_TRUE(dci_service.is_ok()) << dci_service.status_string();
@@ -383,7 +385,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOffAndControllerStarted) {
     env.usb_phy().TriggerConnection(true);
   });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Combination 3: power_on_ = false, controller_started_ = true.
   dut_.RunInEnvironmentTypeContext([](Environment& env) {
@@ -391,7 +393,7 @@ TEST_F(UnmanagedTestFixture, InspectSkipsMmioWhenPowerOffAndControllerStarted) {
     env.usb_phy().TriggerConnection(false);
   });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   // Reset counter to observe only the subsequent Inspect query.
   gctl_read_count->store(0);
@@ -432,7 +434,7 @@ TEST_F(UnmanagedTestFixture, InspectSamplesMmioWhenPowerOnAndControllerStarted) 
   ASSERT_OK(StartDriverWithoutPlatformExtension());
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
   ASSERT_TRUE(dci_service.is_ok()) << dci_service.status_string();
@@ -445,7 +447,7 @@ TEST_F(UnmanagedTestFixture, InspectSamplesMmioWhenPowerOnAndControllerStarted) 
     env.usb_phy().TriggerConnection(true);
   });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(ZX_OK, WaitForPhy());
+  WaitForPhy();
 
   gctl_read_count->store(0);
 
@@ -1122,7 +1124,7 @@ TEST_P(Parameterized, TestHwVersion) {
   ASSERT_EQ(start.is_ok(), p.should_start);
 
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(WaitForPhy(), ZX_OK);
+  WaitForPhy();
 
   if (p.should_start) {
     EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
@@ -1189,7 +1191,7 @@ TEST_P(InterruptModeration, Values) {
     return;
   }
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
   ASSERT_OK(dci_service.status_value());
@@ -1252,7 +1254,7 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentSupportedVersion) {
     args.config(cfg.ToVmo());
   });
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_TRUE(drv.supports_gfladj());
@@ -1298,7 +1300,7 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentZeroValue) {
     args.config(cfg.ToVmo());
   });
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_TRUE(drv.supports_gfladj());
@@ -1344,7 +1346,7 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentRefclkLpmSelOnly) {
     args.config(cfg.ToVmo());
   });
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_TRUE(drv.supports_gfladj());
@@ -1387,7 +1389,7 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentUnsupportedVersion) {
     args.config(cfg.ToVmo());
   });
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_FALSE(drv.supports_gfladj());
@@ -1436,7 +1438,7 @@ TEST_F(UnmanagedTestFixture, UntypedDictionaryMetadataIgnored) {
   });
 
   ASSERT_OK(StartDriverWithoutPlatformExtension());
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([](Dwc3& drv) {
     EXPECT_EQ(Dwc3TestHelper::GetInterruptModeration(drv), 0u);
@@ -1471,7 +1473,7 @@ TEST_F(UnmanagedTestFixture, FrameLengthAdjustmentNoMetadata) {
     args.config(cfg.ToVmo());
   });
   ASSERT_OK(res);
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_TRUE(drv.supports_gfladj());
@@ -1495,7 +1497,7 @@ class UnmanagedWakeLeaseTestFixture : public UnmanagedTestFixture {
         });
     ASSERT_OK(start);
     dut_.runtime().RunUntilIdle();
-    ASSERT_OK(WaitForPhy());
+    WaitForPhy();
 
     dut_.RunInDriverContext([this, bypass_platform_extension](Dwc3& drv) {
       PlatformExtension* ext = this->GetPlatformExtension(drv);
@@ -1530,7 +1532,7 @@ class UnmanagedWakeLeaseTestFixture : public UnmanagedTestFixture {
     dut_.RunInEnvironmentTypeContext(
         [&](Environment& env) { env.usb_phy().TriggerConnection(true, std::move(lease_client)); });
     dut_.runtime().RunUntilIdle();
-    ASSERT_OK(WaitForPhy());
+    WaitForPhy();
 
     dut_.RunInDriverContext([](Dwc3& drv) {
       EXPECT_TRUE(Dwc3TestHelper::HasConnectionLease(drv));
@@ -1610,21 +1612,14 @@ class UnmanagedWakeLeaseTestFixture : public UnmanagedTestFixture {
     // connection watcher.
     dut_.RunInDriverContext([&](Dwc3& drv) { fake_dci.CompleteDeferredSetConnected(ZX_OK); });
     dut_.runtime().RunUntilIdle();
-    ASSERT_OK(WaitForPhy());
+    WaitForPhy();
 
     observed = 0;
     EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
     EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
-    // The drained report travels on the UsbPhy channel and may be processed by the fake PHY after
-    // the re-armed watcher; poll for exactly one more report than before the disconnect.
-    EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-        [&]() {
-          size_t reports = 0;
-          dut_.RunInEnvironmentTypeContext(
-              [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
-          return reports == disconnected_reports_after_connect + 1;
-        },
-        zx::duration::infinite()));
+    dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+      EXPECT_EQ(env.usb_phy().disconnected_reports(), disconnected_reports_after_connect + 1);
+    });
 
     if (!bypass_platform_extension) {
       dut_.RunInEnvironmentTypeContext([](Environment& env) {
@@ -1661,7 +1656,7 @@ TEST_F(UnmanagedWakeLeaseTestFixture, StopDriverWhileDisconnectInFlightPowersDow
   });
   ASSERT_OK(start);
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   FakeUsbDciInterface fake_dci;
   fake_dci.SetDeferSetConnectedFalse(true);
@@ -1680,7 +1675,7 @@ TEST_F(UnmanagedWakeLeaseTestFixture, StopDriverWhileDisconnectInFlightPowersDow
   dut_.RunInEnvironmentTypeContext(
       [&](Environment& env) { env.usb_phy().TriggerConnection(true, std::move(lease_client)); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInEnvironmentTypeContext([](Environment& env) { env.usb_phy().completion()->Reset(); });
   dut_.RunInEnvironmentTypeContext(
@@ -1936,6 +1931,7 @@ TEST_F(UnmanagedTestFixture, ResetHwRestoresPrtcapdirDevice) {
     args.config(cfg.ToVmo());
   });
   ASSERT_TRUE(start.is_ok());
+  WaitForPhy();
 
   dut_.RunInEnvironmentTypeContext([](Environment& env) {
     auto gctl =
@@ -1975,7 +1971,7 @@ TEST_F(UnmanagedTestFixture, Usb2OnlyModeConfiguredFromPhyMetadata) {
   });
   ASSERT_OK(start);
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   dut_.RunInDriverContext(
       [](Dwc3& drv) { EXPECT_EQ(drv.max_speed(), fdescriptor::UsbSpeed::kHigh); });
@@ -2006,7 +2002,7 @@ TEST_F(UnmanagedTestFixture, FailedConnectPowersDownNotifiesPhyAndRearmsWatcher)
                   args.config(cfg.ToVmo());
                 })
                 .status_value());
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   zx::eventpair lease_client, lease_peer;
   ASSERT_OK(zx::eventpair::create(0, &lease_client, &lease_peer));
@@ -2016,6 +2012,7 @@ TEST_F(UnmanagedTestFixture, FailedConnectPowersDownNotifiesPhyAndRearmsWatcher)
     disconnected_reports_before = env.usb_phy().disconnected_reports();
     env.usb_phy().completion()->Reset();
   });
+  EXPECT_EQ(disconnected_reports_before, 1u);
 
   // Force DCTL.CSFTRST to stay asserted so ResetHw() times out on connect.
   stuck_reset_test_.store(true);
@@ -2026,15 +2023,7 @@ TEST_F(UnmanagedTestFixture, FailedConnectPowersDownNotifiesPhyAndRearmsWatcher)
   dut_.runtime().RunUntilIdle();
 
   // Watcher must re-arm and PHY must receive ConnectStatusChanged(false) with core off.
-  ASSERT_OK(WaitForPhy());
-  EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t reports = 0;
-        dut_.RunInEnvironmentTypeContext(
-            [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
-        return reports == disconnected_reports_before + 1;
-      },
-      zx::duration::infinite()));
+  WaitForPhy();
 
   dut_.RunInEnvironmentTypeContext([&](Environment& env) {
     EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
@@ -2045,6 +2034,75 @@ TEST_F(UnmanagedTestFixture, FailedConnectPowersDownNotifiesPhyAndRearmsWatcher)
     EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
     EXPECT_FALSE(Dwc3TestHelper::HasConnectionLease(drv));
     EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 1u);
+  });
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+
+  stuck_reset_test_.store(false);
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, WaitForPhyAwaitsCrossChannelStatusReportOnFailedConnect) {
+  dut_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.usb_phy().set_defer_status_reports(true); });
+  auto restore_phy = fit::defer([this] {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.usb_phy().set_defer_status_reports(false);
+      env.usb_phy().FlushDeferredStatusReports();
+    });
+  });
+
+  auto wait_for_rearmed_before_report = [this] {
+    dut_.runtime().RunUntil([this] {
+      return dut_.RunInEnvironmentTypeContext<bool>([](Environment& env) {
+        return env.usb_phy().has_completer() && env.usb_phy().has_deferred_status_reports();
+      });
+    });
+  };
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+
+  // Force the cross-channel race order: ConnectionWatcher re-arms before FakeUsbPhy applies
+  // the startup UsbPhy.ConnectStatusChanged(false) report.
+  wait_for_rearmed_before_report();
+
+  EXPECT_FALSE(WaitForPhyWithTimeout(zx::msec(0)));
+
+  size_t disconnected_reports_before = 0;
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), 0u);
+    env.usb_phy().FlushDeferredStatusReports();
+    disconnected_reports_before = env.usb_phy().disconnected_reports();
+  });
+  WaitForPhy();
+  EXPECT_EQ(disconnected_reports_before, 1u);
+
+  // Repeat the cross-channel reordering on a failed connect.
+  stuck_reset_test_.store(true);
+  auto clear_stuck_reset = fit::defer([this] { stuck_reset_test_.store(false); });
+
+  zx::eventpair lease_client, lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &lease_client, &lease_peer));
+  dut_.RunInEnvironmentTypeContext(
+      [&](Environment& env) { env.usb_phy().TriggerConnection(true, std::move(lease_client)); });
+
+  wait_for_rearmed_before_report();
+
+  EXPECT_FALSE(WaitForPhyWithTimeout(zx::msec(0)));
+
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), disconnected_reports_before);
+    env.usb_phy().FlushDeferredStatusReports();
+  });
+
+  WaitForPhy();
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), disconnected_reports_before + 1);
   });
 
   zx_signals_t observed = 0;

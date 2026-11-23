@@ -449,6 +449,8 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
     if (expect_connection_status_observer_call_) {
       EXPECT_TRUE(connection_status_observer_called_);
       EXPECT_TRUE(completer_.has_value());
+      EXPECT_GE(total_status_reports(), expected_status_reports_);
+      EXPECT_GE(disconnected_reports_, expected_disconnected_reports_);
     }
   }
 
@@ -476,9 +478,25 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
     return expect_connection_status_observer_call_;
   }
   bool has_completer() const { return completer_.has_value(); }
+  bool status_reports_settled() const {
+    return total_status_reports() >= expected_status_reports_ &&
+           disconnected_reports_ >= expected_disconnected_reports_;
+  }
+
+  void set_defer_status_reports(bool defer) { defer_status_reports_ = defer; }
+  bool has_deferred_status_reports() const { return !deferred_status_reports_.empty(); }
+  void FlushDeferredStatusReports() {
+    while (!deferred_status_reports_.empty()) {
+      DeferredStatusReport pending = std::move(deferred_status_reports_.front());
+      deferred_status_reports_.pop();
+      RecordStatusReport(pending.connected);
+      pending.completer.Reply(zx::ok());
+    }
+  }
 
   void TriggerConnection(bool connected, zx::eventpair wake_lease = {}) {
     ZX_ASSERT(completer_.has_value());
+    ExpectStatusReportForWatcherReply(connected);
     fuchsia_hardware_usb_phy::ConnectionWatcherWatchConnectStatusChangedResponse response{{
         .connected = connected,
         .wake_lease = std::move(wake_lease),
@@ -496,13 +514,47 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
   size_t disconnected_reports() const { return disconnected_reports_; }
 
  private:
-  void ConnectStatusChanged(ConnectStatusChangedRequest& request,
-                            ConnectStatusChangedCompleter::Sync& completer) override {
-    if (request.connected()) {
+  struct DeferredStatusReport {
+    bool connected;
+    ConnectStatusChangedCompleter::Async completer;
+  };
+
+  size_t total_status_reports() const { return connected_reports_ + disconnected_reports_; }
+
+  // Advance expected_status_reports_ from max(expected, received) because
+  // Dwc3::ResetConfiguration() sends an unsolicited ConnectStatusChanged(true) on
+  // SET_CONFIGURATION without a ConnectionWatcher reply. A connected reply that fails Resume() or
+  // ResetHw() reports ConnectStatusChanged(false), so only !connected replies advance
+  // expected_disconnected_reports_. A !connected reply always reports ConnectStatusChanged(false),
+  // and this counter prevents an in-flight SET_CONFIGURATION ConnectStatusChanged(true) from
+  // satisfying it early.
+  void ExpectStatusReportForWatcherReply(bool connected) {
+    if (!expect_connection_status_observer_call_) {
+      return;
+    }
+    expected_status_reports_ = std::max(expected_status_reports_, total_status_reports()) + 1;
+    if (!connected) {
+      expected_disconnected_reports_ =
+          std::max(expected_disconnected_reports_, disconnected_reports_) + 1;
+    }
+  }
+
+  void RecordStatusReport(bool connected) {
+    if (connected) {
       ++connected_reports_;
     } else {
       ++disconnected_reports_;
     }
+  }
+
+  void ConnectStatusChanged(ConnectStatusChangedRequest& request,
+                            ConnectStatusChangedCompleter::Sync& completer) override {
+    if (defer_status_reports_) {
+      deferred_status_reports_.push(
+          {.connected = request.connected(), .completer = completer.ToAsync()});
+      return;
+    }
+    RecordStatusReport(request.connected());
     completer.Reply(zx::ok());
   }
 
@@ -514,6 +566,7 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
   void WatchConnectStatusChanged(WatchConnectStatusChangedRequest& request,
                                  WatchConnectStatusChangedCompleter::Sync& completer) override {
     if (!connection_status_observer_called_) {
+      ExpectStatusReportForWatcherReply(initial_connected_);
       fuchsia_hardware_usb_phy::ConnectionWatcherWatchConnectStatusChangedResponse response{{
           .connected = initial_connected_,
           .wake_lease = {},
@@ -540,10 +593,14 @@ class FakeUsbPhy : public fidl::Server<fphy::UsbPhy>, public fidl::Server<fphy::
   bool connection_status_observer_called_ = false;
   bool initial_connected_ = false;
   bool expect_connection_status_observer_call_ = true;
+  bool defer_status_reports_ = false;
   std::optional<WatchConnectStatusChangedCompleter::Async> completer_;
   libsync::Completion completion_;  // Signaled when the above completer_ is saved.
+  std::queue<DeferredStatusReport> deferred_status_reports_;
   size_t connected_reports_ = 0;
   size_t disconnected_reports_ = 0;
+  size_t expected_status_reports_ = 0;
+  size_t expected_disconnected_reports_ = 0;
 };
 
 class FakePath final : public fidl::Server<fhi::Path> {
@@ -702,6 +759,8 @@ class Environment : public fdf_testing::Environment {
 
   // Note: Only intended for teardown, does not restore default mock behaviors.
   void Reset() {
+    usb_phy_.set_defer_status_reports(false);
+    usb_phy_.FlushDeferredStatusReports();
     for (size_t i = 0; i < kRegCount; i++) {
       reg_region_[i * kRegSize].SetReadCallback([]() { return 0; });
       reg_region_[i * kRegSize].SetWriteCallback([](uint64_t value) {});
@@ -849,14 +908,8 @@ class TestFixture : public gtest_base {
  public:
   void TriggerConnectionPlugIn(::fuchsia_hardware_usb_descriptor::wire::UsbSpeed speed) {
     namespace fdescriptor = fuchsia_hardware_usb_descriptor;
-    // Wait for the mock PHY to establish connection observer registration.
-    // Relies on the test runtime's overarching test timeout to prevent flakiness under CI load.
-    dut_.runtime().RunUntil([&]() {
-      bool has_comp = false;
-      dut_.RunInEnvironmentTypeContext(
-          [&](Environment& env) { has_comp = env.usb_phy().has_completer(); });
-      return has_comp;
-    });
+    // Wait for both PHY channels to settle before triggering a new connection event.
+    WaitForPhy();
     dut_.RunInEnvironmentTypeContext([&](Environment& env) {
       auto& dsts_reg = env.reg_region()[DSTS::Get().addr()];
       dsts_reg.SetReadCallback([speed]() -> uint32_t {
@@ -869,9 +922,10 @@ class TestFixture : public gtest_base {
       env.usb_phy().TriggerConnection(true);
     });
 
-    // Deterministic synchronization: Wait for the driver dispatcher to process the event.
-    dut_.runtime().RunUntil(
-        [&]() { return dut_.RunInDriverContext<bool>([](Dwc3& drv) { return drv.power_on(); }); });
+    // Wait for both PHY channels to settle; ApplyConnectStatusChanged() sets power_on_ before
+    // either PHY FIDL call.
+    WaitForPhy();
+    dut_.RunInDriverContext([](Dwc3& drv) { EXPECT_TRUE(drv.power_on()); });
   }
 
   // Returns an RAII guard that restores DEPCMD register callbacks for the endpoint to their default
@@ -1002,7 +1056,7 @@ class TestFixture : public gtest_base {
                         args.config(cfg.ToVmo());
                       })
                       .is_ok());
-      ASSERT_EQ(WaitForPhy(), ZX_OK);
+      WaitForPhy();
     }
   }
 
@@ -1012,7 +1066,7 @@ class TestFixture : public gtest_base {
 
     dut_.runtime().RunUntilIdle();
     if (manage_lifetime) {
-      EXPECT_EQ(WaitForPhy(), ZX_OK);
+      WaitForPhy();
       EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
     }
 
@@ -1102,30 +1156,29 @@ class TestFixture : public gtest_base {
 
   fdf_testing::BackgroundDriverTest<Config> dut_;
 
-  // There's an inherent race in the way this test is set up between the three threads: the
-  // foreground testing thread, the background driver thread, and the environment thread the fakes
-  // are running on. Driving the driver's dispatcher to an idle state and then tearing down the test
-  // will race with the environment's dispatcher execution of the Watch handler. If the environment
-  // dispatcher is torn down before the side effects of the Watch handler execute, ~FakeUsbPhy()
-  // will sometimes fail. To resolve this race, the foreground testing thread needs to be
-  // synchronized against the environment thread and wait for the fakes to catch up.
-  zx_status_t WaitForPhy() {
-    bool expect = true;
-    dut_.RunInEnvironmentTypeContext(
-        [&](Environment& env) { expect = env.usb_phy().expect_connection_status_observer_call(); });
-    if (!expect) {
-      return ZX_OK;
-    }
-    return dut_.runtime().RunWithTimeoutOrUntil(
-               [&]() {
-                 bool has_comp = false;
-                 dut_.RunInEnvironmentTypeContext(
-                     [&](Environment& env) { has_comp = env.usb_phy().has_completer(); });
-                 return has_comp;
-               },
-               zx::duration::infinite())
-               ? ZX_OK
-               : ZX_ERR_TIMED_OUT;
+  // Synchronizes the foreground test thread with both FakeUsbPhy FIDL channels on the environment
+  // dispatcher: ConnectionWatcher.WatchConnectStatusChanged (re-armed hanging get) and
+  // UsbPhy.ConnectStatusChanged (status report). Separate Zircon channels have no cross-channel
+  // dispatch ordering guarantee, so waiting for both prevents stale report baselines and
+  // ~FakeUsbPhy teardown races.
+  void WaitForPhy() {
+    dut_.runtime().RunUntil([this] { return IsPhySettled(); });
+  }
+
+  // Bounded check used only by negative assertions verifying that WaitForPhy() does not return
+  // before UsbPhy.ConnectStatusChanged arrives.
+  bool WaitForPhyWithTimeout(zx::duration timeout) {
+    return dut_.runtime().RunWithTimeoutOrUntil([this] { return IsPhySettled(); }, timeout);
+  }
+
+ private:
+  bool IsPhySettled() {
+    bool ready = false;
+    dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+      ready = !env.usb_phy().expect_connection_status_observer_call() ||
+              (env.usb_phy().has_completer() && env.usb_phy().status_reports_settled());
+    });
+    return ready;
   }
 };
 
@@ -1303,16 +1356,13 @@ class UnmanagedTestFixture : public TestFixture<false> {
                     .is_ok());
 
     // Wait for driver to be powered on after potential restart to stabilize dispatcher
-    EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-        [&]() {
-          bool powered = false;
-          dut_.RunInDriverContext([&](Dwc3& drv) {
-            powered = (Dwc3TestHelper::GetDeviceState(drv) ==
-                       fuchsia_hardware_usb_policy::wire::DeviceState::kPowered);
-          });
-          return powered;
-        },
-        zx::duration::infinite()));
+    dut_.runtime().RunUntil([&] {
+      return dut_.RunInDriverContext<bool>([](Dwc3& drv) {
+        return Dwc3TestHelper::GetDeviceState(drv) ==
+               fuchsia_hardware_usb_policy::wire::DeviceState::kPowered;
+      });
+    });
+    WaitForPhy();
   }
 
   zx::result<> StartDriverWithoutPlatformExtension() {
@@ -1341,7 +1391,7 @@ class UnmanagedTestFixture : public TestFixture<false> {
       Dwc3TestHelper::SetEpRsrcId(drv, 0, 2);
       Dwc3TestHelper::SetEpRsrcId(drv, 1, 2);
     });
-    EXPECT_EQ(WaitForPhy(), ZX_OK);
+    WaitForPhy();
     EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
     dut_.RunInEnvironmentTypeContext([](Environment& env) { env.Reset(); });
   }

@@ -2967,7 +2967,7 @@ TEST_F(UnmanagedTestFixture, OnConnectStatusChangedConnect) {
   });
 
   ASSERT_TRUE(StartDriverWithoutPlatformExtension().is_ok());
-  ASSERT_EQ(WaitForPhy(), ZX_OK);
+  WaitForPhy();
 
   bool power_is_on = true;
   dut_.RunInDriverContext([&](Dwc3& drv) { power_is_on = Dwc3TestHelper::GetPowerOn(drv); });
@@ -2995,7 +2995,7 @@ TEST_F(UnmanagedTestFixture, OnConnectStatusChangedConnect) {
 // arrives from the PHY ConnectionWatcher.
 TEST_F(UnmanagedTestFixture, OnConnectStatusChangedDisconnect) {
   SetUpAndPowerOnDriver();
-  ASSERT_EQ(WaitForPhy(), ZX_OK);
+  WaitForPhy();
 
   bool power_is_on = false;
   dut_.RunInDriverContext([&](Dwc3& drv) { power_is_on = Dwc3TestHelper::GetPowerOn(drv); });

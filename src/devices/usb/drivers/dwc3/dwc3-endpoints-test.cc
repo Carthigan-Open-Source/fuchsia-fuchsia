@@ -1379,7 +1379,7 @@ TEST_P(Dwc3EndpointTransferSweepTest, DisconnectDuringActiveTransfer) {
     Dwc3TestHelper::HandleEpTransferStartedEvent(drv, ep_addr, kMockRsrcId);
   });
 
-  EXPECT_OK(WaitForPhy());
+  WaitForPhy();
 
   // Trigger disconnect
   this->dsts_val_.store(DSTS::Get()
@@ -5296,7 +5296,7 @@ TEST_P(Dwc3EndpointsTest, DisconnectWithoutDciEndsLeftoverTransferSynchronouslyA
   dut_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.usb_phy().TriggerConnection(false); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   // Verify DEPCMD::DEPENDXFER was issued synchronously (CMDIOC == 0) and DALEPENA bit was
   // cleared immediately while power_on_ was still true.
@@ -5457,7 +5457,7 @@ TEST_P(Dwc3EndpointsTest, DisconnectEndsTransferBeforeDciDrainAndCancelAllReplie
   // then is the PHY told and the hanging get re-armed.
   dut_.RunInDriverContext([&](Dwc3& drv) { fake_dci.CompleteDeferredSetConnected(ZX_OK); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   EXPECT_EQ(end_transfer_writes->load(), 1u);
   EXPECT_EQ(reset_count->load(), 1u);
@@ -5466,14 +5466,9 @@ TEST_P(Dwc3EndpointsTest, DisconnectEndsTransferBeforeDciDrainAndCancelAllReplie
     EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, ep_num));
     EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
   });
-  EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t reports = 0;
-        dut_.RunInEnvironmentTypeContext(
-            [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
-        return reports == disconnected_reports_before + 1;
-      },
-      zx::duration::infinite()));
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), disconnected_reports_before + 1);
+  });
 }
 
 // Cable unplug while a DEPSTRTXFER is still in flight (kStartingSingle / kStartingOngoing, no
@@ -5582,7 +5577,7 @@ TEST_P(Dwc3EndpointsTest, DisconnectWhileStartingReturnsRequestAndClearsStaleSta
 
   dut_.RunInDriverContext([&](Dwc3& drv) { fake_dci.CompleteDeferredSetConnected(ZX_OK); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
   dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv)); });
 
   // Plug back in: the endpoint must be configurable again, i.e. WaitForEndpointIdle() must not
@@ -5870,7 +5865,7 @@ TEST_P(Dwc3EndpointsTest, DisconnectWhileIdleBarrierPendingAbortsBarrierWithoutS
   dut_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.usb_phy().TriggerConnection(false); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
 
   // The barrier was aborted (idle == false) exactly once, EP0 was never started, the canceling
   // endpoint was drained in software (no second DEPENDXFER) and the stale cancel it recorded was
@@ -6083,19 +6078,14 @@ TEST_F(Dwc3EndpointsTestBase, DisconnectDrainStallIsReportedAndLateReplyStillPow
   // the stall is not counted a second time.
   dut_.RunInDriverContext([&](Dwc3& drv) { fake_dci.CompleteDeferredSetConnected(ZX_OK); });
   dut_.runtime().RunUntilIdle();
-  ASSERT_OK(WaitForPhy());
+  WaitForPhy();
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
     EXPECT_EQ(Dwc3TestHelper::GetDciDisconnectStallCount(drv), 1u);
   });
-  EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t reports = 0;
-        dut_.RunInEnvironmentTypeContext(
-            [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
-        return reports == disconnected_reports_before + 1;
-      },
-      zx::duration::infinite()));
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), disconnected_reports_before + 1);
+  });
 }
 
 TEST_F(Dwc3EndpointsTestBase, Ep0ResetWhileStartingSingleEndsStaleStartAndActivatesNewSetup) {
