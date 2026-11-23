@@ -1060,6 +1060,12 @@ impl FileOps for FuseFileObject {
         error!(ENODEV)
     }
 
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        self.passthrough_file
+            .upgrade()
+            .is_some_and(|f| f.ops().supports_shared_mmap_write_upgrade())
+    }
+
     fn wait_async(
         &self,
         _file: &FileObject,

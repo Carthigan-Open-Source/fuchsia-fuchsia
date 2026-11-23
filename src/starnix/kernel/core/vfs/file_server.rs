@@ -818,7 +818,9 @@ impl file::File for StarnixNodeConnection {
                     if flags.contains(fio::VmoFlags::READ) {
                         prot_flags |= ProtectionFlags::READ;
                     }
-                    if flags.contains(fio::VmoFlags::WRITE) {
+                    if flags.contains(fio::VmoFlags::WRITE)
+                        && !flags.contains(fio::VmoFlags::PRIVATE_CLONE)
+                    {
                         prot_flags |= ProtectionFlags::WRITE;
                     }
                     if flags.contains(fio::VmoFlags::EXECUTE) {
@@ -828,9 +830,26 @@ impl file::File for StarnixNodeConnection {
                     let vmo = memory.as_vmo().ok_or(zx::Status::NOT_SUPPORTED)?;
                     if flags.contains(fio::VmoFlags::PRIVATE_CLONE) {
                         let size = vmo.get_size()?;
-                        vmo.create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, size)
+                        let mut child_options = zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE;
+                        if !flags.contains(fio::VmoFlags::WRITE) {
+                            child_options |= zx::VmoChildOptions::NO_WRITE;
+                        }
+                        let child = vmo.create_child(child_options, 0, size)?;
+                        if !flags.contains(fio::VmoFlags::READ) {
+                            let rights = child.basic_info()?.rights - zx::Rights::READ;
+                            child.replace_handle(rights)
+                        } else {
+                            Ok(child)
+                        }
                     } else {
-                        vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)
+                        let mut rights = memory.get_rights();
+                        if !flags.contains(fio::VmoFlags::READ) {
+                            rights.remove(zx::Rights::READ);
+                        }
+                        if !flags.contains(fio::VmoFlags::WRITE) {
+                            rights.remove(zx::Rights::WRITE | zx::Rights::RESIZE);
+                        }
+                        vmo.duplicate_handle(rights)
                     }
                 })()
                 .map_err(|e| from_status_like_fdio!(e))

@@ -42,7 +42,7 @@ use starnix_types::ownership::Releasable;
 use starnix_uapi::arc_key::WeakKey;
 use starnix_uapi::as_any::AsAny;
 use starnix_uapi::auth::{CAP_FOWNER, CAP_SYS_RAWIO};
-use starnix_uapi::errors::{EAGAIN, ETIMEDOUT, Errno};
+use starnix_uapi::errors::{EACCES, EAGAIN, EPERM, EROFS, ETIMEDOUT, Errno};
 use starnix_uapi::file_lease::FileLeaseType;
 use starnix_uapi::file_mode::Access;
 use starnix_uapi::inotify_mask::InotifyMask;
@@ -241,6 +241,17 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         _prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
         error!(ENODEV)
+    }
+
+    /// Whether `default_mmap` should speculatively request `ProtectionFlags::WRITE` when creating
+    /// a `MAP_SHARED` mapping on a writable file whose requested `prot_flags` omit `WRITE`, so a
+    /// subsequent `mprotect(PROT_WRITE)` can upgrade the mapping.
+    ///
+    /// Defaults to `false` so remote files (which cache only read-only and read-exec handles) and
+    /// special objects (such as BPF maps) do not pay uncached `WRITE` fetches or receive
+    /// unexpected writable handles on `PROT_READ` mmaps.
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        false
     }
 
     /// Responds to an mmap call. The default implementation calls [`Self::get_memory`] to get a VMO
@@ -540,6 +551,10 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
         self.deref().get_memory(file, current_task, length, prot)
+    }
+
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        self.deref().supports_shared_mmap_write_upgrade()
     }
 
     fn mmap(
@@ -1264,9 +1279,69 @@ pub fn default_mmap(
     let min_memory_size = (memory_offset as usize)
         .checked_add(round_up_to_system_page_size(length)?)
         .ok_or_else(|| errno!(EINVAL))?;
-    let mut memory = if options.contains(MappingOptions::SHARED) {
+
+    // Write guard is necessary only for shared mappings. Note that this doesn't depend on
+    // `prot_flags` since these can be changed later with `mprotect()`.
+    let mut file_write_guard = if options.contains(MappingOptions::SHARED) && file.can_write() {
+        let node = &file.name.entry.node;
+        let state = node.write_guard_state.lock();
+
+        // `F_SEAL_WRITE` blocks any `MAP_SHARED` mapping on a writable file.
+        // `F_SEAL_FUTURE_WRITE` allows `mmap(PROT_READ)`, but blocks `mprotect(PROT_WRITE)`.
+        let seals = state.get_seals().unwrap_or(SealFlags::empty());
+        if seals.contains(SealFlags::WRITE) {
+            return error!(EPERM);
+        }
+        if seals.contains(SealFlags::FUTURE_WRITE) && !prot_flags.contains(ProtectionFlags::WRITE) {
+            None
+        } else {
+            Some(FileWriteGuardMode::WriteMapping)
+        }
+    } else {
+        None
+    };
+
+    let memory = if options.contains(MappingOptions::SHARED) {
         fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetSharedVmo");
-        file.ops.get_memory(file, current_task, Some(min_memory_size), prot_flags)?
+        let memory = if file_write_guard == Some(FileWriteGuardMode::WriteMapping)
+            && !prot_flags.contains(ProtectionFlags::WRITE)
+            && file.ops.supports_shared_mmap_write_upgrade()
+        {
+            match file.ops.get_memory(
+                file,
+                current_task,
+                Some(min_memory_size),
+                prot_flags | ProtectionFlags::WRITE,
+            ) {
+                Ok(memory) => memory,
+                // Falling back to `prot_flags` without `WRITE` on `EACCES`, `EPERM`, or `EROFS`
+                // allows `O_RDWR` wrappers (such as overlayfs, loop, or FUSE passthrough) over
+                // `O_RDONLY` or `F_SEAL_FUTURE_WRITE` backing files to map read-only, with
+                // subsequent `mprotect(PROT_WRITE)` failing with `EACCES`. Direct `F_SEAL_WRITE`
+                // files are rejected above; wrapped `F_SEAL_WRITE` files also fall back to a
+                // non-upgradable read-only mapping here because `get_memory` does not distinguish
+                // `F_SEAL_WRITE` from `F_SEAL_FUTURE_WRITE`. Other errors propagate directly.
+                Err(e) if matches!(e.code, EACCES | EPERM | EROFS) => {
+                    file_write_guard = None;
+                    file.ops.get_memory(file, current_task, Some(min_memory_size), prot_flags)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            file.ops.get_memory(file, current_task, Some(min_memory_size), prot_flags)?
+        };
+        let write_rights = zx::Rights::WRITE | zx::Rights::RESIZE;
+        if file_write_guard.is_none() && memory.get_rights().intersects(write_rights) {
+            // Ensure `WRITE` and `RESIZE` are removed when `F_SEAL_FUTURE_WRITE` or a read-only
+            // fallback disallows future `mprotect(PROT_WRITE)`.
+            Arc::new(
+                memory
+                    .duplicate_handle(memory.get_rights() - write_rights)
+                    .map_err(impossible_error)?,
+            )
+        } else {
+            memory
+        }
     } else {
         // TODO(tbodt): Use PRIVATE_CLONE to have the filesystem server do the clone for us.
         let base_prot_flags = (prot_flags | ProtectionFlags::READ) - ProtectionFlags::WRITE;
@@ -1297,35 +1372,6 @@ pub fn default_mmap(
             fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "GetPrivateWritableVmo");
             Arc::new(memory.create_private_child().map_err(MemoryManager::get_errno_for_map_err)?)
         }
-    };
-
-    // Write guard is necessary only for shared mappings. Note that this doesn't depend on
-    // `prot_flags` since these can be changed later with `mprotect()`.
-    let file_write_guard = if options.contains(MappingOptions::SHARED) && file.can_write() {
-        let node = &file.name.entry.node;
-        let state = node.write_guard_state.lock();
-
-        // `F_SEAL_FUTURE_WRITE` should allow `mmap(PROT_READ)`, but block
-        // `mprotect(PROT_WRITE)`. This is different from `F_SEAL_WRITE`, which blocks
-        // `mmap(PROT_READ)`. To handle this case correctly remove `WRITE` right from the
-        // VMO handle to ensure `mprotect(PROT_WRITE)` fails.
-        let seals = state.get_seals().unwrap_or(SealFlags::empty());
-        if seals.contains(SealFlags::FUTURE_WRITE)
-            && !seals.contains(SealFlags::WRITE)
-            && !prot_flags.contains(ProtectionFlags::WRITE)
-        {
-            let mut new_rights = zx::Rights::VMO_DEFAULT - zx::Rights::WRITE;
-            if prot_flags.contains(ProtectionFlags::EXEC) {
-                new_rights |= zx::Rights::EXECUTE;
-            }
-            memory = Arc::new(memory.duplicate_handle(new_rights).map_err(impossible_error)?);
-
-            None
-        } else {
-            Some(FileWriteGuardMode::WriteMapping)
-        }
-    } else {
-        None
     };
 
     current_task.mm()?.map_memory(
@@ -1430,6 +1476,9 @@ impl FileOps for ProxyFileOps {
     }
     fn can_map_executable(&self) -> bool {
         self.0.ops().can_map_executable()
+    }
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        self.0.ops().supports_shared_mmap_write_upgrade()
     }
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.0.ops().flush(&self.0, current_task);

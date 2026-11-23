@@ -1250,6 +1250,10 @@ impl FileOps for OverlayFile {
             file.ops().get_memory(file, current_task, length, prot)
         })
     }
+
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        self.state.read().file().ops().supports_shared_mmap_write_upgrade()
+    }
 }
 
 pub fn new_overlay_fs(

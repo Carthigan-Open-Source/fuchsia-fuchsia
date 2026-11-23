@@ -397,6 +397,10 @@ impl FileOps for LoopDeviceFile {
         }
     }
 
+    fn supports_shared_mmap_write_upgrade(&self) -> bool {
+        self.device.backing_file().is_some_and(|f| f.ops().supports_shared_mmap_write_upgrade())
+    }
+
     fn get_memory(
         &self,
         _file: &FileObject,

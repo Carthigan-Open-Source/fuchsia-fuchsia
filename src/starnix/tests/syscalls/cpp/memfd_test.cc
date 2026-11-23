@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -41,6 +42,10 @@
 
 #if !defined(MFD_EXEC)
 #define MFD_EXEC 0x0010U
+#endif
+
+#if !defined(F_SEAL_WRITE)
+#define F_SEAL_WRITE 0x0008
 #endif
 
 #if !defined(F_SEAL_FUTURE_WRITE)
@@ -109,6 +114,44 @@ TEST_F(MemfdTest, MapWritableThenSealFutureWrite) {
 
   // `F_SEAL_FUTURE_WRITE` should still succeed when there are writable mappings.
   ASSERT_EQ(fcntl(fd_.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE), 0);
+}
+
+TEST_F(MemfdTest, SealWriteBlocksSharedReadMmap) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  ASSERT_EQ(ftruncate(fd_.get(), static_cast<off_t>(page_size)), 0) << strerror(errno);
+  ASSERT_EQ(fcntl(fd_.get(), F_ADD_SEALS, F_SEAL_WRITE), 0) << strerror(errno);
+
+  // `F_SEAL_WRITE` always blocks writable shared mappings on a writable fd.
+  void* shared_rw = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_.get(), 0);
+  EXPECT_EQ(shared_rw, MAP_FAILED);
+  EXPECT_EQ(errno, EPERM);
+  if (shared_rw != MAP_FAILED) {
+    ASSERT_EQ(munmap(shared_rw, page_size), 0) << strerror(errno);
+  }
+
+  // Depending on Linux kernel version, `F_SEAL_WRITE` either rejects read-only `MAP_SHARED`
+  // mappings on a writable fd with `EPERM`, or permits the mapping while clearing `VM_MAYWRITE`
+  // so `mprotect(PROT_WRITE)` fails with `EACCES`.
+  void* shared_ro = mmap(nullptr, page_size, PROT_READ, MAP_SHARED, fd_.get(), 0);
+  if (shared_ro == MAP_FAILED) {
+    EXPECT_EQ(errno, EPERM);
+  } else {
+    EXPECT_EQ(mprotect(shared_ro, page_size, PROT_READ | PROT_WRITE), -1);
+    EXPECT_EQ(errno, EACCES);
+    ASSERT_EQ(munmap(shared_ro, page_size), 0) << strerror(errno);
+  }
+
+  // Copy-on-write private mappings still succeed and can be upgraded to writable.
+  void* priv = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE, fd_.get(), 0);
+  ASSERT_NE(priv, MAP_FAILED) << strerror(errno);
+  auto unmap_priv = fit::defer([&] { EXPECT_EQ(munmap(priv, page_size), 0) << strerror(errno); });
+  ASSERT_EQ(mprotect(priv, page_size, PROT_READ | PROT_WRITE), 0) << strerror(errno);
+  *static_cast<volatile char*>(priv) = 'x';
+  EXPECT_EQ(*static_cast<volatile char*>(priv), 'x');
+
+  char file_byte = 0;
+  ASSERT_EQ(pread(fd_.get(), &file_byte, sizeof(file_byte), 0), 1) << strerror(errno);
+  EXPECT_EQ(file_byte, 0);
 }
 
 TEST_F(MemfdTest, ChmodWithNOEXEC) {

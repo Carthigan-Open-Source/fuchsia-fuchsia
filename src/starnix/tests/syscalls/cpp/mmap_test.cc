@@ -2002,6 +2002,52 @@ TEST(Mprotect, GrowTempFilePermissions) {
   ASSERT_EQ(0, unlink(path.c_str()));
 }
 
+TEST(Mprotect, SharedReadMappingUpgradeOnRdwrFile) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  char* tmp = getenv("TEST_TMPDIR");
+  std::string dir = tmp == nullptr ? "/tmp" : std::string(tmp);
+  std::string path = dir + "/shared_read_mapping_upgrade_on_rdwr_file";
+
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  auto cleanup_file = fit::defer([&] {
+    fd.reset();
+    EXPECT_EQ(unlink(path.c_str()), 0) << strerror(errno);
+  });
+
+  char init = 'a';
+  ASSERT_EQ(write(fd.get(), &init, sizeof(init)), 1) << strerror(errno);
+  ASSERT_EQ(ftruncate(fd.get(), static_cast<off_t>(page_size)), 0) << strerror(errno);
+
+  void* shared_ptr = mmap(nullptr, page_size, PROT_READ, MAP_SHARED, fd.get(), 0);
+  ASSERT_NE(shared_ptr, MAP_FAILED) << strerror(errno);
+  auto unmap_shared =
+      fit::defer([&] { EXPECT_EQ(munmap(shared_ptr, page_size), 0) << strerror(errno); });
+
+  auto* shared_bytes = static_cast<volatile char*>(shared_ptr);
+  EXPECT_EQ(*shared_bytes, 'a');
+  ASSERT_EQ(mprotect(shared_ptr, page_size, PROT_READ | PROT_WRITE), 0) << strerror(errno);
+  *shared_bytes = 'b';
+
+  char file_byte = 0;
+  ASSERT_EQ(pread(fd.get(), &file_byte, sizeof(file_byte), 0), 1) << strerror(errno);
+  EXPECT_EQ(file_byte, 'b');
+
+  void* private_ptr = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE, fd.get(), 0);
+  ASSERT_NE(private_ptr, MAP_FAILED) << strerror(errno);
+  auto unmap_private =
+      fit::defer([&] { EXPECT_EQ(munmap(private_ptr, page_size), 0) << strerror(errno); });
+
+  auto* private_bytes = static_cast<volatile char*>(private_ptr);
+  EXPECT_EQ(*private_bytes, 'b');
+  ASSERT_EQ(mprotect(private_ptr, page_size, PROT_READ | PROT_WRITE), 0) << strerror(errno);
+  *private_bytes = 'c';
+  EXPECT_EQ(*private_bytes, 'c');
+
+  ASSERT_EQ(pread(fd.get(), &file_byte, sizeof(file_byte), 0), 1) << strerror(errno);
+  EXPECT_EQ(file_byte, 'b');
+}
+
 TEST_F(MMapProcTest, MprotectFailureIsConsistent) {
   // Test that even if mprotect fails, we either see the new mapping or the old
   // one, and the accesses are consistent with what is reported by the kernel.
