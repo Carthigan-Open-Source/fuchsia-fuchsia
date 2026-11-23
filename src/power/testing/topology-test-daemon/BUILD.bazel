@@ -22,7 +22,6 @@ exports_files(
 
 rustc_binary(
     name = "bin",
-    testonly = True,
     srcs = [
         "src/main.rs",
         "src/topology_test_daemon.rs",
@@ -50,7 +49,6 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "bin_packaged",
-    testonly = True,
     binary = ":bin",
     binary_name = "topology_test_daemon",
 )
@@ -68,7 +66,6 @@ fx_component_manifest(
 
 fx_component(
     name = "component",
-    testonly = True,
     compiled_manifest = ":manifest",
     visibility = [
         "//src/power/bench/power_framework:__pkg__",

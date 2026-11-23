@@ -7,7 +7,6 @@ executable("iotime") {
     ":*",
     "//src/devices/block/bin:*",
   ]
-  testonly = true
   sources = [ "iotime.cc" ]
   deps = [
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",

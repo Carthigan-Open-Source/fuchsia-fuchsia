@@ -8,7 +8,6 @@ import("//build/components.gni")
 # `//src/storage/lib/vfs/rust:vfs_dylib` is no longer dual-built across GN and
 # Bazel.
 fuchsia_package("package") {
-  testonly = true
   package_name = "topology-test-daemon"
   deps = [ ":component" ]
 }
@@ -39,7 +38,6 @@ fuchsia_package("package") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_binary("bin") {
-  testonly = true
   sources = [
     "src/main.rs",
     "src/topology_test_daemon.rs",
@@ -71,7 +69,6 @@ fuchsia_component_manifest("manifest") {
 }
 
 fuchsia_component("component") {
-  testonly = true
   cm_label = ":manifest"
   visibility = [
     ":*",

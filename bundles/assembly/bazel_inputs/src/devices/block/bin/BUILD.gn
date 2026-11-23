@@ -5,6 +5,5 @@
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 
 export_fuchsia_package_to_bazel("block_tools") {
-  testonly = true
   package = "//src/devices/block/bin:block_tools"
 }

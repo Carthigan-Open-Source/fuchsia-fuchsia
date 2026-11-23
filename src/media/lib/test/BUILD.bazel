@@ -8,7 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 fx_cc_library(
     name = "codec_buffer",
-    testonly = True,
     srcs = ["codec_buffer.cc"],
     hdrs = ["include/lib/media/test/codec_buffer.h"],
     implementation_deps = [

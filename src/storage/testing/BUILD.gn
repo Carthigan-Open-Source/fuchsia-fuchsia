@@ -25,7 +25,6 @@ group("storage_driver_test_realm") {
 }
 
 source_set("storage_driver_test_support") {
-  testonly = true
   sources = [
     "fvm.cc",
     "fvm.h",

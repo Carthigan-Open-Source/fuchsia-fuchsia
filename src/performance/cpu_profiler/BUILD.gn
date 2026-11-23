@@ -47,7 +47,6 @@ source_set("lib") {
 }
 
 executable("bin") {
-  testonly = true
   output_name = "cpu_profiler"
 
   sources = [
@@ -69,14 +68,12 @@ executable("bin") {
 }
 
 fuchsia_component("cpu_profiler_component") {
-  testonly = true
   component_name = "cpu_profiler"
   manifest = "meta/cpu_profiler.cml"
   deps = [ ":bin" ]
 }
 
 fuchsia_package("cpu_profiler") {
-  testonly = true
   deps = [ ":cpu_profiler_component" ]
   subpackages = [ "//src/performance/profiler_session_manager" ]
 }

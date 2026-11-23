@@ -7,7 +7,6 @@ import("//build/assembly/bootfs_files_for_assembly.gni")
 # Binary BootFS assembly inputs stay in GN until Bazel BootFS binary support
 # lands.
 bootfs_files_for_assembly("bootfs") {
-  testonly = true
   deps = [ ":tee-test" ]
 }
 
@@ -36,14 +35,13 @@ bootfs_files_for_assembly("bootfs") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-cc_test_executable("tee-test") {
+executable("tee-test") {
   sources = [ "tee-test.c" ]
+  configs += [ "//build/config/lto:no-fat-lto-objects-linking" ]
   visibility = [ ":*" ]
   deps = [
     "//sdk/lib/fdio",
     "//src/security/lib/tee/tee-client-api",
     "//src/zircon/lib/zircon",
   ]
-  testonly = true
-  emit_tool_path = false
 }

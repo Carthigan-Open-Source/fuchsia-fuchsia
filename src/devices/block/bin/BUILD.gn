@@ -15,7 +15,6 @@ group("tests") {
 }
 
 fuchsia_package("block_tools") {
-  testonly = true
   deps = [
     "biotime",
     "gpt",

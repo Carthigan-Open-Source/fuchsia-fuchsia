@@ -33,7 +33,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
   source_set("codec_buffer") {
-    testonly = true
     sources = [ "codec_buffer.cc" ]
     public = [ "include/lib/media/test/codec_buffer.h" ]
     deps = [

@@ -5,6 +5,5 @@
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 
 export_fuchsia_package_to_bazel("cpu_profiler") {
-  testonly = true
   package = "//src/performance/cpu_profiler"
 }

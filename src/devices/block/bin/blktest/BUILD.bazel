@@ -2,17 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-fx_cc_test_binary(
+fx_cc_binary(
     name = "blktest",
     srcs = [
         "blktest.cc",
         "blktest.h",
         "main.c",
     ],
+    build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
     visibility = [
         "//src/devices/block/drivers/ftl/tests:__pkg__",
         "//src/devices/block/drivers/usb-mass-storage:__pkg__",
