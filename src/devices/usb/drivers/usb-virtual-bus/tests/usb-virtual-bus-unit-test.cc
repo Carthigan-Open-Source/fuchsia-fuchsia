@@ -108,24 +108,6 @@ class EndpointHandler : public fidl::SyncEventHandler<fendpoint::Endpoint> {
     expected_on_completion_.emplace(std::move(fn));
   }
 
-  // Helper functions for common expected OnCompletions
-  static ExpectedOnCompletionFnType ExpectOnCompletionDirect(size_t data_size, bool validate_data) {
-    return [data_size, validate_data](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
-      ASSERT_EQ(event.completion().size(), 1UL);
-      ASSERT_EQ(event.completion()[0].status(), ZX_OK);
-      ASSERT_EQ(event.completion()[0].transfer_size(), data_size);
-      if (validate_data) {
-        const auto& data = *event.completion()[0].request()->data();
-        ASSERT_EQ(data.size(), 1UL);
-        ASSERT_EQ(data[0].offset(), 0UL);
-        ASSERT_EQ(data[0].buffer()->Which(), frequest::Buffer::Tag::kData);
-        for (size_t i = 0; i < data_size; i++) {
-          ASSERT_EQ(data[0].buffer()->data().value()[i], static_cast<uint8_t>(i));
-        }
-      }
-    };
-  }
-
   static ExpectedOnCompletionFnType ExpectOnCompletionVmo(size_t data_size,
                                                           uint8_t* data_ptr = nullptr) {
     return [data_size, data_ptr](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
@@ -164,6 +146,7 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
 
   void ExpectControl() { expected_control_++; }
   libsync::Completion& wait_for_control() { return wait_for_control_; }
+  std::vector<uint8_t> last_control_write() const { return last_control_write_; }
 
   void set_set_connected_status(zx_status_t status) { set_connected_status_ = status; }
 
@@ -176,9 +159,13 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
     }
     expected_control_--;
 
-    std::vector<uint8_t> control_data(request.setup().w_length());
-    for (size_t i = 0; i < request.setup().w_length(); i++) {
-      control_data[i] = static_cast<uint8_t>(i);
+    last_control_write_ = request.write();
+    std::vector<uint8_t> control_data;
+    if (usb_request_is_in(request.setup().bm_request_type())) {
+      control_data.resize(request.setup().w_length());
+      for (size_t i = 0; i < request.setup().w_length(); i++) {
+        control_data[i] = static_cast<uint8_t>(i);
+      }
     }
     completer.Reply(zx::ok(std::move(control_data)));
   }
@@ -198,6 +185,7 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
   std::optional<ControlCompleter::Async> store_completer_;
   libsync::Completion wait_for_control_;
   zx_status_t set_connected_status_ = ZX_OK;
+  std::vector<uint8_t> last_control_write_;
 };
 
 class TestEnvironment : public fdf_testing::Environment {
@@ -227,7 +215,13 @@ class UsbVirtualBusTest : public testing::Test {
                             fdf::Dispatcher::GetCurrent()->async_dispatcher());
   }
 
-  void TearDown() override { ASSERT_TRUE(driver_test_.StopDriver().is_ok()); }
+  void TearDown() override {
+    ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+    for (const auto& [addr, size] : mapped_vmos_) {
+      EXPECT_EQ(zx::vmar::root_self()->unmap(addr, size), ZX_OK);
+    }
+    mapped_vmos_.clear();
+  }
 
   zx_status_t ManualOnStartDci() {
     libsync::Completion done;
@@ -328,21 +322,31 @@ class UsbVirtualBusTest : public testing::Test {
     return std::move(client_end);
   }
 
-  // Registers one VMO
-  std::pair<uint8_t*, zx::vmo> RegisterVmo(fidl::SyncClient<fendpoint::Endpoint>& client,
-                                           size_t data_size, size_t id = 1) {
+  // Registers one VMO and records its mapping for cleanup in TearDown().
+  zx::result<uint8_t*> RegisterVmo(fidl::SyncClient<fendpoint::Endpoint>& client, size_t data_size,
+                                   size_t id = 1) {
     std::vector<fendpoint::VmoInfo> vmo_infos;
     vmo_infos.emplace_back(std::move(fendpoint::VmoInfo().id(id).size(data_size)));
     auto result = client->RegisterVmos({std::move(vmo_infos)});
-    EXPECT_TRUE(result.is_ok());
-    EXPECT_EQ(result->vmos().size(), 1UL);
-    EXPECT_EQ(result->vmos()[0].id(), id);
+    if (!result.is_ok()) {
+      ADD_FAILURE() << "RegisterVmos failed: " << result.error_value().FormatDescription();
+      return zx::error(result.error_value().status());
+    }
+    if (result->vmos().size() != 1UL || result->vmos()[0].id() != id ||
+        !result->vmos()[0].vmo().has_value()) {
+      ADD_FAILURE() << "Unexpected RegisterVmos response";
+      return zx::error(ZX_ERR_INTERNAL);
+    }
     zx::vmo vmo = std::move(*result->vmos()[0].vmo());
-    zx_vaddr_t mapped_addr;
-    EXPECT_EQ(zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, data_size,
-                                         &mapped_addr),
-              ZX_OK);
-    return {reinterpret_cast<uint8_t*>(mapped_addr), std::move(vmo)};
+    zx_vaddr_t mapped_addr = 0;
+    zx_status_t status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0,
+                                                    data_size, &mapped_addr);
+    if (status != ZX_OK) {
+      ADD_FAILURE() << "vmar::map failed: " << zx_status_get_string(status);
+      return zx::error(status);
+    }
+    mapped_vmos_.emplace_back(mapped_addr, data_size);
+    return zx::ok(reinterpret_cast<uint8_t*>(mapped_addr));
   }
 
   fdf_testing::BackgroundDriverTest<UsbVirtualBusTestConfig>& driver_test() { return driver_test_; }
@@ -353,6 +357,7 @@ class UsbVirtualBusTest : public testing::Test {
  private:
   fdf_testing::BackgroundDriverTest<UsbVirtualBusTestConfig> driver_test_;
   fidl::WireSharedClient<fuchsia_hardware_usb_virtual_bus::Bus> virtual_bus_async_;
+  std::vector<std::pair<zx_vaddr_t, size_t>> mapped_vmos_;
 };
 
 TEST_F(UsbVirtualBusTest, LifecycleTest) {
@@ -796,30 +801,10 @@ TEST_F(UsbVirtualBusTest, FidlControlRequestTest) {
       ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
   EndpointHandler event_handler;
 
-  // Direct data transfer
-  {
-    std::vector<frequest::Request> requests;
-    requests.emplace_back(std::move(frequest::Request().information(
-        frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
-            fdescriptor::UsbSetup()
-                .bm_request_type(kStandardDeviceIn)
-                .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
-                .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
-                .w_index(0)
-                .w_length(sizeof(usb_device_descriptor_t)))))));
-
-    driver_test().RunInEnvironmentTypeContext(
-        [](TestEnvironment& env) { return env.dci_.ExpectControl(); });
-    ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
-
-    event_handler.ExpectOnCompletion(
-        EndpointHandler::ExpectOnCompletionDirect(sizeof(usb_device_descriptor_t), true));
-    ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
-  }
-
   // VMO data transfer
   {
-    auto [data_ptr, vmo] = RegisterVmo(ep_client, sizeof(usb_device_descriptor_t));
+    auto data_ptr = RegisterVmo(ep_client, sizeof(usb_device_descriptor_t));
+    ASSERT_TRUE(data_ptr.is_ok());
 
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
@@ -843,7 +828,7 @@ TEST_F(UsbVirtualBusTest, FidlControlRequestTest) {
     ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
 
     event_handler.ExpectOnCompletion(
-        EndpointHandler::ExpectOnCompletionVmo(sizeof(usb_device_descriptor_t), data_ptr));
+        EndpointHandler::ExpectOnCompletionVmo(sizeof(usb_device_descriptor_t), *data_ptr));
     ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
   }
 }
@@ -858,7 +843,8 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestTest) {
   EndpointHandler device_event_handler;
 
   static constexpr size_t kDataSize = 14;
-  auto [device_data, device_vmo] = RegisterVmo(device_ep, kDataSize);
+  auto device_data = RegisterVmo(device_ep, kDataSize);
+  ASSERT_TRUE(device_data.is_ok());
 
   {
     std::vector<frequest::Request> requests;
@@ -872,9 +858,10 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestTest) {
     ASSERT_TRUE(device_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
-  auto [host_data, host_vmo] = RegisterVmo(host_ep, kDataSize);
+  auto host_data = RegisterVmo(host_ep, kDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   for (size_t i = 0; i < kDataSize; i++) {
-    static_cast<uint8_t*>(host_data)[i] = static_cast<uint8_t>(i);
+    (*host_data)[i] = static_cast<uint8_t>(i);
   }
 
   {
@@ -893,7 +880,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestTest) {
   ASSERT_TRUE(host_ep.HandleOneEvent(host_event_handler).ok());
 
   device_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionVmo(kDataSize, device_data));
+      EndpointHandler::ExpectOnCompletionVmo(kDataSize, *device_data));
   ASSERT_TRUE(device_ep.HandleOneEvent(device_event_handler).ok());
 }
 
@@ -907,13 +894,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestTest) {
   EndpointHandler device_event_handler;
 
   static constexpr size_t kDataSize = kMaxPacketSize;
+  auto host_data = RegisterVmo(host_ep, kDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kDataSize)))
-        .offset(0)
-        .size(kDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -922,17 +908,15 @@ TEST_F(UsbVirtualBusTest, FidlInRequestTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
+  auto device_data = RegisterVmo(device_ep, kDataSize);
+  ASSERT_TRUE(device_data.is_ok());
+  for (size_t i = 0; i < kDataSize; i++) {
+    (*device_data)[i] = static_cast<uint8_t>(i);
+  }
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    std::vector<uint8_t> data(kDataSize);
-    for (size_t i = 0; i < kDataSize; i++) {
-      data[i] = static_cast<uint8_t>(i);
-    }
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::move(data)))
-        .offset(0)
-        .size(kDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -941,11 +925,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestTest) {
     ASSERT_TRUE(device_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
-  host_event_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionDirect(kDataSize, true));
+  host_event_handler.ExpectOnCompletion(
+      EndpointHandler::ExpectOnCompletionVmo(kDataSize, *host_data));
   ASSERT_TRUE(host_ep.HandleOneEvent(host_event_handler).ok());
 
   device_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionDirect(kDataSize, false));
+      EndpointHandler::ExpectOnCompletionVmo(kDataSize, nullptr));
   ASSERT_TRUE(device_ep.HandleOneEvent(device_event_handler).ok());
 }
 
@@ -960,7 +945,8 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestUnderflowTransferTest) {
 
   static constexpr size_t kDeviceDataSize = 14;
   static constexpr size_t kHostDataSize = 12;
-  auto [device_data, device_vmo] = RegisterVmo(device_ep, kDeviceDataSize);
+  auto device_data = RegisterVmo(device_ep, kDeviceDataSize);
+  ASSERT_TRUE(device_data.is_ok());
 
   {
     std::vector<frequest::Request> requests;
@@ -974,9 +960,10 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestUnderflowTransferTest) {
     ASSERT_TRUE(device_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
-  auto [host_data, host_vmo] = RegisterVmo(host_ep, kHostDataSize);
+  auto host_data = RegisterVmo(host_ep, kHostDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   for (size_t i = 0; i < kHostDataSize; i++) {
-    static_cast<uint8_t*>(host_data)[i] = static_cast<uint8_t>(i);
+    (*host_data)[i] = static_cast<uint8_t>(i);
   }
 
   {
@@ -995,7 +982,7 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestUnderflowTransferTest) {
   ASSERT_TRUE(host_ep.HandleOneEvent(host_event_handler).ok());
 
   device_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionVmo(kHostDataSize, device_data));
+      EndpointHandler::ExpectOnCompletionVmo(kHostDataSize, *device_data));
   ASSERT_TRUE(device_ep.HandleOneEvent(device_event_handler).ok());
 }
 
@@ -1011,13 +998,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestShortTransferTest) {
   static constexpr size_t kHostDataSize = 18;
   static constexpr size_t kDeviceDataSize = 14;
 
+  auto host_data = RegisterVmo(host_ep, kHostDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kHostDataSize)))
-        .offset(0)
-        .size(kHostDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1026,17 +1012,15 @@ TEST_F(UsbVirtualBusTest, FidlInRequestShortTransferTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
+  auto device_data = RegisterVmo(device_ep, kDeviceDataSize);
+  ASSERT_TRUE(device_data.is_ok());
+  for (size_t i = 0; i < kDeviceDataSize; i++) {
+    (*device_data)[i] = static_cast<uint8_t>(i);
+  }
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    std::vector<uint8_t> data(kDeviceDataSize);
-    for (size_t i = 0; i < kDeviceDataSize; i++) {
-      data[i] = static_cast<uint8_t>(i);
-    }
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::move(data)))
-        .offset(0)
-        .size(kDeviceDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1046,11 +1030,11 @@ TEST_F(UsbVirtualBusTest, FidlInRequestShortTransferTest) {
   }
 
   host_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionDirect(kDeviceDataSize, true));
+      EndpointHandler::ExpectOnCompletionVmo(kDeviceDataSize, *host_data));
   ASSERT_TRUE(host_ep.HandleOneEvent(host_event_handler).ok());
 
   device_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionDirect(kDeviceDataSize, false));
+      EndpointHandler::ExpectOnCompletionVmo(kDeviceDataSize, nullptr));
   ASSERT_TRUE(device_ep.HandleOneEvent(device_event_handler).ok());
 }
 
@@ -1066,13 +1050,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestOverrunTest) {
   static constexpr size_t kHostDataSize = 14;
   static constexpr size_t kDeviceDataSize = 15;
 
+  auto host_data = RegisterVmo(host_ep, kHostDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kHostDataSize)))
-        .offset(0)
-        .size(kHostDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1081,17 +1064,15 @@ TEST_F(UsbVirtualBusTest, FidlInRequestOverrunTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
+  auto device_data = RegisterVmo(device_ep, kDeviceDataSize);
+  ASSERT_TRUE(device_data.is_ok());
+  for (size_t i = 0; i < kDeviceDataSize; i++) {
+    (*device_data)[i] = static_cast<uint8_t>(i);
+  }
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    std::vector<uint8_t> data(kDeviceDataSize);
-    for (size_t i = 0; i < kDeviceDataSize; i++) {
-      data[i] = static_cast<uint8_t>(i);
-    }
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::move(data)))
-        .offset(0)
-        .size(kDeviceDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDeviceDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1125,9 +1106,10 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestMultipleDeviceRequestsTest) {
   static constexpr size_t kHostDataSize = kMaxPacketSize + 5;
   static constexpr size_t kDeviceDataSize = kMaxPacketSize;
 
-  auto [host_data, host_vmo] = RegisterVmo(host_ep, kHostDataSize);
+  auto host_data = RegisterVmo(host_ep, kHostDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   for (size_t i = 0; i < kHostDataSize; i++) {
-    static_cast<uint8_t*>(host_data)[i] = static_cast<uint8_t>(i);
+    (*host_data)[i] = static_cast<uint8_t>(i);
   }
 
   {
@@ -1141,8 +1123,10 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestMultipleDeviceRequestsTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(requests)).is_ok());
   }
 
-  auto [device_data1, device_vmo1] = RegisterVmo(device_ep, kDeviceDataSize, 1);
-  auto [device_data2, device_vmo2] = RegisterVmo(device_ep, kDeviceDataSize, 2);
+  auto device_data1 = RegisterVmo(device_ep, kDeviceDataSize, 1);
+  ASSERT_TRUE(device_data1.is_ok());
+  auto device_data2 = RegisterVmo(device_ep, kDeviceDataSize, 2);
+  ASSERT_TRUE(device_data2.is_ok());
 
   device_event_handler.ExpectOnCompletion(
       EndpointHandler::ExpectOnCompletionVmo(kDeviceDataSize, nullptr));
@@ -1168,10 +1152,10 @@ TEST_F(UsbVirtualBusTest, FidlOutRequestMultipleDeviceRequestsTest) {
 
   // Verify data
   for (size_t i = 0; i < kDeviceDataSize; i++) {
-    ASSERT_EQ(device_data1[i], static_cast<uint8_t>(i));
+    ASSERT_EQ((*device_data1)[i], static_cast<uint8_t>(i));
   }
   for (size_t i = 0; i < 5; i++) {
-    ASSERT_EQ(device_data2[i], static_cast<uint8_t>(i + kDeviceDataSize));
+    ASSERT_EQ((*device_data2)[i], static_cast<uint8_t>(i + kDeviceDataSize));
   }
 }
 
@@ -1187,13 +1171,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestMultipleDeviceRequestsTest) {
   static constexpr size_t kHostDataSize = kMaxPacketSize + 5;
   static constexpr size_t kDeviceDataSize = kMaxPacketSize;
 
+  auto host_data = RegisterVmo(host_ep, kHostDataSize);
+  ASSERT_TRUE(host_data.is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kHostDataSize)))
-        .offset(0)
-        .size(kHostDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kHostDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1202,15 +1185,23 @@ TEST_F(UsbVirtualBusTest, FidlInRequestMultipleDeviceRequestsTest) {
   }
 
   size_t kDataTransferSize[] = {kDeviceDataSize, 5};
+  auto device_data1 = RegisterVmo(device_ep, kDeviceDataSize, 1);
+  ASSERT_TRUE(device_data1.is_ok());
+  auto device_data2 = RegisterVmo(device_ep, 5, 2);
+  ASSERT_TRUE(device_data2.is_ok());
+
+  for (size_t j = 0; j < kDeviceDataSize; j++) {
+    (*device_data1)[j] = static_cast<uint8_t>(j);
+  }
+  for (size_t j = 0; j < 5; j++) {
+    (*device_data2)[j] = static_cast<uint8_t>(kDeviceDataSize + j);
+  }
+
   for (size_t i = 0; i < 2; i++) {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    std::vector<uint8_t> data(kDataTransferSize[i]);
-    for (size_t j = 0; j < kDataTransferSize[i]; j++) {
-      data[j] = static_cast<uint8_t>(i * kDeviceDataSize + j);
-    }
     buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::move(data)))
+        .buffer(frequest::Buffer::WithVmoId(i + 1))
         .offset(0)
         .size(kDataTransferSize[i]);
     requests.emplace_back(
@@ -1220,12 +1211,12 @@ TEST_F(UsbVirtualBusTest, FidlInRequestMultipleDeviceRequestsTest) {
     ASSERT_TRUE(device_ep->QueueRequests(std::move(requests)).is_ok());
 
     device_event_handler.ExpectOnCompletion(
-        EndpointHandler::ExpectOnCompletionDirect(kDataTransferSize[i], false));
+        EndpointHandler::ExpectOnCompletionVmo(kDataTransferSize[i], nullptr));
     ASSERT_TRUE(device_ep.HandleOneEvent(device_event_handler).ok());
   }
 
   host_event_handler.ExpectOnCompletion(
-      EndpointHandler::ExpectOnCompletionDirect(kHostDataSize, true));
+      EndpointHandler::ExpectOnCompletionVmo(kHostDataSize, *host_data));
   ASSERT_TRUE(host_ep.HandleOneEvent(host_event_handler).ok());
 }
 
@@ -1270,13 +1261,11 @@ TEST_F(UsbVirtualBusTest, QueueNormalRequestBeforeConnectedTest) {
   EndpointHandler event_handler;
 
   static constexpr size_t kDataSize = 14;
+  ASSERT_TRUE(RegisterVmo(ep_client, kDataSize).is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kDataSize)))
-        .offset(0)
-        .size(kDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1339,13 +1328,11 @@ TEST_F(UsbVirtualBusTest, UnexpectedDisconnectDuringHostNormalTest) {
   EndpointHandler event_handler;
 
   static constexpr size_t kDataSize = 14;
+  ASSERT_TRUE(RegisterVmo(ep_client, kDataSize).is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kDataSize)))
-        .offset(0)
-        .size(kDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1376,13 +1363,11 @@ TEST_F(UsbVirtualBusTest, UnexpectedDisconnectDuringDeviceNormalTest) {
   EndpointHandler event_handler;
 
   static constexpr size_t kDataSize = 14;
+  ASSERT_TRUE(RegisterVmo(ep_client, kDataSize).is_ok());
   {
     std::vector<frequest::Request> requests;
     std::vector<frequest::BufferRegion> buffer;
-    buffer.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kDataSize)))
-        .offset(0)
-        .size(kDataSize);
+    buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kDataSize);
     requests.emplace_back(
         std::move(frequest::Request()
                       .information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo()))
@@ -1446,7 +1431,10 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   EndpointHandler dev_handler;
   EndpointHandler host_handler;
 
-  auto [dev_ptr, dev_vmo] = RegisterVmo(dev_ep, 4096, 1);
+  auto dev_ptr = RegisterVmo(dev_ep, 4096, 1);
+  ASSERT_TRUE(dev_ptr.is_ok());
+  auto host_ptr = RegisterVmo(host_ep, 4096, 1);
+  ASSERT_TRUE(host_ptr.is_ok());
 
   // Out-of-bounds VMO offset + size is rejected with ZX_ERR_OUT_OF_RANGE.
   {
@@ -1502,6 +1490,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
     dev_handler.ExpectOnCompletion([](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
       ASSERT_EQ(event.completion().size(), 1UL);
       EXPECT_EQ(event.completion()[0].status(), ZX_ERR_NOT_SUPPORTED);
+      EXPECT_EQ(event.completion()[0].transfer_size(), 0u);
     });
     ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
   }
@@ -1509,15 +1498,11 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
   // A non-zero region offset places the data at that offset inside the registered VMO.
   {
     constexpr size_t kOffset = 512;
-    std::vector<uint8_t> payload(kMaxPacketSize);
     for (size_t i = 0; i < kMaxPacketSize; ++i) {
-      payload[i] = static_cast<uint8_t>(i);
+      (*host_ptr)[i] = static_cast<uint8_t>(i);
     }
     std::vector<frequest::BufferRegion> host_buf;
-    host_buf.emplace_back()
-        .buffer(frequest::Buffer::WithData(std::move(payload)))
-        .offset(0)
-        .size(kMaxPacketSize);
+    host_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(kMaxPacketSize);
     std::vector<frequest::Request> host_reqs;
     host_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1537,20 +1522,19 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
                       .data(std::move(dev_buf))));
     ASSERT_TRUE(dev_ep->QueueRequests(std::move(dev_reqs)).is_ok());
 
-    host_handler.ExpectOnCompletion(
-        EndpointHandler::ExpectOnCompletionDirect(kMaxPacketSize, false));
+    host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kMaxPacketSize));
     dev_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(kMaxPacketSize));
     ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
     ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
     for (size_t i = 0; i < kMaxPacketSize; ++i) {
-      EXPECT_EQ(dev_ptr[kOffset + i], static_cast<uint8_t>(i));
+      EXPECT_EQ((*dev_ptr)[kOffset + i], static_cast<uint8_t>(i));
     }
   }
 
-  // A zero-length inline data transfer completes cleanly.
+  // A zero-length transfer completes cleanly.
   {
     std::vector<frequest::BufferRegion> host_buf;
-    host_buf.emplace_back().buffer(frequest::Buffer::WithData({})).offset(0).size(0);
+    host_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(0);
     std::vector<frequest::Request> host_reqs;
     host_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1559,7 +1543,7 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
     ASSERT_TRUE(host_ep->QueueRequests(std::move(host_reqs)).is_ok());
 
     std::vector<frequest::BufferRegion> dev_buf;
-    dev_buf.emplace_back().buffer(frequest::Buffer::WithData({})).offset(0).size(0);
+    dev_buf.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(0);
     std::vector<frequest::Request> dev_reqs;
     dev_reqs.emplace_back(
         std::move(frequest::Request()
@@ -1567,88 +1551,11 @@ TEST_F(UsbVirtualBusTest, EndpointBufferValidationAndOffsetTest) {
                       .data(std::move(dev_buf))));
     ASSERT_TRUE(dev_ep->QueueRequests(std::move(dev_reqs)).is_ok());
 
-    host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionDirect(0, false));
-    dev_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionDirect(0, false));
+    host_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(0));
+    dev_handler.ExpectOnCompletion(EndpointHandler::ExpectOnCompletionVmo(0));
     ASSERT_TRUE(host_ep.HandleOneEvent(host_handler).ok());
     ASSERT_TRUE(dev_ep.HandleOneEvent(dev_handler).ok());
   }
-
-  EXPECT_EQ(zx::vmar::root_self()->unmap(reinterpret_cast<zx_vaddr_t>(dev_ptr), 4096), ZX_OK);
-}
-
-// Verifies that a control IN request whose buffer is smaller than the data returned by the
-// device fails with ZX_ERR_BUFFER_TOO_SMALL.
-TEST_F(UsbVirtualBusTest, FidlControlInBufferTooSmallTest) {
-  EnableAndConnect();
-
-  fidl::SyncClient<fendpoint::Endpoint> ep_client(
-      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
-  EndpointHandler event_handler;
-
-  constexpr size_t kBufferSize = 4;
-  std::vector<frequest::BufferRegion> buffer;
-  buffer.emplace_back()
-      .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kBufferSize)))
-      .offset(0)
-      .size(kBufferSize);
-  std::vector<frequest::Request> requests;
-  requests.emplace_back(std::move(
-      frequest::Request()
-          .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
-              fdescriptor::UsbSetup()
-                  .bm_request_type(kStandardDeviceIn)
-                  .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
-                  .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
-                  .w_index(0)
-                  .w_length(sizeof(usb_device_descriptor_t)))))
-          .data(std::move(buffer))));
-
-  driver_test().RunInEnvironmentTypeContext(
-      [](TestEnvironment& env) { return env.dci_.ExpectControl(); });
-  ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
-
-  event_handler.ExpectOnCompletion([](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
-    ASSERT_EQ(event.completion().size(), 1UL);
-    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_BUFFER_TOO_SMALL);
-  });
-  ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
-}
-
-// Verifies that a control OUT request whose buffer is smaller than setup.w_length fails with
-// ZX_ERR_BUFFER_TOO_SMALL.
-TEST_F(UsbVirtualBusTest, FidlControlOutBufferTooSmallTest) {
-  EnableAndConnect();
-
-  fidl::SyncClient<fendpoint::Endpoint> ep_client(
-      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
-  EndpointHandler event_handler;
-
-  constexpr size_t kBufferSize = 4;
-  constexpr uint16_t kSetupLength = 16;
-  std::vector<frequest::BufferRegion> buffer;
-  buffer.emplace_back()
-      .buffer(frequest::Buffer::WithData(std::vector<uint8_t>(kBufferSize)))
-      .offset(0)
-      .size(kBufferSize);
-  std::vector<frequest::Request> requests;
-  requests.emplace_back(std::move(
-      frequest::Request()
-          .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
-              fdescriptor::UsbSetup()
-                  .bm_request_type(kStandardDeviceOut)
-                  .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor))
-                  .w_value(0)
-                  .w_index(0)
-                  .w_length(kSetupLength))))
-          .data(std::move(buffer))));
-
-  ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
-
-  event_handler.ExpectOnCompletion([](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
-    ASSERT_EQ(event.completion().size(), 1UL);
-    EXPECT_EQ(event.completion()[0].status(), ZX_ERR_BUFFER_TOO_SMALL);
-  });
-  ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
 }
 
 // Verifies that a zero-length control OUT request with no data buffer completes with ZX_OK.
@@ -1699,6 +1606,293 @@ TEST_F(UsbVirtualBusTest, FidlControlMissingSetupTest) {
     EXPECT_EQ(event.completion()[0].status(), ZX_ERR_INVALID_ARGS);
   });
   ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
+}
+
+TEST_F(UsbVirtualBusTest, FidlControlNonZeroOffsetTest) {
+  EnableAndConnect();
+
+  fidl::SyncClient<fendpoint::Endpoint> ep_client(
+      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
+  EndpointHandler event_handler;
+
+  constexpr size_t kVmoSize = 64;
+  constexpr size_t kOffset = 16;
+  auto data_ptr = RegisterVmo(ep_client, kVmoSize);
+  ASSERT_TRUE(data_ptr.is_ok());
+  memset(*data_ptr, 0, kVmoSize);
+
+  std::vector<frequest::BufferRegion> buffer;
+  buffer.emplace_back()
+      .buffer(frequest::Buffer::WithVmoId(1))
+      .offset(kOffset)
+      .size(sizeof(usb_device_descriptor_t));
+  std::vector<frequest::Request> requests;
+  requests.emplace_back(std::move(
+      frequest::Request()
+          .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
+              fdescriptor::UsbSetup()
+                  .bm_request_type(kStandardDeviceIn)
+                  .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                  .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                  .w_index(0)
+                  .w_length(sizeof(usb_device_descriptor_t)))))
+          .data(std::move(buffer))));
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.dci_.ExpectControl(); });
+  ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
+
+  event_handler.ExpectOnCompletion(
+      [ptr = *data_ptr](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
+        ASSERT_EQ(event.completion().size(), 1UL);
+        ASSERT_EQ(event.completion()[0].status(), ZX_OK);
+        ASSERT_EQ(event.completion()[0].transfer_size(), sizeof(usb_device_descriptor_t));
+        for (size_t i = 0; i < kOffset; ++i) {
+          EXPECT_EQ(ptr[i], 0u);
+        }
+        for (size_t i = 0; i < sizeof(usb_device_descriptor_t); ++i) {
+          EXPECT_EQ(ptr[kOffset + i], static_cast<uint8_t>(i));
+        }
+      });
+  ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
+}
+
+TEST_F(UsbVirtualBusTest, FidlControlOutNonZeroOffsetTest) {
+  EnableAndConnect();
+
+  fidl::SyncClient<fendpoint::Endpoint> ep_client(
+      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
+  EndpointHandler event_handler;
+
+  constexpr size_t kVmoSize = 64;
+  constexpr size_t kOffset = 20;
+  constexpr uint16_t kPayloadSize = 12;
+  auto data_ptr = RegisterVmo(ep_client, kVmoSize);
+  ASSERT_TRUE(data_ptr.is_ok());
+  memset(*data_ptr, 0, kVmoSize);
+  for (size_t i = 0; i < kPayloadSize; ++i) {
+    (*data_ptr)[kOffset + i] = static_cast<uint8_t>(0xA0 + i);
+  }
+
+  std::vector<frequest::BufferRegion> buffer;
+  buffer.emplace_back().buffer(frequest::Buffer::WithVmoId(1)).offset(kOffset).size(kPayloadSize);
+  std::vector<frequest::Request> requests;
+  requests.emplace_back(std::move(
+      frequest::Request()
+          .information(frequest::RequestInfo::WithControl(frequest::ControlRequestInfo().setup(
+              fdescriptor::UsbSetup()
+                  .bm_request_type(kStandardDeviceOut)
+                  .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor))
+                  .w_value(0)
+                  .w_index(0)
+                  .w_length(kPayloadSize))))
+          .data(std::move(buffer))));
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.dci_.ExpectControl(); });
+  ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
+
+  event_handler.ExpectOnCompletion([](fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
+    ASSERT_EQ(event.completion().size(), 1UL);
+    EXPECT_EQ(event.completion()[0].status(), ZX_OK);
+    EXPECT_EQ(event.completion()[0].transfer_size(), 0u);
+  });
+  ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
+
+  auto write = driver_test().RunInEnvironmentTypeContext<std::vector<uint8_t>>(
+      [](TestEnvironment& env) { return env.dci_.last_control_write(); });
+  ASSERT_EQ(write.size(), kPayloadSize);
+  for (size_t i = 0; i < kPayloadSize; ++i) {
+    EXPECT_EQ(write[i], static_cast<uint8_t>(0xA0 + i));
+  }
+}
+
+TEST_F(UsbVirtualBusTest, FidlControlValidationErrorsTest) {
+  EnableAndConnect();
+
+  fidl::SyncClient<fendpoint::Endpoint> ep_client(
+      ConnectToEndpoint<fhci::UsbHciService>(static_cast<uint8_t>(0)));
+  EndpointHandler event_handler;
+
+  constexpr size_t kVmoSize = 32;
+  ASSERT_TRUE(RegisterVmo(ep_client, kVmoSize, 1).is_ok());
+  ASSERT_TRUE(RegisterVmo(ep_client, kVmoSize, 2).is_ok());
+
+  constexpr uint8_t kVendorDeviceOut = 0x40;
+  auto submit_control = [&](uint8_t bm_request_type, uint16_t w_length,
+                            std::optional<std::vector<frequest::BufferRegion>> data,
+                            bool expect_dci_control, zx_status_t expected_status,
+                            size_t expected_transfer_size = 0) {
+    frequest::Request req;
+    req.information(frequest::RequestInfo::WithControl(
+        frequest::ControlRequestInfo().setup(fdescriptor::UsbSetup()
+                                                 .bm_request_type(bm_request_type)
+                                                 .b_request(0)
+                                                 .w_value(0)
+                                                 .w_index(0)
+                                                 .w_length(w_length))));
+    if (data.has_value()) {
+      req.data(std::move(*data));
+    }
+    if (expect_dci_control) {
+      driver_test().RunInEnvironmentTypeContext(
+          [](TestEnvironment& env) { env.dci_.ExpectControl(); });
+    }
+    std::vector<frequest::Request> requests;
+    requests.push_back(std::move(req));
+    ASSERT_TRUE(ep_client->QueueRequests(std::move(requests)).is_ok());
+
+    event_handler.ExpectOnCompletion([expected_status, expected_transfer_size](
+                                         fidl::Event<fendpoint::Endpoint::OnCompletion>& event) {
+      ASSERT_EQ(event.completion().size(), 1UL);
+      EXPECT_EQ(event.completion()[0].status(), expected_status);
+      EXPECT_EQ(event.completion()[0].transfer_size(), expected_transfer_size);
+    });
+    ASSERT_TRUE(ep_client.HandleOneEvent(event_handler).ok());
+  };
+
+  // OUT control with w_length > 0 rejects missing/invalid/multi-region/OOB/undersized buffers.
+  submit_control(kVendorDeviceOut, 8, std::nullopt, false, ZX_ERR_INVALID_ARGS);
+  {
+    std::vector<frequest::BufferRegion> missing_vmo(1);
+    missing_vmo[0].offset(0).size(8);
+    submit_control(kVendorDeviceOut, 8, std::move(missing_vmo), false, ZX_ERR_INVALID_ARGS);
+  }
+  {
+    std::vector<frequest::BufferRegion> multi(2);
+    multi[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
+    multi[1].buffer(frequest::Buffer::WithVmoId(2)).offset(0).size(4);
+    submit_control(kVendorDeviceOut, 8, std::move(multi), false, ZX_ERR_NOT_SUPPORTED);
+  }
+  {
+    std::vector<frequest::BufferRegion> oob_offset(1);
+    oob_offset[0].buffer(frequest::Buffer::WithVmoId(1)).offset(kVmoSize).size(0);
+    submit_control(kVendorDeviceOut, 8, std::move(oob_offset), false, ZX_ERR_OUT_OF_RANGE);
+  }
+  {
+    std::vector<frequest::BufferRegion> overflow(1);
+    overflow[0].buffer(frequest::Buffer::WithVmoId(1)).offset(28).size(8);
+    submit_control(kVendorDeviceOut, 8, std::move(overflow), false, ZX_ERR_OUT_OF_RANGE);
+  }
+  {
+    std::vector<frequest::BufferRegion> undersized(1);
+    undersized[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
+    submit_control(kVendorDeviceOut, 8, std::move(undersized), false, ZX_ERR_BUFFER_TOO_SMALL);
+  }
+
+  // IN control with w_length > 0 rejects missing or undersized buffers, while w_length == 0
+  // succeeds without a buffer.
+  submit_control(kStandardDeviceIn, 8, std::nullopt, true, ZX_ERR_INVALID_ARGS);
+  {
+    std::vector<frequest::BufferRegion> undersized(1);
+    undersized[0].buffer(frequest::Buffer::WithVmoId(1)).offset(0).size(4);
+    submit_control(kStandardDeviceIn, 8, std::move(undersized), true, ZX_ERR_BUFFER_TOO_SMALL);
+  }
+  submit_control(kStandardDeviceIn, 0, std::nullopt, true, ZX_OK, 0);
+}
+
+TEST_F(UsbVirtualBusTest, BanjoBufferValidationTest) {
+  EnableAndConnect();
+
+  const size_t parent_req_size = driver_test().RunInDriverContext<size_t>(
+      [](UsbVirtualBus& driver) { return driver.host()->UsbHciGetRequestSize(); });
+
+  struct CallbackCtx {
+    zx_status_t status = ZX_OK;
+    zx_off_t actual = 0;
+    libsync::Completion done;
+    size_t parent_req_size = 0;
+    zx_vaddr_t orig_virt = 0;
+    uint64_t orig_size = 0;
+    uint64_t orig_offset = 0;
+  };
+
+  auto submit_banjo = [&](uint8_t ep_addr, uint64_t alloc_size,
+                          fit::function<void(usb_request_t*)> configure,
+                          zx_status_t expected_status) {
+    std::optional<usb::Request<void>> req;
+    ASSERT_EQ(usb::Request<void>::Alloc(&req, alloc_size, ep_addr, parent_req_size), ZX_OK);
+    usb_request_t* raw = req->request();
+
+    CallbackCtx ctx{
+        .parent_req_size = parent_req_size,
+        .orig_virt = raw->virt,
+        .orig_size = raw->size,
+        .orig_offset = raw->offset,
+    };
+    configure(raw);
+
+    usb_request_complete_callback_t cb = {
+        .callback =
+            [](void* ctx_ptr, usb_request_t* req_ptr) {
+              auto* c = static_cast<CallbackCtx*>(ctx_ptr);
+              c->status = req_ptr->response.status;
+              c->actual = req_ptr->response.actual;
+              req_ptr->virt = c->orig_virt;
+              req_ptr->size = c->orig_size;
+              req_ptr->offset = c->orig_offset;
+              usb::Request<void> owned(req_ptr, c->parent_req_size);
+              c->done.Signal();
+            },
+        .ctx = &ctx,
+    };
+
+    usb_request_t* taken = req->take();
+    driver_test().RunInDriverContext(
+        [&](UsbVirtualBus& driver) { driver.host()->UsbHciRequestQueue(taken, &cb); });
+    ctx.done.Wait();
+    EXPECT_EQ(ctx.status, expected_status);
+    EXPECT_EQ(ctx.actual, 0u);
+  };
+
+  // Control OUT bounds checks against setup.w_length.
+  auto set_control_out = [](usb_request_t* raw, uint16_t w_length) {
+    raw->setup.bm_request_type = kStandardDeviceOut;
+    raw->setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor);
+    raw->setup.w_length = w_length;
+  };
+  submit_banjo(
+      0, 16,
+      [&](usb_request_t* raw) {
+        set_control_out(raw, 16);
+        raw->header.length = 8;
+      },
+      ZX_ERR_BUFFER_TOO_SMALL);
+  submit_banjo(
+      0, 16,
+      [&](usb_request_t* raw) {
+        set_control_out(raw, 8);
+        raw->size = 4;
+        raw->offset = 8;
+      },
+      ZX_ERR_BUFFER_TOO_SMALL);
+  submit_banjo(
+      0, 16,
+      [&](usb_request_t* raw) {
+        set_control_out(raw, 8);
+        raw->offset = 12;
+      },
+      ZX_ERR_BUFFER_TOO_SMALL);
+  submit_banjo(
+      0, 0,
+      [&](usb_request_t* raw) {
+        set_control_out(raw, 8);
+        raw->header.length = 8;
+        raw->size = 16;
+        raw->offset = 4;
+      },
+      ZX_ERR_BUFFER_TOO_SMALL);
+
+  // Bulk OUT bounds and null-virt checks in ProcessRequests() (min_size == 0).
+  const uint8_t kOutEp = 1 | fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut);
+  submit_banjo(
+      kOutEp, 16, [&](usb_request_t* raw) { raw->header.length = 24; }, ZX_ERR_BUFFER_TOO_SMALL);
+  submit_banjo(
+      kOutEp, 0,
+      [&](usb_request_t* raw) {
+        raw->header.length = 8;
+        raw->size = 16;
+        raw->offset = 4;
+      },
+      ZX_ERR_BUFFER_TOO_SMALL);
 }
 
 }  // namespace

@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 
+#include <map>
 #include <memory>
 
 #include <fbl/mutex.h>
@@ -40,7 +41,7 @@ class UsbEpServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint>
   void CommonCancelAll();
 
   void RequestComplete(zx_status_t status, size_t actual, RequestVariant& request);
-  zx::result<void*> GetBuffer(RequestVariant& req) __TA_REQUIRES(lock_);
+  zx::result<void*> GetBuffer(RequestVariant& req, size_t min_size = 0) __TA_REQUIRES(lock_);
 
   struct RegisteredVmo {
     RegisteredVmo(zx_vaddr_t addr, size_t size) : addr(addr), size(size) {}

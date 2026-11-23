@@ -9,6 +9,7 @@
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
 
 namespace virtualbus {
 
@@ -104,11 +105,21 @@ zx::result<> FidlTestFunction::Start(fdf::DriverContext context) {
     fdf::error("Failed to init UsbEndpoint {}", zx_status_get_string(status));
     return zx::error(status);
   }
+  if (bulk_out_ep_.AddRequests(1, kMaxPacketSize,
+                               fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+    fdf::error("Failed to add requests for bulk_out_ep_");
+    return zx::error(ZX_ERR_INTERNAL);
+  }
 
   status = bulk_in_ep_.Init(std::move(ep_in_client_), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Failed to init UsbEndpoint {}", zx_status_get_string(status));
     return zx::error(status);
+  }
+  if (bulk_in_ep_.AddRequests(1, kMaxPacketSize,
+                              fuchsia_hardware_usb_request::Buffer::Tag::kVmoId) != 1) {
+    fdf::error("Failed to add requests for bulk_in_ep_");
+    return zx::error(ZX_ERR_INTERNAL);
   }
 
   zx::result<> start_result = TestFunction::Start(std::move(context));
@@ -223,13 +234,24 @@ void FidlTestFunction::handle_unknown_method(
 }
 
 void FidlTestFunction::QueueOut() {
+  auto req = bulk_out_ep_.GetRequest();
+  if (!req.has_value()) {
+    fdf::error("Failed to get request for bulk_out_ep_");
+    expect_out_->Reply(zx::error(ZX_ERR_SHOULD_WAIT));
+    expect_out_.reset();
+    return;
+  }
+  (*req)->data()->at(0).size(kMaxPacketSize);
+
+  const uint64_t vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
   std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.emplace_back(usb::FidlRequest(usb::EndpointType::BULK)
-                            .add_data(std::vector<uint8_t>(kMaxPacketSize), kMaxPacketSize)
-                            .take_request());
+  requests.push_back(req->take_request());
   auto result = bulk_out_ep_->QueueRequests(std::move(requests));
   if (result.is_error()) {
     fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
+    usb::FidlRequest recycle(usb::EndpointType::BULK);
+    recycle.add_vmo_id(vmo_id);
+    bulk_out_ep_.PutRequest(std::move(recycle));
     expect_out_->Reply(zx::error(ZX_ERR_INTERNAL));
     expect_out_.reset();
     return;
@@ -238,12 +260,42 @@ void FidlTestFunction::QueueOut() {
 
 void FidlTestFunction::QueueIn(std::vector<uint8_t> data) {
   size_t size = data.size();
+  auto req = bulk_in_ep_.GetRequest();
+  if (!req.has_value()) {
+    fdf::error("Failed to get request for bulk_in_ep_");
+    expect_in_->Reply(zx::error(ZX_ERR_SHOULD_WAIT));
+    expect_in_.reset();
+    return;
+  }
+
+  req->clear_buffers();
+  auto actual = req->CachedCopyTo(0, data.data(), size, bulk_in_ep_.GetMapped());
+  if (actual.is_error()) {
+    fdf::error("Failed to CachedCopyTo VMO: {}", actual.status_string());
+    bulk_in_ep_.PutRequest(std::move(*req));
+    expect_in_->Reply(zx::error(actual.status_value()));
+    expect_in_.reset();
+    return;
+  }
+  ZX_ASSERT(actual->size() == 1);
+  if (size != (*actual)[0]) {
+    fdf::error("Failed to copy all data to VMO");
+    bulk_in_ep_.PutRequest(std::move(*req));
+    expect_in_->Reply(zx::error(ZX_ERR_BUFFER_TOO_SMALL));
+    expect_in_.reset();
+    return;
+  }
+  (*req)->data()->at(0).size((*actual)[0]);
+
+  const uint64_t vmo_id = (*req)->data()->at(0).buffer()->vmo_id().value();
   std::vector<fuchsia_hardware_usb_request::Request> requests;
-  requests.emplace_back(
-      usb::FidlRequest(usb::EndpointType::BULK).add_data(std::move(data), size).take_request());
+  requests.push_back(req->take_request());
   auto result = bulk_in_ep_->QueueRequests(std::move(requests));
   if (result.is_error()) {
     fdf::error("Failed to QueueRequests {}", result.error_value().FormatDescription().c_str());
+    usb::FidlRequest recycle(usb::EndpointType::BULK);
+    recycle.add_vmo_id(vmo_id);
+    bulk_in_ep_.PutRequest(std::move(recycle));
     expect_in_->Reply(zx::error(ZX_ERR_INTERNAL));
     expect_in_.reset();
     return;
@@ -252,8 +304,11 @@ void FidlTestFunction::QueueIn(std::vector<uint8_t> data) {
 
 void FidlTestFunction::OutComplete(std::vector<fendpoint::Completion> completions) {
   for (auto& completion : completions) {
+    auto req = usb::FidlRequest(std::move(completion.request().value()));
+    auto put_req = fit::defer([&]() { bulk_out_ep_.PutRequest(std::move(req)); });
+
     if (!expect_out_) {
-      return;
+      continue;
     }
 
     if (*completion.status() != ZX_OK) {
@@ -262,9 +317,31 @@ void FidlTestFunction::OutComplete(std::vector<fendpoint::Completion> completion
       continue;
     }
 
-    auto req = usb::FidlRequest(std::move(completion.request().value()));
-    std::vector<uint8_t> data = std::move((*req->data())[0].buffer()->data().value());
-    data.resize(*completion.transfer_size());
+    if (!completion.transfer_size().has_value()) {
+      fdf::error("Completion missing transfer_size");
+      expect_out_->Reply(zx::error(ZX_ERR_INVALID_ARGS));
+      expect_out_.reset();
+      continue;
+    }
+    const size_t transfer_size = *completion.transfer_size();
+    if (transfer_size > req.length()) {
+      fdf::error("Completion transfer_size ({}) exceeds request length ({})", transfer_size,
+                 req.length());
+      expect_out_->Reply(zx::error(ZX_ERR_IO_OVERRUN));
+      expect_out_.reset();
+      continue;
+    }
+    std::vector<uint8_t> data(transfer_size);
+    auto actual = req.CachedCopyFrom(0, data.data(), data.size(), bulk_out_ep_.GetMapped());
+    if (actual.is_error()) {
+      fdf::error("Failed to CachedCopyFrom: {}", actual.status_string());
+      expect_out_->Reply(zx::error(actual.status_value()));
+      expect_out_.reset();
+      continue;
+    }
+    ZX_ASSERT(actual->size() == 1);
+    ZX_ASSERT((*actual)[0] == data.size());
+
     expect_out_->Reply(zx::ok(std::move(data)));
     expect_out_.reset();
   }
@@ -272,8 +349,11 @@ void FidlTestFunction::OutComplete(std::vector<fendpoint::Completion> completion
 
 void FidlTestFunction::InComplete(std::vector<fendpoint::Completion> completions) {
   for (auto& completion : completions) {
+    auto req = usb::FidlRequest(std::move(completion.request().value()));
+    bulk_in_ep_.PutRequest(std::move(req));
+
     if (!expect_in_) {
-      return;
+      continue;
     }
 
     *completion.status() == ZX_OK ? expect_in_->Reply(zx::ok(*completion.transfer_size()))

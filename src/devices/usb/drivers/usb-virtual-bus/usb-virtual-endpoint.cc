@@ -4,6 +4,7 @@
 
 #include "src/devices/usb/drivers/usb-virtual-bus/usb-virtual-endpoint.h"
 
+#include <algorithm>
 #include <optional>
 
 #include <fbl/auto_lock.h>
@@ -39,13 +40,23 @@ std::optional<fdescriptor::UsbSetup> GetSetup(RequestVariant& req) {
 
 }  // namespace
 
-zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req) {
+zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req, size_t min_size) {
   if (std::holds_alternative<Request>(req)) {
+    auto& banjo_req = std::get<Request>(req);
+    const usb_request_t* raw = banjo_req.request();
+    const size_t required_size = std::max(min_size, static_cast<size_t>(raw->header.length));
+    if (raw->header.length < min_size || raw->size < raw->offset ||
+        raw->size - raw->offset < required_size || (required_size > 0 && raw->virt == 0)) {
+      return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+    }
     void* buffer;
-    auto status = std::get<Request>(req).Mmap(&buffer);
+    auto status = banjo_req.Mmap(&buffer);
     if (status != ZX_OK) {
       fdf::error("usb_request_mmap failed: {}", zx_status_get_string(status));
       return zx::error(status);
+    }
+    if (required_size > 0 && buffer == nullptr) {
+      return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
     }
     return zx::ok(buffer);
   }
@@ -79,8 +90,11 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req) {
         fdf::error("Failed to find registered VMO {}", region.buffer()->vmo_id().value());
         return zx::error(ZX_ERR_NOT_FOUND);
       }
-      if (end > it->second->size) {
+      if (offset >= it->second->size || end > it->second->size) {
         return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+      if (size < min_size) {
+        return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
       }
       freq.add_shared_context(it->second);
       return zx::ok(reinterpret_cast<uint8_t*>(it->second->addr) + offset);
@@ -90,10 +104,13 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       auto& data_vec = region.buffer()->data().value();
+      if (end > fuchsia_hardware_usb_request::kMaxTransferSize) {
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+      if (size < min_size) {
+        return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
+      }
       if (data_vec.size() < end) {
-        if (end > fuchsia_hardware_usb_request::kMaxTransferSize) {
-          return zx::error(ZX_ERR_OUT_OF_RANGE);
-        }
         data_vec.resize(static_cast<size_t>(end));
       }
       return zx::ok(data_vec.data() + offset);
@@ -456,14 +473,10 @@ void UsbVirtualEp::HandleControl(RequestVariant req) {
   const bool is_in = usb_request_is_in(setup.bm_request_type());
   std::vector<uint8_t> write(0);
   if (!is_in && setup.w_length() > 0) {
-    if (GetLength(req) < setup.w_length()) {
-      host_.RequestComplete(ZX_ERR_BUFFER_TOO_SMALL, 0, req);
-      return;
-    }
     zx::result<void*> result;
     {
       fbl::AutoLock lock(&host_.lock());
-      result = host_.GetBuffer(req);
+      result = host_.GetBuffer(req, setup.w_length());
     }
     if (result.is_error()) {
       fdf::error("Failed to get buffer pointer {}", result);
@@ -494,31 +507,14 @@ void UsbVirtualEp::HandleControl(RequestVariant req) {
           return;
         }
 
-        if (std::holds_alternative<usb::FidlRequest>(req) &&
-            !std::get<usb::FidlRequest>(req)->data()) {
-          // Means we should create a buffer for it to return.
-          std::get<usb::FidlRequest>(req)->data().emplace();
-          std::get<usb::FidlRequest>(req)
-              ->data()
-              ->emplace_back()
-              .buffer(fuchsia_hardware_usb_request::Buffer::WithData(
-                  std::vector<uint8_t>(result->read().size())))
-              .offset(0)
-              .size(result->read().size());
-        }
-
         zx::result<void*> buffer;
         {
           fbl::AutoLock lock(&host_.lock());
-          buffer = host_.GetBuffer(req);
+          buffer = host_.GetBuffer(req, result->read().size());
         }
         if (buffer.is_error()) {
           fdf::error("Failed to get buffer pointer {}", buffer);
           host_.RequestComplete(buffer.error_value(), 0, req);
-          return;
-        }
-        if (result->read().size() > GetLength(req)) {
-          host_.RequestComplete(ZX_ERR_BUFFER_TOO_SMALL, 0, req);
           return;
         }
         std::memcpy(*buffer, result->read().data(), result->read().size());
