@@ -865,6 +865,17 @@ where
         first_key.expect("internal nodes must be non-empty")
     }
 
+    /// Counts the total number of entries across all leaves in this subtree.
+    #[cfg(test)]
+    fn count_entries(&self) -> usize {
+        match &self.children {
+            ChildList::Leaf(children) => children.iter().map(|child| child.keys.len()).sum(),
+            ChildList::Internal(children) => {
+                children.iter().map(|child| child.count_entries()).sum()
+            }
+        }
+    }
+
     /// Update the maximum gap for this node.
     fn update_max_gap(&mut self) {
         self.subtree_key_range = self.children.subtree_key_range();
@@ -1312,6 +1323,14 @@ where
         }
     }
 
+    #[cfg(test)]
+    fn count_entries(&self) -> usize {
+        match self {
+            Node::Leaf(node) => node.keys.len(),
+            Node::Internal(node) => node.count_entries(),
+        }
+    }
+
     /// Updates the value indicated by `cursor`.
     fn update<F, E>(&mut self, cursor: Cursor, f: F) -> Result<(), E>
     where
@@ -1478,6 +1497,9 @@ pub struct RangeMap<K: Ord + Copy + Gap, V: Clone + Eq> {
     /// The root node is either a leaf of an internal node, depending on the number of entries in
     /// the map.
     node: Node<K, V>,
+
+    /// The number of entries currently stored in the map.
+    count: usize,
 }
 
 impl<K, V> Default for RangeMap<K, V>
@@ -1486,7 +1508,7 @@ where
     V: Clone + Eq,
 {
     fn default() -> Self {
-        Self { node: Node::Leaf(Arc::new(NodeLeaf::empty())) }
+        Self { node: Node::Leaf(Arc::new(NodeLeaf::empty())), count: 0 }
     }
 }
 
@@ -1495,12 +1517,19 @@ where
     K: Ord + Copy + Gap,
     V: Clone + Eq,
 {
+    /// Returns the number of entries in the map.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
     /// Whether this map contains any entries.
     pub fn is_empty(&self) -> bool {
-        match &self.node {
-            Node::Leaf(node) => node.keys.is_empty(),
-            Node::Internal(_) => false,
-        }
+        self.count == 0
+    }
+
+    #[cfg(test)]
+    fn validate_count(&self) {
+        assert_eq!(self.count, self.node.count_entries());
     }
 
     /// Find the given key in this node.
@@ -1625,12 +1654,16 @@ where
         #[cfg(test)]
         self.node.validate_keys();
 
+        #[cfg(test)]
+        self.validate_count();
+
         removed_values
     }
 
     /// Insert the given range and value at the location indicated by the cursor.
     fn insert_at(&mut self, cursor: Cursor, range: Range<K>, value: V) -> Option<V> {
         let result = self.node.insert(cursor, range, value);
+        self.count += 1;
         match result {
             InsertResult::Inserted => None,
             InsertResult::SplitLeaf(key, right) => {
@@ -1724,6 +1757,9 @@ where
         #[cfg(test)]
         self.node.validate_keys();
 
+        #[cfg(test)]
+        self.validate_count();
+
         removed_values
     }
 
@@ -1761,6 +1797,9 @@ where
         #[cfg(test)]
         self.node.validate_keys();
 
+        #[cfg(test)]
+        self.validate_count();
+
         true
     }
 
@@ -1770,8 +1809,12 @@ where
         let result = self.node.remove(cursor);
         match result {
             RemoveResult::NotFound => None,
-            RemoveResult::Removed(RemoveState { removed_value, .. }) => Some(removed_value),
+            RemoveResult::Removed(RemoveState { removed_value, .. }) => {
+                self.count -= 1;
+                Some(removed_value)
+            }
             RemoveResult::Underflow(RemoveState { removed_value, .. }) => {
+                self.count -= 1;
                 match &mut self.node {
                     Node::Leaf(_) => {
                         // Nothing we can do about an underflow of a single leaf node at the root.
@@ -1900,6 +1943,9 @@ where
                     if let Some(value) = self.remove(range.clone()).pop() {
                         let _ = self.insert(range.clone(), value);
                     }
+                } else {
+                    #[cfg(test)]
+                    self.validate_count();
                 }
                 return Ok(true);
             }
@@ -3046,5 +3092,155 @@ mod test {
             .map(|(r, v)| (r.clone(), *v))
             .collect();
         assert_eq!(excl_start_6, vec![(12..17, 1)]);
+    }
+
+    #[::fuchsia::test]
+    fn test_range_map_len() {
+        let mut map = RangeMap::<u32, i32>::default();
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+
+        // Empty and reversed range operations are no-ops.
+        #[allow(clippy::reversed_empty_ranges)]
+        {
+            assert!(map.insert(10..10, 1).is_empty());
+            assert!(map.insert(20..10, 1).is_empty());
+            assert!(map.remove(10..10).is_empty());
+            assert!(map.remove(20..10).is_empty());
+        }
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+
+        // Disjoint ranges increment len.
+        let _ = map.insert(0..10, 1);
+        assert_eq!(map.len(), 1);
+        assert!(!map.is_empty());
+
+        let _ = map.insert(20..30, 2);
+        assert_eq!(map.len(), 2);
+
+        // Removing an unmapped gap leaves len unchanged.
+        assert!(map.remove(10..20).is_empty());
+        assert_eq!(map.len(), 2);
+
+        // Adjacent range with equal value merges with left neighbor.
+        let _ = map.insert(10..15, 1);
+        assert_eq!(map.len(), 2); // [0..15): 1, [20..30): 2
+
+        // Adjacent range with equal value merges with right neighbor.
+        let _ = map.insert(15..20, 2);
+        assert_eq!(map.len(), 2); // [0..15): 1, [15..30): 2
+
+        // Bridging two equal-value ranges coalesces two entries into one.
+        let _ = map.insert(40..50, 2);
+        assert_eq!(map.len(), 3); // [0..15): 1, [15..30): 2, [40..50): 2
+        let _ = map.insert(30..40, 2);
+        assert_eq!(map.len(), 2); // [0..15): 1, [15..50): 2
+
+        // Overwriting the middle of a range with a different value splits 1 entry into 3 (+2).
+        let _ = map.insert(20..30, 3);
+        assert_eq!(map.len(), 4); // [0..15): 1, [15..20): 2, [20..30): 3, [30..50): 2
+
+        // Removing the middle of a range splits 1 entry into 2 (+1).
+        let _ = map.remove(35..45);
+        assert_eq!(map.len(), 5); // [0..15): 1, [15..20): 2, [20..30): 3, [30..35): 2, [45..50): 2
+
+        // Removing across multiple boundaries trims and drops covered entries.
+        let _ = map.remove(10..32);
+        assert_eq!(map.len(), 3); // [0..10): 1, [32..35): 2, [45..50): 2
+
+        // Overwriting the entire span coalesces back to a single entry.
+        let _ = map.insert(0..50, 9);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.len(), map.iter().count());
+    }
+
+    #[::fuchsia::test]
+    fn test_range_map_len_append_and_update_exact() {
+        let mut map = RangeMap::<u32, i32>::default();
+
+        // append_non_overlapping: empty, disjoint, merging, and overlapping cases.
+        assert!(!map.append_non_overlapping(10..10, 1));
+        assert_eq!(map.len(), 0);
+
+        assert!(map.append_non_overlapping(10..20, 1));
+        assert_eq!(map.len(), 1);
+
+        assert!(map.append_non_overlapping(20..30, 1)); // Merges with [10..20).
+        assert_eq!(map.len(), 1);
+
+        assert!(map.append_non_overlapping(30..40, 2));
+        assert_eq!(map.len(), 2);
+
+        assert!(map.append_non_overlapping(40..50, 1));
+        assert_eq!(map.len(), 3); // [10..30): 1, [30..40): 2, [40..50): 1
+
+        assert!(!map.append_non_overlapping(45..55, 3)); // Overlaps [40..50).
+        assert_eq!(map.len(), 3);
+
+        // update_exact: non-matching range and error-returning closure leave len unchanged.
+        assert!(
+            !map.update_exact(&(10..25), |v| {
+                *v = 5;
+                Ok::<(), ()>(())
+            })
+            .unwrap()
+        );
+        assert_eq!(map.len(), 3);
+
+        assert!(map.update_exact(&(30..40), |_| Err::<(), &'static str>("boom")).is_err());
+        assert_eq!(map.len(), 3);
+
+        // update_exact: in-place update without merging keeps len unchanged.
+        assert!(
+            map.update_exact(&(30..40), |v| {
+                *v = 7;
+                Ok::<(), ()>(())
+            })
+            .unwrap()
+        );
+        assert_eq!(map.len(), 3);
+
+        // update_exact: mutating middle entry to match both neighbors merges 3 entries into 1 (-2).
+        assert!(
+            map.update_exact(&(30..40), |v| {
+                *v = 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap()
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(25), Some((&(10..50), &1)));
+    }
+
+    #[::fuchsia::test]
+    fn test_range_map_len_clone_and_multilevel_rebalance() {
+        const NUM_ENTRIES: u32 = 200;
+        const STRIDE: u32 = 10;
+        const WIDTH: u32 = 5;
+
+        let mut map = RangeMap::<u32, i32>::default();
+        for i in 0..NUM_ENTRIES {
+            let start = i * STRIDE;
+            let _ = map.insert(start..(start + WIDTH), i as i32);
+            assert_eq!(map.len(), (i + 1) as usize);
+        }
+
+        // Copy-on-write clone tracks its own entry count independently.
+        let mut cloned = map.clone();
+        assert_eq!(cloned.len(), NUM_ENTRIES as usize);
+
+        let _ = cloned.insert(0..(NUM_ENTRIES * STRIDE), 999);
+        assert_eq!(cloned.len(), 1);
+        assert_eq!(map.len(), NUM_ENTRIES as usize);
+
+        // Drain all entries across multi-level underflows back to an empty root leaf.
+        for i in 0..NUM_ENTRIES {
+            let start = i * STRIDE;
+            let _ = map.remove(start..(start + WIDTH));
+            assert_eq!(map.len(), (NUM_ENTRIES - 1 - i) as usize);
+        }
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
     }
 }

@@ -6163,8 +6163,7 @@ impl MemoryManager {
 
     #[cfg(test)]
     pub fn get_mapping_count(&self) -> usize {
-        let state = self.state.read();
-        state.mappings.iter().count()
+        self.state.read().mappings.len()
     }
 
     pub fn extend_growsdown_mapping_to_address(
