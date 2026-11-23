@@ -1,0 +1,75 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+dtb(
+    name = "test_devicetree_dtb",
+    testonly = True,
+    srcs = ["test_devicetree.dts"],
+)
+
+resource(
+    name = "test_devicetree_resource",
+    testonly = True,
+    srcs = [":test_devicetree_dtb"],
+    outputs = ["data/test_devicetree.dtb"],
+)
+
+rustc_binary(
+    name = "fake_boot_items_bin",
+    testonly = True,
+    srcs = ["fake_boot_items.rs"],
+    binary_name = "fake_boot_items",
+    crate_root = "fake_boot_items.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+        "//sdk/rust/zbi",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_boot_items_packaged_bin",
+    testonly = True,
+    binary = ":fake_boot_items_bin",
+    binary_name = "fake_boot_items",
+)
+
+fx_component_manifest(
+    name = "fake_boot_items_manifest",
+    testonly = True,
+    component_name = "fake_boot_items",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_boot_items.cml",
+)
+
+fx_component(
+    name = "fake_boot_items",
+    testonly = True,
+    compiled_manifest = ":fake_boot_items_manifest",
+    visibility = ["//src/starnix/tests/syscalls/cpp:__pkg__"],
+    deps = [
+        ":fake_boot_items_packaged_bin",
+        ":test_devicetree_resource",
+    ],
+)
