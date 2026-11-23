@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    crate_name = "inspect_validator_rust_puppet",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//src/diagnostics/validator/inspect/fidl:validate_rust",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "inspect_validator_rust_puppet",
+)
+
+# `component_name` must be "puppet" so `children: url: "#meta/puppet.cm"` in
+# //src/diagnostics/validator/inspect/meta/validator.shard.cml can find it.
+fx_component_manifest(
+    name = "inspect-validator-rust-puppet-manifest",
+    testonly = True,
+    component_name = "puppet",
+    includes = [
+        "//src/diagnostics/validator/inspect/meta:puppet.shard",
+    ],
+    manifest = "meta/inspect-validator-rust-puppet.cml",
+)
+
+fx_component(
+    name = "inspect-validator-rust-puppet",
+    testonly = True,
+    compiled_manifest = ":inspect-validator-rust-puppet-manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "rust",
+    package_name = "rust-puppet",
+    testonly = True,
+    components = [":inspect-validator-rust-puppet"],
+)
