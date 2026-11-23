@@ -14,3 +14,25 @@ pub struct ShellCommand {
     #[argh(positional, greedy)]
     pub shell_command: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn empty_args_is_interactive() {
+        let cmd = ShellCommand::from_args(&["shell"], &[]).unwrap();
+        assert_eq!(cmd, ShellCommand { shell_command: vec![] });
+    }
+
+    #[fuchsia::test]
+    fn greedy_positional_captures_command_and_flags() {
+        let cmd = ShellCommand::from_args(&["shell"], &["echo", "-n", "hello"]).unwrap();
+        assert_eq!(
+            cmd,
+            ShellCommand {
+                shell_command: vec!["echo".to_string(), "-n".to_string(), "hello".to_string()],
+            }
+        );
+    }
+}

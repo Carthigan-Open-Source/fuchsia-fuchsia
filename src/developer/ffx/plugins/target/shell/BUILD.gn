@@ -2,6 +2,37 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//src/developer/ffx/lib/e2e_emu/ffx_e2e_test.gni")
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":ffx_target_shell_args_test($host_toolchain)",
+    ":ffx_target_shell_test($host_toolchain)",
+  ]
+}
+
+group("host_tests") {
+  testonly = true
+  deps = [ ":ffx_target_shell_e2e_tests($host_toolchain)" ]
+}
+
+if (is_host) {
+  # ffx_e2e_test depends on //src/developer/ffx/lib/e2e_emu, which is GN-only.
+  ffx_e2e_test("ffx_target_shell_e2e_tests") {
+    edition = "2024"
+    source_root = "tests/e2e.rs"
+    sources = [ source_root ]
+    deps = [
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//third_party/rust_crates:nix",
+      "//third_party/rust_crates:pretty_assertions",
+      "//third_party/rust_crates:tempfile",
+    ]
+  }
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -42,11 +73,50 @@ ffx_plugin("ffx_target_shell") {
   ]
   deps = [
     "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_rust_fdomain",
+    "//sdk/rust/zx-status",
     "//src/developer/ffx/lib/fho:lib",
     "//src/developer/ffx/lib/target/holders:lib",
     "//src/developer/ffx/lib/writer:lib",
     "//src/lib/fdomain/client",
+    "//src/lib/fuchsia-sync",
     "//src/sys/lib/socket-to-stdio",
     "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
   ]
+}
+if (is_host) {
+  rustc_test("ffx_target_shell_args_test") {
+    sources = [ "src/args.rs" ]
+    edition = "2024"
+    source_root = "src/args.rs"
+    deps = [
+             "//src/developer/ffx/core:lib",
+             "//third_party/rust_crates:argh",
+           ] + [ "//src/lib/fuchsia" ]
+  }
+}
+if (is_host) {
+  rustc_test("ffx_target_shell_test") {
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    deps = [
+             ":ffx_target_shell_args",
+             "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_rust_fdomain",
+             "//sdk/rust/zx-status",
+             "//src/developer/ffx/lib/fho:lib",
+             "//src/developer/ffx/lib/target/holders:lib",
+             "//src/developer/ffx/lib/writer:lib",
+             "//src/lib/fdomain/client",
+             "//src/lib/fuchsia-sync",
+             "//src/sys/lib/socket-to-stdio",
+             "//third_party/rust_crates:futures",
+             "//third_party/rust_crates:log",
+           ] +
+           [
+             "//src/lib/fdomain/local",
+             "//src/lib/fuchsia",
+             "//third_party/rust_crates:assert_matches",
+             "//third_party/rust_crates:pretty_assertions",
+           ]
+  }
 }

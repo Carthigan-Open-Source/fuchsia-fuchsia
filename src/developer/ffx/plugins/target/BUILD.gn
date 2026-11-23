@@ -48,6 +48,7 @@ if (is_host) {
       "reboot:tests",
       "remove:tests",
       "screenshot:tests",
+      "shell:tests",
       "show:tests",
       "snapshot:tests",
       "ssh:tests",
@@ -61,6 +62,7 @@ if (is_host) {
     testonly = true
     deps = [
       "package:host_tests",
+      "shell:host_tests",
       "ssh:host_tests",
     ]
   }

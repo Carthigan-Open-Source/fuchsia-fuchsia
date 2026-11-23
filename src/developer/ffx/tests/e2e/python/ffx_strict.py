@@ -450,6 +450,34 @@ class FfxStrictTest(ffxtestcase.FfxTestCase):
         )
         asserts.assert_equal(stdout, "foo")
 
+    def test_target_shell_strict(self) -> None:
+        """Test `ffx --strict target shell`."""
+        (code, stdout, stderr) = self._run_strict_ffx_unchecked_with_format(
+            [
+                "target",
+                "shell",
+                "echo out_msg; echo err_msg >&2",
+            ],
+            f"{self.dut_ssh_address}",
+            "raw",
+        )
+        asserts.assert_equal(code, 0)
+        asserts.assert_equal(stdout, "out_msg")
+        asserts.assert_true(
+            "err_msg" in stderr, f"stderr missing err_msg: {stderr}"
+        )
+
+        (code, _stdout, _stderr) = self._run_strict_ffx_unchecked_with_format(
+            [
+                "target",
+                "shell",
+                "exit 17",
+            ],
+            f"{self.dut_ssh_address}",
+            "raw",
+        )
+        asserts.assert_equal(code, 17)
+
     def test_strict_example_script(self) -> None:
         """Runs the strict.py example script and checks its execution."""
         self._get_ssh_private_key()

@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [],  # Include all tests in the package.
+    visibility = ["//src/developer/ffx:__pkg__"],
+)
 
 ffx_plugin(
     name = "ffx_target_shell",
@@ -19,11 +26,33 @@ ffx_plugin(
     visibility = ["//src/developer/ffx/plugins/target:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_rust_fdomain",
+        "//sdk/rust/zx-status",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fdomain/client",
+        "//src/lib/fuchsia-sync",
         "//src/sys/lib/socket-to-stdio",
         "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_target_shell_args_test",
+    crate = ":ffx_target_shell_args",
+    deps = [
+        "//src/lib/fuchsia",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_target_shell_test",
+    crate = ":ffx_target_shell",
+    deps = [
+        "//src/lib/fdomain/local",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:pretty_assertions",
     ],
 )

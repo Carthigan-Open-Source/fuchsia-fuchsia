@@ -1034,6 +1034,7 @@ if (current_toolchain == default_toolchain) {
         "//src/developer/ffx/plugins/profile/heapdump:verify_ffx_profile_heapdump_emulator_data",
         "//src/developer/ffx/plugins/profile/stacktrack:verify_ffx_profile_stacktrack_emulator_data",
         "//src/developer/ffx/plugins/target/package/explore/tests:verify_ffx_target_package_explore_emulator_data",
+        "//src/developer/ffx/plugins/target/shell:ffx_target_shell_e2e_tests_emulator_data",
         "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_e2e_tests_emulator_data",
         "//src/developer/ffx/tests/uart:ffx_uart_e2e_test_emulator_data",
         "//src/developer/ffx/tests/uart:ffx_uart_smoke_test_emulator_data",
