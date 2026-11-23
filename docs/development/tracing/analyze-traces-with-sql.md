@@ -360,7 +360,7 @@ Trace Processor locally as an HTTP RPC daemon:
 
 ```posix-terminal
 ./prebuilt/third_party/perfetto/trace_processor_shell/linux-x64/trace_processor_shell \
-  --httpd --http-port 9001 trace.fxt
+  server http --port 9001 trace.fxt
 ```
 
 Once running, navigate to [https://ui.perfetto.dev][perfetto-ui] and select
