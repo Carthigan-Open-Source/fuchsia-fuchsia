@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.feedback.internal",
+    srcs = ["system_log_recorder.fidl"],
+    visibility = [
+        "//src/developer/forensics/feedback/attachments:__pkg__",
+        "//src/developer/forensics/feedback_data/system_log_recorder:__pkg__",
+        "//src/developer/forensics/testing/stubs:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)
