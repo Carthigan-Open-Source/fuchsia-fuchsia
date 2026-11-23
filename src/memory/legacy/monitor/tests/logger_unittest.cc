@@ -18,6 +18,8 @@ namespace {
 using inspect::testing::ChildrenMatch;
 using inspect::testing::NameMatches;
 using inspect::testing::NodeMatches;
+using inspect::testing::PropertyList;
+using inspect::testing::StringArrayIs;
 
 class LoggerInspectTest : public gtest::TestLoopFixture {};
 
@@ -79,15 +81,23 @@ TEST_F(LoggerInspectTest, MemoryBuckets) {
   // buckets      measurements
   //  | (prop.)           | (node)
   // (bucket names)   [measurements]
-  // TODO(https://fxbug.dev/394289215): Use inspect StringArray property matcher once available.
-  EXPECT_THAT(hierarchy,
-              // root
-              testing::AllOf(NodeMatches(NameMatches("root")),
-                             ChildrenMatch(testing::ElementsAre(
-                                 testing::AllOf(NodeMatches(NameMatches("logger")),
-                                                ChildrenMatch(testing::ElementsAre(
-                                                    // measurements
-                                                    NodeMatches(NameMatches("measurements")))))))));
+  EXPECT_THAT(
+      hierarchy,
+      // root
+      testing::AllOf(
+          NodeMatches(NameMatches("root")),
+          ChildrenMatch(testing::ElementsAre(testing::AllOf(
+              NodeMatches(testing::AllOf(
+                  NameMatches("logger"),
+                  PropertyList(testing::ElementsAre(StringArrayIs(
+                      "buckets", testing::ElementsAre(
+                                     "A", "B", "Undigested", "Orphaned", "Kernel", "Free",
+                                     "[Addl]PagerTotal", "[Addl]PagerNewest", "[Addl]PagerOldest",
+                                     "[Addl]DiscardableLocked", "[Addl]DiscardableUnlocked",
+                                     "[Addl]ZramCompressedBytes")))))),
+              ChildrenMatch(testing::ElementsAre(
+                  // measurements
+                  NodeMatches(NameMatches("measurements")))))))));
 }
 }  // namespace
 }  // namespace memory
