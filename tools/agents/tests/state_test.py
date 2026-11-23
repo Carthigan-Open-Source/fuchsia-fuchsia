@@ -454,7 +454,7 @@ class StateTest(BaseTestCase):
                 "globalPermissionGrants": {
                     "allow": ["command(fx status)", "command(my_tool)"],
                     "deny": ["command(git clean)"],
-                    "ask": [],
+                    "ask": list[str](),
                 }
             }
         }

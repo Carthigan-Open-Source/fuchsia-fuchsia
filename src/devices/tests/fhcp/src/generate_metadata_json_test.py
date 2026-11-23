@@ -44,7 +44,7 @@ class GenerateMetadataTests(unittest.TestCase):
             },
         ]
         expected = {
-            "appendix": {"stuff": {}},
+            "appendix": {"stuff": dict[str, Any]()},
             "tests": [
                 {
                     "url": url,

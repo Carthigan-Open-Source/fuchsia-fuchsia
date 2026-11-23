@@ -479,7 +479,7 @@ def find_crates_for_file(
     Returns:
         A list of Crate dictionaries that contain the file.
     """
-    found = []
+    found: list[Crate] = []
     foundRootModule = None
     for crate in crates:
         is_candidate = False

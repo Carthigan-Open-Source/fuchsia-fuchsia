@@ -120,7 +120,7 @@ def collect_rollers_snapshot(
                         "flake_signatures", []
                     )
 
-        latest = builds[0] if builds else {}
+        latest: dict[str, Any] = builds[0] if builds else {}
         latest_id = str(latest.get("id") or "")
         latest_status = latest.get("status", "UNKNOWN")
         latest_steps = step_cache.get(latest_id, {})
@@ -211,12 +211,14 @@ def collect_rollers_snapshot(
                 f_key = (str(f_cl), str(f_ps) if f_ps else None)
                 f_cl_builds = cl_builds_cache.get(f_key)
                 if f_cl_builds is None:
+                    fetched_f_builds: list[dict[str, Any]] = []
                     try:
-                        _, f_cl_builds = luci.fetch_cl_builds(
+                        _, fetched_f_builds = luci.fetch_cl_builds(
                             fuchsia_root, f_key[0], f_key[1]
                         )
                     except (OSError, subprocess.SubprocessError):
-                        f_cl_builds = []
+                        pass
+                    f_cl_builds = fetched_f_builds
                 f_triage_md, f_brief = triage.run_triage_cl(
                     fuchsia_root,
                     f_key[0],

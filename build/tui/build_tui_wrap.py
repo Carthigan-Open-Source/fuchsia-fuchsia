@@ -184,6 +184,7 @@ def _parse_args(
     )
 
     args_list = list(argv)
+    wrapped_command: list[str]
     if "--" in args_list:
         sep_idx = args_list.index("--")
         opt_args = args_list[:sep_idx]

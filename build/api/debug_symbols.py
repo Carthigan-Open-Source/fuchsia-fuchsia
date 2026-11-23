@@ -363,7 +363,7 @@ class DebugSymbolsManifestParser(object):
         # use `jiri init -fetch-optional=debug-symbols`. Convert it here
         # to avoid crashing the debug symbol extraction process on infra.
         if manifest_json is None:
-            manifest_json = []
+            return
 
         if not isinstance(manifest_json, list):
             raise ValueError(

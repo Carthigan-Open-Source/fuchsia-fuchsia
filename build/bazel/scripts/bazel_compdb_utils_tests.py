@@ -5,6 +5,7 @@
 
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from build.bazel.scripts import bazel_compdb_utils
@@ -38,7 +39,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
             bazel_compdb_utils.extract_file_from_args([])
 
     def test_action_init(self) -> None:
-        action_dict = {
+        action_dict: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key",
             "arguments": ["gcc", "foo.cc"],
@@ -54,7 +55,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         self.assertEqual(action.file, "foo.cc")
 
     def test_action_is_external(self) -> None:
-        action_dict = {
+        action_dict: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key",
             "arguments": ["gcc", "foo.cc"],
@@ -87,7 +88,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         )
 
         # External action
-        action_dict_ext = {
+        action_dict_ext: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key",
             "arguments": ["gcc", "external/file.cc"],
@@ -100,7 +101,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         )
 
         # Internal action
-        action_dict_int = {
+        action_dict_int: dict[str, Any] = {
             "targetId": 2,
             "actionKey": "key",
             "arguments": ["gcc", "internal/file.cc"],
@@ -116,7 +117,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         formatter = bazel_compdb_utils.CompDBFormatter(
             "/build", "/build/out/base", "/build/out/path"
         )
-        action_dict = {
+        action_dict: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key",
             "arguments": ["gcc", "action_file.cc"],
@@ -176,7 +177,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         formatter = bazel_compdb_utils.CompDBFormatter(
             "/build", "/build/out/base", "/build/out/path"
         )
-        action_dict = {
+        action_dict: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key",
             "arguments": ["gcc", "foo.cc", "arg1", "arg2"],
@@ -212,7 +213,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         )
 
     def test_collect_actions(self) -> None:
-        action_graph = {
+        action_graph: dict[str, Any] = {
             "targets": [
                 {"id": 1, "label": "//foo:bar"},
                 {"id": 2, "label": "//baz:qux"},
@@ -260,7 +261,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         mock_run.return_value = (
             "output_base: /build/out/base\noutput_path: /build/out/path"
         )
-        action_dict1 = {
+        action_dict1: dict[str, Any] = {
             "targetId": 1,
             "actionKey": "key1",
             "arguments": ["gcc", "foo.cc"],
@@ -269,7 +270,7 @@ class BazelCompdbUtilsTests(unittest.TestCase):
         target_dict1 = {"label": "//foo:bar"}
         action1 = bazel_compdb_utils.Action(action_dict1, target_dict1)
 
-        action_dict2 = {
+        action_dict2: dict[str, Any] = {
             "targetId": 2,
             "actionKey": "key2",
             "arguments": ["clang", "baz.cc"],

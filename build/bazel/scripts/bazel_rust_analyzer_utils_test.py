@@ -868,7 +868,7 @@ class TestBazelRustAnalyzerUtils(unittest.TestCase):
             ),
         ]
 
-        expected_crates = [
+        expected_crates: list[Crate] = [
             {
                 "crate_id": 0,
                 "display_name": "bin_c",

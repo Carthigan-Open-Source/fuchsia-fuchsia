@@ -65,7 +65,7 @@ def summarize_perf_files(
                     "label": entry["label"],
                     "test_suite": entry["test_suite"],
                     "unit": entry["unit"],
-                    "values": [],
+                    "values": list[float](),
                 }
                 output_by_name[full_name] = output_entry
                 result.append(output_entry)

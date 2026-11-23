@@ -238,7 +238,7 @@ class TestDapClient(unittest.IsolatedAsyncioTestCase):
             "request_seq": seq,
             "success": True,
             "command": "stackTrace",
-            "body": {"stackFrames": []},
+            "body": {"stackFrames": list[dict[str, Any]]()},
         }
 
         feed_dap_response(reader, response)
@@ -332,7 +332,7 @@ class TestDapClient(unittest.IsolatedAsyncioTestCase):
             "request_seq": 1,
             "success": True,
             "command": "continue",
-            "body": {},
+            "body": dict[str, Any](),
         }
         resp = ContinueResponse.model_validate(response)
         self.assertIsInstance(resp, ContinueResponse)
@@ -815,7 +815,7 @@ class TestDapClient(unittest.IsolatedAsyncioTestCase):
             "request_seq": seq,
             "success": True,
             "command": "variables",
-            "body": {"variables": []},
+            "body": {"variables": list[dict[str, Any]]()},
         }
 
         feed_dap_response(reader, response)
@@ -846,7 +846,7 @@ class TestDapClient(unittest.IsolatedAsyncioTestCase):
             "request_seq": seq,
             "success": True,
             "command": "variables",
-            "body": {"variables": []},
+            "body": {"variables": list[dict[str, Any]]()},
         }
 
         feed_dap_response(reader, response)
@@ -877,7 +877,7 @@ class TestDapClient(unittest.IsolatedAsyncioTestCase):
             "request_seq": seq,
             "success": True,
             "command": "variables",
-            "body": {"variables": []},
+            "body": {"variables": list[dict[str, Any]]()},
         }
 
         feed_dap_response(reader, response)

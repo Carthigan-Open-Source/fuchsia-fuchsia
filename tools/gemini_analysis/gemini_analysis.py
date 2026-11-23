@@ -326,7 +326,7 @@ def get_failure_analysis(
     if file_list_result.error:
         return file_list_result
 
-    requested_files = []
+    requested_files: list[str] = []
     try:
         cleaned_response = (
             file_list_result.text.strip()

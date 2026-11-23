@@ -49,7 +49,9 @@ def evaluate_flake_retrigger_policy(
         if other_name == roller_name:
             continue
         other_builds = other_data.get("recent_builds", ())
-        other_latest = other_builds[0] if other_builds else {}
+        other_latest: Mapping[str, Any] = (
+            other_builds[0] if other_builds else {}
+        )
         if other_latest.get("status") not in (
             "FAILURE",
             "INFRA_FAILURE",
@@ -279,7 +281,7 @@ def retrigger_roller(
                 "trigger": {
                     "id": trigger_id,
                     "title": reason,
-                    "buildbucket": {},
+                    "buildbucket": dict[str, Any](),
                 },
             }
         ]

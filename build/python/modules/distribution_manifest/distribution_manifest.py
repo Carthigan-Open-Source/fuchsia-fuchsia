@@ -211,7 +211,7 @@ def expand_partial_manifest_items(
             for dest, extras in elf_runtime_entries.items():
                 elf_dirs = set(e["elf_runtime_dir"] for e in extras)
                 if len(elf_dirs) > 1:
-                    elf_conflicts += list(extras)
+                    elf_conflicts.extend(extras)
                 else:
                     assert len(elf_dirs) == 1
                     elf_runtime_map[dest] = elf_dirs.pop()
@@ -291,10 +291,10 @@ def expand_partial_manifest_items(
     for e in entries:
         source_to_multi_entries[e.source].add(e)
 
-    multi_source_entries = []
+    multi_source_entries: list[Entry] = []
     for src, src_entries in source_to_multi_entries.items():
         if src in renamed_sources and len(src_entries) > 1:
-            multi_source_entries += list(src_entries)
+            multi_source_entries.extend(src_entries)
 
     if multi_source_entries:
         errors.append(

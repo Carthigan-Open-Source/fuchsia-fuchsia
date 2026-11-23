@@ -194,7 +194,7 @@ class CreateTestArtifactsMappingTest(unittest.TestCase):
         "zbi-hello-world-test.host-arm64.sh",
     ]
 
-    HOST_TEST_ENTRY = {
+    HOST_TEST_ENTRY: dict[str, T.Any] = {
         "environments": [],
         "expects_ssh": False,
         "is_boot_test": True,

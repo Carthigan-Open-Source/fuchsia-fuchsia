@@ -169,7 +169,7 @@ class LocalDriverTest(unittest.TestCase):
             "TestBeds": [
                 {
                     "Name": "GeneratedLocalTestbed",
-                    "Controllers": {},
+                    "Controllers": dict[str, Any](),
                 }
             ]
         }

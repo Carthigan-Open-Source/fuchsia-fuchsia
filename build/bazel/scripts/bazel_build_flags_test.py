@@ -46,7 +46,7 @@ class DefaultBuildFlagsTest(unittest.TestCase):
                 "//build/config:unknown_rust_config",
             ],
         }
-        host_json = {
+        host_json: dict[str, list[str]] = {
             "cxx_common": ["//build/config:compiler"],
             "cxx_executable_extra": [],
             "cxx_shared_library_extra": [],

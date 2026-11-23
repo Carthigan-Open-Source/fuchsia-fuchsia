@@ -328,7 +328,8 @@ def set_up_changelog_mocks(
 
     # Mock out the Repo and each Git sub-object.
     mock_repo = mock.Mock(spec=cipd_utils.Repo)
-    mock_repo.git_repos = {}
+    git_repos: dict[str, mock.Mock] = {}
+    mock_repo.git_repos = git_repos
 
     for name, info in repo_info.items():
         mock_git = mock.Mock(spec=cipd_utils.Git)

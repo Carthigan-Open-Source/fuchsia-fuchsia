@@ -126,8 +126,8 @@ class ConfigTest(BaseTestCase):
                 "customSetting": 123,
                 "globalPermissionGrants": {
                     "allow": ["command(custom_cmd)"],
-                    "deny": [],
-                    "ask": [],
+                    "deny": list[str](),
+                    "ask": list[str](),
                 },
             },
             "rootField": "foo",

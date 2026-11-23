@@ -314,6 +314,7 @@ def resolve_downstream_leaf_builds(
             if cid != bid_key and cid not in child_ids:
                 child_ids.append(cid)
 
+    leaf_builds: list[dict[str, Any]]
     if not child_ids:
         leaf_builds = [build_data] if _depth > 0 else []
     elif len(child_ids) > 4:

@@ -302,11 +302,8 @@ def main(args_list: list[str] | None = None) -> int:
     else:
         args = parser.parse_args()
 
-    if args.deps:
-        libraries = [lib for lib in args.deps.split(",") if lib]
-        plugins = list(map(wrap_deps, libraries))
-    else:
-        plugins = []
+    libraries = [lib for lib in (args.deps or "").split(",") if lib]
+    plugins = list(map(wrap_deps, libraries))
 
     rendered = generate_plugins(
         plugins=plugins,

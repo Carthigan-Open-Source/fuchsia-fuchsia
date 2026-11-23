@@ -219,7 +219,7 @@ class PartialIDK:
             A list of the file path for the atom. Paths are relative to the IDK
             root directory.
         """
-        files_list = []
+        files_list: list[str] = []
 
         found_any = False
         # First handle common fields that can coexist with others.

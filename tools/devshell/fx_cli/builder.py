@@ -508,6 +508,7 @@ def _find_active_build_pid(
 
 def _prune_and_get_log_path(log_dir: Path, cmd_name: str) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
+    logs: list[Path]
     try:
         logs = sorted(
             (p for p in log_dir.glob("*.log") if p.is_file()),

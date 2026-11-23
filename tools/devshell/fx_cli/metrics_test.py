@@ -1969,7 +1969,11 @@ class MetricsTest(unittest.TestCase):
 
     def test_subprocess_timeouts_for_curl_and_count_ninja_actions(self) -> None:
         log_path = self.root_dir / "curl_timeout.log"
-        payload = {"client_id": "u", "events": [], "user_properties": {}}
+        payload = {
+            "client_id": "u",
+            "events": list[dict[str, object]](),
+            "user_properties": dict[str, object](),
+        }
 
         with mock.patch.object(
             metrics.subprocess,

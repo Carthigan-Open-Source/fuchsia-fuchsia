@@ -807,7 +807,7 @@ class AIBCreator:
             for package_manifest_path in package.packages:
                 with open(package_manifest_path, "r") as f:
                     package_manifest = json_load(PackageManifest, f)
-                    package_manifests += [package_manifest_path]
+                    package_manifests.append(package_manifest_path)
 
                     if package_manifest.blob_sources_relative == "file":
 

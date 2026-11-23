@@ -375,7 +375,7 @@ class E2EGitHooksTest(unittest.TestCase):
         if self.fixture.json_fmt is not None:
             json_fmt_env = {"REAL_JSON_FMT": str(self.fixture.json_fmt)}
         else:
-            json_fmt_env = {}
+            json_fmt_env: dict[str, str] = {}
 
         excluded_vars = {
             "FUCHSIA_SKIP_HOOKS",

@@ -311,16 +311,14 @@ class NinjaOutputsTabular(NinjaOutputsBase):
             f.write(self._content)
 
     def gn_label_to_paths(self, label: str) -> list[str]:
-        paths = []
         line = self._find_row_starting_with(label.encode())
-        if line:
-            items = line.split(b"\t")
-            assert (
-                len(items) >= 2
-            ), f"Invalid input file format, line: [{line.decode()}]"
-            paths = [p.decode() for p in items[1:]]
-
-        return paths
+        if not line:
+            return []
+        items = line.split(b"\t")
+        assert (
+            len(items) >= 2
+        ), f"Invalid input file format, line: [{line.decode()}]"
+        return [p.decode() for p in items[1:]]
 
     def path_to_gn_label(self, path: str) -> str:
         lines = self._find_rows_containing_value(path.encode())

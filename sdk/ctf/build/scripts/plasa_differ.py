@@ -14,7 +14,9 @@ from dataclasses import dataclass
 class PlasaDiffer:
     fidl_api_diff_path: str
 
-    def find_breaking_changes_in_fragment_file(self, before, after):
+    def find_breaking_changes_in_fragment_file(
+        self, before, after
+    ) -> list[str]:
         """Diff two api_fidl fragment files against each other.
         The above method calls this method to diff FIDL fragment files.
         """
@@ -30,11 +32,11 @@ class PlasaDiffer:
             diff_file.name,
         ]
         p = subprocess.run(args, check=True, capture_output=True, text=True)
-        diff = []
         with open(diff_file.name, "r") as f:
             output = json.loads(f.read())
-            if output:
-                diff = output["api_diff"]
+        if not output:
+            return []
+        diff = output["api_diff"]
         return [
             self._explain_report_item(item)
             for item in diff

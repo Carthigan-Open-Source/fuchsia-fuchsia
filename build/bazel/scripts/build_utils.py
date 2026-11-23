@@ -788,7 +788,7 @@ class CommandRunner(object):
     }
 
     # Capture neither stdout nor stderr. Both ret.stdout and ret.stderr will be empty.
-    CAPTURE_NONE_KWARGS = {
+    CAPTURE_NONE_KWARGS: dict[str, None] = {
         "stdout": None,
         "stderr": None,
     }

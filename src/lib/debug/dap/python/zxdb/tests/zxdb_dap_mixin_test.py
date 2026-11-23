@@ -542,7 +542,7 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
                                 "name": "Task 2",
                                 "file": "bar.cc",
                                 "line": 24,
-                                "children": [],
+                                "children": list[dict[str, Any]](),
                             }
                         ],
                     }
@@ -608,7 +608,7 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
             "body": {
                 "id": 1234,
                 "name": "main",
-                "tasks": [],
+                "tasks": list[dict[str, Any]](),
             },
         }
         with self.assertRaises(ValidationError):
@@ -652,7 +652,7 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
                                 "name": "child_fn",
                                 "file": "bar.rs",
                                 "line": 200,
-                                "children": [],
+                                "children": list[dict[str, Any]](),
                             }
                         ],
                     }
@@ -1126,7 +1126,7 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
                             "error": None,
                         }
                     },
-                    "errors": [],
+                    "errors": list[str](),
                 },
             },
         }

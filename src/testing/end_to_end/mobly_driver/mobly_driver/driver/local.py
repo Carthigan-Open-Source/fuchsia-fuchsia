@@ -317,7 +317,7 @@ class LocalDriver(base.BaseDriver):
             # Add the "honeydew_config" field for every Fuchsia device, if exists.
             api_mobly.set_honeydew_config(config, self._honeydew_config)
 
-        test_params = {}
+        test_params: dict[str, Any] = {}
         if self._params_path:
             test_params = common.read_yaml_from_file(self._params_path)
 

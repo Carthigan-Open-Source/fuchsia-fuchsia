@@ -143,10 +143,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    appendix = {}
+    appendix: dict[str, Any] = {}
     with open(args.appendix_json, "r") as f:
         appendix = json.load(f)
-    intermediate = []
+    intermediate: list[dict[str, Any]] = []
     with open(args.intermediate_json, "r") as f:
         intermediate = json.load(f)
 

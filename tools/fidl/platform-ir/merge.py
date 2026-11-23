@@ -139,7 +139,7 @@ def merge_irs(
             avail = get_available_attribute(decl)
             if avail is None:
                 if "maybe_attributes" not in decl:
-                    decl["maybe_attributes"] = []
+                    decl["maybe_attributes"] = list[typing.Any]()
                 decl["maybe_attributes"].append(library_available)
             else:
                 # if the decl's @available is missing the added argument, use the one from its library
@@ -164,7 +164,7 @@ def merge_irs(
     merged: dict[str, typing.Any] = {
         f"{kind}_declarations": [] for kind in KINDS
     }
-    merged["declarations"] = {}
+    merged["declarations"] = dict[str, str]()
     for name, (kind, info) in declarations.items():
         merged[f"{kind}_declarations"].append(info)
         merged["declarations"][name] = kind

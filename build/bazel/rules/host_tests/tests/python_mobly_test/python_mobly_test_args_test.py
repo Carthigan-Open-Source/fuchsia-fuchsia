@@ -34,7 +34,7 @@ def _driver_and_test_args(test_name: str) -> list[str]:
 
 # The python_mobly_test() targets, which must be listed in the test's
 # `test_data`, and their expected arguments after the common ones.
-_CASES = {
+_CASES: dict[str, list[str]] = {
     "fake_mobly_test_default": [],
     "fake_mobly_test_all_options": [
         "--params-yaml-path",

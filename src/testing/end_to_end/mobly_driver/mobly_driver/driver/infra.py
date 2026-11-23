@@ -148,7 +148,7 @@ class InfraDriver(base.BaseDriver):
                 ):
                     controller[api_mobly.ALLOW_REGDB_BYPASS] = True
 
-            test_params = {}
+            test_params: dict[str, Any] = {}
             if self._params_path:
                 test_params = common.read_yaml_from_file(self._params_path)
             if "transports" in self._honeydew_config:

@@ -82,7 +82,7 @@ def main(args_list: list[str] | None = None) -> int:
     else:
         args = parser.parse_args()
 
-    libraries = args.deps.split(",") if args.deps else []
+    libraries = (args.deps or "").split(",")
     deps = [wrap_deps(lib) for lib in libraries if lib]
     rendered = generate_cmd(deps)
 

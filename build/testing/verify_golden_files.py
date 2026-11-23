@@ -156,7 +156,7 @@ def main() -> int:
         if formatted_golden:
             inputs.append(formatted_golden)
 
-        diff_lines = []
+        diff_lines: list[str] = []
         if os.path.exists(golden):
             if args.binary:
                 current_comparison_failed = not filecmp.cmp(

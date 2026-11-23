@@ -47,7 +47,11 @@ class StateJournal:
     fuchsia_root: str = ""
     active_profile: str = ""
     managed_grants: dict[str, list[str]] = dataclasses.field(
-        default_factory=lambda: {"allow": [], "deny": [], "ask": []}
+        default_factory=lambda: {
+            "allow": list[str](),
+            "deny": list[str](),
+            "ask": list[str](),
+        }
     )
     grant_reasons: dict[str, str] = dataclasses.field(default_factory=dict)
     history: list[dict[str, Any]] = dataclasses.field(default_factory=list)
@@ -251,8 +255,12 @@ def rollback(
         new_timestamp = prev_entry.get("timestamp", "")
     else:
         new_profile = ""
-        new_managed = {"allow": [], "deny": [], "ask": []}
-        new_reasons = {}
+        new_managed = {
+            "allow": list[str](),
+            "deny": list[str](),
+            "ask": list[str](),
+        }
+        new_reasons: dict[str, str] = {}
         new_timestamp = ""
 
     if dry_run:

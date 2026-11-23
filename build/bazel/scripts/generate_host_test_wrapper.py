@@ -95,16 +95,16 @@ Sources:
         assert isinstance(
             json_value, list
         ), f"Input must be a list, got: {type(json_value)}"
-        if json_value:
-            assert isinstance(
-                json_value[0], dict
-            ), f"Input must be a list of dicts, got: list of {type(json_value[0])}"
-            infos = [
-                FuchsiaHostTestDataInfo.from_json(info_dict)
-                for info_dict in json_value
-            ]
-        else:
-            infos = []
+        if not json_value:
+            return FuchsiaHostTestDataManifest([])
+
+        assert isinstance(
+            json_value[0], dict
+        ), f"Input must be a list of dicts, got: list of {type(json_value[0])}"
+        infos = [
+            FuchsiaHostTestDataInfo.from_json(info_dict)
+            for info_dict in json_value
+        ]
 
         return FuchsiaHostTestDataManifest(infos)
 

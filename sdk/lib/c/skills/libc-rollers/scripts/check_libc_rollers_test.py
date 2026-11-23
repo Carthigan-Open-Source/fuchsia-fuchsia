@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 from unittest import mock
 
 import check_libc_rollers
@@ -463,7 +464,7 @@ class CheckLibcRollersTest(unittest.TestCase):
                         {"id": "8700000001", "status": "FAILURE"}
                     ],
                     "failure_classification": {
-                        "actionable": [],
+                        "actionable": list[dict[str, Any]](),
                         "flakes": [
                             {
                                 "builder": "core.x64",
@@ -510,7 +511,7 @@ class CheckLibcRollersTest(unittest.TestCase):
                                 "first_line": "libc-unittests failed",
                             }
                         ],
-                        "flakes": [],
+                        "flakes": list[dict[str, Any]](),
                         "issue_key": "llvm-libc-roller:1999999:222222222222",
                         "issue_title": (
                             "[llvm-libc-roller] fxr/1999999: core.arm64-asan"

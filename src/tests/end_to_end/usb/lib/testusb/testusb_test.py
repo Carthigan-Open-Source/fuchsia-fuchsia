@@ -629,7 +629,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
         mock_cdll = MagicMock()
         mock_cdll.ioctl.side_effect = fake_ioctl
         mock_poller = MagicMock()
-        mock_poller.poll.return_value = []
+        mock_poller.poll.return_value = list[tuple[int, int]]()
         with (
             patch.object(backend, "get_configuration", return_value=config_val),
             patch.object(ioctl, "_get_libc", return_value=mock_cdll),

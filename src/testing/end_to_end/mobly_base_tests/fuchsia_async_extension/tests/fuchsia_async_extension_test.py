@@ -234,7 +234,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         fake_config = config_parser.TestRunConfig()
         fake_config.testbed_name = "FakeTestbed"
         fake_config.log_path = "/tmp"
-        fake_config.controller_configs = {"FakeSync": [{}]}
+        fake_config.controller_configs = {"FakeSync": [dict[str, Any]()]}
 
         test_obj = SyncControllerTest(fake_config)
         test_obj.summary_writer = FakeWriter()
@@ -273,7 +273,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         fake_config = config_parser.TestRunConfig()
         fake_config.testbed_name = "FakeTestbed"
         fake_config.log_path = "/tmp"
-        fake_config.controller_configs = {"FakeAsync": [{}]}
+        fake_config.controller_configs = {"FakeAsync": [dict[str, Any]()]}
 
         test_obj = AsyncControllerTest(fake_config)
         test_obj.summary_writer = FakeWriter()
@@ -355,7 +355,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         fake_config = config_parser.TestRunConfig()
         fake_config.testbed_name = "FakeTestbed"
         fake_config.log_path = "/tmp"
-        fake_config.controller_configs = {"FakeSync": [{}]}
+        fake_config.controller_configs = {"FakeSync": [dict[str, Any]()]}
 
         test_obj = MoblyTest(fake_config)
         test_obj.summary_writer = FakeWriter()
@@ -384,7 +384,7 @@ class FuchsiaAsyncExtensionTest(unittest.TestCase):
         fake_config = config_parser.TestRunConfig()
         fake_config.testbed_name = "FakeTestbed"
         fake_config.log_path = "/tmp"
-        fake_config.controller_configs = {"FakeAsync": [{}]}
+        fake_config.controller_configs = {"FakeAsync": [dict[str, Any]()]}
 
         test_obj = AsyncTest(fake_config)
         test_obj.summary_writer = FakeWriter()

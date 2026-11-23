@@ -515,7 +515,7 @@ def get_elf_info(filename, match_notes=False):
         return build_id
 
     # Returns a list of elf_note objects.
-    def get_matching_notes():
+    def get_matching_notes() -> list[elf_note]:
         if isinstance(match_notes, bool):
             if match_notes:
                 return list(gen_notes())
@@ -851,7 +851,7 @@ def main():
                 filepath = os.path.join(args.bootfs_dir, item["name"])
                 files.append(filepath)
                 bootfs_map[filepath] = item
-    blobs = []
+    blobs: list[dict[str, Any]] = []
     if args.blobs:
         with open(args.blobs) as f:
             blobs = json.load(f)

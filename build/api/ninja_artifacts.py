@@ -43,14 +43,10 @@ def get_last_build_targets_path(build_dir: Path) -> Path:
 def get_last_build_targets(build_dir: Path) -> list[str]:
     """Return the list of targets passed to the last Ninja build."""
     last_ninja_targets_path = get_last_build_targets_path(build_dir)
-    last_ninja_targets = []
     if last_ninja_targets_path.exists():
         data = last_ninja_targets_path.read_text().strip()
         if data:
-            last_ninja_targets = data.split(" ")
-
-    if last_ninja_targets:
-        return last_ninja_targets
+            return data.split(" ")
 
     # Fallback if the file doesn't exist or is empty.
     return [":default"]

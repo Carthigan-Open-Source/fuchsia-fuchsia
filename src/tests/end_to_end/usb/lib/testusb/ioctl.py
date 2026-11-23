@@ -1281,7 +1281,7 @@ class USBTestIoctlBackend(USBTestBackend):
         pattern = (bytes(range(period)) * (length // period + 1))[:length]
         out_buf = ctypes.create_string_buffer(pattern, length)
         expected = memoryview(out_buf).cast("B")[:length]
-        in_bufs = (
+        in_bufs: list[ctypes.Array[ctypes.c_char]] = (
             [ctypes.create_string_buffer(length) for _ in range(depth)]
             if ep_in is not None
             else []

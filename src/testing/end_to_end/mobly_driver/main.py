@@ -255,9 +255,9 @@ def generate_honeydew_config() -> dict[str, Any]:
             config = json.load(honeydew_config_file)
         honeydew_config.update(config)
     if "transports" not in honeydew_config:
-        honeydew_config["transports"] = {}
+        honeydew_config["transports"] = dict[str, Any]()
     if "ffx" not in honeydew_config["transports"]:
-        honeydew_config["transports"]["ffx"] = {}
+        honeydew_config["transports"]["ffx"] = dict[str, Any]()
     honeydew_config["transports"]["ffx"].update(ffx_config)
 
     return honeydew_config

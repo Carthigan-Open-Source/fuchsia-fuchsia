@@ -253,8 +253,11 @@ def _apply_global_env(
 
 def _drain_inotify_batch(fd: int) -> None:
     """Drain subsequent inotifywait events arriving within 10ms (matching read -t .01)."""
+    empty_fds: list[int] = []
     while True:
-        ready, _, _ = select.select([fd], [], [], _INOTIFY_BATCH_TIMEOUT_SEC)
+        ready, _, _ = select.select(
+            [fd], empty_fds, empty_fds, _INOTIFY_BATCH_TIMEOUT_SEC
+        )
         if not ready:
             break
         chunk = os.read(fd, 65536)
