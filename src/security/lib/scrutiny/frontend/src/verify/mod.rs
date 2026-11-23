@@ -14,6 +14,7 @@ use cm_fidl_analyzer::route::TargetDecl;
 use cm_rust::CapabilityTypeName;
 use cm_types::Name;
 use moniker::Moniker;
+use routing::policy::PolicyError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -25,6 +26,8 @@ pub use route_sources::VerifyRouteSourcesResults;
 pub struct CapabilityRouteResults {
     pub deps: HashSet<PathBuf>,
     pub results: Vec<ResultsForCapabilityType>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub eager_startup_errors: Vec<PolicyError>,
 }
 
 /// `CapabilityRouteController` query results grouped by severity.
@@ -1429,6 +1432,98 @@ mod tests {
         });
 
         assert_json_eq(response, expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_capability_routing_eager_startup_policy() -> Result<()> {
+        let root_url = DEFAULT_ROOT_URL.clone();
+        let allowed_url = Url::new("fuchsia-boot:///#meta/allowed.cm").unwrap();
+        let unlisted_url = Url::new("fuchsia-boot:///#meta/unlisted.cm").unwrap();
+        let lazy_parent_url = Url::new("fuchsia-boot:///#meta/lazy_parent.cm").unwrap();
+        let internal_eager_url = Url::new("fuchsia-boot:///#meta/internal_eager.cm").unwrap();
+
+        let build_model_with_decls = |root_children: Vec<ChildDecl>,
+                                      allowlist: Vec<cm_config::AllowlistEntry>|
+         -> Result<Arc<DataModel>> {
+            let model = data_model();
+            let mut decls = HashMap::new();
+            decls.insert(root_url.clone(), (new_component_decl(root_children), None));
+            decls.insert(allowed_url.clone(), (new_component_decl(vec![]), None));
+            decls.insert(unlisted_url.clone(), (new_component_decl(vec![]), None));
+            decls.insert(
+                lazy_parent_url.clone(),
+                (
+                    new_component_decl(vec![
+                        ChildBuilder::new()
+                            .name("internal_eager")
+                            .url(internal_eager_url.as_str())
+                            .eager()
+                            .build(),
+                    ]),
+                    None,
+                ),
+            );
+            decls.insert(internal_eager_url.clone(), (new_component_decl(vec![]), None));
+
+            let runtime_config = RuntimeConfig {
+                security_policy: Arc::new(cm_config::SecurityPolicy {
+                    child_policy: cm_config::ChildPolicyAllowlists {
+                        reboot_on_terminate: vec![],
+                        eager_startup: Some(allowlist),
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let build_model_result = ModelBuilderForAnalyzer::new(DEFAULT_ROOT_URL.clone()).build(
+                decls,
+                Arc::new(runtime_config),
+                Arc::new(component_id_index::Index::default()),
+            );
+            let component_model = build_model_result.model.unwrap();
+            let deps = hashset! { "v2_component_tree_dep".to_string().into() };
+            model.set(V2ComponentModel::new(deps, component_model, build_model_result.errors))?;
+            Ok(model)
+        };
+
+        let capability_types =
+            HashSet::from([CapabilityTypeName::Directory, CapabilityTypeName::Protocol]);
+
+        // Unlisted root-reachable eager child fails static verification.
+        let failing_model = build_model_with_decls(
+            vec![
+                ChildBuilder::new().name("allowed").url(allowed_url.as_str()).eager().build(),
+                ChildBuilder::new().name("unlisted").url(unlisted_url.as_str()).eager().build(),
+            ],
+            vec![cm_config::AllowlistEntryBuilder::new().exact("allowed").build()],
+        )?;
+        let failing_results = CapabilityRouteController::get_results(
+            failing_model,
+            capability_types.clone(),
+            &ResponseLevel::Error,
+        )?;
+        assert_eq!(failing_results.eager_startup_errors.len(), 1);
+        let err_msg = failing_results.eager_startup_errors[0].to_string();
+        assert!(err_msg.contains("eager_startup"), "{err_msg}");
+        assert!(err_msg.contains("unlisted"), "{err_msg}");
+
+        // Allowlisted eager child + eager child under a lazy parent pass static verification.
+        let passing_model = build_model_with_decls(
+            vec![
+                ChildBuilder::new().name("allowed").url(allowed_url.as_str()).eager().build(),
+                ChildBuilder::new().name("lazy_parent").url(lazy_parent_url.as_str()).build(),
+            ],
+            vec![cm_config::AllowlistEntryBuilder::new().exact("allowed").build()],
+        )?;
+        let passing_results = CapabilityRouteController::get_results(
+            passing_model,
+            capability_types,
+            &ResponseLevel::Error,
+        )
+        .expect("allowlisted eager child and lazy-parent eager child should pass");
+        assert!(passing_results.eager_startup_errors.is_empty());
 
         Ok(())
     }

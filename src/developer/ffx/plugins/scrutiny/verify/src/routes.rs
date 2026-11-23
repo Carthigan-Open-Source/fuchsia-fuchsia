@@ -81,6 +81,24 @@ pub async fn verify(
         ok_analysis.push(ok_item);
     }
 
+    if !route_analysis.eager_startup_errors.is_empty() {
+        let formatted = route_analysis
+            .eager_startup_errors
+            .iter()
+            .map(|err| format!("  - {err}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        human_readable_errors.push(format!(
+            "❌ ERROR: Static Eager Startup Policy Error:\n\
+             Root-reachable `startup: \"eager\"` components must be allowlisted in \
+             `child_policy.eager_startup` \
+             (//src/security/policy/component_manager_policy_{{base,userdebug,eng}}.json5):\n\
+             {formatted}\n\
+             Prefer default on-demand capability routing or idle-stop (`OnEscrow`); see \
+             //docs/development/components/connect.md."
+        ));
+    }
+
     // Report human-readable info without bailing.
     if !human_readable_messages.is_empty() {
         println!(

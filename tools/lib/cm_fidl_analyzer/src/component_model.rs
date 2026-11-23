@@ -16,19 +16,20 @@ use cm_rust::{
 };
 use cm_types::{IterablePath, Name, Url};
 use config_encoder::ConfigFields;
+use fidl_fuchsia_component_decl_common as fdecl;
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use futures::FutureExt;
 use moniker::{ChildName, ExtendedMoniker, Moniker};
 use router_error::{Explain, RouterError};
 use routing::component_instance::{ComponentInstanceInterface, ExtendedInstanceInterface};
 use routing::error::{ComponentInstanceError, RoutingError};
-use routing::policy::GlobalPolicyChecker;
+use routing::policy::{GlobalPolicyChecker, PolicyError};
 use routing::{
     SandboxPath, debug_route_sandbox_path, debug_route_sandbox_path_with_request,
     debug_route_storage_backing_directory,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use thiserror::Error;
 use zx_status;
@@ -507,6 +508,42 @@ impl ComponentModelForAnalyzer {
             Some(instance) => Ok(Arc::clone(instance)),
             None => Err(ComponentInstanceError::instance_not_found(moniker.clone())),
         }
+    }
+
+    /// Verifies that every root-reachable static `startup: "eager"` child declaration in the
+    /// component model is permitted by `child_policy.eager_startup`.
+    ///
+    /// Walks static `eager` `ChildDecl` chains starting from the root instance, skipping `lazy`
+    /// subtrees and dynamic collection instances (including `/core/session-manager/session:session`
+    /// until per-product session allowlists are rolled out). If `child_policy.eager_startup` is
+    /// `None` (unconfigured), all eager declarations are permitted and `Ok(())` is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` containing one [`PolicyError::ChildPolicyDisallowed`] per unlisted
+    /// root-reachable static `eager` child declaration.
+    pub fn check_eager_startup_policy(self: &Arc<Self>) -> Result<(), Vec<PolicyError>> {
+        let Ok(root) = self.get_root_instance() else {
+            return Ok(());
+        };
+        let mut disallowed = Vec::new();
+        let mut queue = VecDeque::from([root]);
+        while let Some(instance) = queue.pop_front() {
+            for child_decl in &instance.decl.children {
+                if child_decl.startup != fdecl::StartupMode::Eager {
+                    continue;
+                }
+                let child_name = ChildName::new(child_decl.name.clone(), None);
+                let child_moniker = instance.moniker().child(child_name);
+                if let Err(err) = self.policy_checker.eager_startup_allowed(&child_moniker) {
+                    disallowed.push(err);
+                }
+                if let Ok(child_instance) = self.get_instance(&child_moniker) {
+                    queue.push_back(child_instance);
+                }
+            }
+        }
+        if disallowed.is_empty() { Ok(()) } else { Err(disallowed) }
     }
 
     fn does_child_reference_offer(self: &Arc<Self>, offer: &OfferDecl, child: Moniker) -> bool {
@@ -1674,6 +1711,91 @@ mod tests {
             beta_beta_decl_1 == actual_decl.0
                 || beta_beta_decl_2 == actual_decl.0
                 || beta_beta_decl_3 == actual_decl.0
+        );
+    }
+
+    #[fuchsia::test]
+    fn check_eager_startup_policy_enforces_root_reachable_static_eager_chains() {
+        let root_url = make_test_url("root");
+        let core_url = make_test_url("core");
+        let allowed_url = make_test_url("allowed");
+        let unlisted_url = make_test_url("unlisted");
+        let lazy_parent_url = make_test_url("lazy_parent");
+        let internal_helper_url = make_test_url("internal_helper");
+
+        let mut decl_map = HashMap::<Url, (ComponentDecl, Option<ConfigFields>)>::new();
+        decl_map.insert(
+            root_url.clone(),
+            (
+                ComponentDeclBuilder::new()
+                    .child(ChildBuilder::new().name("core").url(core_url.as_str()).eager())
+                    .child(ChildBuilder::new().name("lazy_parent").url(lazy_parent_url.as_str()))
+                    .build(),
+                None,
+            ),
+        );
+        decl_map.insert(
+            core_url,
+            (
+                ComponentDeclBuilder::new()
+                    .child(ChildBuilder::new().name("allowed").url(allowed_url.as_str()).eager())
+                    .child(ChildBuilder::new().name("unlisted").url(unlisted_url.as_str()).eager())
+                    .build(),
+                None,
+            ),
+        );
+        decl_map.insert(allowed_url, (ComponentDeclBuilder::new().build(), None));
+        decl_map.insert(unlisted_url, (ComponentDeclBuilder::new().build(), None));
+        decl_map.insert(
+            lazy_parent_url,
+            (
+                ComponentDeclBuilder::new()
+                    .child(
+                        ChildBuilder::new()
+                            .name("internal_helper")
+                            .url(internal_helper_url.as_str())
+                            .eager(),
+                    )
+                    .build(),
+                None,
+            ),
+        );
+        decl_map.insert(internal_helper_url, (ComponentDeclBuilder::new().build(), None));
+
+        let runtime_config = RuntimeConfig {
+            security_policy: Arc::new(cm_config::SecurityPolicy {
+                child_policy: cm_config::ChildPolicyAllowlists {
+                    reboot_on_terminate: vec![],
+                    eager_startup: Some(vec![
+                        cm_config::AllowlistEntryBuilder::new().exact("core").build(),
+                        cm_config::AllowlistEntryBuilder::new()
+                            .exact("core")
+                            .exact("allowed")
+                            .build(),
+                    ]),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let model = ModelBuilderForAnalyzer::new(root_url)
+            .build(
+                decl_map,
+                Arc::new(runtime_config),
+                Arc::new(component_id_index::Index::default()),
+            )
+            .model
+            .unwrap();
+
+        let errs = model.check_eager_startup_policy().unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(
+            errs[0],
+            PolicyError::ChildPolicyDisallowed {
+                policy: "eager_startup".to_owned(),
+                moniker: Moniker::try_from(["core", "unlisted"]).unwrap(),
+            }
         );
     }
 }

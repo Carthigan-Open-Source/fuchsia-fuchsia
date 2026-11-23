@@ -219,6 +219,8 @@ impl CapabilityRouteController {
         );
         let deps = component_model_data.deps.clone();
         let component_model = &component_model_data.component_model;
+        let eager_startup_errors =
+            component_model.check_eager_startup_policy().err().unwrap_or_default();
         let mut walker = BreadthFirstModelWalker::new();
         let mut visitor =
             CapabilityRouteVisitor::new(Arc::clone(component_model), capability_types);
@@ -226,6 +228,6 @@ impl CapabilityRouteController {
             "Failed to walk V2ComponentModel with BreadthFirstModelWalker and CapabilityRouteVisitor",
         )?;
         let results = visitor.report_results(response_level);
-        Ok(CapabilityRouteResults { deps, results })
+        Ok(CapabilityRouteResults { deps, results, eager_startup_errors })
     }
 }
