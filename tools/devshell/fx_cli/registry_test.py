@@ -613,12 +613,18 @@ class FxRegistryToolTests(unittest.TestCase):
             1,
             msg=f"Expected normalized bin/python3.* under {py_repo}",
         )
-        self.assertFalse(bin_pythons[0].is_symlink())
+        # Under Bazel's linux-sandbox, TreeArtifact leaf files are symlinked
+        # into the sandbox from bazel-out, so check the resolved binary sits
+        # directly inside the resolved staged runtime rather than escaping to
+        # prebuilt/third_party/python3/.
+        resolved_repo = (py_repo / "python3").resolve().parent
+        self.assertEqual(
+            bin_pythons[0].resolve(),
+            resolved_repo / "bin" / bin_pythons[0].name,
+        )
         self.assertTrue(any((py_repo / "lib").glob("python3*.zip")))
         self.assertSequenceEqual(tuple(py_repo.glob("python3.*-real")), ())
         self.assertSequenceEqual(tuple(py_repo.glob("lib_python3.*.zip")), ())
-
-        resolved_repo = py_repo.resolve()
         probe_script = (
             "import encodings, json, os, pathlib, sys; "
             "print(json.dumps({"
