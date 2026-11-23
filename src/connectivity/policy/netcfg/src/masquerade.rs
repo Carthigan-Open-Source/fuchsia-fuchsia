@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
+use assert_matches::assert_matches;
 use derivative::Derivative;
+use fidl::endpoints::{ControlHandle as _, Responder as _};
 use fidl_fuchsia_net as fnet;
 use fidl_fuchsia_net_filter_ext::{CommitError, Matchers, PushChangesError, RuleId};
 use fidl_fuchsia_net_masquerade as fnet_masquerade;
@@ -38,13 +40,17 @@ const MIN_V6_MASQUERADE_PREFIX_LEN: u8 = 32;
 pub(super) enum Event {
     FactoryRequestStream(#[derivative(Debug = "ignore")] fnet_masquerade::FactoryRequestStream),
     FactoryRequest(fnet_masquerade::FactoryRequest),
-    ControlRequest(ValidatedConfig, fnet_masquerade::ControlRequest),
-    Disconnect(ValidatedConfig),
+    ControlRequest(ControllerId, fnet_masquerade::ControlRequest),
+    Disconnect(ControllerId),
 }
 
 pub(super) type EventStream = LocalBoxStream<'static, Result<Event, fidl::Error>>;
 
+/// Identifies a single `fuchsia.net.masquerade/Control` connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ControllerId(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ValidatedConfig {
     /// The network to be masqueraded.
     pub src_subnet: fnet_matchers_ext::Subnet,
@@ -100,13 +106,14 @@ impl MasqueradeFilterState {
 
 #[derive(Debug, Clone)]
 struct MasqueradeState {
+    config: ValidatedConfig,
     filter_state: MasqueradeFilterState,
     control: fnet_masquerade::ControlControlHandle,
 }
 
 impl MasqueradeState {
-    fn new(control: fnet_masquerade::ControlControlHandle) -> Self {
-        Self { filter_state: MasqueradeFilterState::Inactive, control }
+    fn new(config: ValidatedConfig, control: fnet_masquerade::ControlControlHandle) -> Self {
+        Self { config, filter_state: MasqueradeFilterState::Inactive, control }
     }
 }
 
@@ -182,24 +189,29 @@ async fn add_or_remove_masquerade_rule(
 
 #[derive(Debug, Default)]
 pub(super) struct MasqueradeHandler {
-    active_controllers: HashMap<ValidatedConfig, MasqueradeState>,
+    /// Controllers keyed by connection rather than by configuration, so that
+    /// events queued for a connection that has since been shut down cannot
+    /// affect a newer controller created with the same configuration.
+    active_controllers: HashMap<ControllerId, MasqueradeState>,
+    next_controller_id: u64,
 }
 
 impl MasqueradeHandler {
     async fn set_enabled(
         &mut self,
         filter: &mut FilterControl,
-        config: ValidatedConfig,
+        id: ControllerId,
         enabled: bool,
     ) -> Result<bool, Error> {
-        let state = self.active_controllers.get_mut(&config).ok_or(Error::InvalidArguments)?;
+        let state = self.active_controllers.get_mut(&id).ok_or(Error::InvalidArguments)?;
 
         let original_state = state.filter_state.is_active();
         if original_state == enabled {
             // The current state is already the desired state; short circuit.
             return Ok(original_state);
         }
-        let new_state = add_or_remove_masquerade_rule(filter, config, &state.filter_state).await?;
+        let new_state =
+            add_or_remove_masquerade_rule(filter, state.config, &state.filter_state).await?;
 
         state.filter_state = new_state;
         Ok(original_state)
@@ -213,21 +225,24 @@ impl MasqueradeHandler {
         &mut self,
         config: ValidatedConfig,
         control: fnet_masquerade::ControlControlHandle,
-    ) -> Result<(), (Error, fnet_masquerade::ControlControlHandle)> {
-        match self.active_controllers.entry(config) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                // No need to modify the just-added state.
-                let _: &mut MasqueradeState = e.insert(MasqueradeState::new(control));
-                Ok(())
-            }
-            // TODO(https://fxbug.dev/374287551): At the moment, new controllers
-            // are rejected if their configuration exactly matches an existing
-            // controller. However, it would be preferable to also reject
-            // controllers that specify an overlapping configuration. E.g. a
-            // subnet that overlaps with an existing subnet on the same
-            // interface.
-            std::collections::hash_map::Entry::Occupied(_) => Err((Error::AlreadyExists, control)),
+    ) -> Result<ControllerId, (Error, fnet_masquerade::ControlControlHandle)> {
+        // TODO(https://fxbug.dev/374287551): At the moment, new controllers
+        // are rejected if their configuration exactly matches an existing
+        // controller. However, it would be preferable to also reject
+        // controllers that specify an overlapping configuration. E.g. a
+        // subnet that overlaps with an existing subnet on the same
+        // interface.
+        if self.active_controllers.values().any(|state| state.config == config) {
+            return Err((Error::AlreadyExists, control));
         }
+        let id = ControllerId(self.next_controller_id);
+        self.next_controller_id += 1;
+        assert_matches!(
+            self.active_controllers.insert(id, MasqueradeState::new(config, control)),
+            None,
+            "masquerade controller id {id:?} is already in use"
+        );
+        Ok(id)
     }
 
     /// Locally cleans up masquerade controllers and shuts down client channels
@@ -237,8 +252,8 @@ impl MasqueradeHandler {
     /// are needed. Concurrent client disconnects will safely no-op when their
     /// queued `Disconnect` events find the controller already removed.
     pub(super) fn handle_interface_removed(&mut self, interface_id: InterfaceId) {
-        self.active_controllers.retain(|config, state| {
-            if config.output_interface == interface_id {
+        self.active_controllers.retain(|_id, state| {
+            if state.config.output_interface == interface_id {
                 state.control.shutdown_with_epitaph(fidl::Status::NOT_FOUND);
                 false
             } else {
@@ -277,19 +292,19 @@ impl MasqueradeHandler {
                     }
                 };
                 match self.create_control(config, control) {
-                    Ok(()) => {
+                    Ok(id) => {
                         if let Err(e) = responder.send(Ok(())) {
                             error!("failed to notify control of successful creation: {e:?}");
                         }
                         events.push(
                             stream
                                 .try_filter_map(move |r| {
-                                    future::ok(Some(Event::ControlRequest(config, r)))
+                                    future::ok(Some(Event::ControlRequest(id, r)))
                                 })
                                 // Note: chaining a disconnect event onto the back of
                                 // the stream allows us to cleanup `active_controllers`
                                 // when the client hangs up.
-                                .chain(futures::stream::once(future::ok(Event::Disconnect(config))))
+                                .chain(futures::stream::once(future::ok(Event::Disconnect(id))))
                                 .boxed(),
                         );
                     }
@@ -300,49 +315,53 @@ impl MasqueradeHandler {
                 }
             }
             Event::ControlRequest(
-                config,
+                id,
                 fnet_masquerade::ControlRequest::SetEnabled { enabled, responder },
             ) => {
-                let response = self.set_enabled(filter, config, enabled).await;
-                if let Some(state) = self.active_controllers.get_mut(&config) {
+                let response = self.set_enabled(filter, id, enabled).await;
+                if let Some(state) = self.active_controllers.get(&id) {
                     state.respond_and_maybe_shutdown(response, |r| responder.send(r));
                 } else {
                     // Controller removed by interface teardown while request was in-flight.
-                    debug!(
-                        "masquerade controller for {config:?} was removed while processing \
-                         SetEnabled"
-                    );
+                    debug!("masquerade controller {id:?} was removed while processing SetEnabled");
                 }
             }
-            Event::Disconnect(config) => {
-                match self.set_enabled(filter, config, false).await {
-                    Ok(_prev_enabled) => {
-                        // Disable succeeded; remove controller from tracking.
-                        if self.active_controllers.remove(&config).is_none() {
-                            error!(
-                                "masquerade controller for {config:?} was unexpectedly \
-                                 missing on disconnect"
-                            );
-                        }
-                    }
-                    // `set_enabled` returns `InvalidArguments` when `config` is
-                    // not in `active_controllers`. Aside from `Disconnect`
-                    // itself, only `handle_interface_removed` removes tracked
-                    // controllers; shutting down the control handle there (or a
-                    // concurrent client close) still triggers this chained
-                    // `Disconnect` event afterward, so nothing is left to do.
-                    Err(Error::InvalidArguments) => {}
-                    // Unreachable: `InvalidArguments` is handled above, and
-                    // `From<FilterError> for Error` panics or exits netcfg
-                    // rather than returning any other `Error` variant from
-                    // `set_enabled`.
-                    Err(
-                        e @ (Error::AlreadyExists
-                        | Error::Unsupported
-                        | Error::__SourceBreaking { unknown_ordinal: _ }),
-                    ) => unreachable!("removing existing configuration cannot fail: {e:?}"),
+            Event::ControlRequest(id, fnet_masquerade::ControlRequest::Close { responder }) => {
+                self.remove_controller(filter, id).await;
+                // Respond before closing so the client knows the configuration
+                // was removed rather than seeing a bare peer-closed.
+                let control = responder.control_handle().clone();
+                match responder.send() {
+                    Ok(()) => {}
+                    Err(e) => warn!("failed to respond to masquerade Close: {e:?}"),
+                }
+                control.shutdown();
+            }
+            Event::Disconnect(id) => self.remove_controller(filter, id).await,
+        }
+    }
+
+    /// Disables and stops tracking controller `id`.
+    async fn remove_controller(&mut self, filter: &mut FilterControl, id: ControllerId) {
+        match self.set_enabled(filter, id, false).await {
+            Ok(_prev_enabled) => {
+                // Disable succeeded; remove controller from tracking.
+                if self.active_controllers.remove(&id).is_none() {
+                    error!("masquerade controller {id:?} was unexpectedly missing");
                 }
             }
+            // `set_enabled` returns `InvalidArguments` when `id` is not in
+            // `active_controllers`, e.g. because `handle_interface_removed`
+            // already removed it, so nothing is left to do.
+            Err(Error::InvalidArguments) => {}
+            // Unreachable: `InvalidArguments` is handled above, and
+            // `From<FilterError> for Error` panics or exits netcfg rather than
+            // returning any other `Error` variant from `set_enabled`.
+            Err(
+                e @ (Error::AlreadyExists
+                | Error::Unsupported
+                | Error::__SourceBreaking { unknown_ordinal: _ }),
+            ) => unreachable!("removing existing configuration cannot fail: {e:?}"),
         }
     }
 }
@@ -407,6 +426,7 @@ pub mod test {
     use std::sync::Arc;
 
     use assert_matches::assert_matches;
+    use fidl::endpoints::RequestStream as _;
     use fidl_fuchsia_net_filter::{ControlRequest, NamespaceControllerRequest};
     use fidl_fuchsia_net_filter_ext::{Action, Change, Resource, ResourceId};
     use futures::FutureExt;
@@ -587,10 +607,10 @@ pub mod test {
             fidl::endpoints::create_endpoints::<fidl_fuchsia_net_masquerade::ControlMarker>();
         let (_request_stream, control) = server.into_stream_and_control_handle();
 
-        assert_matches!(masq.create_control(config, control), Ok(()));
+        let id = assert_matches!(masq.create_control(config, control), Ok(id) => id);
 
         for (enable, expected_configs) in [(true, vec![DEFAULT_CONFIG]), (false, vec![])] {
-            let set_enabled_fut = masq.set_enabled(&mut filter_control, config, enable).fuse();
+            let set_enabled_fut = masq.set_enabled(&mut filter_control, id, enable).fuse();
             futures::pin_mut!(set_enabled_fut);
             let response = futures::select!(
                 r = set_enabled_fut => r,
@@ -614,11 +634,11 @@ pub mod test {
             fidl::endpoints::create_endpoints::<fidl_fuchsia_net_masquerade::ControlMarker>();
         let (_request_stream, control) = server.into_stream_and_control_handle();
 
-        assert_matches!(masq.create_control(config, control), Ok(()));
+        let id = assert_matches!(masq.create_control(config, control), Ok(id) => id);
 
         // Enable masquerading for this config first.
         {
-            let set_enabled_fut = masq.set_enabled(&mut filter_control, config, true).fuse();
+            let set_enabled_fut = masq.set_enabled(&mut filter_control, id, true).fuse();
             futures::pin_mut!(set_enabled_fut);
             let response = futures::select!(
                 r = set_enabled_fut => r,
@@ -643,6 +663,133 @@ pub mod test {
             Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
                 if epitaph == fidl::Status::NOT_FOUND
         );
+    }
+
+    /// Runs `fut` to completion while serving the mock filter.
+    async fn with_mock_filter<T>(
+        fut: impl std::future::Future<Output = T>,
+        mut server_fut: &mut (impl FusedFuture<Output = ()> + Unpin),
+    ) -> T {
+        let fut = fut.fuse();
+        futures::pin_mut!(fut);
+        futures::select!(
+            r = fut => r,
+            () = server_fut => panic!("mock filter server should never exit"),
+        )
+    }
+
+    /// The state left behind after an enabled controller handled `Close`.
+    struct ClosedController<S> {
+        masq: MasqueradeHandler,
+        mock: MockFilter,
+        filter_control: FilterControl,
+        server_fut: S,
+        config: ValidatedConfig,
+        id: ControllerId,
+        request_stream: fnet_masquerade::ControlRequestStream,
+        // Kept alive so the channel only closes if netcfg shuts it down.
+        _client: fnet_masquerade::ControlProxy,
+    }
+
+    /// Creates and enables a controller for `DEFAULT_CONFIG`, then closes it
+    /// through `handle_event`.
+    async fn close_enabled_controller() -> ClosedController<impl FusedFuture<Output = ()> + Unpin> {
+        let config = ValidatedConfig::try_from(DEFAULT_CONFIG).unwrap();
+        let mock = MockFilter::default();
+        let (mut filter_control, mut server_fut) = mock.clone().into_client_and_server().await;
+
+        let mut masq = MasqueradeHandler::default();
+        let (client, mut request_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fnet_masquerade::ControlMarker>();
+        let id = assert_matches!(
+            masq.create_control(config, request_stream.control_handle()),
+            Ok(id) => id
+        );
+        assert_eq!(
+            with_mock_filter(masq.set_enabled(&mut filter_control, id, true), &mut server_fut)
+                .await,
+            Ok(false)
+        );
+
+        let close_fut = client.close();
+        let request = request_stream
+            .next()
+            .await
+            .expect("request stream ended")
+            .expect("failed to receive request");
+        let mut events = futures::stream::SelectAll::new();
+        with_mock_filter(
+            masq.handle_event(Event::ControlRequest(id, request), &mut events, &mut filter_control),
+            &mut server_fut,
+        )
+        .await;
+        close_fut.await.expect("close FIDL error");
+
+        ClosedController {
+            masq,
+            mock,
+            filter_control,
+            server_fut,
+            config,
+            id,
+            request_stream,
+            _client: client,
+        }
+    }
+
+    #[fuchsia::test]
+    async fn close_removes_configuration_before_responding() {
+        let ClosedController { masq, mock, .. } = close_enabled_controller().await;
+
+        assert_eq!(mock.list_configurations(), vec![]);
+        assert!(masq.active_controllers.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn close_shuts_down_control_channel() {
+        let ClosedController { mut request_stream, .. } = close_enabled_controller().await;
+
+        assert_matches!(request_stream.next().await, None);
+    }
+
+    #[fuchsia::test]
+    async fn create_control_after_close_succeeds() {
+        let ClosedController { mut masq, config, id, .. } = close_enabled_controller().await;
+
+        let (_client, server) =
+            fidl::endpoints::create_endpoints::<fnet_masquerade::ControlMarker>();
+        let (_request_stream, control) = server.into_stream_and_control_handle();
+        let new_id = assert_matches!(masq.create_control(config, control), Ok(id) => id);
+        assert_ne!(new_id, id);
+    }
+
+    #[fuchsia::test]
+    async fn disconnect_after_close_keeps_new_controller() {
+        let ClosedController {
+            mut masq, mock, mut filter_control, mut server_fut, config, id, ..
+        } = close_enabled_controller().await;
+
+        let (_client, server) =
+            fidl::endpoints::create_endpoints::<fnet_masquerade::ControlMarker>();
+        let (_request_stream, control) = server.into_stream_and_control_handle();
+        let new_id = assert_matches!(masq.create_control(config, control), Ok(id) => id);
+        assert_eq!(
+            with_mock_filter(masq.set_enabled(&mut filter_control, new_id, true), &mut server_fut)
+                .await,
+            Ok(false)
+        );
+
+        // The closed connection's queued disconnect must not tear down the
+        // new controller for the same configuration.
+        let mut events = futures::stream::SelectAll::new();
+        with_mock_filter(
+            masq.handle_event(Event::Disconnect(id), &mut events, &mut filter_control),
+            &mut server_fut,
+        )
+        .await;
+
+        assert_eq!(mock.list_configurations(), vec![DEFAULT_CONFIG]);
+        assert_matches!(masq.active_controllers.get(&new_id), Some(_));
     }
 
     #[test_case(

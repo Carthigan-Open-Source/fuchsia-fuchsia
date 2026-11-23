@@ -27,7 +27,8 @@ type Error = enum {
 ///
 /// This protocol is associated with the lifetime of the IP masquerade. This
 /// configuration will be torn down whenever either end of the protocol is
-/// closed.
+/// closed. Closing the client end tears the configuration down
+/// asynchronously; use [`Control.Close`] to know when it has been removed.
 closed protocol Control {
     /// SetEnabled enables or disabled IP masquerading for the configured
     /// instance. Newly created instances are disabled and must be enabled
@@ -40,6 +41,13 @@ closed protocol Control {
     }) -> (struct {
         was_enabled bool;
     }) error Error;
+
+    /// Disables IP masquerading for this instance, removes its configuration,
+    /// and closes the channel.
+    ///
+    /// Once this method succeeds, the configuration has been removed and the
+    /// same configuration may immediately be passed to [`Factory.Create`].
+    strict Close() -> ();
 };
 
 /// Factory instantiates Control protocol instances for IP masquerading.
@@ -53,7 +61,7 @@ closed protocol Factory {
     ///
     /// Configurations cannot be changed once instantiated. If a different
     /// configuration is to be applied, the prior instance should first be
-    /// disabled and the channel torn down.
+    /// removed with [`Control.Close`].
     ///
     /// The instance that is returned is initially in a disabled state and
     /// must be explicitly enabled prior to use.

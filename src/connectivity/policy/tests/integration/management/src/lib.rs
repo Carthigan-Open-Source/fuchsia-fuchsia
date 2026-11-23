@@ -2409,6 +2409,84 @@ async fn test_masquerade_lifetime(name: &str, setup: MasqueradeTestSetup) {
     assert_eq!(client_ip, get_src_ip(SocketAddr::from((server_ip, 8082)), client, server).await);
 }
 
+// Verify that once `Control.Close` succeeds, the same configuration can be
+// created again immediately and masquerades traffic.
+#[netstack_test]
+#[test_case(MasqueradeTestSetup::ipv4(); "ipv4")]
+#[test_case(MasqueradeTestSetup::ipv6(); "ipv6")]
+async fn test_masquerade_close_allows_immediate_recreate(name: &str, setup: MasqueradeTestSetup) {
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+
+    let MasqueradeTestSetup {
+        client1_ip: client_ip,
+        client1_masquerade_subnet: masquerade_subnet,
+        server_ip,
+        router_ip,
+        ..
+    } = setup.clone();
+    let resources = setup.build(&sandbox, name).await;
+    let MasqueradeTestResources { client1: client, server, router, router_server_iface, .. } =
+        &resources;
+
+    let masq = router
+        .connect_to_protocol::<fnet_masquerade::FactoryMarker>()
+        .expect("connect to fuchsia.net.masquerade/Factory server");
+    let config = fnet_masquerade::ControlConfig {
+        src_subnet: masquerade_subnet,
+        output_interface: router_server_iface.id(),
+    };
+
+    let (masq_control, server_end) =
+        fidl::endpoints::create_proxy::<fnet_masquerade::ControlMarker>();
+    masq.create(&config, server_end).await.expect("masq create fidl").expect("masq create");
+    assert!(!masq_control.set_enabled(true).await.expect("set enabled fidl").expect("set enabled"));
+    assert_eq!(router_ip, get_src_ip(SocketAddr::from((server_ip, 8080)), client, server).await);
+
+    masq_control.close().await.expect("close fidl");
+    assert_eq!(client_ip, get_src_ip(SocketAddr::from((server_ip, 8081)), client, server).await);
+
+    // `masq_control` is still held; the configuration must already be gone.
+    let (new_masq_control, server_end) =
+        fidl::endpoints::create_proxy::<fnet_masquerade::ControlMarker>();
+    masq.create(&config, server_end).await.expect("masq create fidl").expect("masq create");
+    assert!(
+        !new_masq_control.set_enabled(true).await.expect("set enabled fidl").expect("set enabled")
+    );
+    assert_eq!(router_ip, get_src_ip(SocketAddr::from((server_ip, 8082)), client, server).await);
+}
+
+/// Tests that a masquerade configuration can be created, enabled, and closed
+/// in rapid cycles. `Control.Close` removes the configuration before
+/// responding, so each `Factory.Create` with the same configuration must
+/// succeed.
+#[netstack_test]
+#[test_case(MasqueradeTestSetup::ipv4(); "ipv4")]
+#[test_case(MasqueradeTestSetup::ipv6(); "ipv6")]
+async fn test_masquerade_close_rapid_cycles(name: &str, setup: MasqueradeTestSetup) {
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let MasqueradeTestSetup { client1_masquerade_subnet: masquerade_subnet, .. } = setup.clone();
+    let resources = setup.build(&sandbox, name).await;
+    let MasqueradeTestResources { router, router_server_iface, .. } = &resources;
+
+    let masq = router
+        .connect_to_protocol::<fnet_masquerade::FactoryMarker>()
+        .expect("connect to fuchsia.net.masquerade/Factory server");
+    let config = fnet_masquerade::ControlConfig {
+        src_subnet: masquerade_subnet,
+        output_interface: router_server_iface.id(),
+    };
+
+    for _ in 0..100 {
+        let (masq_control, server_end) =
+            fidl::endpoints::create_proxy::<fnet_masquerade::ControlMarker>();
+        masq.create(&config, server_end).await.expect("masq create fidl").expect("masq create");
+        assert!(
+            !masq_control.set_enabled(true).await.expect("set enabled fidl").expect("set enabled")
+        );
+        masq_control.close().await.expect("close fidl");
+    }
+}
+
 #[netstack_test]
 #[test_case(MasqueradeTestSetup::ipv4(); "ipv4")]
 #[test_case(MasqueradeTestSetup::ipv6(); "ipv6")]

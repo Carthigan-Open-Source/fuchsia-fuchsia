@@ -169,8 +169,8 @@ async fn serve_masquerade(
     }
 }
 
-/// Serves one `fuchsia.net.masquerade.Control` instance until either end closes, updating its entry
-/// in `instances` and removing it on teardown (matching `netcfg`).
+/// Serves one `fuchsia.net.masquerade.Control` instance until either end closes or the client calls
+/// `Close`, updating its entry in `instances` and removing it on teardown (matching `netcfg`).
 async fn serve_masquerade_control(
     mut stream: fnet_masquerade::ControlRequestStream,
     key: ConfigKey,
@@ -190,6 +190,18 @@ async fn serve_masquerade_control(
                 if let Err(e) = responder.send(Ok(was_enabled)) {
                     log_send_error("masquerade.Control.SetEnabled reply", e);
                 }
+            }
+            Ok(fnet_masquerade::ControlRequest::Close { responder }) => {
+                // Matching `netcfg`, remove the configuration before replying
+                // so the client can immediately create it again.
+                let _: MasqueradeInstance = instances
+                    .borrow_mut()
+                    .remove(&key)
+                    .expect("masquerade instance registered while Control is served");
+                if let Err(e) = responder.send() {
+                    log_send_error("masquerade.Control.Close reply", e);
+                }
+                return;
             }
             Err(e) => {
                 error!("masquerade.Control request error: {e:?}");
