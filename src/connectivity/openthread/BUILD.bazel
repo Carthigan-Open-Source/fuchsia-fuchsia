@@ -8,10 +8,10 @@ package(default_applicable_licenses = ["//:license"])
 # infra builders through `:bazel_tests` in BUILD.gn.
 test_suite(
     name = "openthread_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/openthread/tests/ot-rcp-fuchsia:tests",
         "//src/connectivity/openthread/tests/ot-rcp-fuchsia/tests/mock-spinel-host:tests",
         "//src/connectivity/openthread/tests/rf_medium_dispatcher:tests",
+        "//src/connectivity/openthread/third_party/openthread/platform/tests",
     ],
 )

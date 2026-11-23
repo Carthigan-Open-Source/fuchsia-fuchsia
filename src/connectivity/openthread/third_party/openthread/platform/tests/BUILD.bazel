@@ -1,0 +1,164 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":threadstack-bootstrap-unittests",
+        ":threadstack-unittests",
+    ],
+    visibility = ["//src/connectivity/openthread:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "unittests-bin",
+    srcs = [
+        "dummy_plat_impl.cc",
+        "entropy_test.cc",
+        "settings_test.cc",
+    ],
+    # settings_test.cc includes "thread_config_manager.h" directly from
+    # //src/connectivity/openthread/third_party/openthread/platform.
+    copts = ["-Isrc/connectivity/openthread/third_party/openthread/platform"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/connectivity/openthread/third_party/openthread/platform",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//third_party/openthread:lib-ot-core",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "unittests-bin_packaged",
+    testonly = True,
+    binary = ":unittests-bin",
+    binary_name = "threadstack-unittests",
+)
+
+fx_component_manifest(
+    name = "threadstack-unittests_manifest",
+    testonly = True,
+    component_name = "threadstack-unittests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/threadstack-unittests.cml",
+)
+
+fx_test_component(
+    name = "threadstack-unittests_component",
+    compiled_manifest = ":threadstack-unittests_manifest",
+    deps = [":unittests-bin_packaged"],
+)
+
+fx_package(
+    name = "threadstack-unittests_package",
+    package_name = "threadstack-unittests",
+    testonly = True,
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
+    test_components = [":threadstack-unittests_component"],
+)
+
+fx_test(
+    name = "threadstack-unittests",
+    package = ":threadstack-unittests_package",
+)
+
+fx_cc_test_binary(
+    name = "bootstrap-unittests-bin",
+    srcs = [
+        "bootstrap_fidl_impl_tests.cc",
+        "dummy_plat_impl.cc",
+    ],
+    # bootstrap_fidl_impl_tests.cc uses angled workspace-root `#include <src/...>`
+    # and includes "bootstrap_fidl_impl.h" directly from
+    # //src/connectivity/openthread/third_party/openthread/platform.
+    copts = [
+        "-I.",
+        "-Isrc/connectivity/openthread/third_party/openthread/platform",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/connectivity/openthread/third_party/openthread/platform",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/svc",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bootstrap-unittests-bin_packaged",
+    testonly = True,
+    binary = ":bootstrap-unittests-bin",
+    binary_name = "threadstack-bootstrap-unittests",
+)
+
+fx_component_manifest(
+    name = "threadstack-bootstrap-unittests_manifest",
+    testonly = True,
+    component_name = "threadstack-bootstrap-unittests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/threadstack-bootstrap-unittests.cml",
+)
+
+fx_test_component(
+    name = "threadstack-bootstrap-unittests_component",
+    compiled_manifest = ":threadstack-bootstrap-unittests_manifest",
+    deps = [":bootstrap-unittests-bin_packaged"],
+)
+
+# Create separate package for threadstack-bootstrap-unittests
+# since one of the test case tests for edge case which
+# generates output to 'FX_LOGS(ERROR)'. To prevent that from
+# being flagged as a failing test, we add max_severity = "ERROR".
+# We need to create separate testcase as we don't want to affect
+# max_severity for other tests.
+fx_package(
+    name = "threadstack-bootstrap-unittests_package",
+    package_name = "threadstack-bootstrap-unittests",
+    testonly = True,
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
+    test_components = [":threadstack-bootstrap-unittests_component"],
+)
+
+fx_test(
+    name = "threadstack-bootstrap-unittests",
+    max_log_severity = "ERROR",
+    package = ":threadstack-bootstrap-unittests_package",
+)

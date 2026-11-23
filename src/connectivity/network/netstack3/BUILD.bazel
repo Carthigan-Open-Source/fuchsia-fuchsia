@@ -480,6 +480,7 @@ fx_package(
     components = [":component-for-tests"],
     visibility = [
         "//src/connectivity/network:__subpackages__",
+        "//src/connectivity/openthread/third_party/openthread/platform/tests:__pkg__",
         "//src/developer/adb/bin/adb-sideload:__pkg__",
         "//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__",
     ],
