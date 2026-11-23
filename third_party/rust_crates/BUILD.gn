@@ -1123,14 +1123,14 @@ group("log-0.4.35") {
 
 if (!(current_os == "fuchsia")) {
   group("loom") {
-    public_deps = [ ":loom-v0_7_2" ]
+    public_deps = [ ":loom-v0_7_3" ]
     testonly = true
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("loom-0.7.2") {
-    public_deps = [ ":loom-v0_7_2" ]
+  group("loom-0.7.3") {
+    public_deps = [ ":loom-v0_7_3" ]
     testonly = true
   }
 }
@@ -10151,11 +10151,11 @@ rustc_library("generator-v0_8_12") {
 
   visibility = []
   visibility += [ "//third_party/rust_crates/compat/icu:*" ]
-  visibility += [ ":loom-v0_7_2.actual" ]
-  visibility += [ ":loom-v0_7_2.rustdoc" ]
-  visibility += [ ":loom-v0_7_2.aux.deps.deps" ]
-  visibility += [ ":loom-v0_7_2.aux.deps.transdeps" ]
-  visibility += [ ":loom-v0_7_2.actual.rust_compilation_deps" ]
+  visibility += [ ":loom-v0_7_3.actual" ]
+  visibility += [ ":loom-v0_7_3.rustdoc" ]
+  visibility += [ ":loom-v0_7_3.aux.deps.deps" ]
+  visibility += [ ":loom-v0_7_3.aux.deps.transdeps" ]
+  visibility += [ ":loom-v0_7_3.actual.rust_compilation_deps" ]
   testonly = true
   applicable_licenses = [ ":generator-v0_8_12.license" ]
 }
@@ -12948,16 +12948,16 @@ rustc_library("log-v0_4_35") {
   applicable_licenses = [ ":log-v0_4_35.license" ]
 }
 
-license("loom-v0_7_2.license") {
+license("loom-v0_7_3.license") {
   public_package_name = "loom"
-  license_files = [ "//third_party/rust_crates/vendor/loom-0.7.2/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/loom-0.7.3/LICENSE" ]
 }
 
-rustc_library("loom-v0_7_2") {
+rustc_library("loom-v0_7_3") {
   crate_name = "loom"
-  source_root = "//third_party/rust_crates/vendor/loom-0.7.2/src/lib.rs"
-  output_name = "loom-66004af6324b2b5e"
-  edition = "2018"
+  source_root = "//third_party/rust_crates/vendor/loom-0.7.3/src/lib.rs"
+  output_name = "loom-180476eabbf957d"
+  edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
@@ -12965,7 +12965,6 @@ rustc_library("loom-v0_7_2") {
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":generator-v0_8_12" ]
-  deps += [ ":pin-utils-v0_1_1" ]
   deps += [ ":scoped-tls-v1_0_1" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
@@ -12976,12 +12975,11 @@ rustc_library("loom-v0_7_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=66004af6324b2b5e",
-    "-Cextra-filename=-66004af6324b2b5e",
+    "-Cmetadata=180476eabbf957d",
+    "-Cextra-filename=-180476eabbf957d",
     "--cfg=feature=\"checkpoint\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"futures\"",
-    "--cfg=feature=\"pin-utils\"",
     "--cfg=feature=\"serde\"",
     "--cfg=feature=\"serde_json\"",
   ]
@@ -12989,7 +12987,7 @@ rustc_library("loom-v0_7_2") {
   visibility = [ ":*" ]
 
   testonly = true
-  applicable_licenses = [ ":loom-v0_7_2.license" ]
+  applicable_licenses = [ ":loom-v0_7_3.license" ]
 }
 
 license("lru-v0_19_0.license") {
@@ -16103,38 +16101,6 @@ rustc_library("pin-project-lite-v0_2_17") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":pin-project-lite-v0_2_17.license" ]
-}
-
-license("pin-utils-v0_1_1.license") {
-  public_package_name = "pin_utils"
-  license_files = [
-    "//third_party/rust_crates/vendor/pin-utils-0.1.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pin-utils-0.1.1/LICENSE-MIT",
-  ]
-}
-
-rustc_library("pin-utils-v0_1_1") {
-  crate_name = "pin_utils"
-  source_root = "//third_party/rust_crates/vendor/pin-utils-0.1.1/src/lib.rs"
-  output_name = "pin_utils-cd3e82b42228e490"
-  edition = "2018"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=cd3e82b42228e490",
-    "-Cextra-filename=-cd3e82b42228e490",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":pin-utils-v0_1_1.license" ]
 }
 
 license("pin-weak-v1_1_0.license") {
@@ -20401,11 +20367,11 @@ rustc_library("scoped-tls-v1_0_1") {
 
   visibility = []
   visibility += [ "//third_party/rust_crates/compat/icu:*" ]
-  visibility += [ ":loom-v0_7_2.actual" ]
-  visibility += [ ":loom-v0_7_2.rustdoc" ]
-  visibility += [ ":loom-v0_7_2.aux.deps.deps" ]
-  visibility += [ ":loom-v0_7_2.aux.deps.transdeps" ]
-  visibility += [ ":loom-v0_7_2.actual.rust_compilation_deps" ]
+  visibility += [ ":loom-v0_7_3.actual" ]
+  visibility += [ ":loom-v0_7_3.rustdoc" ]
+  visibility += [ ":loom-v0_7_3.aux.deps.deps" ]
+  visibility += [ ":loom-v0_7_3.aux.deps.transdeps" ]
+  visibility += [ ":loom-v0_7_3.actual.rust_compilation_deps" ]
   testonly = true
   applicable_licenses = [ ":scoped-tls-v1_0_1.license" ]
 }
