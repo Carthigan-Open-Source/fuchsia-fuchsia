@@ -22,6 +22,7 @@ test_suite(
 rustc_library(
     name = "paver-iris",
     srcs = [
+        "src/devinfo.rs",
         "src/lib.rs",
         "src/partition.rs",
     ],
@@ -31,9 +32,11 @@ rustc_library(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust_next",
         "//sdk/rust/zx",
         "//src/firmware/paver/rust/paver-core",
         "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
 

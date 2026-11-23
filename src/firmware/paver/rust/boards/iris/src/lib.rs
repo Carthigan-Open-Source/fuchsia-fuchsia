@@ -4,4 +4,5 @@
 
 //! Board-specific Rust paver library for Iris.
 
+pub mod devinfo;
 pub mod partition;
