@@ -500,7 +500,7 @@ _NORMAL_DEPENDENCIES = {
             "siphasher": Label("//third_party/rust_crates/vendor/siphasher-1.0.4:siphasher"),
             "slab": Label("//third_party/rust_crates/vendor/slab-0.4.12:slab"),
             "smallbox": Label("//third_party/rust_crates/vendor/smallbox-0.8.9:smallbox"),
-            "smallvec": Label("//third_party/rust_crates/vendor/smallvec-1.16.4:smallvec"),
+            "smallvec": Label("//third_party/rust_crates/vendor/smallvec-1.16.5:smallvec"),
             "socket2": Label("//third_party/rust_crates/vendor/socket2-0.6.5:socket2"),
             "splines": Label("//third_party/rust_crates/vendor/splines-5.0.0:splines"),
             "static_assertions": Label("//third_party/rust_crates/vendor/static_assertions-1.1.0:static_assertions"),

@@ -2327,11 +2327,11 @@ group("smallbox-0.8.9") {
 }
 
 group("smallvec") {
-  public_deps = [ ":smallvec-v1_16_4" ]
+  public_deps = [ ":smallvec-v1_16_5" ]
 }
 
-group("smallvec-1.16.4") {
-  public_deps = [ ":smallvec-v1_16_4" ]
+group("smallvec-1.16.5") {
+  public_deps = [ ":smallvec-v1_16_5" ]
 }
 
 group("socket2") {
@@ -11065,7 +11065,7 @@ rustc_library("hickory-resolver-v0_26_3") {
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":parking_lot-v0_12_5" ]
   deps += [ ":rand-v0_10_3" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tracing-v0_1_44" ]
 
@@ -11548,7 +11548,7 @@ rustc_library("hyper-v1_12_0") {
   deps += [ ":httpdate-v1_0_3" ]
   deps += [ ":itoa-v1_0_18" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":want-v0_3_2" ]
 
@@ -11837,7 +11837,7 @@ rustc_library("icu_normalizer-v2_4_0") {
   deps += [ ":icu_normalizer_data-v2_4_0" ]
   deps += [ ":icu_properties-v2_4_0" ]
   deps += [ ":icu_provider-v2_4_0" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":zerovec-v0_11_9" ]
 
   rustenv = []
@@ -12042,7 +12042,7 @@ rustc_library("idna-v1_1_0") {
 
   deps = []
   deps += [ ":idna_adapter-v1_2_2" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":utf8_iter-v1_1_0" ]
 
   rustenv = []
@@ -13846,7 +13846,7 @@ rustc_library("moka-v0_12_16") {
   deps += [ ":crossbeam-utils-v0_8_23" ]
   deps += [ ":equivalent-v1_0_3" ]
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":tagptr-v0_2_0" ]
   deps += [ ":uuid-v1_29_0" ]
 
@@ -13976,7 +13976,7 @@ rustc_library("nibble_vec-v0_1_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
 
   rustenv = []
 
@@ -14404,7 +14404,7 @@ rustc_library("num-bigint-dig-v0_8_6") {
   deps += [ ":num-iter-v0_1_46" ]
   deps += [ ":num-traits-v0_2_19" ]
   deps += [ ":rand-v0_8_8" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
 
   rustenv = []
 
@@ -15285,7 +15285,7 @@ rustc_library("parking_lot_core-v0_9_12") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   if (false) {
     deps += [ ":redox_syscall-v0_5_18" ]
   }
@@ -21755,18 +21755,18 @@ rustc_library("smallbox-v0_8_9") {
   applicable_licenses = [ ":smallbox-v0_8_9.license" ]
 }
 
-license("smallvec-v1_16_4.license") {
+license("smallvec-v1_16_5.license") {
   public_package_name = "smallvec"
   license_files = [
-    "//third_party/rust_crates/vendor/smallvec-1.16.4/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/smallvec-1.16.4/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/smallvec-1.16.5/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/smallvec-1.16.5/LICENSE-MIT",
   ]
 }
 
-rustc_library("smallvec-v1_16_4") {
+rustc_library("smallvec-v1_16_5") {
   crate_name = "smallvec"
-  source_root = "//third_party/rust_crates/vendor/smallvec-1.16.4/src/lib.rs"
-  output_name = "smallvec-6e44b756fe5e5996"
+  source_root = "//third_party/rust_crates/vendor/smallvec-1.16.5/src/lib.rs"
+  output_name = "smallvec-66c8d6c2213a47f6"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -21778,8 +21778,8 @@ rustc_library("smallvec-v1_16_4") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6e44b756fe5e5996",
-    "-Cextra-filename=-6e44b756fe5e5996",
+    "-Cmetadata=66c8d6c2213a47f6",
+    "-Cextra-filename=-66c8d6c2213a47f6",
     "--cfg=feature=\"const_generics\"",
     "--cfg=feature=\"const_new\"",
     "--cfg=feature=\"union\"",
@@ -21787,7 +21787,7 @@ rustc_library("smallvec-v1_16_4") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":smallvec-v1_16_4.license" ]
+  applicable_licenses = [ ":smallvec-v1_16_5.license" ]
 }
 
 license("socket2-v0_6_5.license") {
@@ -23917,7 +23917,7 @@ rustc_library("tracing-subscriber-v0_3_23") {
   deps += [ ":once_cell-v1_21_4" ]
   deps += [ ":regex-automata-v0_4_18" ]
   deps += [ ":sharded-slab-v0_1_7" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thread_local-v1_1_10" ]
   deps += [ ":tracing-log-v0_2_0" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -24015,7 +24015,7 @@ rustc_library("trust-dns-proto-v0_22_0") {
   deps += [ ":ipnet-v2_12_2" ]
   deps += [ ":lazy_static-v1_5_1" ]
   deps += [ ":rand-v0_10_3" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thiserror-v1_0_69" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -24060,7 +24060,7 @@ rustc_library("trust-dns-resolver-v0_22_0") {
   deps += [ ":lazy_static-v1_5_1" ]
   deps += [ ":lru-cache-v0_1_2" ]
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":smallvec-v1_16_4" ]
+  deps += [ ":smallvec-v1_16_5" ]
   deps += [ ":thiserror-v1_0_69" ]
   deps += [ ":tracing-v0_1_44" ]
 
