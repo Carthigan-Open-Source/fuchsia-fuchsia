@@ -166,6 +166,16 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
+            "path": "src/lib/fake-clock/lib/BUILD.bazel",
+            "targets": [
+                "death_bin",
+                "death_test_bin",
+                "nodeath_test_bin",
+                "test_bin"
+            ]
+        },
+        {
+            "bug": "https://fxbug.dev/584376026",
             "path": "src/lib/fdomain/client/BUILD.bazel",
             "targets": [
                 "client"

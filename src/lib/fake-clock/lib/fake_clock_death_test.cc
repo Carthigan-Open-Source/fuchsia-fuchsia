@@ -8,8 +8,8 @@
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
 
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "zircon/syscalls/object.h"
 
 class FakeClockDeathTest : public gtest::RealLoopFixture {};

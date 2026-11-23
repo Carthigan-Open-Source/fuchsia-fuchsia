@@ -3,12 +3,13 @@
 // found in the LICENSE file.
 
 #include <fuchsia/testing/cpp/fidl.h>
+#include <lib/sys/cpp/component_context.h>
 
 #include <thread>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/sys/cpp/component_context.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 #define ASSERT_OK(a) ASSERT_EQ(a, ZX_OK)
 

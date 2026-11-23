@@ -74,6 +74,7 @@ test_suite(
         "//src/lib/elflib:tests",
         "//src/lib/error/clonable_error:clonable_error_tests",
         "//src/lib/fable:fable-lib-unit-tests",
+        "//src/lib/fake-clock/lib:tests",
         "//src/lib/fake-clock/named-timer:tests",
         "//src/lib/fake-clock/svc:tests",
         "//src/lib/fdomain/client:tests",

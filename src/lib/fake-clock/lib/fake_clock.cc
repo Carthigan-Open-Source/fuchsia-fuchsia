@@ -17,7 +17,7 @@
 #include <mutex>
 #include <thread>
 
-#include <src/lib/fake-clock/named-timer/named_timer.h>
+#include "src/lib/fake-clock/named-timer/named_timer.h"
 
 namespace fake_clock = fuchsia_testing;
 

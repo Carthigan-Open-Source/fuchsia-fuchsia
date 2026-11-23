@@ -1,0 +1,349 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":fake_clock_lib_death_test",
+        ":fake_clock_lib_test",
+    ],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+fx_cc_library(
+    name = "fake_clock_sources",
+    testonly = True,
+    srcs = ["fake_clock.cc"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fake-clock/fidl:fidl_cpp",
+        "//src/lib/fake-clock/named-timer:named-timer-headers",
+    ],
+    alwayslink = True,
+)
+
+# Builds shared library with varying configurations.
+#
+# Args:
+#   output_name: (string) Same as in regular shared_library_targets.
+#   public_configs: list(label) Same as in regular shared_library targets.
+fx_cc_shared_library(
+    name = "lib",
+    testonly = True,
+    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
+    gn_public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time"],
+    shared_lib_name = "libfake_clock.so",
+    visibility = ["//:__subpackages__"],
+    deps = [":fake_clock_sources"],
+)
+
+# Wrap `:lib` in `cc_import()` to expose `CcInfo` for C++ binary `deps`.
+#
+# `linkopts` keeps libfake_clock.so in DT_NEEDED so that its `zx_*` overrides
+# are loaded. Binaries often reference no symbol from it directly (their `zx_*`
+# calls happen in other shared libraries, or bind to libzircon.so first), so
+# `--as-needed` would otherwise drop it. This is the Bazel equivalent of the GN
+# `rust-link-fake-time*` configs.
+# @bazel2gn:skip
+cc_import(
+    name = "lib_import",
+    testonly = True,
+    interface_library = ":lib",
+    linkopts = [
+        "-Wl,--push-state,--no-as-needed",
+        "-lfake_clock",
+        "-Wl,--pop-state",
+    ],
+    system_provided = True,
+)
+
+fx_cc_library(
+    name = "fake_clock_with_utc_sources",
+    testonly = True,
+    srcs = ["fake_clock.cc"],
+    defines = ["FAKE_CLOCK_ALLOW_UTC"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fake-clock/fidl:fidl_cpp",
+        "//src/lib/fake-clock/named-timer:named-timer-headers",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_shared_library(
+    name = "lib_with_utc",
+    testonly = True,
+    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed + FAKE_CLOCK_ALLOW_UTC for GN callers).
+    gn_public_configs = [
+        "//src/lib/fake-clock/lib:rust-link-fake-time-with-utc",
+        "//src/lib/fake-clock/lib:allow_utc",
+    ],
+    shared_lib_name = "libfake_clock_with_utc.so",
+    visibility = [
+        "//src/power/battery-manager:__pkg__",
+        "//src/power/system-activity-governor:__pkg__",
+    ],
+    deps = [":fake_clock_with_utc_sources"],
+)
+
+# Wrap `:lib_with_utc` in `cc_import()` to expose `CcInfo` for C++ binary `deps`.
+#
+# `linkopts` keeps libfake_clock_with_utc.so in DT_NEEDED so that its `zx_*`
+# overrides are loaded. Binaries often reference no symbol from it directly
+# (their `zx_*` calls happen in other shared libraries, or bind to libzircon.so
+# first), so `--as-needed` would otherwise drop it. This is the Bazel equivalent
+# of the GN `rust-link-fake-time*` configs.
+# @bazel2gn:skip
+cc_import(
+    name = "lib_with_utc_import",
+    testonly = True,
+    interface_library = ":lib_with_utc",
+    linkopts = [
+        "-Wl,--push-state,--no-as-needed",
+        "-lfake_clock_with_utc",
+        "-Wl,--pop-state",
+    ],
+    system_provided = True,
+)
+
+fx_cc_test_binary(
+    name = "test_bin",
+    srcs = ["fake_clock_test.cc"],
+    # Propagate `:lib`'s runtime shared library runfiles to `fx_packaged_binary`.
+    # @bazel2gn:skip
+    data = [":lib"],
+    gn_output_name = "fake_clock_lib_test",
+    deps = [
+        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
+        # whereas GN `cc_test_executable` depends on `shared_library("lib")` directly.
+        ":lib_import",  # @bazel2gn:path_overwrite::lib
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fake-clock/fidl:fidl_hlcpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test_bin_packaged",
+    testonly = True,
+    binary = ":test_bin",
+    binary_name = "fake_clock_lib_test",
+)
+
+fx_cc_binary(
+    name = "death_bin",
+    testonly = True,
+    srcs = ["death_main.cc"],
+    # Propagate `:lib`'s runtime shared library runfiles to `fx_packaged_binary`.
+    # @bazel2gn:skip
+    data = [":lib"],
+    deps = [
+        # `fx_cc_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
+        # whereas GN `executable` depends on `shared_library("lib")` directly.
+        ":lib_import",  # @bazel2gn:path_overwrite::lib
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fake-clock/fidl:fidl_hlcpp",
+        "//src/lib/fxl",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "death_bin_packaged",
+    testonly = True,
+    binary = ":death_bin",
+    binary_name = "death_bin",
+)
+
+fx_component_manifest(
+    name = "death_component_manifest",
+    testonly = True,
+    component_name = "death_component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/death.cml",
+)
+
+fx_component(
+    name = "death_component",
+    testonly = True,
+    compiled_manifest = ":death_component_manifest",
+    deps = [":death_bin_packaged"],
+)
+
+fx_cc_test_binary(
+    name = "death_test_bin",
+    srcs = ["fake_clock_death_test.cc"],
+    # Propagate `:lib_with_utc`'s runtime shared library runfiles to `fx_packaged_binary`.
+    # @bazel2gn:skip
+    data = [":lib_with_utc"],
+    gn_output_name = "fake_clock_lib_death_test",
+    deps = [
+        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
+        # whereas GN `cc_test_executable` depends on `shared_library("lib_with_utc")` directly.
+        ":lib_with_utc_import",  # @bazel2gn:path_overwrite::lib_with_utc
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fake-clock/fidl:fidl_hlcpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "death_test_bin_packaged",
+    testonly = True,
+    binary = ":death_test_bin",
+    binary_name = "fake_clock_lib_death_test",
+)
+
+fx_cc_test_binary(
+    name = "nodeath_test_bin",
+    srcs = ["fake_clock_nodeath_test.cc"],
+    # Propagate `:lib_with_utc`'s runtime shared library runfiles to `fx_packaged_binary`.
+    # @bazel2gn:skip
+    data = [":lib_with_utc"],
+    gn_output_name = "fake_clock_lib_nodeath_test",
+    deps = [
+        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
+        # whereas GN `cc_test_executable` depends on `shared_library("lib_with_utc")` directly.
+        ":lib_with_utc_import",  # @bazel2gn:path_overwrite::lib_with_utc
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fake-clock/fidl:fidl_hlcpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "nodeath_test_bin_packaged",
+    testonly = True,
+    binary = ":nodeath_test_bin",
+    binary_name = "fake_clock_lib_nodeath_test",
+)
+
+fx_component_manifest(
+    name = "death_test_component_manifest",
+    testonly = True,
+    component_name = "fake_clock_lib_death_test",
+    includes = [
+        "meta/fake_clock.common_shard.cml",
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fake_clock_lib_death_test.cml",
+)
+
+fx_test_component(
+    name = "death_test_component",
+    compiled_manifest = ":death_test_component_manifest",
+    deps = [":death_test_bin_packaged"],
+)
+
+# Same as above, except does not die.
+fx_component_manifest(
+    name = "nodeath_test_component_manifest",
+    testonly = True,
+    component_name = "fake_clock_lib_nodeath_test",
+    includes = [
+        "meta/fake_clock.common_shard.cml",
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fake_clock_lib_nodeath_test.cml",
+)
+
+fx_test_component(
+    name = "nodeath_test_component",
+    compiled_manifest = ":nodeath_test_component_manifest",
+    deps = [":nodeath_test_bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "test_component_manifest",
+    testonly = True,
+    component_name = "fake_clock_lib_test",
+    includes = [
+        "meta/fake_clock.common_shard.cml",
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fake_clock_lib_test.cml",
+)
+
+fx_test_component(
+    name = "test_component",
+    compiled_manifest = ":test_component_manifest",
+    deps = [":test_bin_packaged"],
+)
+
+fx_package(
+    name = "fake_clock_lib_test_package",
+    package_name = "fake_clock_lib_test",
+    components = ["//src/lib/fake-clock/svc"],
+    test_components = [
+        ":test_component",
+        ":nodeath_test_component",
+    ],
+)
+
+fx_test(
+    name = "fake_clock_lib_test",
+    environments = ["//build/testing/environments:emu_env"],
+    package = ":fake_clock_lib_test_package",
+)
+
+fx_package(
+    name = "fake_clock_lib_death_test_package",
+    package_name = "fake_clock_lib_death_test",
+    components = [
+        ":death_component",
+        "//src/lib/fake-clock/svc",
+    ],
+    test_components = [":death_test_component"],
+)
+
+fx_test(
+    name = "fake_clock_lib_death_test",
+    environments = ["//build/testing/environments:emu_env"],
+    # It's a death test.
+    max_log_severity = "FATAL",
+    package = ":fake_clock_lib_death_test_package",
+)
