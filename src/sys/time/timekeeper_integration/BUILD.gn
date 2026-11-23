@@ -4,7 +4,6 @@
 
 import("//build/components.gni")
 import("//build/testing/environments.gni")
-import("//sdk/ctf/build/ctf.gni")
 
 # The canonical "all tests" target.
 group("tests") {
@@ -29,24 +28,10 @@ group("timekeeper_integration") {
   ]
 }
 
-# Component
-fuchsia_component("timekeeper_integration_test") {
-  testonly = true
-  component_name = "timekeeper_integration_test"
-
-  manifest = "meta/timekeeper_integration_test.cml"
-  deps = [ ":integration_test_bin" ]
-}
-
-# Package - test suite
-ctf_fuchsia_package("timekeeper-integration") {
-  package_name = "timekeeper-integration"
-  testonly = true
-  deps = [
-    ":timekeeper_integration_test",
-    "//src/lib/fake-clock/svc",
-  ]
-}
+# The TTRF-based test roots and their packages are retained in GN because the
+# packages subpackage `//src/sys/time/testing/realm-proxy:pkg`, which has no
+# Bazel target yet. `:faketime-integration-test-root` also sets
+# `test_specs.environments`.
 
 # The TTRF-based timekeeper integration test.
 fuchsia_test_component("timekeeper-integration-test-root-component") {
@@ -71,25 +56,6 @@ fuchsia_test_package("timekeeper-integration-test-root") {
       max_severity = "ERROR"
     }
   }
-}
-
-# Component
-fuchsia_component("faketime_integration_test") {
-  testonly = true
-  component_name = "faketime_integration_test"
-
-  manifest = "meta/faketime_integration_test.cml"
-  deps = [ ":faketime_integration_test_bin" ]
-}
-
-# Package - test suite
-ctf_fuchsia_package("faketime-integration") {
-  package_name = "faketime-integration"
-  testonly = true
-  deps = [
-    ":faketime_integration_test",
-    "//src/lib/fake-clock/svc",
-  ]
 }
 
 # The TTRF-based faketime integration test.
@@ -173,6 +139,28 @@ rustc_test("integration_test_bin") {
   ]
 }
 
+fuchsia_component_manifest("timekeeper_integration_test_manifest") {
+  testonly = true
+  component_name = "timekeeper_integration_test"
+  manifest = "meta/timekeeper_integration_test.cml"
+}
+
+fuchsia_component("timekeeper_integration_test") {
+  testonly = true
+  cm_label = ":timekeeper_integration_test_manifest"
+  deps = [ ":integration_test_bin" ]
+}
+
+ctf_fuchsia_package("timekeeper-integration") {
+  testonly = true
+  package_name = "timekeeper-integration"
+  deps = [
+    ":timekeeper_integration_test",
+    "//src/lib/fake-clock/svc",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
+}
+
 rustc_test("faketime_integration_test_bin") {
   sources = [ "tests/faketime/integration.rs" ]
   output_name = "faketime_integration_test"
@@ -196,5 +184,27 @@ rustc_test("faketime_integration_test_bin") {
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
+  ]
+}
+
+fuchsia_component_manifest("faketime_integration_test_manifest") {
+  testonly = true
+  component_name = "faketime_integration_test"
+  manifest = "meta/faketime_integration_test.cml"
+}
+
+fuchsia_component("faketime_integration_test") {
+  testonly = true
+  cm_label = ":faketime_integration_test_manifest"
+  deps = [ ":faketime_integration_test_bin" ]
+}
+
+ctf_fuchsia_package("faketime-integration") {
+  testonly = true
+  package_name = "faketime-integration"
+  deps = [
+    ":faketime_integration_test",
+    "//src/lib/fake-clock/svc",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
 }

@@ -6,7 +6,6 @@
 
 import("//build/components.gni")
 import("//build/testing/environments.gni")
-import("//sdk/ctf/build/ctf.gni")
 
 # Canonical target.
 group("example") {
@@ -23,31 +22,12 @@ group("tests") {
   deps = [ ":root_pkg" ]
 }
 
-# See target `:pkg` below.
-fuchsia_component("component") {
-  testonly = true
-  manifest = "meta/default.cml"
-  deps = [ ":test" ]
-}
-
-# Declaring this package as `cft_fuchsia_package` allows it to become an
-# interchangeable module in Fuchsia's testing framework CTF.
-ctf_fuchsia_package("pkg") {
-  package_name = "src_sys_time_testing_example"
-  testonly = true
-  deps = [
-    ":component",
-    "//src/lib/fake-clock/svc",
-
-    # Also package the realm builder server as a subcomponent in this same
-    # package. Required transitively.
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-  ]
-}
-
 # The test realm based integration tests must have a mostly empty "root"
 # component, which only needs to start the test realm factory and the
 # test driver components.
+#
+# `:root` and `:root_pkg` are retained in GN because `:root_pkg` subpackages
+# `//src/sys/time/testing/realm-proxy:pkg`, which has no Bazel target yet.
 fuchsia_test_component("root") {
   component_name = "test_root"
   testonly = true
@@ -124,5 +104,27 @@ rustc_test("test") {
     "//src/sys/time/testing/fidl/test.time.realm:fidl_rust",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:chrono",
+  ]
+}
+
+fuchsia_component_manifest("component_manifest") {
+  testonly = true
+  component_name = "component"
+  manifest = "meta/default.cml"
+}
+
+fuchsia_component("component") {
+  testonly = true
+  cm_label = ":component_manifest"
+  deps = [ ":test" ]
+}
+
+ctf_fuchsia_package("pkg") {
+  testonly = true
+  package_name = "src_sys_time_testing_example"
+  deps = [
+    ":component",
+    "//src/lib/fake-clock/svc",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
 }

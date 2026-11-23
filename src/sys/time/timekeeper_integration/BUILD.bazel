@@ -2,7 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -34,6 +44,46 @@ rustc_test(
     ],
 )
 
+fx_packaged_binary(
+    name = "integration_test_packaged_bin",
+    testonly = True,
+    binary = ":integration_test_bin",
+    binary_name = "timekeeper_integration_test",
+)
+
+fx_component_manifest(
+    name = "timekeeper_integration_test_manifest",
+    testonly = True,
+    component_name = "timekeeper_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/timekeeper_integration_test.cml",
+)
+
+fx_component(
+    name = "timekeeper_integration_test",
+    testonly = True,
+    compiled_manifest = ":timekeeper_integration_test_manifest",
+    deps = [":integration_test_packaged_bin"],
+)
+
+# The test suite package. The test root package that subpackages it,
+# `:timekeeper-integration-test-root`, is in BUILD.gn because it also
+# subpackages `//src/sys/time/testing/realm-proxy:pkg`, which has no Bazel
+# target yet.
+ctf_fx_package(
+    name = "timekeeper-integration",
+    components = [
+        ":timekeeper_integration_test",
+        "//src/lib/fake-clock/svc",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+)
+
 # Faketime tests
 rustc_test(
     name = "faketime_integration_test_bin",
@@ -59,5 +109,46 @@ rustc_test(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "faketime_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":faketime_integration_test_bin",
+    binary_name = "faketime_integration_test",
+)
+
+fx_component_manifest(
+    name = "faketime_integration_test_manifest",
+    testonly = True,
+    component_name = "faketime_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/faketime_integration_test.cml",
+)
+
+fx_component(
+    name = "faketime_integration_test",
+    testonly = True,
+    compiled_manifest = ":faketime_integration_test_manifest",
+    deps = [":faketime_integration_test_packaged_bin"],
+)
+
+# The test suite package. The test root package that subpackages it,
+# `:faketime-integration-test-root`, is in BUILD.gn because it also
+# subpackages `//src/sys/time/testing/realm-proxy:pkg`, which has no Bazel
+# target yet.
+ctf_fx_package(
+    name = "faketime-integration",
+    components = [
+        ":faketime_integration_test",
+        "//src/lib/fake-clock/svc",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
     ],
 )
