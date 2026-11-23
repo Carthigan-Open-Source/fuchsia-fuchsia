@@ -23,9 +23,8 @@ func (c *taskCheck) DebugText() string {
 // taskStateCheck checks if the swarming task is in State.
 type taskStateCheck struct {
 	taskCheck
-	State string
-	// InfraFailure is true if the check is related to infra.
-	InfraFailure bool
+	State    string
+	category runtests.FailureCategory
 }
 
 func (c *taskStateCheck) Check(to *TestingOutputs) bool {
@@ -38,14 +37,11 @@ func (c *taskStateCheck) Name() string {
 }
 
 func (c *taskStateCheck) IsInfraFailure() bool {
-	return c.InfraFailure
+	return c.category == runtests.CategoryInfra
 }
 
 func (c *taskStateCheck) Category() runtests.FailureCategory {
-	if c.InfraFailure {
-		return runtests.CategoryInfra
-	}
-	return ""
+	return c.category
 }
 
 // taskFailureCheck checks if the swarming task failed.
@@ -80,6 +76,13 @@ func (c *taskInternalFailureCheck) Name() string {
 	return "task_internal_failure"
 }
 
+func (c *taskInternalFailureCheck) Category() runtests.FailureCategory {
+	return runtests.CategoryInfra
+}
+
+func (c *taskInternalFailureCheck) IsInfraFailure() bool {
+	return true
+}
 func debugTextForSwarmingSummary(swarmingSummary *SwarmingTaskSummary) string {
 	ret := fmt.Sprintf("Swarming task state: %s.", swarmingSummary.Results.State)
 	if swarmingSummary.Results.Failure {
@@ -101,15 +104,17 @@ var TaskStateChecks []FailureModeCheck = []FailureModeCheck{
 	// Covers state == COMPLETED.
 	&taskInternalFailureCheck{},
 	&taskFailureCheck{},
-	// All other states.
-	&taskStateCheck{State: "BOT_DIED", InfraFailure: true},
-	&taskStateCheck{State: "CANCELED"},
-	&taskStateCheck{State: "CLIENT_ERROR"},
-	&taskStateCheck{State: "EXPIRED"},
-	&taskStateCheck{State: "INVALID"},
-	&taskStateCheck{State: "KILLED"},
-	&taskStateCheck{State: "NO_RESOURCE", InfraFailure: true},
-	&taskStateCheck{State: "PENDING"},
-	&taskStateCheck{State: "RUNNING"},
-	&taskStateCheck{State: "TIMED_OUT"},
+	// All other states. Non-COMPLETED states other than TIMED_OUT indicate a
+	// Swarming, recipe, or external cancellation/orchestration issue rather than
+	// a product or test bug, so they are categorized as infra failures.
+	&taskStateCheck{State: "BOT_DIED", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "CANCELED", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "CLIENT_ERROR", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "EXPIRED", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "INVALID", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "KILLED", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "NO_RESOURCE", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "PENDING", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "RUNNING", category: runtests.CategoryInfra},
+	&taskStateCheck{State: "TIMED_OUT", category: runtests.CategoryInfraOrSystem},
 }

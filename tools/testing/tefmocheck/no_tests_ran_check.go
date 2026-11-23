@@ -4,6 +4,10 @@
 
 package tefmocheck
 
+import (
+	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
+)
+
 // NoTestsRanCheck checks whether the task reported running zero tests. It may
 // actually have run tests but not reported them, which is still an issue.
 type NoTestsRanCheck struct{ baseCheck }
@@ -18,4 +22,8 @@ func (c NoTestsRanCheck) Name() string {
 
 func (c NoTestsRanCheck) DebugText() string {
 	return "The task didn't run any tests, didn't produce any test results, or failed to properly clean up its test artifacts."
+}
+
+func (c NoTestsRanCheck) Category() runtests.FailureCategory {
+	return runtests.CategoryInfraOrSystem
 }

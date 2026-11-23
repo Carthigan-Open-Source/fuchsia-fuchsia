@@ -16,6 +16,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "error: blob size changed while uploading"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # Failure modes for CAS uploads from Swarming tasks during task cleanup
 # (outside the scope of the command run during the task). These logs
@@ -91,26 +92,32 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Failed to decode log from Archivist."
   log_types: ["serialLogType"]
+  category: "system_or_test"
 - kind: "string_in_log"
   string: "Failed to decode log from Archivist"
   log_types: ["syslogType"]
+  category: "system_or_test"
 
 # For https://fxbug.dev/42151173. Do not check for this in swarming output as this does not indicate
 # an error if logged by unit tests.
 - kind: "string_in_log"
   string: "intel-display: No displays detected."
   log_types: ["serialLogType"]
+  category: "infra_or_system"
 - kind: "string_in_log"
   string: "intel-display: No displays detected."
   log_types: ["syslogType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42082278. Broken HDMI emulator on vim3.
 - kind: "string_in_log"
   string: "Failed to parse edid (0 bytes) \"Failed to validate base edid\""
   log_types: ["serialLogType"]
+  category: "infra_or_system"
 - kind: "string_in_log"
   string: "Failed to parse edid (0 bytes) \"Failed to validate base edid\""
   log_types: ["syslogType"]
+  category: "infra_or_system"
 
 
 # For devices which, typically as a result of wear, fail to read any copy of the
@@ -121,6 +128,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "sys_config: ERROR failed to read any copy"
   log_types: ["serialLogType"]
+  category: "infra"
   skip_passed_task: true
 
 # Infra expects all devices to be locked when running tasks.  Certain requests may
@@ -131,6 +139,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Please re-lock the device"
   log_types: ["serialLogType"]
+  category: "infra"
 
 # Certain types of requests on certain devices may be impossible to fulfill when the
 # device has the microphone hardware-muted.  If a device is somehow running tasks
@@ -139,6 +148,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Mic is muted!  (This would cause all subsequent queries to fail!)"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # When the DUT reboots due to out-of-memory conditions, pwrbtn-monitor emits this
 # log line.  Since DUTs rebooting during OOM conditions are generally a sign that
@@ -155,16 +165,19 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "timed out waiting for http response header while downloading blob"
   log_types: ["syslogType"]
+  category: "infra_or_system"
   skip_all_passed_tests: true
 # LINT.ThenChange(/src/connectivity/policy/http-client/src/resuming_get.rs:blob_header_timeout)
 
 - kind: "string_in_log"
   string: "Got no package for fuchsia-pkg://"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 - kind: "string_in_log"
   string: "Exceeded safe temperature range"
   log_types: ["syslogType"]
+  category: "infra_or_system"
 
 # LINT.IfChange(starnix_panic_tefmo)
 - kind: "string_in_log"
@@ -229,6 +242,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "failed to probe irremovable device"
   log_types: ["serialLogType"]
+  category: "infra_or_system"
 # LINT.ThenChange(/src/devices/block/drivers/sdmmc/sdmmc-root-device.cc:failed_to_probe_irremovable_device)
 
 # For https://fxbug.dev/575732757 and https://fxbug.dev/575374637.
@@ -237,6 +251,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Failed to start driver 'driver/ufs"
   log_types: ["serialLogType"]
+  category: "infra_or_system"
   skip_passed_task: true
 
 # For https://fxbug.dev/527997914.
@@ -292,6 +307,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Failed to reload the firmware"
   log_types: ["syslogType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42085023. This tracks boot test failures where
 # the success string shows up in the serial log but we fail to read it.
@@ -527,6 +543,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "seriallistener FATAL: timed out before success string"
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
+  category: "infra_or_system"
   skip_all_passed_tests: true
   always_flake: true
 # LINT.ThenChange(/tools/testing/seriallistener/cmd/main.go:timed_out)
@@ -568,6 +585,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "PURE_BLACK_SCREENSHOT_DETECTED: detected a pure black screenshot."
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_test: true
   ignore_flakes: true
   attribute_to_test: true
@@ -582,48 +600,57 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Hardware mismatch! Trying to flash images built for"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42124418.
 - kind: "string_in_log"
   string: "kvm run failed Bad address"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42121230.
 - kind: "string_in_log"
   string: "cannot find node"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42119464.
 - kind: "string_in_log"
   string: "/dev/net/tun (qemu): Device or resource busy"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42166512.
 - kind: "string_in_log"
   string: "connect: no route to host"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42135312.
 - kind: "string_in_log"
   string: "QEMU invocation error: signal: segmentation fault"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42079785.
 # LINT.IfChange(fastboot_timeout)
 - kind: "string_in_log"
   string: "Timed out while waiting to rediscover device in Fastboot"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 # LINT.ThenChange(/src/developer/ffx/lib/fastboot/src/common/fidl_fastboot_compatibility.rs:fastboot_timeout)
 
 # For https://fxbug.dev/42139740.
 - kind: "string_in_log"
   string: "botanist ERROR: could not resolve target IP address"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42143746.
 - kind: "string_in_log"
   string: "botanist ERROR: failed to set up a package repository"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For local package server failures.
 - kind: "string_in_log"
@@ -636,6 +663,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "rust tuf error"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_test: true
   ignore_flakes: true
   attribute_to_test: true
@@ -646,16 +674,19 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: error reading serial log line"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42170540.
 - kind: "string_in_log"
   string: "failed to open serial socket connection"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42170778
 - kind: "string_in_log"
   string: "failed to find cursor"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42054216. Usually indicates an issue with the bot. If the bots
 # with the failures have been consistently failing with the same error, file
@@ -663,6 +694,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "server canceled transfer: could not open file for writing"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   # This error may appear as part of a test, so ignore unless it happens
   # during device setup which will cause a task failure.
   skip_passed_task: true
@@ -680,42 +712,50 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Error reading from bulk endpoint"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "Error writing to bulk endpoint"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 # For https://fxbug.dev/559487345.
 - kind: "string_in_log"
   string: "Target specification \"<target>\" was not found"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "timed out writing to fastboot interface"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "Could not verify upload: Timed out"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "Fastboot error: Read error: Timed out"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "Flash operation cancelled by signal: context deadline exceeded"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
   string: "Failed to upload bootloader: NotFound"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 - kind: "string_in_log"
@@ -726,6 +766,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "When running in strict mode, this tool does not support Targets in Product mode."
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 # Emulators sometimes fail to start with this error message.
@@ -740,52 +781,62 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: start target error"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42128633.
 - kind: "string_in_log"
   string: "botanist ERROR: could not open config file"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 # For https://fxbug.dev/42137283.
 - kind: "string_in_log"
   string: "botanist ERROR: timed out trying to connect to ssh"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/527997914.
 - kind: "string_in_log"
   string: "botanist ERROR: cannot connect to address"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/549755758 and https://fxbug.dev/527997914.
 # LINT.IfChange(gce_init_failed)
 - kind: "string_in_log"
   string: "botanist ERROR: failed to create GCE instance"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to create and connect to GCE instance"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to connect to GCE instance"
   log_types: ["swarmingOutputType"]
+  category: "infra"
 # LINT.ThenChange(//tools/botanist/targets/gce.go:gce_init_failed)
 
 # For https://fxbug.dev/42139705.
 - kind: "string_in_log"
   string: "syslog: context cancelled while trying to reconnect over SSH"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   only_on_states: ["TIMED_OUT"]
 
 # LINT.IfChange(syslog_failed)
 - kind: "string_in_log"
   string: "botanist ERROR: failed to stream syslog multiple times"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 # LINT.ThenChange(/tools/botanist/targets/target.go:syslog_failed)
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to capture syslog"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   always_flake: true
   attribute_to_test: true
   add_tag: true
@@ -798,6 +849,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: failed to reconnect over SSH"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   attribute_to_test: true
   add_tag: true
 
@@ -805,12 +857,14 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "failed to start test over serial"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42173783.
 # LINT.IfChange(timeout_reaching_target)
 - kind: "string_in_log"
   string: "Timeout attempting to reach target"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   # ffx might return this error and then succeed connecting to the target
   # on a retry, so we should only check for this failure if ffx fails to
   # connect after all retries and returns a fatal error.
@@ -827,6 +881,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "unable to resolve address for target"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_test: true
   ignore_flakes: true
   attribute_to_test: true
@@ -836,12 +891,14 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "FFX command failed: context deadline exceeded"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
 
 
 - kind: "string_in_log"
   string: "remote command exited without exit status or exit signal"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   always_flake: true
   attribute_to_test: true
   add_tag: true
@@ -852,11 +909,13 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: Command exceeded timeout"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/42176228.
 - kind: "string_in_log"
   string: "There was an internal error running tests: Fidl(ClientChannelClosed { status: Status(PEER_CLOSED)"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_test: true
   ignore_flakes: true
   attribute_to_test: true
@@ -868,6 +927,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "Failed to create remote control proxy"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_all_passed_tests: true
   ignore_flakes: true
   attribute_to_test: true
@@ -877,11 +937,13 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "failed to merge profiles"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   always_flake: true
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to start ssh session"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/421926925
 - kind: "string_in_log"
@@ -901,24 +963,28 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "timed out waiting for boot to complete"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_all_passed_tests: true
 
 # For https://fxbug.dev/447663424
 - kind: "string_in_log"
   string: "failed to start ffx monitor"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_all_passed_tests: true
 
 # For https://fxbug.dev/447663424
 - kind: "string_in_log"
   string: "failed to stop ffx monitor"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_all_passed_tests: true
 
 # For https://fxbug.dev/491197177
 - kind: "string_in_log"
   string: "Found conflicting adb server process"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   always_flake: true
 
 # For https://fxbug.dev/494269890
@@ -926,6 +992,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "FFX Library Error: NoFDomainClient"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_all_passed_tests: true
 # LINT.ThenChange(//src/developer/fuchsia-controller/src/lib_context.rs:no_fdomain_client)
 
@@ -949,6 +1016,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: ffx usb-driver process finished with err:"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
@@ -958,24 +1026,29 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: failed to run health check"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to reconnect to target"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 - kind: "string_in_log"
   string: "botanist ERROR: failed to initialize ffx tester"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # General ffx error check. Keep near the end of Category 3 so more specific
 # test, SSH, and FFX checks above take precedence.
 - kind: "string_in_log"
   string: "botanist FATAL: FFX command failed"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 - kind: "string_in_log"
   string: "botanist ERROR: FFX command failed"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
 
 # For https://fxbug.dev/42134411.
@@ -984,6 +1057,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: failed to run snapshot over ssh"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
 
 # For https://fxbug.dev/565930479 and https://fxbug.dev/527958327.
 # Catch unhandled Go panics and runtime fatal errors across host tools (e.g.
@@ -997,6 +1071,7 @@ failure_mode_checks:
   is_regex: true
   prefilter_prefix: "panic: "
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
@@ -1008,6 +1083,7 @@ failure_mode_checks:
   is_regex: true
   prefilter_prefix: "fatal error: "
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"
   skip_passed_task: true
   attribute_to_test: true
   add_tag: true
@@ -1019,6 +1095,7 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: ".sock: write: broken pipe"
   log_types: ["swarmingOutputType"]
+  category: "infra"
   skip_passed_task: true
 
 # ==============================================================================
@@ -1033,3 +1110,4 @@ failure_mode_checks:
 - kind: "string_in_log"
   string: "botanist ERROR: botanist failed"
   log_types: ["swarmingOutputType"]
+  category: "infra_or_system"

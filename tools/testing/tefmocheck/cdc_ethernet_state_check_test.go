@@ -218,4 +218,7 @@ lan" }] }]
 			}
 		})
 	}
+	if got := (&CdcEthernetStateCheck{}).Category(); got != runtests.CategoryInfraOrSystem {
+		t.Errorf("CdcEthernetStateCheck.Category() = %q, want %q", got, runtests.CategoryInfraOrSystem)
+	}
 }

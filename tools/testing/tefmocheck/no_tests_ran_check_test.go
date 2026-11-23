@@ -26,4 +26,7 @@ func TestNoTestsRanCheck(t *testing.T) {
 	if c.Check(&to) {
 		t.Errorf("NoTestsRanCheck.Check() returned true with one test run, expected false")
 	}
+	if got := c.Category(); got != runtests.CategoryInfraOrSystem {
+		t.Errorf("NoTestsRanCheck.Category() = %q, want %q", got, runtests.CategoryInfraOrSystem)
+	}
 }

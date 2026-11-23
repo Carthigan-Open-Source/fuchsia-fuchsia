@@ -236,3 +236,7 @@ func (c *CdcEthernetStateCheck) FailureReason() string {
 func (c *CdcEthernetStateCheck) EmitSyntheticTestCase() bool {
 	return true
 }
+
+func (c *CdcEthernetStateCheck) Category() runtests.FailureCategory {
+	return runtests.CategoryInfraOrSystem
+}
