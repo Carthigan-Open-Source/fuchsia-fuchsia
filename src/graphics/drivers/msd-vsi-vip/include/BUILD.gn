@@ -40,7 +40,7 @@ source_set("include") {
   visibility = [
     ":*",
     "//src/graphics/drivers/msd-vsi-vip/*",
-    "//vendor/*",
+    "//vendor/google/graphics/*",
   ]
   public_deps = [ "//sdk/lib/magma_common" ]
 }

@@ -16,7 +16,7 @@ fx_cc_library(
     public_configs = [":msd_include_config"],
     visibility = [
         "//src/graphics/drivers/msd-vsi-vip:__subpackages__",
-        "//vendor:__subpackages__",
+        "//vendor/google/graphics:__subpackages__",
     ],
     deps = ["//sdk/lib/magma_common"],
     alwayslink = True,
