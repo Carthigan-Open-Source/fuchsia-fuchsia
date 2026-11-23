@@ -194,9 +194,8 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 		}
 	}()
 
+	const instName = "fuchsia-gce-test-node"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-test-node",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
@@ -204,7 +203,7 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 		SSHKey:        pkeyPath,
 		AuthorizedKey: pubkeyPath,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", []string{opts.SSHKey}, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -212,6 +211,8 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -220,8 +221,8 @@ func TestGCEProvisionSSHKeyAndSerialLog(t *testing.T) {
 		serialRetryDelay:     50 * time.Millisecond,
 	}
 
-	if got := g.Nodename(); got != cfg.InstanceName {
-		t.Errorf("g.Nodename() = %q, want %q", got, cfg.InstanceName)
+	if got := g.Nodename(); got != instName {
+		t.Errorf("g.Nodename() = %q, want %q", got, instName)
 	}
 
 	if err := g.StartSerialServer(); err != nil {
@@ -341,9 +342,8 @@ func TestGCEProvisionSSHKeyAcceptsDelayedAttemptOutput(t *testing.T) {
 		}
 	}()
 
+	const instName = "fuchsia-gce-delayed-serial"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-delayed-serial",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
@@ -351,7 +351,7 @@ func TestGCEProvisionSSHKeyAcceptsDelayedAttemptOutput(t *testing.T) {
 		SSHKey:        pkeyPath,
 		AuthorizedKey: pubkeyPath,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", []string{opts.SSHKey}, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -359,6 +359,8 @@ func TestGCEProvisionSSHKeyAcceptsDelayedAttemptOutput(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -422,9 +424,8 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenTermNotSet(t *testing.T) {
 		}
 	}()
 
+	const instName = "fuchsia-gce-term-fail"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-term-fail",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
@@ -432,7 +433,7 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenTermNotSet(t *testing.T) {
 		SSHKey:        pkeyPath,
 		AuthorizedKey: pubkeyPath,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", []string{opts.SSHKey}, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -440,6 +441,8 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenTermNotSet(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -510,9 +513,8 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenDataNotMounted(t *testing.T) {
 		}
 	}()
 
+	const instName = "fuchsia-gce-data-fail"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-data-fail",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
@@ -520,7 +522,7 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenDataNotMounted(t *testing.T) {
 		SSHKey:        pkeyPath,
 		AuthorizedKey: pubkeyPath,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", []string{opts.SSHKey}, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", []string{opts.SSHKey}, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -528,6 +530,8 @@ func TestGCEProvisionSSHKeyFailsClearlyWhenDataNotMounted(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -574,15 +578,14 @@ func TestGCEStartBringupWaitsForSerialReady(t *testing.T) {
 		_, _ = io.Copy(io.Discard, hostInR)
 	}()
 
+	const instName = "fuchsia-gce-bringup-node"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-bringup-node",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
 		ExpectsSSH: false,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", nil, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", nil, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -590,6 +593,8 @@ func TestGCEStartBringupWaitsForSerialReady(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -650,15 +655,14 @@ func TestGCEStartBringupBoundsBootTimeout(t *testing.T) {
 		}
 	}()
 
+	const instName = "fuchsia-gce-bringup-stalled"
 	cfg := GCEConfig{
-		InstanceName: "fuchsia-gce-bringup-stalled",
-		Zone:         "us-east1-b",
 		CloudProject: "fuchsia-infra",
 	}
 	opts := Options{
 		ExpectsSSH: false,
 	}
-	base, err := newGenericFuchsia(ctx, cfg.InstanceName, "", nil, fakeSerial)
+	base, err := newGenericFuchsia(ctx, instName, "", nil, fakeSerial)
 	if err != nil {
 		t.Fatalf("newGenericFuchsia() failed: %s", err)
 	}
@@ -666,6 +670,8 @@ func TestGCEStartBringupBoundsBootTimeout(t *testing.T) {
 		genericFuchsiaTarget: base,
 		config:               cfg,
 		currentUser:          "swarming",
+		instanceName:         instName,
+		zone:                 "us-east1-b",
 		loggerCtx:            ctx,
 		opts:                 opts,
 		serial:               fakeSerial,
@@ -708,17 +714,17 @@ func TestGCEInitTargetRetriesCreateInstanceOnSerialTimeout(t *testing.T) {
 	g.createInstanceFn = func() error {
 		createCalls++
 		if createCalls == 1 {
-			g.config.InstanceName = "fuchsia-gce-dead-c"
-			g.config.Zone = "us-central1-c"
+			g.instanceName = "fuchsia-gce-dead-c"
+			g.zone = "us-central1-c"
 			return nil
 		}
-		g.config.InstanceName = "fuchsia-gce-live-a"
-		g.config.Zone = "us-central1-a"
+		g.instanceName = "fuchsia-gce-live-a"
+		g.zone = "us-central1-a"
 		return nil
 	}
 	g.connectToSerialFn = func() error {
 		connectCalls++
-		if g.config.Zone == "us-central1-c" {
+		if g.zone == "us-central1-c" {
 			return fmt.Errorf("ssh: handshake failed: ssh: unable to authenticate")
 		}
 		return nil
@@ -737,8 +743,8 @@ func TestGCEInitTargetRetriesCreateInstanceOnSerialTimeout(t *testing.T) {
 	if connectCalls < 2 {
 		t.Errorf("connectCalls = %d, want >= 2", connectCalls)
 	}
-	if g.config.InstanceName != "fuchsia-gce-live-a" || g.config.Zone != "us-central1-a" {
-		t.Errorf("g.config = (%q, %q), want (\"fuchsia-gce-live-a\", \"us-central1-a\")", g.config.InstanceName, g.config.Zone)
+	if g.instanceName != "fuchsia-gce-live-a" || g.zone != "us-central1-a" {
+		t.Errorf("g.(instanceName, zone) = (%q, %q), want (\"fuchsia-gce-live-a\", \"us-central1-a\")", g.instanceName, g.zone)
 	}
 	if got := g.Nodename(); got != "fuchsia-4201-0a80-0002" {
 		t.Errorf("g.Nodename() = %q, want %q", got, "fuchsia-4201-0a80-0002")
@@ -762,8 +768,8 @@ func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnSerialTimeout(t *testin
 	}
 	g.createInstanceFn = func() error {
 		createCalls++
-		g.config.InstanceName = fmt.Sprintf("fuchsia-gce-dead-%d", createCalls)
-		g.config.Zone = "us-central1-c"
+		g.instanceName = fmt.Sprintf("fuchsia-gce-dead-%d", createCalls)
+		g.zone = "us-central1-c"
 		return nil
 	}
 	g.connectToSerialFn = func() error {
@@ -777,6 +783,12 @@ func TestGCEInitTargetExhaustsMaxCreateInstanceAttemptsOnSerialTimeout(t *testin
 	}
 	if !errors.Is(err, errSerial) {
 		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, errSerial)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
+	}
+	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
+		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
 	}
 	wantSubstr := fmt.Sprintf("after %d attempts", maxCreateInstanceAttempts)
 	if !strings.Contains(err.Error(), wantSubstr) {
@@ -860,8 +872,8 @@ func TestGCEInitTargetRetriesCreateInstanceWhileImagePendingAndSucceeds(t *testi
 		if createCalls <= maxCreateInstanceAttempts+1 {
 			return errors.New("source image fuchsia-123 is not ready yet (status: PENDING)")
 		}
-		g.config.InstanceName = "fuchsia-gce-live-a"
-		g.config.Zone = "us-central1-a"
+		g.instanceName = "fuchsia-gce-live-a"
+		g.zone = "us-central1-a"
 		return nil
 	}
 	g.connectToSerialFn = func() error {
@@ -902,8 +914,8 @@ func TestGCEInitTargetStopsOnContextCanceledDuringSerialConnect(t *testing.T) {
 	}
 	g.createInstanceFn = func() error {
 		createCalls++
-		g.config.InstanceName = "fuchsia-gce-canceled"
-		g.config.Zone = "us-central1-a"
+		g.instanceName = "fuchsia-gce-canceled"
+		g.zone = "us-central1-a"
 		return nil
 	}
 	g.connectToSerialFn = func() error {
@@ -924,51 +936,6 @@ func TestGCEInitTargetStopsOnContextCanceledDuringSerialConnect(t *testing.T) {
 	}
 	if connectCalls != 1 {
 		t.Errorf("connectCalls = %d, want 1", connectCalls)
-	}
-}
-
-func TestGCEInitTargetPreexistingInstanceBoundsSerialTimeout(t *testing.T) {
-	ctx := context.Background()
-	var addKeyCalls int
-	var connectCalls int
-
-	g := &GCE{
-		config: GCEConfig{
-			CloudProject: "fuchsia-infra",
-			InstanceName: "fuchsia-gce-existing",
-			Zone:         "us-central1-a",
-		},
-		loggerCtx:            ctx,
-		serialConnectTimeout: 25 * time.Millisecond,
-		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
-		addSSHKeyFn: func() error {
-			addKeyCalls++
-			return nil
-		},
-		connectToSerialFn: func() error {
-			connectCalls++
-			return fmt.Errorf("serial unavailable")
-		},
-	}
-
-	err := g.initTarget(ctx)
-	if err == nil {
-		t.Fatal("g.initTarget() succeeded, want timeout error")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
-	}
-	if got := strings.Count(err.Error(), context.DeadlineExceeded.Error()); got != 1 {
-		t.Errorf("g.initTarget() error = %q, got %d occurrences of %q, want 1", err.Error(), got, context.DeadlineExceeded.Error())
-	}
-	if !strings.Contains(err.Error(), "failed to connect to GCE instance") {
-		t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), "failed to connect to GCE instance")
-	}
-	if addKeyCalls != 1 {
-		t.Errorf("addKeyCalls = %d, want 1", addKeyCalls)
-	}
-	if connectCalls < 2 {
-		t.Errorf("connectCalls = %d, want >= 2", connectCalls)
 	}
 }
 
@@ -1044,11 +1011,9 @@ func TestGCENodename(t *testing.T) {
 			}
 			g := &GCE{
 				genericFuchsiaTarget: base,
-				config: GCEConfig{
-					InstanceName: tc.instanceName,
-				},
-				ipv4:      tc.ipv4,
-				loggerCtx: ctx,
+				instanceName:         tc.instanceName,
+				ipv4:                 tc.ipv4,
+				loggerCtx:            ctx,
 			}
 			defer func() {
 				_ = g.Stop()
@@ -1079,8 +1044,8 @@ func TestGCEInitTargetRetriesResolveIPv4AndSetsConsistentNodename(t *testing.T) 
 		},
 	}
 	g.createInstanceFn = func() error {
-		g.config.InstanceName = "fuchsia-gce-7bdb5b497c24d410-yth"
-		g.config.Zone = "us-central1-a"
+		g.instanceName = "fuchsia-gce-7bdb5b497c24d410-yth"
+		g.zone = "us-central1-a"
 		return nil
 	}
 	g.resolveIPv4Fn = func() error {
@@ -1124,15 +1089,11 @@ func TestGCEInitTargetBoundsResolveIPv4Timeout(t *testing.T) {
 	g := &GCE{
 		config: GCEConfig{
 			CloudProject: "fuchsia-infra",
-			InstanceName: "fuchsia-gce-existing",
-			Zone:         "us-central1-a",
+			MachineShape: "c4a-standard-4",
 		},
 		loggerCtx:            ctx,
 		resolveIPTimeout:     25 * time.Millisecond,
 		serialConnectBackoff: retry.NewConstantBackoff(10 * time.Millisecond),
-		addSSHKeyFn: func() error {
-			return nil
-		},
 		connectToSerialFn: func() error {
 			return nil
 		},
@@ -1140,6 +1101,11 @@ func TestGCEInitTargetBoundsResolveIPv4Timeout(t *testing.T) {
 			resolveCalls++
 			return errDNS
 		},
+	}
+	g.createInstanceFn = func() error {
+		g.instanceName = "fuchsia-gce-existing"
+		g.zone = "us-central1-a"
+		return nil
 	}
 
 	err := g.initTarget(ctx)
@@ -1232,8 +1198,8 @@ func TestGCEInitTargetEnforcesSharedOuterDeadline(t *testing.T) {
 	}
 	g.createInstanceFn = func() error {
 		createCalls++
-		g.config.InstanceName = fmt.Sprintf("fuchsia-gce-outer-%d", createCalls)
-		g.config.Zone = "us-central1-a"
+		g.instanceName = fmt.Sprintf("fuchsia-gce-outer-%d", createCalls)
+		g.zone = "us-central1-a"
 		return nil
 	}
 	g.connectToSerialFn = func() error {
@@ -1456,8 +1422,8 @@ func TestGCECreateInstanceRetriesTransientStderrAndSucceeds(t *testing.T) {
 	if got := execCalls.Load(); got != 2 {
 		t.Errorf("execCalls = %d, want 2", got)
 	}
-	if g.config.InstanceName != "fuchsia-gce-1" || g.config.Zone != "us-east4-a" {
-		t.Errorf("g.config = (%q, %q), want (\"fuchsia-gce-1\", \"us-east4-a\")", g.config.InstanceName, g.config.Zone)
+	if g.instanceName != "fuchsia-gce-1" || g.zone != "us-east4-a" {
+		t.Errorf("g.(instanceName, zone) = (%q, %q), want (\"fuchsia-gce-1\", \"us-east4-a\")", g.instanceName, g.zone)
 	}
 	if g.createdMachineShape != "c4a-standard-8" {
 		t.Errorf("g.createdMachineShape = %q, want %q", g.createdMachineShape, "c4a-standard-8")
@@ -1587,7 +1553,7 @@ func TestGCEInitTargetRecreatesSubprocessWithFreshCreateContext(t *testing.T) {
 		return nil
 	}
 	g.connectToSerialFn = func() error {
-		if g.config.InstanceName == "fuchsia-gce-1" {
+		if g.instanceName == "fuchsia-gce-1" {
 			return errors.New("serial unreachable on attempt 1")
 		}
 		return nil
@@ -1599,39 +1565,8 @@ func TestGCEInitTargetRecreatesSubprocessWithFreshCreateContext(t *testing.T) {
 	if got := execCalls.Load(); got != 2 {
 		t.Errorf("execCalls = %d, want 2", got)
 	}
-	if g.config.InstanceName != "fuchsia-gce-2" {
-		t.Errorf("g.config.InstanceName = %q, want %q", g.config.InstanceName, "fuchsia-gce-2")
-	}
-}
-
-func TestGCEAddSSHKeyWrapsContextDeadlineExceeded(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	g := &GCE{
-		config: GCEConfig{
-			MediatorURL:  "mediator.example.com",
-			CloudProject: "fuchsia-testing-vms",
-			InstanceName: "fuchsia-gce-existing",
-			Zone:         "us-central1-a",
-		},
-		currentUser: "swarming",
-		loggerCtx:   ctx,
-		execCommand: fakeGCEMCommand("sleep", "", ""),
-	}
-
-	err := g.addSSHKey(ctx)
-	if err == nil {
-		t.Fatal("g.addSSHKey() succeeded, want timeout error")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("g.addSSHKey() error = %v, want errors.Is(..., %v)", err, context.DeadlineExceeded)
-	}
-	if !strings.Contains(err.Error(), "gcem_client add-ssh-key failed") {
-		t.Errorf("g.addSSHKey() error = %q, want substring %q", err.Error(), "gcem_client add-ssh-key failed")
-	}
-	if !strings.Contains(err.Error(), "context deadline exceeded") {
-		t.Errorf("g.addSSHKey() error = %q, want substring %q", err.Error(), "context deadline exceeded")
+	if g.instanceName != "fuchsia-gce-2" {
+		t.Errorf("g.instanceName = %q, want %q", g.instanceName, "fuchsia-gce-2")
 	}
 }
 
