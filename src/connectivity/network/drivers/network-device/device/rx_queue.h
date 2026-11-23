@@ -72,10 +72,11 @@ class RxQueue {
       __TA_REQUIRES(parent_->rx_lock());
 
   // Updates the packet arrival rate for dynamic Rx buffer management.
-  void UpdatePeakRateInSamplePeriod(uint64_t sample_rate) __TA_REQUIRES(parent_->rx_lock());
+  void UpdatePeakRateInSamplePeriod(uint64_t sample_rate) __TA_REQUIRES(parent_->rx_lock())
+      __TA_EXCLUDES(parent_->control_lock());
   // Runs when a timer is fired for dynamic Rx buffer management to update target buffers and
   // evaluate VMO releases.
-  void TimerTick() __TA_REQUIRES(parent_->rx_lock());
+  void TimerTick() __TA_REQUIRES(parent_->rx_lock()) __TA_EXCLUDES(parent_->control_lock());
 
   // Like the |SetTargetRxBuffer|, but only updates the target buffer if requesting more.
   // Returns true if the target buffer number is increased.
@@ -83,8 +84,9 @@ class RxQueue {
   // Requests for more Rx buffers if available to accommodate the target available buffers.
   // The optional callback is called after wanted VMOs are prepared. Note that the callback
   // is NOT called if |RequestRxSpace| does not schedule any VMOs to be prepared.
-  void RequestRxSpace(fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb =
-                          nullptr) __TA_REQUIRES(parent_->rx_lock());
+  void RequestRxSpace(
+      fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb = nullptr)
+      __TA_REQUIRES(parent_->rx_lock()) __TA_EXCLUDES(parent_->control_lock());
 
   // Sets the Rx VMOs in use for the queue. The list must be sorted by their VMO ids to allow
   // fast check whether a buffer descriptor belongs to a prepared VMO or not. These VMOs may
@@ -93,7 +95,8 @@ class RxQueue {
   // Callback for VMO operation completion. When a preparation completes, it makes all previously
   // withheld buffers available. When a release completes, it decommits the VMO to finish memory
   // reclamation.
-  void VmoOpFinished(zx_status_t status = ZX_OK) __TA_REQUIRES(parent_->rx_lock());
+  void VmoOpFinished(zx_status_t status = ZX_OK) __TA_REQUIRES(parent_->rx_lock())
+      __TA_EXCLUDES(parent_->control_lock());
   uint64_t rx_completed_frame_index() const __TA_REQUIRES(parent_->rx_lock()) {
     return rx_completed_frame_index_;
   }

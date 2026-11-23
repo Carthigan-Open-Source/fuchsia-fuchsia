@@ -1151,12 +1151,9 @@ TEST_F(NetworkDeviceTest, RxBufferBuild) {
   // Ensure no more rx buffers were actually returned:
   ASSERT_TRUE(buffers.is_empty());
 
-  libsync::Completion* completion = nullptr;
-  SetEvtRxQueuePacketHandler(CreateTriggerRxHandler(&completion));
-  //  Commit the returned buffers.
+  // Commit the returned buffers.
   return_session.Commit();
-  ASSERT_OK(completion->Wait(TEST_DEADLINE));
-  SetEvtRxQueuePacketHandler(nullptr);
+  ASSERT_OK(session.WaitRxAvailable());
 
   // Check that all descriptors were returned to the queue:
   size_t read_back;
@@ -1982,11 +1979,6 @@ TEST_F(NetworkDeviceTest, RxQueueIdlesOnPausedSession) {
     zx::result key = get_next_key(zx::duration::infinite());
     ASSERT_OK(key.status_value());
     ASSERT_EQ(key.value(), internal::RxQueue::kSessionSwitchKey);
-  }
-  {
-    zx::result key = get_next_key(zx::duration::infinite());
-    ASSERT_OK(key.status_value());
-    ASSERT_EQ(key.value(), internal::RxQueue::kTriggerRxKey);
   }
 
   session.ResetDescriptor(kDescriptorIndex0);
@@ -4230,11 +4222,8 @@ TEST_F(NetworkDeviceTest, RxChecksumOffloadMetadata) {
   return_session.Enqueue(std::move(ret));
   ASSERT_TRUE(buffers.is_empty());
 
-  libsync::Completion* completion = nullptr;
-  SetEvtRxQueuePacketHandler(CreateTriggerRxHandler(&completion));
   return_session.Commit();
-  ASSERT_OK(completion->Wait(TEST_DEADLINE));
-  SetEvtRxQueuePacketHandler(nullptr);
+  ASSERT_OK(session.WaitRxAvailable());
 
   // Fetch the rx buffer and check the flags and metadata.
   uint16_t read_desc;

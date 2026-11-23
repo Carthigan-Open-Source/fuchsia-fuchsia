@@ -671,7 +671,10 @@ void RxQueue::VmoOpFinished(zx_status_t status) {
   rx_vmo_state_.pending_op = VmoOperation{};
   // Target may have changed during the pending operation.
   RequestRxSpace();
-  TriggerRxWatch();
+  SharedAutoLock control_lock(&parent_->control_lock());
+  if (parent_->IsDataPlaneOpen()) {
+    TriggerRxWatch();
+  }
 }
 
 uint32_t RxQueue::SessionTransaction::remaining() __TA_REQUIRES(queue_->parent_->rx_lock()) {
