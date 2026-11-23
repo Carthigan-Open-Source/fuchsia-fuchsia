@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":lowpanctl-integration-test"],
+    visibility = ["//src/connectivity/lowpan:__pkg__"],
+)
+
+rustc_test(
+    name = "lowpanctl-integration-test-bin",
+    srcs = [
+        "src/lib.rs",
+        "src/lowpanctl.rs",
+    ],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.lowpan:fuchsia.lowpan_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lowpanctl-integration-test-bin_packaged",
+    testonly = True,
+    binary = ":lowpanctl-integration-test-bin",
+    binary_name = "lowpanctl_integration_test",
+)
+
+fx_packaged_binary(
+    name = "lowpanctl_packaged",
+    testonly = True,
+    binary = "//src/connectivity/lowpan/tools/lowpanctl:bin",
+    binary_name = "lowpanctl",
+)
+
+fx_component_manifest(
+    name = "lowpanctl-integration-test_manifest",
+    testonly = True,
+    component_name = "lowpanctl-integration-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/lowpanctl-integration-test.cml",
+)
+
+fx_test_component(
+    name = "lowpanctl-integration-test_component",
+    compiled_manifest = ":lowpanctl-integration-test_manifest",
+    deps = [
+        ":lowpanctl-integration-test-bin_packaged",
+        ":lowpanctl_packaged",
+    ],
+)
+
+fx_package(
+    name = "lowpanctl-integration-test_package",
+    package_name = "lowpanctl-integration-test",
+    components = [
+        "//src/connectivity/lowpan/drivers/lowpan-dummy-driver:lowpan-dummy-driver-cmp",
+        "//src/connectivity/lowpan/service:lowpanservice-cv2",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":lowpanctl-integration-test_component"],
+)
+
+fx_test(
+    name = "lowpanctl-integration-test",
+    package = ":lowpanctl-integration-test_package",
+)
