@@ -645,4 +645,9 @@ TEST_F(BlockOpTest, StopWithPendingRequest) {
   // Release VMO ID since the block server is already destroyed.
   (void)owned_vmoid.TakeId();
 }
+
+TEST_F(BlockOpTest, SessionSchedulerRole) {
+  ASSERT_NE(block_device_, nullptr);
+  EXPECT_EQ(block_device_->SessionSchedulerRole(), "fuchsia.devices.storage.ufs.worker");
+}
 }  // namespace ufs

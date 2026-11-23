@@ -1049,6 +1049,12 @@ class Controller {
   virtual fdf::Logger& driver_logger() = 0;
   virtual zx::event node_token() const { return {}; }
 
+  // Scheduler role name for `BlockServer` session worker threads, or empty for the default
+  // Fair priority. Called from a `BlockServer` thread; implementations must be thread-safe
+  // and return a view that remains valid for the lifetime of the controller (e.g., static
+  // storage).
+  virtual std::string_view SessionSchedulerRole() const { return {}; }
+
   // Synchronously execute a SCSI command on the device at target:lun.
   // |cdb| contains the SCSI CDB to execute.
   // |data| and |is_write| specify optional data-out or data-in regions.

@@ -249,6 +249,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   async_dispatcher_t *driver_async_dispatcher() const { return dispatcher(); }
   const std::optional<std::string> &driver_node_name() const override { return node_name_; }
   fdf::Logger &driver_logger() override { return logger(); }
+  std::string_view SessionSchedulerRole() const override;
   const ufs_config::Config &config() const { return config_; }
 
   zx_status_t ExecuteCommandSync(uint8_t target, uint16_t lun, iovec cdb, bool is_write,

@@ -38,6 +38,8 @@ constexpr std::string_view kIoDispatcherRole = "fuchsia.devices.storage.ufs.work
 
 }  // namespace
 
+std::string_view Ufs::SessionSchedulerRole() const { return kIoDispatcherRole; }
+
 zx::result<> Ufs::NotifyEventCallback(NotifyEvent event, uint64_t data) {
   switch (event) {
     // This should all be done by the bootloader at start up and not reperformed.

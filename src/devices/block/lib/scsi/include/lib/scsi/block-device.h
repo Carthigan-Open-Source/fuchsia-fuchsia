@@ -86,6 +86,9 @@ class BlockDevice : public block_server::DriverInterface,
   fbl::String LunName() const { return fbl::StringPrintf("lun%u", lun_); }
 
   // block_server::DriverInterface implementation
+  std::string_view SessionSchedulerRole() const override {
+    return controller_->SessionSchedulerRole();
+  }
   void OnRequests(std::span<block_server::Request> requests) override;
   fdf::Logger& logger() const override;
 

@@ -9,6 +9,8 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/minimal_compat_environment.h>
+#include <lib/fdf/dispatcher.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/scsi/block-device.h>
 #include <lib/scsi/controller.h>
@@ -120,6 +122,9 @@ class TestController : public fdf::DriverBase2, public Controller {
 
   void ExecuteCommandsAsync(uint8_t target, uint16_t lun, std::span<ScsiRequest> batch) override {
     fbl::AutoLock lock(&lock_);
+    if (fdf_dispatcher_t* dispatcher = fdf_dispatcher_get_current_dispatcher()) {
+      last_session_dispatcher_role_ = fdf_dispatcher_get_scheduler_role(dispatcher);
+    }
     for (auto& req : batch) {
       auto io = std::make_unique<QueuedIo>();
       io->target = target;
@@ -163,9 +168,17 @@ class TestController : public fdf::DriverBase2, public Controller {
     times_ = times;
   }
 
+  std::string_view SessionSchedulerRole() const override { return session_scheduler_role_; }
+  void SetSessionSchedulerRole(std::string_view role) { session_scheduler_role_ = role; }
+  std::string LastSessionDispatcherRole() {
+    fbl::AutoLock lock(&lock_);
+    return last_session_dispatcher_role_;
+  }
+
  private:
   IOCallbackType do_io_;
   int times_ = 0;
+  std::string session_scheduler_role_;
 
   int WorkerThread() {
     while (true) {
@@ -244,6 +257,7 @@ class TestController : public fdf::DriverBase2, public Controller {
   thrd_t worker_thread_;
   bool worker_thread_exit_ __TA_GUARDED(lock_);
   std::queue<std::unique_ptr<QueuedIo>> queued_ios_ __TA_GUARDED(lock_);
+  std::string last_session_dispatcher_role_ __TA_GUARDED(lock_);
 
   fidl::WireSyncClient<fuchsia_driver_framework::Node> parent_node_;
   fidl::WireSyncClient<fuchsia_driver_framework::Node> root_node_;
@@ -1421,6 +1435,70 @@ TEST_F(BlockDeviceTest, NodeToken) {
       get_result->token().get_info(ZX_INFO_HANDLE_BASIC, &info2, sizeof(info2), nullptr, nullptr),
       ZX_OK);
   ASSERT_EQ(info1.koid, info2.koid);
+}
+
+TEST_F(BlockDeviceTest, SessionSchedulerRole) {
+  constexpr std::string_view kTestRole = "fuchsia.devices.storage.test.worker";
+  bool async_io_initialized = false;
+  auto release_async_io = fit::defer([&] {
+    if (async_io_initialized) {
+      driver_test().RunInDriverContext(
+          [&](TestController& controller) { controller.AsyncIoRelease(); });
+    }
+  });
+
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    {
+      auto default_dev =
+          BlockDevice::CreateForTesting(&controller, kTarget, kLun, DeviceOptions::Default());
+      ASSERT_NE(default_dev, nullptr);
+      EXPECT_TRUE(default_dev->SessionSchedulerRole().empty());
+
+      controller.SetSessionSchedulerRole(kTestRole);
+      EXPECT_EQ(default_dev->SessionSchedulerRole(), kTestRole);
+    }
+
+    zx::result result = BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                                          DeviceOptions(/*check_unmap_support=*/true,
+                                                        /*use_mode_sense_6=*/true,
+                                                        /*use_read_write_12=*/true));
+    ASSERT_OK(result);
+    device_ = std::move(result.value());
+    EXPECT_EQ(device_->SessionSchedulerRole(), kTestRole);
+
+    controller.ExpectCall(
+        [](uint8_t target, uint16_t lun, iovec cdb, bool is_write, iovec data) -> auto {
+          EXPECT_EQ(cdb.iov_len, size_t{10});
+          SynchronizeCache10CDB decoded_cdb = {};
+          memcpy(&decoded_cdb, cdb.iov_base, cdb.iov_len);
+          EXPECT_EQ(decoded_cdb.opcode, Opcode::SYNCHRONIZE_CACHE_10);
+          EXPECT_FALSE(is_write);
+          return ZX_OK;
+        },
+        /*times=*/1);
+    ASSERT_OK(controller.AsyncIoInit());
+    async_io_initialized = true;
+  });
+
+  std::string instance_name(device_->DeviceName().c_str());
+  zx::result volume_connect =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name);
+  ASSERT_OK(volume_connect);
+  zx::result client = block_client::RemoteBlockDevice::Create(std::move(volume_connect.value()));
+  ASSERT_OK(client);
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH},
+      .vmoid = BLOCK_VMOID_INVALID,
+      .length = 0,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  ASSERT_OK(client->FifoTransaction(&request, 1));
+
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    EXPECT_EQ(controller.LastSessionDispatcherRole(), kTestRole);
+  });
 }
 
 }  // namespace scsi
