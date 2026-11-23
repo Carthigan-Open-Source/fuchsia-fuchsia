@@ -58,6 +58,7 @@ cml_shard(
         "//sdk/lib/diagnostics/reader/cpp/tests:__pkg__",
         "//sdk/lib/fidl_driver/tests/transport:__pkg__",
         "//sdk/lib/inspect/component/cpp/tests:__pkg__",
+        "//sdk/rust/zx:__pkg__",
         "//src:__subpackages__",
         "//tools/fidl/example-tester/example:__subpackages__",
         "//tools/testgen/testdata:__pkg__",
