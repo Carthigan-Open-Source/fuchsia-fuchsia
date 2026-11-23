@@ -648,6 +648,67 @@ configs: {
             ],
         )
 
+        lacewing_fuchsia_files = [
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/"
+            "connectivity/wlan/utils/errors.py",
+            "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
+            "openwrt_access_point.py",
+            "src/tests/end_to_end/battery/battery_test.py",
+            "tests/end_to_end/battery/only_in_vendor.py",
+        ]
+        lacewing_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, lacewing_fuchsia_files, root, project="fuchsia"
+            )
+        }
+        expected_fuchsia_lacewing = [
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/"
+            "connectivity/wlan/utils/errors.py",
+            "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
+            "openwrt_access_point.py",
+            "src/tests/end_to_end/battery/battery_test.py",
+        ]
+        for skill in (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-timeouts-deadlines-cancellations/SKILL.md",
+            "src/tests/end_to_end/.agents/skills/"
+            "lacewing-hardware-e2e-tests/SKILL.md",
+        ):
+            self.assertEqual(
+                lacewing_resolved.get(skill), expected_fuchsia_lacewing
+            )
+        vendor_lacewing_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                [
+                    "src/tests/end_to_end/battery/battery_test.py",
+                    "testing/lacewing/ghoneydew/BUILD.gn",
+                    "tests/end_to_end/usb/usb_test.py",
+                ],
+                root,
+                project="vendor/google",
+            )
+        }
+        expected_vendor_lacewing = [
+            "testing/lacewing/ghoneydew/BUILD.gn",
+            "tests/end_to_end/usb/usb_test.py",
+        ]
+        for skill in (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-timeouts-deadlines-cancellations/SKILL.md",
+            "src/tests/end_to_end/.agents/skills/"
+            "lacewing-hardware-e2e-tests/SKILL.md",
+        ):
+            self.assertEqual(
+                vendor_lacewing_resolved.get(skill), expected_vendor_lacewing
+            )
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [

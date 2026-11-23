@@ -6,17 +6,20 @@ description: >
   test layering, reboot budgeting, device-agnostic FIDL usage, capability
   discovery, repository boundaries, GN environment gating, hardware safety
   preconditions, sticky debug override cleanup, and telemetry drift
-  assertions. Use when authoring or reviewing files under
-  src/tests/end_to_end/, src/testing/end_to_end/, or vendor E2E test
-  directories. Don't use for non-E2E unit tests or general timeout/deadline
-  plumbing (use lacewing-timeouts-deadlines-cancellations).
+  assertions. Use when authoring or reviewing Lacewing hardware, power, or
+  driver E2E test suites across Fuchsia and vendor repositories. Don't use for
+  Honeydew affordances or transports, host-side Mobly controllers or base
+  tests, non-E2E unit tests, general timeout/deadline plumbing (use lacewing-
+  timeouts-deadlines-cancellations), or as a standalone review orchestrator
+  (use /review).
 ---
 
 # Lacewing hardware end-to-end tests
 
 Apply these rules when authoring or reviewing host-driven Lacewing (Mobly +
-Honeydew) end-to-end tests and `BUILD.gn` files that exercise hardware
-subsystems, power, or drivers.
+Honeydew) end-to-end test suites and their `BUILD.gn` files that exercise
+hardware subsystems, power, or drivers. Skip them for Honeydew library code,
+transports, and host-side Mobly controllers or base test classes.
 
 ## Layer tests and minimize device reboots
 
@@ -51,11 +54,13 @@ vendor-neutral:
 - **Never guess driver schemas or log strings:** Always verify FIDL contracts,
   Inspect property names, storage locations, and debug subcommands against the
   actual driver source code before asserting on them.
-- **Discover component monikers dynamically by capability:** Never hardcode
-  chip-specific driver names or wildcard Inspect selectors. Query `ffx --machine
-  json component capability` (`ffx_types.MachineFormat.JSON`) and match entries
-  that declare or expose the target FIDL service from `self` to `parent`
-  (excluding `devfs_driver`).
+- **Discover dynamic driver monikers by capability:** Never hardcode
+  chip-specific driver names, dynamic DFv2 driver instance monikers, or wildcard
+  Inspect selectors. Query `ffx --machine json component capability`
+  (`ffx_types.MachineFormat.JSON`) and match entries that declare or expose the
+  target FIDL service from `self` to `parent` (excluding `devfs_driver`). Fixed
+  platform component monikers (such as `core/wlancfg`) are fine when the
+  component path is board-independent.
 - **Keep vendor- and chip-specific helpers out of `fuchsia.git`:** Driver `ffx
   component explore -c "debug ..."` wrappers, chip register-dump parsers, and
   board-specific test cases belong in the vendor repository, never under
@@ -111,9 +116,11 @@ _FATAL_LOG_PATTERNS = ("corrupt model", "unhandled hang")
 
 ## Separate and gate GN targets by hardware setup
 
-Hardware E2E tests often run across environments with different physical
-capabilities. Separate `python_mobly_test` targets and GN groups by the setup
-each target expects:
+When a hardware E2E suite runs across environments with different physical
+capabilities, separate `python_mobly_test` targets and GN groups by the setup
+each target expects (suites that only target dedicated hardware testbeds only
+need dedicated testbed GN groups, not emulator or placeholder targets). For
+example, a battery suite spanning three setups defines:
 
 1.  **Emulator (`emu_env`):** Includes fake driver or tool packages in
     `package_deps` (for example,
@@ -203,15 +210,23 @@ converter or forcing charger discharge via
 run on a battery eliminator or a depleted cell. Moreover, debug FIDL overrides
 are frequently sticky across channel closure and unrouted on non-eng builds:
 
-- **Skip when physical hardware or debug routing is absent:** Skip with
-  `asserts.skip(...)` when `has_real_battery` is `False` or when
-  `try_discover_service_moniker(self.dut, debug_service)` returns `None` (such
-  as on non-eng builds).
+- **Gate hardware requirements in GN and fail loudly on broken setups:** Prefer
+  separating hardware and build requirements via GN targets and groups so
+  missing required fixtures, offline peripherals, or broken routing fail the
+  test instead of silently reporting green in CI. Only call `asserts.skip(...)`
+  when a single test class is intentionally shared across heterogeneous configs
+  (for example, skipping a discharge test when `has_real_battery` is `False` or
+  when `try_discover_service_moniker(self.dut, debug_service)` returns `None` on
+  non-eng builds), and never use or recommend `asserts.skip*` or
+  `signals.TestSkip` in suites that prohibit runtime skips (such as WLAN E2E
+  tests).
 - **Check live safety floors before mutating power state:** Query current
-  telemetry before applying an override, assert that `status.present is True`,
-  and call `asserts.skip(...)` if voltage or state-of-charge is below a safe
-  floor.
-- **Use three-point cleanup for sticky debug overrides:**
+  telemetry before applying a power override, assert that `status.present is
+  True`, and skip or fail before mutating if voltage or state-of-charge is below
+  a safe floor.
+- **Use three-point cleanup for sticky debug overrides:** For hardware debug
+  overrides that persist across channel closure (not ordinary test state already
+  managed by per-test setup, base classes, or controller fixtures):
     1.  **`setup_class()`:** Initialize the override state flag (for example,
         `self._charger_override_active = False`) and perform a best-effort clear
         (`check=False`) to remove any stale sticky override left behind by an
@@ -286,11 +301,11 @@ placeholder-hardware boundary values, and warm-reboot state resets:
   (such as `fuchsia.hardware.power.battery/Status.cycle_count`) may be optional
   and unset by fake drivers on boot. Only assert `status_after.cycle_count is
   not None` when `status_before.cycle_count is not None`.
-- **Gate strict `> 0` assertions on real or fake peripherals:** Placeholder
-  hardware or battery eliminators can report `0` for fields like
-  `remaining_capacity_uah`. Gate `> 0` assertions on `self.fake_battery is not
-  None or self._has_real_battery`, and use `>= 0` on placeholder-hardware
-  setups.
+- **Gate strict `> 0` assertions when placeholder hardware is supported:** On
+  targets that run against placeholder hardware or battery eliminators, fields
+  like `remaining_capacity_uah` can legitimately report `0`. Gate `> 0`
+  assertions on `self.fake_battery is not None or self._has_real_battery` and
+  use `>= 0` on placeholder-hardware targets.
 - **Compare post-reboot telemetry against pre-reboot values within a bounded
   delta:** When testing persistence across a reboot or driver restart, checking
   only `status_after.full_charge_capacity_uah > 0` fails to catch a reboot that
@@ -336,16 +351,16 @@ When authoring or reviewing a Lacewing hardware E2E test change, verify that:
   reboots.
 - [ ] `fuchsia.git` tests under `//src/tests/end_to_end/` use typed FIDL
   affordances and JSON capability discovery (`ffx --machine json component
-  capability`) with no hardcoded chip names, log-scraping patterns, or
-  vendor-specific `debug` CLI parsers.
-- [ ] `BUILD.gn` separates emulator, placeholder-peripheral infra, and
-  real-peripheral bench targets, and excludes real-peripheral bench targets from
-  default `group("tests")`.
-- [ ] Destructive or power-mutating tests check capability routing, verify
-  `present is True` and safe voltage/level floors before mutating state, and
-  clear sticky debug overrides in `setup_class()`, `finally`, and
-  `teardown_test()`.
+  capability`) for dynamic driver monikers, with no hardcoded chip names,
+  log-scraping patterns, or vendor-specific `debug` CLI parsers.
+- [ ] `BUILD.gn` gates hardware setups into separate targets and groups (such as
+  emulator, placeholder-peripheral infra, and real-peripheral bench targets when
+  shared), and excludes dedicated bench targets from default `group("tests")`.
+- [ ] Missing required hardware fails loudly (no runtime skips in suites that
+  prohibit them), power-mutating tests check capability routing and safe
+  voltage/level floors before mutating state, and sticky debug overrides are
+  cleared in `setup_class()`, `finally`, and `teardown_test()`.
 - [ ] Post-reboot assertions guard optional FIDL fields on pre-reboot presence,
-  handle `0` boundary values on placeholder hardware, and check bounded drift
-  against `status_before`.
+  handle `0` boundary values on targets with placeholder hardware, and check
+  bounded drift against `status_before`.
 - [ ] No test-local wrappers work around Honeydew reboot or transport bugs.

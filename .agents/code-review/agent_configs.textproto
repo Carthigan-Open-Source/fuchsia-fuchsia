@@ -148,10 +148,11 @@ configs: {
   skills: "src/testing/end_to_end/.agents/skills/lacewing-timeouts-deadlines-cancellations"
   include_filters: {
     project: "fuchsia"
-    project: "vendor/google"
-    # fuchsia paths.
     path_regex: "src/(tests|testing)/end_to_end/.*\\.(py|gn|gni)"
-    # vendor/google paths.
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni)"
+  }
+  include_filters: {
+    project: "vendor/google"
     path_regex: "(tests/end_to_end|testing/lacewing)/.*\\.(py|gn|gni)"
   }
 }
