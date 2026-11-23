@@ -857,8 +857,10 @@ where
                 &conn_addr,
                 timer,
             );
-            if let Some(accept_queue) = accept_queue {
-                accept_queue.remove(&conn_id);
+            // If the connection is no longer in the accept queue, it was just
+            // accepted or the listener is being closed, and that path owns the
+            // socket instead.
+            if accept_queue.as_ref().is_some_and(|q| q.remove(&conn_id)) {
                 *defunct = true;
             }
             if *defunct {

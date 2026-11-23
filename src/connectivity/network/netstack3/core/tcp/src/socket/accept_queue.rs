@@ -158,8 +158,13 @@ where
 
     /// Removes an entry from the queue.
     ///
-    /// No-op if the queue is closed or if the entry was not in the queue.
-    pub(crate) fn remove(&self, entry: &S) {
+    /// Returns `true` if `entry` was in the queue and was removed by this call.
+    ///
+    /// Returns `false` and does nothing if the queue is closed or if the entry
+    /// was not in the queue, e.g. because it was already popped by
+    /// [`AcceptQueue::pop_ready`] or taken by [`AcceptQueue::close`]. In that
+    /// case whoever took the entry out of the queue owns it.
+    pub(crate) fn remove(&self, entry: &S) -> bool {
         self.lock().remove(entry)
     }
 
@@ -270,7 +275,7 @@ where
         notifier.accept_queue_changed(AcceptQueueChange::ConnectionAdded { was_empty });
     }
 
-    fn remove(&mut self, entry: &S) {
+    fn remove(&mut self, entry: &S) -> bool {
         let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
         // Avoid a HashMap lookup if the queue is already closed.
         let notifier = match notifier.as_mut() {
@@ -280,12 +285,13 @@ where
                 // its entries.
                 debug_assert!(ready_queue.is_empty());
                 debug_assert!(all_sockets.is_empty());
-                return;
+                return false;
             }
         };
 
         match all_sockets.remove(entry) {
-            Some(EntryState::Pending) | None => (),
+            None => false,
+            Some(EntryState::Pending) => true,
             Some(EntryState::Ready) => {
                 let before_len = ready_queue.len();
                 ready_queue.retain(|(s, _ready_data)| s != entry);
@@ -295,6 +301,7 @@ where
                 notifier.accept_queue_changed(AcceptQueueChange::ConnectionRemoved {
                     is_empty: ready_queue.is_empty(),
                 });
+                true
             }
         }
     }
@@ -414,13 +421,13 @@ mod tests {
             Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
         );
 
-        queue.remove(&s1);
+        assert!(queue.remove(&s1));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.ready_len(), 1);
         assert_eq!(queue.pending_len(), 0);
         assert_eq!(queue.clear_notifier(), None);
 
-        queue.remove(&s2);
+        assert!(queue.remove(&s2));
         assert_eq!(queue.len(), 0);
         assert_eq!(queue.ready_len(), 0);
         assert_eq!(queue.pending_len(), 0);
@@ -430,12 +437,36 @@ mod tests {
         );
 
         // Removing already removed entry is a no-op.
-        queue.remove(&s1);
-        queue.remove(&s2);
+        assert!(!queue.remove(&s1));
+        assert!(!queue.remove(&s2));
         assert_eq!(queue.len(), 0);
         assert_eq!(queue.ready_len(), 0);
         assert_eq!(queue.pending_len(), 0);
         assert_eq!(queue.clear_notifier(), None);
+
+        // Removing an entry that was already popped is a no-op.
+        let s3 = Socket(3);
+        queue.push_pending(s3.clone());
+        queue.notify_ready(&s3, Ready(3));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+        assert_eq!(queue.pop_ready(), Some((s3.clone(), Ready(3))));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionRemoved { is_empty: true })
+        );
+        assert!(!queue.remove(&s3));
+        assert_eq!(queue.clear_notifier(), None);
+
+        // Removing an entry after the queue is closed is a no-op.
+        let s4 = Socket(4);
+        queue.push_pending(s4.clone());
+        let (mut socks, _notifier) = queue.close();
+        assert_eq!(socks.next(), Some(s4.clone()));
+        assert_eq!(socks.next(), None);
+        assert!(!queue.remove(&s4));
     }
 
     #[derive(Default, Eq, PartialEq, Debug, Hash, Clone)]

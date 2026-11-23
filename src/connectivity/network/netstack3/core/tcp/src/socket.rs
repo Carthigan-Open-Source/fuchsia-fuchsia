@@ -4286,18 +4286,15 @@ where
                         );
                     }
                 };
-                match accept_queue {
-                    Some(accept_queue) => {
-                        accept_queue.remove(&id);
-                        // destroy the socket if not held by the user.
-                        return true;
-                    }
-                    None => {
-                        if let Some(err) = reason {
-                            if *err == ConnectionError::TimedOut {
-                                *err = soft_error.unwrap_or(ConnectionError::TimedOut);
-                            }
-                        }
+                // Destroy the socket if not held by the user. If it's no longer
+                // in the accept queue, it was just accepted or the listener is
+                // being closed, and that path owns the socket instead.
+                if accept_queue.as_ref().is_some_and(|q| q.remove(&id)) {
+                    return true;
+                }
+                if let Some(err) = reason {
+                    if *err == ConnectionError::TimedOut {
+                        *err = soft_error.unwrap_or(ConnectionError::TimedOut);
                     }
                 }
             }
