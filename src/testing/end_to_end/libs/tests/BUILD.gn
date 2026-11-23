@@ -30,6 +30,11 @@ python_host_test("job_test") {
   libraries = [ "//src/testing/end_to_end/libs:libs" ]
 }
 
+python_host_test("no_mobly_imports_test") {
+  main_source = "no_mobly_imports_test.py"
+  libraries = [ "//src/testing/end_to_end/libs:libs" ]
+}
+
 python_host_test("ssh_connection_test") {
   main_source = "ssh_connection_test.py"
   libraries = [ "//src/testing/end_to_end/libs:libs" ]
@@ -44,6 +49,7 @@ group("tests") {
     ":exception_utils_test",
     ":ip_utils_test",
     ":job_test",
+    ":no_mobly_imports_test",
     ":ssh_connection_test",
   ]
 }
