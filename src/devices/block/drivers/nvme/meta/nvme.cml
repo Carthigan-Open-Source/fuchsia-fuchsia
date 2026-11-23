@@ -12,13 +12,14 @@
     program: {
         runner: "driver",
         binary: "driver/nvme.so",
-        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [ "fuchsia.devices.block.drivers.nvme.worker" ],
         bind: "meta/bind/nvme_bind.bindbc",
     },
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
     ],
     use: [
+        { protocol: "fuchsia.scheduler.RoleManager" },
         { service: "fuchsia.hardware.pci.Service" },
     ],
     expose: [

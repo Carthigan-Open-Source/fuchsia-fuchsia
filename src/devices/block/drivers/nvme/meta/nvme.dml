@@ -7,12 +7,13 @@
     include: [ "driver_component/driver.shard.cml" ],
     program: {
         binary: "driver/nvme.so",
-        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [ "fuchsia.devices.block.drivers.nvme.worker" ],
     },
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
     ],
     use: [
+        { protocol: "fuchsia.scheduler.RoleManager" },
         {
             name: "pci",
             service: "fuchsia.hardware.pci.Service",

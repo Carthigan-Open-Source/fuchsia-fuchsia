@@ -2,16 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Rust NVMe block driver library.
+//! NVM Express (NVMe) PCIe block storage driver for Fuchsia (DFv2).
 
 #![deny(clippy::await_holding_lock)]
 #![cfg_attr(test, recursion_limit = "256")]
 
 pub mod commands;
-pub mod controller;
-pub mod driver;
+mod controller;
+mod driver;
 mod inspect;
-pub mod io_processor;
+mod io_processor;
 pub mod namespace;
 pub mod queue;
 pub mod queue_pair;
@@ -19,3 +19,8 @@ pub mod registers;
 
 #[cfg(test)]
 mod testing;
+
+use crate::driver::NvmeDriver;
+use fdf_component::driver_register;
+
+driver_register!(NvmeDriver);
