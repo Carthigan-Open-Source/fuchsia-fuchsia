@@ -693,4 +693,23 @@ TEST(FtlTest, TrimBoundsCheck) {
   ASSERT_NE(ZX_OK, volume->Trim(max_page, 0));
 }
 
+TEST(FtlTest, GetWearLagCountersCountsSaturatedBlocks) {
+  FtlShell ftl_shell;
+  ASSERT_TRUE(ftl_shell.Init(kDefaultOptions));
+  ftl::Volume* volume = ftl_shell.volume();
+  FTLN ftl = reinterpret_cast<FTLN>(
+      reinterpret_cast<ftl::VolumeImpl*>(volume)->GetInternalVolumeForTest());
+
+  for (uint32_t b = 0; b < ftl->num_blks; ++b) {
+    ftl->blk_wc_lag[b] = 0;
+  }
+  ftl->blk_wc_lag[0] = 0xFF;
+  ftl->blk_wc_lag[1] = 0xFF;
+  ftl->blk_wc_lag[2] = 0xFE;
+
+  ftl::Volume::WearLagCounters counters;
+  ASSERT_EQ(ZX_OK, volume->GetWearLagCounters(&counters));
+  EXPECT_EQ(2u, counters.wear_lag_ge_255_blocks);
+}
+
 }  // namespace

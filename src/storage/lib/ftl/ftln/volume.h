@@ -60,6 +60,14 @@ class __EXPORT Volume {
     uint32_t worn_blocks_detected = 0;
   };
 
+  // Wear-lag distribution counters. These require a scan over all blocks, so
+  // they should not be queried on every operation.
+  struct WearLagCounters {
+    // Number of blocks whose wear count lags the highest wear count by at
+    // least 255 cycles.
+    uint32_t wear_lag_ge_255_blocks = 0;
+  };
+
   Volume() {}
   virtual ~Volume() {}
 
@@ -107,6 +115,9 @@ class __EXPORT Volume {
   // Returns basic counters about the device.
   virtual zx_status_t GetCounters(Counters* stats) = 0;
 
+  // Returns wear-lag distribution counters. This scans all blocks.
+  virtual zx_status_t GetWearLagCounters(WearLagCounters* counters) = 0;
+
   // Returns the status of using the new wear leveling algorithm.
   virtual zx_status_t GetNewWearLeveling(bool* state) = 0;
 
@@ -133,6 +144,7 @@ class __EXPORT VolumeImpl final : public Volume {
   zx_status_t GarbageCollect() final;
   zx_status_t GetStats(Stats* stats) final;
   zx_status_t GetCounters(Counters* counters) final;
+  zx_status_t GetWearLagCounters(WearLagCounters* counters) final;
   zx_status_t GetNewWearLeveling(bool* state) final;
   zx_status_t SetNewWearLeveling(bool state) final;
 

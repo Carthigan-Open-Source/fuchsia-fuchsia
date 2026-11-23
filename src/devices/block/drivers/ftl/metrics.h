@@ -100,6 +100,7 @@ class Metrics {
   explicit Metrics(inspect::Node root);
 
   inspect::UintProperty& max_wear() { return max_wear_; }
+  inspect::UintProperty& wear_lag_ge_255_blocks() { return wear_lag_ge_255_blocks_; }
 
   inspect::UintProperty& initial_bad_blocks() { return initial_bad_blocks_; }
   inspect::UintProperty& running_bad_blocks() { return running_bad_blocks_; }
@@ -125,6 +126,9 @@ class Metrics {
 
   // Current maximum wear over all nand blocks.
   inspect::UintProperty max_wear_;
+
+  // Number of blocks whose wear lags the max wear by at least 255 cycles.
+  inspect::UintProperty wear_lag_ge_255_blocks_;
 
   // Bad block information.
   inspect::UintProperty initial_bad_blocks_;

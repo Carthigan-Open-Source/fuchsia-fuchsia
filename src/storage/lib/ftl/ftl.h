@@ -155,6 +155,7 @@ typedef enum {
   FS_FORMAT_RESET_WC,
   FS_GET_NEW_WEAR_LEVELING,
   FS_SET_NEW_WEAR_LEVELING,
+  FS_WEAR_LAG_COUNTERS,
 } FS_EVENTS;
 
 //
@@ -168,6 +169,15 @@ typedef struct FtlCounters {
   uint32_t running_bad_blocks;
   uint32_t worn_blocks_detected;
 } FtlCounters;
+
+// Wear-lag counters exported through |FS_WEAR_LAG_COUNTERS|. Computing these
+// requires a scan over all blocks, so they are kept separate from
+// |FtlCounters|, which is queried on every block operation.
+typedef struct FtlWearLagCounters {
+  // Number of blocks whose wear count lags the highest wear count by at
+  // least 255 cycles.
+  uint32_t wear_lag_ge_255_blocks;
+} FtlWearLagCounters;
 
 // NDM Partition Information.
 typedef struct {

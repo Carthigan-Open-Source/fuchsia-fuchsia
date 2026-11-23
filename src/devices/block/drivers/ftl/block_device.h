@@ -96,6 +96,9 @@ class BlockDevice : public fdf::DriverBase2,
   bool shutdown_ __TA_GUARDED(mutex_) = false;
   void DoBackgroundFlush();
   void ScheduleFlush();
+  // Refreshes wear-lag Inspect metrics. This scans all FTL blocks, so it is only called at init
+  // and from the background flush rather than on every block operation.
+  void UpdateWearLagMetrics() __TA_REQUIRES(mutex_);
   bool pending_flush_ __TA_GUARDED(mutex_) = false;
 };
 

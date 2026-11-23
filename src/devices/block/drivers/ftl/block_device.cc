@@ -249,8 +249,28 @@ void BlockDevice::DoBackgroundFlush() {
     op_stats.page_write.rate.Add(nand_counters_.page_write);
     op_stats.page_read.count.Add(nand_counters_.page_read);
     op_stats.page_read.rate.Add(nand_counters_.page_read);
+
+    Volume::Counters counters;
+    if (volume_->GetCounters(&counters) == ZX_OK) {
+      metrics_->max_wear().Set(counters.wear_count);
+      metrics_->initial_bad_blocks().Set(counters.initial_bad_blocks);
+      metrics_->running_bad_blocks().Set(counters.running_bad_blocks);
+      metrics_->total_bad_blocks().Set(counters.initial_bad_blocks + counters.running_bad_blocks);
+      metrics_->worn_blocks_detected().Set(counters.worn_blocks_detected);
+      metrics_->projected_bad_blocks().Set(counters.initial_bad_blocks +
+                                           counters.running_bad_blocks +
+                                           counters.worn_blocks_detected);
+    }
+    UpdateWearLagMetrics();
   }
   ScheduleFlush();
+}
+
+void BlockDevice::UpdateWearLagMetrics() {
+  Volume::WearLagCounters wear_lag_counters;
+  if (volume_->GetWearLagCounters(&wear_lag_counters) == ZX_OK) {
+    metrics_->wear_lag_ge_255_blocks().Set(wear_lag_counters.wear_lag_ge_255_blocks);
+  }
 }
 
 void BlockDevice::ScheduleFlush() {
@@ -318,6 +338,7 @@ bool BlockDevice::InitFtl(const fdf::Namespace& incoming) {
           stats.map_block_end_page_failure_reasons[i]);
     }
   }
+  UpdateWearLagMetrics();
 
   FDF_LOG(INFO, "FTL: InitFtl ok");
   return true;

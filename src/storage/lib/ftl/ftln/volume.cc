@@ -145,6 +145,15 @@ zx_status_t VolumeImpl::GetCounters(Counters* counters) {
   return ZX_OK;
 }
 
+zx_status_t VolumeImpl::GetWearLagCounters(WearLagCounters* counters) {
+  FtlWearLagCounters ftl_counters = {};
+  if (report_(vol_, FS_WEAR_LAG_COUNTERS, &ftl_counters) != 0) {
+    return ZX_ERR_BAD_STATE;
+  }
+  counters->wear_lag_ge_255_blocks = ftl_counters.wear_lag_ge_255_blocks;
+  return ZX_OK;
+}
+
 zx_status_t VolumeImpl::GetNewWearLeveling(bool* state) {
   int state_ptr;
   if (report_(vol_, FS_GET_NEW_WEAR_LEVELING, &state_ptr) != 0) {

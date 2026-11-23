@@ -31,6 +31,7 @@ constexpr uint8_t kGuid[ZBI_PARTITION_GUID_LEN] = {'g', 'u', 'i', 'd'};
 constexpr uint32_t kWearCount = 1337;
 constexpr uint32_t kInitialBadBlocks = 3;
 constexpr uint32_t kRunningBadBlocks = 4;
+constexpr uint32_t kWearLagGe255Blocks = 12;
 
 bool CheckPattern(const void* buffer, size_t size, char pattern = kMagic) {
   const char* data = reinterpret_cast<const char*>(buffer);
@@ -154,6 +155,11 @@ class FakeVolume final : public ftl::Volume {
     return ZX_OK;
   }
 
+  zx_status_t GetWearLagCounters(WearLagCounters* counters) final {
+    counters->wear_lag_ge_255_blocks = wear_lag_ge_255_blocks_;
+    return ZX_OK;
+  }
+
   zx_status_t GetNewWearLeveling(bool* state) final {
     *state = false;
     return ZX_OK;
@@ -192,6 +198,7 @@ class FakeVolume final : public ftl::Volume {
   uint32_t initial_bad_blocks_ = kInitialBadBlocks;
   uint32_t running_bad_blocks_ = kRunningBadBlocks;
   uint32_t worn_blocks_detected_ = 0;
+  uint32_t wear_lag_ge_255_blocks_ = kWearLagGe255Blocks;
   fit::function<void()> on_operation_;
   bool written_ = false;
   bool flushed_ = false;
@@ -533,6 +540,9 @@ void VerifyInspectMetrics(BlockDeviceTest* fixture, const std::string& block_met
   std::map<std::string, uint64_t> expected_counters;
   std::map<std::string, double> expected_rates;
 
+  // Wear-lag metrics are only refreshed at init and on background flushes, not per operation.
+  expected_counters["nand.erase_block.wear_lag_ge_255_blocks"] = kWearLagGe255Blocks;
+
   // Random operation to trigger a metric update.
   auto [clear_prefix, clear_bytes] = clear_op();
   expected_counters[clear_prefix + ".count"]++;
@@ -706,6 +716,19 @@ TEST_F(BlockDeviceTest, InspectBadBlockMetricsPopulation) {
   ASSERT_EQ(counters["nand.total_bad_blocks"], 15);
   ASSERT_EQ(counters["nand.worn_blocks_detected"], 2);
   ASSERT_EQ(counters["nand.projected_bad_blocks"], 17);
+}
+
+TEST_F(BlockDeviceTest, InspectWearLagMetricsPopulatedAtInit) {
+  zx::vmo vmo;
+  driver_test_.RunInDriverContext([&vmo](TestFtlBlockDevice& driver) {
+    vmo = static_cast<ftl::BlockDevice&>(driver).DuplicateInspectVmo();
+  });
+
+  std::map<std::string, uint64_t> counters;
+  std::map<std::string, double> rates;
+  ReadProperties(vmo, counters, rates);
+
+  EXPECT_EQ(counters["nand.erase_block.wear_lag_ge_255_blocks"], kWearLagGe255Blocks);
 }
 
 TEST_F(BlockDeviceTest, ConcurrentRequests) {

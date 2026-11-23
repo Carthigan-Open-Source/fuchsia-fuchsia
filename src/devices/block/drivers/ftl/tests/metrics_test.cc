@@ -60,6 +60,9 @@ TEST(MetricsTest, MetricsMappedCorrectly) {
   metrics.max_wear().Set(1);
   expected_uint_values["nand.erase_block.max_wear"] = 1;
 
+  metrics.wear_lag_ge_255_blocks().Set(40);
+  expected_uint_values["nand.erase_block.wear_lag_ge_255_blocks"] = 40;
+
   metrics.read().count.Set(2);
   expected_uint_values["block.read.count"] = 2;
 

@@ -430,6 +430,21 @@ int FtlnReport(void* vol, ui32 msg, ...) {
       return 0;
     }
 
+    case FS_WEAR_LAG_COUNTERS: {
+      // First argument should be a pointer towards a wear lag counter struct.
+      va_start(ap, msg);
+      FtlWearLagCounters* counters = (FtlWearLagCounters*)va_arg(ap, void*);
+      va_end(ap);
+      ui32 lag_ge_255 = 0;
+      for (ui32 b = 0; b < ftl->num_blks; ++b) {
+        if (ftl->blk_wc_lag[b] >= 0xFF) {
+          ++lag_ge_255;
+        }
+      }
+      counters->wear_lag_ge_255_blocks = lag_ge_255;
+      return 0;
+    }
+
     case FS_MOUNT:
       // Return error if already mounted. Else set mounted flag.
       if (ftl->flags & FTLN_MOUNTED)
