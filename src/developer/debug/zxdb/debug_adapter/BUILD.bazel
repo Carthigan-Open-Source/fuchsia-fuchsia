@@ -1,0 +1,140 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "debug_adapter",
+    srcs = [
+        "async_backtrace_subscription.cc",
+        "context.cc",
+        "dap_session_decorator.cc",
+        "data_id.cc",
+        "handlers/request_async_backtrace.cc",
+        "handlers/request_attach.cc",
+        "handlers/request_breakpoint.cc",
+        "handlers/request_console_command.cc",
+        "handlers/request_continue.cc",
+        "handlers/request_data_breakpoint.cc",
+        "handlers/request_evaluate.cc",
+        "handlers/request_function_breakpoint.cc",
+        "handlers/request_launch.cc",
+        "handlers/request_next.cc",
+        "handlers/request_pause.cc",
+        "handlers/request_process.cc",
+        "handlers/request_scopes.cc",
+        "handlers/request_stacktrace.cc",
+        "handlers/request_step_in.cc",
+        "handlers/request_step_out.cc",
+        "handlers/request_terminate.cc",
+        "handlers/request_threads.cc",
+        "handlers/request_tracepoint.cc",
+        "handlers/request_variables.cc",
+        "handlers/request_zxdb_detach.cc",
+        "server.cc",
+        "type_conversions.cc",
+    ],
+    hdrs = [
+        "async_backtrace_subscription.h",
+        "context.h",
+        "dap_session_decorator.h",
+        "data_id.h",
+        "handlers/request_async_backtrace.h",
+        "handlers/request_attach.h",
+        "handlers/request_breakpoint.h",
+        "handlers/request_console_command.h",
+        "handlers/request_continue.h",
+        "handlers/request_data_breakpoint.h",
+        "handlers/request_evaluate.h",
+        "handlers/request_function_breakpoint.h",
+        "handlers/request_launch.h",
+        "handlers/request_next.h",
+        "handlers/request_pause.h",
+        "handlers/request_process.h",
+        "handlers/request_scopes.h",
+        "handlers/request_stacktrace.h",
+        "handlers/request_step_in.h",
+        "handlers/request_step_out.h",
+        "handlers/request_terminate.h",
+        "handlers/request_threads.h",
+        "handlers/request_tracepoint.h",
+        "handlers/request_variables.h",
+        "handlers/request_zxdb_detach.h",
+        "server.h",
+        "type_conversions.h",
+    ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/safemath",
+    ],
+    # Host-only in Bazel (depends on host-only //src/developer/debug/zxdb/client,
+    # //src/developer/debug/zxdb/console, and //third_party/github.com/google/cppdap);
+    # keep unguarded in BUILD.gn.
+    # @bazel2gn:skip
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/debug/zxdb:__pkg__",
+    ],
+    deps = [
+        "//src/developer/debug/zxdb/client",
+        "//src/developer/debug/zxdb/console",
+        "//third_party/github.com/google/cppdap",
+    ],
+)
+
+fx_cc_library(
+    name = "tests",
+    testonly = True,
+    srcs = [
+        "async_backtrace_subscription_unittest.cc",
+        "context_test.cc",
+        "context_test.h",
+        "context_unittest.cc",
+        "data_id_unittest.cc",
+        "handlers/request_async_backtrace_unittest.cc",
+        "handlers/request_attach_unittest.cc",
+        "handlers/request_breakpoint_unittest.cc",
+        "handlers/request_console_command_unittest.cc",
+        "handlers/request_continue_unittest.cc",
+        "handlers/request_data_breakpoint_unittest.cc",
+        "handlers/request_evaluate_unittest.cc",
+        "handlers/request_function_breakpoint_unittest.cc",
+        "handlers/request_launch_unittest.cc",
+        "handlers/request_next_unittest.cc",
+        "handlers/request_pause_unittest.cc",
+        "handlers/request_process_unittest.cc",
+        "handlers/request_scopes_unittest.cc",
+        "handlers/request_scopes_unittest.h",
+        "handlers/request_stacktrace_unittest.cc",
+        "handlers/request_step_in_unittest.cc",
+        "handlers/request_step_out_unittest.cc",
+        "handlers/request_terminate_unittest.cc",
+        "handlers/request_threads_unittest.cc",
+        "handlers/request_tracepoint_unittest.cc",
+        "handlers/request_variables_unittest.cc",
+        "handlers/request_variables_unittest.h",
+        "handlers/request_zxdb_detach_unittest.cc",
+        "server_unittest.cc",
+    ],
+    implementation_deps = [
+        ":debug_adapter",
+        "//src/developer/debug/zxdb/client:test_support",
+        "//src/developer/debug/zxdb/common:test_support",
+        "@com_google_googletest//:gtest",
+    ],
+    # Host-only in Bazel (depends on host-only :debug_adapter,
+    # //src/developer/debug/zxdb/client:test_support, and
+    # //src/developer/debug/zxdb/console:test_support); keep unguarded in BUILD.gn.
+    # @bazel2gn:skip
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/debug/zxdb:__pkg__",
+    ],
+    deps = [
+        "//src/developer/debug/zxdb/console:test_support",
+    ],
+    alwayslink = True,
+)
