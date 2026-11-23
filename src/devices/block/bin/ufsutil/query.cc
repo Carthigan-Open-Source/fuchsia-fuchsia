@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <ostream>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -363,8 +364,17 @@ constexpr AttributeField kAttrs[] = {
     {.name = "bRefreshMethod", .access_property = (READ | PERSISTENT), .size = 1},
 };
 
-void PrintDescriptorField(std::ostream& out, cpp20::span<const uint8_t> data_buffer,
-                          cpp20::span<const DescriptorField> fields) {
+// Returns each complete big-endian 16-bit word in `data`, ignoring a trailing odd byte.
+// `pairwise_transform | stride(2)` stands in for `chunk(2)`, which libc++ does not provide yet.
+auto BigEndianWords(std::span<const uint8_t> data) {
+  return data | std::views::pairwise_transform([](uint8_t high, uint8_t low) {
+           return static_cast<uint16_t>(high << 8 | low);
+         }) |
+         std::views::stride(2);
+}
+
+void PrintDescriptorField(std::ostream& out, std::span<const uint8_t> data_buffer,
+                          std::span<const DescriptorField> fields) {
   out << std::format("{:<55}   {:<8}  {:<8}\n", "[Name]", "[Offset]", "[Value]");
   for (const auto& field : fields) {
     // Fields are sorted by offset, so stop at the first one past the returned data.
@@ -398,7 +408,7 @@ void PrintDescriptorField(std::ostream& out, cpp20::span<const uint8_t> data_buf
         break;
       }
       default: {
-        cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(field.offset, field.size);
+        std::span<const uint8_t> sub_buffer = data_buffer.subspan(field.offset, field.size);
         out << "0x";
         for (uint8_t byte : sub_buffer) {
           out << std::format("{:02X}", byte);
@@ -410,14 +420,15 @@ void PrintDescriptorField(std::ostream& out, cpp20::span<const uint8_t> data_buf
   }
 }
 
-void PrintConfigDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer, uint8_t index,
+void PrintConfigDescriptor(std::ostream& out, std::span<const uint8_t> data_buffer, uint8_t index,
                            uint8_t base_offset, uint8_t length) {
-  const DescriptorField* fields = index == 0 ? device_desc_config_params : config_desc_header;
-  size_t fields_size =
-      index == 0 ? std::size(device_desc_config_params) : std::size(config_desc_header);
+  std::span<const DescriptorField> fields = device_desc_config_params;
+  if (index != 0) {
+    fields = config_desc_header;
+  }
 
   // Print Configuration Descriptor header fields
-  PrintDescriptorField(out, data_buffer, {fields, fields_size});
+  PrintDescriptorField(out, data_buffer, fields);
 
   // Print the Unit Descriptors managed by this Configuration Descriptor.
   // Index specifies the LU range: 00h (LU 0-7), 01h (LU 8-15), 02h (LU 16-23), 03h (LU 24-31).
@@ -427,41 +438,37 @@ void PrintConfigDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_bu
     if (offset + length > data_buffer.size()) {
       break;
     }
-    cpp20::span<const uint8_t> sub_buffer = data_buffer.subspan(offset, length);
-    PrintDescriptorField(out, sub_buffer,
-                         {unit_desc_config_params, std::size(unit_desc_config_params)});
+    PrintDescriptorField(out, data_buffer.subspan(offset, length), unit_desc_config_params);
     offset += length;
   }
 }
 
-void PrintPowerDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
+void PrintPowerDescriptor(std::ostream& out, std::span<const uint8_t> data_buffer) {
   constexpr size_t vcc_base_offset = 2;
   if (data_buffer.size() < vcc_base_offset) {
     return;
   }
-  PrintDescriptorField(out, data_buffer.subspan(0, vcc_base_offset),
-                       {power_parameters_desc, vcc_base_offset});
+  std::span<const DescriptorField> fields = power_parameters_desc;
+  PrintDescriptorField(out, data_buffer.first(vcc_base_offset), fields.first(vcc_base_offset));
 
-  for (size_t i = vcc_base_offset; i < std::size(power_parameters_desc); ++i) {
-    const DescriptorField& field = power_parameters_desc[i];
-    for (uint32_t off = field.offset, index = 0;
-         off < field.offset + field.size && off + 1 < data_buffer.size(); off += 2, index++) {
+  for (const DescriptorField& field : fields.subspan(vcc_base_offset)) {
+    // drop() and take() clamp to the bytes the device actually returned.
+    auto field_bytes = data_buffer | std::views::drop(field.offset) | std::views::take(field.size);
+    for (auto [index, value] : std::views::enumerate(BigEndianWords(field_bytes))) {
       std::string namestr = std::format("{}[{}]", field.name, index);
-      uint16_t value;
-      std::memcpy(&value, &data_buffer[off], sizeof(value));
-      value = be16toh(value);
-      out << std::format("{:<55}  |  0x{:02X}  |  0x{:04X} ({})\n", namestr, off, value, value);
+      out << std::format("{:<55}  |  0x{:02X}  |  0x{:04X} ({})\n", namestr,
+                         field.offset + 2 * index, value, value);
     }
   }
 }
 
-void PrintStringDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_buffer) {
+void PrintStringDescriptor(std::ostream& out, std::span<const uint8_t> data_buffer) {
   constexpr size_t str_base_offset = 2;
   if (data_buffer.size() < str_base_offset) {
     return;
   }
-  PrintDescriptorField(out, data_buffer.subspan(0, str_base_offset),
-                       {string_desc, str_base_offset});
+  PrintDescriptorField(out, data_buffer.first(str_base_offset),
+                       std::span(string_desc).first(str_base_offset));
 
   // bLength is reported by the device and may exceed the bytes actually returned.
   size_t desc_size = std::min<size_t>(data_buffer[0], data_buffer.size());
@@ -470,41 +477,43 @@ void PrintStringDescriptor(std::ostream& out, cpp20::span<const uint8_t> data_bu
   }
   const DescriptorField& field = string_desc[str_base_offset];
 
-  // Print Unicode characters individually
-  for (uint32_t off = field.offset, index = 0; off + 1 < desc_size; off += 2, index++) {
+  // Print Unicode characters individually. Unlike the other tables, `field.size` counts
+  // characters rather than bytes, so bLength alone bounds the loop.
+  std::span<const uint8_t> chars = data_buffer.first(desc_size).subspan(field.offset);
+  for (auto [index, char_value] : std::views::enumerate(BigEndianWords(chars))) {
     std::string namestr = std::format("{}[{}]", field.name, index);
-    uint16_t char_value;
-    std::memcpy(&char_value, &data_buffer[off], sizeof(char_value));
-    char_value = be16toh(char_value);
-    out << std::format("{:<55}  |  0x{:04X}  |  0x{:04X}\n", namestr, off, char_value);
+    out << std::format("{:<55}  |  0x{:04X}  |  0x{:04X}\n", namestr, field.offset + 2 * index,
+                       char_value);
   }
 }
 
 void PrintDescriptor(std::ostream& out, fufs::DescriptorType type,
-                     cpp20::span<const uint8_t> data_buffer, uint8_t index) {
+                     std::span<const uint8_t> data_buffer, uint8_t index) {
   switch (type) {
     case fufs::DescriptorType::kDevice:
-      PrintDescriptorField(out, data_buffer, {device_desc, std::size(device_desc)});
+      PrintDescriptorField(out, data_buffer, device_desc);
       break;
-    case fufs::DescriptorType::kUnit: {
-      const DescriptorField* fields = index == 0xc4 ? rpmb_unit_desc : unit_desc;
-      size_t fields_size = index == 0xc4 ? std::size(rpmb_unit_desc) : std::size(unit_desc);
-      PrintDescriptorField(out, data_buffer, {fields, fields_size});
-    } break;
+    case fufs::DescriptorType::kUnit:
+      if (index == 0xc4) {
+        PrintDescriptorField(out, data_buffer, rpmb_unit_desc);
+      } else {
+        PrintDescriptorField(out, data_buffer, unit_desc);
+      }
+      break;
     case fufs::DescriptorType::kInterconnect:
-      PrintDescriptorField(out, data_buffer, {interconnect_desc, std::size(interconnect_desc)});
+      PrintDescriptorField(out, data_buffer, interconnect_desc);
       break;
     case fufs::DescriptorType::kString:
       PrintStringDescriptor(out, data_buffer);
       break;
     case fufs::DescriptorType::kGeometry:
-      PrintDescriptorField(out, data_buffer, {geometry_desc, std::size(geometry_desc)});
+      PrintDescriptorField(out, data_buffer, geometry_desc);
       break;
     case fufs::DescriptorType::kPower:
       PrintPowerDescriptor(out, data_buffer);
       break;
     case fufs::DescriptorType::kDeviceHealth:
-      PrintDescriptorField(out, data_buffer, {device_health_desc, std::size(device_health_desc)});
+      PrintDescriptorField(out, data_buffer, device_health_desc);
       break;
     default:
       break;

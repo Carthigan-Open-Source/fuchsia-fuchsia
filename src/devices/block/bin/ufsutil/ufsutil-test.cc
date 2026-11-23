@@ -34,8 +34,8 @@
 namespace ufsutil {
 namespace {
 
-// Returns the trimmed `[Value]` column from the first descriptor line matching `name`.
-std::optional<std::string> FieldValue(std::string_view output, std::string_view name) {
+// Returns the first descriptor line matching `name`.
+std::optional<std::string_view> FieldLine(std::string_view output, std::string_view name) {
   size_t pos = 0;
   while (pos < output.size()) {
     size_t end = output.find('\n', pos);
@@ -44,21 +44,47 @@ std::optional<std::string> FieldValue(std::string_view output, std::string_view 
     }
     std::string_view line = output.substr(pos, end - pos);
     if (line.starts_with(name) && line.size() > name.size() && line[name.size()] == ' ') {
-      size_t bar = line.rfind('|');
-      if (bar == std::string_view::npos) {
-        return std::nullopt;
-      }
-      std::string_view value = line.substr(bar + 1);
-      size_t first = value.find_first_not_of(' ');
-      if (first == std::string_view::npos) {
-        return std::string();
-      }
-      size_t last = value.find_last_not_of(' ');
-      return std::string(value.substr(first, last - first + 1));
+      return line;
     }
     pos = end + 1;
   }
   return std::nullopt;
+}
+
+std::string Trim(std::string_view text) {
+  size_t first = text.find_first_not_of(' ');
+  if (first == std::string_view::npos) {
+    return std::string();
+  }
+  size_t last = text.find_last_not_of(' ');
+  return std::string(text.substr(first, last - first + 1));
+}
+
+// Returns the trimmed `[Value]` column from the first descriptor line matching `name`.
+std::optional<std::string> FieldValue(std::string_view output, std::string_view name) {
+  std::optional<std::string_view> line = FieldLine(output, name);
+  if (!line) {
+    return std::nullopt;
+  }
+  size_t bar = line->rfind('|');
+  if (bar == std::string_view::npos) {
+    return std::nullopt;
+  }
+  return Trim(line->substr(bar + 1));
+}
+
+// Returns the trimmed `[Offset]` column from the first descriptor line matching `name`.
+std::optional<std::string> FieldOffset(std::string_view output, std::string_view name) {
+  std::optional<std::string_view> line = FieldLine(output, name);
+  if (!line) {
+    return std::nullopt;
+  }
+  size_t first_bar = line->find('|');
+  size_t last_bar = line->rfind('|');
+  if (first_bar == std::string_view::npos || first_bar == last_bar) {
+    return std::nullopt;
+  }
+  return Trim(line->substr(first_bar + 1, last_bar - first_bar - 1));
 }
 
 // Returns the number of descriptor lines matching `name`.
@@ -626,6 +652,44 @@ TEST_F(UfsUtilTest, ReadPowerDescriptorShorterThanFields) {
             FieldValue(*output, "wActiveICCLevelsVCC[1]"));
   EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCC[2]"));
   EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCCQ[0]"));
+}
+
+TEST_F(UfsUtilTest, ReadPowerDescriptorPrintsEveryLevel) {
+  std::vector<uint8_t> desc(0x62);
+  desc[0x00] = 0x62;  // bLength
+  desc[0x01] = 0x08;  // bDescriptorIDN
+  desc[0x22] = 0x00;  // wActiveICCLevelsVCCQ[0] = 0x000A (10)
+  desc[0x23] = 0x0a;
+  desc[0x60] = 0x01;  // wActiveICCLevelsVCCQ2[15] = 0x0100 (256)
+  desc[0x61] = 0x00;
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kPower, std::move(desc));
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "8"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x000A (10)"),
+            FieldValue(*output, "wActiveICCLevelsVCCQ[0]"));
+  EXPECT_EQ(std::optional<std::string>("0x22"), FieldOffset(*output, "wActiveICCLevelsVCCQ[0]"));
+  EXPECT_EQ(std::optional<std::string>("0x0100 (256)"),
+            FieldValue(*output, "wActiveICCLevelsVCCQ2[15]"));
+  EXPECT_EQ(std::optional<std::string>("0x60"), FieldOffset(*output, "wActiveICCLevelsVCCQ2[15]"));
+  // Each field has 16 levels and does not run into the next field.
+  EXPECT_EQ(std::optional<std::string>("0x20"), FieldOffset(*output, "wActiveICCLevelsVCC[15]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCC[16]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "wActiveICCLevelsVCCQ2[16]"));
+}
+
+TEST_F(UfsUtilTest, ReadStringDescriptorStopsAtLength) {
+  // bLength 0x07: a 2-byte header, two UTF-16BE characters, and one stray byte. The response
+  // carries two more bytes past bLength, which must not be printed.
+  SetDescriptor(fuchsia_hardware_ufs::wire::DescriptorType::kString,
+                {0x07, 0x05, 0x00, 0x41, 0x00, 0x42, 0x43, 0x00, 0x44});
+
+  zx::result<std::string> output = RunCommand({"ufsutil", "<device>", "read-desc", "--type", "5"});
+  ASSERT_OK(output);
+  EXPECT_EQ(std::optional<std::string>("0x0041"), FieldValue(*output, "UC[0]"));
+  EXPECT_EQ(std::optional<std::string>("0x0042"), FieldValue(*output, "UC[1]"));
+  EXPECT_EQ(std::optional<std::string>("0x0004"), FieldOffset(*output, "UC[1]"));
+  EXPECT_EQ(std::nullopt, FieldValue(*output, "UC[2]"));
 }
 
 TEST_F(UfsUtilTest, ReadPowerDescriptorShorterThanHeader) {

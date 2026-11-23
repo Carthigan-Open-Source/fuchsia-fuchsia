@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -96,7 +97,7 @@ zx::result<ErrorHistoryDirectory> ReadErrorDirectory(
 }
 
 void PrintErrorDirectorySummary(std::ostream& out, const ErrorDirectoryHeader& header,
-                                cpp20::span<const ErrorDirectoryEntry> entries) {
+                                std::span<const ErrorDirectoryEntry> entries) {
   out << "Vendor ID  : ";
   for (uint8_t c : header.vendor_id) {
     out << static_cast<char>(c);
@@ -112,7 +113,7 @@ void PrintErrorDirectorySummary(std::ostream& out, const ErrorDirectoryHeader& h
 
 // Retrieve actual error buffers and save to files
 zx::result<> RetrieveErrorHistoryData(const fidl::WireSyncClient<fuchsia_hardware_ufs::Ufs>& client,
-                                      cpp20::span<const ErrorDirectoryEntry> entries,
+                                      std::span<const ErrorDirectoryEntry> entries,
                                       const std::string& dir_path, std::ostream& err) {
   for (size_t i = 0; i < entries.size(); ++i) {
     const ErrorDirectoryEntry& entry = entries[i];
