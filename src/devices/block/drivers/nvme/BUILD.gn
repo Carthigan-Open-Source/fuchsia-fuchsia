@@ -5,7 +5,7 @@
 import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
-import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_test.gni")
 import("//build/test.gni")
 
 fuchsia_driver_dml("nvme-dml") {
@@ -30,7 +30,6 @@ group("tests") {
     ":nvme-rust-tests",
     ":nvme-tests",
     ":nvme_bind_test",
-    ":nvme_rust",
   ]
 }
 
@@ -171,14 +170,16 @@ fuchsia_test_package("nvme-tests") {
   ]
 }
 
-rustc_library("nvme_rust") {
+rustc_test("nvme_rust_test") {
   edition = "2024"
-  with_unit_tests = true
+  output_name = "nvme_rust_lib_test"
 
   configs += [ "//build/config/rust/lints:clippy_warn_all" ]
 
   sources = [
     "src/commands.rs",
+    "src/controller.rs",
+    "src/driver.rs",
     "src/inspect.rs",
     "src/io_processor.rs",
     "src/lib.rs",
@@ -186,37 +187,44 @@ rustc_library("nvme_rust") {
     "src/queue.rs",
     "src/queue_pair.rs",
     "src/registers.rs",
+    "src/testing.rs",
+    "src/testing/fake_controller.rs",
   ]
 
   deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+    "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+    "//sdk/lib/driver/component/rust",
+    "//sdk/lib/driver/fake-bti/rust",
     "//sdk/lib/driver/mmio/rust:mmio",
     "//sdk/lib/scheduler/rust",
     "//sdk/rust/zx",
     "//src/devices/lib/dma-buffer/rust",
     "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
+    "//src/storage/lib/block_client/rust",
     "//src/storage/lib/block_server",
+    "//src/storage/lib/mapping",
+    "//src/storage/lib/vfs/rust:vfs",
+    "//src/storage/lib/vmo-fifo",
+    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:bitfield",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:zerocopy",
-  ]
-
-  test_deps = [
-    "//sdk/lib/driver/fake-bti/rust",
-    "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-    "//src/lib/fuchsia",
-    "//src/storage/lib/block_client/rust",
-    "//third_party/rust_crates:assert_matches",
   ]
 }
 

@@ -51,7 +51,7 @@ rustc_library("mapping") {
   edition = "2024"
   visibility = [
     ":*",
-    "//src/devices/block/drivers/cqhci:*",
+    "//src/devices/block/drivers/*",
     "//src/storage/*",
   ]
   deps = [

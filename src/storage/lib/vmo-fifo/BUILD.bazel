@@ -20,6 +20,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
     ],
     visibility = [
+        "//src/devices/block/drivers:__subpackages__",
         "//src/storage/erofs:__pkg__",
         "//src/storage/fxfs/platform:__pkg__",
         "//src/storage/fxfs/test:__pkg__",

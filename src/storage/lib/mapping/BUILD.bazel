@@ -24,7 +24,7 @@ rustc_library(
     ],
     edition = "2024",
     visibility = [
-        "//src/devices/block/drivers/cqhci:__pkg__",
+        "//src/devices/block/drivers:__subpackages__",
         "//src/storage:__subpackages__",
     ],
     deps = [

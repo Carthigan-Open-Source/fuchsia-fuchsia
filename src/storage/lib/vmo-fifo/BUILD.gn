@@ -54,6 +54,7 @@ rustc_library("vmo-fifo") {
   ]
   visibility = [
     ":*",
+    "//src/devices/block/drivers/*",
     "//src/storage/erofs:*",
     "//src/storage/fxfs/platform:*",
     "//src/storage/fxfs/test:*",
