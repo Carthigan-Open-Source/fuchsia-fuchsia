@@ -720,6 +720,9 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     /// Starnix updates the timestamps in FsNode's `info` directly. However, if the filesystem can
     /// manage the timestamps, then Starnix does not need to do so. `info` will be refreshed with
     /// the timestamps from the filesystem by calling `fetch_and_refresh_info(..)` on the FsNode.
+    ///
+    /// The return value must be constant for the lifetime of the filesystem, because `FsNode`
+    /// caches it when the node is created.
     fn manages_timestamps(&self) -> bool {
         false
     }

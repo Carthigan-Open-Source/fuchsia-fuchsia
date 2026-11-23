@@ -99,6 +99,11 @@ pub struct FsNode {
     /// Flags for this node.
     flags: AtomicFsNodeFlags,
 
+    /// Whether the owning [`FileSystem`] manages inode timestamps (`manages_timestamps() ==
+    /// true`), so Starnix skips local ctime/mtime updates. Derived from the filesystem at node
+    /// creation and immutable thereafter.
+    fs_manages_timestamps: bool,
+
     /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
     /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
     /// checks.
@@ -1267,13 +1272,13 @@ impl FsNode {
         flags: FsNodeFlags,
     ) -> FsNodeHandle {
         let ops = ops.into();
-        FsNodeHandle::new(Self::new_internal(ino, ops, Arc::downgrade(fs), info, flags).into())
+        FsNodeHandle::new(Self::new_internal(ino, ops, fs, info, flags).into())
     }
 
     fn new_internal(
         ino: ino_t,
         ops: Box<dyn FsNodeOps>,
-        fs: Weak<FileSystem>,
+        fs: &FileSystemHandle,
         info: FsNodeInfo,
         mut flags: FsNodeFlags,
     ) -> Self {
@@ -1304,8 +1309,7 @@ impl FsNode {
 
         let is_blk = info.mode.is_blk();
         let cached_mode = AtomicU32::new(info.mode.bits());
-        let fs_lockdep_type =
-            fs.upgrade().map(|fs| fs.fs_lockdep_type()).unwrap_or(FsLockDepType::Normal);
+        let fs_lockdep_type = fs.fs_lockdep_type();
         let info_lock = match fs_lockdep_type {
             FsLockDepType::Normal => DynamicLockDepRwLock::new::<FsNodeInfoLevel>(info),
             FsLockDepType::Fuse => DynamicLockDepRwLock::new::<FuseFsNodeInfoLevel>(info),
@@ -1324,9 +1328,10 @@ impl FsNode {
         Self {
             ino,
             flags: flags.into(),
+            fs_manages_timestamps: fs.manages_timestamps(),
             cached_mode,
             ops,
-            fs,
+            fs: Arc::downgrade(fs),
             info: info_lock,
             append_lock,
             rare_data: Default::default(),
@@ -2657,25 +2662,23 @@ impl FsNode {
 
     /// Update the ctime and mtime of a file to now.
     pub fn update_ctime_mtime(&self) {
-        if self.fs().manages_timestamps() {
+        if self.fs_manages_timestamps {
             return;
         }
-        self.update_info(|info| {
-            let now = utc::utc_now();
-            info.time_status_change = now;
-            info.time_modify = now;
-        });
+        let mut info = self.info.write();
+        let now = utc::utc_now();
+        info.time_status_change = now;
+        info.time_modify = now;
     }
 
     /// Update the ctime of a file to now.
     pub fn update_ctime(&self) {
-        if self.fs().manages_timestamps() {
+        if self.fs_manages_timestamps {
             return;
         }
-        self.update_info(|info| {
-            let now = utc::utc_now();
-            info.time_status_change = now;
-        });
+        let mut info = self.info.write();
+        let now = utc::utc_now();
+        info.time_status_change = now;
     }
 
     /// Update the atime and mtime if the `current_task` has write access, is the file owner, or
@@ -2882,6 +2885,7 @@ mod tests {
     use crate::device::mem::mem_device_init;
     use crate::testing::*;
     use crate::vfs::buffers::VecOutputBuffer;
+    use crate::vfs::{CacheMode, FileSystemOps, FileSystemOptions};
     use starnix_uapi::auth::Credentials;
     use starnix_uapi::file_mode::mode;
 
@@ -3361,6 +3365,104 @@ mod tests {
                     .take_next_where(|sig| sig.signal == SIGXFSZ)
                     .is_none()
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_update_ctime_mtime_manages_timestamps() {
+        struct ManagedTimestampsFs;
+
+        impl FileSystemOps for ManagedTimestampsFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<starnix_uapi::statfs, Errno> {
+                Ok(Default::default())
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "managed_ts".into()
+            }
+
+            fn manages_timestamps(&self) -> bool {
+                true
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            // Unmanaged filesystem (tmpfs): timestamps update locally.
+            let unmanaged = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "unmanaged_ts".into(),
+                    mode!(IFREG, 0o666),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            let node = &unmanaged.entry.node;
+            assert!(!node.fs_manages_timestamps);
+
+            let sentinel_ctime = UtcInstant::from_nanos(1);
+            let sentinel_mtime = UtcInstant::from_nanos(2);
+            node.update_info(|info| {
+                info.time_status_change = sentinel_ctime;
+                info.time_modify = sentinel_mtime;
+            });
+
+            node.update_ctime();
+            {
+                let info = node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_modify, sentinel_mtime);
+            }
+
+            node.update_info(|info| {
+                info.time_status_change = sentinel_ctime;
+                info.time_modify = sentinel_mtime;
+                info.mode |= FileMode::ISUID;
+            });
+            let suid_mode = node.info().mode;
+            assert!(!node.has_no_privileges());
+            node.update_ctime_mtime();
+            {
+                let info = node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_status_change, info.time_modify);
+                assert_eq!(info.mode, suid_mode);
+            }
+            assert!(!node.has_no_privileges());
+
+            // Filesystem-managed timestamps: local updates are skipped.
+            let managed_fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                ManagedTimestampsFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create managed fs");
+            let managed_node = FsNode::new_uncached(
+                1,
+                SpecialNode,
+                &managed_fs,
+                FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                FsNodeFlags::empty(),
+            );
+            assert!(managed_node.fs_manages_timestamps);
+            managed_node.update_info(|info| {
+                info.time_status_change = sentinel_ctime;
+                info.time_modify = sentinel_mtime;
+            });
+            managed_node.update_ctime();
+            managed_node.update_ctime_mtime();
+            {
+                let info = managed_node.info();
+                assert_eq!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_modify, sentinel_mtime);
+            }
         })
         .await;
     }
