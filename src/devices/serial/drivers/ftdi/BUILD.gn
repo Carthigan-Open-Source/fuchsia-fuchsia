@@ -82,8 +82,14 @@ fuchsia_driver_package("package") {
   driver_components = [ ":ftdi" ]
 }
 
+fuchsia_driver_dml("ftdi-fake-usb-dml") {
+  dml = "meta/ftdi-fake-usb.dml"
+  driver_name = "ftdi-fake-usb"
+  golden_bind = "meta/ftdi_function.bind"
+}
+
 driver_bind_rules("ftdi_function_bind") {
-  rules = "meta/ftdi_function.bind"
+  dml_label = ":ftdi-fake-usb-dml"
   tests = "meta/ftdi_function_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -119,7 +125,7 @@ fuchsia_cc_driver("ftdi-fake-usb-driver") {
 fuchsia_driver_component("ftdi-fake-usb") {
   component_name = "ftdi-fake-usb"
   deps = [ ":ftdi-fake-usb-driver" ]
-  manifest = "meta/ftdi-fake-usb.cml"
+  dml_label = ":ftdi-fake-usb-dml"
 }
 
 group("tests") {

@@ -1,0 +1,40 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// For tests
+// See: https://fuchsia.dev/fuchsia-src/development/drivers/testing/driver_test_realm?hl=en#binding_drivers
+{
+    name: "generic-suspend-with-fake-syscall",
+    include: [
+        "//src/devices/suspend/drivers/generic-suspend/meta/generic-suspend-config.shard.cml",
+        "driver/platform-device.shard.cml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        use_next_vdso: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+    },
+    capabilities: [
+        {
+            service: [
+                "fuchsia.hardware.power.suspend.SuspendService",
+                "fuchsia.test.syscalls.ControlService",
+            ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.hardware.platform.bus.Service" },
+        { protocol: "fuchsia.kernel.CpuResource" },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.hardware.power.suspend.SuspendService",
+                "fuchsia.test.syscalls.ControlService",
+            ],
+            from: "self",
+        },
+    ],
+}
