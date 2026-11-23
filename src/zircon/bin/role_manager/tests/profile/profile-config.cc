@@ -6,7 +6,9 @@
 #include <lib/zx/profile.h>
 #include <lib/zx/result.h>
 
+#include <limits>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -18,7 +20,10 @@
 
 namespace {
 
+using fuchsia_scheduler::Parameter;
+using fuchsia_scheduler::ParameterValue;
 using zircon_profile::LoadConfigs;
+using zircon_profile::ParseDurationString;
 using zircon_profile::ProfileScope;
 using zircon_profile::Role;
 
@@ -338,9 +343,126 @@ TEST(ProfileConfig, CreateRole) {
   EXPECT_EQ(fit::success{}, Role::Create("abcd123._abc123:xyz_123"));
   EXPECT_EQ(fit::success{}, Role::Create("abcd123._abc123:xyz123,abc987=01234"));
 
-  EXPECT_EQ(fit::failed{}, Role::Create(""));
-  EXPECT_EQ(fit::failed{}, Role::Create("+abcd"));
-  EXPECT_EQ(fit::failed{}, Role::Create("-abcd"));
+  const std::span<const Parameter> kNoSelectors{};
+  for (const std::string_view invalid_name :
+       {"", "+abcd", "-abcd", "a.", ".a", "a..b", "a.-b", "a:", "a:\n", "a:bc=1\nde=2"}) {
+    EXPECT_EQ(fit::failed{}, Role::Create(invalid_name), "%.*s",
+              static_cast<int>(invalid_name.size()), invalid_name.data());
+    EXPECT_EQ(fit::failed{}, Role::Create(invalid_name, kNoSelectors), "%.*s",
+              static_cast<int>(invalid_name.size()), invalid_name.data());
+  }
+
+  // Plain role names passed to the two-argument overload cannot embed `:`, whereas the selector
+  // overload splits on the first `:` and treats the remainder as selector input.
+  EXPECT_EQ(fit::failed{}, Role::Create("a:b:c", kNoSelectors));
+  {
+    fit::result role = Role::Create("a:b:c");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_EQ(*role, *Role::Create("a"));
+  }
+  {
+    fit::result role = Role::Create("a:bb:cc");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_EQ(*role, *Role::Create("a:bb"));
+  }
+}
+
+TEST(ProfileConfig, CreateRoleSelectorEdgeCases) {
+  // Single-character selector keys do not match `\w[\w-]+` and are silently ignored.
+  {
+    fit::result role = Role::Create("x:a");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_FALSE(role->HasSelector("a"));
+    EXPECT_EQ(*role, *Role::Create("x"));
+  }
+  {
+    fit::result role = Role::Create("x:k=");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_FALSE(role->HasSelector("k"));
+    EXPECT_EQ(*role, *Role::Create("x"));
+  }
+  {
+    fit::result role = Role::Create("x:k=,k2=v");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_FALSE(role->HasSelector("k"));
+    EXPECT_FALSE(role->HasSelector("k2"));
+    EXPECT_EQ(*role, *Role::Create("x"));
+  }
+
+  // Keys of length >= 2 with an empty `=` value produce an empty string value and leave the `=`
+  // unconsumed, stopping further selector parsing (matching RE2::Consume behavior).
+  {
+    fit::result role = Role::Create("x:key=");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_TRUE(role->HasSelector("key"));
+    EXPECT_EQ(*role, *Role::Create("x:key"));
+  }
+  {
+    fit::result role = Role::Create("x:key=,k2=v");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_TRUE(role->HasSelector("key"));
+    EXPECT_FALSE(role->HasSelector("k2"));
+    EXPECT_EQ(*role, *Role::Create("x:key"));
+  }
+  {
+    fit::result role = Role::Create("foo:ab=1,=junk");
+    ASSERT_TRUE(role.is_ok());
+    EXPECT_TRUE(role->HasSelector("ab"));
+    EXPECT_EQ(*role, *Role::Create("foo:ab=1"));
+  }
+
+  // Verify typed selector parsing matches explicit Parameter construction.
+  {
+    const Parameter params[] = {
+        Parameter{"key1", ParameterValue::WithStringValue("val")},
+        Parameter{"key2", ParameterValue::WithIntValue(42)},
+        Parameter{"key3", ParameterValue::WithFloatValue(2.5)},
+    };
+    fit::result parsed = Role::Create("x:key1=val,key2=42,key3=2.5");
+    fit::result expected = Role::Create("x", std::span<const Parameter>{params});
+    ASSERT_TRUE(parsed.is_ok());
+    ASSERT_TRUE(expected.is_ok());
+    EXPECT_EQ(*parsed, *expected);
+  }
+}
+
+TEST(ProfileConfig, ParseDurationString) {
+  {
+    fit::result d = ParseDurationString("0");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::nsec(0));
+  }
+  {
+    fit::result d = ParseDurationString("42");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::nsec(42));
+  }
+  {
+    fit::result d = ParseDurationString("10ns");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::nsec(10));
+  }
+  {
+    fit::result d = ParseDurationString("10us");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::usec(10));
+  }
+  {
+    fit::result d = ParseDurationString("10ms");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::msec(10));
+  }
+  {
+    fit::result d = ParseDurationString("9223372036854775807");
+    ASSERT_TRUE(d.is_ok());
+    EXPECT_EQ(*d, zx::nsec(std::numeric_limits<int64_t>::max()));
+  }
+
+  for (const std::string_view invalid :
+       {"", "9223372036854775808", "10s", "ms", "10msx", "-10ms", " 10ms"}) {
+    EXPECT_TRUE(ParseDurationString(invalid).is_error(), "%.*s", static_cast<int>(invalid.size()),
+                invalid.data());
+  }
 }
 
 TEST(ProfileConfig, MaybeMediaRole) {

@@ -5,9 +5,8 @@
 import("//build/components.gni")
 
 # Kept in BUILD.gn because switching //bundles/assembly/BUILD.bazel directly to
-# a native Bazel fx_package pulls //third_party/rapidjson:rapidjson, @re2, and
-# @abseil-cpp//absl/... into release verify_licenses_collection before they
-# carry applicable_licenses metadata.
+# a native Bazel fx_package pulls //third_party/rapidjson:rapidjson into release
+# verify_licenses_collection before it carries applicable_licenses metadata.
 fuchsia_package("package") {
   package_name = "role_manager"
   deps = [ ":role_manager" ]
@@ -54,7 +53,6 @@ source_set("config") {
     "//sdk/lib/syslog/cpp",
     "//src/lib/files",
     "//third_party/rapidjson",
-    "//third_party/re2",
     "//zircon/system/ulib/zx",
   ]
 }

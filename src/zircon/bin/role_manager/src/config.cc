@@ -26,9 +26,6 @@
 #include <src/lib/files/directory.h>
 #include <src/lib/files/file.h>
 
-#include "absl/strings/string_view.h"
-#include "re2/re2.h"
-
 using fuchsia_scheduler::Parameter;
 using fuchsia_scheduler::ParameterValue;
 using zircon_profile::Profile;
@@ -162,28 +159,67 @@ class Error {
   std::ostringstream stream_;
 };
 
-fit::result<std::string, zx::duration> ParseDurationString(const std::string& duration) {
-  // Match one or more digits, optionally followed by time units ms, us, or ns.
-  static const re2::RE2 kReDuration{"^(\\d+)(ms|us|ns)?$"};
+constexpr bool IsWordChar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
 
-  int64_t scalar;
-  std::string units;
-  const bool matched = re2::RE2::PartialMatch(duration, kReDuration, &scalar, &units);
-  if (!matched) {
-    return Error() << "String \"" << duration << "\" is not a valid duration!";
+constexpr bool IsWordOrDashChar(char c) { return IsWordChar(c) || c == '-'; }
+
+constexpr bool IsValidRoleSegment(std::string_view s) {
+  if (s.empty() || !IsWordChar(s[0])) {
+    return false;
+  }
+  for (size_t i = 1; i < s.size(); ++i) {
+    if (!IsWordOrDashChar(s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Matches `^\w[\w\-]*(?:\.\w[\w\-]*)*$`.
+constexpr bool IsValidRoleName(std::string_view name) {
+  if (name.empty()) {
+    return false;
+  }
+  while (true) {
+    const size_t dot = name.find('.');
+    if (!IsValidRoleSegment(name.substr(0, dot))) {
+      return false;
+    }
+    if (dot == std::string_view::npos) {
+      return true;
+    }
+    name.remove_prefix(dot + 1);
+  }
+}
+
+// Consumes one `(\w[\w\-]+)(?:=([^,]+))?,?` selector prefix from `input`.
+bool ConsumeSelector(std::string_view* input, std::string* key, std::string* raw_value) {
+  if (input->size() < 2 || !IsWordChar((*input)[0]) || !IsWordOrDashChar((*input)[1])) {
+    return false;
+  }
+  size_t key_len = 2;
+  while (key_len < input->size() && IsWordOrDashChar((*input)[key_len])) {
+    ++key_len;
+  }
+  *key = std::string(input->substr(0, key_len));
+  input->remove_prefix(key_len);
+
+  if (input->size() >= 2 && (*input)[0] == '=' && (*input)[1] != ',') {
+    input->remove_prefix(1);
+    const size_t comma = input->find(',');
+    const size_t val_len = (comma == std::string_view::npos) ? input->size() : comma;
+    *raw_value = std::string(input->substr(0, val_len));
+    input->remove_prefix(val_len);
+  } else {
+    raw_value->clear();
   }
 
-  if (units.empty() || units == "ns") {
-    return fit::ok(zx::nsec(scalar));
+  if (!input->empty() && (*input)[0] == ',') {
+    input->remove_prefix(1);
   }
-  if (units == "ms") {
-    return fit::ok(zx::msec(scalar));
-  }
-  if (units == "us") {
-    return fit::ok(zx::usec(scalar));
-  }
-  return Error() << "String duration \"" << duration << "\" has unrecognized units \"" << units
-                 << "\"!";
+  return true;
 }
 
 fit::result<std::string, zx::duration> ParseDuration(const rapidjson::Value& object) {
@@ -191,7 +227,7 @@ fit::result<std::string, zx::duration> ParseDuration(const rapidjson::Value& obj
     return fit::ok(zx::nsec(object.GetInt()));
   }
   if (object.IsString()) {
-    return ParseDurationString(object.GetString());
+    return zircon_profile::ParseDurationString({object.GetString(), object.GetStringLength()});
   }
   return fit::error("Duration must be an integer or duration string!");
 }
@@ -591,6 +627,37 @@ void ParseProfiles(const std::string& filename, const rapidjson::Document& docum
 
 namespace zircon_profile {
 
+fit::result<std::string, zx::duration> ParseDurationString(std::string_view duration) {
+  // Match one or more digits, optionally followed by time units ms, us, or ns:
+  // `^(\d+)(ms|us|ns)?$`.
+  size_t unit_pos = 0;
+  while (unit_pos < duration.size() && duration[unit_pos] >= '0' && duration[unit_pos] <= '9') {
+    ++unit_pos;
+  }
+  if (unit_pos == 0) {
+    return Error() << "String \"" << duration << "\" is not a valid duration!";
+  }
+
+  int64_t scalar = 0;
+  const char* const digits_end = duration.data() + unit_pos;
+  const auto [ptr, ec] = std::from_chars(duration.data(), digits_end, scalar);
+  if (ec != std::errc{} || ptr != digits_end) {
+    return Error() << "String \"" << duration << "\" is not a valid duration!";
+  }
+
+  const std::string_view units = duration.substr(unit_pos);
+  if (units.empty() || units == "ns") {
+    return fit::ok(zx::nsec(scalar));
+  }
+  if (units == "ms") {
+    return fit::ok(zx::msec(scalar));
+  }
+  if (units == "us") {
+    return fit::ok(zx::usec(scalar));
+  }
+  return Error() << "String \"" << duration << "\" is not a valid duration!";
+}
+
 fit::result<std::string, ConfiguredProfiles> LoadConfigs(const std::string& config_path) {
   fbl::unique_fd dir_fd(openat(AT_FDCWD, config_path.c_str(), O_RDONLY | O_DIRECTORY));
   if (!dir_fd.is_valid()) {
@@ -683,11 +750,12 @@ fit::result<std::string, ConfiguredProfiles> LoadConfigs(const std::string& conf
 fit::result<zx_status_t, Role> Role::Create(std::string_view name,
                                             std::span<const Parameter> selectors) {
   // Validate the name. It should have no selectors embedded in it.
-  Role role;
-  if (!re2::RE2::FullMatch(name, kReRoleName, &role.name_)) {
+  if (!IsValidRoleName(name)) {
     FX_LOG_KV(WARNING, "Bad role name.", FX_KV("role_name", name), FX_KV("tag", "RoleManager"));
     return fit::error(ZX_ERR_INVALID_ARGS);
   }
+  Role role;
+  role.name_ = std::string(name);
   for (const auto& selector : selectors) {
     role.selectors_.try_emplace(selector.key(), selector.value());
   }
@@ -722,23 +790,33 @@ bool ToDouble(std::string_view str, double* out) {
 
 fit::result<zx_status_t, Role> Role::Create(std::string_view name_with_selectors,
                                             bool ignore_selectors) {
-  Role role;
-  std::string selectors;
-  if (!re2::RE2::FullMatch(name_with_selectors, kReRoleParts, &role.name_, &selectors)) {
+  const size_t colon = name_with_selectors.find(':');
+  const std::string_view role_name = name_with_selectors.substr(0, colon);
+  const std::string_view selectors = (colon == std::string_view::npos)
+                                         ? std::string_view{}
+                                         : name_with_selectors.substr(colon + 1);
+  if (!IsValidRoleName(role_name) ||
+      (colon != std::string_view::npos &&
+       (selectors.empty() || selectors.find('\n') != std::string_view::npos))) {
     FX_LOG_KV(WARNING, "Bad selector.", FX_KV("role_selector", name_with_selectors),
               FX_KV("tag", "RoleManager"));
     return fit::error(ZX_ERR_INVALID_ARGS);
   }
+
+  Role role;
+  role.name_ = std::string(role_name);
 
   // If the caller wants to us to ignore the selectors, exit early.
   if (ignore_selectors) {
     return fit::ok(std::move(role));
   }
 
-  // Parse the selectors.
-  absl::string_view input{selectors};
+  // Parse the selectors. Note that unlike RE2's default UTF-8 mode, byte-level `std::string_view`
+  // scanning does not validate UTF-8 sequences in selector values; inputs come from FIDL `string`s
+  // (already UTF-8 validated) or trusted `.profiles` config files.
+  std::string_view input{selectors};
   std::string key, raw_value;
-  while (re2::RE2::Consume(&input, kReSelector, &key, &raw_value)) {
+  while (ConsumeSelector(&input, &key, &raw_value)) {
     ParameterValue value = ParameterValue::WithStringValue(raw_value);
     long l;
     double d;
@@ -752,6 +830,14 @@ fit::result<zx_status_t, Role> Role::Create(std::string_view name_with_selectors
       FX_LOG_KV(WARNING, "Duplicate key in selector.", FX_KV("key", key), FX_KV("value", raw_value),
                 FX_KV("role_selector", name_with_selectors), FX_KV("tag", "RoleManager"));
     }
+  }
+  if (!input.empty()) {
+    // Matches historical RE2::Consume behavior of ignoring trailing unparsed selector text
+    // (e.g. single-character keys or empty `=` values).
+    // TODO(https://fxbug.dev/321037780): Reject trailing unparsed selector text once legacy
+    // callers are migrated.
+    FX_LOG_KV(DEBUG, "Ignoring unparsed trailing selector text.", FX_KV("remaining", input),
+              FX_KV("role_selector", name_with_selectors), FX_KV("tag", "RoleManager"));
   }
   return fit::ok(std::move(role));
 }

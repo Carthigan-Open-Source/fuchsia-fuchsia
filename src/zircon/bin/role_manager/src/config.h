@@ -24,8 +24,6 @@
 #include <fbl/enum_bits.h>
 #include <fbl/macros.h>
 
-#include "re2/re2.h"
-
 namespace zircon_profile {
 
 enum class ProfileScope {
@@ -92,9 +90,6 @@ class Role {
  private:
   std::string name_;
   std::map<std::string, fuchsia_scheduler::ParameterValue, std::less<>> selectors_;
-  inline static const re2::RE2 kReRoleName{"(\\w[\\w\\-]*(?:\\.\\w[\\w\\-]*)*)"};
-  inline static const re2::RE2 kReRoleParts{"(\\w[\\w\\-]*(?:\\.\\w[\\w\\-]*)*)(?::(.+))?"};
-  inline static const re2::RE2 kReSelector{"(\\w[\\w\\-]+)(?:=([^,]+))?,?"};
   friend struct RoleHash;
 };
 
@@ -136,6 +131,7 @@ struct ConfiguredProfiles {
   ProfileMap memory;
 };
 
+fit::result<std::string, zx::duration> ParseDurationString(std::string_view duration);
 fit::result<std::string, ConfiguredProfiles> LoadConfigs(const std::string& config_path);
 
 }  // namespace zircon_profile

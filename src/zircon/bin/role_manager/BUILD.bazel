@@ -37,7 +37,6 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/files",
         "//third_party/rapidjson",
-        "//third_party/re2",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
