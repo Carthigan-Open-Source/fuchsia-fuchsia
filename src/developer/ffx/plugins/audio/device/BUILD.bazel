@@ -57,6 +57,7 @@ ffx_plugin(
         "//src/developer/ffx/command/error:lib",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/futures:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/developer/ffx/plugins/audio/common:ffx_audio_common",

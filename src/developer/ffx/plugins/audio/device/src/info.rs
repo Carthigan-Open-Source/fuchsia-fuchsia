@@ -28,6 +28,7 @@ use fuchsia_audio_fdomain::sigproc::{
 };
 use itertools::Itertools;
 use prettytable::{Table, format, row};
+use safe_string::TermSafe;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -548,7 +549,10 @@ impl Display for ElementWithStateText<'_> {
         table.set_format(*TABLE_FORMAT_NESTED);
         table.add_row(row!("ID:", self.0.element.id));
         table.add_row(row!("Type:", DebugText(self.0.element.type_)));
-        table.add_row(row!("Description:", or_nothing(&self.0.element.description)));
+        table.add_row(row!(
+            "Description:",
+            or_nothing(&self.0.element.description.as_ref().map(TermSafe::from_str_escaped))
+        ));
         if let Some(type_specific) = &self.0.element.type_specific {
             table.add_row(row!("Type specific:", TypeSpecificElementText(type_specific)));
         }
@@ -1124,12 +1128,24 @@ impl Display for InfoResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut table = Table::new();
         table.set_format(*TABLE_FORMAT_NORMAL);
-        table.add_row(row!("Name:", or_unknown(&self.device_name)));
+        table.add_row(row!(
+            "Name:",
+            or_unknown(&self.device_name.as_ref().map(TermSafe::from_str_escaped))
+        ));
         table.add_row(row!("Token ID:", or_unknown(&self.token_id)));
-        table.add_row(row!("Path:", or_unknown(&self.device_path)));
+        table.add_row(row!(
+            "Path:",
+            or_unknown(&self.device_path.as_ref().map(TermSafe::from_str_escaped))
+        ));
         table.add_row(row!("Unique ID:", or_unknown(&self.unique_id)));
-        table.add_row(row!("Manufacturer:", or_unknown(&self.manufacturer)));
-        table.add_row(row!("Product:", or_unknown(&self.product_name)));
+        table.add_row(row!(
+            "Manufacturer:",
+            or_unknown(&self.manufacturer.as_ref().map(TermSafe::from_str_escaped))
+        ));
+        table.add_row(row!(
+            "Product:",
+            or_unknown(&self.product_name.as_ref().map(TermSafe::from_str_escaped))
+        ));
         table.add_row(row!(
             "Current gain:",
             or_unknown(&self.gain_state.as_ref().map(GainStateText)),
@@ -3027,5 +3043,54 @@ mod test {
         });
 
         assert_eq!(expected, output);
+    }
+
+    #[test]
+    fn test_info_result_table_escapes_control_characters() {
+        let evil_name = "dev\x1b[31m_red\x1b[0m";
+        let evil_path = "/dev/class/audio-input/dev\x1b]0;spoof\x07\nFake Row: hacked";
+        let evil_manufacturer = "Mfg\r\t\0\x7f🎵";
+        let evil_product = "Prod\u{009b}2J\x08bell";
+        let evil_description = "Elem\x1b[2J\n│ Spoofed │";
+
+        let info_result = InfoResult {
+            device_name: Some(evil_name.to_string()),
+            device_path: Some(Utf8PathBuf::from(evil_path)),
+            manufacturer: Some(evil_manufacturer.to_string()),
+            product_name: Some(evil_product.to_string()),
+            element_with_states: Some(vec![ElementWithState {
+                element: Element {
+                    id: 1,
+                    type_: fhaudio_sigproc::ElementType::Mute,
+                    type_specific: None,
+                    description: Some(evil_description.to_string()),
+                    can_stop: Some(false),
+                    can_bypass: Some(true),
+                },
+                state: None,
+            }]),
+            ..Default::default()
+        };
+
+        let output = info_result.to_string();
+
+        assert!(
+            !output.chars().any(|c| c.is_control() && c != '\n'),
+            "table output contained unescaped control character: {output:?}"
+        );
+        assert!(output.contains("dev\\u{1b}[31m_red\\u{1b}[0m"));
+        assert!(
+            output.contains("/dev/class/audio-input/dev\\u{1b}]0;spoof\\u{7}\\nFake Row: hacked")
+        );
+        assert!(output.contains("Mfg\\r\\t\\u{0}\\u{7f}🎵"));
+        assert!(output.contains("Prod\\u{9b}2J\\u{8}bell"));
+        assert!(output.contains("Elem\\u{1b}[2J\\n│ Spoofed │"));
+
+        let json_output = serde_json::to_value(&info_result).unwrap();
+        assert_eq!(json_output["device_name"], evil_name);
+        assert_eq!(json_output["device_path"], evil_path);
+        assert_eq!(json_output["manufacturer"], evil_manufacturer);
+        assert_eq!(json_output["product_name"], evil_product);
+        assert_eq!(json_output["elements"][0]["description"], evil_description);
     }
 }
