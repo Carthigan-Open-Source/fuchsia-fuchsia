@@ -261,6 +261,161 @@ class MoblyDriverLibTest(unittest.TestCase):
 
     @mock.patch("builtins.print")
     @mock.patch("subprocess.Popen")
+    def test_keyboard_interrupt_triggers_graceful_cleanup(
+        self, mock_popen: Any, *unused_args: Any
+    ) -> None:
+        """Testcase to ensure KeyboardInterrupt (SIGINT) triggers graceful SIGTERM cleanup."""
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+        self.mock_process.wait.side_effect = [
+            KeyboardInterrupt,  # Main test interrupted by SIGINT
+            0,  # Grace period succeeds
+        ]
+
+        with self.assertRaises(mobly_driver.MoblyTestTimeoutException):
+            mobly_driver.run(
+                self.mock_driver,
+                "/py/path",
+                "/test/path",
+            )
+
+        self.mock_process.terminate.assert_called_once()
+        self.mock_process.kill.assert_not_called()
+        self.mock_driver.teardown.assert_called_once_with(
+            timed_out=True,
+            test_timeout=None,
+        )
+
+    @mock.patch("builtins.print")
+    @mock.patch("subprocess.Popen")
+    def test_keyboard_interrupt_escalates_to_sigkill(
+        self, mock_popen: Any, *unused_args: Any
+    ) -> None:
+        """Testcase to ensure repeated KeyboardInterrupt escalates to SIGKILL."""
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+        self.mock_process.wait.side_effect = [
+            KeyboardInterrupt,  # Main test interrupted by SIGINT
+            KeyboardInterrupt,  # Cleanup period interrupted
+            KeyboardInterrupt,  # Final warning 1 interrupted
+            KeyboardInterrupt,  # Final warning 2 interrupted
+            KeyboardInterrupt,  # Final warning 3 interrupted
+            KeyboardInterrupt,  # Final warning 4 interrupted
+            KeyboardInterrupt,  # Final warning 5 interrupted
+            KeyboardInterrupt,  # Final warning 6 interrupted
+            KeyboardInterrupt,  # Final warning 7 interrupted
+            KeyboardInterrupt,  # Final warning 8 interrupted
+            0,  # Kill wait succeeds
+        ]
+
+        with self.assertRaises(mobly_driver.MoblyTestTimeoutException):
+            mobly_driver.run(
+                self.mock_driver,
+                "/py/path",
+                "/test/path",
+                timeout=timedelta(seconds=30),
+                cleanup_period=timedelta(seconds=10),
+            )
+
+        self.assertEqual(self.mock_process.terminate.call_count, 9)
+        self.mock_process.kill.assert_called_once()
+        self.mock_driver.teardown.assert_called_once_with(
+            timed_out=True,
+            test_timeout=timedelta(0),
+        )
+
+    @mock.patch("builtins.print")
+    @mock.patch("subprocess.Popen")
+    def test_keyboard_interrupt_during_terminate_and_kill_still_cleans_up(
+        self, mock_popen: Any, *unused_args: Any
+    ) -> None:
+        """Testcase to ensure KeyboardInterrupt during terminate/kill/wait does not escape."""
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+        self.mock_process.wait.side_effect = [
+            KeyboardInterrupt,  # Main test interrupted by SIGINT
+            KeyboardInterrupt,  # Kill wait interrupted once
+            0,  # Retry kill wait succeeds
+        ]
+        self.mock_process.terminate.side_effect = [KeyboardInterrupt] * 9
+        self.mock_process.kill.side_effect = [KeyboardInterrupt, None, None]
+
+        with self.assertRaises(mobly_driver.MoblyTestTimeoutException):
+            mobly_driver.run(
+                self.mock_driver,
+                "/py/path",
+                "/test/path",
+                timeout=timedelta(seconds=30),
+                cleanup_period=timedelta(seconds=10),
+            )
+
+        self.assertEqual(self.mock_process.terminate.call_count, 9)
+        self.assertEqual(self.mock_process.kill.call_count, 3)
+        self.mock_driver.teardown.assert_called_once_with(
+            timed_out=True,
+            test_timeout=timedelta(0),
+        )
+
+    @parameterized.expand(
+        [
+            ["normal_exit", 0, None],
+            ["failure_exit", 1, mobly_driver.MoblyTestFailureException],
+            [
+                "keyboard_interrupt",
+                [KeyboardInterrupt, 0],
+                mobly_driver.MoblyTestTimeoutException,
+            ],
+        ]
+    )
+    @mock.patch("builtins.print")
+    @mock.patch("mobly_driver._kill_process_tree")
+    @mock.patch("subprocess.Popen")
+    def test_signal_handlers_ignored_during_cleanup_and_restored(
+        self,
+        unused_name: str,
+        wait_behavior: Any,
+        expected_exception: type[BaseException] | None,
+        mock_popen: Any,
+        mock_kill_tree: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Testcase to ensure SIGTERM/SIGINT are ignored during _kill_process_tree and restored."""
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGTERM, orig_sigterm)
+        self.addCleanup(signal.signal, signal.SIGINT, orig_sigint)
+
+        def custom_sigterm_handler(signum: int, frame: Any) -> None:
+            pass
+
+        signal.signal(signal.SIGTERM, custom_sigterm_handler)
+
+        observed_signals: list[tuple[Any, Any]] = []
+
+        def record_signals_during_cleanup(*args: Any, **kwargs: Any) -> None:
+            observed_signals.append(
+                (
+                    signal.getsignal(signal.SIGTERM),
+                    signal.getsignal(signal.SIGINT),
+                )
+            )
+
+        mock_kill_tree.side_effect = record_signals_during_cleanup
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+        if isinstance(wait_behavior, list):
+            self.mock_process.wait.side_effect = wait_behavior
+        else:
+            self.mock_process.wait.return_value = wait_behavior
+
+        if expected_exception is not None:
+            with self.assertRaises(expected_exception):
+                mobly_driver.run(self.mock_driver, "/py/path", "/test/path")
+        else:
+            mobly_driver.run(self.mock_driver, "/py/path", "/test/path")
+
+        self.assertEqual(observed_signals, [(signal.SIG_IGN, signal.SIG_IGN)])
+        self.assertIs(signal.getsignal(signal.SIGTERM), custom_sigterm_handler)
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_sigint)
+
+    @mock.patch("builtins.print")
+    @mock.patch("subprocess.Popen")
     def test_run_teardown_runs_despite_subprocess_error(
         self, mock_popen: Any, *unused_args: Any
     ) -> None:

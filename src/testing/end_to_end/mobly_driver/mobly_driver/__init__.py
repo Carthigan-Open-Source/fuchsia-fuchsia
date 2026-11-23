@@ -362,87 +362,115 @@ def _execute_test(
                     f"[Mobly Driver] - Received signal: {signum}, interrupting the mobly test"
                 )
 
-            signal.signal(signal.SIGTERM, sigterm_handler)
-
+            previous_sigterm_handler = signal.signal(
+                signal.SIGTERM, sigterm_handler
+            )
             try:
-                # The main test timeout is the total timeout minus the (optional)
-                # cleanup period and the final grace period.
-                main_test_timeout = _get_main_test_timeout(
-                    timeout, cleanup_period
-                )
-
-                if main_test_timeout is not None:
-                    _LOGGER.info(
-                        f"Waiting {main_test_timeout} for test to complete."
-                    )
-                else:
-                    _LOGGER.info("Waiting indefinitely for test to complete.")
                 try:
-                    return proc.wait(
-                        timeout=main_test_timeout.total_seconds()
-                        if main_test_timeout is not None
-                        else None
-                    )
-                except subprocess.TimeoutExpired:
-                    _LOGGER.warning(
-                        f"test timed out after {main_test_timeout}."
-                    )
-                except InterruptedError:
-                    _LOGGER.warning(
-                        "got out-of-band SIGINT/SIGTERM while waiting for test to complete."
+                    # The main test timeout is the total timeout minus the (optional)
+                    # cleanup period and the final grace period.
+                    main_test_timeout = _get_main_test_timeout(
+                        timeout, cleanup_period
                     )
 
-                if cleanup_period is not None:
-                    _LOGGER.info("Sending SIGTERM to begin cleanup period.")
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=cleanup_period.total_seconds())
-                    except subprocess.TimeoutExpired:
-                        _LOGGER.warning(
-                            f"cleanup period timed out after {cleanup_period}."
-                        )
-                    except InterruptedError:
-                        _LOGGER.warning(
-                            "got out-of-band SIGINT/SIGTERM during cleanup period."
+                    if main_test_timeout is not None:
+                        _LOGGER.info(
+                            f"Waiting {main_test_timeout} for test to complete."
                         )
                     else:
-                        raise MoblyTestTimeoutException(
-                            "Mobly test timed out and exited during cleanup period."
+                        _LOGGER.info(
+                            "Waiting indefinitely for test to complete."
                         )
-
-                _LOGGER.info("Begin final grace period.")
-                for i in range(FINAL_GRACE_PERIOD_WARNINGS):
-                    _LOGGER.info(
-                        f"Sending SIGTERM {i+1}/{FINAL_GRACE_PERIOD_WARNINGS}."
-                    )
-                    proc.terminate()
                     try:
-                        proc.wait(
-                            timeout=FINAL_GRACE_PERIOD_TIMEOUT.total_seconds()
+                        return proc.wait(
+                            timeout=main_test_timeout.total_seconds()
+                            if main_test_timeout is not None
+                            else None
                         )
                     except subprocess.TimeoutExpired:
                         _LOGGER.warning(
-                            f"timed out after {FINAL_GRACE_PERIOD_TIMEOUT}."
+                            f"test timed out after {main_test_timeout}."
                         )
-                    except InterruptedError:
+                    except (InterruptedError, KeyboardInterrupt):
                         _LOGGER.warning(
-                            "got out-of-band SIGINT/SIGTERM during final grace period."
-                        )
-                    else:
-                        raise MoblyTestTimeoutException(
-                            "Mobly test timed out and exited during final grace period."
+                            "got out-of-band SIGINT/SIGTERM while waiting for test to complete."
                         )
 
-                _LOGGER.info("Sending SIGKILL")
-                proc.kill()
-                proc.wait()
+                    if cleanup_period is not None:
+                        try:
+                            _LOGGER.info(
+                                "Sending SIGTERM to begin cleanup period."
+                            )
+                            proc.terminate()
+                            proc.wait(timeout=cleanup_period.total_seconds())
+                        except subprocess.TimeoutExpired:
+                            _LOGGER.warning(
+                                f"cleanup period timed out after {cleanup_period}."
+                            )
+                        except (InterruptedError, KeyboardInterrupt):
+                            _LOGGER.warning(
+                                "got out-of-band SIGINT/SIGTERM during cleanup period."
+                            )
+                        else:
+                            raise MoblyTestTimeoutException(
+                                "Mobly test timed out and exited during cleanup period."
+                            )
+
+                    _LOGGER.info("Begin final grace period.")
+                    for i in range(FINAL_GRACE_PERIOD_WARNINGS):
+                        try:
+                            _LOGGER.info(
+                                f"Sending SIGTERM {i+1}/{FINAL_GRACE_PERIOD_WARNINGS}."
+                            )
+                            proc.terminate()
+                            proc.wait(
+                                timeout=FINAL_GRACE_PERIOD_TIMEOUT.total_seconds()
+                            )
+                        except subprocess.TimeoutExpired:
+                            _LOGGER.warning(
+                                f"timed out after {FINAL_GRACE_PERIOD_TIMEOUT}."
+                            )
+                        except (InterruptedError, KeyboardInterrupt):
+                            _LOGGER.warning(
+                                "got out-of-band SIGINT/SIGTERM during final grace period."
+                            )
+                        else:
+                            raise MoblyTestTimeoutException(
+                                "Mobly test timed out and exited during final grace period."
+                            )
+                except (InterruptedError, KeyboardInterrupt):
+                    _LOGGER.warning(
+                        "got out-of-band SIGINT/SIGTERM during termination sequence."
+                    )
+
+                while True:
+                    try:
+                        _LOGGER.info("Sending SIGKILL")
+                        proc.kill()
+                        proc.wait()
+                        break
+                    except (InterruptedError, KeyboardInterrupt):
+                        _LOGGER.warning(
+                            "got out-of-band SIGINT/SIGTERM while killing test."
+                        )
                 raise MoblyTestTimeoutException("Mobly test had to be killed.")
             finally:
-                # Whether the test exited normally, failed, timed out or was
-                # killed (e.g. -9), make sure nothing it spawned outlives it.
-                # Because we are a child subreaper, its orphans are now our
-                # direct children, so walk the tree from ourselves.
-                _kill_process_tree(os.getpid(), include_root=False)
+                # Ignore SIGTERM and SIGINT while reaping/killing leftover
+                # descendants so a late signal cannot terminate mobly_driver
+                # mid-cleanup and leak reparented children.
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                previous_sigint_handler = signal.signal(
+                    signal.SIGINT, signal.SIG_IGN
+                )
+                try:
+                    # Whether the test exited normally, failed, timed out or was
+                    # killed (e.g. -9), make sure nothing it spawned outlives it.
+                    # Because we are a child subreaper, its orphans are now our
+                    # direct children, so walk the tree from ourselves.
+                    _kill_process_tree(os.getpid(), include_root=False)
+                finally:
+                    signal.signal(signal.SIGINT, previous_sigint_handler)
+                    signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 def run(
