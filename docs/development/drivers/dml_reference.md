@@ -40,7 +40,7 @@ DML supports two categories of manifests:
 | :--- | :--- | :--- |
 | **Target** | Standalone or composite leaf/intermediate device drivers | System board drivers (e.g. Vim3, QEMU, Astro) |
 | **Outputs** | `.cml`, `.bind`, optional C++/Rust metadata parsers | `.cml`, `.bind`, `.fidl` board configuration |
-| **Top-Level Sections** | `name`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `program`, `children`, `offer`, `metadata_mappings`, `use`, `include`, `capabilities`, `expose` |
+| **Top-Level Sections** | `name`, `include_inspect`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `program`, `children`, `offer`, `metadata_mappings`, `use`, `include`, `capabilities`, `expose` |
 | **Binding Style** | Non-composite (`program.bind`) or composite (`use[].bind`) | Platform bus device binding (`program.bind`) |
 | **Hardware Nodes** | Consumes parent nodes | Declares child nodes and capability routes (`offer`) |
 
@@ -63,6 +63,10 @@ DML supports two categories of manifests:
     "//sdk/lib/driver/compat/compat.shard.cml",
     "subsystem.shard.dml"
   ],
+
+  // Driver manifest only: include 'inspect/client.shard.cml' in the generated
+  // CML (default: true). 'syslog/client.shard.cml' is always included.
+  include_inspect: true,
 
   // Execution parameters and standalone bind rules.
   program: { ... },
@@ -103,7 +107,7 @@ The `program` section defines driver execution parameters and bind rules for sta
 | `compat` | string | Path to DFv1 compatibility driver shared library (e.g. `"driver/sample_compat.so"`). |
 | `colocate` | string or boolean | Whether to colocate the driver in its parent driver host (`"true"` or `true`). |
 | `default_dispatcher_opts` | array of string | Options for the driver's default dispatcher (e.g. `["allow_sync_calls"]`). |
-| `bind` / `requirements` | object | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)). Note: string bind paths are not allowed in DML. |
+| `bind` / `requirements` | object or `false` | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)), or `false` (driver manifests only) for a driver without bind rules. Note: string bind paths are not allowed in DML. |
 | `driver_name` | string | Driver name override (primarily used in board manifests). |
 
 #### Example: Standalone driver program block
@@ -121,6 +125,17 @@ program: {
       protocol: "fuchsia.usb.massstorage.BIND_USB_PROTOCOL.BULK_ONLY"
     }
   }
+}
+```
+
+#### Example: Bind-less driver (`program.bind: false`)
+
+For drivers that do not ship bind rules (for example, drivers bound only manually or test drivers), set `bind: false` (or `requirements: false`). `dmlc` omits `program.bind` from the generated CML and refuses to write a `.bind` output; pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target. `bind: false` cannot be combined with composite parent bind rules.
+
+```json5
+program: {
+  binary: "driver/manual_driver.so",
+  bind: false,
 }
 ```
 
@@ -601,22 +616,62 @@ Supported trigger properties in `one_of` include:
 * `usb.vid`, `usb.pid`, `usb.class`
 * Custom `rules` keys (e.g. `fuchsia.BIND_AUTOBIND`)
 
+An alternative inside `one_of` may itself contain a nested `one_of` to emit a nested conditional inside that branch:
+
+```json5
+bind: {
+  one_of: [
+    {
+      vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+      one_of: [
+        { pid: "0x01", did: "0x10" },
+        { pid: "0x02", did: "0x20" }
+      ]
+    },
+    {
+      compat: "fuchsia,fallback"
+    }
+  ]
+}
+```
+
+Generated bind rules:
+
+```bind
+if fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC {
+    if fuchsia.BIND_PLATFORM_DEV_PID == 0x01 {
+        fuchsia.BIND_PLATFORM_DEV_DID == 0x10;
+    } else if fuchsia.BIND_PLATFORM_DEV_PID == 0x02 {
+        fuchsia.BIND_PLATFORM_DEV_DID == 0x20;
+    } else {
+        false;
+    }
+} else if fuchsia.COMPATIBLE == "fuchsia,fallback" {
+    true;
+} else {
+    false;
+}
+```
+
 ### 6.3 Inequality constraints
 
-To require that a property does *not* equal a value, specify `{ "neq": <value> }` in `rules`:
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` in `rules`. A non-empty list emits one `!=` constraint per value:
 
 ```json5
 bind: {
   rules: {
-    "fuchsia.BIND_COMPOSITE": { neq: 1 }
+    "fuchsia.BIND_COMPOSITE": { neq: 1 },
+    "fuchsia.BIND_PLATFORM_DEV_PID": { neq: [ 1, 2 ] }
   }
 }
 ```
 
-Generated bind rule:
+Generated bind rules:
 
 ```bind
 fuchsia.BIND_COMPOSITE != 1;
+fuchsia.BIND_PLATFORM_DEV_PID != 1;
+fuchsia.BIND_PLATFORM_DEV_PID != 2;
 ```
 
 ---
