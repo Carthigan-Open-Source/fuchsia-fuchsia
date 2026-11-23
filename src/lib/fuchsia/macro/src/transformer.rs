@@ -473,6 +473,15 @@ impl Finish for Transformer {
             )
         };
 
+        // Tests restore the logging state of their thread when they finish. This is declared
+        // before logging is initialized so that it is dropped after everything else, including
+        // the logging of a returned error below.
+        let logging_scope = if self.executor.is_test() {
+            quote! { let _logging_scope = ::fuchsia::test_logging_scope(); }
+        } else {
+            quote! {}
+        };
+
         if self.executor.is_test() && self.add_test_attr {
             // Add test attribute to outer function.
             func_attrs.push(quote!(#[test]));
@@ -537,6 +546,7 @@ impl Finish for Transformer {
                 // ease this restriction.
                 #asyncness fn #inner_func_name(#inputs) #ret_type #block
                 #maybe_disable_lsan
+                #logging_scope
                 let #func_to_run_ident = #adapt_main;
                 let #func_to_run_ident = #init_logging;
                 #run_executor

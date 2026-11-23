@@ -136,9 +136,17 @@ pub fn init_logging_for_test_with_executor<'a, R>(
     func: impl Fn(usize) -> R + 'a,
     logging: LoggingOptions<'a>,
 ) -> impl Fn(usize) -> R + 'a {
-    move |n| {
-        diagnostics_log::initialize(logging.clone().into()).expect("initalize logging");
-        func(n)
+    #[cfg(target_os = "fuchsia")]
+    {
+        move |n| {
+            diagnostics_log::initialize(logging.clone().into()).expect("initalize logging");
+            func(n)
+        }
+    }
+    #[cfg(not(target_os = "fuchsia"))]
+    {
+        init_logging_for_test_on_host(logging);
+        func
     }
 }
 
@@ -171,9 +179,17 @@ pub fn init_logging_for_test_with_threads<'a, R>(
     func: impl Fn(usize) -> R + 'a,
     logging: LoggingOptions<'a>,
 ) -> impl Fn(usize) -> R + 'a {
-    move |n| {
-        init_logging_with_threads(logging.clone());
-        func(n)
+    #[cfg(target_os = "fuchsia")]
+    {
+        move |n| {
+            init_logging_with_threads(logging.clone());
+            func(n)
+        }
+    }
+    #[cfg(not(target_os = "fuchsia"))]
+    {
+        init_logging_for_test_on_host(logging);
+        func
     }
 }
 
@@ -215,6 +231,39 @@ fn init_logging_with_threads(logging: LoggingOptions<'_>) {
 #[cfg(not(target_os = "fuchsia"))]
 fn init_logging_with_threads(logging: LoggingOptions<'_>) {
     diagnostics_log::initialize(logging.into()).expect("initialize_logging");
+}
+
+/// Makes the calling thread, which is the one that runs a test, log with the test's tags.
+///
+/// The tests of a host test binary share a process, so the tags can't be set for the whole
+/// process as they are on Fuchsia. The executors that are created on this thread pass its tags on
+/// to their own threads, which is why this must be called before the test's executor is created
+/// rather than, as on Fuchsia, when the test starts to run in it.
+#[cfg(not(target_os = "fuchsia"))]
+fn init_logging_for_test_on_host(logging: LoggingOptions<'_>) {
+    static REGISTER_HOOK: std::sync::Once = std::sync::Once::new();
+    REGISTER_HOOK.call_once(|| {
+        fuchsia_async::set_thread_init_hook(diagnostics_log::inherit_thread_format);
+    });
+    diagnostics_log::initialize_for_test(logging.into());
+}
+
+/// Returned by [`test_logging_scope`].
+#[doc(hidden)]
+pub struct TestLoggingScope {
+    #[cfg(not(target_os = "fuchsia"))]
+    _scope: diagnostics_log::ThreadFormatScope,
+}
+
+/// Returns a value that, when dropped, undoes what the `init_*logging_for_test_*` functions do
+/// to the calling thread, so that a test's tags do not outlive the test on a thread that is
+/// used again. There is nothing to undo on Fuchsia, where each test runs in its own process.
+#[doc(hidden)]
+pub fn test_logging_scope() -> TestLoggingScope {
+    TestLoggingScope {
+        #[cfg(not(target_os = "fuchsia"))]
+        _scope: diagnostics_log::ThreadFormatScope::new(),
+    }
 }
 
 #[cfg(target_os = "fuchsia")]

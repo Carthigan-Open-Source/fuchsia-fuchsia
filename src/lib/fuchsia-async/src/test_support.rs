@@ -237,10 +237,22 @@ impl EnvironmentConfig {
         threads: u8,
         f: impl Fn() -> Result<(), E> + Sync,
     ) -> Result<(), E> {
+        // The threads spawned here get the same thread-local state from this thread as the
+        // threads of an executor created on this thread would. See `set_thread_init_hook`.
+        #[cfg(not(target_os = "fuchsia"))]
+        let thread_init = crate::runtime::thread_init();
         std::thread::scope(|s| {
             let mut join_handles = Vec::new();
             for _ in 1..threads {
-                join_handles.push(s.spawn(&f));
+                join_handles.push(s.spawn(|| {
+                    #[cfg(not(target_os = "fuchsia"))]
+                    {
+                        if let Some(thread_init) = &thread_init {
+                            thread_init();
+                        }
+                    }
+                    f()
+                }));
             }
             f()?;
             for h in join_handles {

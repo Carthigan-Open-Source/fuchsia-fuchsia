@@ -168,6 +168,7 @@ pub mod executor {
     use std::future::Future;
     use std::ops::{Deref, DerefMut};
     use std::pin::Pin;
+    use std::sync::OnceLock;
     use std::task::{Context, Poll};
 
     pub use std::time::Duration as MonotonicDuration;
@@ -180,6 +181,29 @@ pub mod executor {
         fn into_timer(self) -> Timer {
             Timer::from(self)
         }
+    }
+
+    /// A function that an executor calls at the start of every thread that it creates.
+    #[doc(hidden)]
+    pub type ThreadInit = Box<dyn Fn() + Send + Sync>;
+
+    static THREAD_INIT_HOOK: OnceLock<fn() -> Option<ThreadInit>> = OnceLock::new();
+
+    /// Registers a hook that lets a library carry thread-local state, such as log tags, from the
+    /// thread that creates an executor to the threads that the executor creates.
+    ///
+    /// `hook` is called on the creating thread whenever an executor is created. If it returns a
+    /// function, the executor calls that function at the start of each of its threads, both the
+    /// ones that run tasks and the ones that run [`unblock`](crate::unblock) calls. Only the first
+    /// hook to be registered is used.
+    #[doc(hidden)]
+    pub fn set_thread_init_hook(hook: fn() -> Option<ThreadInit>) {
+        let _ = THREAD_INIT_HOOK.set(hook);
+    }
+
+    /// Calls the hook registered with `set_thread_init_hook`, if there is one.
+    pub(crate) fn thread_init() -> Option<ThreadInit> {
+        THREAD_INIT_HOOK.get().and_then(|hook| hook())
     }
 
     /// A tokio runtime with an active [`EnterGuard`].
@@ -224,12 +248,12 @@ pub mod executor {
     impl SendExecutor {
         /// Create a new executor running with actual time.
         pub(crate) fn new(num_threads: u8) -> Self {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(num_threads.into())
-                .enable_time()
-                .enable_io()
-                .build()
-                .expect("Could not start tokio runtime on current thread");
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(num_threads.into()).enable_time().enable_io();
+            if let Some(thread_init) = thread_init() {
+                builder.on_thread_start(thread_init);
+            }
+            let rt = builder.build().expect("Could not start tokio runtime on current thread");
             Self { runtime: GuardedRuntime::new(rt) }
         }
 
@@ -297,11 +321,12 @@ pub mod executor {
         /// Create a new executor.
         pub fn new() -> Self {
             let local_set = LocalSet::new();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .expect("Could not start tokio runtime on current thread");
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_io().enable_time();
+            if let Some(thread_init) = thread_init() {
+                builder.on_thread_start(thread_init);
+            }
+            let runtime = builder.build().expect("Could not start tokio runtime on current thread");
             let runtime = GuardedRuntime::new(runtime);
             let local_guard = local_set.enter();
             Self { local_set, _local_guard: local_guard, runtime }
@@ -461,8 +486,11 @@ pub mod timer {
 
 #[cfg(test)]
 mod tests {
-    use super::executor::{LocalExecutorBuilder, SendExecutorBuilder};
-    use super::task::Task;
+    use super::executor::{
+        LocalExecutorBuilder, SendExecutorBuilder, ThreadInit, set_thread_init_hook,
+    };
+    use super::task::{Task, unblock};
+    use std::cell::Cell;
 
     struct SpawnOnDrop(bool);
 
@@ -501,5 +529,45 @@ mod tests {
         let bomb = SpawnOnDrop(false);
         Task::spawn(async move { drop(bomb) }).detach();
         drop(exec);
+    }
+
+    thread_local! {
+        static INHERITED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Gives an executor's threads the value of `INHERITED` that the thread creating the
+    /// executor has. Threads where it is zero have nothing to pass on, which is the case for the
+    /// threads of all the other tests.
+    fn inherit() -> Option<ThreadInit> {
+        let value = INHERITED.get();
+        (value != 0).then(|| Box::new(move || INHERITED.set(value)) as ThreadInit)
+    }
+
+    #[test]
+    fn thread_init_hook_runs_on_executor_threads() {
+        set_thread_init_hook(inherit);
+        INHERITED.set(7);
+
+        let values = SendExecutorBuilder::new().num_threads(4).build().run(async {
+            let tasks: Vec<_> = (0..16).map(|_| Task::spawn(async { INHERITED.get() })).collect();
+            let mut values = Vec::new();
+            for task in tasks {
+                values.push(task.await);
+            }
+            values.push(unblock(|| INHERITED.get()).await);
+            values
+        });
+        assert_eq!(values, [7; 17]);
+
+        let value =
+            LocalExecutorBuilder::new().build().run_singlethreaded(unblock(|| INHERITED.get()));
+        assert_eq!(value, 7);
+
+        // An executor created on a thread that has nothing to pass on leaves its threads alone.
+        INHERITED.set(0);
+        let values = SendExecutorBuilder::new().num_threads(2).build().run(async {
+            (Task::spawn(async { INHERITED.get() }).await, unblock(|| INHERITED.get()).await)
+        });
+        assert_eq!(values, (0, 0));
     }
 }

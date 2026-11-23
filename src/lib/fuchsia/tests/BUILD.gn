@@ -2,9 +2,25 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/rust/rustc_test.gni")
+
+if (is_host) {
+  rustc_test("fuchsia_host_logging_test") {
+    edition = "2024"
+    source_root = "host_logging_test.rs"
+    sources = [ source_root ]
+    deps = [
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//third_party/rust_crates:log",
+    ]
+  }
+}
+
 group("tests") {
   testonly = true
   deps = [
+    ":fuchsia_host_logging_test($host_toolchain)",
     "log_return_value:tests",
     "standalones:tests",
   ]

@@ -23,6 +23,12 @@ pub use implementation::executor::{
 pub use implementation::task::{CancelableJoinHandle, JoinHandle, Task, unblock, yield_now};
 pub use implementation::timer::Timer;
 
+#[cfg(not(target_os = "fuchsia"))]
+pub(crate) use self::portable::executor::thread_init;
+#[cfg(not(target_os = "fuchsia"))]
+#[doc(hidden)]
+pub use self::portable::executor::{ThreadInit, set_thread_init_hook};
+
 pub mod epoch;
 
 // Fuchsia specific exports.
