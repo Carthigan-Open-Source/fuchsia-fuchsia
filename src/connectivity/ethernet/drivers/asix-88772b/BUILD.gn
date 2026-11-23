@@ -45,7 +45,7 @@ fuchsia_driver_component("asix-88772b") {
   ]
   component_name = "asix-88772b"
   deps = [ ":asix-88772b-driver" ]
-  manifest = "meta/asix-88772b.cml"
+  dml_label = ":asix-88772b-dml"
 }
 
 fuchsia_driver_package("package") {

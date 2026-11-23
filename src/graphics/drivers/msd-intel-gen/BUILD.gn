@@ -9,11 +9,13 @@ import("//src/graphics/lib/magma/gnbuild/magma.gni")
 fuchsia_driver_dml("msd-intel-gen-dml") {
   dml = "meta/msd-intel-gen.dml"
   driver_name = "msd-intel-gen"
+  component_name = "libmsd_intel"
 }
 
 fuchsia_driver_dml("msd_intel_test-dml") {
   dml = "meta/msd_intel_test.dml"
   driver_name = "msd_intel_test"
+  component_name = "libmsd_intel_test"
 }
 
 # The gpu device
@@ -32,9 +34,8 @@ fuchsia_cc_driver("msd_intel-driver") {
 }
 
 fuchsia_driver_component("msd_intel") {
-  component_name = "libmsd_intel"
+  dml_label = ":msd-intel-gen-dml"
   deps = [ ":msd_intel-driver" ]
-  manifest = "meta/msd-intel-gen.cml"
 }
 
 # The gpu device; runs gtests at startup
@@ -54,7 +55,6 @@ fuchsia_cc_driver("msd_intel_test-driver") {
 fuchsia_driver_component("msd_intel_test") {
   dml_label = ":msd_intel_test-dml"
   testonly = true
-  component_name = "libmsd_intel_test"
   deps = [
     ":msd_intel_test-driver",
     "//src/graphics/magma/tests/unit_tests:test_firmware",

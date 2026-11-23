@@ -157,17 +157,12 @@ fuchsia_cc_driver("amlogic-display-driver") {
   ]
 }
 
-fuchsia_component_manifest("amlogic-display-manifest") {
-  component_name = "amlogic-display"
-  manifest = "meta/amlogic-display.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("structured-config") {
-  cm_label = ":amlogic-display-manifest"
+  cm_label = ":amlogic-display-dml_manifest"
 }
 
 fuchsia_driver_component("amlogic-display") {
-  cm_label = ":amlogic-display-manifest"
+  dml_label = ":amlogic-display-dml"
   deps = [ ":amlogic-display-driver" ]
 }
 

@@ -101,13 +101,8 @@ fuchsia_cc_driver("dwc3-driver") {
   ]
 }
 
-fuchsia_component_manifest("dwc3-manifest") {
-  component_name = "dwc3"
-  manifest = "meta/dwc3.cml"
-}
-
 fuchsia_driver_component("dwc3") {
-  cm_label = ":dwc3-manifest"
+  dml_label = ":dwc3-dml"
   deps = [
     ":dwc3-driver",
     ":dwc3_bind",
@@ -115,7 +110,7 @@ fuchsia_driver_component("dwc3") {
 }
 
 fuchsia_structured_config_cpp_elf_lib("dwc3-config") {
-  cm_label = ":dwc3-manifest"
+  cm_label = ":dwc3-dml_manifest"
 }
 
 fuchsia_driver_package("package") {

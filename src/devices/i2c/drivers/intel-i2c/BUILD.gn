@@ -23,8 +23,14 @@ driver_bind_rules("intel_i2c_bind") {
   ]
 }
 
+fuchsia_driver_dml("intel-i2c-dfv2-dml") {
+  dml = "meta/intel-i2c-dfv2.dml"
+  driver_name = "intel-i2c-dfv2"
+  golden_bind = "meta/intel_i2c_dfv2.bind"
+}
+
 driver_bind_rules("intel_i2c_bind_dfv2") {
-  rules = "meta/intel_i2c_dfv2.bind"
+  dml_label = ":intel-i2c-dfv2-dml"
   bind_output = "intel_i2c_dfv2.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -91,11 +97,11 @@ fuchsia_driver_package("package") {
 }
 
 fuchsia_driver_component("intel-i2c-dfv2") {
+  dml_label = ":intel-i2c-dfv2-dml"
   deps = [
     ":intel-i2c-driver",
     ":intel_i2c_bind_dfv2",
   ]
-  manifest = "meta/intel-i2c-dfv2.cml"
 }
 
 group("drivers") {

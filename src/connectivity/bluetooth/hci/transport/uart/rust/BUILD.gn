@@ -9,6 +9,7 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("uart-dml") {
   dml = "meta/uart.dml"
   driver_name = "uart"
+  component_name = "bt-transport-uart-rust"
   golden_cml = "meta/uart.cml"
   golden_bind = "meta/uart.bind"
 }
@@ -23,13 +24,8 @@ driver_bind_rules("bt_transport_uart_rust_bind") {
   ]
 }
 
-fuchsia_component_manifest("bt-transport-uart-rust-manifest") {
-  component_name = "bt-transport-uart-rust"
-  manifest = "meta/uart.cml"
-}
-
 fuchsia_structured_config_rust_lib("bt-transport-uart-rust-config") {
-  cm_label = ":bt-transport-uart-rust-manifest"
+  cm_label = ":uart-dml_manifest"
 }
 
 fuchsia_rust_driver("bt-transport-uart-rust-driver") {
@@ -74,7 +70,7 @@ fuchsia_rust_driver("bt-transport-uart-rust-driver") {
 }
 
 fuchsia_driver_component("bt-transport-uart-rust") {
-  cm_label = ":bt-transport-uart-rust-manifest"
+  dml_label = ":uart-dml"
   deps = [
     ":bt-transport-uart-rust-driver",
     ":bt_transport_uart_rust_bind",

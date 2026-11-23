@@ -70,7 +70,7 @@ fuchsia_driver_component("netdevice-migration") {
   ]
   component_name = "netdevice-migration"
   deps = [ ":netdevice-migration-driver" ]
-  manifest = "meta/netdevice-migration.cml"
+  dml_label = ":netdevice-migration-dml"
 }
 
 fuchsia_driver_package("package") {

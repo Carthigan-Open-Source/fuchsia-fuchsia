@@ -1,0 +1,14 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules generated from `ufs-pci.dml`.
+    name: "ufs-pci-bind",
+    include: [ "//src/devices/block/drivers/ufs/meta/ufs-rust.shard.cml" ],
+    program: {
+        binary: "driver/ufs_rust.so",
+    },
+    use: [
+        { service: "fuchsia.hardware.pci.Service" },
+    ],
+}

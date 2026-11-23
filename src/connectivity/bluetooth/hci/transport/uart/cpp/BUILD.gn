@@ -11,6 +11,7 @@ import("//build/testing/cc_test_executable.gni")
 fuchsia_driver_dml("uart-dml") {
   dml = "meta/uart.dml"
   driver_name = "uart"
+  component_name = "bt-transport-uart"
 }
 
 driver_bind_rules("bt_transport_uart_bind") {
@@ -23,13 +24,8 @@ driver_bind_rules("bt_transport_uart_bind") {
   ]
 }
 
-fuchsia_component_manifest("bt-transport-uart-manifest") {
-  component_name = "bt-transport-uart"
-  manifest = "meta/uart.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("bt-transport-uart-config") {
-  cm_label = ":bt-transport-uart-manifest"
+  cm_label = ":uart-dml_manifest"
 }
 
 source_set("common") {
@@ -75,8 +71,8 @@ fuchsia_cc_driver("bt-transport-uart-driver") {
 
 fuchsia_driver_component("bt-transport-uart") {
   component_name = "bt-transport-uart"
-  manifest = "meta/uart.cml"
   deps = [ ":bt-transport-uart-driver" ]
+  dml_label = ":uart-dml"
 }
 
 fuchsia_driver_package("uart") {

@@ -1,0 +1,61 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "intel_i2c_dfv2",
+    composite_name: "inteli2c",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/intel-i2c.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.i2cimpl.Service" },
+        { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+    ],
+    use: [
+        {
+            name: "default",
+            service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+            generate_bind_rule: false,
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            generate_bind_rule: false,
+        },
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                rules: {
+                    "fuchsia.BIND_PCI_VID": "fuchsia.pci.BIND_PCI_VID.INTEL",
+
+                    // For now we only add the DID for the touchpad.
+                    "fuchsia.BIND_PCI_DID": [ "fuchsia.intel.platform.pci.BIND_PCI_DID.SUNRISE_POINT_SERIALIO_I2C2" ],
+                },
+            },
+        },
+        {
+            name: "acpi",
+            bind: {
+                rules: {
+                    "fuchsia.BIND_ACPI_ID": "0x000034",
+                    "fuchsia.BIND_PCI_TOPO": "0x0000aa",
+                    "fuchsia.BIND_ACPI_BUS_TYPE": "0x000001",
+                },
+            },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.i2cimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+            from: "self",
+        },
+    ],
+}

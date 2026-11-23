@@ -7,10 +7,14 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+# LINT.IfChange
 fuchsia_driver_dml("coordinator-dml") {
   dml = "meta/coordinator.dml"
   driver_name = "coordinator"
+  component_name = "display-coordinator"
 }
+
+# LINT.ThenChange(BUILD.bazel)
 
 driver_bind_rules("coordinator_bind") {
   dml_label = ":coordinator-dml"
@@ -19,16 +23,8 @@ driver_bind_rules("coordinator_bind") {
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
-# LINT.IfChange
-fuchsia_component_manifest("coordinator-manifest") {
-  component_name = "display-coordinator"
-  manifest = "meta/coordinator.cml"
-}
-
-# LINT.ThenChange(BUILD.bazel)
-
 fuchsia_structured_config_cpp_elf_lib("structured-config") {
-  cm_label = ":coordinator-manifest"
+  cm_label = ":coordinator-dml_manifest"
 }
 
 fuchsia_cc_driver("coordinator-driver") {
@@ -49,7 +45,7 @@ fuchsia_driver_component("coordinator") {
     ":*",
     "//src/graphics/display:drivers",
   ]
-  cm_label = ":coordinator-manifest"
+  dml_label = ":coordinator-dml"
   deps = [ ":coordinator-driver" ]
 }
 

@@ -10,6 +10,7 @@ import("//build/test.gni")
 fuchsia_driver_dml("tpm-dml") {
   dml = "meta/tpm.dml"
   driver_name = "tpm"
+  component_name = "tpm-driver"
 }
 
 driver_bind_rules("tpm_bind") {
@@ -42,8 +43,8 @@ fuchsia_cc_driver("fuchsia_driver") {
 }
 
 fuchsia_driver_component("tpm-driver") {
+  dml_label = ":tpm-dml"
   deps = [ ":fuchsia_driver" ]
-  manifest = "meta/tpm.cml"
 }
 
 fuchsia_driver_package("tpm-pkg") {

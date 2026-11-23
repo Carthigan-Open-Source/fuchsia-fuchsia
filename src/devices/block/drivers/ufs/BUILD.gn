@@ -25,8 +25,13 @@ driver_bind_rules("ufs-pci-bind") {
   ]
 }
 
+fuchsia_driver_dml("ufs-pdev-dml") {
+  dml = "meta/ufs-pdev.dml"
+  driver_name = "ufs-pdev"
+}
+
 driver_bind_rules("ufs-pdev-bind") {
-  rules = "meta/ufs-pdev.bind"
+  dml_label = ":ufs-pdev-dml"
   tests = "meta/bind_tests_pdev.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -128,11 +133,6 @@ fuchsia_cc_driver("ufs-pdev-driver") {
   ]
 }
 
-fuchsia_component_manifest("ufs-pdev-manifest") {
-  component_name = "ufs-pdev"
-  manifest = "meta/ufs-pdev.cml"
-}
-
 fuchsia_driver_component("ufs-pci") {
   component_name = "ufs-pci"
   dml_label = ":ufs-pci-dml"
@@ -141,7 +141,7 @@ fuchsia_driver_component("ufs-pci") {
 
 fuchsia_driver_component("ufs-pdev") {
   component_name = "ufs-pdev"
-  cm_label = ":ufs-pdev-manifest"
+  dml_label = ":ufs-pdev-dml"
   deps = [ ":ufs-pdev-driver" ]
 }
 
@@ -161,14 +161,16 @@ fuchsia_driver_package("ufs-pdev-package") {
   export_to_bazel = true
 }
 
-fuchsia_component_manifest("ufs-rust-pci-manifest") {
-  component_name = "ufs-rust-pci"
-  manifest = "meta/ufs-rust-pci.cml"
+# Uses the bind rules generated from `ufs-pci-dml`.
+fuchsia_driver_dml("ufs-rust-pci-dml") {
+  dml = "meta/ufs-rust-pci.dml"
+  driver_name = "ufs-rust-pci"
+  disable_autobind = true
 }
 
 fuchsia_driver_component("ufs-rust-pci") {
   component_name = "ufs-rust-pci"
-  cm_label = ":ufs-rust-pci-manifest"
+  dml_label = ":ufs-rust-pci-dml"
   deps = [
     ":ufs-pci-bind",
     ":ufs_rust",
@@ -181,14 +183,16 @@ fuchsia_driver_package("ufs-rust-pci-package") {
   export_to_bazel = true
 }
 
-fuchsia_component_manifest("ufs-rust-pdev-manifest") {
-  component_name = "ufs-rust-pdev"
-  manifest = "meta/ufs-rust-pdev.cml"
+# Uses the bind rules generated from `ufs-pdev-dml`.
+fuchsia_driver_dml("ufs-rust-pdev-dml") {
+  dml = "meta/ufs-rust-pdev.dml"
+  driver_name = "ufs-rust-pdev"
+  disable_autobind = true
 }
 
 fuchsia_driver_component("ufs-rust-pdev") {
   component_name = "ufs-rust-pdev"
-  cm_label = ":ufs-rust-pdev-manifest"
+  dml_label = ":ufs-rust-pdev-dml"
   deps = [
     ":ufs-pdev-bind",
     ":ufs_rust",
@@ -198,7 +202,7 @@ fuchsia_driver_component("ufs-rust-pdev") {
 # Both `ufs-rust-pdev` and `ufs-rust-pci` include `meta/ufs-rust.shard.cml`,
 # so they share this structured config library.
 fuchsia_structured_config_rust_lib("ufs_rust_config") {
-  cm_label = ":ufs-rust-pdev-manifest"
+  cm_label = ":ufs-rust-pdev-dml_manifest"
 }
 
 fuchsia_driver_package("ufs-rust-pdev-package") {

@@ -58,7 +58,6 @@ optional parent "usb-ddr" {
   fuchsia.NAME == "usb-ddr";
 }
 
-
 optional parent "usb-ipa" {
   fuchsia.Service == "fuchsia.hardware.interconnect.PathService";
   fuchsia.NAME == "usb-ipa";

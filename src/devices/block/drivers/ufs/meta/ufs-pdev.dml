@@ -1,0 +1,118 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ufs-pdev-bind",
+    composite_name: "ufs_pdev",
+    include: [
+        "driver/platform-device.shard.cml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        binary: "driver/ufs-pdev.so",
+        service_connect_validation: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [
+            "fuchsia.devices.storage.ufs.irq",
+            "fuchsia.devices.storage.ufs.worker",
+        ],
+        suspend_enabled: "true",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.block.volume.Service" },
+        { service: "fuchsia.hardware.ufs.Service" },
+        { service: "fuchsia.hardware.rpmb.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            primary: true,
+            bind: { compat: "google,ufshc" },
+        },
+        {
+            name: "phy",
+            service: "fuchsia.hardware.ufs.phy.Service",
+        },
+
+        // The parent is optional, but the driver's use of the service is not.
+        {
+            name: "ufs-interconnect",
+            availability: "optional",
+            bind: {
+                service: "fuchsia.hardware.interconnect.PathService",
+                rules: { "fuchsia.NAME": "ufs-interconnect" },
+            },
+        },
+        { service: "fuchsia.hardware.interconnect.PathService" },
+
+        // The interrupt controller providing the interrupt. Binding to this parent node guarantees
+        // correct suspend/resume order relative to the controller of the interrupt.
+        {
+            name: "interrupt-controller-0",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.NAME": "interrupt-controller-0" },
+            },
+        },
+        {
+            config: "fuchsia.power.StoragePowerManagementEnabled",
+            key: "storage_power_management_enabled",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "enable_suspend",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.storage.ufs.AutoHibernateTimerUs",
+            key: "auto_hibernate_timer_us",
+            type: "uint32",
+            availability: "optional",
+            default: 2000,
+        },
+        {
+            config: "fuchsia.storage.ufs.EnableAutoHibernate",
+            key: "enable_auto_hibernate",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
+        {
+            // Runtime link-idle timer as a multiple of the Auto-Hibern8 idle timer: once the link
+            // has been idle this long the PHY is asked to drop its link-idle clock votes.
+            config: "fuchsia.storage.ufs.LinkIdleAhitMultiplier",
+            key: "link_idle_ahit_multiplier",
+            type: "uint32",
+            availability: "optional",
+            default: 2,
+        },
+        {
+            // Timeout in seconds for admin, query, and task-management commands, and the stall
+            // reporting interval for data-path I/O (which is never aborted on elapsed time).
+            config: "fuchsia.storage.ufs.CommandTimeoutSec",
+            key: "command_timeout_sec",
+            type: "uint32",
+            availability: "optional",
+            default: 10,
+        },
+        { protocol: "fuchsia.power.system.CpuElementManager" },
+        { protocol: "fuchsia.scheduler.RoleManager" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.block.volume.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.ufs.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.rpmb.Service",
+            from: "self",
+        },
+    ],
+}
