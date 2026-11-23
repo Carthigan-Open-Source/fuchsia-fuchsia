@@ -13,12 +13,6 @@ test_suite(
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )
 
-# TODO(https://fxbug.dev/540947935): Investigate and resolve root cause for the
-# need to suppress LSan.
-# TODO(https://fxbug.dev/565437401): Replace with
-# `link_deps = ["//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS"]` once
-# sanitizer_default_options works with enabled sanitizer features in Bazel.
-# @bazel2gn:raw_attribute:deps += [ "//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS" ]
 host_rustc_test(
     name = "netstack3_core_threading_test",
     srcs = [
@@ -36,14 +30,6 @@ host_rustc_test(
     ],
     crate_root = "threading/lib.rs",
     edition = "2024",
-    # TODO(https://fxbug.dev/565437401): Remove once
-    # `//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS` works in Bazel.
-    # @bazel2gn:skip
-    features = [
-        "-asan",
-        "-hwasan",
-        "-lsan",
-    ],
     proc_macro_deps = [
         "//src/connectivity/lib/ip-test-macro",
     ],

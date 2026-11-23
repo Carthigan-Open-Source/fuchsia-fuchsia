@@ -33,12 +33,6 @@ host_rustc_test(
     srcs = ["src/lib.rs"],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
-    # TODO(https://fxbug.dev/540947935): loom's generator dependency intentionally
-    # calls Box::leak on per-thread root contexts, triggering LeakSanitizer on exit.
-    features = [
-        "-asan",
-        "-lsan",
-    ],
     rustc_flags = [
         "--cfg=loom",
         "--check-cfg=cfg(loom)",

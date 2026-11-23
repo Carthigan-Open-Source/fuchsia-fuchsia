@@ -60,10 +60,6 @@ if (is_host) {
     sources = [ "src/lib.rs" ]
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
     edition = "2024"
-    features = [
-      "-asan",
-      "-lsan",
-    ]
     rustflags = [
       "--cfg=loom",
       "--check-cfg=cfg(loom)",

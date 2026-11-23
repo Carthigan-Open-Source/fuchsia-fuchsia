@@ -40,7 +40,6 @@ sanitizer_extra_options(
     variant_tags = ["lsan"],
     visibility = [
         "//src/cobalt/bin/system-metrics:__subpackages__",
-        "//src/connectivity/network/netstack3/core/tests:__subpackages__",
         "//src/fonts:__subpackages__",
         "//src/graphics/lib/compute/forma:__subpackages__",
         "//src/graphics/lib/compute/surpass:__subpackages__",

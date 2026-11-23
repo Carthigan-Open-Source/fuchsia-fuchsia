@@ -70,6 +70,5 @@ if (is_host) {
       "//third_party/rust_crates:loom",
       "//third_party/rust_crates:test-case",
     ]
-    deps += [ "//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS" ]
   }
 }
