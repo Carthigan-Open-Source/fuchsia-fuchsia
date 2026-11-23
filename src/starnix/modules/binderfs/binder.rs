@@ -581,7 +581,7 @@ impl BinderDriver {
             Avoid the race condition by waiting until the context manager is ready.",
             current_task.tid
         );
-        error!(ENOENT)
+        error!(ESRCH)
     }
 
     pub fn ioctl(
@@ -1226,7 +1226,9 @@ impl BinderDriver {
 
         let (object, target_proc, mut guard) = match handle {
             Handle::ContextManager => {
-                let (object, owner) = self.get_context_manager(context.current_task)?;
+                let (object, owner) = self
+                    .get_context_manager(context.current_task)
+                    .map_err(|_| TransactionError::Dead(Some(errno!(EINVAL))))?;
                 (object, Some(owner), None)
             }
             Handle::Object { index } => {
@@ -1243,7 +1245,8 @@ impl BinderDriver {
         let mut actions = RefCountActions::default();
         release_after!(actions, (), {
             release_after!(guard, &mut actions, {
-                let target_proc = target_proc.ok_or(TransactionError::Dead)?;
+                let target_proc =
+                    target_proc.ok_or_else(|| TransactionError::Dead(Some(errno!(EINVAL))))?;
                 // Reject synchronous transactions immediately if the target process is already
                 // frozen. Freeze state is also re-checked when registering the transaction in
                 // `active_transactions` after `copy_transaction_buffers`.
@@ -1254,7 +1257,9 @@ impl BinderDriver {
                         return Err(TransactionError::Frozen);
                     }
                 }
-                let target_task = target_proc.get_task().ok_or(TransactionError::Dead)?;
+                let target_task = target_proc
+                    .get_task()
+                    .ok_or_else(|| TransactionError::Dead(Some(errno!(EINVAL))))?;
 
                 security::binder_transaction(
                     context.current_task,
@@ -1499,7 +1504,7 @@ impl BinderDriver {
             return Ok(());
         };
         let mut send_reply = || -> Result<TransactionBuffers, TransactionError> {
-            let target_task = target_thread.get_task().ok_or(TransactionError::Dead)?;
+            let target_task = target_thread.get_task().ok_or(TransactionError::Dead(None))?;
 
             // Copy the transaction data to the target process.
             let (buffers, transaction_state) = self.copy_transaction_buffers(

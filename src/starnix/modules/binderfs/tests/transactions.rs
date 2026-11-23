@@ -29,14 +29,14 @@ use starnix_core::vfs::{
 use starnix_types::ownership::Releasable;
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EINVAL, ENOMEM};
+use starnix_uapi::errors::{EFAULT, EINVAL, ENOMEM, EPROTO};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::mount_flags::MountpointFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
-    BINDER_TYPE_FD, binder_driver_return_protocol_BR_ERROR,
+    BINDER_TYPE_FD, binder_driver_return_protocol_BR_DEAD_REPLY,
     binder_driver_return_protocol_BR_FAILED_REPLY, binder_driver_return_protocol_BR_OK,
     binder_extended_error, binder_fd_object, binder_transaction_data,
     binder_transaction_data__bindgen_ty_1, binder_transaction_data__bindgen_ty_2,
@@ -51,25 +51,22 @@ async fn transaction_error_dispatch() {
         let device = BinderDevice::default();
         let proc = BinderProcessFixture::new(current_task, &device);
 
-        TransactionError::Malformed(errno!(EINVAL))
-            .dispatch(&proc.thread)
-            .expect("no error");
+        TransactionError::Malformed(errno!(EINVAL)).dispatch(&proc.thread).expect("no error");
         assert_matches!(
             proc.thread.lock().command_queue.pop_front(),
-            Some(QueuedCommand { command: Command::Error(val), .. }) if val == EINVAL.return_value() as i32
+            Some(QueuedCommand { command: Command::FailedReply, .. })
         );
+        let ee = proc.thread.lock().take_extended_error().expect("extended error");
+        assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
+        assert_eq!(ee.param, EINVAL.return_value() as i32);
 
-        TransactionError::Failure(errno!(EINVAL))
-            .dispatch(&proc.thread)
-            .expect("no error");
+        TransactionError::Failure(errno!(EINVAL)).dispatch(&proc.thread).expect("no error");
         assert_matches!(
             proc.thread.lock().command_queue.pop_front(),
             Some(QueuedCommand { command: Command::FailedReply, .. })
         );
 
-        TransactionError::Dead
-            .dispatch(&proc.thread)
-            .expect("no error");
+        TransactionError::Dead(None).dispatch(&proc.thread).expect("no error");
         assert_matches!(
             proc.thread.lock().command_queue.pop_front(),
             Some(QueuedCommand { command: Command::DeadReply, .. })
@@ -732,6 +729,59 @@ async fn failed_reply_when_transaction_reply_is_too_big() {
 }
 
 #[fuchsia::test]
+async fn malformed_reply_reports_failed_reply_to_caller() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        send_two_way_transaction(current_task, &device, &sender, &receiver);
+
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front(),
+            Some(QueuedCommand { command: Command::TwoWayTransactionComplete, .. })
+        );
+        let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        device
+            .handle_thread_read(
+                &receiver.context(current_task),
+                &UserBuffer { address: read_buffer_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("receiver handle_thread_read");
+
+        // Reply with a null payload buffer pointer so copying triggers EFAULT.
+        let mut reply = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 42,
+                data_size: 16,
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+        reply.transaction_data.data.ptr.buffer = 0;
+
+        device
+            .handle_reply(&receiver.context(current_task), &mut Vec::new(), reply)
+            .expect("handle_reply");
+        assert_matches!(
+            receiver.thread.lock().command_queue.pop_front(),
+            Some(QueuedCommand { command: Command::TransactionComplete, .. })
+        );
+        assert!(receiver.thread.lock().command_queue.is_empty());
+
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front(),
+            Some(QueuedCommand { command: Command::FailedReply, .. })
+        );
+        let ee = sender.thread.lock().take_extended_error().expect("extended error");
+        assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
+        assert_eq!(ee.param, -(EFAULT.error_code() as i32));
+        assert!(sender.thread.lock().command_queue.is_empty());
+        assert!(sender.thread.lock().transactions.is_empty());
+    })
+    .await;
+}
+
+#[fuchsia::test]
 async fn reply_without_transaction_to_reply_to_keeps_pending_transaction() {
     spawn_kernel_and_run(async |current_task| {
         let device = BinderDevice::default();
@@ -750,7 +800,7 @@ async fn reply_without_transaction_to_reply_to_keeps_pending_transaction() {
         };
         assert_eq!(
             device.handle_reply(&sender.context(current_task), &mut Vec::new(), reply),
-            Err(TransactionError::Malformed(errno!(EINVAL)))
+            Err(TransactionError::Malformed(errno!(EPROTO)))
         );
 
         // Its transaction is still pending, and completes when the receiving thread replies.
@@ -1399,7 +1449,7 @@ async fn binder_get_extended_error_ioctl() {
         // Test Malformed(EINVAL):
         TransactionError::Malformed(errno!(EINVAL)).dispatch(&client.thread).expect("dispatch");
         let ee = get_extended_error();
-        assert_eq!(ee.command, binder_driver_return_protocol_BR_ERROR);
+        assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
         assert_eq!(ee.param, -(EINVAL.error_code() as i32));
 
         // Verify that BINDER_GET_EXTENDED_ERROR reset the error to BR_OK:
@@ -1504,7 +1554,7 @@ async fn deliver_failed_reply_does_not_override_extended_error() {
             push_sender(&mut thread_a);
             thread_a.deliver_failed_reply(
                 proc_b.proc.identifier(),
-                &TransactionError::Dead,
+                &TransactionError::Dead(None),
                 trace_id,
             );
             let ee = thread_a.extended_error.expect("extended error recorded");
@@ -1520,13 +1570,134 @@ async fn deliver_failed_reply_does_not_override_extended_error() {
             push_sender(&mut thread_a);
             thread_a.deliver_failed_reply(
                 proc_b.proc.identifier(),
-                &TransactionError::Dead,
+                &TransactionError::Dead(None),
                 trace_id,
             );
             let ee = thread_a.extended_error.expect("extended error recorded");
             assert_eq!(ee.command, uapi::binder_driver_return_protocol_BR_DEAD_REPLY);
             assert_eq!(ee.param, 0);
         }
+    })
+    .await;
+}
+
+fn assert_dead_einval_reply(
+    device: &BinderDevice,
+    client: &BinderProcessFixture,
+    current_task: &CurrentTask,
+    transaction: binder_transaction_data_sg,
+) {
+    let err = device
+        .handle_transaction(&client.context(current_task), &mut Vec::new(), transaction)
+        .expect_err("expected Dead(Some(EINVAL))");
+    assert_eq!(err, TransactionError::Dead(Some(errno!(EINVAL))));
+
+    err.dispatch(&client.thread).expect("dispatch");
+    assert_matches!(
+        client.thread.lock().command_queue.pop_front(),
+        Some(QueuedCommand { command: Command::DeadReply, .. })
+    );
+    let ee = client.thread.lock().take_extended_error().expect("extended error");
+    assert_eq!(ee.command, binder_driver_return_protocol_BR_DEAD_REPLY);
+    assert_eq!(ee.param, -(EINVAL.error_code() as i32));
+}
+
+#[fuchsia::test]
+async fn missing_context_manager_returns_esrch_and_dead_reply() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let client = BinderProcessFixture::new_current(current_task, &device);
+
+        assert_eq!(
+            device.get_context_manager(&current_task).expect_err("expected ESRCH"),
+            errno!(ESRCH)
+        );
+        assert_dead_einval_reply(
+            &device,
+            &client,
+            current_task,
+            binder_transaction_data_sg::default(),
+        );
+    })
+    .await;
+}
+
+async fn run_dead_handle_transaction_test(drop_owner: bool) {
+    spawn_kernel_and_run(async move |current_task| {
+        let device = BinderDevice::default();
+        let client = BinderProcessFixture::new_current(current_task, &device);
+        let mut owner = BinderProcessFixture::new(current_task, &device);
+
+        const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+        let (_, guard) =
+            register_binder_object(&owner.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+        let handle = client
+            .proc
+            .lock()
+            .handles
+            .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+        let _kept_owner = if drop_owner {
+            std::mem::drop(owner);
+            None
+        } else {
+            // Simulate process teardown where `BinderProcess` still upgrades but has no
+            // running task left.
+            if let Some(task) = owner.task.take() {
+                task.write().set_exiting(ExitStatus::Exit(0));
+            }
+            assert!(owner.proc.get_task().is_none());
+            Some(owner)
+        };
+
+        let transaction = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                target: binder_transaction_data__bindgen_ty_1 { handle: handle.into() },
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+        assert_dead_einval_reply(&device, &client, current_task, transaction);
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn transaction_to_dead_handle_returns_einval_and_dead_reply() {
+    run_dead_handle_transaction_test(true).await;
+}
+
+#[fuchsia::test]
+async fn transaction_to_exiting_process_returns_einval_and_dead_reply() {
+    run_dead_handle_transaction_test(false).await;
+}
+
+#[fuchsia::test]
+async fn reply_with_empty_stack_returns_eproto_and_failed_reply() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let thread_owner = BinderProcessFixture::new_current(current_task, &device);
+        let reply = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 42,
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+
+        let err = device
+            .handle_reply(&thread_owner.context(current_task), &mut Vec::new(), reply)
+            .expect_err("expected EPROTO");
+        assert_eq!(err, TransactionError::Malformed(errno!(EPROTO)));
+
+        err.dispatch(&thread_owner.thread).expect("dispatch");
+        assert_matches!(
+            thread_owner.thread.lock().command_queue.pop_front(),
+            Some(QueuedCommand { command: Command::FailedReply, .. })
+        );
+        let ee = thread_owner.thread.lock().take_extended_error().expect("extended error");
+        assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
+        assert_eq!(ee.param, -(EPROTO.error_code() as i32));
     })
     .await;
 }

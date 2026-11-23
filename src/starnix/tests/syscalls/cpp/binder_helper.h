@@ -36,6 +36,11 @@ struct __attribute__((packed)) TransactionWriteBuffer {
   const struct binder_transaction_data data;
 };
 
+struct __attribute__((packed)) SgTransactionWriteBuffer {
+  binder_driver_command_protocol command = BC_TRANSACTION_SG;
+  struct binder_transaction_data_sg sg_data = {};
+};
+
 struct __attribute__((packed)) EnterLooperWriteBuffer {
   const binder_driver_command_protocol command = BC_ENTER_LOOPER;
 };

@@ -59,6 +59,14 @@ constexpr auto BR_TRANSACTION_PENDING_FROZEN =
     static_cast<binder_driver_return_protocol>(_IO('r', 20));
 #endif
 
+struct BinderExtendedError {
+  __u32 id;
+  __u32 command;
+  __s32 param;
+};
+
+constexpr auto kBinderGetExtendedError = _IOWR('b', 17, BinderExtendedError);
+
 bool skip_binder_tests = false;
 
 class BinderTest : public ::testing::Test {
@@ -661,7 +669,8 @@ BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffe
 BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
                            binder_driver_return_protocol command) {
   while (!result.Contains(command) && !result.Contains(BR_DEAD_REPLY) &&
-         !result.Contains(BR_FAILED_REPLY) && !testing::Test::HasFailure()) {
+         !result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
+         !testing::Test::HasFailure()) {
     BinderReadResult next = WriteRead(binder, nullptr, 0);
     result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
     result.transactions.insert(result.transactions.end(), next.transactions.begin(),
@@ -688,6 +697,26 @@ BinderReadResult SendTwoWayTransaction(const fbl::unique_fd& binder, uint32_t ha
 BinderReadResult SendEmptyReply(const fbl::unique_fd& binder) {
   const starnix_binder::ReplyWriteBuffer reply = {.command = BC_REPLY, .data = {}};
   return WriteRead(binder, &reply, sizeof(reply));
+}
+
+bool HasExtendedErrorFeature(const std::string& binder_dir) {
+  const bool has_extended_error =
+      access((binder_dir + "/features/extended_error").c_str(), F_OK) == 0;
+  if (test_helper::IsStarnix()) {
+    EXPECT_TRUE(has_extended_error);
+  }
+  return has_extended_error;
+}
+
+void ExpectExtendedError(const fbl::unique_fd& binder, bool has_extended_error,
+                         binder_driver_return_protocol expected_command, __s32 expected_param) {
+  if (!has_extended_error) {
+    return;
+  }
+  BinderExtendedError ee = {};
+  ASSERT_THAT(ioctl(binder.get(), kBinderGetExtendedError, &ee), SyscallSucceeds());
+  EXPECT_EQ(ee.command, static_cast<__u32>(expected_command));
+  EXPECT_EQ(ee.param, expected_param);
 }
 
 // A binder object owned by the calling process.
@@ -1248,11 +1277,6 @@ TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
   ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
   const auto& binder = binder_and_map.fd_;
 
-  struct __attribute__((packed)) SgTransactionWriteBuffer {
-    binder_driver_command_protocol command = BC_TRANSACTION_SG;
-    binder_transaction_data_sg sg_data;
-  };
-
   auto expect_tx_rejected = [&](const SgTransactionWriteBuffer& tx) {
     BinderReadResult result = WriteRead(binder, &tx, sizeof(tx));
     while (!result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
@@ -1260,7 +1284,8 @@ TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
       BinderReadResult next = WriteRead(binder, nullptr, 0);
       result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
     }
-    EXPECT_TRUE(result.Contains(BR_FAILED_REPLY) || result.Contains(BR_ERROR));
+    EXPECT_TRUE(result.Contains(BR_FAILED_REPLY));
+    EXPECT_FALSE(result.Contains(BR_ERROR));
   };
 
   uint8_t child_buf[64] = {};
@@ -1405,6 +1430,142 @@ TEST_F(BinderTest, DeferredTransactionCompleteDoesNotMakeBinderReadable) {
   EXPECT_THAT(SendTwoWayTransaction(binder, kServiceManagerHandle).commands,
               testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_REPLY));
   EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BinderTest, TransactionErrorsWithoutContextManager) {
+  using namespace starnix_binder;
+  const bool has_extended_error = HasExtendedErrorFeature(TestPath("binderfs"));
+
+  auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const auto& binder = binder_and_map.fd_;
+
+  // 1. Missing context manager produces BR_DEAD_REPLY and ee.param == -EINVAL.
+  {
+    BinderReadResult result = SendTwoWayTransaction(binder, kServiceManagerHandle);
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_DEAD_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_DEAD_REPLY, -EINVAL);
+  }
+
+  // 2. Invalid handle produces BR_FAILED_REPLY and ee.param == -EINVAL.
+  {
+    BinderReadResult result = SendTwoWayTransaction(binder, /*handle=*/99);
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_FAILED_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_FAILED_REPLY, -EINVAL);
+  }
+
+  // 3. BC_REPLY with empty call stack produces BR_FAILED_REPLY and ee.param == -EPROTO.
+  {
+    BinderReadResult result = SendEmptyReply(binder);
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_FAILED_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_FAILED_REPLY, -EPROTO);
+  }
+}
+
+TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
+  using namespace starnix_binder;
+  constexpr uint32_t kMalformedReplyCode = 1;
+  const bool has_extended_error = HasExtendedErrorFeature(TestPath("binderfs"));
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  test_helper::ScopedPipe done_pipe;
+  ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& cm_binder) {
+    while (true) {
+      struct pollfd pfds[2] = {
+          {.fd = cm_binder.get(), .events = POLLIN, .revents = 0},
+          {.fd = done_pipe.ReadSide().get(), .events = POLLIN, .revents = 0},
+      };
+      int ready = HANDLE_EINTR(poll(pfds, 2, 10'000));
+      ASSERT_THAT(ready, SyscallSucceeds());
+      ASSERT_GT(ready, 0) << "timed out waiting for binder transaction or done signal";
+      if (pfds[1].revents & (POLLIN | POLLHUP)) {
+        break;
+      }
+      if (pfds[0].revents & POLLIN) {
+        BinderReadResult cm_read = WriteRead(cm_binder, nullptr, 0);
+        for (const binder_transaction_data& tx : cm_read.transactions) {
+          if (tx.code == kMalformedReplyCode) {
+            const ReplyWriteBuffer bad_reply = {
+                .command = BC_REPLY,
+                .data =
+                    {
+                        .data_size = 16,
+                        .data = {.ptr = {.buffer = 0, .offsets = 0}},
+                    },
+            };
+            EXPECT_THAT(WriteRead(cm_binder, &bad_reply, sizeof(bad_reply)).commands,
+                        testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+          } else {
+            EXPECT_THAT(SendEmptyReply(cm_binder).commands,
+                        testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+          }
+        }
+      }
+    }
+  });
+  auto cleanup_cm = fit::defer([&] {
+    if (done_pipe.WriteSide().is_valid()) {
+      EXPECT_THAT(write(done_pipe.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+    }
+    EXPECT_TRUE(fork_helper.WaitForChildren());
+  });
+
+  auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const auto& binder = binder_and_map.fd_;
+
+  // 1. EFAULT copying transaction payload produces BR_FAILED_REPLY and ee.param == -EFAULT.
+  {
+    const TransactionWriteBuffer tx = {
+        .command = BC_TRANSACTION,
+        .data =
+            {
+                .target = {.handle = kServiceManagerHandle},
+                .data_size = 16,
+                .data = {.ptr = {.buffer = 0, .offsets = 0}},
+            },
+    };
+    BinderReadResult result = WriteRead(binder, &tx, sizeof(tx));
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_FAILED_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_FAILED_REPLY, -EFAULT);
+  }
+
+  // 2. Malformed scatter-gather transaction produces BR_FAILED_REPLY and ee.param == -EINVAL.
+  {
+    uint8_t child_buf[16] = {};
+    binder_buffer_object obj = {};
+    obj.hdr.type = BINDER_TYPE_PTR;
+    obj.buffer = reinterpret_cast<binder_uintptr_t>(child_buf);
+    obj.length = sizeof(child_buf);
+    binder_size_t offset = 1;  // unaligned
+
+    SgTransactionWriteBuffer tx = {};
+    tx.sg_data.transaction_data.target.handle = kServiceManagerHandle;
+    tx.sg_data.transaction_data.data_size = sizeof(obj);
+    tx.sg_data.transaction_data.offsets_size = sizeof(offset);
+    tx.sg_data.transaction_data.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(&obj);
+    tx.sg_data.transaction_data.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(&offset);
+    tx.sg_data.buffers_size = 64;
+
+    BinderReadResult result = WriteRead(binder, &tx, sizeof(tx));
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_FAILED_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_FAILED_REPLY, -EINVAL);
+  }
+
+  // 3. Malformed BC_REPLY from the server produces BR_FAILED_REPLY and ee.param == -EFAULT on the
+  // waiting caller while the server receives BR_TRANSACTION_COMPLETE.
+  {
+    const TransactionWriteBuffer tx = {
+        .command = BC_TRANSACTION,
+        .data = {.target = {.handle = kServiceManagerHandle}, .code = kMalformedReplyCode},
+    };
+    BinderReadResult result = ReadUntil(binder, WriteRead(binder, &tx, sizeof(tx)), BR_REPLY);
+    EXPECT_THAT(result.commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_FAILED_REPLY));
+    ExpectExtendedError(binder, has_extended_error, BR_FAILED_REPLY, -EFAULT);
+  }
 }
 
 }  // namespace

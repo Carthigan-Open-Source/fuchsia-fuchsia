@@ -343,15 +343,6 @@ pub fn on_command_enqueued(command: &Command, trace_id: fuchsia_trace::Id) {
                 "cookie" => *cookie
             );
         }
-        Command::Error(errno) => {
-            fuchsia_trace::instaflow_begin!(
-                CATEGORY_STARNIX_BINDER,
-                "BinderError",
-                "enqueue_error",
-                trace_id,
-                "errno" => *errno
-            );
-        }
         Command::SpawnLooper => {}
     }
 }
@@ -529,15 +520,6 @@ pub fn on_command_dequeued(command: &Command, trace_id: fuchsia_trace::Id) {
                 "dequeue_clear_freeze_notification_done",
                 trace_id,
                 "cookie" => *cookie
-            );
-        }
-        Command::Error(errno) => {
-            fuchsia_trace::instaflow_end!(
-                CATEGORY_STARNIX_BINDER,
-                "BinderError",
-                "dequeue_error",
-                trace_id,
-                "errno" => *errno
             );
         }
         Command::SpawnLooper => {

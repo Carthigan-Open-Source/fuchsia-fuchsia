@@ -18,7 +18,7 @@ use starnix_uapi::vfs::FdEvents;
 
 use starnix_types::ownership::{OwnedRef, Releasable, TempRef, WeakRef};
 use starnix_types::user_buffer::UserBuffer;
-use starnix_uapi::errors::{EACCES, EPERM, ESRCH, Errno};
+use starnix_uapi::errors::{EACCES, EPERM, ESRCH, Errno, errno};
 use starnix_uapi::user_address::UserRef;
 use starnix_uapi::{
     IOCSIZE_MASK, IOCSIZE_SHIFT, binder_driver_return_protocol,
@@ -26,11 +26,11 @@ use starnix_uapi::{
     binder_driver_return_protocol_BR_CLEAR_DEATH_NOTIFICATION_DONE,
     binder_driver_return_protocol_BR_CLEAR_FREEZE_NOTIFICATION_DONE,
     binder_driver_return_protocol_BR_DEAD_BINDER, binder_driver_return_protocol_BR_DEAD_REPLY,
-    binder_driver_return_protocol_BR_DECREFS, binder_driver_return_protocol_BR_ERROR,
-    binder_driver_return_protocol_BR_FAILED_REPLY, binder_driver_return_protocol_BR_FROZEN_BINDER,
-    binder_driver_return_protocol_BR_FROZEN_REPLY, binder_driver_return_protocol_BR_INCREFS,
-    binder_driver_return_protocol_BR_RELEASE, binder_driver_return_protocol_BR_REPLY,
-    binder_driver_return_protocol_BR_SPAWN_LOOPER, binder_driver_return_protocol_BR_TRANSACTION,
+    binder_driver_return_protocol_BR_DECREFS, binder_driver_return_protocol_BR_FAILED_REPLY,
+    binder_driver_return_protocol_BR_FROZEN_BINDER, binder_driver_return_protocol_BR_FROZEN_REPLY,
+    binder_driver_return_protocol_BR_INCREFS, binder_driver_return_protocol_BR_RELEASE,
+    binder_driver_return_protocol_BR_REPLY, binder_driver_return_protocol_BR_SPAWN_LOOPER,
+    binder_driver_return_protocol_BR_TRANSACTION,
     binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
     binder_driver_return_protocol_BR_TRANSACTION_PENDING_FROZEN,
     binder_driver_return_protocol_BR_TRANSACTION_SEC_CTX, binder_extended_error,
@@ -547,9 +547,9 @@ impl<'a> BinderThreadGuard<'a> {
                 // its transaction stack.
                 self.guard.transactions.push(transaction);
                 log_warn!("caller got confused, nothing to reply to!");
-                error!(EINVAL)?
+                Err(TransactionError::Malformed(errno!(EPROTO)))
             }
-            None => error!(EINVAL)?,
+            None => Err(TransactionError::Malformed(errno!(EPROTO))),
         }
     }
 
@@ -852,8 +852,6 @@ pub enum Command {
     /// references to the specified binder object. The object may still have references within the
     /// owning process.
     DecRef(LocalBinderObject),
-    /// Notifies a binder thread that the last processed command contained an error.
-    Error(i32),
     /// Commands a binder thread to start processing an incoming oneway transaction, which requires
     /// no reply.
     OnewayTransaction(TransactionData),
@@ -883,8 +881,8 @@ pub enum Command {
     /// Notifies a binder thread that a oneway transaction has been sent.
     /// Sent from binder to the client.
     OnewayTransactionComplete,
-    /// The transaction was well formed but failed. Possible causes are a nonexistent handle, no
-    /// more memory available to allocate a buffer.
+    /// Notifies a binder thread that a transaction or reply failed (for example, due to malformed
+    /// data, a nonexistent handle, or insufficient buffer memory).
     FailedReply,
     /// Notifies the initiator of a transaction that the recipient is dead.
     DeadReply,
@@ -922,7 +920,6 @@ impl Command {
             Self::ReleaseRef(..) => binder_driver_return_protocol_BR_RELEASE,
             Self::IncRef(..) => binder_driver_return_protocol_BR_INCREFS,
             Self::DecRef(..) => binder_driver_return_protocol_BR_DECREFS,
-            Self::Error(..) => binder_driver_return_protocol_BR_ERROR,
             Self::OnewayTransaction(data) | Self::Transaction { data, .. } => {
                 if data.buffers.security_context.is_none() {
                     binder_driver_return_protocol_BR_TRANSACTION
@@ -982,8 +979,7 @@ impl Command {
             | Self::FrozenReply
             | Self::DeadBinder(..)
             | Self::FrozenBinder(..)
-            | Self::SpawnLooper
-            | Self::Error(..) => true,
+            | Self::SpawnLooper => true,
             Self::AcquireRef(..)
             | Self::ReleaseRef(..)
             | Self::IncRef(..)
@@ -1011,7 +1007,6 @@ impl Command {
                     cookie: obj.strong_ref_addr.ptr() as binder_uintptr_t,
                 },
             ),
-            Self::Error(error_val) => self.write_command(memory_accessor, buffer, *error_val),
             Self::OnewayTransaction(data) | Self::Transaction { data, .. } | Self::Reply(data) => {
                 if let Some(security_context_buffer) = data.buffers.security_context.as_ref() {
                     #[repr(C, packed)]
@@ -1172,8 +1167,8 @@ pub enum TransactionError {
     /// A general failure, e.g. the transaction could not be allocated, or was rejected by SELinux.
     Failure(Errno),
 
-    /// The target process is dead.
-    Dead,
+    /// The target process is dead, with an optional errno for `BINDER_GET_EXTENDED_ERROR`.
+    Dead(Option<Errno>),
 
     /// The target process is frozen.
     Frozen,
@@ -1199,10 +1194,10 @@ impl TransactionError {
 
     pub fn extended_error(&self) -> binder_extended_error {
         let param = match self {
-            TransactionError::Malformed(err) | TransactionError::Failure(err) => {
-                err.return_value() as i32
-            }
-            TransactionError::Dead | TransactionError::Frozen => 0,
+            TransactionError::Malformed(err)
+            | TransactionError::Failure(err)
+            | TransactionError::Dead(Some(err)) => err.return_value() as i32,
+            TransactionError::Dead(None) | TransactionError::Frozen => 0,
         };
         binder_extended_error { id: 0, command: self.to_command().driver_return_code(), param }
     }
@@ -1210,10 +1205,8 @@ impl TransactionError {
     /// Returns the command that notifies a binder thread of the error.
     fn to_command(&self) -> Command {
         match self {
-            // Negate the value, as the binder runtime assumes error values are already negative.
-            TransactionError::Malformed(err) => Command::Error(err.return_value() as i32),
-            TransactionError::Failure(_) => Command::FailedReply,
-            TransactionError::Dead => Command::DeadReply,
+            TransactionError::Malformed(_) | TransactionError::Failure(_) => Command::FailedReply,
+            TransactionError::Dead(_) => Command::DeadReply,
             TransactionError::Frozen => Command::FrozenReply,
         }
     }
@@ -1223,7 +1216,7 @@ impl From<Errno> for TransactionError {
     fn from(errno: Errno) -> TransactionError {
         match errno.code {
             EACCES | EPERM => TransactionError::Failure(errno),
-            ESRCH => TransactionError::Dead,
+            ESRCH => TransactionError::Dead(None),
             _ => TransactionError::Malformed(errno),
         }
     }
