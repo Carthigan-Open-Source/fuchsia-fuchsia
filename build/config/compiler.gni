@@ -44,9 +44,13 @@ if (toolchain_environment == "kernel") {
   # Apply the global override for the optimization level to use, if set.
   if (optimize != false) {
     # but only with the following optimize modes
-    if (optimize == "sanitizer" || optimize == "profile" ||
-        optimize == "size_lto" || optimize == "size_thinlto" ||
-        optimize == "minimal") {
+    if (optimize == "size_lto" || optimize == "size_thinlto" ||
+        optimize == "minimal" ||
+        # When an uninstrumented variant is selected for user.basic, don't
+        # let the optimize override meant for instrumentation take effect.
+        ((optimize == "sanitizer" || optimize == "profile") &&
+         toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] !=
+         toolchain_variant.tags)) {
       _optimize = optimize
     } else {
       _optimize = "moderate"
