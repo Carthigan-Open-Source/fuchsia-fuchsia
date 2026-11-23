@@ -7,16 +7,17 @@
 #include <lib/fit/defer.h>
 #include <lib/syslog/cpp/macros.h>
 
-#include <charconv>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "src/developer/debug/ipc/records.h"
 #include "src/lib/fxl/strings/split_string.h"
+#include "src/lib/fxl/strings/string_number_conversions.h"
 #include "src/lib/fxl/strings/trim.h"
 #include "tools/symbolizer/symbolizer.h"
 
@@ -31,20 +32,56 @@ constexpr std::string_view kDartStackTraceMagic =
 
 constexpr std::string_view kElfTypeDelimiter = ":elf:";
 
-// Converts the string in dec or hex into an integer. Returns whether the conversion is complete.
-template <typename int_t>
-bool ParseInt(std::string_view string, int_t &i, int base = 10) {
-  if (string.empty())
-    return false;
+// Zero-allocation cursor over ':'-delimited markup payloads.
+class MarkupCursor {
+ public:
+  explicit constexpr MarkupCursor(std::string_view markup) : rest_(markup) {}
 
-  const char *begin = string.data();
-  const char *end = begin + string.size();
-  if (string.size() > 2 && string[0] == '0' && string[1] == 'x') {
-    base = 16;
-    begin += 2;
+  constexpr std::optional<std::string_view> ConsumeField() {
+    if (!rest_) {
+      return std::nullopt;
+    }
+    size_t colon = rest_->find(':');
+    if (colon == std::string_view::npos) {
+      std::string_view field = *rest_;
+      rest_ = std::nullopt;
+      return field;
+    }
+    std::string_view field = rest_->substr(0, colon);
+    rest_ = rest_->substr(colon + 1);
+    return field;
   }
-  return std::from_chars(begin, end, i, base).ptr == end;
-}
+
+  // Consumes the next field if it parses as a decimal or hex uint64_t.
+  std::optional<uint64_t> ConsumeUint64() {
+    std::optional<std::string_view> saved_rest = rest_;
+    auto field = ConsumeField();
+    if (!field) {
+      return std::nullopt;
+    }
+    bool is_hex = field->starts_with("0x") || field->starts_with("0X");
+    std::string_view digits = is_hex ? field->substr(2) : *field;
+    uint64_t value = 0;
+    if (!fxl::StringToNumberWithError(digits, &value, is_hex ? fxl::Base::k16 : fxl::Base::k10)) {
+      rest_ = saved_rest;
+      return std::nullopt;
+    }
+    return value;
+  }
+
+  constexpr std::optional<std::string_view> PeekField() const {
+    if (!rest_) {
+      return std::nullopt;
+    }
+    size_t colon = rest_->find(':');
+    return colon == std::string_view::npos ? *rest_ : rest_->substr(0, colon);
+  }
+
+  constexpr std::optional<std::string_view> Rest() const { return rest_; }
+
+ private:
+  std::optional<std::string_view> rest_;
+};
 
 }  // namespace
 
@@ -203,19 +240,23 @@ bool LogParser::ProcessNextLine() {
 }
 
 bool LogParser::ProcessMarkup(std::string_view markup, Symbolizer::StringOutputFn output) {
-  auto splitted = fxl::SplitString(markup, ":", fxl::kKeepWhitespace, fxl::kSplitWantAll);
-  if (splitted.empty()) {
+  if (markup.empty()) {
     return false;
   }
 
-  auto tag = splitted[0];
+  MarkupCursor cursor(markup);
+  auto tag_opt = cursor.ConsumeField();
+  if (!tag_opt) {
+    return false;
+  }
+  std::string_view tag = *tag_opt;
 
   if (tag == "reset") {
     auto type = Symbolizer::ResetType::kUnknown;
-    if (splitted.size() >= 2) {
-      if (splitted[1] == "begin") {
+    if (auto arg = cursor.ConsumeField()) {
+      if (*arg == "begin") {
         type = Symbolizer::ResetType::kBegin;
-      } else if (splitted[1] == "end") {
+      } else if (*arg == "end") {
         type = Symbolizer::ResetType::kEnd;
       }
     }
@@ -225,89 +266,74 @@ bool LogParser::ProcessMarkup(std::string_view markup, Symbolizer::StringOutputF
 
   if (tag == "module") {
     // module:0x{id}:{name}:elf:{build_id}(:extra)*
-    size_t first_colon = markup.find(':');
-    if (first_colon == std::string_view::npos)
+    auto id = cursor.ConsumeUint64();
+    auto rest = cursor.Rest();
+    if (!id || !rest) {
       return false;
-    size_t second_colon = markup.find(':', first_colon + 1);
-    if (second_colon == std::string_view::npos)
+    }
+
+    size_t elf_pos = rest->rfind(kElfTypeDelimiter);
+    if (elf_pos == std::string_view::npos) {
       return false;
+    }
 
-    std::string_view id_str = markup.substr(first_colon + 1, second_colon - first_colon - 1);
-    uint64_t id;
-    if (!ParseInt(id_str, id))
-      return false;
+    std::string_view name = rest->substr(0, elf_pos);
+    MarkupCursor build_id_cursor(rest->substr(elf_pos + kElfTypeDelimiter.size()));
+    std::string_view build_id = build_id_cursor.ConsumeField().value_or("");
 
-    std::string_view rest = markup.substr(second_colon + 1);
-    size_t elf_pos = rest.rfind(kElfTypeDelimiter);
-    if (elf_pos == std::string_view::npos)
-      return false;
-
-    std::string_view name = rest.substr(0, elf_pos);
-    std::string_view after_elf = rest.substr(elf_pos + kElfTypeDelimiter.size());
-
-    size_t next_colon = after_elf.find(':');
-    std::string_view build_id =
-        (next_colon == std::string_view::npos) ? after_elf : after_elf.substr(0, next_colon);
-
-    symbolizer_->Module(id, name, build_id);
+    symbolizer_->Module(*id, name, build_id);
     return true;
   }
 
   if (tag == "mmap") {
     // mmap:0x{address}:0x{size}:load:0x{module_id}:r?w?x?:0x{module_offset}
-    if (splitted.size() < 7)
+    auto address = cursor.ConsumeUint64();
+    auto size = address ? cursor.ConsumeUint64() : std::nullopt;
+    auto load_str = size ? cursor.ConsumeField() : std::nullopt;
+    auto module_id = load_str == "load" ? cursor.ConsumeUint64() : std::nullopt;
+    auto perms = module_id ? cursor.ConsumeField() : std::nullopt;
+    auto module_offset = perms ? cursor.ConsumeUint64() : std::nullopt;
+    if (!address || !size || !module_id || !perms || !module_offset) {
       return false;
+    }
 
-    uint64_t address;
-    uint64_t size;
-    uint64_t module_id;
-    uint64_t module_offset;
-
-    if (!ParseInt(splitted[1], address) || !ParseInt(splitted[2], size) ||
-        !ParseInt(splitted[4], module_id) || !ParseInt(splitted[6], module_offset) ||
-        splitted[3] != "load")
-      return false;
-
-    symbolizer_->MMap(address, size, module_id, splitted[5], module_offset, std::move(output));
+    symbolizer_->MMap(*address, *size, *module_id, *perms, *module_offset, std::move(output));
     return true;
   }
 
   if (tag == "bt") {
     // bt:{frame_id}:{address}(:ra|:pc)?(:msg)?
-    if (splitted.size() < 3)
+    auto frame_id = cursor.ConsumeUint64();
+    auto address = frame_id ? cursor.ConsumeUint64() : std::nullopt;
+    if (!frame_id || !address) {
       return false;
+    }
 
-    int frame_id;
-    uint64_t address;
     debug_ipc::StackFrame::AddressType type = debug_ipc::StackFrame::AddressType::kUnknown;
-    std::string_view message;
-
-    if (!ParseInt(splitted[1], frame_id) || !ParseInt(splitted[2], address))
-      return false;
-
-    // Optional suffix(es).
-    if (splitted.size() >= 4) {
-      if (splitted[3] == "ra") {
+    if (auto next = cursor.PeekField()) {
+      if (*next == "ra") {
         type = debug_ipc::StackFrame::AddressType::kReturn;
-      } else if (splitted[3] == "pc") {
+        cursor.ConsumeField();
+      } else if (*next == "pc") {
         type = debug_ipc::StackFrame::AddressType::kExact;
-      } else {
-        message = splitted[3];
-      }
-      if (splitted.size() >= 5) {
-        message = splitted[4];
+        cursor.ConsumeField();
       }
     }
-    symbolizer_->Backtrace(frame_id, address, type, message, std::move(output));
+
+    std::string_view message = cursor.Rest().value_or("");
+    symbolizer_->Backtrace(*frame_id, *address, type, message, std::move(output));
     return true;
   }
 
   if (tag == "dumpfile") {
     // dumpfile:{type}:{name}
-    if (splitted.size() < 3)
+    auto type = cursor.ConsumeField();
+    auto name = cursor.Rest();
+    if (!type || !name) {
       return false;
+    }
 
-    symbolizer_->DumpFile(splitted[1], splitted[2]);
+    symbolizer_->DumpFile(*type, *name);
     return true;
   }
 
@@ -331,7 +357,7 @@ bool LogParser::ProcessDart(std::string_view line, Symbolizer::StringOutputFn ou
   } else if (splitted.size() == 4 && splitted[0] == "isolate_dso_base:") {
     // isolate_dso_base: f2e4c8000, vm_dso_base: f2e4c8000
     uint64_t address;
-    if (!ParseInt(splitted[3], address, 16)) {
+    if (!fxl::StringToNumberWithError(splitted[3], &address, fxl::Base::k16)) {
       return false;
     }
     symbolizer_->MMap(address, kModuleSize, kModuleId, "", 0, std::move(output));
@@ -343,10 +369,10 @@ bool LogParser::ProcessDart(std::string_view line, Symbolizer::StringOutputFn ou
     // #00 abs 0000000f2fbb51c7 virt 00000000016ed1c7 _kDartIsolateSnapshotInstructions+0x1bc367
     uint64_t frame_id;
     uint64_t address;
-    if (!ParseInt(splitted[0].substr(1), frame_id)) {
+    if (!fxl::StringToNumberWithError(splitted[0].substr(1), &frame_id)) {
       return false;
     }
-    if (!ParseInt(splitted[2], address, 16)) {
+    if (!fxl::StringToNumberWithError(splitted[2], &address, fxl::Base::k16)) {
       return false;
     }
     symbolizer_->Backtrace(frame_id, address, debug_ipc::StackFrame::AddressType::kUnknown, "",

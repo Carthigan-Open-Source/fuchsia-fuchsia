@@ -87,6 +87,16 @@ TEST_F(LogParserTest, Module) {
 TEST_F(LogParserTest, MMap) {
   EXPECT_CALL(symbolizer_, MMap(0xbb57d35000, 0x2000, 0, "r", 0, _));
   ProcessOneLine("{{{mmap:0xbb57d35000:0x2000:load:0:r:0}}}");
+  ASSERT_EQ(output_.str(), "");
+
+  EXPECT_CALL(symbolizer_, MMap).Times(0);
+  ProcessOneLine("{{{mmap:bad:0x2000:load:0:r:0}}}");
+  ProcessOneLine("{{{mmap:0xbb57d35000:0x2000:tls:0:r:0}}}");
+  ProcessOneLine("{{{mmap:0xbb57d35000:0x2000:load:0:r}}}");
+  EXPECT_EQ(output_.str(),
+            "{{{mmap:bad:0x2000:load:0:r:0}}}\n"
+            "{{{mmap:0xbb57d35000:0x2000:tls:0:r:0}}}\n"
+            "{{{mmap:0xbb57d35000:0x2000:load:0:r}}}\n");
 }
 
 TEST_F(LogParserTest, Backtrace) {
@@ -102,12 +112,41 @@ TEST_F(LogParserTest, Backtrace) {
   EXPECT_CALL(symbolizer_, Backtrace(1, 0xbb57d370b0, debug_ipc::StackFrame::AddressType::kExact,
                                      "sp 0x3f540e65ef0", _));
   ProcessOneLine("{{{bt:1:0xbb57d370b0:pc:sp 0x3f540e65ef0}}}");
+  EXPECT_CALL(symbolizer_, Backtrace(1, 0xbb57d370b0, debug_ipc::StackFrame::AddressType::kReturn,
+                                     "from CFI: detail", _));
+  ProcessOneLine("{{{bt:1:0xbb57d370b0:ra:from CFI: detail}}}");
+  EXPECT_CALL(symbolizer_, Backtrace(1, 0xbb57d370b0, debug_ipc::StackFrame::AddressType::kUnknown,
+                                     "sp:0x3f540e65ef0:extra", _));
+  ProcessOneLine("{{{bt:1:0xbb57d370b0:sp:0x3f540e65ef0:extra}}}");
+  EXPECT_CALL(symbolizer_, Backtrace(1, 0xbb57d370b0, debug_ipc::StackFrame::AddressType::kExact,
+                                     ":leading", _));
+  ProcessOneLine("{{{bt:1:0xbb57d370b0:pc::leading}}}");
+  EXPECT_CALL(symbolizer_,
+              Backtrace(1, 0xbb57d370b0, debug_ipc::StackFrame::AddressType::kUnknown, "", _));
+  ProcessOneLine("{{{bt:1:0Xbb57d370b0}}}");
   ASSERT_EQ(output_.str(), "");
+
+  // Reject overflowed, bare "0x", and negative integer fields.
+  EXPECT_CALL(symbolizer_, Backtrace).Times(0);
+  ProcessOneLine("{{{bt:1:0x10000000000000000}}}");
+  ProcessOneLine("{{{bt:99999999999999999999999:0x1000}}}");
+  ProcessOneLine("{{{bt:1:0x}}}");
+  ProcessOneLine("{{{bt:-1:0x1000}}}");
+  EXPECT_EQ(output_.str(),
+            "{{{bt:1:0x10000000000000000}}}\n"
+            "{{{bt:99999999999999999999999:0x1000}}}\n"
+            "{{{bt:1:0x}}}\n"
+            "{{{bt:-1:0x1000}}}\n");
 }
 
 TEST_F(LogParserTest, DumpFile) {
   EXPECT_CALL(symbolizer_, DumpFile("type", "name"));
   ProcessOneLine("{{{dumpfile:type:name}}}");
+  EXPECT_CALL(symbolizer_, DumpFile("sancov", "dir:file:8675"));
+  ProcessOneLine("{{{dumpfile:sancov:dir:file:8675}}}");
+  EXPECT_CALL(symbolizer_, DumpFile).Times(0);
+  ProcessOneLine("{{{dumpfile:missing_name}}}");
+  ASSERT_EQ(output_.str(), "{{{dumpfile:missing_name}}}\n");
 }
 
 TEST_F(LogParserTest, MultipleMarkup) {
