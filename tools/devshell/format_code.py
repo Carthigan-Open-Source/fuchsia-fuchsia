@@ -108,13 +108,7 @@ def _parse_args(
     return args, shac_args
 
 
-def main(argv: Sequence[str]) -> None:
-    """Parses CLI arguments for `fx format-code` and runs SHAC formatters.
-
-    Args:
-        argv: Command-line arguments.
-    """
-    args, extra_args = _parse_args(argv)
+def _run(args: argparse.Namespace, extra_args: Sequence[str]) -> None:
     fuchsia_dir, build_dir, cwd = shac_runner.resolve_workspace_paths(
         _SCRIPT_DIR.parents[1]
     )
@@ -123,7 +117,9 @@ def main(argv: Sequence[str]) -> None:
     skip_checks = shac_runner.split_comma_separated(args.skip)
 
     if args.emit:
-        extra_args = (*extra_args, "--emit")
+        shac_extra_args = (*extra_args, "--emit")
+    else:
+        shac_extra_args = extra_args
 
     explicit_files: Collection[str] | None
     if args.files or args.explicit_files:
@@ -144,11 +140,24 @@ def main(argv: Sequence[str]) -> None:
         only_checks=only_checks,
         skip_checks=skip_checks,
         explicit_files=explicit_files,
-        extra_args=extra_args,
+        extra_args=shac_extra_args,
         verbose=args.verbose,
         dry_run=args.dry_run,
     )
 
 
+def main(argv: Sequence[str]) -> int:
+    """Parses CLI arguments for `fx format-code` and runs SHAC formatters.
+
+    Args:
+        argv: Command-line arguments.
+
+    Returns:
+        Exit status code.
+    """
+    args, extra_args = _parse_args(argv)
+    return shac_runner.cli_exit_status(lambda: _run(args, extra_args))
+
+
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

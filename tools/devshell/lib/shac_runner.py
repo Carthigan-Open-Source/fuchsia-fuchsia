@@ -11,11 +11,12 @@ import os
 import pathlib
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import types
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 import scm
 
@@ -704,3 +705,59 @@ def run_shac(
             subprocess.run(
                 command, cwd=group.repo_root, env=shac_env, check=True
             )
+
+
+def _exit_by_sigint() -> int:
+    """Terminates the current process with SIGINT for POSIX cooperative exit."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            stream.flush()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    return 130
+
+
+def cli_exit_status(action: Callable[[], None]) -> int:
+    """Runs `action` and translates expected CLI errors into POSIX exit codes.
+
+    Subprocess failures from `fx build`, `shac`, or `git` exit with the child
+    process's exit status instead of printing a Python traceback. If the failing
+    subprocess captured stderr (such as `git rev-parse`) or carries exception
+    notes (such as skipped reactive rebuild notices), those are forwarded to
+    `sys.stderr`. `SIGINT` (either `KeyboardInterrupt` or a child dying from
+    `SIGINT`) re-raises `SIGINT` with `SIG_DFL` so calling shells observe
+    `WIFSIGNALED` and abort loops properly.
+
+    Args:
+        action: Zero-argument callable executing the CLI body.
+
+    Returns:
+        POSIX exit status (`0` on success, non-zero on failure).
+    """
+    try:
+        action()
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            if isinstance(error.stderr, bytes):
+                stderr_text = error.stderr.decode("utf-8", errors="replace")
+            else:
+                stderr_text = error.stderr
+            with contextlib.suppress(OSError, ValueError):
+                sys.stderr.write(stderr_text)
+                if not stderr_text.endswith("\n"):
+                    sys.stderr.write("\n")
+        for note in getattr(error, "__notes__", ()):
+            with contextlib.suppress(OSError, ValueError):
+                print(note, file=sys.stderr)
+        if error.returncode == -signal.SIGINT:
+            return _exit_by_sigint()
+        if error.returncode < 0:
+            return 128 - error.returncode
+        return error.returncode if error.returncode > 0 else 1
+    except OSError as error:
+        with contextlib.suppress(OSError, ValueError):
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return _exit_by_sigint()
+    return 0

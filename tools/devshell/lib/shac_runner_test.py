@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1978,6 +1979,141 @@ class ShacRunnerTest(unittest.TestCase):
                 all_repos=True,
             )
         self.assertEqual(mock_subprocess.run.call_count, 4)
+
+    def test_cli_exit_status_returns_zero_on_success(self) -> None:
+        action = mock.MagicMock()
+        exit_code = shac_runner.cli_exit_status(action)
+        self.assertEqual(exit_code, 0)
+        action.assert_called_once_with()
+
+    def test_cli_exit_status_returns_subprocess_exit_code(self) -> None:
+        action = mock.MagicMock(
+            side_effect=subprocess.CalledProcessError(
+                returncode=2, cmd=("shac", "fmt")
+            )
+        )
+        with mock.patch.object(
+            sys, "stderr", new_callable=io.StringIO
+        ) as mock_stderr:
+            exit_code = shac_runner.cli_exit_status(action)
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(mock_stderr.getvalue(), "")
+
+    def test_cli_exit_status_forwards_captured_stderr(self) -> None:
+        for captured_stderr, expected in (
+            ("fatal: not a git repository\n", "fatal: not a git repository\n"),
+            ("fatal: no trailing newline", "fatal: no trailing newline\n"),
+            (b"fatal: bytes stderr", "fatal: bytes stderr\n"),
+            (b"bad\xffutf8", "bad\ufffdutf8\n"),
+            ("", ""),
+            (b"", ""),
+        ):
+            with self.subTest(captured_stderr=captured_stderr):
+                action = mock.MagicMock(
+                    side_effect=subprocess.CalledProcessError(
+                        returncode=128,
+                        cmd=("git", "rev-parse", "--show-toplevel"),
+                        stderr=captured_stderr,
+                    )
+                )
+                with mock.patch.object(
+                    sys, "stderr", new_callable=io.StringIO
+                ) as mock_stderr:
+                    exit_code = shac_runner.cli_exit_status(action)
+                self.assertEqual(exit_code, 128)
+                self.assertEqual(mock_stderr.getvalue(), expected)
+
+    def test_cli_exit_status_translates_non_sigint_signals_and_zero_code(
+        self,
+    ) -> None:
+        for returncode, expected_exit_code in (
+            (-signal.SIGTERM, 128 + signal.SIGTERM),
+            (0, 1),
+        ):
+            with self.subTest(returncode=returncode):
+                action = mock.MagicMock(
+                    side_effect=subprocess.CalledProcessError(
+                        returncode=returncode, cmd=("shac", "fmt")
+                    )
+                )
+                exit_code = shac_runner.cli_exit_status(action)
+                self.assertEqual(exit_code, expected_exit_code)
+
+    def test_cli_exit_status_handles_os_error(self) -> None:
+        for error, expected_message in (
+            (
+                FileNotFoundError("shac binary not found."),
+                "ERROR: shac binary not found.\n",
+            ),
+            (
+                PermissionError("permission denied"),
+                "ERROR: permission denied\n",
+            ),
+        ):
+            with self.subTest(error=error):
+                action = mock.MagicMock(side_effect=error)
+                with mock.patch.object(
+                    sys, "stderr", new_callable=io.StringIO
+                ) as mock_stderr:
+                    exit_code = shac_runner.cli_exit_status(action)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(mock_stderr.getvalue(), expected_message)
+
+    def test_cli_exit_status_reraises_sigint_for_cooperative_exit(self) -> None:
+        for side_effect in (
+            KeyboardInterrupt(),
+            subprocess.CalledProcessError(
+                returncode=-signal.SIGINT, cmd=("shac", "fmt")
+            ),
+        ):
+            with self.subTest(side_effect=type(side_effect).__name__):
+                action = mock.MagicMock(side_effect=side_effect)
+                with (
+                    mock.patch.object(
+                        signal, "signal", autospec=True
+                    ) as mock_signal,
+                    mock.patch.object(os, "kill", autospec=True) as mock_kill,
+                ):
+                    exit_code = shac_runner.cli_exit_status(action)
+                mock_signal.assert_called_once_with(
+                    signal.SIGINT, signal.SIG_DFL
+                )
+                mock_kill.assert_called_once_with(os.getpid(), signal.SIGINT)
+                self.assertEqual(exit_code, 130)
+
+    def test_cli_exit_status_sigint_suppresses_broken_pipe_on_flush(
+        self,
+    ) -> None:
+        action = mock.MagicMock(side_effect=KeyboardInterrupt)
+        mock_stdout = mock.create_autospec(io.TextIOBase, instance=True)
+        mock_stdout.flush.side_effect = BrokenPipeError("broken pipe")
+        mock_stderr = mock.create_autospec(io.TextIOBase, instance=True)
+        with (
+            mock.patch.object(sys, "stdout", mock_stdout),
+            mock.patch.object(sys, "stderr", mock_stderr),
+            mock.patch.object(signal, "signal", autospec=True) as mock_signal,
+            mock.patch.object(os, "kill", autospec=True) as mock_kill,
+        ):
+            exit_code = shac_runner.cli_exit_status(action)
+        mock_stdout.flush.assert_called_once_with()
+        mock_stderr.flush.assert_called_once_with()
+        mock_signal.assert_called_once_with(signal.SIGINT, signal.SIG_DFL)
+        mock_kill.assert_called_once_with(os.getpid(), signal.SIGINT)
+        self.assertEqual(exit_code, 130)
+
+    def test_cli_exit_status_forwards_exception_notes(self) -> None:
+        error = subprocess.CalledProcessError(returncode=1, cmd=("shac", "fmt"))
+        error.add_note("Note: skipped rebuilding tools because build lock held")
+        action = mock.MagicMock(side_effect=error)
+        with mock.patch.object(
+            sys, "stderr", new_callable=io.StringIO
+        ) as mock_stderr:
+            exit_code = shac_runner.cli_exit_status(action)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            mock_stderr.getvalue(),
+            "Note: skipped rebuilding tools because build lock held\n",
+        )
 
 
 if __name__ == "__main__":

@@ -115,4 +115,17 @@ TEST_fx-format-code-args-flag-retired() {
   BT_EXPECT grep -q -E '"fx gn format out/default/args.gn"' "${err}"
 }
 
+# Ensure that a shac failure propagates its exit status without a Python traceback.
+TEST_fx-format-code-shac-failure-no-traceback() {
+  local err="${BT_TEMP_DIR}/_fx_format_code_stderr"
+  echo "shac: fail: synthetic formatting error" > "${BT_TEMP_DIR}/${MOCK_SHAC}.mock_stderr"
+  echo "2" > "${BT_TEMP_DIR}/${MOCK_SHAC}.mock_status"
+  local status=0
+  "${fx}" format-code > /dev/null 2> "${err}" || status=$?
+  BT_EXPECT_EQ "${status}" 2
+  BT_EXPECT grep -q '"shac: fail: synthetic formatting error"' "${err}"
+  BT_EXPECT_FAIL grep -q '"Traceback"' "${err}"
+  BT_EXPECT_FAIL grep -q '"CalledProcessError"' "${err}"
+}
+
 BT_RUN_TESTS "$@"

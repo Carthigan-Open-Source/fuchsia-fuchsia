@@ -94,13 +94,7 @@ def _parse_args(
     return args, tuple(extra_args)
 
 
-def main(argv: Sequence[str]) -> None:
-    """Parses CLI arguments for `fx lint` and runs SHAC checks.
-
-    Args:
-        argv: Command-line arguments.
-    """
-    args, extra_args = _parse_args(argv)
+def _run(args: argparse.Namespace, extra_args: Sequence[str]) -> None:
     fuchsia_dir, build_dir, cwd = shac_runner.resolve_workspace_paths(
         _SCRIPT_DIR.parents[1]
     )
@@ -134,5 +128,18 @@ def main(argv: Sequence[str]) -> None:
     )
 
 
+def main(argv: Sequence[str]) -> int:
+    """Parses CLI arguments for `fx lint` and runs SHAC checks.
+
+    Args:
+        argv: Command-line arguments.
+
+    Returns:
+        Exit status code.
+    """
+    args, extra_args = _parse_args(argv)
+    return shac_runner.cli_exit_status(lambda: _run(args, extra_args))
+
+
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))
