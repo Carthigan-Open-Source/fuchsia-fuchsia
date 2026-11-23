@@ -335,7 +335,6 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
         await super().setup_class()
 
         self.snapshot_on = fuchsia_base_test.SnapshotOn.NEVER
-        self.tracing_on = fuchsia_base_test.TracingOn.NEVER
 
         # Warm up cached persistent properties needed by Mobly test metadata.
         # These resolve over ffx, which stops working once the USB functions

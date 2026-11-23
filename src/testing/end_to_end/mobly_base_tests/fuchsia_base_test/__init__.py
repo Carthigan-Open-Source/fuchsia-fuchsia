@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Async Fuchsia base test class."""
 
+import asyncio
 import enum
 import logging
 import os
@@ -14,6 +15,7 @@ import mobly_logger_extension
 from honeydew import errors
 from honeydew.auxiliary_devices.power_switch import power_switch
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.typing import custom_types
 from mobly import config_parser as mobly_config_parser
@@ -36,6 +38,8 @@ HEALTH_CHECK_FAILURE_MESSAGE = (
 # in teardown_class. A reachable device responds well within a second; this
 # bound only matters for devices that are actually powered off or wedged.
 _DEVICE_REACHABLE_TIMEOUT_SEC: int = 10
+# Timeout of the ADB connection check before collecting an adb bugreport.
+_ADB_BUGREPORT_CHECK_TIMEOUT_SECS: float = 10.0
 
 
 class SnapshotOn(enum.StrEnum):
@@ -57,10 +61,12 @@ class SnapshotOn(enum.StrEnum):
     NEVER = "never"
 
 
-class TracingOn(enum.StrEnum):
-    """Tracing behavior for tests.
+class AdbBugreportOn(enum.StrEnum):
+    """How often we need to collect an adb bugreport from Android devices.
 
-    This user param does not support any tests that reboot the device.
+    Only applies to devices in `fuchsia_devices` that are honeydew
+    `AndroidDevice`s. Collecting a bugreport takes several minutes, so
+    collecting one per test case can significantly increase test runtime.
     """
 
     # Once per test case.
@@ -75,7 +81,7 @@ class TracingOn(enum.StrEnum):
     # Once per test class on failure only.
     TEARDOWN_CLASS_ON_FAIL = "teardown_class_on_fail"
 
-    # Do not collect
+    # Do not collect bugreports.
     NEVER = "never"
 
 
@@ -92,7 +98,7 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
     dut: fuchsia_device.FuchsiaDevice
     test_case_path: str
     snapshot_on: SnapshotOn
-    tracing_on: TracingOn
+    adb_bugreport_on: AdbBugreportOn
 
     @property
     def test(self) -> FuchsiaBaseTest:
@@ -121,7 +127,7 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
         self.fuchsia_devices = self.test.fuchsia_devices
         self.test_case_path = self.test.test_case_path
         self.snapshot_on = self.test.snapshot_on
-        self.tracing_on = self.test.tracing_on
+        self.adb_bugreport_on = self.test.adb_bugreport_on
         self.dut = self.fuchsia_devices[0]
 
     # Copy public methods from FuchsiaBaseTest
@@ -137,23 +143,24 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         dut: The first FuchsiaDevice object in `fuchsia_devices`.
         test_case_path: Directory pointing to a specific test case artifacts.
         snapshot_on: `snapshot_on` test param value converted into SnapshotOn Enum.
-        tracing_on: `tracing_on` test param value converted into TracingOn Enum.
+        adb_bugreport_on: `adb_bugreport_on` test param value converted into
+            AdbBugreportOn Enum.
 
     Optional Mobly Test Params:
         snapshot_on (str): One of "teardown_class", "teardown_class_on_fail",
             "teardown_test", "on_fail".
             Default value is "teardown_class_on_fail".
-        tracing_on (str): One of "teardown_class", "teardown_class_on_fail",
-            "teardown_test", "on_fail", "never".
-            Default value is "never"
+        adb_bugreport_on (str): One of "teardown_class",
+            "teardown_class_on_fail", "teardown_test", "teardown_test_on_fail",
+            "never". Only applies to Android devices.
+            Default value is "never".
     """
 
     fuchsia_devices: list[fuchsia_device.FuchsiaDevice] = []
     dut: fuchsia_device.FuchsiaDevice
     test_case_path: str = ""
     snapshot_on: SnapshotOn = SnapshotOn.TEARDOWN_CLASS_ON_FAIL
-    tracing_on: TracingOn = TracingOn.NEVER
-    trace_categories: list[str] | None = None
+    adb_bugreport_on: AdbBugreportOn = AdbBugreportOn.NEVER
 
     def __init__(
         self, mobly_configs: mobly_config_parser.TestRunConfig
@@ -171,23 +178,14 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         It does the following things:
             * Reads user params passed to the test
             * Instantiates all fuchsia devices into self.fuchsia_devices (as async devices)
-            * Instantiates and starts tracing if specified in the user params
         """
 
-        self._process_metric_user_params()  # Sets self.tracing_on and self.snapshot_on
+        self._process_metric_user_params()
 
         self.fuchsia_devices = await self.register_controller(
             fuchsia_device_mobly_controller,
         )
         self.dut = self.fuchsia_devices[0]
-
-        if (
-            self.tracing_on == TracingOn.TEARDOWN_CLASS
-            or self.tracing_on == TracingOn.TEARDOWN_CLASS_ON_FAIL
-        ):
-            for device in self.fuchsia_devices:
-                device.tracing.initialize(categories=self.trace_categories)
-                await device.tracing.start()
 
     async def setup_test(self) -> None:
         """setup_test is called once before running each test.
@@ -195,7 +193,6 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         It does the following things:
             * Stores the current test case path into self.test_case_path
             * Logs a info message onto device that test case has started.
-            * Instantiates and starts tracing if specified in the user params
         """
         self._devices_not_healthy = False
 
@@ -207,17 +204,6 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             f"Lacewing test case...",
             level=custom_types.LEVEL.INFO,
         )
-        for device in self.fuchsia_devices:
-            if (
-                not device.tracing.is_active()
-                and not device.tracing.is_session_initialized()
-            ):
-                if (
-                    self.tracing_on == TracingOn.TEARDOWN_TEST
-                    or self.tracing_on == TracingOn.TEARDOWN_TEST_ON_FAIL
-                ):
-                    device.tracing.initialize(categories=self.trace_categories)
-                    await device.tracing.start()
 
     async def teardown_test(self) -> None:
         """teardown_test is called once after running each test.
@@ -226,6 +212,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             * Takes snapshot of all the fuchsia devices and stores it under
               test case directory if `snapshot_on` test param is set to
               "teardown_test"
+            * Collects an adb bugreport from all the Android devices and stores
+              it under test case directory if `adb_bugreport_on` test param is
+              set to "teardown_test".
             * Logs a info message onto device that test case has ended.
         """
         await self._health_check_and_recover()
@@ -233,19 +222,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if self.snapshot_on == SnapshotOn.TEARDOWN_TEST:
             await self._collect_snapshot(directory=self.test_case_path)
 
-        _LOGGER.info("Closing any active tracing sessions.")
-        for device in self.fuchsia_devices:
-            if (
-                device.tracing.is_active()
-                and device.tracing.is_session_initialized()
-            ):
-                if self.tracing_on == TracingOn.TEARDOWN_TEST:
-                    await device.tracing.stop()
-                    await device.tracing.terminate_and_download(
-                        directory=self.test_case_path
-                    )
+        if self.adb_bugreport_on == AdbBugreportOn.TEARDOWN_TEST:
+            await self._collect_adb_bugreports(directory=self.test_case_path)
 
-        _LOGGER.info("Completed closing active tracing sessions.")
         await self._log_message_to_devices(
             message=f"Finished executing '{self.current_test_info.name}' "
             f"Lacewing test case...",
@@ -265,33 +244,15 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             * Takes snapshot of all the fuchsia devices and stores it under
               "<log_path>/teardown_class<_on_fail>" directory if `snapshot_on`
               test param is set to "teardown_class" or "teardown_class_on_fail".
-            * Stops, terminates and downloads the trace data for all devices and stores
-              it under "<log_path>/teardown_class<_on_fail>" directory if `tracing_on`
-              test param is set to "teardown_class" or "teardown_class_on_fail".
+            * Collects an adb bugreport from all the Android devices and stores
+              it under "<log_path>/teardown_class" directory if
+              `adb_bugreport_on` test param is set to "teardown_class" or
+              "teardown_class_on_fail".
             * Powers on the configured power switch outlet and USB power hub
               port of any Fuchsia device that is no longer reachable, so that
               a test which leaves a device powered off does not poison the
               rest of the shard.
         """
-        for device in self.fuchsia_devices:
-            if (
-                device.tracing.is_active()
-                and device.tracing.is_session_initialized()
-            ):
-                if self.tracing_on == TracingOn.TEARDOWN_CLASS:
-                    await device.tracing.stop()
-                    await device.tracing.terminate_and_download(
-                        directory=self._teardown_class_artifacts
-                    )
-                elif (
-                    self.tracing_on == TracingOn.TEARDOWN_CLASS_ON_FAIL
-                    and self._any_test_failed
-                ):
-                    await device.tracing.stop()
-                    await device.tracing.terminate_and_download(
-                        directory=self._teardown_class_artifacts
-                    )
-
         if self.snapshot_on == SnapshotOn.TEARDOWN_CLASS:
             await self._collect_snapshot(
                 directory=self._teardown_class_artifacts
@@ -301,6 +262,14 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             and self._any_test_failed
         ):
             await self._collect_snapshot(
+                directory=self._teardown_class_artifacts
+            )
+
+        if self.adb_bugreport_on == AdbBugreportOn.TEARDOWN_CLASS or (
+            self.adb_bugreport_on == AdbBugreportOn.TEARDOWN_CLASS_ON_FAIL
+            and self._any_test_failed
+        ):
+            await self._collect_adb_bugreports(
                 directory=self._teardown_class_artifacts
             )
 
@@ -377,6 +346,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             * Takes snapshot of all the fuchsia devices and stores it under
               test case directory if `snapshot_on` test param is set to
               "on_fail"
+            * Collects an adb bugreport from all the Android devices and stores
+              it under test case directory if `adb_bugreport_on` test param is
+              set to "teardown_test_on_fail".
         """
         self._any_test_failed = True
 
@@ -395,16 +367,8 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if self.snapshot_on == SnapshotOn.TEARDOWN_TEST_ON_FAIL:
             await self._collect_snapshot(directory=self.test_case_path)
 
-        for device in self.fuchsia_devices:
-            if (
-                device.tracing.is_active()
-                and device.tracing.is_session_initialized()
-            ):
-                if self.tracing_on == TracingOn.TEARDOWN_TEST_ON_FAIL:
-                    await device.tracing.stop()
-                    await device.tracing.terminate_and_download(
-                        directory=self.test_case_path
-                    )
+        if self.adb_bugreport_on == AdbBugreportOn.TEARDOWN_TEST_ON_FAIL:
+            await self._collect_adb_bugreports(directory=self.test_case_path)
 
     def output_dir(self) -> pathlib.Path:
         if getattr(self, "test_case_path", None):
@@ -457,6 +421,72 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                     fx_device.device_name,
                     err,
                 )
+
+    async def _collect_adb_bugreports(self, directory: str) -> None:
+        """Collects an adb bugreport from all the Android devices in
+        `fuchsia_devices` and stores them in the directory specified.
+
+        The bugreports are collected concurrently, each in a thread, since
+        `adb bugreport` takes several minutes and would otherwise block the
+        event loop. Devices that are not honeydew `AndroidDevice`s are
+        skipped, as are devices whose ADB connection does not respond within
+        `_ADB_BUGREPORT_CHECK_TIMEOUT_SECS`, since `adb bugreport` has no
+        timeout of its own.
+
+        Args:
+            directory: Absolute path on the host where the bugreport files need
+                to be saved.
+        """
+        if not hasattr(self, "fuchsia_devices"):
+            return
+
+        android_devices: list[android_device.AndroidDevice] = [
+            fx_device
+            for fx_device in self.fuchsia_devices
+            if isinstance(fx_device, android_device.AndroidDevice)
+        ]
+        if not android_devices:
+            return
+        _LOGGER.info(
+            "Collecting adb bugreports of all the Android devices in '%s'...",
+            self.adb_bugreport_on.value,
+        )
+        await asyncio.gather(
+            *(
+                self._collect_adb_bugreport(fx_device, directory)
+                for fx_device in android_devices
+            )
+        )
+
+    async def _collect_adb_bugreport(
+        self, fx_device: android_device.AndroidDevice, directory: str
+    ) -> None:
+        """Collects an adb bugreport from an Android device, best-effort.
+
+        Args:
+            fx_device: Android device to collect the bugreport from.
+            directory: Absolute path on the host where the bugreport file
+                needs to be saved.
+        """
+        try:
+            # Run on the event loop thread: ADB recovery (e.g. on first access
+            # of `fx_device.adb`) can run a health check, which needs the main
+            # thread for its time limit.
+            fx_device.adb.check_connection(
+                timeout=_ADB_BUGREPORT_CHECK_TIMEOUT_SECS, attempts=1
+            )
+            diagnostics = fx_device.diagnostics
+            # `save_bugreport()` runs a single ADB command attempt, without
+            # ADB recovery, so it can run in a thread.
+            await asyncio.to_thread(
+                diagnostics.save_bugreport, directory=directory
+            )
+        except (OSError, errors.HoneydewError) as err:
+            _LOGGER.exception(
+                "Unable to collect adb bugreport of %s. Failed with error: %s",
+                fx_device.device_name,
+                err,
+            )
 
     def _get_controller_configs(
         self, controller_type: str
@@ -587,13 +617,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
                 self.snapshot_on = SnapshotOn(
                     self.user_params["snapshot_on"].lower()
                 )
-            if "tracing_on" in self.user_params:
-                self.tracing_on = TracingOn(
-                    self.user_params["tracing_on"].lower()
+            if "adb_bugreport_on" in self.user_params:
+                self.adb_bugreport_on = AdbBugreportOn(
+                    self.user_params["adb_bugreport_on"].lower()
                 )
-            if "trace_categories" in self.user_params:
-                self.trace_categories = self.user_params["trace_categories"]
-                if not isinstance(self.trace_categories, list):
-                    raise ValueError("trace_categories must be a list")
         except ValueError as e:
             raise signals.TestAbortClass("invalid metric user_param") from e
