@@ -30,7 +30,8 @@ use crate::constants::{
     PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
     PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR,
     PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION,
-    POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON, WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON, URGENT_BKOP_THRESHOLD,
+    WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::UfsController;
 use crate::descriptors::{
@@ -91,8 +92,8 @@ struct LinkCaps {
 #[derive(Debug)]
 pub struct DeviceManager {
     pub quirks: HostQuirks,
-    /// Hardware auto-hibernate idle timer in microseconds (`0` disables it); restored on return
-    /// to `Active`.
+    /// Hardware auto-hibernate idle timer in microseconds (`0` disables auto-hibernate or
+    /// indicates `CAP.AUTOH8` is unsupported); restored on return to `Active`.
     pub auto_hibernate_timer_us: u32,
     /// Time allotted to drain in-flight client IO before entering system low power.
     pub drain_inflight_timeout: zx::MonotonicDuration,
@@ -111,6 +112,20 @@ pub struct DeviceManager {
     /// and `fWriteBoosterBufferFlushDuringHibernate` take `Index = 00h` for shared buffers and
     /// `Index = dedicated_lun` for LU-dedicated buffers.
     pub write_booster_buffer_lun: u8,
+    /// Turns `LinkIdle` off until the next boot.
+    ///
+    /// Set when the PHY does not support the vote (no reset), or when an entry fails after touching
+    /// the hardware. That failure costs a full hardware reset, so without this flag idle would loop
+    /// on `reset_hardware`. Skipping `LinkIdle` while auto-hibernate has not settled or client IO
+    /// intervenes leaves it clear.
+    pub link_idle_disabled: bool,
+    /// Turns runtime `Sleep` off until the next boot.
+    ///
+    /// Set when an entry or exit fails after touching the hardware. That failure costs a full
+    /// hardware reset, so without this flag idle would loop on `reset_hardware`. An entry that is
+    /// not ready yet waits for the next attempt, and a deferral query error ends only the current
+    /// idle period; neither sets it.
+    pub runtime_sleep_disabled: bool,
     /// Bound LUNs (including well-known LUNs such as RPMB) whose Unit Attention state is cleared
     /// after a `PowerDown` resume.
     pub bound_luns: Vec<u8>,
@@ -133,6 +148,8 @@ impl DeviceManager {
             power_down_supported: false,
             flags: Arc::new(DeviceFlags::new()),
             write_booster_buffer_lun: 0,
+            link_idle_disabled: false,
+            runtime_sleep_disabled: false,
             bound_luns: Vec::new(),
             link_caps: None,
             inspect: DeviceInspect::default(),
@@ -724,6 +741,66 @@ impl DeviceManager {
             size_mib = buffer_bytes / (1024 * 1024);
             "WriteBooster enabled"
         );
+    }
+
+    /// Toggles idle WriteBooster buffer flushing (`fWriteBoosterBufferFlushEn`) and returns
+    /// whether a flush is needed.
+    ///
+    /// Enables flushing when available single-level cell (SLC) buffer space falls below 40%
+    /// (`WRITE_BOOSTER_FLUSH_THRESHOLD`, UFS 4.0 sections 13.4.18.1 and 14.3, Table 14.28) and
+    /// buffered data is non-zero, keeping the common `>= 40%` path to one attribute read.
+    /// Disables WriteBooster permanently if its flash lifetime is exhausted.
+    pub async fn update_write_booster_flush<M: Mmio>(
+        &mut self,
+        processor: &TransferRequestProcessor<M>,
+    ) -> Result<bool, UfsError> {
+        if !self.flags.wb_enabled() {
+            return Ok(false);
+        }
+        let lun = self.write_booster_buffer_lun;
+        let avail = self.read_attribute(processor, Attribute::AvailableWbBufferSize, lun).await?;
+        let need_flush = if avail < WRITE_BOOSTER_FLUSH_THRESHOLD {
+            let current =
+                self.read_attribute(processor, Attribute::CurrentWbBufferSize, lun).await?;
+            if current == 0 {
+                false
+            } else {
+                let life =
+                    self.read_attribute(processor, Attribute::WbBufferLifeTimeEst, lun).await?;
+                if life == WRITE_BOOSTER_LIFETIME_EXCEEDED {
+                    warn!(lun; "WriteBooster buffer lifetime exceeded, disabling");
+                    self.disable_write_booster(processor).await;
+                    return Ok(false);
+                }
+                true
+            }
+        } else {
+            false
+        };
+        if need_flush != self.flags.wb_flush_enabled() {
+            if need_flush {
+                self.set_flag_at_index(processor, Flag::WbBufferFlushEn, lun).await?;
+            } else {
+                self.clear_flag_at_index(processor, Flag::WbBufferFlushEn, lun).await?;
+            }
+            self.flags.set(fufs::FlagType::WriteBoosterBufferFlushEn, need_flush);
+        }
+        Ok(need_flush)
+    }
+
+    /// Checks whether the device reports urgent background work, enabling `fBackgroundOpsEn` if
+    /// needed (`bBackgroundOpStatus >= 0x02`).
+    pub async fn check_urgent_background_ops<M: Mmio>(
+        &mut self,
+        processor: &TransferRequestProcessor<M>,
+    ) -> Result<bool, UfsError> {
+        let status = self.read_attribute(processor, Attribute::BackgroundOpStatus, 0).await?;
+        let need_bkop = status >= URGENT_BKOP_THRESHOLD;
+        if need_bkop && !self.flags.background_ops_enabled() {
+            self.set_flag(processor, Flag::BackgroundOpsEn).await?;
+            self.flags.set(fufs::FlagType::BackgroundOpsEn, true);
+        }
+        Ok(need_bkop)
     }
 }
 
@@ -1383,5 +1460,75 @@ mod tests {
         assert_eq!(reqs[1].idn, Attribute::WbBufferLifeTimeEst as u8);
         assert_eq!(reqs[2].opcode, QueryOpcode::ClearFlag as u8);
         assert!(!device_manager.flags().wb_enabled());
+    }
+
+    #[fuchsia::test]
+    async fn test_update_write_booster_flush_and_bkops() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+
+        // When WriteBooster is disabled, update_write_booster_flush returns false without issuing
+        // any query.
+        assert_eq!(mgr.update_write_booster_flush(&processor).await, Ok(false));
+
+        mgr.flags.set(fufs::FlagType::WriteBoosterEn, true);
+        mgr.write_booster_buffer_lun = 2;
+
+        // 1. AvailableWbBufferSize = 4 (>= 4, >= 40%) -> 1-UPIU fast path returns Ok(false).
+        // 2. AvailableWbBufferSize = 3 (< 4), CurrentWbBufferSize = 100 (> 0), LifeTimeEst = 1
+        //    -> needs flush, sets fWBBufferFlushEn.
+        // 3. AvailableWbBufferSize = 2 (< 4), CurrentWbBufferSize = 0
+        //    -> CurrentWbBufferSize == 0 so no flush needed (skips LifeTimeEst), clears
+        //    fWBBufferFlushEn.
+        // 4. BackgroundOpStatus = 1 (not urgent, no flag write).
+        // 5. BackgroundOpStatus = 2 (urgent, sets fBackgroundOpsEn).
+        // 6. AvailableWbBufferSize = 1 (< 4), CurrentWbBufferSize = 50 (> 0),
+        //    WbBufferLifeTimeEst = 0x0B -> disables WriteBooster by clearing 3 flags and returns
+        //    false.
+        let values = Arc::new(AtomicUsize::new(0));
+        let values_clone = Arc::clone(&values);
+        let seq = [
+            4u32, // call 1: Avail=4 (1-UPIU fast path)
+            3, 100, 1, 0, // call 2: Avail=3, Current=100, LifeTime=1, SetFlag
+            2, 0, 0, // call 3: Avail=2, Current=0, ClearFlag
+            1, // call 4: BackgroundOpStatus=1
+            2, 0, // call 5: BackgroundOpStatus=2, SetFlag(BackgroundOpsEn)
+            1, 50, 0x0B, 0, 0, 0, // call 6: Avail=1, Current=50, LifeTime=0x0B, ClearFlag x 3
+        ];
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), seq.len(), move |resp| {
+            let i = values_clone.fetch_add(1, Ordering::AcqRel);
+            resp.value = U32::new(seq[i]);
+        });
+
+        assert_eq!(mgr.update_write_booster_flush(&processor).await, Ok(false));
+        assert!(!mgr.flags.wb_flush_enabled());
+        assert_eq!(mgr.update_write_booster_flush(&processor).await, Ok(true));
+        assert!(mgr.flags.wb_flush_enabled());
+        assert_eq!(mgr.update_write_booster_flush(&processor).await, Ok(false));
+        assert!(!mgr.flags.wb_flush_enabled());
+        assert_eq!(mgr.check_urgent_background_ops(&processor).await, Ok(false));
+        assert!(!mgr.flags.background_ops_enabled());
+        assert_eq!(mgr.check_urgent_background_ops(&processor).await, Ok(true));
+        assert!(mgr.flags.background_ops_enabled());
+        assert_eq!(mgr.update_write_booster_flush(&processor).await, Ok(false));
+        assert!(!mgr.flags.wb_enabled());
+
+        let recorded = queries.join().unwrap();
+        assert_eq!(recorded[0].idn, Attribute::AvailableWbBufferSize as u8);
+        assert_eq!(recorded[0].index, 2);
+        assert_eq!(recorded[1].idn, Attribute::AvailableWbBufferSize as u8);
+        assert_eq!(recorded[2].idn, Attribute::CurrentWbBufferSize as u8);
+        assert_eq!(recorded[3].idn, Attribute::WbBufferLifeTimeEst as u8);
+        assert_eq!(recorded[4].opcode, QueryOpcode::SetFlag as u8);
+        assert_eq!(recorded[4].idn, Flag::WbBufferFlushEn as u8);
+        assert_eq!(recorded[4].index, 2);
+        assert_eq!(recorded[7].opcode, QueryOpcode::ClearFlag as u8);
+        assert_eq!(recorded[7].idn, Flag::WbBufferFlushEn as u8);
+        assert_eq!(recorded[7].index, 2);
+        assert_eq!(recorded[8].idn, Attribute::BackgroundOpStatus as u8);
+        assert_eq!(recorded[10].opcode, QueryOpcode::SetFlag as u8);
+        assert_eq!(recorded[10].idn, Flag::BackgroundOpsEn as u8);
+        assert_eq!(recorded[14].opcode, QueryOpcode::ClearFlag as u8);
+        assert_eq!(recorded[14].index, 2);
     }
 }

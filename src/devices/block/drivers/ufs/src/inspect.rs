@@ -257,6 +257,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     fn record_admission_inspect(&self, node: &inspect::Node) {
         let reqs = self.requests();
         node.record_bool("client_io_gated", !reqs.power().allows_client_io());
+        node.record_bool("wake_needed", reqs.needs_wake());
         node.record_uint("blocked_reservers", reqs.blocked_reservers() as u64);
         node.record_uint("blocked_on_admission", reqs.blocked_on_admission() as u64);
         node.record_uint("inflight_io", u64::from(reqs.inflight_io()));
@@ -429,7 +430,6 @@ impl DeviceFlags {
         }
     }
 
-    #[cfg(test)]
     pub fn background_ops_enabled(&self) -> bool {
         self.background_ops_enabled.load(Ordering::Acquire)
     }
@@ -488,10 +488,18 @@ pub struct DeviceInspect {
     _write_protect_node: inspect::Node,
     pub power_suspended: inspect::BoolProperty,
     pub power_step: inspect::StringProperty,
+    pub runtime_sleeping: inspect::BoolProperty,
+    pub link_idle: inspect::BoolProperty,
     pub suspend_failures: inspect::UintProperty,
+    pub runtime_sleep_count: inspect::UintProperty,
+    pub link_idle_count: inspect::UintProperty,
     pub link_vote_error_count: inspect::UintProperty,
     pub suspend_latency_us: inspect::UintExponentialHistogramProperty,
     pub wake_latency_us: inspect::UintExponentialHistogramProperty,
+    pub link_idle_latency_us: inspect::UintExponentialHistogramProperty,
+    pub link_active_latency_us: inspect::UintExponentialHistogramProperty,
+    pub runtime_sleep_enter_latency_us: inspect::UintExponentialHistogramProperty,
+    pub runtime_sleep_wake_latency_us: inspect::UintExponentialHistogramProperty,
     _max_transfer_bytes: inspect::UintProperty,
     pub logical_unit_count: inspect::UintProperty,
     pub reference_clock: inspect::StringProperty,
@@ -537,10 +545,26 @@ impl DeviceInspect {
         Self {
             power_suspended: ufs_node.create_bool("power_suspended", false),
             power_step: ufs_node.create_string("power_step", POWER_STEP_IDLE),
+            runtime_sleeping: ufs_node.create_bool("runtime_sleeping", false),
+            link_idle: ufs_node.create_bool("link_idle", false),
             suspend_failures: ufs_node.create_uint("suspend_failures", 0),
+            runtime_sleep_count: ufs_node.create_uint("runtime_sleep_count", 0),
+            link_idle_count: ufs_node.create_uint("link_idle_count", 0),
             link_vote_error_count: ufs_node.create_uint("link_vote_error_count", 0),
             suspend_latency_us: make_exp_hist(ufs_node, "suspend_latency_us", 20),
             wake_latency_us: make_exp_hist(ufs_node, "wake_latency_us", 20),
+            link_idle_latency_us: make_exp_hist(ufs_node, "link_idle_latency_us", 14),
+            link_active_latency_us: make_exp_hist(ufs_node, "link_active_latency_us", 14),
+            runtime_sleep_enter_latency_us: make_exp_hist(
+                ufs_node,
+                "runtime_sleep_enter_latency_us",
+                16,
+            ),
+            runtime_sleep_wake_latency_us: make_exp_hist(
+                ufs_node,
+                "runtime_sleep_wake_latency_us",
+                16,
+            ),
             _max_transfer_bytes: controller_node
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
             logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
@@ -602,7 +626,11 @@ impl DeviceManager {
         inspect.power_condition.set(cond as u64);
         inspect.link_state.set(link as u64);
         inspect.b_current_power_mode.set(mode as u64);
-        inspect.power_suspended.set(state != PowerState::Active);
+        inspect
+            .power_suspended
+            .set(matches!(state, PowerState::SystemSleep | PowerState::PowerDown));
+        inspect.runtime_sleeping.set(state == PowerState::RuntimeSleep);
+        inspect.link_idle.set(state == PowerState::LinkIdle);
     }
 }
 
@@ -774,10 +802,18 @@ mod tests {
             ufs: {
                 power_suspended: false,
                 power_step: "idle",
+                runtime_sleeping: false,
+                link_idle: false,
                 suspend_failures: 0u64,
+                runtime_sleep_count: 0u64,
+                link_idle_count: 0u64,
                 link_vote_error_count: 0u64,
                 suspend_latency_us: AnyProperty,
                 wake_latency_us: AnyProperty,
+                link_idle_latency_us: AnyProperty,
+                link_active_latency_us: AnyProperty,
+                runtime_sleep_enter_latency_us: AnyProperty,
+                runtime_sleep_wake_latency_us: AnyProperty,
                 request_gap_us: AnyProperty,
                 version: {
                     major_version_number: 4u64,
@@ -807,6 +843,7 @@ mod tests {
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
                 client_io_gated: false,
+                wake_needed: false,
                 blocked_reservers: 0u64,
                 blocked_on_admission: 0u64,
                 inflight_io: 0u64,

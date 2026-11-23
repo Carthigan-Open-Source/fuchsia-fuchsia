@@ -701,6 +701,36 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_ufs_server_flag_mutation_wakes_runtime() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let mgr = DeviceManager::new(HostQuirks::default());
+        let flags = Arc::clone(mgr.flags());
+        let (client, _server_task) =
+            serve_ufs_with_flags(Arc::clone(&processor), Arc::clone(&flags));
+        let power = PowerControl::new(mgr, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+
+        let query_hw = answer_queries(utp, 1, |response| {
+            response.value = U32::new(1);
+        });
+
+        // When runtime-suspended (`PowerState::RuntimeSleep`), `SetFlag` requests a runtime wake
+        // on client IO admission and completes once `Active`.
+        guard.set_state(PowerState::RuntimeSleep, false);
+        let wb_flag =
+            fufs::Flag { type_: Some(fufs::FlagType::WriteBoosterEn), ..Default::default() };
+        let mut wake_set_fut = Box::pin(client.set_flag(&wb_flag));
+        assert!(poll!(wake_set_fut.as_mut()).is_pending());
+        assert!(wait_async(|| processor.requests().needs_wake()).await);
+        guard.set_state(PowerState::Active, false);
+        assert_eq!(wake_set_fut.await.unwrap(), Ok(1));
+        assert!(flags.wb_enabled());
+
+        query_hw.join().unwrap();
+    }
+
+    #[fuchsia::test]
     async fn test_ufs_server_queues_queries_and_buffers_across_sleep_and_power_down() {
         let (mmio_vmo, processor) = create_test_processor();
         let utp = fake_utp(&mmio_vmo, &processor);
@@ -775,6 +805,7 @@ mod tests {
         });
         assert!(poll!(sleep_fut.as_mut()).is_pending());
         assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+        assert!(!processor.requests().needs_wake());
 
         guard.set_state(PowerState::Active, false);
         sleep_fut.await;
@@ -798,6 +829,7 @@ mod tests {
         });
         assert!(poll!(pd_fut.as_mut()).is_pending());
         assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
+        assert!(!processor.requests().needs_wake());
 
         assert_eq!(processor.controller().reset_and_enable().await, Ok(()));
         assert_eq!(guard.reinit_after_power_down(), Ok(()));

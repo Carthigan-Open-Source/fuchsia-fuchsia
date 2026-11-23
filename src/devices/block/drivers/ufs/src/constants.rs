@@ -38,6 +38,20 @@ pub const TEST_UNIT_READY_ATTEMPTS: u32 = 3;
 /// Power level of the framework-managed UFS power element that keeps the device fully on;
 /// registered with `CpuElementManager` so the CPU execution state depends on it.
 pub const POWER_LEVEL_ON: u8 = 1;
+/// Idle time with every transfer slot free before the PHY is parked in `LinkIdle`. `PowerWorker`
+/// samples a busy device once per timeout, so the PHY is parked between one and two timeouts
+/// after the last IO.
+pub const LINK_IDLE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(4);
+/// Multiple of the auto-hibernate idle time (`AHIT`) that the `LinkIdle` timeout must cover.
+///
+/// The auto-hibernate idle timer stops on any host controller register access (UFSHCI 4.0
+/// section 5.2.7), so the first `LinkIdle` check runs after the timer can park the link.
+pub const LINK_IDLE_AHIT_MULTIPLIER: i64 = 2;
+/// Idle time after the `LinkIdle` step before the device enters `RuntimeSleep`
+/// (`START STOP UNIT` `Sleep` plus link hibernate).
+///
+/// The timer starts when the `LinkIdle` step finishes, not when the device went idle.
+pub const RUNTIME_SLEEP_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(1000);
 /// Scheduler role applied to the driver executor and block session threads.
 pub const WORKER_SCHEDULER_ROLE: &str = "fuchsia.devices.storage.ufs.worker";
 /// Dedicated scheduler role applied to the interrupt worker threads so completion notifications
@@ -337,6 +351,12 @@ pub const EXTENDED_FEATURE_WRITE_BOOSTER: u32 = 1 << 8;
 /// `bWBBufferLifeTimeEst` value meaning the buffer has exceeded its lifetime and must not be
 /// used (UFS 3.1/4.0 section 14.3).
 pub const WRITE_BOOSTER_LIFETIME_EXCEEDED: u32 = 0x0B;
+/// `bAvailableWriteBoosterBufferSize` (10% units) below which an idle flush is requested: 40%
+/// available (UFS 4.0 section 14.3, Table 14.28).
+pub const WRITE_BOOSTER_FLUSH_THRESHOLD: u32 = 4;
+/// Lowest `bBackgroundOpStatus` treated as urgent: `02h` (performance impact) or `03h`
+/// (critical), which defers runtime `Sleep` (UFS 4.0 section 14.3, Table 14.28).
+pub const URGENT_BKOP_THRESHOLD: u32 = 2;
 /// Geometry `bMaxNumberLU` value indicating up to 8 logical units (UFS 3.1/4.0 section 14.1.4.4).
 pub const MAX_NUMBER_LU_8: u8 = 0;
 /// Geometry `bMaxNumberLU` value indicating up to 32 logical units (UFS 3.1/4.0 section 14.1.4.4).

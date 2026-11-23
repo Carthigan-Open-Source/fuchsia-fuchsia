@@ -45,7 +45,7 @@ use crate::constants::{
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
 use crate::inspect::TimeoutRegisterSnapshot;
-use crate::power::{DevicePowerState, PowerGuard, PowerHooks};
+use crate::power::{Admission, DevicePowerState, PowerGuard, PowerHooks};
 use crate::query::QueryUpiu;
 use crate::registers::{
     HostControllerStatusReg, HostUicErrorCodeDataLinkLayerReg, HostUicErrorCodeDmeReg,
@@ -445,6 +445,27 @@ impl<M: Mmio> fmt::Debug for ClientTransactionGuard<'_, M> {
     }
 }
 
+/// Overall activity state sampled under `request_list` alongside [`Activity::generation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    /// Every slot is free and no client transaction or slot waiter is live.
+    Idle,
+    /// Only quarantined timed-out slots remain (`SlotState::Timeout`), so no live work is running
+    /// and the power worker can hold without polling until reclamation or reset.
+    Stalled,
+    /// At least one live slot, client transaction, or slot waiter is active.
+    Busy,
+}
+
+/// Slot activity sampled at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    /// Value of [`TransferRequestProcessor::activity_generation`].
+    pub generation: u64,
+    /// Current activity state at [`Self::generation`].
+    pub state: ActivityState,
+}
+
 /// Guarantees exclusive access to [`RequestList`] and its waiter and transaction counts under
 /// one `request_list` lock. Created by [`TransferRequestProcessor::requests`]. Dropping it
 /// releases that mutex.
@@ -457,6 +478,31 @@ impl<M: Mmio> Requests<'_, M> {
     /// Returns the driver's recorded power state.
     pub fn power(&self) -> DevicePowerState {
         self.list.power()
+    }
+
+    /// Returns whether every slot is free and no client transaction or slot waiter is live.
+    ///
+    /// A timed-out admin slot counts as busy, so runtime low-power transitions wait for its late
+    /// completion or a `PowerDown` reset, whereas [`Self::has_inflight_work`] ignores it so
+    /// system suspend can still disable the host controller. A client parked while admission is
+    /// paused waits for `PowerWorker` and is not activity; once admission opens it counts as busy
+    /// until it takes its slot.
+    pub fn is_idle(&self) -> bool {
+        self.processor.is_idle_locked(&self.list)
+    }
+
+    /// Returns whether a client is parked on admission that asks `PowerWorker` to wake the
+    /// hardware.
+    pub fn needs_wake(&self) -> bool {
+        self.processor.needs_wake_locked(&self.list)
+    }
+
+    /// Returns the activity generation and current [`ActivityState`] at that generation.
+    pub fn activity(&self) -> Activity {
+        Activity {
+            generation: self.processor.activity_generation(),
+            state: self.processor.activity_state_locked(&self.list),
+        }
     }
 
     /// Returns whether any live transfer slot or multi-command client transaction is active.
@@ -537,6 +583,11 @@ pub struct TransferRequestProcessor<M: Mmio> {
     blocked_on_admission: AtomicUsize,
     /// Active multi-command client transactions holding [`ClientTransactionGuard`].
     active_client_transactions: AtomicUsize,
+    /// Advances, with `request_list` held, each time activity starts: a slot is reserved, a
+    /// client transaction starts, or a client parks requesting a runtime wake.
+    activity_generation: AtomicU64,
+    /// Wakes [`Self::wait_for_activity_change`] when `activity_generation` advances.
+    activity_waker: AtomicWaker,
 }
 
 impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
@@ -576,6 +627,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             blocked_reservers: AtomicUsize::new(0),
             blocked_on_admission: AtomicUsize::new(0),
             active_client_transactions: AtomicUsize::new(0),
+            activity_generation: AtomicU64::new(0),
+            activity_waker: AtomicWaker::new(),
         })
     }
 
@@ -636,6 +689,77 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         self.wake_all_slot_waiters(&mut list);
     }
 
+    /// Returns a counter that advances on activity start or when a quarantined slot is reclaimed.
+    ///
+    /// Normal completions do not advance it, so `PowerWorker` samples [`Requests::activity`] on a
+    /// timer to find the device idle without waking per completion. Reclaiming a quarantined
+    /// timed-out slot does advance it so `PowerWorker` wakes out of [`ActivityState::Stalled`].
+    pub fn activity_generation(&self) -> u64 {
+        // ORDERING: Pairs with `Release` in `on_activity_start`.
+        self.activity_generation.load(Ordering::Acquire)
+    }
+
+    /// Advances [`Self::activity_generation`] and wakes [`Self::wait_for_activity_change`].
+    ///
+    /// Takes the locked `request_list` so that [`Requests::activity`] reads a generation and an
+    /// activity state that belong together.
+    fn on_activity_start(&self, _list: &RequestList) {
+        // ORDERING: `Release` pairs with `Acquire` in `activity_generation`, so a reader that
+        // sees the new generation also sees the slot or transaction change behind it.
+        self.activity_generation.fetch_add(1, Ordering::Release);
+        self.activity_waker.wake();
+    }
+
+    /// Waits until [`Self::activity_generation`] differs from `since_gen`.
+    pub async fn wait_for_activity_change(&self, since_gen: u64) {
+        poll_fn(|cx| {
+            if self.activity_generation() != since_gen {
+                return Poll::Ready(());
+            }
+            self.activity_waker.register(cx.waker());
+            // Re-check after registering so an `on_activity_start` between the fast-path load and
+            // `register` cannot be missed.
+            if self.activity_generation() != since_gen { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await
+    }
+
+    fn activity_state_locked(&self, list: &RequestList) -> ActivityState {
+        let admitted_waiters = list.power().allows_client_io()
+            && self.blocked_on_admission.load(Ordering::Acquire) > 0;
+        if self.blocked_reservers.load(Ordering::Acquire) != 0
+            || self.active_client_transactions.load(Ordering::Acquire) != 0
+            || admitted_waiters
+        {
+            return ActivityState::Busy;
+        }
+        if (list.free_mask() & ALL_SLOTS_MASK) == ALL_SLOTS_MASK {
+            ActivityState::Idle
+        } else if ((list.free_mask() | list.timeout_mask()) & ALL_SLOTS_MASK) == ALL_SLOTS_MASK {
+            ActivityState::Stalled
+        } else {
+            ActivityState::Busy
+        }
+    }
+
+    fn is_idle_locked(&self, list: &RequestList) -> bool {
+        self.activity_state_locked(list) == ActivityState::Idle
+    }
+
+    fn needs_wake_locked(&self, list: &RequestList) -> bool {
+        list.power().admission == Admission::RequestWake
+            && self.blocked_on_admission.load(Ordering::Acquire) > 0
+    }
+
+    /// Counts the caller as parked on paused client IO admission, and wakes `PowerWorker` if
+    /// admission requests a runtime wake.
+    fn park_on_admission(&self, list: &RequestList) -> CountGuard<'_> {
+        let guard = CountGuard::new(&self.blocked_on_admission);
+        if list.power().admission == Admission::RequestWake {
+            self.on_activity_start(list);
+        }
+        guard
+    }
     /// Returns the number of transfer slots (including [`ADMIN_SLOT`]) not `Free`.
     #[cfg(test)]
     pub fn busy_slot_count(&self) -> usize {
@@ -782,12 +906,17 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
         let slot = free_io.trailing_zeros() as u8;
         list.reserve_slot(slot);
+        self.on_activity_start(list);
         Some(slot)
     }
 
     /// Reserves an I/O slot for a synchronous request while holding `request_list`, blocking on
     /// client IO admission and waiting on [`Self::slot_available`] while all are busy (pushback)
     /// until a slot is released by the completion path or the processor closes/stops.
+    ///
+    /// System suspend (`Admission::Wait`) parks the caller until resume. Runtime low power
+    /// (`Admission::RequestWake`) also wakes `PowerWorker`, which wakes the hardware and
+    /// reopens client IO admission.
     fn reserve_io_slot_locked(
         &self,
         list: &mut MutexGuard<'_, RequestList>,
@@ -795,7 +924,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         loop {
             list.check_open()?;
             if !list.power().allows_client_io() {
-                let _waiter = CountGuard::new(&self.blocked_on_admission);
+                let _waiter = self.park_on_admission(list);
                 while !list.is_stopped() && !list.is_closing() && !list.power().allows_client_io() {
                     self.slot_available.wait(list);
                 }
@@ -844,10 +973,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             if list.power().allows_client_io() {
                 let _count = CountGuard::new(&self.active_client_transactions);
+                self.on_activity_start(&list);
                 return Poll::Ready(Ok(ClientTransactionGuard { processor: self, _count }));
             }
             if waiting.is_none() {
-                waiting = Some(CountGuard::new(&self.blocked_on_admission));
+                waiting = Some(self.park_on_admission(&list));
             }
             list.register_slot_waker(cx.waker());
             Poll::Pending
@@ -872,6 +1002,10 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             match list.slot(slot)?.state {
                 SlotState::Free => {
                     list.reserve_slot(slot);
+                    // Admin commands run from bring-up, under a `PowerGuard`, or inside a
+                    // `ClientTransactionGuard` (which already records activity), so reserving the
+                    // admin slot must not advance `activity_generation` and stale the worker's
+                    // `idle_gen`.
                     return Poll::Ready(Ok(self.reserved_slot(slot)));
                 }
                 SlotState::Timeout => {
@@ -1587,6 +1721,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             (SlotState::Timeout, false) => {
                 info!(slot; "Timed-out UTP transfer slot doorbell cleared; reclaiming slot");
                 let (_read_back, pmt) = self.release_slot_locked(list, slot);
+                self.on_activity_start(list);
                 if pmt.is_some() {
                     deferred.push(None, pmt, None, ScsiOutcome::Fail(UfsError::Timeout));
                 }
@@ -1822,8 +1957,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 }
 
 impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
-    /// Updates the recorded power state under the `request_list` lock and wakes parked client
-    /// submitters when admission transitions from closed to open. Returns the previous state.
+    /// Updates the recorded power state under the `request_list` lock, waking parked client
+    /// submitters when admission opens or the power worker when a parked waiter begins needing a
+    /// wake. Returns the previous state.
     ///
     /// Runs `f` with `request_list` held.
     pub fn update_power(
@@ -1833,10 +1969,13 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         let processor = self.processor();
         let mut list = processor.request_list.lock();
         let prev = list.power();
+        let had_wake = processor.needs_wake_locked(&list);
         let next = f(prev);
         list.set_power(next);
         if !prev.allows_client_io() && next.allows_client_io() {
             processor.wake_all_slot_waiters(&mut list);
+        } else if !had_wake && processor.needs_wake_locked(&list) {
+            processor.on_activity_start(&list);
         }
         prev
     }
@@ -3081,7 +3220,7 @@ mod tests {
         let mut guard = power.lock().await;
 
         guard.set_state(PowerState::SystemSleep, false);
-        assert!(guard.power().io_paused);
+        assert_eq!(guard.power().admission, Admission::Wait);
 
         // Normal client IO blocks before reserving a slot.
         let mut client_req = Box::pin(async {
@@ -3978,14 +4117,23 @@ mod tests {
         );
         let mut guard = power.lock().await;
 
-        let paused = guard.update_power(|cur| DevicePowerState { io_paused: true, ..cur });
+        let paused =
+            guard.update_power(|cur| DevicePowerState { admission: Admission::Wait, ..cur });
         assert_eq!(
             paused,
-            DevicePowerState { mode: PowerState::Active, io_paused: false, needs_reset: false }
+            DevicePowerState {
+                mode: PowerState::Active,
+                admission: Admission::Allow,
+                needs_reset: false,
+            }
         );
         assert_eq!(
             processor.requests().power(),
-            DevicePowerState { mode: PowerState::Active, io_paused: true, needs_reset: false }
+            DevicePowerState {
+                mode: PowerState::Active,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
         );
 
         let submitted = Arc::new(AtomicBool::new(false));
@@ -4003,11 +4151,11 @@ mod tests {
         // Transitioning while keeping admission closed preserves the parked waiter.
         let before_sleep = guard.update_power(|cur| DevicePowerState {
             mode: PowerState::SystemSleep,
-            io_paused: true,
+            admission: Admission::Wait,
             needs_reset: cur.needs_reset,
         });
         assert_eq!(before_sleep.mode, PowerState::Active);
-        assert!(before_sleep.io_paused);
+        assert_eq!(before_sleep.admission, Admission::Wait);
         thread::sleep(Duration::from_millis(20));
         assert!(!submitted.load(Ordering::SeqCst));
         assert_eq!(processor.requests().blocked_on_admission(), 1);
@@ -4016,10 +4164,10 @@ mod tests {
         // Opening admission from closed wakes the parked waiter and preserves `needs_reset: false`.
         let before_open = guard.update_power(|cur| {
             assert_eq!(cur.mode, PowerState::SystemSleep);
-            assert!(cur.io_paused);
+            assert_eq!(cur.admission, Admission::Wait);
             DevicePowerState {
                 mode: PowerState::Active,
-                io_paused: false,
+                admission: Admission::Allow,
                 needs_reset: cur.needs_reset,
             }
         });
@@ -4029,5 +4177,260 @@ mod tests {
         let slot = wait_for_any_doorbell(&utp);
         utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
         assert_eq!(delivered(&mut rx), Ok(()));
+    }
+
+    /// A client that parks requesting a runtime wake must wake the power worker, which waits on
+    /// `wait_for_activity_change`.
+    #[fuchsia::test]
+    async fn test_client_parked_on_runtime_admission_wakes_activity_waiter() {
+        let (_mmio_vmo, processor) = create_test_processor();
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+        guard.set_state(PowerState::RuntimeSleep, false);
+        let generation = processor.activity_generation();
+        let mut activity = Box::pin(processor.wait_for_activity_change(generation));
+        assert!(poll!(activity.as_mut()).is_pending());
+        assert!(!processor.requests().needs_wake());
+
+        let mut client = Box::pin(processor.begin_client_transaction());
+        assert!(poll!(client.as_mut()).is_pending());
+        assert!(processor.requests().needs_wake());
+        assert!(poll!(activity.as_mut()).is_ready());
+        // A client parked while admission is paused does not block idle detection.
+        assert!(processor.requests().is_idle());
+
+        // A cancelled client withdraws its wake request.
+        drop(client);
+        assert_eq!(processor.requests().blocked_on_admission(), 0);
+        assert!(!processor.requests().needs_wake());
+    }
+
+    /// A submitter blocked on client IO admission is waiting for the runtime power task, so it
+    /// must not make the processor look busy to that task; a submitter holding a slot still
+    /// does.
+    #[fuchsia::test]
+    async fn test_reserver_parked_on_admission_is_not_slot_pressure() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+
+        guard.set_state(PowerState::RuntimeSleep, false);
+        let blocked = {
+            let processor = Arc::clone(&processor);
+            thread::spawn(move || submit_tur(&processor, 0))
+        };
+        assert!(wait_until(|| processor.requests().blocked_on_admission() == 1));
+        assert_eq!(processor.requests().blocked_reservers(), 0);
+        assert!(processor.requests().needs_wake());
+        assert!(processor.requests().is_idle());
+
+        // Once admission opens the submitter takes a slot: now it is real activity.
+        guard.set_state(PowerState::Active, false);
+        let mut rx = blocked.join().unwrap();
+        assert_eq!(processor.requests().blocked_reservers(), 0);
+        assert_eq!(processor.requests().blocked_on_admission(), 0);
+        assert!(!processor.requests().is_idle());
+        let slot = wait_for_any_doorbell(&utp);
+        utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert!(processor.requests().is_idle());
+    }
+
+    #[fuchsia::test]
+    async fn test_system_suspend_parks_client_io_without_runtime_wake() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+
+        // 1. Direct `SystemSleep`: neither sync nor async waiters request a runtime wake or wake
+        //    the power worker.
+        guard.set_state(PowerState::SystemSleep, false);
+        let generation = processor.activity_generation();
+        let blocked = {
+            let processor = Arc::clone(&processor);
+            thread::spawn(move || submit_tur(&processor, 0))
+        };
+        assert!(wait_until(|| processor.requests().blocked_on_admission() == 1));
+        let mut async_wait = Box::pin(processor.begin_client_transaction());
+        assert!(poll!(async_wait.as_mut()).is_pending());
+        assert_eq!(processor.requests().blocked_on_admission(), 2);
+        assert!(!processor.requests().needs_wake());
+        assert_eq!(processor.activity_generation(), generation);
+
+        guard.set_state(PowerState::Active, false);
+        drop(async_wait.await.unwrap());
+        let mut rx = blocked.join().unwrap();
+        let slot = wait_for_any_doorbell(&utp);
+        utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 2. `RuntimeSleep -> SystemSleep` upgrade withdraws the runtime wake request and keeps
+        //    the blocked submitter parked.
+        guard.set_state(PowerState::RuntimeSleep, false);
+        let blocked = {
+            let processor = Arc::clone(&processor);
+            thread::spawn(move || submit_tur(&processor, 0))
+        };
+        assert!(wait_until(|| processor.requests().blocked_on_admission() == 1));
+        assert!(processor.requests().needs_wake());
+
+        guard.set_state(PowerState::SystemSleep, false);
+        assert!(!processor.requests().needs_wake());
+        assert_eq!(processor.requests().blocked_on_admission(), 1);
+
+        guard.set_state(PowerState::Active, false);
+        let mut rx = blocked.join().unwrap();
+        let slot = wait_for_any_doorbell(&utp);
+        utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+    }
+
+    #[fuchsia::test]
+    async fn test_woken_reserver_blocks_idle_and_requests_wake_if_repaused() {
+        let (_mmio_vmo, processor) = create_test_processor();
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+
+        // While client IO is open, a woken reserver that has not yet re-acquired `request_list`
+        // counts as busy, and requests a wake as soon as admission closes again.
+        let waiter = CountGuard::new(&processor.blocked_on_admission);
+        assert!(!processor.requests().is_idle());
+        assert!(!processor.requests().needs_wake());
+        guard.set_state(PowerState::RuntimeSleep, false);
+        assert!(processor.requests().needs_wake());
+        drop(waiter);
+        assert!(!processor.requests().needs_wake());
+        guard.set_state(PowerState::Active, false);
+        assert!(processor.requests().is_idle());
+
+        // A submitter thread parked across `RuntimeSleep -> Active -> RuntimeSleep -> Active`
+        // proceeds once admission stays open.
+        guard.set_state(PowerState::RuntimeSleep, false);
+        let blocked = {
+            let processor = Arc::clone(&processor);
+            thread::spawn(move || submit_tur(&processor, 0))
+        };
+        assert!(wait_until(|| processor.requests().blocked_on_admission() == 1));
+        assert!(processor.requests().is_idle());
+        guard.set_state(PowerState::Active, false);
+        guard.set_state(PowerState::RuntimeSleep, false);
+        guard.set_state(PowerState::Active, false);
+
+        let _rx = blocked.join().unwrap();
+        assert_eq!(guard.quiesce().await, Ok(()));
+    }
+
+    #[fuchsia::test]
+    async fn test_update_power_wait_to_request_wake_notifies_activity_when_waiter_parked() {
+        let (_mmio_vmo, processor) = create_test_processor();
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            (),
+        );
+        let mut guard = power.lock().await;
+        guard.set_state(PowerState::SystemSleep, false);
+
+        let mut waiter = Box::pin(processor.begin_client_transaction());
+        assert!(poll!(waiter.as_mut()).is_pending());
+        assert_eq!(processor.requests().blocked_on_admission(), 1);
+        assert!(!processor.requests().needs_wake());
+
+        let generation = processor.activity_generation();
+        let mut activity_fut = Box::pin(processor.wait_for_activity_change(generation));
+        assert!(poll!(activity_fut.as_mut()).is_pending());
+
+        // Switching directly from `Wait` to `RequestWake` with a parked waiter must notify the
+        // activity waiter even though `park_on_admission()` ran once while admission was `Wait`.
+        guard.update_power(|_| DevicePowerState {
+            mode: PowerState::SystemSleep,
+            admission: Admission::RequestWake,
+            needs_reset: false,
+        });
+        assert!(processor.requests().needs_wake());
+        assert_eq!(poll!(activity_fut.as_mut()), Poll::Ready(()));
+
+        guard.set_state(PowerState::Active, false);
+        assert!(waiter.await.is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn test_stalled_admin_slot_reports_stalled_and_notifies_on_reclaim() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let mut nop = Box::pin(processor.send_nop_out());
+        assert!(poll!(nop.as_mut()).is_pending());
+        expire_deadline(&processor, ADMIN_SLOT);
+        processor.handle_expired_slots().await;
+        assert_eq!(nop.await, Err(UfsError::Timeout));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+        let activity = processor.requests().activity();
+        assert_eq!(activity.state, ActivityState::Stalled);
+        assert!(!processor.requests().is_idle());
+
+        let mut activity_fut = Box::pin(processor.wait_for_activity_change(activity.generation));
+        assert!(poll!(activity_fut.as_mut()).is_pending());
+
+        // Clearing `UTRLDBR[31]` and reclaiming `ADMIN_SLOT` wakes `PowerWorker` out of `Stalled`.
+        utp.clear_doorbell(ADMIN_SLOT);
+        assert!(!processor.process_slot_completion(ADMIN_SLOT));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        assert_eq!(poll!(activity_fut.as_mut()), Poll::Ready(()));
+        let reclaimed = processor.requests().activity();
+        assert!(reclaimed.generation > activity.generation);
+        assert_eq!(reclaimed.state, ActivityState::Idle);
+        assert!(processor.requests().is_idle());
+    }
+
+    #[fuchsia::test]
+    async fn test_admin_slot_reservation_preserves_activity_generation() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let hardware = thread::spawn(move || {
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
+            let slot = wait_for_any_doorbell(&utp);
+            assert_ne!(slot, ADMIN_SLOT);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+        });
+
+        let gen_before = processor.activity_generation();
+        assert_eq!(processor.send_nop_out().await, Ok(()));
+        assert_eq!(processor.activity_generation(), gen_before);
+
+        // Client IO still advances `activity_generation`.
+        let tx = processor.begin_client_transaction().await.unwrap();
+        assert!(processor.activity_generation() > gen_before);
+        assert_eq!(
+            tx.send_scsi_command(0, ScsiOpcode::build_test_unit_ready_cdb(), None).await,
+            Ok(())
+        );
+        hardware.join().unwrap();
     }
 }

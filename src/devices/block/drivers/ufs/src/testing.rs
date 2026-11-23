@@ -265,10 +265,13 @@ pub fn answer_queries(
 /// Fake `UfsPhy` handle: proxy, recorded `SetPowerState` transitions, and server task.
 pub type FakePhy = (fufs_phy::UfsPhyProxy, Arc<Mutex<Vec<fufs_phy::PowerState>>>, fasync::Task<()>);
 
-/// Spawns a fake `UfsPhy` that records every `SetPowerState` and fails the first `fail_active`
-/// requests for `PowerState::Active` with `ZX_ERR_IO`. `Init` and `PrePowerModeChange` always
-/// succeed.
-pub fn fake_phy(fail_active: usize) -> FakePhy {
+/// Spawns a fake `UfsPhy` that records every `SetPowerState`, fails the first `fail_active`
+/// requests for `PowerState::Active` with `ZX_ERR_IO`, and runs `on_set_power(state)` before
+/// replying to each succeeding `SetPowerState`. `Init` and `PrePowerModeChange` always succeed.
+pub fn fake_phy_on_set_power(
+    fail_active: usize,
+    mut on_set_power: impl FnMut(fufs_phy::PowerState) + Send + 'static,
+) -> FakePhy {
     let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
     let phy_calls = Arc::new(Mutex::new(Vec::<fufs_phy::PowerState>::new()));
     let phy_calls_clone = Arc::clone(&phy_calls);
@@ -281,6 +284,8 @@ pub fn fake_phy(fail_active: usize) -> FakePhy {
                     let fail = state == fufs_phy::PowerState::Active && active_failures_left > 0;
                     if fail {
                         active_failures_left -= 1;
+                    } else {
+                        on_set_power(state);
                     }
                     let result = if fail { Err(zx::Status::IO.into_raw()) } else { Ok(()) };
                     responder.send(result).unwrap();
@@ -296,6 +301,13 @@ pub fn fake_phy(fail_active: usize) -> FakePhy {
         }
     });
     (phy_proxy, phy_calls, phy_task)
+}
+
+/// Spawns a fake `UfsPhy` that records every `SetPowerState` and fails the first `fail_active`
+/// requests for `PowerState::Active` with `ZX_ERR_IO`. `Init` and `PrePowerModeChange` always
+/// succeed.
+pub fn fake_phy(fail_active: usize) -> FakePhy {
+    fake_phy_on_set_power(fail_active, |_| {})
 }
 
 /// Returns the total sample count in exponential histogram `name` under `/ufs` in `hierarchy`.
@@ -386,6 +398,23 @@ pub fn answer_system_suspend(
     answer_uic(uic_regs, UicCommandOpcode::DmeHibernateEnter, |is| {
         is.set_uic_hibernate_enter_status(true);
     });
+}
+
+/// Answers a runtime `Sleep` entry sequence (`ReadAttribute(BackgroundOpStatus) -> 0` followed by
+/// [`answer_system_suspend`] with `StartStopPowerCondition::Sleep`).
+pub fn answer_runtime_sleep_entry(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_admin_query_val(utp, QueryOpcode::ReadAttribute, Attribute::BackgroundOpStatus as u8, 0);
+    answer_system_suspend(utp, uic_regs, StartStopPowerCondition::Sleep);
+}
+
+/// Answers a wake/resume from `Sleep` (`DME_HIBERNATE_EXIT`, `START STOP UNIT(Active)`,
+/// `SetFlag(BackgroundOpsEn)`).
+pub fn answer_sleep_resume(utp: &mut FakeUtp, uic_regs: &mut DriverMmio) {
+    answer_uic(uic_regs, UicCommandOpcode::DmeHibernateExit, |is| {
+        is.set_uic_hibernate_exit_status(true);
+    });
+    answer_start_stop_unit(utp, StartStopPowerCondition::Active);
+    answer_admin_query(utp, QueryOpcode::SetFlag, Flag::BackgroundOpsEn as u8);
 }
 
 /// Completes one full `PowerDown` controller, link, and device re-initialization sequence.

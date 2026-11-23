@@ -84,7 +84,7 @@ deadlock without extra dispatcher threads.
 | `src/uic.rs` | UniPro DME command builders and register polling helpers. |
 | `src/device_manager.rs` | `fDeviceInit`, gear switch, descriptors, features. |
 | `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
-| `src/power_worker.rs` | Serialized `PowerWorker` for system suspend and resume. |
+| `src/power_worker.rs` | Serialized `PowerWorker` for runtime idle and suspend/resume. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |
 | `src/transfer_request_processor.rs` | 32-slot UTP engine, BTI pin, and ISR. |
 | `src/request_list.rs` | UTRD ring (`RequestList`), UCD slots, `SlotState`. |
@@ -162,12 +162,19 @@ DMA (otherwise leaving pages in Zircon's BTI quarantine).
 
 ## Power states {:#power-states}
 
-When power management is enabled, a serialized worker coordinates three
+When power management is enabled, a serialized worker coordinates five
 mutually exclusive states across the device, UniPro link, PHY, and host
 controller:
 
 * `Active`: Device, high-speed link, PHY, and controller are active with full
   interconnect bandwidth and open client IO.
+* `LinkIdle`: Device and controller stay active after hardware auto-hibernate
+  settles, while the PHY drops its `LinkIdle` clock votes and register access
+  is blocked. Incoming IO wakes the PHY on demand.
+* `RuntimeSleep`: Device enters sleep and the link enters Hibernate with bus
+  bandwidth dropped after the runtime sleep delay (unless deferred for
+  WriteBooster flush or urgent background operations). Incoming IO wakes the
+  device on demand.
 * `SystemSleep`: System-suspend fallback where the device enters sleep, the
   link hibernates, and interconnect bandwidth votes drop to zero while parking
   client IO.
@@ -187,9 +194,11 @@ resume fails, the driver panics rather than hanging client IO.
 `meta/ufs-rust.shard.cml` defines the structured configuration shared by
 `ufs-rust-pdev` and `ufs-rust-pci`:
 
-* `suspend_enabled` and `storage_power_management_enabled`: `suspend_enabled`
-  creates the Power Broker element; both must be true for CPU dependency
-  registration and hardware suspend.
+* `suspend_enabled` and `storage_power_management_enabled`: `driver_manager`
+  supplies the Power Broker element via `power_element_args`. Runtime idle
+  states (`LinkIdle`, `RuntimeSleep`) require only
+  `storage_power_management_enabled` (outside QEMU); CPU dependency
+  registration and system suspend require both.
 * `enable_auto_hibernate` and `auto_hibernate_timer_us`: Enable hardware
   auto-hibernate and set its idle delay in microseconds.
 * `command_timeout_sec`: Timeout in seconds for admin commands and diagnostic

@@ -12,7 +12,8 @@ use crate::constants::{INTEL_VENDOR_ID, QEMU_UFS_DEVICE_ID, REDHAT_VENDOR_ID};
 pub struct HostQuirks {
     /// Intel host: 19.2 MHz `bRefClkFreq` and the link timing workarounds.
     pub intel: bool,
-    /// QEMU: no UniPro attributes, power mode change or auto-hibernate.
+    /// QEMU: skip UniPro attribute setup, power mode change, auto-hibernate, and all power
+    /// management (`LinkIdle`, runtime `Sleep`, suspend/resume).
     pub qemu: bool,
 }
 

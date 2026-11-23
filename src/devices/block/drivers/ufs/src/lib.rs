@@ -39,13 +39,15 @@
 //!   `TransferRequestProcessor::service_interrupt`, which reads and clears the interrupt status
 //!   and completes finished requests on that thread.
 //! - On the driver's async executor: the IO timeout task, the power worker, the FIDL servers,
-//!   and the stream that serves the PHY driver's DME requests.
+//!   and the stream that serves the PHY driver's DME requests. When idle, the power worker tries
+//!   `LinkIdle` once at `LINK_IDLE_TIMEOUT` (4 ms, or twice `auto_hibernate_timer_us` if longer),
+//!   then waits `RUNTIME_SLEEP_TIMEOUT` (1 s) for `RuntimeSleep`.
 //!
 //! # Register Access Rules
 //!
 //! The registers cannot be reached while the PHY has gated the controller's clocks
-//! (`HibernateSleep`) or while the host controller is powered down. Each kind of caller is kept
-//! off them in its own way:
+//! (`LinkIdle` or `HibernateSleep`) or while the host controller is powered down. Each kind of
+//! caller is kept off them in its own way:
 //!
 //! - `RegisterAccess` (`Reachable`, `Blocked`, `Off`, `OffUnconfirmed`) lives under the
 //!   controller lock. The register accessors assert `Reachable` in debug builds. The operations
@@ -70,9 +72,9 @@
 //! - `PowerControl::lock()` returns a `PowerGuard`: the right to run a power transition or to
 //!   rely on the power state. One holder at a time. Operations that block, restore, or power off
 //!   register access, plus power-state updates, live on `PowerGuard`.
-//! - `PowerGuard::pause_client_io()` returns an `IoGuard`: client IO is paused while it lives,
-//!   and dropping it sets admission to what the recorded state calls for. Operations that require
-//!   client IO to be paused live on it.
+//! - `PowerGuard::pause_client_io()` returns an `IoGuard`: client IO admission is held at
+//!   `Wait` or `RequestWake` while it lives, and dropping it sets admission to what the recorded
+//!   state calls for. Operations that require client IO to be paused live on it.
 //! - `TransferRequestProcessor::requests()` returns `Requests`, a locked view of the request
 //!   list. One decision reads one view.
 //! - `CountGuard` counts a waiter or a client transaction for as long as it lives.
@@ -98,8 +100,8 @@
 //!
 //! Never call `InterruptGate::pause()` while holding lock 3 or 4: it waits for the interrupt
 //! thread, which takes both. The RPMB `staging_vmo` lock (async) comes before `request_list`
-//! and is never held with 1 or 2. The interrupt worker lock is always taken alone. Sync locks
-//! are also taken on the IO and interrupt threads, so never hold one across `.await`.
+//! and is never held with 1 or 2. Sync locks are also taken on the IO and interrupt threads,
+//! so never hold one across `.await`.
 //!
 //! Spec references in this driver are to UFS 4.0 (JESD220F) and UFSHCI 4.0 (JESD223E).
 
@@ -130,13 +132,14 @@ use crate::block_device::{BlockServerCompleter, LunBlockServer, UfsBlockDevice};
 use crate::constants::{
     AUTO_HIBERNATE_TIMER_US, COMMAND_TIMEOUT, DRAIN_INFLIGHT_MARGIN,
     INTERCONNECT_AVG_BANDWIDTH_BPS, INTERCONNECT_INSTANCE, INTERCONNECT_PEAK_BANDWIDTH_BPS,
-    INTERCONNECT_TAG_UFS, IRQ_SCHEDULER_ROLE, LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE,
-    PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN, WORKER_SCHEDULER_ROLE,
+    INTERCONNECT_TAG_UFS, IRQ_SCHEDULER_ROLE, LINK_IDLE_AHIT_MULTIPLIER, LINK_IDLE_TIMEOUT,
+    LU_ENABLED, MIN_MMIO_SIZE, PCI_INSTANCE, PDEV_INSTANCE, PHY_INSTANCE, POWER_LEVEL_ON, RPMB_LUN,
+    RUNTIME_SLEEP_TIMEOUT, WORKER_SCHEDULER_ROLE,
 };
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
 use crate::power::{PowerControl, PowerGuard, PowerHooks, PowerStep};
-use crate::power_worker::PowerWorker;
+use crate::power_worker::{PowerWorker, PowerWorkerParams};
 use crate::query::{Attribute, Flag};
 use crate::quirks::HostQuirks;
 use crate::rpmb::UfsRpmbServer;
@@ -244,6 +247,11 @@ pub struct UfsDriver {
     /// separately from `power_worker` because an unserved runner pins the element at level 1 and
     /// blocks system suspend even when storage power management is disabled.
     framework_suspend_enabled: bool,
+    /// Whether system suspend and resume transitions are enabled (`config.suspend_enabled &&
+    /// runtime_pm_enabled`). Tracked separately from `power_worker` because runtime idle power
+    /// management runs whenever `storage_power_management_enabled` is true (outside QEMU), even
+    /// when `suspend_enabled` is false and no CPU power dependency is registered.
+    system_suspend_enabled: bool,
     power_worker: Option<PowerWorker>,
     /// Dedicated OS thread(s) servicing hardware interrupts. Stopped after `quiesce()` in `stop()`.
     interrupt_workers: InterruptWorkers,
@@ -601,7 +609,7 @@ impl UfsDriver {
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
         scope: &fasync::Scope,
     ) -> Result<Arc<UfsController<M>>, DriverError> {
-        device_manager
+        let _ = device_manager
             .set_phy_power_state(phy_proxy, fufs_phy::PowerState::Active, PowerStep::PhyActive)
             .await
             .map_err(|err| DriverError::Status(zx::Status::from(err)))?;
@@ -962,10 +970,11 @@ impl UfsDriver {
 
     /// Wakes a sleeping PHY before driver teardown disables the host controller.
     ///
-    /// When register access is [`RegisterAccess::Blocked`], the PHY is in `HibernateSleep` while
-    /// `HCE = 1` still owns DMA, so PHY clocks and the bus vote must return to `Active` before
-    /// `quiesce` touches controller registers. Other `RegisterAccess` states leave the PHY alone so
-    /// teardown neither wakes `PowerDown` rails nor overwrites `Off` with `OffUnconfirmed`.
+    /// When register access is [`RegisterAccess::Blocked`], the PHY is in `LinkIdle` or
+    /// `HibernateSleep` while `HCE = 1` still owns DMA, so PHY clocks and the bus vote must return
+    /// to `Active` before `quiesce` touches controller registers. Other `RegisterAccess` states
+    /// leave the PHY alone so teardown neither wakes `PowerDown` rails nor overwrites `Off` with
+    /// `OffUnconfirmed`.
     ///
     /// Takes the [`PowerGuard`] from [`Self::close_for_stop`]: holding it keeps the power worker
     /// from changing the power state for the rest of teardown.
@@ -977,7 +986,7 @@ impl UfsDriver {
             let wake_res =
                 power.set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive).await;
             match wake_res {
-                Ok(()) => power.allow_register_access_for_reset(),
+                Ok(_) => power.allow_register_access_for_reset(),
                 Err(err) => {
                     error!(
                         err:%;
@@ -1026,7 +1035,8 @@ impl UfsDriver {
         context: &mut DriverContext,
         resources: HardwareResources,
         config: &ufs_rust_config::Config,
-        power_enabled: bool,
+        runtime_pm_enabled: bool,
+        system_suspend_enabled: bool,
     ) -> Result<Self, DriverError> {
         let framework_suspend_enabled = context.start_args.power_element_args.is_some();
         let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks } = resources;
@@ -1067,6 +1077,9 @@ impl UfsDriver {
         let result = async {
             check_step("Transfer request processor init", processor.init())?;
             guard.enable_interrupts();
+            // An interrupt can already be pending when the driver starts, so we must spawn the
+            // interrupt thread only after the processor is fully initialized. See
+            // https://fxbug.dev/588492141 for details.
             interrupt_workers = spawn_interrupt_thread(interrupt, Arc::clone(&processor))?;
             let processor_for_timeout = Arc::clone(&processor);
             scope.spawn(async move { processor_for_timeout.run_io_timeout_task().await });
@@ -1075,7 +1088,6 @@ impl UfsDriver {
                 &mut guard,
                 config,
                 phy_proxy.as_ref(),
-                &controller,
                 &processor,
                 &scope,
             )
@@ -1096,11 +1108,28 @@ impl UfsDriver {
         };
         drop(guard);
 
-        let power_worker = power_enabled.then(|| PowerWorker::spawn(&scope, Arc::clone(&power)));
+        let power_worker = runtime_pm_enabled.then(|| {
+            let ahit_based = if config.enable_auto_hibernate {
+                zx::MonotonicDuration::from_micros(i64::from(config.auto_hibernate_timer_us))
+                    * LINK_IDLE_AHIT_MULTIPLIER
+            } else {
+                zx::MonotonicDuration::ZERO
+            };
+            let link_idle_timeout = LINK_IDLE_TIMEOUT.max(ahit_based);
+            PowerWorker::spawn(
+                &scope,
+                PowerWorkerParams {
+                    power: Arc::clone(&power),
+                    link_idle_timeout,
+                    runtime_sleep_timeout: RUNTIME_SLEEP_TIMEOUT,
+                },
+            )
+        });
 
         info!(luns = bound.logical_units.len(); "Bind Success");
         Ok(Self {
             framework_suspend_enabled,
+            system_suspend_enabled,
             power_worker,
             interrupt_workers,
             scope,
@@ -1121,7 +1150,6 @@ impl UfsDriver {
         power: &mut PowerGuard<'_, DriverMmio, PlatformPower<DriverMmio>>,
         config: &ufs_rust_config::Config,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        controller: &UfsController<DriverMmio>,
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
         scope: &fasync::Scope,
     ) -> Result<BoundDevice, DriverError> {
@@ -1142,7 +1170,7 @@ impl UfsDriver {
 
         let ah8_timer_us =
             if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
-        power.auto_hibernate_timer_us = ah8_timer_us;
+        power.auto_hibernate_timer_us = 0;
         power.init_inspect(&ufs_node);
         if let Some(phy) = phy_proxy {
             match phy.get_properties().await {
@@ -1187,7 +1215,7 @@ impl UfsDriver {
         let units = power.discover_unit_descriptors(processor).await;
         power.configure_features(processor, &units).await;
         if !quirks.qemu {
-            controller.configure_auto_hibernate(ah8_timer_us);
+            let _ = power.configure_auto_hibernate(ah8_timer_us);
         }
 
         // Register LUN block devices, initialize RPMB and serve the outgoing FIDL protocols.
@@ -1242,16 +1270,24 @@ impl Driver for UfsDriver {
         let config = Self::take_config(&mut context);
         let resources = Self::acquire_hardware_resources(&context).await?;
         // QEMU's emulated controller supports no power management (see `HostQuirks::qemu`).
-        let power_enabled = config.suspend_enabled
-            && config.storage_power_management_enabled
-            && !resources.quirks.qemu;
+        // Runtime link-idle and sleep need only storage power management; the CPU power
+        // dependency exists only for system suspend.
+        let runtime_pm_enabled = config.storage_power_management_enabled && !resources.quirks.qemu;
+        let system_suspend_enabled = config.suspend_enabled && runtime_pm_enabled;
         let bus = resources.bus.clone();
-        match Self::initialize_with_resources(&mut context, resources, &config, power_enabled).await
+        match Self::initialize_with_resources(
+            &mut context,
+            resources,
+            &config,
+            runtime_pm_enabled,
+            system_suspend_enabled,
+        )
+        .await
         {
             Ok(driver) => {
                 // `driver_manager` registration is one-shot, so run it only after bring-up
                 // succeeds; fail `start()` on error because `driver_manager` waits for it.
-                if power_enabled
+                if system_suspend_enabled
                     && let Err(status) = Self::configure_power_dependency(&context).await
                 {
                     error!(status:%; "Failed to register CPU power dependency");
@@ -1322,7 +1358,9 @@ impl Driver for UfsDriver {
 
 impl SuspendableDriver for UfsDriver {
     async fn suspend(&self) {
-        if let Some(worker) = &self.power_worker {
+        if self.system_suspend_enabled
+            && let Some(worker) = &self.power_worker
+        {
             // The framework cannot act on a failed suspend, and the power worker already logs the
             // failure with its cause.
             let _ = worker.suspend().await;
@@ -1330,7 +1368,9 @@ impl SuspendableDriver for UfsDriver {
     }
 
     async fn resume(&self) {
-        if let Some(worker) = &self.power_worker {
+        if self.system_suspend_enabled
+            && let Some(worker) = &self.power_worker
+        {
             // The framework cannot act on a failed resume; hardware reset failures panic inside
             // the worker, and `Err` means the power worker has already stopped.
             let _ = worker.resume().await;
@@ -1812,7 +1852,14 @@ mod tests {
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.power_down_supported = true;
         let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, ()));
-        let worker = PowerWorker::spawn(&scope, Arc::clone(&power));
+        let worker = PowerWorker::spawn(
+            &scope,
+            PowerWorkerParams {
+                power: Arc::clone(&power),
+                link_idle_timeout: LINK_IDLE_TIMEOUT,
+                runtime_sleep_timeout: RUNTIME_SLEEP_TIMEOUT,
+            },
+        );
         let mut suspend_fut = pin!(worker.suspend());
         assert!(futures::poll!(suspend_fut.as_mut()).is_pending());
         suspend_started_rx.await.unwrap();
@@ -2072,7 +2119,10 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_prepare_phy_for_stop_wakes_sleep_and_quarantines_on_phy_failure() {
-        // 1. SystemSleep + working PHY: wakes PHY to Active before quiesce touches UFSHCI MMIO.
+        // 1. LinkIdle / RuntimeSleep / SystemSleep + working PHY: wakes PHY to Active before
+        //    quiesce touches UFSHCI MMIO.
+        for low_power_state in
+            [PowerState::LinkIdle, PowerState::RuntimeSleep, PowerState::SystemSleep]
         {
             let bti = fake_bti::FakeBti::create().unwrap();
             let mmio_vmo = zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap();
@@ -2120,7 +2170,7 @@ mod tests {
             // Suspend blocks register access before the PHY powers down, as `enter_sleep` does.
             guard.block_register_access();
             phy_powered.store(false, Ordering::Release);
-            guard.set_state(PowerState::SystemSleep, false);
+            guard.set_state(low_power_state, false);
             UfsDriver::prepare_phy_for_stop(&mut guard).await;
             assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::Active]);
             // `prepare_phy_for_stop` must keep interrupts masked so status bits latched across
@@ -2260,5 +2310,77 @@ mod tests {
             drop(power);
             phy_task.await;
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_suspend_and_resume_noop_when_system_suspend_disabled() {
+        let bti = fake_bti::FakeBti::create().unwrap();
+        let mmio_vmo = zx::Vmo::create(MIN_MMIO_SIZE).unwrap();
+        let mmio = map_mmio(mmio_vmo, 0, MIN_MMIO_SIZE).unwrap();
+        let controller = Arc::new(UfsController::new(mmio));
+        let processor =
+            Arc::new(TransferRequestProcessor::new(&bti, Arc::clone(&controller)).unwrap());
+        processor.init().unwrap();
+        let scope = fasync::Scope::new();
+        let power = Arc::new(PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            None,
+            PlatformPower::new(
+                controller,
+                Bus::Pdev { interconnect_path: None },
+                None,
+                scope.to_handle(),
+            ),
+        ));
+        let worker = PowerWorker::spawn(
+            &scope,
+            PowerWorkerParams {
+                power: Arc::clone(&power),
+                link_idle_timeout: LINK_IDLE_TIMEOUT,
+                runtime_sleep_timeout: RUNTIME_SLEEP_TIMEOUT,
+            },
+        );
+        let (node_proxy, _node_server) = fidl::endpoints::create_proxy::<NodeMarker>();
+        let driver = UfsDriver {
+            framework_suspend_enabled: true,
+            system_suspend_enabled: false,
+            power_worker: Some(worker),
+            interrupt_workers: InterruptWorkers::default(),
+            scope,
+            _inspector: Inspector::default(),
+            _parent_node: Node::from(node_proxy),
+            _logical_units: Vec::new(),
+            _rpmb_node: None,
+            processor: Arc::clone(&processor),
+            block_servers: Arc::new(HashMap::new()),
+            power: Arc::clone(&power),
+        };
+
+        // `suspend_enabled()` still reports the framework power element so `ElementRunner` keeps
+        // acknowledging levels, while `suspend()` / `resume()` stay no-ops when
+        // `runtime_pm_enabled && !system_suspend_enabled`.
+        assert!(driver.suspend_enabled());
+        driver.suspend().await;
+        assert_eq!(processor.requests().power(), crate::power::DevicePowerState::ACTIVE);
+        assert_eq!(
+            processor.controller().with_mmio(|m| crate::registers::UtrListDoorBellReg::read(m).0),
+            0
+        );
+        power.lock().await.set_state(PowerState::SystemSleep, false);
+        driver.resume().await;
+        assert_eq!(
+            processor.requests().power(),
+            crate::power::DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: crate::power::Admission::Wait,
+                needs_reset: false,
+            }
+        );
+
+        if let Some(worker) = &driver.power_worker {
+            worker.shutdown().await;
+        }
+        driver.scope.to_handle().cancel().await;
     }
 }

@@ -678,16 +678,18 @@ impl<M: Mmio> UfsController<M> {
     /// Configures auto-hibernate with an idle timer of about `timer_us` microseconds if
     /// supported. `timer_us == 0` disables auto-hibernate and clears `IE.UHESE`/`IE.UHXSE` before
     /// zeroing `AHIT` so software hibernate polling cannot race with the interrupt handler.
-    pub fn configure_auto_hibernate(&self, timer_us: u32) {
+    ///
+    /// Returns whether hardware auto-hibernate is supported and enabled (`timer_us != 0`).
+    pub fn configure_auto_hibernate(&self, timer_us: u32) -> bool {
         let mut state = self.state.lock();
         if !CapabilityReg::read(state.mmio()).auto_hibernation_support() {
-            return;
+            return false;
         }
         if timer_us == 0 {
             state.ah8_timer_raw = 0;
             state.disable_ah8();
             debug!("UFS Auto-Hibernate (AH8) disabled");
-            return;
+            return false;
         }
         // Scale n means units of 10^n us.
         let mut value = timer_us;
@@ -707,18 +709,12 @@ impl<M: Mmio> UfsController<M> {
         } else {
             debug!(timer_us, scale, value; "UFS Auto-Hibernate (AH8) timer set");
         }
+        true
     }
 
     /// Disables hardware auto-hibernate and its enter/exit error interrupts (`AHIT = 0`).
     pub fn disable_auto_hibernate(&self) {
-        self.configure_auto_hibernate(AUTO_HIBERNATE_DISABLED);
-    }
-
-    /// Returns whether autonomous auto-hibernate is currently active in hardware (`AHIT != 0` and
-    /// not held off by an active UIC command or [`AutoHibernateHoldGuard`]).
-    #[cfg(test)]
-    pub fn is_auto_hibernate_active(&self) -> bool {
-        self.state.lock().is_ah8_enabled()
+        let _ = self.configure_auto_hibernate(AUTO_HIBERNATE_DISABLED);
     }
 
     /// Polls `f` under [`Self::state`] until it returns `Some(res)` or `timeout` elapses, failing
@@ -1247,8 +1243,37 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         self.controller().state.lock().access = RegisterAccess::OffUnconfirmed;
     }
 
+    /// Returns whether autonomous auto-hibernate is currently active in hardware (`AHIT != 0` and
+    /// not held off by an active UIC command or [`AutoHibernateHoldGuard`]).
+    pub fn is_auto_hibernate_active(&self) -> bool {
+        self.controller().state.lock().is_ah8_enabled()
+    }
+
+    /// Returns whether hardware auto-hibernate is enabled and has parked the link
+    /// (`!HCS.DP || !HCS.UTRLRDY`).
+    ///
+    /// Under auto-hibernate, `IS.UHES` / `IS.UHXS` report only errors (UFSHCI 4.0 sections 5.3.1
+    /// and 8.1.7), so a successful park raises no interrupt. This check relies on observed
+    /// controller behavior instead: `HCS.DP` and `HCS.UTRLRDY` read clear while the link is
+    /// parked.
+    pub fn is_link_in_auto_hibernate(&self) -> bool {
+        let state = self.controller().state.lock();
+        if !state.is_ah8_enabled() {
+            return false;
+        }
+        let hcs = HostControllerStatusReg::read(state.mmio());
+        !hcs.device_present() || !hcs.utp_transfer_request_list_ready()
+    }
+
+    /// Returns whether `HCS.UCRDY` is set, meaning no UIC command or auto-hibernate transition is
+    /// still in progress.
+    pub fn is_uic_command_ready(&self) -> bool {
+        let state = self.controller().state.lock();
+        uic::uic_command_ready(state.mmio())
+    }
+
     /// Masks controller interrupts, pauses the interrupt thread, and blocks register access until
-    /// [`Self::allow_register_access`], for while the PHY is in `HibernateSleep`.
+    /// [`Self::allow_register_access`], for while the PHY is in `LinkIdle` or `HibernateSleep`.
     pub fn block_register_access(&mut self) {
         let controller = self.controller();
         {
@@ -1416,6 +1441,10 @@ mod tests {
         let power = test_power_for(Arc::clone(&controller)).await;
         let mut p = power.lock().await;
         let mut regs = uic_hardware(&vmo, HCS_ACTIVE_LINK);
+        // Without `CAP.AUTOH8`, configuring a non-zero timer returns false and leaves AHIT clear.
+        assert!(!controller.configure_auto_hibernate(2000));
+        assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
+
         regs.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
         assert!(controller.capabilities().auto_hibernation_support());
 
@@ -1425,7 +1454,7 @@ mod tests {
         assert!(!ie.uic_hibernate_exit_status_enable());
         assert!(ie.uic_link_lost_status_enable());
 
-        controller.configure_auto_hibernate(2000);
+        assert!(controller.configure_auto_hibernate(2000));
         let expected_ahit = controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0);
         assert_ne!(expected_ahit, 0);
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
@@ -1456,7 +1485,7 @@ mod tests {
         assert!(ie.uic_hibernate_exit_status_enable());
 
         // Disabling auto-hibernate clears UHESE/UHXSE and AHIT.
-        controller.configure_auto_hibernate(0);
+        assert!(!controller.configure_auto_hibernate(0));
         assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
         assert!(!ie.uic_hibernate_enter_status_enable());
@@ -1480,10 +1509,10 @@ mod tests {
         controller.configure_auto_hibernate(2000);
         let expected_ahit = controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0);
         assert_ne!(expected_ahit, 0);
-        assert!(controller.is_auto_hibernate_active());
+        assert!(p.is_auto_hibernate_active());
 
         let outer_guard = controller.hold_auto_hibernate(HOST_CONTROLLER_TIMEOUT).await.unwrap();
-        assert!(!controller.is_auto_hibernate_active());
+        assert!(!p.is_auto_hibernate_active());
         assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
         let ie = controller.with_mmio(|mmio| InterruptEnableReg::read(mmio));
         assert!(!ie.uic_hibernate_enter_status_enable());
@@ -1509,11 +1538,11 @@ mod tests {
         hardware.join().unwrap();
 
         drop(inner_guard);
-        assert!(!controller.is_auto_hibernate_active());
+        assert!(!p.is_auto_hibernate_active());
         assert_eq!(controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0), 0);
 
         drop(outer_guard);
-        assert!(controller.is_auto_hibernate_active());
+        assert!(p.is_auto_hibernate_active());
         assert_eq!(
             controller.with_mmio(|mmio| AutoHibernateIdleTimerReg::read(mmio).0),
             expected_ahit

@@ -593,6 +593,7 @@ mod tests {
                 "block.flush.kib": 0u64,
                 "block.trim.kib": 16u64,
                 "client_io_gated": false,
+                "wake_needed": false,
                 "blocked_reservers": 0u64,
                 "blocked_on_admission": 0u64,
                 "inflight_io": 0u64,
