@@ -2,17 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("selectors-test") {
-  manifest = "meta/selectors-lib-test.cml"
-  deps = [ ":selectors_test" ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":selectors-test" ]
+  deps = [ ":selectors-test-package" ]
 }
 
 group("benchmarks") {
@@ -77,4 +69,20 @@ rustc_library("selectors") {
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:winnow",
   ]
+}
+
+fuchsia_component_manifest("selectors-test-manifest") {
+  testonly = true
+  component_name = "selectors-test"
+  manifest = "meta/selectors-lib-test.cml"
+}
+
+fuchsia_test_component("selectors-test-component") {
+  cm_label = ":selectors-test-manifest"
+  deps = [ ":selectors_test" ]
+}
+
+fuchsia_test_package("selectors-test-package") {
+  package_name = "selectors-test-gn"
+  test_components = [ ":selectors-test-component" ]
 }

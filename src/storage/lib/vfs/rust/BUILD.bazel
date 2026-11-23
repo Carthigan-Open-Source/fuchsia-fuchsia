@@ -3,9 +3,23 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_dylib", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":vfs-tests"],
+    visibility = ["//src/storage:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":vfs_host_host_test"],
+    visibility = ["//src/storage:__pkg__"],
+)
 
 _SRCS = [
     "src/common.rs",
@@ -217,4 +231,15 @@ rustc_library(
         "//src/lib/fdomain/client:flex_fdomain",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_unittest_package(
+    name = "vfs-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":vfs_dylib_test"],
+)
+
+wrap_host_rust_test(
+    name = "vfs_host_host_test",
+    binary_name = "vfs_host_test",
 )

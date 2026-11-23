@@ -35,6 +35,7 @@ test_suite(
         "//src/lib/diagnostics/log/message/rust/cpp-log-decoder:tests",
         "//src/lib/diagnostics/log/rust:tests",
         "//src/lib/diagnostics/log/rust_cpp_bridge:tests",
+        "//src/lib/diagnostics/selectors:tests",
         "//src/lib/diagnostics/selectors-ext:selectors-ext-test",
     ],
 )

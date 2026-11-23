@@ -2,9 +2,33 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":tempfile-ext-tests"],
+    visibility = ["//src/lib:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":tempfile-ext_host_test"],
+    visibility = ["//src/lib:__pkg__"],
+)
 
 rustc_library(
     name = "tempfile-ext",
@@ -14,8 +38,48 @@ rustc_library(
     edition = "2024",
     version = "0.1.0",
     visibility = ["//visibility:public"],
-    with_host_unit_tests = True,
+    with_unit_tests = True,
     deps = [
         "//third_party/rust_crates/vendor:tempfile",
     ],
+)
+
+wrap_host_rust_test(
+    name = "tempfile-ext_host_test",
+    binary_name = "tempfile-ext_test",
+)
+
+fx_packaged_binary(
+    name = "tempfile-ext_test_packaged_bin",
+    testonly = True,
+    binary = ":tempfile-ext_test",
+    binary_name = "tempfile_ext_lib_test",
+)
+
+fx_component_manifest(
+    name = "tempfile-ext-tests-manifest",
+    testonly = True,
+    component_name = "tempfile-ext-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/tempfile-ext-test.cml",
+)
+
+fx_test_component(
+    name = "tempfile-ext-tests-component",
+    compiled_manifest = ":tempfile-ext-tests-manifest",
+    deps = [":tempfile-ext_test_packaged_bin"],
+)
+
+fx_package(
+    name = "tempfile-ext-tests-package",
+    package_name = "tempfile-ext-tests",
+    test_components = [":tempfile-ext-tests-component"],
+)
+
+fx_test(
+    name = "tempfile-ext-tests",
+    package = ":tempfile-ext-tests-package",
 )
