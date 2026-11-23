@@ -253,6 +253,20 @@ pub trait Mmio {
 
     /// Issues a memory write barrier.  It is guaranteed that all stores preceding this barrier will
     /// appear to have happened before all stores following this barrier.
+    ///
+    /// On AArch64, device memory mapped as Device-nGnRE (`zx::CachePolicy::UnCachedDevice`)
+    /// permits early write acknowledgement. This means that this barrier may complete before the
+    /// store physically reaches the target device. If a later access to a different device depends
+    /// on the store, rather than relying on this barrier alone, callers must load from the device
+    /// that was stored to and call [`Mmio::read_barrier`] before the later access. The load will
+    /// return only after the device has received the stores issued prior to it, and the read
+    /// barrier makes the later access wait for it.
+    ///
+    /// The load must target the same peripheral (register block) that received the stores and a
+    /// register whose read has no side effects (not a clear-on-read status register or a FIFO).
+    /// For example, a driver writes a firmware image to a PHY SRAM region and then clears a mode
+    /// bit in another register block. Without a read-back from the SRAM region, the mode-bit store
+    /// can arrive first and the tail of the image is lost.
     fn write_barrier(&self);
 
     /// Issues a memory read barrier.  It is guaranteed that all loads preceding this barrier will

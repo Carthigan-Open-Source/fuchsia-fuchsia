@@ -87,6 +87,22 @@ inline void WriteDataMemoryBarrier() {
 // maintenance, when full read/write completion is needed with respect to MMIO,
 // or before syscalls that hand DMA memory back to the kernel, such as
 // zx_pmt_unpin() or zx_bti_release_quarantine().
+//
+// Completion is as seen by this CPU. On AArch64, memory mapped as Device-nGnRE
+// (ZX_CACHE_POLICY_UNCACHED_DEVICE) permits early write acknowledgement. This
+// means that this barrier may complete before the write physically reaches the
+// target device. If a later access to a different device depends on the write,
+// rather than relying on this barrier alone, callers must read from the device
+// that was written and call ReadDataSynchronizationBarrier() before the later
+// access. The read will return only after the device has received the writes
+// issued prior to it, and the read barrier makes the later access wait for it.
+//
+// The read must target the same peripheral (register block) that received the
+// writes and a register whose read has no side effects (not a clear-on-read
+// status register or a FIFO). For example, a driver writes a firmware image to
+// a PHY SRAM region and then clears a mode bit in another register block.
+// Without a read-back from the SRAM region, the mode-bit write can arrive first
+// and the tail of the image is lost.
 inline void DataSynchronizationBarrier() {
 #ifdef __aarch64__
   __asm__ volatile("dsb sy" : : : "memory");
@@ -126,6 +142,11 @@ inline void ReadDataSynchronizationBarrier() {
 // RISC-V it only orders writes before later writes, so it cannot replace
 // DataSynchronizationBarrier() before syscalls, nor BarrierAfterFlush() after
 // cache flushes.
+//
+// As with DataSynchronizationBarrier(), completion on AArch64 Device-nGnRE
+// (ZX_CACHE_POLICY_UNCACHED_DEVICE) memory is subject to early write
+// acknowledgement and does not guarantee a device write has reached the target
+// peripheral before a dependent access to a different device.
 inline void WriteDataSynchronizationBarrier() {
 #ifdef __aarch64__
   __asm__ volatile("dsb st" : : : "memory");
