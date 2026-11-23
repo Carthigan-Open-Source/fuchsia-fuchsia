@@ -21,6 +21,7 @@ pub mod health_check_config;
 pub mod icu_config;
 pub mod intl_config;
 pub mod kernel_config;
+pub mod keymint_config;
 pub mod media_config;
 pub mod memory_allocator_config;
 pub mod memory_monitor_config;
@@ -233,6 +234,11 @@ pub struct PlatformSettings {
     #[serde(default)]
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub kernel: kernel_config::PlatformKernelConfig,
+
+    /// Platform configuration options for KeyMint.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub keymint: keymint_config::KeymintConfig,
 
     /// Platform configuration options for the power area.
     #[serde(default)]

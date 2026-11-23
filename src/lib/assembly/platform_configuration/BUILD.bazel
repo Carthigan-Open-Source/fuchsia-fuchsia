@@ -45,6 +45,7 @@ rustc_library(
         "src/subsystems/icu.rs",
         "src/subsystems/intl.rs",
         "src/subsystems/kernel.rs",
+        "src/subsystems/keymint.rs",
         "src/subsystems/media.rs",
         "src/subsystems/memory_monitor.rs",
         "src/subsystems/paravirtualization.rs",

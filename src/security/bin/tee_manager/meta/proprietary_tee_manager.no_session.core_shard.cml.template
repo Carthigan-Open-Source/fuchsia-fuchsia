@@ -23,6 +23,17 @@
             availability: "same_as_target",
         },
         {
+            // KeyMint build info.
+            config: [
+                "fuchsia.keymint.OsVersion",
+                "fuchsia.keymint.SecurityPatch",
+                "fuchsia.keymint.VendorSecurityPatch",
+            ],
+            from: "parent",
+            to: "#tee_manager",
+            availability: "same_as_target",
+        },
+        {
             service: "fuchsia.hardware.rpmb.Service",
             from: "parent",
             to: "#tee_manager",

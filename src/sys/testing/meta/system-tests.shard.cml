@@ -461,6 +461,17 @@
             to: [ "#system-tests" ],
         },
         {
+            // KeyMint build info for system tests.
+            config: [
+                "fuchsia.keymint.OsVersion",
+                "fuchsia.keymint.SecurityPatch",
+                "fuchsia.keymint.VendorSecurityPatch",
+            ],
+            from: "parent",
+            to: [ "#system-tests" ],
+            availability: "same_as_target",
+        },
+        {
             directory: "debug_block",
             from: "parent",
             to: "#system-tests",

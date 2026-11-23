@@ -42,6 +42,7 @@ rustc_library(
         "src/platform_settings/icu_config.rs",
         "src/platform_settings/intl_config.rs",
         "src/platform_settings/kernel_config.rs",
+        "src/platform_settings/keymint_config.rs",
         "src/platform_settings/media_config.rs",
         "src/platform_settings/memory_allocator_config.rs",
         "src/platform_settings/memory_monitor_config.rs",

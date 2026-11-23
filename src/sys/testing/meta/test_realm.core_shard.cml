@@ -790,6 +790,17 @@
             source_availability: "unknown",
         },
         {
+            // KeyMint build info for system tests.
+            config: [
+                "fuchsia.keymint.OsVersion",
+                "fuchsia.keymint.SecurityPatch",
+                "fuchsia.keymint.VendorSecurityPatch",
+            ],
+            from: "parent",
+            to: "#testing",
+            availability: "same_as_target",
+        },
+        {
             service: [ "fuchsia.hardware.rpmb.Service" ],
             from: "parent",
             to: "#testing",

@@ -45,6 +45,7 @@ mod hwinfo;
 mod icu;
 mod intl;
 mod kernel;
+mod keymint;
 mod media;
 mod memory_monitor;
 mod paravirtualization;
@@ -383,6 +384,13 @@ fn configure_subsystems(
         builder,
     )
     .context("Configuring the 'kernel' subsystem")?;
+
+    keymint::KeymintSubsystem::define_configuration(
+        &context_base.for_subsystem("keymint"),
+        &platform.keymint,
+        builder,
+    )
+    .context("Configuring the 'keymint' subsystem")?;
 
     forensics::ForensicsSubsystem::define_configuration(
         &context_base.for_subsystem("forensics"),
