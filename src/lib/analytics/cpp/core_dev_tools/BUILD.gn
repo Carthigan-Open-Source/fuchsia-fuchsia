@@ -2,42 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/test.gni")
-
-test("system_info_manualtest") {
-  output_name = "analytics_cpp_core_dev_tools_system_info_manualtest"
-  sources = [ "system_info_manualtest.cc" ]
-  deps = [ ":core_dev_tools" ]
-}
-
-test("analytics_executor_manualtest") {
-  output_name = "analytics_cpp_core_dev_tools_analytics_executor_manualtest"
-  sources = [ "analytics_executor_manualtest.cc" ]
-  deps = [
-    ":core_dev_tools",
-    "//src/developer/debug/zxdb/common",
-    "//src/lib/fxl",
-  ]
-}
-
-test("google_analytics_4_client_manualtest") {
-  output_name =
-      "analytics_cpp_core_dev_tools_google_analytics_4_client_manualtest"
-  sources = [ "google_analytics_4_client_manualtest.cc" ]
-  deps = [
-    ":core_dev_tools",
-    "//src/developer/debug/zxdb/common",
-    "//src/lib/fxl",
-  ]
-}
-
 group("tests") {
   testonly = true
 
   deps = [
-    ":analytics_executor_manualtest",
-    ":google_analytics_4_client_manualtest",
-    ":system_info_manualtest",
+    ":analytics_executor_manualtest($host_toolchain)",
+    ":google_analytics_4_client_manualtest($host_toolchain)",
+    ":system_info_manualtest($host_toolchain)",
   ]
 }
 
@@ -142,4 +113,40 @@ static_library("core_dev_tools") {
     "//src/lib/cmdline",
     "//src/lib/fxl",
   ]
+}
+if (is_host) {
+  cc_test_executable("system_info_manualtest") {
+    sources = [ "system_info_manualtest.cc" ]
+    output_name = "analytics_cpp_core_dev_tools_system_info_manualtest"
+    deps = [ ":core_dev_tools" ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+if (is_host) {
+  cc_test_executable("analytics_executor_manualtest") {
+    sources = [ "analytics_executor_manualtest.cc" ]
+    output_name = "analytics_cpp_core_dev_tools_analytics_executor_manualtest"
+    deps = [
+      ":core_dev_tools",
+      "//src/developer/debug/zxdb/common",
+      "//src/lib/fxl",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+if (is_host) {
+  cc_test_executable("google_analytics_4_client_manualtest") {
+    sources = [ "google_analytics_4_client_manualtest.cc" ]
+    output_name =
+        "analytics_cpp_core_dev_tools_google_analytics_4_client_manualtest"
+    deps = [
+      ":core_dev_tools",
+      "//src/developer/debug/zxdb/common",
+      "//src/lib/fxl",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
 }

@@ -2,7 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -114,5 +116,46 @@ host_cc_test(
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/uuid",
         "@com_google_googletest//:gtest",
+    ],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether system_info_manualtest should use target_compatible_with (was not gated by if (is_host) in GN).
+fx_cc_test_binary(
+    name = "system_info_manualtest",
+    srcs = ["system_info_manualtest.cc"],
+    gn_output_name = "analytics_cpp_core_dev_tools_system_info_manualtest",
+    # Depends on :core_dev_tools -> //src/developer/debug/zxdb/common, which
+    # only compiles on host platforms.
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":core_dev_tools"],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether analytics_executor_manualtest should use target_compatible_with (was not gated by if (is_host) in GN).
+fx_cc_test_binary(
+    name = "analytics_executor_manualtest",
+    srcs = ["analytics_executor_manualtest.cc"],
+    gn_output_name = "analytics_cpp_core_dev_tools_analytics_executor_manualtest",
+    # Depends on //src/developer/debug/zxdb/common, which only compiles on
+    # host platforms.
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":core_dev_tools",
+        "//src/developer/debug/zxdb/common",
+        "//src/lib/fxl",
+    ],
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether google_analytics_4_client_manualtest should use target_compatible_with (was not gated by if (is_host) in GN).
+fx_cc_test_binary(
+    name = "google_analytics_4_client_manualtest",
+    srcs = ["google_analytics_4_client_manualtest.cc"],
+    gn_output_name = "analytics_cpp_core_dev_tools_google_analytics_4_client_manualtest",
+    # Depends on //src/developer/debug/zxdb/common, which only compiles on
+    # host platforms.
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":core_dev_tools",
+        "//src/developer/debug/zxdb/common",
+        "//src/lib/fxl",
     ],
 )
