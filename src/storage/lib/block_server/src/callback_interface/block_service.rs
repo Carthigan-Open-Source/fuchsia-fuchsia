@@ -10,7 +10,7 @@ use std::borrow::Borrow;
 use std::sync::{Arc, Weak};
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
-use storage_units::page_size;
+use storage_units::{BlockSize, page_size};
 
 const DEFAULT_BUFFER_POOL_CAPACITY: usize = MAX_READ_BUFFER_SIZE * 16;
 
@@ -49,7 +49,9 @@ impl<I: Interface + ?Sized> DefaultCallbackBlockService<I> {
             .unwrap_or(MAX_READ_BUFFER_SIZE);
         let source = BufferSource::new(pool_capacity);
         let allocator = Arc::new(BufferAllocator::new(
-            std::cmp::max(block_size as usize, page_size().get() as usize),
+            BlockSize::new(block_size as u64)
+                .expect("block_size must be a non-zero power of two")
+                .max(page_size().into()),
             source,
         ));
         Self {

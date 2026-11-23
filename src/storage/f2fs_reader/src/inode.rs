@@ -624,6 +624,7 @@ mod test {
     use anyhow;
     use async_trait::async_trait;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+    use storage_units::BlockSize;
     use zerocopy::FromZeros;
 
     /// A simple reader that can be filled explicitly with blocks to exercise inode.
@@ -693,7 +694,10 @@ mod test {
         let mut reader = FakeReader {
             data: [].into(),
             nids: [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
-            allocator: BufferAllocator::new(BLOCK_SIZE, BufferSource::new(BLOCK_SIZE * 10)),
+            allocator: BufferAllocator::new(
+                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                BufferSource::new(BLOCK_SIZE * 10),
+            ),
         };
         assert!(Inode::try_load(&reader, 1).await.is_ok());
 

@@ -258,7 +258,7 @@ pub use buffer_source::BufferSource;
 /// into dynamically pinned chunks.
 #[derive(Debug)]
 pub struct BufferAllocator {
-    block_size: usize,
+    block_size: BlockSize,
     source: BufferSource,
     inner: Mutex<BuddyAllocator>,
     event: Event,
@@ -320,12 +320,9 @@ impl<'a, A: TryAllocateBuffer<'a> + ?Sized> Future for BufferFuture<'a, A> {
 }
 
 impl BufferAllocator {
-    pub fn new(block_size: usize, source: BufferSource) -> Self {
-        assert!(block_size <= source.size());
-        let allocator = BuddyAllocator::new(
-            source.size(),
-            BlockSize::new(block_size as u64).expect("block_size must be a non-zero power of two"),
-        );
+    pub fn new(block_size: BlockSize, source: BufferSource) -> Self {
+        assert!(block_size <= source.size() as u64);
+        let allocator = BuddyAllocator::new(source.size(), block_size);
         Self { block_size, source, inner: Mutex::new(allocator), event: Event::new() }
     }
 
@@ -342,7 +339,7 @@ impl BufferAllocator {
         self.source.is_trusted()
     }
 
-    pub fn block_size(&self) -> usize {
+    pub fn block_size(&self) -> BlockSize {
         self.block_size
     }
 
@@ -515,7 +512,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_odd_sized_buffer_source() {
         let source = BufferSource::new(123);
-        let allocator = BufferAllocator::new(2, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_2B, source);
 
         // 123 == 64 + 32 + 16 + 8 + 2 + 1. (The last byte is unusable.)
         let sizes = vec![64, 32, 16, 8, 2];
@@ -532,7 +529,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_buffer_read_write() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         let mut buf = allocator.allocate_buffer(8192).await;
         buf.fill(0xaa);
@@ -544,7 +541,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_buffer_consecutive_calls_do_not_overlap() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         let buf1 = allocator.allocate_buffer(8192).await;
         let buf2 = allocator.allocate_buffer(8192).await;
@@ -554,7 +551,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_many_buffers() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         for _ in 0..10 {
             let _ = allocator.allocate_buffer(8192).await;
@@ -564,7 +561,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_small_buffers_dont_overlap() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         let buf1 = allocator.allocate_buffer(1).await;
         let buf2 = allocator.allocate_buffer(1).await;
@@ -574,7 +571,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_large_buffer() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         let mut buf = allocator.allocate_buffer(1024 * 1024).await;
         assert_eq!(buf.len(), 1024 * 1024);
@@ -587,7 +584,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_large_buffer_after_smaller_buffers() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         {
             let mut buffers = vec![];
@@ -602,7 +599,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_at_limits() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(8192, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_8KIB, source);
 
         let mut buffers = vec![];
         while let Ok(buffer) = allocator.try_allocate_buffer(8192) {
@@ -618,7 +615,7 @@ mod tests {
     async fn test_random_allocs_deallocs() {
         let source = BufferSource::new(16 * 1024 * 1024);
         let bs = BlockSize::SIZE_512B;
-        let allocator = Arc::new(BufferAllocator::new(bs.get() as usize, source));
+        let allocator = Arc::new(BufferAllocator::new(bs, source));
 
         join_all((0..10).map(|_| {
             let allocator = allocator.clone();
@@ -668,7 +665,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_buffer_refs() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
 
         // Allocate one buffer first so that `buf` is not starting at offset 0. This helps catch
         // bugs.
@@ -732,7 +729,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_buffer_split() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
 
         // Allocate one buffer first so that `buf` is not starting at offset 0. This helps catch
         // bugs.
@@ -780,7 +777,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_blocking_allocation() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = Arc::new(BufferAllocator::new(512, source));
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, source));
 
         let buf1 = allocator.allocate_buffer(512 * 1024).await;
         let buf2 = allocator.allocate_buffer(512 * 1024).await;
@@ -821,7 +818,7 @@ mod tests {
     async fn test_clean_entire_transfer_buffer() {
         const BUFFER_SIZE: usize = 4096;
         let source = BufferSource::new(BUFFER_SIZE);
-        let allocator = Arc::new(BufferAllocator::new(512, source));
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, source));
 
         let mut buf = allocator.allocate_buffer(BUFFER_SIZE).await;
         buf.fill(0xaa);
@@ -837,7 +834,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_clean_transfer_buffer_around_allocation() {
         let source = BufferSource::new(4096);
-        let allocator = Arc::new(BufferAllocator::new(512, source));
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, source));
 
         let mut buf1 = allocator.allocate_buffer(1024).await;
         buf1.fill(0xaa);
@@ -869,7 +866,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_safe_buffer_apis() {
         let source = BufferSource::new(4096);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
 
         let mut buf = allocator.allocate_buffer(4096).await;
 
@@ -925,7 +922,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_owned_buffer() {
         let source = BufferSource::new(4096);
-        let allocator = Arc::new(BufferAllocator::new(512, source));
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, source));
 
         let mut owned_buf = allocator.allocate_buffer_sync_owned(2048);
         assert_eq!(owned_buf.len(), 2048);
@@ -951,7 +948,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocate_buffer_sync() {
         let source = BufferSource::new(4096);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
 
         let mut buf = allocator.allocate_buffer_sync(2048);
         assert_eq!(buf.len(), 2048);
@@ -972,7 +969,7 @@ mod tests {
         #[cfg(target_os = "fuchsia")]
         {
             let source = BufferSource::new(4096);
-            let allocator = BufferAllocator::new(512, source);
+            let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
             let mut buf = allocator.allocate_buffer(4096).await;
             assert!(buf.try_as_slice().is_none());
             assert!(buf.as_mut().try_as_mut_slice().is_none());
@@ -981,7 +978,7 @@ mod tests {
         // Trusted allocator (with trusted source)
         {
             let source = BufferSource::new_trusted(4096);
-            let allocator = BufferAllocator::new(512, source);
+            let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
             let mut buf = allocator.allocate_buffer(4096).await;
             assert!(buf.try_as_slice().is_some());
             assert!(buf.as_mut().try_as_mut_slice().is_some());
@@ -1029,7 +1026,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_allocator_lowest_offset_first() {
         let source = BufferSource::new(8192);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
 
         // Allocate two 1024-byte buffers.
         let buf0 = allocator.allocate_buffer(1024).await;
@@ -1049,7 +1046,7 @@ mod tests {
     #[cfg(target_os = "fuchsia")]
     async fn test_unpinned_buffer() {
         let source = BufferSource::new(4096);
-        let standard_allocator = BufferAllocator::new(512, source);
+        let standard_allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
         let unpinned = standard_allocator.allocate_buffer(512).await;
         assert_eq!(unpinned.paddrs(), None);
         assert_eq!(unpinned.contiguity(), None);
@@ -1059,7 +1056,7 @@ mod tests {
     #[cfg(target_os = "fuchsia")]
     async fn test_vmo_trusted_vs_untrusted() {
         let untrusted_source = BufferSource::new(4096);
-        let untrusted_alloc = BufferAllocator::new(512, untrusted_source);
+        let untrusted_alloc = BufferAllocator::new(BlockSize::SIZE_512B, untrusted_source);
         assert!(!untrusted_alloc.is_trusted());
         assert!(untrusted_alloc.vmo().is_some());
         assert!(BufferAllocatorTrait::vmo(&untrusted_alloc).is_some());
@@ -1067,7 +1064,7 @@ mod tests {
         assert!(untrusted_buf.vmo().is_some());
 
         let trusted_source = BufferSource::new_trusted(4096);
-        let trusted_alloc = BufferAllocator::new(512, trusted_source);
+        let trusted_alloc = BufferAllocator::new(BlockSize::SIZE_512B, trusted_source);
         assert!(trusted_alloc.is_trusted());
         assert!(trusted_alloc.vmo().is_none());
         assert!(BufferAllocatorTrait::vmo(&trusted_alloc).is_none());

@@ -979,6 +979,7 @@ mod tests {
         };
         use storage_device::buffer::OwnedBuffer;
         use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+        use storage_units::BlockSize;
 
         struct ContendedBlockService {
             allocator: Arc<BufferAllocator>,
@@ -1042,7 +1043,7 @@ mod tests {
             }
         });
         let allocator = Arc::new(BufferAllocator::new(
-            BLOCK_SIZE as usize,
+            const { BlockSize::new(BLOCK_SIZE).unwrap() },
             BufferSource::new(2 * BLOCK_SIZE as usize),
         ));
         let service = Arc::new(ContendedBlockService { allocator, device_data, tx: completion_tx });

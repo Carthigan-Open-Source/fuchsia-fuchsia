@@ -11,6 +11,7 @@ use block_protocol::{ReadOptions, WriteFlags, WriteOptions};
 use fuchsia_sync::Mutex;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use storage_units::BlockSize;
 
 pub enum Op {
     Read,
@@ -46,12 +47,13 @@ const TRANSFER_HEAP_SIZE: usize = 64 * 1024 * 1024;
 
 impl FakeDevice {
     pub fn new(block_count: u64, block_size: u32) -> Self {
-        let allocator =
-            BufferAllocator::new(block_size as usize, BufferSource::new(TRANSFER_HEAP_SIZE));
+        let block_size =
+            BlockSize::new(block_size as u64).expect("block_size must be a non-zero power of two");
+        let allocator = BufferAllocator::new(block_size, BufferSource::new(TRANSFER_HEAP_SIZE));
         Self {
             allocator,
             inner: Mutex::new(Inner {
-                data: vec![0 as u8; block_count as usize * block_size as usize],
+                data: vec![0 as u8; (block_count * block_size) as usize],
                 blocks_written_since_last_barrier: Vec::new(),
             }),
             closed: AtomicBool::new(false),
@@ -89,8 +91,9 @@ impl FakeDevice {
     /// Creates a fake block device from a `Vec`. The size of the device is determined by the size
     /// of the `Vec`.
     pub fn from_vec(data: Vec<u8>, block_size: u32) -> Self {
-        let allocator =
-            BufferAllocator::new(block_size as usize, BufferSource::new(TRANSFER_HEAP_SIZE));
+        let block_size =
+            BlockSize::new(block_size as u64).expect("block_size must be a non-zero power of two");
+        let allocator = BufferAllocator::new(block_size, BufferSource::new(TRANSFER_HEAP_SIZE));
         Self {
             allocator,
             inner: Mutex::new(Inner { data, blocks_written_since_last_barrier: Vec::new() }),
@@ -111,11 +114,11 @@ impl Device for FakeDevice {
     }
 
     fn block_size(&self) -> u32 {
-        self.allocator.block_size() as u32
+        self.allocator.block_size().get() as u32
     }
 
     fn block_count(&self) -> u64 {
-        self.inner.lock().data.len() as u64 / self.block_size() as u64
+        self.inner.lock().data.len() as u64 / self.allocator.block_size()
     }
 
     async fn read_with_opts(
@@ -126,8 +129,8 @@ impl Device for FakeDevice {
     ) -> Result<(), Error> {
         ensure!(!self.closed.load(Ordering::Relaxed));
         (self.operation_closure)(Op::Read)?;
+        assert!(self.allocator.block_size().is_aligned(offset));
         let offset = offset as usize;
-        assert_eq!(offset % self.allocator.block_size(), 0);
         let inner = self.inner.lock();
         let size = buffer.len();
         ensure!(
@@ -159,26 +162,27 @@ impl Device for FakeDevice {
         }
 
         (self.operation_closure)(Op::Write)?;
-        let offset = offset as usize;
-        assert_eq!(offset % self.allocator.block_size(), 0);
+        let block_size = self.allocator.block_size();
+        assert!(block_size.is_aligned(offset));
+        let offset_usize = offset as usize;
 
         let size = buffer.len();
         ensure!(
-            offset + size <= inner.data.len(),
+            offset_usize + size <= inner.data.len(),
             "offset: {} len: {} data.len: {}",
             offset,
             size,
             inner.data.len()
         );
-        buffer.copy_to_slice(&mut inner.data[offset..offset + size]);
-        let first_block = offset / self.allocator.block_size();
-        for block in first_block..first_block + size / self.allocator.block_size() {
+        buffer.copy_to_slice(&mut inner.data[offset_usize..offset_usize + size]);
+        let first_block = (offset / block_size) as usize;
+        for block in first_block..first_block + (size as u64 / block_size) as usize {
             inner.blocks_written_since_last_barrier.push(block)
         }
         // Drop the lock before calling out to the observer, so that it can't deadlock.
         drop(inner);
         if let Some(observer) = &self.observer {
-            observer.write(offset as u64, size);
+            observer.write(offset, size);
         }
         Ok(())
     }
@@ -186,8 +190,7 @@ impl Device for FakeDevice {
     async fn trim(&self, range: Range<u64>) -> Result<(), Error> {
         ensure!(!self.closed.load(Ordering::Relaxed));
         ensure!(!self.read_only.load(Ordering::Relaxed));
-        assert_eq!(range.start % self.block_size() as u64, 0);
-        assert_eq!(range.end % self.block_size() as u64, 0);
+        assert!(self.allocator.block_size().is_aligned(&range));
         // Blast over the range to simulate it being used for something else.
         let mut inner = self.inner.lock();
         inner.data[range.start as usize..range.end as usize].fill(0xab);
@@ -220,8 +223,10 @@ impl Device for FakeDevice {
     }
 
     fn snapshot(&self) -> Result<DeviceHolder, Error> {
-        let allocator =
-            BufferAllocator::new(self.block_size() as usize, BufferSource::new(TRANSFER_HEAP_SIZE));
+        let allocator = BufferAllocator::new(
+            self.allocator.block_size(),
+            BufferSource::new(TRANSFER_HEAP_SIZE),
+        );
         Ok(DeviceHolder::new(Self {
             allocator,
             inner: Mutex::new(self.inner.lock().clone()),
@@ -234,7 +239,7 @@ impl Device for FakeDevice {
     }
 
     fn discard_random_since_last_flush(&self) -> Result<(), Error> {
-        let bs = self.allocator.block_size();
+        let bs = self.allocator.block_size().get() as usize;
         use rand::RngExt as _;
         let mut rng = rand::rng();
         let mut guard = self.inner.lock();

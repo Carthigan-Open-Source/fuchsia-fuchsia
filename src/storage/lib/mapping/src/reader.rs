@@ -549,6 +549,7 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::Duration;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+    use storage_units::BlockSize;
 
     pub(crate) struct FakeBlockService {
         allocator: Arc<BufferAllocator>,
@@ -572,7 +573,7 @@ pub(crate) mod tests {
             cap: Option<usize>,
         ) -> Self {
             let source = BufferSource::new(pool_size);
-            let allocator = Arc::new(BufferAllocator::new(4096, source));
+            let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_4KIB, source));
             Self {
                 allocator,
                 device_data: Mutex::new(device_data),

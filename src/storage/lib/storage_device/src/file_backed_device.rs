@@ -13,6 +13,7 @@ use {
     block_protocol::{ReadOptions, WriteOptions},
     // Provides read_exact_at and write_all_at.
     std::{ops::Range, os::unix::fs::FileExt},
+    storage_units::BlockSize,
 };
 
 /// FileBackedDevice is an implementation of Device backed by a std::fs::File. It is intended to be
@@ -22,7 +23,6 @@ pub struct FileBackedDevice {
     allocator: BufferAllocator,
     file: std::fs::File,
     block_count: u64,
-    block_size: u32,
 }
 
 const TRANSFER_HEAP_SIZE: usize = 32 * 1024 * 1024;
@@ -44,9 +44,10 @@ impl FileBackedDevice {
         // NOTE: If file is S_ISBLK, we could (and probably should) use its block size. Rust does
         // not appear to expose this information in a portable way, so we may need to dip into
         // non-portable code to do so.
-        let allocator =
-            BufferAllocator::new(block_size as usize, BufferSource::new(TRANSFER_HEAP_SIZE));
-        Self { allocator, file, block_count, block_size }
+        let block_size =
+            BlockSize::new(block_size as u64).expect("block_size must be a non-zero power of two");
+        let allocator = BufferAllocator::new(block_size, BufferSource::new(TRANSFER_HEAP_SIZE));
+        Self { allocator, file, block_count }
     }
 
     // When created via `new_with_block_count`, the underlying file may be smaller than
@@ -78,7 +79,7 @@ impl Device for FileBackedDevice {
     }
 
     fn block_size(&self) -> u32 {
-        self.block_size
+        self.allocator.block_size().get() as u32
     }
 
     fn block_count(&self) -> u64 {
@@ -91,9 +92,10 @@ impl Device for FileBackedDevice {
         mut buffer: MutableBufferRef<'_>,
         _read_opts: ReadOptions,
     ) -> Result<(), Error> {
-        assert_eq!(offset % self.block_size() as u64, 0);
-        assert_eq!(buffer.range().start % self.block_size() as usize, 0);
-        assert_eq!(buffer.len() % self.block_size() as usize, 0);
+        let block_size = self.allocator.block_size();
+        assert!(block_size.is_aligned(offset));
+        assert!(block_size.is_aligned(buffer.range().start as u64));
+        assert!(block_size.is_aligned(buffer.len() as u64));
         ensure!(offset + buffer.len() as u64 <= self.size(), "Reading past end of file");
         // This isn't actually async, but that probably doesn't matter for host usage.
         if let Some(slice) = buffer.try_as_mut_slice() {
@@ -112,9 +114,10 @@ impl Device for FileBackedDevice {
         buffer: BufferRef<'_>,
         _write_opts: WriteOptions,
     ) -> Result<(), Error> {
-        assert_eq!(offset % self.block_size() as u64, 0);
-        assert_eq!(buffer.range().start % self.block_size() as usize, 0);
-        assert_eq!(buffer.len() % self.block_size() as usize, 0);
+        let block_size = self.allocator.block_size();
+        assert!(block_size.is_aligned(offset));
+        assert!(block_size.is_aligned(buffer.range().start as u64));
+        assert!(block_size.is_aligned(buffer.len() as u64));
         ensure!(offset + buffer.len() as u64 <= self.size(), "Writing past end of file");
         // This isn't actually async, but that probably doesn't matter for host usage.
         if let Some(slice) = buffer.try_as_slice() {
@@ -127,8 +130,7 @@ impl Device for FileBackedDevice {
     }
 
     async fn trim(&self, range: Range<u64>) -> Result<(), Error> {
-        assert_eq!(range.start % self.block_size() as u64, 0);
-        assert_eq!(range.end % self.block_size() as u64, 0);
+        assert!(self.allocator.block_size().is_aligned(&range));
         // Blast over the range to simulate it being used for something else.
         // This will help catch incorrect usage of trim, and since FileBackedDevice is not used in a
         // production context, there should be no performance issues.

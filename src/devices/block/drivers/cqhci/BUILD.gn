@@ -70,6 +70,7 @@ fuchsia_rust_driver("driver") {
     "//src/storage/lib/block_server",
     "//src/storage/lib/mapping",
     "//src/storage/lib/storage_device",
+    "//src/storage/lib/units",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:async-trait",
     "//third_party/rust_crates:bit-vec",

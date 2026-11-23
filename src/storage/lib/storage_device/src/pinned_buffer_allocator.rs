@@ -10,6 +10,7 @@ use std::cell::UnsafeCell;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
+use storage_units::BlockSize;
 use zx::sys::zx_paddr_t;
 
 /// Default chunk size for pinning DMA buffers (1 MiB).
@@ -82,7 +83,7 @@ impl PinnedBufferAllocator {
     /// `contiguity` specifies the minimum physical address contiguity (in bytes) required by the
     /// hardware/BTI, which determines the granularity of entries in [`paddrs`](Self::paddrs)
     /// (clamped to `DEFAULT_PIN_CHUNK_SIZE` when `contiguity` exceeds the chunk size).
-    pub fn new(block_size: usize, source: BufferSource, bti: zx::Bti, contiguity: u64) -> Self {
+    pub fn new(block_size: BlockSize, source: BufferSource, bti: zx::Bti, contiguity: u64) -> Self {
         Self::with_chunk_size(block_size, source, bti, contiguity, DEFAULT_PIN_CHUNK_SIZE)
     }
 
@@ -92,7 +93,7 @@ impl PinnedBufferAllocator {
     /// hardware/BTI, which determines the granularity of entries in [`paddrs`](Self::paddrs)
     /// (clamped to `chunk_size` when `contiguity` exceeds `chunk_size`).
     pub fn with_chunk_size(
-        block_size: usize,
+        block_size: BlockSize,
         source: BufferSource,
         bti: zx::Bti,
         contiguity: u64,
@@ -129,7 +130,7 @@ impl PinnedBufferAllocator {
         this
     }
 
-    pub fn block_size(&self) -> usize {
+    pub fn block_size(&self) -> BlockSize {
         self.allocator.block_size()
     }
 
@@ -336,7 +337,7 @@ mod tests {
         let source = BufferSource::new(8192);
         // Chunk size of 4096 so 8192 bytes = 2 chunks. Always keep chunk 0 pinned.
         let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -388,7 +389,7 @@ mod tests {
         let source = BufferSource::new(8192);
         // Chunk size 4096, contiguity 4096 -> 2 chunks.
         let allocator = PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -425,7 +426,7 @@ mod tests {
         let source = BufferSource::new(16384);
         // 4 chunks of 4096 bytes.
         let allocator = PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -471,7 +472,7 @@ mod tests {
         fake_bti.set_paddrs(&[4096, 8192]);
         let source = BufferSource::new(8192);
         let allocator = PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -491,7 +492,7 @@ mod tests {
         let fake_bti = FakeBti::create().expect("failed to create fake BTI");
         let source = BufferSource::new(16384);
         let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -518,7 +519,7 @@ mod tests {
         fake_bti.set_paddrs(&[4096]);
         let source = BufferSource::new(4096);
         let allocator = PinnedBufferAllocator::new(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -543,7 +544,7 @@ mod tests {
         fake_bti.set_paddrs(&[0x22_0000, 0x35_0000]);
         let source = BufferSource::new(8192);
         let allocator = PinnedBufferAllocator::with_chunk_size(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(Rights::SAME_RIGHTS).unwrap(),
             u64::MAX,

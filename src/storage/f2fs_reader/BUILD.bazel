@@ -67,6 +67,7 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
+        "//src/storage/lib/units",
         "//third_party/rust_crates/vendor:zstd",
     ],
 )

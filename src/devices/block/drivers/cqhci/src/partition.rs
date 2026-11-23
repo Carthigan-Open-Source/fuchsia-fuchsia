@@ -19,6 +19,7 @@ use sdmmc_spec::MMC_BLOCK_SIZE;
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::BufferSource;
 use storage_device::pinned_buffer_allocator::PinnedBufferAllocator;
+use storage_units::{BlockSize, page_size};
 const BUFFER_POOL_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB
 
 pub struct EmmcPartition {
@@ -164,7 +165,6 @@ impl PartitionBlockService {
         command_queue: Arc<CommandQueue>,
         partition: EmmcPartitionId,
     ) -> Result<Self, anyhow::Error> {
-        let page_size = zx::system_get_page_size() as usize;
         let contiguity = command_queue.minimum_contiguity();
         let bti = command_queue
             .bti()
@@ -172,7 +172,7 @@ impl PartitionBlockService {
             .map_err(|status| anyhow::anyhow!("Failed to duplicate BTI: {status:?}"))?;
         let source = BufferSource::new(BUFFER_POOL_CAPACITY);
         let allocator = Arc::new(PinnedBufferAllocator::new(
-            std::cmp::max(MMC_BLOCK_SIZE as usize, page_size),
+            const { BlockSize::new(MMC_BLOCK_SIZE as u64).unwrap() }.max(page_size().into()),
             source,
             bti,
             contiguity,

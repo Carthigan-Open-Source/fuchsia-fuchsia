@@ -135,6 +135,7 @@ if (is_fuchsia) {
            ] +
            [
              "//src/lib/fuchsia",
+             "//src/storage/lib/units",
              "//third_party/rust_crates:zstd",
            ]
     link_deps = [ "//third_party/zstd" ]

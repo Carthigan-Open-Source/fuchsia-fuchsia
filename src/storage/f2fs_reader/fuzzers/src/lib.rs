@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_device::{Device, ReadOptions, WriteOptions};
+use storage_units::BlockSize;
 
 // Allocate the base image once in a VMO (~260MiB)
 static BASE_IMAGE_VMO: LazyLock<zx::Vmo> = LazyLock::new(|| {
@@ -118,7 +119,10 @@ fn f2fs_reader_fuzzer(bytes: &[u8]) {
 
     let device = VmoBackedDevice {
         vmo: child_vmo,
-        allocator: BufferAllocator::new(BLOCK_SIZE, BufferSource::new(16 * 1024 * 1024)),
+        allocator: BufferAllocator::new(
+            const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+            BufferSource::new(16 * 1024 * 1024),
+        ),
     };
 
     let reader_result = futures::executor::block_on(F2fsReader::open_device(Arc::new(device)));

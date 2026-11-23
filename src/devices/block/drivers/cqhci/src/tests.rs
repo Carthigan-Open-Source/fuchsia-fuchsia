@@ -26,6 +26,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use sdmmc_spec::{CQHCI_TASK_DESCRIPTOR_LIST_DCMD_SLOT, SdhciInterruptStatusRegister};
 use std::pin::pin;
 use std::sync::{Arc, Weak};
+use storage_units::BlockSize;
 use test_case::test_case;
 use zx;
 
@@ -1407,7 +1408,7 @@ async fn test_submit_read_direct() {
     // Allocate a pre-pinned buffer.
     let source = storage_device::buffer_allocator::BufferSource::new(4096);
     let allocator = Arc::new(storage_device::pinned_buffer_allocator::PinnedBufferAllocator::new(
-        512,
+        BlockSize::SIZE_512B,
         source,
         cq.bti().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
         cq.minimum_contiguity(),
@@ -1434,7 +1435,7 @@ async fn test_submit_read_direct() {
     // Verify invalid buffer length (unaligned) fails early with INVALID_ARGS:
     let unaligned_allocator =
         Arc::new(storage_device::pinned_buffer_allocator::PinnedBufferAllocator::new(
-            256,
+            BlockSize::SIZE_256B,
             storage_device::buffer_allocator::BufferSource::new(4096),
             cq.bti().duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             cq.minimum_contiguity(),

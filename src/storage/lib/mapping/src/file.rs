@@ -2177,7 +2177,7 @@ mod tests {
                 pending: Mutex::new(Vec::new()),
                 fail_offsets: Mutex::new(Vec::new()),
                 allocator: Some(Arc::new(BufferAllocator::new(
-                    BLOCK_SIZE as usize,
+                    const { BlockSize::new(BLOCK_SIZE).unwrap() },
                     BufferSource::new(pool_capacity),
                 ))),
             })
@@ -4289,7 +4289,7 @@ mod tests {
 
         let steps = Arc::new(Mutex::new(Vec::new()));
         let allocator = Arc::new(BufferAllocator::new(
-            BLOCK_SIZE as usize,
+            const { BlockSize::new(BLOCK_SIZE).unwrap() },
             BufferSource::new(ALLOCATOR_CAPACITY),
         ));
         let service = Arc::new(OrderingBlockService {
@@ -4500,7 +4500,7 @@ mod tests {
         let corrupt_data = vec![0xFFu8; BLOCK_SIZE as usize];
 
         let allocator = Arc::new(BufferAllocator::new(
-            BLOCK_SIZE as usize,
+            const { BlockSize::new(BLOCK_SIZE).unwrap() },
             BufferSource::new(BLOCK_SIZE as usize),
         ));
         let service = Arc::new(ConfigurableMetadataBlockService {
@@ -4831,7 +4831,7 @@ mod tests {
             .copy_from_slice(&encoded_2);
 
         let allocator = Arc::new(BufferAllocator::new(
-            BLOCK_SIZE as usize,
+            const { BlockSize::new(BLOCK_SIZE).unwrap() },
             BufferSource::new((8 * BLOCK_SIZE) as usize),
         ));
         let service = Arc::new(PerReadBlockService {

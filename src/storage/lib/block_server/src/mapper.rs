@@ -25,6 +25,7 @@ use storage_device::Device;
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_ptr_slice::MutPtrByteSlice;
+use storage_units::BlockSize;
 use vmo_fifo::{Receiver, SIG_SHUTDOWN};
 
 /// Adapter that implements [`BlockService`] over a [`Device`].
@@ -41,10 +42,12 @@ impl DeviceBlockService {
 
 impl BlockService for DeviceBlockService {
     fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
-        let block_size = self.device.block_size() as usize;
-        let nblocks = (std::cmp::max(max_len, block_size) + block_size - 1) / block_size;
-        let aligned_len = nblocks * block_size;
-        let pool_size = nblocks.next_power_of_two() * block_size;
+        let block_size = BlockSize::new(self.device.block_size() as u64)
+            .expect("block_size must be a non-zero power of two");
+        let nblocks =
+            block_size.align_up_to_blocks(std::cmp::max(max_len as u64, block_size.get()));
+        let aligned_len = (nblocks * block_size) as usize;
+        let pool_size = (nblocks.next_power_of_two() * block_size) as usize;
         let buffer_source = BufferSource::new(pool_size);
         let allocator = BufferAllocator::new(block_size, buffer_source);
         Arc::new(allocator).allocate_buffer_sync_owned(aligned_len)
@@ -649,7 +652,7 @@ mod tests {
     impl FakeBlockService {
         fn new(device_data: Vec<u8>) -> Self {
             let source = BufferSource::new(1024 * 1024);
-            let allocator = Arc::new(BufferAllocator::new(4096, source));
+            let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_4KIB, source));
             Self { allocator, device_data }
         }
     }

@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Poll, ready};
 use storage_device::buffer::{Buffer, OwnedBuffer};
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
-use storage_units::page_size;
+use storage_units::{BlockSize, page_size};
 
 pub trait Interface: Send + Sync + Unpin + 'static {
     /// Runs `stream` to completion.
@@ -88,7 +88,9 @@ pub trait Interface: Send + Sync + Unpin + 'static {
         let buffer_source = BufferSource::new(MAX_READ_BUFFER_SIZE * 16);
         let vmo = buffer_source.vmo().clone();
         let allocator = Arc::new(BufferAllocator::new(
-            std::cmp::max(block_size as usize, page_size().get() as usize),
+            BlockSize::new(block_size as u64)
+                .expect("block_size must be a non-zero power of two")
+                .max(page_size().into()),
             buffer_source,
         ));
         let scope = fasync::Scope::new();
@@ -595,10 +597,9 @@ impl<I: Interface + ?Sized> Session<I> {
                         let source = BufferSource::new(fblock::MAX_DECOMPRESSED_BYTES as usize);
                         self.interface.on_attach_vmo(&source.vmo()).await?;
                         let allocator = BufferAllocator::new(
-                            std::cmp::max(
-                                self.helper.block_size as usize,
-                                page_size().get() as usize,
-                            ),
+                            BlockSize::new(self.helper.block_size as u64)
+                                .expect("block_size must be a non-zero power of two")
+                                .max(page_size().into()),
                             source,
                         );
                         self.helper.session_manager().buffer_allocator.set(allocator).unwrap();
@@ -932,7 +933,9 @@ impl<I: Interface + ?Sized> AsyncBlockService<I> {
         let source = BufferSource::new(pool_capacity);
         interface.on_attach_vmo(&source.vmo()).await?;
         let allocator = Arc::new(BufferAllocator::new(
-            std::cmp::max(block_size as usize, page_size().get() as usize),
+            BlockSize::new(block_size as u64)
+                .expect("block_size must be a non-zero power of two")
+                .max(page_size().into()),
             source,
         ));
         Ok(Self::new_with_allocator(interface, block_size, allocator, scope))
@@ -1164,7 +1167,9 @@ mod tests {
         let source = BufferSource::new(pool_capacity);
         interface.on_attach_vmo(&source.vmo()).await.unwrap();
         let allocator = Arc::new(BufferAllocator::new(
-            std::cmp::max(block_size as usize, page_size().get() as usize),
+            BlockSize::new(block_size as u64)
+                .expect("block_size must be a non-zero power of two")
+                .max(page_size().into()),
             source,
         ));
         let block_service = Arc::new(AsyncBlockService::new_with_allocator(

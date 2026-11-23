@@ -522,6 +522,7 @@ mod tests {
     use sdmmc_spec::{CQHCI_TASK_DESCRIPTOR_LIST_NUM_SLOTS, CQHCI_TASK_DESCRIPTOR_LIST_SIZE};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::pinned_buffer_allocator::PinnedBufferAllocator;
+    use storage_units::BlockSize;
 
     const TDL_BASE: zx_paddr_t = 2 * 1024 * 1024;
     const EXTRA_DESCRIPTORS_BASE: zx_paddr_t = 3 * 1024 * 1024;
@@ -950,7 +951,7 @@ mod tests {
         let contiguity = zx::system_get_page_size() as u64;
         let source = BufferSource::new(paddrs.len() * contiguity as usize);
         Arc::new(PinnedBufferAllocator::with_chunk_size(
-            MMC_BLOCK_SIZE as usize,
+            const { BlockSize::new(MMC_BLOCK_SIZE as u64).unwrap() },
             source,
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             contiguity,
@@ -1079,7 +1080,7 @@ mod tests {
 
         // Allocator buffer not pinned (buffer has no paddrs).
         let source = BufferSource::new(4096);
-        let allocator = Arc::new(BufferAllocator::new(512, source));
+        let allocator = Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, source));
         let unpinned_buffer = allocator.allocate_buffer_sync_owned(512);
         assert_eq!(
             manager
@@ -1097,7 +1098,7 @@ mod tests {
         fake_bti.set_paddrs(&[4096]);
         let source = BufferSource::new(4096);
         let pinned_allocator = Arc::new(PinnedBufferAllocator::new(
-            512,
+            BlockSize::SIZE_512B,
             source,
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             8192,
@@ -1113,7 +1114,7 @@ mod tests {
         // Unaligned length:
         fake_bti.set_paddrs(&[4096]);
         let unaligned_allocator = Arc::new(PinnedBufferAllocator::new(
-            256,
+            BlockSize::SIZE_256B,
             BufferSource::new(4096),
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             4096,
@@ -1207,7 +1208,7 @@ mod tests {
         fake_bti.set_paddrs(&[0x22_0000, 0x35_0000]);
         let source = BufferSource::new(2 * page_size);
         let allocator = Arc::new(PinnedBufferAllocator::with_chunk_size(
-            MMC_BLOCK_SIZE as usize,
+            const { BlockSize::new(MMC_BLOCK_SIZE as u64).unwrap() },
             source,
             fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             u64::MAX,

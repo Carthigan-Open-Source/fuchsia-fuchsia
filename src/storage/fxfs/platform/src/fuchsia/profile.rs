@@ -747,7 +747,10 @@ mod tests {
     impl FakeReaderWriter {
         fn new() -> Self {
             Self {
-                allocator: BufferAllocator::new(BLOCK_SIZE, BufferSource::new(IO_SIZE * 2)),
+                allocator: BufferAllocator::new(
+                    const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                    BufferSource::new(IO_SIZE * 2),
+                ),
                 inner: Arc::new(Mutex::new(FakeReaderWriterInner {
                     data: Vec::new(),
                     delays: Vec::new(),
@@ -766,7 +769,7 @@ mod tests {
         }
 
         fn block_size(&self) -> BlockSize {
-            BlockSize::new(self.allocator.block_size() as u64).unwrap()
+            self.allocator.block_size()
         }
 
         fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {

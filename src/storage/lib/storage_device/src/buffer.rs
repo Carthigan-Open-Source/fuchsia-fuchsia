@@ -754,6 +754,7 @@ impl std::iter::FusedIterator for ChunksMut<'_> {}
 #[cfg(test)]
 mod tests {
     use crate::buffer_allocator::{BufferAllocator, BufferSource};
+    use storage_units::BlockSize;
 
     #[test]
     fn test_buffer_refs_are_send_and_sync() {
@@ -768,7 +769,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_chunks() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
         let mut buf = allocator.allocate_buffer(1000).await;
         let init_data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
         buf.as_mut().copy_from_slice(&init_data);
@@ -827,7 +828,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_chunks_mut() {
         let source = BufferSource::new(1024 * 1024);
-        let allocator = BufferAllocator::new(512, source);
+        let allocator = BufferAllocator::new(BlockSize::SIZE_512B, source);
         let mut buf = allocator.allocate_buffer(1000).await;
 
         for (i, mut chunk) in buf.as_mut().chunks_mut(300).enumerate() {

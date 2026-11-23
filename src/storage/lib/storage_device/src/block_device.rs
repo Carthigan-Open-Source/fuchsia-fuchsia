@@ -11,6 +11,7 @@ use block_client::{
     BlockClient, BlockDeviceFlag, BufferSlice, MutableBufferSlice, ReadOptions, VmoId, WriteOptions,
 };
 use std::ops::Range;
+use storage_units::BlockSize;
 use zx::Status;
 
 /// BlockDevice is an implementation of Device backed by a real block device behind a FIFO.
@@ -45,7 +46,9 @@ impl<T: BlockClient> BlockDevice<T> {
         // SAFETY: We only attach this VMO once here, and we ensure no references are held
         // during I/O via the BufferAllocator and pointer-based BufferRef types.
         let vmoid = unsafe { remote.attach_vmo(buffer_source.vmo()) }.await?;
-        let allocator = BufferAllocator::new(remote.block_size() as usize, buffer_source);
+        let block_size = BlockSize::new(remote.block_size() as u64)
+            .expect("block_size must be a non-zero power of two");
+        let allocator = BufferAllocator::new(block_size, buffer_source);
         Ok(Self { allocator, remote, read_only, vmoid })
     }
 
@@ -64,9 +67,10 @@ impl<T: BlockClient> BlockDevice<T> {
             return Ok(());
         }
         ensure!(self.vmoid.is_valid(), Status::INVALID_ARGS);
-        ensure!(offset % (self.block_size() as u64) == 0, Status::INVALID_ARGS);
-        ensure!(buffer.range().start % (self.block_size() as usize) == 0, Status::INVALID_ARGS);
-        ensure!(buffer.range().end % (self.block_size() as usize) == 0, Status::INVALID_ARGS);
+        let block_size = self.allocator.block_size();
+        ensure!(block_size.is_aligned(offset), Status::INVALID_ARGS);
+        ensure!(block_size.is_aligned(buffer.range().start as u64), Status::INVALID_ARGS);
+        ensure!(block_size.is_aligned(buffer.range().end as u64), Status::INVALID_ARGS);
         Ok(self
             .remote
             .read_at_with_opts(
@@ -94,9 +98,10 @@ impl<T: BlockClient> BlockDevice<T> {
             return Ok(());
         }
         ensure!(self.vmoid.is_valid(), "Device is closed");
-        ensure!(offset % (self.block_size() as u64) == 0, Status::INVALID_ARGS);
-        ensure!(buffer.range().start % (self.block_size() as usize) == 0, Status::INVALID_ARGS);
-        ensure!(buffer.range().end % (self.block_size() as usize) == 0, Status::INVALID_ARGS);
+        let block_size = self.allocator.block_size();
+        ensure!(block_size.is_aligned(offset), Status::INVALID_ARGS);
+        ensure!(block_size.is_aligned(buffer.range().start as u64), Status::INVALID_ARGS);
+        ensure!(block_size.is_aligned(buffer.range().end as u64), Status::INVALID_ARGS);
         Ok(self
             .remote
             .write_at_with_opts(
@@ -167,8 +172,7 @@ impl<T: BlockClient> Device for BlockDevice<T> {
         if self.read_only {
             bail!(Status::ACCESS_DENIED);
         }
-        ensure!(range.start % (self.block_size() as u64) == 0, Status::INVALID_ARGS);
-        ensure!(range.end % (self.block_size() as u64) == 0, Status::INVALID_ARGS);
+        ensure!(self.allocator.block_size().is_aligned(&range), Status::INVALID_ARGS);
         Ok(self.remote.trim(range).await?)
     }
 

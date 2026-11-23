@@ -245,11 +245,12 @@ mod tests {
     use crate::buffer_allocator::{BufferAllocator as PoolBufferAllocator, BufferSource};
     use anyhow::anyhow;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use storage_units::BlockSize;
 
     #[fuchsia::test]
     async fn test_splittable_buffer_with_callback_success() {
         let source = BufferSource::new(4096);
-        let pool = Arc::new(PoolBufferAllocator::new(512, source));
+        let pool = Arc::new(PoolBufferAllocator::new(BlockSize::SIZE_512B, source));
         let owned = pool.allocate_buffer_sync_owned(2048);
 
         let completed = Arc::new(AtomicBool::new(false));
@@ -309,7 +310,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_splittable_buffer_with_callback_async_error() {
         let source = BufferSource::new(4096);
-        let pool = Arc::new(PoolBufferAllocator::new(512, source));
+        let pool = Arc::new(PoolBufferAllocator::new(BlockSize::SIZE_512B, source));
         let owned = pool.allocate_buffer_sync_owned(2048);
 
         let err_received = Arc::new(AtomicBool::new(false));
@@ -356,7 +357,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_splittable_buffer_sub_handle_dropped_fails_operation() {
         let source = BufferSource::new(4096);
-        let pool = Arc::new(PoolBufferAllocator::new(512, source));
+        let pool = Arc::new(PoolBufferAllocator::new(BlockSize::SIZE_512B, source));
         let owned = pool.allocate_buffer_sync_owned(2048);
 
         let err_received = Arc::new(AtomicBool::new(false));
@@ -389,7 +390,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_splittable_buffer_sync_error() {
         let source = BufferSource::new(4096);
-        let pool = Arc::new(PoolBufferAllocator::new(512, source));
+        let pool = Arc::new(PoolBufferAllocator::new(BlockSize::SIZE_512B, source));
         let owned = pool.allocate_buffer_sync_owned(2048);
 
         let callback_called = Arc::new(AtomicBool::new(false));
@@ -418,7 +419,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_splittable_buffer_fill_zeros() {
         let source = BufferSource::new(4096);
-        let pool = Arc::new(PoolBufferAllocator::new(512, source));
+        let pool = Arc::new(PoolBufferAllocator::new(BlockSize::SIZE_512B, source));
         let owned = pool.allocate_buffer_sync_owned(2048);
 
         owned
@@ -444,7 +445,7 @@ mod tests {
         let source = BufferSource::new(8192);
         let allocator =
             Arc::new(crate::pinned_buffer_allocator::PinnedBufferAllocator::with_chunk_size(
-                4096,
+                BlockSize::SIZE_4KIB,
                 source,
                 fake_bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
                 4096,

@@ -16,6 +16,7 @@ rustc_fuzzer("f2fs_reader_fuzzer") {
     "//src/storage/f2fs_reader",
     "//src/storage/f2fs_reader/testdata:images",
     "//src/storage/lib/storage_device",
+    "//src/storage/lib/units",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:arbitrary",
     "//third_party/rust_crates:async-trait",
