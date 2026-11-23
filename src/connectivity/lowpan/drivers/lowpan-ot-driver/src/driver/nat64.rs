@@ -151,10 +151,7 @@ impl Nat64 {
             // immutable per Control channel.
             if let Some(addr) = self.active_cidr_addr {
                 self.delete_route(net_if, addr.get_address_bytes(), addr.get_length());
-                // TODO(https://fxbug.dev/521638425): Close the previous Control
-                // channel with a two-way call so netcfg has removed its
-                // configuration before a later Factory.Create.
-                drop(self.lowpan_nat_ctrl.take());
+                self.close_masquerade_control().await;
             }
             self.active_cidr_addr = Some(translator_cidr);
             info!("NAT64: CIDR updated to {:?}", translator_cidr);
@@ -221,13 +218,9 @@ impl Nat64 {
             }
         }
 
-        // Drop any previous Control channel before creating a replacement so
-        // netcfg can observe peer-closed on the old channel as early as
-        // possible.
-        // TODO(https://fxbug.dev/521638425): Close the previous Control channel
-        // with a two-way call so netcfg has removed its configuration before
-        // the Factory.Create below.
-        drop(self.lowpan_nat_ctrl.take());
+        // Wait for netcfg to remove any previous configuration so the
+        // Factory.Create below cannot race its teardown.
+        self.close_masquerade_control().await;
 
         let masquerade_proxy = connect_factory()?;
         let (proxy, server_end) =
@@ -265,6 +258,25 @@ impl Nat64 {
                 warn!(err:?; "NAT64: failed to disable masquerade, clearing control channel");
                 self.lowpan_nat_ctrl = None;
             }
+        }
+    }
+
+    /// Closes the current masquerade Control channel, if any, and waits for
+    /// netcfg to remove its configuration.
+    ///
+    /// Errors are logged rather than returned: a replacement configuration is
+    /// still worth attempting, and dropping the channel makes netcfg tear the
+    /// old one down asynchronously.
+    async fn close_masquerade_control(&mut self) {
+        let Some(ctrl) = self.lowpan_nat_ctrl.take() else {
+            return;
+        };
+        match ctrl.proxy.close().await {
+            Ok(()) => info!("NAT64: masquerade control closed"),
+            Err(err) if err.is_closed() => {
+                debug!(err:?; "NAT64: masquerade control channel already closed");
+            }
+            Err(err) => warn!(err:?; "NAT64: FIDL error closing masquerade control"),
         }
     }
 
@@ -342,6 +354,16 @@ mod test {
                 if enabled == expected_enabled =>
             {
                 responder.send(response).expect("respond to set_enabled");
+            }
+        );
+    }
+
+    /// Expects the next Control request to be `Close` and responds to it.
+    async fn respond_to_close(control_stream: &mut ControlRequestStream) {
+        assert_matches!(
+            control_stream.next().await,
+            Some(Ok(ControlRequest::Close { responder })) => {
+                responder.send().expect("respond to close");
             }
         );
     }
@@ -453,7 +475,7 @@ mod test {
                 Ok(factory_proxy_2)
             }),
             async {
-                assert_matches!(control_stream_1.next().await, None);
+                respond_to_close(&mut control_stream_1).await;
                 let mut control_stream_2 = assert_matches!(
                     factory_stream_2.next().await,
                     Some(Ok(FactoryRequest::Create { config, control, responder })) => {
@@ -477,6 +499,62 @@ mod test {
             },
         );
         enable_res.expect("enable_masquerade with new subnet should succeed");
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_masquerade_waits_for_close_before_create_when_config_changes() {
+        let mut nat64 = Nat64::new();
+        let mut control_stream_1 = enable_default_masquerade(&mut nat64).await;
+        let (factory_proxy_2, mut factory_stream_2) = create_proxy_and_stream::<FactoryMarker>();
+
+        let updated_subnet = [240, 16, 1, 0];
+        let (enable_res, ()) = futures::join!(
+            nat64.enable_masquerade(1, updated_subnet, NAT64_IP4CIDR_DEFAULT_PREFIX_LEN, || {
+                Ok(factory_proxy_2)
+            }),
+            async {
+                let responder = assert_matches!(
+                    control_stream_1.next().await,
+                    Some(Ok(ControlRequest::Close { responder })) => responder
+                );
+                // The client must not create a replacement until netcfg has
+                // confirmed the previous configuration is gone.
+                assert_matches!(factory_stream_2.next().now_or_never(), None);
+                responder.send().expect("respond to close");
+
+                let mut control_stream_2 = respond_to_create(&mut factory_stream_2).await;
+                respond_to_set_enabled(&mut control_stream_2, true, Ok(false)).await;
+            },
+        );
+        enable_res.expect("enable_masquerade with new subnet should succeed");
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_masquerade_creates_new_control_when_close_fails() {
+        let mut nat64 = Nat64::new();
+        let mut control_stream_1 = enable_default_masquerade(&mut nat64).await;
+        let (factory_proxy_2, mut factory_stream_2) = create_proxy_and_stream::<FactoryMarker>();
+
+        let updated_subnet = [240, 16, 1, 0];
+        let (enable_res, ()) = futures::join!(
+            nat64.enable_masquerade(1, updated_subnet, NAT64_IP4CIDR_DEFAULT_PREFIX_LEN, || {
+                Ok(factory_proxy_2)
+            }),
+            async {
+                let responder = assert_matches!(
+                    control_stream_1.next().await,
+                    Some(Ok(ControlRequest::Close { responder })) => responder
+                );
+                // Closing the server end without replying makes the client's
+                // `Close` fail with a FIDL error. The channel only closes once
+                // both the responder and the request stream are dropped.
+                drop(responder);
+                drop(control_stream_1);
+                let mut control_stream_2 = respond_to_create(&mut factory_stream_2).await;
+                respond_to_set_enabled(&mut control_stream_2, true, Ok(false)).await;
+            },
+        );
+        enable_res.expect("enable_masquerade should succeed despite close failure");
     }
 
     #[fuchsia::test]
