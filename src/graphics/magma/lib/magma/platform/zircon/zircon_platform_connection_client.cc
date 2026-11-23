@@ -250,23 +250,60 @@ magma_status_t PrimaryWrapper::CreateBuffer(uint64_t size, uint64_t flags, uint6
       static_cast<fuchsia_gpu_magma::wire::CreateBufferFlags>(flags));
 
   // This is a two-way call, so it isn't subject to flow control.
-  auto result = client_.sync()->CreateBuffer(builder.Build());
-  if (!result.ok()) {
-    return DRET_MSG(magma::FromZxStatus(result.status()).get(), "CreateBuffer failed: %s",
-                    result.FormatDescription().c_str());
+  //
+  // Send the request and wait for the reply on the loop instead of making a synchronous call:
+  // zx_channel_call lends the caller's scheduler profile to the server thread, and when both have
+  // deadline profiles the scheduler can take much more of the caller's budget back than the call
+  // used (b/586568572). A plain wait doesn't join the two threads.
+  // TODO(b/586568572): Use a synchronous call again once the scheduler is fixed.
+  struct Pending {
+    bool done = false;
+    magma_status_t status = MAGMA_STATUS_INTERNAL_ERROR;
+    zx::vmo vmo;
+  };
+  auto pending = std::make_shared<Pending>();
+  // loop_ has no thread of its own: whichever client thread holds flow_control_mutex_ runs it (see
+  // FlowControl and GetError). Holding the mutex from before the request is sent until the reply
+  // arrives keeps any other thread from running the loop and handling the reply, which would leave
+  // this thread waiting in loop_.Run() for a message that has already been handled.
+  std::lock_guard<std::mutex> lock(flow_control_mutex_);
+  client_->CreateBuffer(builder.Build())
+      .ThenExactlyOnce(
+          [pending](fidl::WireUnownedResult<fuchsia_gpu_magma::Primary::CreateBuffer>& result) {
+            pending->done = true;
+            if (!result.ok()) {
+              pending->status =
+                  DRET_MSG(magma::FromZxStatus(result.status()).get(), "CreateBuffer failed: %s",
+                           result.FormatDescription().c_str());
+              return;
+            }
+            if (result->is_error()) {
+              pending->status = DRET_MSG(magma::FromZxStatus(result->error_value()).get(),
+                                         "CreateBuffer error: %d", result->error_value());
+              return;
+            }
+            auto* response = result->value();
+            if (!response->has_buffer()) {
+              pending->status =
+                  DRET_MSG(MAGMA_STATUS_INTERNAL_ERROR, "CreateBuffer response missing buffer");
+              return;
+            }
+            pending->vmo = std::move(response->buffer());
+            pending->status = MAGMA_STATUS_OK;
+          });
+  while (!pending->done) {
+    // Blocks until a message arrives (the reply, or an event such as a flow control update), then
+    // handles it.
+    zx_status_t status = loop_.Run(zx::time::infinite(), true /*once*/);
+    if (status != ZX_OK) {
+      // The loop was shut down because the client is unbound (channel closed).
+      return DRET_MSG(MAGMA_STATUS_CONNECTION_LOST, "CreateBuffer: loop status %d", status);
+    }
   }
-
-  if (result->is_error()) {
-    return DRET_MSG(magma::FromZxStatus(result->error_value()).get(), "CreateBuffer error: %d",
-                    result->error_value());
+  if (pending->status != MAGMA_STATUS_OK) {
+    return pending->status;
   }
-
-  auto* response = result->value();
-  if (!response->has_buffer()) {
-    return DRET_MSG(MAGMA_STATUS_INTERNAL_ERROR, "CreateBuffer response missing buffer");
-  }
-
-  *vmo_out = std::move(response->buffer());
+  *vmo_out = std::move(pending->vmo);
   return MAGMA_STATUS_OK;
 #else
   return MAGMA_STATUS_UNIMPLEMENTED;
