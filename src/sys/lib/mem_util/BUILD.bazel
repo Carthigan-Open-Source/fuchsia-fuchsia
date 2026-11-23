@@ -2,17 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-# NOTE: `mem_util_test` and `mem_util_tests` remain in BUILD.gn above the
-# sentinel because `mem_util_test` depends on `//src/storage/lib/vfs/rust:vfs`
-# (`rustc_dylib("vfs_dylib")`). `@rules_rust` puts both
-# `src/storage/lib/vfs/rust/libvfs-<hash>.so` and its `_solib_*` symlink into
-# `default_runfiles` when a `rustc_test` lists `vfs` in `deps`, causing
-# `fx_packaged_binary` + `fx_package` to fail with:
-# "Multiple files are being installed into the package at lib/libvfs-<hash>.so".
+test_suite(
+    name = "tests",
+    tests = [":mem_util_tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
+
 rustc_library(
     name = "mem_util",
     srcs = ["src/lib.rs"],
@@ -36,4 +37,22 @@ rustc_library(
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:thiserror",
     ],
+)
+
+rustc_test(
+    name = "mem_util_test",
+    crate = ":mem_util",
+    # Preserves the GN output_name "mem_util_lib_test" for bazel2gn.
+    crate_name = "mem_util_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "mem_util_tests",
+    unit_tests = [":mem_util_test"],
 )

@@ -70,6 +70,7 @@ cml_shard(
         "//src/sys/test_runners/gunit:__pkg__",
         "//src/sys/test_runners/rust:__pkg__",
         "//src/sys/testing:__pkg__",
+        "//src/sys/time/testing/utc-handle-vendor:__pkg__",
         "//src/sys/time/testing/wake-alarms:__pkg__",
         "//src/sys/time/timekeeper:__pkg__",
     ],

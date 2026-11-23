@@ -32,6 +32,8 @@ test_suite(
         "//src/sys/lib/elf_runner/tests/environ:elf_runner_environ_test",
         "//src/sys/lib/elf_runner/tests/lifecycle:tests",
         "//src/sys/lib/elf_runner/tests/stdout:tests",
+        "//src/sys/lib/fidl-fuchsia-component-abi-ext:tests",
+        "//src/sys/lib/mem_util:tests",
         "//src/sys/lib/socket-to-stdio:socket-to-stdio-tests",
         "//src/sys/lib/task-exceptions:tests",
         "//src/sys/process-resolver:process-resolver-unittests",
