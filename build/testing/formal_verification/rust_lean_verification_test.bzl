@@ -128,6 +128,5 @@ def rust_lean_verification_test(
         native.test_suite(
             name = "host_tests",
             tests = [":" + name],
-            target_compatible_with = HOST_OS_CONSTRAINTS,
             visibility = visibility,
         )

@@ -27,7 +27,6 @@ package(default_applicable_licenses = ["//:license"])
 # Tests that run on host via `fx bazel test --config=host`.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":devicetree_host_test",
     ],

@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -80,7 +79,6 @@ wrap_host_rust_test(
 # @bazel2gn:skip
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":fuchsia-merkle_host_test",
         "//src/sys/pkg/lib/fuchsia-merkle/verification:fuchsia_merkle_verification_test",

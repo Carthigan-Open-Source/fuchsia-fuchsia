@@ -148,7 +148,6 @@ test_suite(
 # Run in the host configuration by //build/bazel/rules/tests:host_tests.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":bind_cpp_host_test",
         ":bind_rust_host_test",

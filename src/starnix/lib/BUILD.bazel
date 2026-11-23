@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 # Starnix library device tests defined in Bazel. These are exported to `fx test`
@@ -11,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 # //src/starnix/lib:tests.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/starnix/lib/atomic_bitflags:tests",
         "//src/starnix/lib/crash_throttling:crash-throttling-tests",
@@ -47,7 +44,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/starnix/lib/ebpf/verification:ebpf_verification_test",
         "//src/starnix/lib/range_map:range_map_host_test",

@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 # infra builders through the `bazel_tests` target in //src/media/BUILD.gn.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//sdk/lib/media/audio/cpp:media_audio_cpp_unittests",
         "//src/media/audio/audio_core/mixer:tests",

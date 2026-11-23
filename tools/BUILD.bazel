@@ -2,14 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
     testonly = True,
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//tools/agents:host_tests",
         "//tools/artifactory:artifactory_lib_tests",
@@ -154,7 +151,6 @@ test_suite(
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//tools/fidl/fidlgen_rust_next/examples/calculator:rust_next_calculator_unittests",
         "//tools/fidl/measure-tape:tests",

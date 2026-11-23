@@ -12,7 +12,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":make_fuchsia_vol_lib_test"],
     visibility = ["//tools:__pkg__"],
 )

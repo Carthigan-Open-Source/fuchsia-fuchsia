@@ -104,7 +104,6 @@ host_go_test(
 
 test_suite(
     name = "tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":cmd_tests",
         ":ffx_tests",

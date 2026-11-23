@@ -2,13 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/graphics/bin/vulkan_loader/test:tests",
         "//src/graphics/display/bin/display-tweak:display-tweak-tests",
@@ -24,7 +21,6 @@ test_suite(
 # KASan and Bazel does not yet expose kernel-only variant selection.
 test_suite(
     name = "non_kasan_target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/graphics/tests/goldfish_benchmark:tests",
     ],
@@ -32,6 +28,5 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [],
 )

@@ -52,7 +52,6 @@ fx_unittest_package(
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         ":fdf_rust_tests",
         "//sdk/lib/driver/runtime/rust/core:tests",

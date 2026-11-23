@@ -38,7 +38,4 @@ class TestSuiteTargetCompatibleWithCheck(BazelCheck):
         kw = call.keywords.get("target_compatible_with")
         if kw is None:
             return
-        # Only warn until in-flight changes that add new violations have
-        # landed, so they don't break postsubmit.
-        # TODO(https://fxbug.dev/540003943): Switch to "error".
-        fc.report(_ERROR_MSG, kw, level="warning", url=_REFERENCE_URL)
+        fc.report(_ERROR_MSG, kw, level="error", url=_REFERENCE_URL)

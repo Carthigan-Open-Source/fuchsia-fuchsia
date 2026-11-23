@@ -7,14 +7,8 @@ load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The threading tests take a long time to run, and exceed the capabilities of
-# Fuchsia's coverage builders in CI.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS + select({
-        "//build/bazel/config/select/is_coverage:true": ["@platforms//:incompatible"],
-        "//conditions:default": [],
-    }),
     tests = [":netstack3_core_threading_test"],
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )
@@ -53,7 +47,13 @@ host_rustc_test(
     proc_macro_deps = [
         "//src/connectivity/lib/ip-test-macro",
     ],
-    target_compatible_with = HOST_OS_CONSTRAINTS,
+    # The threading tests take a long time to run, and exceed the capabilities of
+    # Fuchsia's coverage builders in CI.
+    # @bazel2gn:skip
+    target_compatible_with = HOST_OS_CONSTRAINTS + select({
+        "//build/bazel/config/select/is_coverage:true": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//src/connectivity/lib/net-declare",
         "//src/connectivity/lib/net-types",

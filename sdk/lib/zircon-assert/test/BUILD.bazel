@@ -17,7 +17,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":zircon-assert-unittests_host_test"],
     visibility = ["//sdk/lib:__pkg__"],
 )

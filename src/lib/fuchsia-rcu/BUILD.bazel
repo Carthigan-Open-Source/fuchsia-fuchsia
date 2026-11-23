@@ -22,7 +22,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":fuchsia-rcu-traits_test"],
     visibility = ["//src/lib:__pkg__"],
 )

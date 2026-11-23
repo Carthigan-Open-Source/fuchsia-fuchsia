@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
@@ -11,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":ffx_log_test"],
     visibility = ["//src/developer/ffx:__pkg__"],
 )

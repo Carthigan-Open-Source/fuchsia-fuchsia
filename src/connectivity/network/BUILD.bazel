@@ -4,7 +4,6 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 
 package(default_applicable_licenses = ["//:license"])
@@ -59,7 +58,6 @@ build_flags(
 # and infra builders through `:bazel_tests` in BUILD.gn.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/network/dhcpv4/client/bindings:tests",
         "//src/connectivity/network/dhcpv4/client/core:tests",
@@ -97,7 +95,6 @@ test_suite(
 # infra builders through `:bazel_tests` in BUILD.gn.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/connectivity/network/dhcpv6/core:core_host_test",
         "//src/connectivity/network/lib/oneshot-sync:host_tests",

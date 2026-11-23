@@ -12,7 +12,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         ":netstack3-sync-instrumented-package",
         ":netstack3-sync-package",
@@ -22,7 +21,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":netstack3-sync-instrumented_host_test"],
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )

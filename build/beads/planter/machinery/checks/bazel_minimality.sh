@@ -5196,7 +5196,7 @@ for rel_path, full_path in bazel_files:
                 false_not_wrapped_re.search(unwrapped_kw_comments)
             )
             has_false_comment = has_false_tgt_comment or has_false_kw_comment
-            if is_convertible_rule and has_attr_skip:
+            if is_convertible_rule and has_attr_skip and "select(" not in tcw_seg:
                 _emit(
                     findings,
                     "skipped_host_os_constraints",

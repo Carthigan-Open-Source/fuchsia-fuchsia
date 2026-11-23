@@ -27,7 +27,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":wrapped_crate_keep_files_test",
         ":wrapped_crate_replace_files_test",
@@ -46,7 +45,6 @@ rules_rust_flags_analysis_test_suite(
 # run in CI at build time via `:build_only_tests` rather than `tests.json`.
 test_suite(
     name = "bazel_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":analysis_tests",
         ":clippy_override_test",

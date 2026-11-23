@@ -2,13 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/lib/diagnostics/inspect/rust:host_tests",
         "//src/lib/diagnostics/log/rust:host_tests",
@@ -21,7 +18,6 @@ test_suite(
 # //src/lib/diagnostics/BUILD.gn.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/lib/diagnostics/fidl_log_message_parser/integration:tests",
         "//src/lib/diagnostics/fidl_log_message_parser/tests",

@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":chunked-ringbuf-tests"],
     visibility = ["//src/connectivity/network:__pkg__"],
 )

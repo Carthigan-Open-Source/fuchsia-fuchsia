@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -29,7 +28,6 @@ test_suite(
 
 test_suite(
     name = "fonts_host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = ["//src/fonts/tools/manifest_generator:host_tests"],
 )
 

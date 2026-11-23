@@ -54,6 +54,7 @@ def analysis_test_suite(
         target_under_test = ":test_atom_not_in_allowlist_idk",
         expected_message = "Target `//build/bazel/bazel_idk/tests:test_atom_not_in_allowlist_idk` is not in the allowlist for type='data', category='partner', stable='True'",
         size = "small",
+        target_compatible_with = ["@platforms//os:fuchsia"],
     )
 
     # An atom configuration for which there is no corresponding allowlist.
@@ -76,6 +77,7 @@ def analysis_test_suite(
         target_under_test = ":test_atom_no_allowlist_idk",
         expected_message = "No allowlist for type='data', category='prebuilt', stable='True'. Does target `//build/bazel/bazel_idk/tests:test_atom_no_allowlist_idk` have the correct values? Add a new allowlist when adding support for other categories or stability.",
         size = "small",
+        target_compatible_with = ["@platforms//os:fuchsia"],
     )
 
     # NOTE: We cannot test cases of attribute combinations that do not have an

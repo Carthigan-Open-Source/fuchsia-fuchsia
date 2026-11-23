@@ -273,7 +273,6 @@ filegroup(
 # with one command, and remove the deps from `//build/tools:host_tests`.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//build/bazel/aspects/tests:host_tests",
         "//build/bazel/rules/bind/tests:host_tests",
@@ -296,7 +295,6 @@ test_suite(
 # TODO(https://fxbug.dev/580033745): Run this target with `fx bazel test`.
 test_suite(
     name = "analysis_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//build/bazel/bazel_idk/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",

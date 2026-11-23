@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -16,7 +14,6 @@ exports_files(
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/sys/pkg/testing/mock-omaha-server-fuchsia:tests",
         "//src/sys/pkg/tests/null-update-checker:tests",
@@ -27,7 +24,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/sys/pkg/bin/package-tool:package-tool_test",
         "//src/sys/pkg/lib/fuchsia-merkle:host_tests",

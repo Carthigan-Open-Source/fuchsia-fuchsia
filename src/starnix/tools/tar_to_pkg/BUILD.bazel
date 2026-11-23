@@ -58,7 +58,6 @@ rustc_binary_host_tool(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":tar_img_extract_test"],
     visibility = ["//src/starnix:__pkg__"],
 )

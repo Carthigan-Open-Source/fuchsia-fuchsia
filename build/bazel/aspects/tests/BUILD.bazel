@@ -197,7 +197,6 @@ pyrefly_build_only_tests_group(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":pyrefly_host_test_default",
         ":pyrefly_host_test_disabled",

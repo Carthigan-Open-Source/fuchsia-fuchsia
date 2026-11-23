@@ -50,7 +50,6 @@ gn_ffx_test_data(
 
 test_suite(
     name = "tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//src/developer/fastboot:lib_test",
         "//src/developer/ffx/build/tests:gn_ffx_test_data_host_test",
@@ -284,7 +283,6 @@ test_suite(
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/developer/ffx/plugins/wlan/common:ffx-wlan-common-tests",
         "//src/developer/ffx/tools/speedtest/common:speedtest-target-tests",

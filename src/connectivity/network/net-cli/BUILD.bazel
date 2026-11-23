@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
@@ -13,7 +12,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         ":net-cli-fdomain-tests",
         ":net-cli-tests",
@@ -23,7 +21,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":lib_fdomain_host_test"],
     visibility = ["//src/connectivity/network:__pkg__"],
 )

@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 filegroup(
@@ -26,7 +24,6 @@ filegroup(
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//examples/fidl/calculator:hermetic_tests",
         "//examples/fidl/cpp:hermetic_tests",
@@ -39,7 +36,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//examples/fidl/rust/fidl_crates:host_tests",
         "//examples/fidl/rust/persistence:host_tests",

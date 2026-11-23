@@ -13,7 +13,6 @@ package(default_applicable_licenses = ["//:license"])
 # @bazel2gn:skip
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":symbol_index_lib_test"],
     visibility = ["//src/developer/ffx:__pkg__"],
 )

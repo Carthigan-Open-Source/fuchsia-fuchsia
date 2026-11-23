@@ -6,7 +6,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//sdk/lib/fidl_driver/tests/coding:tests",
         "//sdk/lib/fidl_driver/tests/conversion:tests",

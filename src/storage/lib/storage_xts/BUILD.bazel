@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -19,7 +18,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":storage_xts_host_test"],
     visibility = ["//src/storage:__pkg__"],
 )

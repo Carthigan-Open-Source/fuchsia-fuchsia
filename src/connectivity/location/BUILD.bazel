@@ -8,7 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 # infra builders through //src/connectivity:target_tests.
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/location/emergency:emergency-tests",
         "//src/connectivity/location/gnss:gnss-unittests",

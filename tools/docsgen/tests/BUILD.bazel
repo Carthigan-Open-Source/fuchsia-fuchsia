@@ -9,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":docsgen_transforms_test",
         ":gen_helpdocs_test",

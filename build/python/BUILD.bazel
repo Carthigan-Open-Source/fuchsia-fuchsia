@@ -9,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//build/python/tests/assembly:host_tests",
         "//build/python/tests/depfile:host_tests",

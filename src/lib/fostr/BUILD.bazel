@@ -20,7 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":fostr_unittests_test"],
     visibility = ["//src/lib:__pkg__"],
 )

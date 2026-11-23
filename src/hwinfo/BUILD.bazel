@@ -6,7 +6,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "hwinfo_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/hwinfo/mock/integration/tests",
     ],

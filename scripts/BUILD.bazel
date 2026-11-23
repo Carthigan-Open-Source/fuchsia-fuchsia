@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -36,7 +34,6 @@ exports_files(
 test_suite(
     name = "host_tests",
     testonly = True,
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//scripts/clang/tests/stack_size_estimator:host_tests",
         "//scripts/debug/zxdb_cli/cli:host_tests",

@@ -6,7 +6,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/ui/a11y/lib/semantics/util/tests:semantics-util-tests-package",
         "//src/ui/a11y/lib/tts/tests:tts-tests-package",

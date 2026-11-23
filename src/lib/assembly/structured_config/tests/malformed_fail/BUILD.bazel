@@ -16,7 +16,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":structured_config_malformed_test"],
     visibility = ["//src/lib/assembly:__pkg__"],
 )

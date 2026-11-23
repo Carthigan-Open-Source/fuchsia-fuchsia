@@ -21,7 +21,6 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":storage-watchdog-unittests-bin_host_test"],
     visibility = ["//src/bringup:__pkg__"],
 )

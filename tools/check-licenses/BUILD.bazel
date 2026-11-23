@@ -321,7 +321,6 @@ host_go_test(
 
 test_suite(
     name = "tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         ":config_test",
         ":pipeline_test",

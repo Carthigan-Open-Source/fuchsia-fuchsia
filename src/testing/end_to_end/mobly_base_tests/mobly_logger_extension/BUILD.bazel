@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":mobly_logger_extension_test"],
     visibility = ["//src/testing:__pkg__"],
 )

@@ -9,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":gemini_analysis_test"],
     visibility = ["//tools:__pkg__"],
 )

@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":netstack3-benchmarks-test"],
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )

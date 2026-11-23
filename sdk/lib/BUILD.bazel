@@ -2,13 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-
 package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [
         "//sdk/lib/c/skills/libc-rollers/scripts:host_tests",
         "//sdk/lib/fidl/cpp/tests/conformance:fidl_cpp_conformance_tests_bin",
@@ -24,7 +21,6 @@ test_suite(
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//sdk/lib/async-loop/test:tests",
         "//sdk/lib/async-testing/test:tests",

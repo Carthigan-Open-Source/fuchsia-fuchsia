@@ -16,14 +16,12 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [":netstack3-core-test-package"],
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )
 
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":netstack3-core-host-test"],
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )

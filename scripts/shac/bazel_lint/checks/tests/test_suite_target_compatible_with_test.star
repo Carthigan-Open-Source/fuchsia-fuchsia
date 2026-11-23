@@ -38,7 +38,7 @@ def fuchsia_tests(name):
     })
     asserts.eq(res.findings, (
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _ERROR_MSG,
             filepath = "pkg/BUILD.bazel",
             line = 2,
@@ -46,7 +46,7 @@ def fuchsia_tests(name):
             end_col = 77,
         ),
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _ERROR_MSG,
             filepath = "pkg/BUILD.bazel",
             line = 3,
@@ -54,7 +54,7 @@ def fuchsia_tests(name):
             end_col = 87,
         ),
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _ERROR_MSG,
             filepath = "pkg/defs.bzl",
             line = 3,

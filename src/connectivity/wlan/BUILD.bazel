@@ -6,7 +6,6 @@ package(default_applicable_licenses = ["//:license"])
 
 test_suite(
     name = "target_tests",
-    target_compatible_with = ["@platforms//os:fuchsia"],
     tests = [
         "//src/connectivity/wlan/drivers/testing/lib/sim-env/test:wlan-sim-env-test",
         "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap/test:wlan-sim-fake-ap-test",

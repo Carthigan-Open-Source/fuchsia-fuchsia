@@ -33,7 +33,6 @@ host_test(
 # Run by //build/bazel/rules/tests:host_tests.
 test_suite(
     name = "host_tests",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     tests = [":fostr_fidl_host_test"],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
