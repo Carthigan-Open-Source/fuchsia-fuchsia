@@ -79,6 +79,12 @@ if (is_fuchsia) {
     output_name = "inspect_rust_codelab_part_5_bin_test"
   }
 }
+if (is_fuchsia) {
+  group("inspect_rust_codelab_part_5_bin_test") {
+    testonly = true
+    public_deps = [ ":bin_test" ]
+  }
+}
 
 fuchsia_unittest_package("part_5_unittest") {
   package_name = "part_5_unittest-gn"
@@ -93,6 +99,10 @@ fuchsia_component_manifest("manifest") {
 
 fuchsia_component("part_5") {
   cm_label = ":manifest"
+  visibility = [
+    ":*",
+    "//examples/diagnostics/inspect/codelab/rust:*",
+  ]
   deps = [ ":bin" ]
 }
 if (is_fuchsia) {
@@ -119,6 +129,10 @@ fuchsia_component_manifest("integration_test_manifest") {
 
 fuchsia_test_component("part_5_integration_test_component") {
   cm_label = ":integration_test_manifest"
+  visibility = [
+    ":*",
+    "//examples/diagnostics/inspect/codelab/rust:*",
+  ]
   deps = [ ":integration_test" ]
 }
 

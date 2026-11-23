@@ -17,6 +17,10 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
 )
@@ -65,6 +69,21 @@ rustc_test(
     deps = ["//src/lib/fidl/rust/fidl"],
 )
 
+alias(
+    name = "inspect_rust_codelab_part_3_bin_test",
+    testonly = True,
+    actual = ":bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_component(
+    name = "part_3_unittest_component",
+    binary = ":inspect_rust_codelab_part_3_bin_test",
+    component_name = "part_3_unittest",
+    visibility = ["//examples/diagnostics/inspect/codelab/rust:__pkg__"],
+)
+
 fx_unittest_package(
     name = "part_3_unittest",
     unit_tests = [":bin_test"],
@@ -89,6 +108,7 @@ fx_component_manifest(
 fx_component(
     name = "part_3",
     compiled_manifest = ":manifest",
+    visibility = ["//examples/diagnostics/inspect/codelab/rust:__pkg__"],
     deps = [":bin_packaged"],
 )
 
@@ -130,6 +150,7 @@ fx_component_manifest(
 fx_test_component(
     name = "part_3_integration_test_component",
     compiled_manifest = ":integration_test_manifest",
+    visibility = ["//examples/diagnostics/inspect/codelab/rust:__pkg__"],
     deps = [":integration_test_packaged"],
 )
 
