@@ -2680,9 +2680,21 @@ mod test {
 
             let device_id_10_file =
                 create_test_touch_device(&current_task, input_relay.clone(), DEVICE_ID_10);
+            crate::input_file::set_clock_id_for_test(
+                &device_id_10_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             let device_id_11_file =
                 create_test_touch_device(&current_task, input_relay.clone(), DEVICE_ID_11);
+            crate::input_file::set_clock_id_for_test(
+                &device_id_11_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // 2 pointer down on different touch device.
             answer_next_touch_watch_request(

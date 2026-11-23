@@ -395,6 +395,7 @@ lock_ordering! {
     Terminal(InotifyWatchersLock),
     Terminal(InputDeviceInfoLock),
     Terminal(InputFileInputFileLock),
+    Terminal(InputFileStateLock),
     Terminal(InputRelayDisplaySizeLock),
     Terminal(InterruptibleEventRequeueOwnerLock),
     Terminal(KgslAllocatorLock),

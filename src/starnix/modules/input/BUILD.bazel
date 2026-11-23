@@ -60,7 +60,6 @@ rustc_library(
         "//src/starnix/modules/input/event_conversion/app_event_conversion",
         "//src/starnix/modules/input/event_conversion/input_report_event_conversion",
         "//third_party/rust_crates/vendor:bit-vec",
-        "//third_party/rust_crates/vendor:crossbeam",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -564,6 +565,35 @@ TEST(InputTest, CurrentStateQueriesSucceed) {
       }
     }
   }
+}
+
+TEST(InputTest, SetClockId) {
+  // TODO(https://fxbug.dev/317285180) don't skip on baseline
+  if (getuid() != 0) {
+    GTEST_SKIP() << "Can only be run as root.";
+  }
+
+  auto device = ScopedUinputDevice::Create("Touchscreen device", /*product=*/3, /*evbit=*/EV_ABS);
+  if (!device) {
+    return;
+  }
+  const auto& fd = device->event_fd;
+
+  for (int clock_id : {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME}) {
+    EXPECT_EQ(0, ioctl(fd.get(), EVIOCSCLOCKID, &clock_id))
+        << "EVIOCSCLOCKID(" << clock_id << ") failed: " << strerror(errno);
+  }
+
+  for (int invalid_clock_id : {CLOCK_MONOTONIC_RAW, -1}) {
+    errno = 0;
+    EXPECT_EQ(-1, ioctl(fd.get(), EVIOCSCLOCKID, &invalid_clock_id))
+        << "EVIOCSCLOCKID(" << invalid_clock_id << ") unexpectedly succeeded";
+    EXPECT_EQ(EINVAL, errno) << "EVIOCSCLOCKID(" << invalid_clock_id << ") unexpected errno";
+  }
+
+  errno = 0;
+  EXPECT_EQ(-1, ioctl(fd.get(), EVIOCSCLOCKID, nullptr));
+  EXPECT_EQ(EFAULT, errno);
 }
 
 }  // namespace

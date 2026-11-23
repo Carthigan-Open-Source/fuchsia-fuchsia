@@ -1502,6 +1502,12 @@ mod test {
 
             let (_input_device, input_file, mut touch_source_stream) =
                 start_touch_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &input_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // Touch add for pointer 1.
             answer_next_touch_watch_request(
@@ -1544,6 +1550,12 @@ mod test {
 
             let (_input_device, input_file, mut touch_source_stream) =
                 start_touch_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &input_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // Touch add for pointer 1.
             answer_next_touch_watch_request(
@@ -1595,6 +1607,12 @@ mod test {
 
             let (_input_device, input_file, mut touch_source_stream) =
                 start_touch_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &input_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // Touch add for pointer 1.
             answer_next_touch_watch_request(
@@ -1646,6 +1664,12 @@ mod test {
 
             let (_input_device, input_file, mut touch_source_stream) =
                 start_touch_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &input_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // Touch add for pointer 1.
             answer_next_touch_watch_request(
@@ -1777,6 +1801,12 @@ mod test {
 
             let (_input_device, input_file, mut touch_source_stream) =
                 start_touch_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &input_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             // Touch add for pointer 1.
             answer_next_touch_watch_request(
@@ -2207,6 +2237,12 @@ mod test {
 
             let (_mouse_device, mouse_file, mut mouse_stream) =
                 start_mouse_input(&current_task).await;
+            crate::input_file::set_clock_id_for_test(
+                &mouse_file,
+                &current_task,
+                uapi::CLOCK_MONOTONIC as i32,
+            )
+            .expect("set CLOCK_MONOTONIC");
 
             answer_next_mouse_watch_request(
                 &mut mouse_stream,
