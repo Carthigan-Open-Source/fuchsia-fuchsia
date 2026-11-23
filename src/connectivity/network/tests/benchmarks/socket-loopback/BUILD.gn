@@ -193,8 +193,7 @@ all_test_targets = [
   ":loopback-socket-benchmarks-with-tracing-pkg-netstack3",
 ]
 all_benchmark_targets =
-    [ ":loopback-socket-benchmarks-with-tracing-pkg-netstack3" ] +
-    starnix_benchmarks
+    [ ":loopback-socket-benchmarks-with-tracing-pkg-netstack3" ]
 
 foreach(test_config, benchmark_test_configs) {
   foreach(test, test_config.tests) {
