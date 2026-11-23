@@ -4,16 +4,20 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <lib/fit/defer.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <filesystem>
 #include <optional>
+#include <thread>
 
 #include <linux/capability.h>
 
@@ -453,6 +457,78 @@ TEST_F(SuidTestBase, SuidScriptCannotExecInaccessibleInterpreter) {
     EXPECT_THAT(execve(script_root_only.c_str(), argv2, nullptr), SyscallFailsWithErrno(EACCES));
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Regression test for https://fxbug.dev/357923861: concurrently changing file
+// mode bits between executable (non-SUID/SGID) and non-executable (SUID/SGID)
+// during execve() must not elevate the caller's privileges.
+TEST_F(SuidTestBase, ChmodRaceCond) {
+  std::string suid_binary_path = StageCredsBinary("suid_binary_becomes_root", 0);
+
+  constexpr size_t kTotalExecs = 256;
+  std::atomic<bool> stop = false;
+
+  std::thread modifier([&stop, &suid_binary_path] {
+    // Transition between a set-user-ID / set-group-ID binary that kUser1Uid:kUser1Gid
+    // cannot execute and a plain binary that kUser1Uid:kUser1Gid can execute.
+    while (!stop.load(std::memory_order_relaxed)) {
+      SAFE_SYSCALL(chmod(suid_binary_path.c_str(), S_ISUID | S_ISGID | S_IXGRP));
+      SAFE_SYSCALL(chmod(suid_binary_path.c_str(), S_IXOTH));
+    }
+  });
+  auto stop_modifier = fit::defer([&] {
+    stop.store(true, std::memory_order_relaxed);
+    modifier.join();
+  });
+
+  // Binary will output its credentials to this memfd.
+  fbl::unique_fd fd(test_helper::MemFdCreate("creds", O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << std::strerror(errno);
+
+  for (size_t i = 0; i < kTotalExecs; ++i) {
+    ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+    ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      if (fcntl(kOutputFd, F_GETFD) != -1 || errno != EBADF) {
+        _exit(EXIT_FAILURE);
+      }
+      if (dup2(fd.get(), kOutputFd) == -1) {
+        _exit(EXIT_FAILURE);
+      }
+      if (setgroups(0, nullptr) != 0) {
+        _exit(EXIT_FAILURE);
+      }
+      if (!change_ids(kUser1Uid, kUser1Gid)) {
+        _exit(EXIT_FAILURE);
+      }
+
+      char *const argv[] = {const_cast<char *>(suid_binary_path.c_str()), nullptr};
+
+      // We either expect this syscall to fail with EACCES or for it to not
+      // return.
+      int res;
+      do {
+        res = execve(suid_binary_path.c_str(), argv, nullptr);
+      } while (res == -1 && errno == EACCES);
+      _exit(EXIT_FAILURE);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &status, 0)), SyscallSucceeds());
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status=" << status;
+
+    ExecCreds creds;
+    ASSERT_NO_FATAL_FAILURE(ReadExecCreds(fd.get(), &creds));
+    EXPECT_EQ(creds.ruid, kUser1Uid) << "iteration " << i;
+    EXPECT_EQ(creds.euid, kUser1Uid) << "iteration " << i;
+    EXPECT_EQ(creds.suid, kUser1Uid) << "iteration " << i;
+    EXPECT_EQ(creds.rgid, kUser1Gid) << "iteration " << i;
+    EXPECT_EQ(creds.egid, kUser1Gid) << "iteration " << i;
+    EXPECT_EQ(creds.sgid, kUser1Gid) << "iteration " << i;
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SuidTest, SuidTest, ::testing::Values(0, MS_NOSUID));

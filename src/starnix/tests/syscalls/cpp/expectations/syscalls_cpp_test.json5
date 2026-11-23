@@ -50,6 +50,12 @@
 
                 // TODO(https://fxbug.dev/522500185): Enable after reparenting races are fixed.
                 "WaitpidExitSignalTest.StoppedChildInOrphanedGroup",
+
+                // TODO(https://fxbug.dev/357923861): Starnix races execve() against concurrent
+                // chmod(), allowing unprivileged callers to execute a binary with SUID/SGID
+                // privileges without execute permission. Skipped rather than expect_failure
+                // because the race triggers probabilistically.
+                "SuidTestBase.ChmodRaceCond",
             ],
         },
         {
