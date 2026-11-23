@@ -321,6 +321,7 @@ lock_ordering! {
     UninterruptibleLock => UinputDeviceStateLock,
     UninterruptibleLock => UserFaultInner,
     UninterruptibleLock => VsockSocketInnerLock,
+    UnixSocketInnerLock => EbpfSuspendLock,
     UnixSocketInnerLock => EpollWaitableStateLock,
     UnixSocketInnerLock => EventHandlerReadyQueueLock,
     UnixSocketInnerLock => MemoryManagerStateLock,

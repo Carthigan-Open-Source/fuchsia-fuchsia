@@ -198,6 +198,9 @@ extern "C" fn bpf_ringbuf_reserve<'a, C: MapsProgramContext>(
         return BpfValue::default();
     };
     let flags = u64::from(flags);
+
+    C::on_map_access(context, map);
+
     match map.ringbuf_reserve(size, flags) {
         Ok(data_addr) => {
             C::ringbuf_reservations(context).push(data_addr, map);
@@ -913,6 +916,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestRunContext<'a> {
+        map_accesses: usize,
         map_refs: Vec<MapValueRef<'a>>,
         ringbuf_reservations: crate::maps::RingBufferReservations<'a>,
     }
@@ -920,7 +924,9 @@ mod tests {
         type BpfSockRef = MockSocket;
     }
     impl<'a> MapsContext<'a> for TestRunContext<'a> {
-        fn on_map_access(&mut self, _map: &Map) {}
+        fn on_map_access(&mut self, _map: &Map) {
+            self.map_accesses += 1;
+        }
         fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
             self.map_refs.push(map_ref);
         }
@@ -1144,6 +1150,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data1.is_zero());
+        assert_eq!(context.map_accesses, 1);
 
         let data2 = bpf_ringbuf_reserve::<TestContext>(
             &mut context,
@@ -1154,6 +1161,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data2.is_zero());
+        assert_eq!(context.map_accesses, 2);
 
         let data3 = bpf_ringbuf_reserve::<TestContext>(
             &mut context,
@@ -1164,6 +1172,7 @@ mod tests {
             BpfValue::default(),
         );
         assert!(!data3.is_zero());
+        assert_eq!(context.map_accesses, 3);
 
         assert_eq!(map1.can_read(), Some(false));
         assert_eq!(map2.can_read(), Some(false));
