@@ -64,8 +64,7 @@ class RamNandTest : public ::testing::Test {
   void SetUp() override {
     ASSERT_OK(driver_test_.StartDriver());
 
-    zx::result ram_nand_ctl =
-        driver_test_.ConnectThroughDevfs<fuchsia_hardware_nand::RamNandCtl>("nand-ctl");
+    zx::result ram_nand_ctl = driver_test_.Connect<fuchsia_hardware_nand::RamNandCtlService::Ctl>();
     ASSERT_OK(ram_nand_ctl);
     ram_nand_ctl_.Bind(std::move(ram_nand_ctl.value()));
   }
@@ -83,10 +82,16 @@ class RamNandTest : public ::testing::Test {
     return std::make_shared<fdf::Namespace>(std::move(from_driver_vfs.value()));
   }
 
-  std::string CreateDevice(fuchsia_hardware_nand::wire::RamNandInfo nand_info) {
-    fidl::WireResult result = ram_nand_ctl_->CreateDevice(std::move(nand_info));
+  std::pair<std::string, fidl::ClientEnd<fuchsia_hardware_nand::RamNand>> CreateDeviceWithClient(
+      fuchsia_hardware_nand::wire::RamNandInfo nand_info) {
+    fidl::WireResult result = ram_nand_ctl_->Create(std::move(nand_info));
     EXPECT_OK(result.status());
-    return std::string(result->name.get());
+    EXPECT_TRUE(result->is_ok());
+    return {std::string(result->value()->name.get()), std::move(result->value()->device)};
+  }
+
+  std::string CreateDevice(fuchsia_hardware_nand::wire::RamNandInfo nand_info) {
+    return CreateDeviceWithClient(std::move(nand_info)).first;
   }
 
   // `ddk::NandProtocolClient` must only be used on the driver's dispatcher because it is a banjo
@@ -280,13 +285,8 @@ TEST_F(RamNandTest, AddMetadata) {
 }
 
 TEST_F(RamNandTest, Unlink) {
-  const std::string device_name = CreateDevice(BuildConfig());
-  const std::vector<std::string> devfs_node_name_path = {std::string(RamNandCtl::kChildNodeName),
-                                                         device_name};
-  zx::result client_end =
-      driver_test().ConnectThroughDevfs<fuchsia_hardware_nand::RamNand>(devfs_node_name_path);
-  ASSERT_OK(client_end);
-  fidl::WireSyncClient<fuchsia_hardware_nand::RamNand> client(std::move(client_end.value()));
+  auto [device_name, client_end] = CreateDeviceWithClient(BuildConfig());
+  fidl::WireSyncClient<fuchsia_hardware_nand::RamNand> client(std::move(client_end));
 
   {
     const fidl::WireResult result = client->Unlink();
@@ -882,9 +882,10 @@ TEST_F(RamNandTest, InvalidConfigOverflow) {
   {
     fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig();
     config.nand_info.page_size = 0;
-    fidl::WireResult result = ram_nand_ctl()->CreateDevice(std::move(config));
+    fidl::WireResult result = ram_nand_ctl()->Create(std::move(config));
     ASSERT_OK(result.status());
-    EXPECT_EQ(result->status, ZX_ERR_INVALID_ARGS);
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
   }
 
   // pages_per_block * num_blocks overflows uint32_t
@@ -893,9 +894,10 @@ TEST_F(RamNandTest, InvalidConfigOverflow) {
     config.nand_info.pages_per_block = 0x10000;
     config.nand_info.num_blocks =
         0x100000;  // 0x10000 * 0x100000 = 0x1'000'000'000 (overflows uint32_t)
-    fidl::WireResult result = ram_nand_ctl()->CreateDevice(std::move(config));
+    fidl::WireResult result = ram_nand_ctl()->Create(std::move(config));
     ASSERT_OK(result.status());
-    EXPECT_EQ(result->status, ZX_ERR_INVALID_ARGS);
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
   }
 
   // page_size + oob_size overflows uint32_t
@@ -903,9 +905,10 @@ TEST_F(RamNandTest, InvalidConfigOverflow) {
     fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig();
     config.nand_info.page_size = 0xffffffff;
     config.nand_info.oob_size = 0x10;
-    fidl::WireResult result = ram_nand_ctl()->CreateDevice(std::move(config));
+    fidl::WireResult result = ram_nand_ctl()->Create(std::move(config));
     ASSERT_OK(result.status());
-    EXPECT_EQ(result->status, ZX_ERR_INVALID_ARGS);
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
   }
 }
 

@@ -31,11 +31,15 @@ class RamNandCtl : public fdf::DriverBase2,
   // fidl::WireServer<fuchsia_hardware_nand::RamNandCtl> implementation.
   void CreateDevice(CreateDeviceRequestView request,
                     CreateDeviceCompleter::Sync& completer) override;
+  void Create(CreateRequestView request, CreateCompleter::Sync& completer) override;
 
  protected:
   const std::shared_ptr<fdf::Namespace>& incoming() const { return incoming_; }
 
  private:
+  zx::result<std::string> CreateDeviceInternal(
+      fuchsia_hardware_nand::wire::RamNandInfo& info,
+      fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server_end);
   void DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNandCtl> server);
 
   std::shared_ptr<fdf::Namespace> incoming_;

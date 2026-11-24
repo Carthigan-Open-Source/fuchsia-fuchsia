@@ -13,6 +13,8 @@
         binary: "bin/storage_driver_test_realm",
     },
     capabilities: [
+        // TODO(https://fxbug.dev/505417089): Remove dev-topological once out-of-tree callers
+        // migrate to RamNandCtlService.
         {
             directory: "dev-topological",
             rights: [ "r*" ],
@@ -22,6 +24,10 @@
             directory: "dev-class",
             rights: [ "r*" ],
             path: "/realm_builder_exposed_dir/dev-class",
+        },
+        {
+            service: "fuchsia.hardware.nand.RamNandCtlService",
+            path: "/realm_builder_exposed_dir/fuchsia.hardware.nand.RamNandCtlService",
         },
         {
             service: "fuchsia.hardware.ramdisk.Service",
@@ -44,6 +50,7 @@
         {
             service: [
                 "fuchsia.hardware.block.volume.Service",
+                "fuchsia.hardware.nand.RamNandCtlService",
                 "fuchsia.hardware.ramdisk.Service",
             ],
             from: "self",

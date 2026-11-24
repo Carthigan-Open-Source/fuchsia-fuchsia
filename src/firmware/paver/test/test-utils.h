@@ -16,7 +16,6 @@
 #include <memory>
 
 #include <fbl/array.h>
-#include <ramdevice-client-test/ramnandctl.h>
 #include <ramdevice-client/ramdisk.h>
 #include <ramdevice-client/ramnand.h>
 #include <zxtest/zxtest.h>
@@ -126,21 +125,18 @@ class BlockDevice {
 
 class SkipBlockDevice {
  public:
-  static void Create(fbl::unique_fd devfs_root, fuchsia_hardware_nand::wire::RamNandInfo nand_info,
+  static void Create(fidl::UnownedClientEnd<fuchsia_io::Directory> svc_root,
+                     fuchsia_hardware_nand::wire::RamNandInfo nand_info,
                      std::unique_ptr<SkipBlockDevice>* device);
-
-  fbl::unique_fd devfs_root() { return ctl_->devfs_root().duplicate(); }
 
   fzl::VmoMapper& mapper() { return mapper_; }
 
   ~SkipBlockDevice() = default;
 
  private:
-  SkipBlockDevice(std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl,
-                  ramdevice_client::RamNand ram_nand, fzl::VmoMapper mapper)
-      : ctl_(std::move(ctl)), ram_nand_(std::move(ram_nand)), mapper_(std::move(mapper)) {}
+  SkipBlockDevice(ramdevice_client::RamNand ram_nand, fzl::VmoMapper mapper)
+      : ram_nand_(std::move(ram_nand)), mapper_(std::move(mapper)) {}
 
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl_;
   ramdevice_client::RamNand ram_nand_;
   fzl::VmoMapper mapper_;
 };

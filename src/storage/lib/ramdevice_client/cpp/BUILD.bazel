@@ -36,11 +36,11 @@ fx_cc_library(
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.ramdisk:fuchsia.hardware.ramdisk_cpp",
         "//sdk/lib/component/incoming/cpp",
-        "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/fdio",
         "//sdk/lib/fdio-caller",
         "//sdk/lib/syslog/cpp",
         "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
     ],
     includes = ["include"],
@@ -56,52 +56,16 @@ fx_cc_library(
         "//zircon/system/ulib/sysconfig-client/test:__pkg__",
     ],
     deps = [
-        # <ramdevice-client/ramnand.h> has #include <fidl/fuchsia.device/cpp/wire.h>
-        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         # <ramdevice-client/ramnand.h> has #include
         # <fidl/fuchsia.hardware.nand/cpp/wire.h>
         "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        # <ramdevice-client/ramnand.h> has #include <fidl/fuchsia.io/cpp/wire.h>
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         # <ramdevice-client/ramdisk.h> has #include
         # <fidl/fuchsia.storage.block/cpp/wire.h>
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-        # <ramdevice-client/ramnand.h> has #include <fbl/string.h>
-        "//zircon/system/ulib/fbl",
         # <ramdevice-client/ramdisk.h> has #include <zircon/compiler.h>
         "//zircon/system/ulib/zx",
-    ],
-    alwayslink = True,
-)
-
-fx_cc_library(
-    name = "ramdevice-client-test",
-    testonly = True,
-    srcs = ["ramnandctl.cc"],
-    hdrs = ["include/ramdevice-client-test/ramnandctl.h"],
-    implementation_deps = [
-        "//sdk/fidl/fuchsia.hardware.ramdisk:fuchsia.hardware.ramdisk_cpp",
-        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-        "//sdk/lib/device-watcher/cpp",
-        "//sdk/lib/fdio",
-        "//sdk/lib/fdio-caller",
-        "//src/lib/ddk",
-        "//zircon/system/ulib/fzl",
-        "//zircon/system/ulib/zx",
-    ],
-    includes = ["include"],
-    public_configs = [":headers_config"],
-    # Uses Fuchsia-only FIDL, fdio, fzl, and zx APIs.
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//:__subpackages__"],
-    deps = [
-        # <ramdevice-client-test/ramnandctl.h> has #include
-        # <ramdevice-client/ramnand.h>
-        ":ramdevice-client",
-        # <ramdevice-client/ramnand.h> has #include <fidl/fuchsia.device/cpp/wire.h>
-        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-        # <ramdevice-client/ramnand.h> has #include
-        # <fidl/fuchsia.hardware.nand/cpp/wire.h>
-        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
-        "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
 )

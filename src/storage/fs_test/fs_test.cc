@@ -169,14 +169,6 @@ zx::result<std::pair<ramdevice_client::RamNand, std::string>> CreateRamNand(
     }
   }
 
-  if (zx::result channel = device_watcher::RecursiveWaitForFile(
-          "/dev/sys/platform/ram-nand/nand-ctl", kDeviceWaitTime);
-      channel.is_error()) {
-    std::cout << "Failed waiting for /dev/sys/platform/ram-nand/nand-ctl to appear: "
-              << channel.status_string() << "\n";
-    return channel.take_error();
-  }
-
   std::optional<ramdevice_client::RamNand> ram_nand;
   fuchsia_hardware_nand::wire::RamNandInfo config = {
       .vmo = std::move(vmo),

@@ -373,7 +373,7 @@ class PaverServiceSkipBlockTest : public PaverServiceTest {
     };
     ASSERT_NO_FATAL_FAILURE(PaverServiceTest::Init(std::move(args)));
     ASSERT_NO_FATAL_FAILURE(
-        SkipBlockDevice::Create(devmgr_.devfs_root().duplicate(), NandInfo(), &device_));
+        SkipBlockDevice::Create(devmgr_.RealmExposedDir().borrow(), NandInfo(), &device_));
     ASSERT_NO_FATAL_FAILURE(WaitForDevices());
   }
 

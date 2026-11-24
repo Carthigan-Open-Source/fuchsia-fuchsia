@@ -86,6 +86,8 @@ class NandDevice : public ddk::NandProtocol<NandDevice>,
   // fidl::WireServer<fuchsia_hardware_nand::RamNand> implementation.
   void Unlink(UnlinkCompleter::Sync& completer) override;
 
+  void Bind(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server);
+
   // NAND protocol implementation.
   void NandQuery(nand_info_t* info_out, size_t* nand_op_size_out);
   void NandQueue(nand_operation_t* operation, nand_queue_callback completion_cb, void* cookie);

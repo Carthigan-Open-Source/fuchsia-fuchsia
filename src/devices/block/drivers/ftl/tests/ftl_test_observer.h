@@ -7,8 +7,9 @@
 
 #include <lib/driver-integration-test/fixture.h>
 
-#include <fbl/unique_fd.h>
-#include <ramdevice-client-test/ramnandctl.h>
+#include <optional>
+
+#include <ramdevice-client/ramnand.h>
 #include <zxtest/zxtest.h>
 
 // The path for the block device under test.
@@ -29,10 +30,7 @@ class FtlTestObserver {
   void CreateDevice();
   zx_status_t WaitForBlockDevice();
 
-  const fbl::unique_fd& devfs_root() { return ram_nand_ctl_->devfs_root(); }
-
   driver_integration_test::IsolatedDevmgr devmgr_;
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ram_nand_ctl_;
   std::optional<ramdevice_client::RamNand> ram_nand_;
   bool ok_ = false;
 };

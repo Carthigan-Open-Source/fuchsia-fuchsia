@@ -2,22 +2,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fcntl.h>
-#include <fidl/fuchsia.driver.test/cpp/wire.h>
+#include <fidl/fuchsia.component.test/cpp/fidl.h>
+#include <fidl/fuchsia.driver.development/cpp/fidl.h>
+#include <fidl/fuchsia.driver.test/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.nand/cpp/wire.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/protocol.h>
-#include <lib/device-watcher/cpp/device-watcher.h>
-#include <lib/fdio/fd.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <lib/driver_test_realm/realm_builder/cpp/builder.h>
+#include <lib/sys/component/cpp/testing/realm_builder.h>
 
+#include <format>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <bind/fuchsia/platform/cpp/bind.h>
-#include <fbl/string.h>
-#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <ramdevice-client/ramnand.h>
 
@@ -42,86 +44,135 @@ fuchsia_hardware_nand::wire::RamNandInfo BuildConfig() {
 namespace ram_nand::testing {
 
 class RamNandIntegrationTest : public ::testing::Test {
- public:
+ protected:
   void SetUp() override {
-    // Connect to DriverTestRealm.
-    zx::result client_end = component::Connect<fuchsia_driver_test::Realm>();
-    ASSERT_OK(client_end);
-    fidl::WireSyncClient client(std::move(client_end.value()));
+    loop_ = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
+    ASSERT_OK(loop_->StartThread());
 
-    // Start DriverTestRealm.
-    fidl::Arena arena;
-    const fidl::WireResult result =
-        client->Start(fuchsia_driver_test::wire::RealmArgs::Builder(arena)
-                          .root_driver("fuchsia-boot:///platform-bus#meta/platform-bus.cm")
-                          .software_devices(std::vector{fuchsia_driver_test::wire::SoftwareDevice{
-                              .device_name = "ram-nand",
-                              .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND,
-                          }})
-                          .Build());
-    ASSERT_OK(result.status());
-    ASSERT_TRUE(result->is_ok());
+    std::vector<fuchsia_component_test::Capability> exposes = {
+        fuchsia_component_test::Capability::WithService(
+            fuchsia_component_test::Service{{.name = "fuchsia.hardware.nand.RamNandCtlService"}}),
+    };
 
-    // Wait for the ram-nand driver to be bound.
-    zx::result channel = device_watcher::RecursiveWaitForFile(ramdevice_client::RamNand::kBasePath);
-    ASSERT_OK(channel);
+    auto realm_builder = component_testing::RealmBuilder::Create();
+    driver_test_realm::Setup(
+        realm_builder, loop_->dispatcher(),
+        driver_test_realm::OptionsBuilder().driver_exposes(exposes).Build(),
+        fuchsia_driver_test::RealmArgs{{
+            .root_driver = "fuchsia-boot:///platform-bus#meta/platform-bus.cm",
+            .software_devices =
+                std::vector{
+                    fuchsia_driver_test::SoftwareDevice{{
+                        .device_name = "ram-nand",
+                        .device_id = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND,
+                    }},
+                },
+        }});
+
+    realm_ =
+        std::make_unique<component_testing::RealmRoot>(realm_builder.Build(loop_->dispatcher()));
+    ASSERT_OK(driver_test_realm::WaitForBootup(*realm_));
   }
-};
 
-class NandDevice {
- public:
-  static zx::result<NandDevice> Create(
-      fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig()) {
-    zx::result ram_nand = ramdevice_client::RamNand::Create(std::move(config));
-    if (ram_nand.is_error()) {
-      return ram_nand.take_error();
+  void TearDown() override {
+    if (realm_) {
+      driver_test_realm::ShutdownRealm(*realm_);
+      realm_.reset();
     }
-    return zx::ok(NandDevice(std::move(ram_nand.value())));
+    if (loop_) {
+      loop_->Shutdown();
+      loop_.reset();
+    }
   }
 
-  NandDevice(const NandDevice&) = delete;
-  NandDevice& operator=(const NandDevice&) = delete;
+  fidl::UnownedClientEnd<fuchsia_io::Directory> ExposedDir() const {
+    return fidl::UnownedClientEnd<fuchsia_io::Directory>(
+        realm_->component().exposed().unowned_channel());
+  }
 
-  NandDevice(NandDevice&&) = default;
-  NandDevice& operator=(NandDevice&&) = default;
+  zx::result<ramdevice_client::RamNand> CreateRamNand(
+      fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig()) const {
+    return ramdevice_client::RamNand::Create(ExposedDir(), std::move(config));
+  }
 
-  ~NandDevice() = default;
-
-  const char* path() { return ram_nand_.path(); }
-  const char* filename() { return ram_nand_.filename(); }
+  zx::result<bool> HasNode(std::string_view moniker) const {
+    zx::result manager = component::ConnectAt<fuchsia_driver_development::Manager>(ExposedDir());
+    if (manager.is_error()) {
+      return manager.take_error();
+    }
+    auto [info_client, info_server] =
+        fidl::Endpoints<fuchsia_driver_development::NodeInfoIterator>::Create();
+    fit::result result = fidl::Call(*manager)->GetNodeInfo({{
+        .node_filter = {std::string(moniker)},
+        .iterator = std::move(info_server),
+        .exact_match = true,
+    }});
+    if (result.is_error()) {
+      return zx::error(result.error_value().status());
+    }
+    fidl::Result info_next = fidl::Call(info_client)->GetNext();
+    if (info_next.is_error()) {
+      return zx::error(info_next.error_value().status());
+    }
+    return zx::ok(!info_next->nodes().empty());
+  }
 
  private:
-  explicit NandDevice(ramdevice_client::RamNand ram_nand) : ram_nand_(std::move(ram_nand)) {}
-
-  ramdevice_client::RamNand ram_nand_;
+  std::unique_ptr<async::Loop> loop_;
+  std::unique_ptr<component_testing::RealmRoot> realm_;
 };
 
 TEST_F(RamNandIntegrationTest, TrivialLifetime) {
-  std::unique_ptr<device_watcher::DirWatcher> watcher;
-  fbl::unique_fd dir_fd(open(ramdevice_client::RamNand::kBasePath, O_RDONLY | O_DIRECTORY));
-  ASSERT_TRUE(dir_fd);
-  ASSERT_EQ(device_watcher::DirWatcher::Create(dir_fd.get(), &watcher), ZX_OK);
-
-  fbl::String path;
-  fbl::String filename;
+  std::string moniker;
   {
-    zx::result result = NandDevice::Create();
+    zx::result result = CreateRamNand();
     ASSERT_OK(result.status_value());
-    NandDevice& device = result.value();
-    path = fbl::String(device.path());
-    filename = fbl::String(device.filename());
+    moniker = std::format("ram-nand.nand-ctl.{}", result->name());
+    zx::result has_node = HasNode(moniker);
+    ASSERT_OK(has_node);
+    ASSERT_TRUE(has_node.value());
   }
-  ASSERT_EQ(watcher->WaitForRemoval(filename, zx::sec(5)), ZX_OK);
 
-  fbl::unique_fd found(open(path.c_str(), O_RDWR));
-  ASSERT_FALSE(found);
+  zx::result has_node = HasNode(moniker);
+  ASSERT_OK(has_node);
+  EXPECT_FALSE(has_node.value()) << "Device node still exists after destruction: " << moniker;
+}
+
+TEST_F(RamNandIntegrationTest, MoveAssignmentUnlinksPrevious) {
+  std::string first_moniker;
+  std::string second_moniker;
+  {
+    zx::result first = CreateRamNand();
+    ASSERT_OK(first.status_value());
+    first_moniker = std::format("ram-nand.nand-ctl.{}", first->name());
+
+    zx::result second = CreateRamNand();
+    ASSERT_OK(second.status_value());
+    second_moniker = std::format("ram-nand.nand-ctl.{}", second->name());
+
+    first.value() = std::move(second.value());
+
+    zx::result has_first = HasNode(first_moniker);
+    ASSERT_OK(has_first);
+    EXPECT_FALSE(has_first.value())
+        << "Previous device node still exists after move assignment: " << first_moniker;
+
+    zx::result has_second = HasNode(second_moniker);
+    ASSERT_OK(has_second);
+    EXPECT_TRUE(has_second.value());
+  }
+
+  zx::result has_second = HasNode(second_moniker);
+  ASSERT_OK(has_second);
+  EXPECT_FALSE(has_second.value())
+      << "Device node still exists after destruction: " << second_moniker;
 }
 
 TEST_F(RamNandIntegrationTest, ExportConfig) {
   fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig();
   config.export_nand_config = true;
 
-  zx::result device = NandDevice::Create(std::move(config));
+  zx::result device = CreateRamNand(std::move(config));
   ASSERT_OK(device.status_value());
 }
 
@@ -129,7 +180,7 @@ TEST_F(RamNandIntegrationTest, ExportPartitions) {
   fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig();
   config.export_partition_map = true;
 
-  zx::result device = NandDevice::Create(std::move(config));
+  zx::result device = CreateRamNand(std::move(config));
   ASSERT_OK(device.status_value());
 }
 
@@ -137,23 +188,8 @@ TEST_F(RamNandIntegrationTest, CreateFailure) {
   fuchsia_hardware_nand::wire::RamNandInfo config = BuildConfig();
   config.nand_info.num_blocks = 0;
 
-  zx::result device = NandDevice::Create(std::move(config));
+  zx::result device = CreateRamNand(std::move(config));
   ASSERT_STATUS(device.status_value(), ZX_ERR_INVALID_ARGS);
 }
 
-TEST_F(RamNandIntegrationTest, DeviceNodeRemoved) {
-  std::string path;
-  {
-    zx::result result = NandDevice::Create();
-    ASSERT_OK(result.status_value());
-    path = result->path();
-    fbl::unique_fd fd(open(path.c_str(), O_RDONLY | O_DIRECTORY));
-    ASSERT_TRUE(fd);
-  }
-
-  // Synchronously check that the device node is gone.
-  fbl::unique_fd fd(open(path.c_str(), O_RDONLY | O_DIRECTORY));
-  EXPECT_FALSE(fd) << "Device node still exists after destruction: " << path;
-  EXPECT_EQ(errno, ENOENT);
-}
 }  // namespace ram_nand::testing

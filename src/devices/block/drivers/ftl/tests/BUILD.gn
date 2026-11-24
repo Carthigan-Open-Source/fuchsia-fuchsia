@@ -92,7 +92,6 @@ test("ftl-integration") {
     "//sdk/lib/fdio-caller",
     "//src/devices/testing/driver-integration-test-shim",
     "//src/storage/lib/ramdevice_client/cpp",
-    "//src/storage/lib/ramdevice_client/cpp:ramdevice-client-test",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",

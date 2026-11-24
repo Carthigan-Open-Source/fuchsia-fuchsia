@@ -173,7 +173,7 @@ void BlockDevice::Write(const zx::vmo& vmo, size_t size, size_t dev_offset,
                 .Write(dev_offset * block_size_, size, vmo, vmo_offset));
 }
 
-void SkipBlockDevice::Create(fbl::unique_fd devfs_root,
+void SkipBlockDevice::Create(fidl::UnownedClientEnd<fuchsia_io::Directory> svc_root,
                              fuchsia_hardware_nand::wire::RamNandInfo nand_info,
                              std::unique_ptr<SkipBlockDevice>* device) {
   fzl::VmoMapper mapper;
@@ -186,11 +186,9 @@ void SkipBlockDevice::Create(fbl::unique_fd devfs_root,
   vmo.op_range(ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, 0, mapper.size(), nullptr, 0);
   ASSERT_OK(vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &nand_info.vmo));
 
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl;
-  ASSERT_OK(ramdevice_client_test::RamNandCtl::Create(std::move(devfs_root), &ctl));
-  std::optional<ramdevice_client::RamNand> ram_nand;
-  ASSERT_OK(ctl->CreateRamNand(std::move(nand_info), &ram_nand));
-  device->reset(new SkipBlockDevice(std::move(ctl), *std::move(ram_nand), std::move(mapper)));
+  zx::result ram_nand = ramdevice_client::RamNand::Create(svc_root, std::move(nand_info));
+  ASSERT_OK(ram_nand);
+  device->reset(new SkipBlockDevice(std::move(ram_nand.value()), std::move(mapper)));
 }
 
 FakePartitionClient::FakePartitionClient(size_t block_count, size_t block_size)

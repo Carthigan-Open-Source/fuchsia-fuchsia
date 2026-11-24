@@ -59,11 +59,11 @@ if (is_fuchsia) {
     deps = [
       "//sdk/fidl/fuchsia.hardware.ramdisk:fuchsia.hardware.ramdisk_cpp",
       "//sdk/lib/component/incoming/cpp",
-      "//sdk/lib/device-watcher/cpp",
       "//sdk/lib/fdio",
       "//sdk/lib/fdio-caller",
       "//sdk/lib/syslog/cpp",
       "//src/lib/ddk",
+      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/fzl",
     ]
     public_configs = [ ":headers_config" ]
@@ -77,36 +77,10 @@ if (is_fuchsia) {
       "//zircon/system/ulib/sysconfig-client/test:*",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
       "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zx",
-    ]
-  }
-}
-if (is_fuchsia) {
-  source_set("ramdevice-client-test") {
-    testonly = true
-    sources = [ "ramnandctl.cc" ]
-    public = [ "include/ramdevice-client-test/ramnandctl.h" ]
-    deps = [
-      "//sdk/fidl/fuchsia.hardware.ramdisk:fuchsia.hardware.ramdisk_cpp",
-      "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-      "//sdk/lib/device-watcher/cpp",
-      "//sdk/lib/fdio",
-      "//sdk/lib/fdio-caller",
-      "//src/lib/ddk",
-      "//zircon/system/ulib/fzl",
-      "//zircon/system/ulib/zx",
-    ]
-    public_configs = [ ":headers_config" ]
-    visibility = [ "//*" ]
-    public_deps = [
-      ":ramdevice-client",
-      "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-      "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
-      "//zircon/system/ulib/fbl",
     ]
   }
 }

@@ -83,6 +83,8 @@ zx_status_t IsolatedDevmgr::Create(Args* args, IsolatedDevmgr* out) {
       fuchsia_component_test::Capability::WithService(
           fuchsia_component_test::Service{{.name = "fuchsia.hardware.block.volume.Service"}}),
       fuchsia_component_test::Capability::WithService(
+          fuchsia_component_test::Service{{.name = "fuchsia.hardware.nand.RamNandCtlService"}}),
+      fuchsia_component_test::Capability::WithService(
           fuchsia_component_test::Service{{.name = "fuchsia.hardware.skipblock.Service"}}),
       fuchsia_component_test::Capability::WithService(
           fuchsia_component_test::Service{{.name = "fuchsia.hardware.ramdisk.Service"}}),

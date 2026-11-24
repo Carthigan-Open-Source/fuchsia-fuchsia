@@ -3,15 +3,20 @@
 // found in the LICENSE file.
 
 use anyhow::{Context, Result};
+use fidl_fuchsia_driver_test as fdt;
+use fidl_fuchsia_io as fio;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::RealmBuilder;
 use fuchsia_driver_test::{DriverTestRealmBuilder, DriverTestRealmInstance};
 use futures::StreamExt;
-use {fidl_fuchsia_driver_test as fdt, fidl_fuchsia_io as fio};
 
 #[fuchsia::main]
 async fn main() -> Result<()> {
     let dtr_exposes = vec![
+        fidl_fuchsia_component_test::Capability::Service(fidl_fuchsia_component_test::Service {
+            name: Some("fuchsia.hardware.nand.RamNandCtlService".to_owned()),
+            ..Default::default()
+        }),
         fidl_fuchsia_component_test::Capability::Service(fidl_fuchsia_component_test::Service {
             name: Some("fuchsia.hardware.ramdisk.Service".to_owned()),
             ..Default::default()

@@ -556,8 +556,12 @@ zx_status_t NandDevice::Erase(nand_operation_t* operation) {
   return ZX_OK;
 }
 
-void NandDevice::DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server) {
+void NandDevice::Bind(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server) {
   bindings_.AddBinding(dispatcher_, std::move(server), this, fidl::kIgnoreBindingClosure);
+}
+
+void NandDevice::DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server) {
+  Bind(std::move(server));
 }
 
 void NandDevice::OnChildNodeClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait,

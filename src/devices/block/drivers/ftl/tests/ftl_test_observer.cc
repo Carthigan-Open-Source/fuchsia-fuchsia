@@ -38,32 +38,24 @@ void FtlTestObserver::CreateDevice() {
     printf("Unable to create devmgr: %s\n", zx_status_get_string(status));
     return;
   }
-  std::unique_ptr<ramdevice_client_test::RamNandCtl> ctl;
-  zx_status_t status =
-      ramdevice_client_test::RamNandCtl::Create(devmgr_.devfs_root().duplicate(), &ctl);
-  if (status != ZX_OK) {
-    printf("Unable to create ram-nand-ctl\n");
+  zx::result ram_nand = ramdevice_client::RamNand::Create(
+      devmgr_.RealmExposedDir().borrow(),
+      {
+          .nand_info =
+              {
+                  .page_size = 4096,
+                  .pages_per_block = 64,
+                  .num_blocks = 96,
+                  .ecc_bits = 8,
+                  .oob_size = 8,
+                  .nand_class = fuchsia_hardware_nand::wire::Class::kFtl,
+              },
+      });
+  if (ram_nand.is_error()) {
+    printf("Unable to create ram-nand: %s\n", ram_nand.status_string());
     return;
   }
-  ram_nand_ctl_ = std::move(ctl);
-
-  if (zx_status_t status = ram_nand_ctl_->CreateRamNand(
-          {
-              .nand_info =
-                  {
-
-                      .page_size = 4096,
-                      .pages_per_block = 64,
-                      .num_blocks = 96,
-                      .ecc_bits = 8,
-                      .oob_size = 8,
-                      .nand_class = fuchsia_hardware_nand::wire::Class::kFtl,
-                  },
-          },
-          &ram_nand_);
-      status != ZX_OK) {
-    printf("Unable to create ram-nand: %s\n", zx_status_get_string(status));
-  }
+  ram_nand_ = std::move(ram_nand.value());
 }
 
 zx_status_t FtlTestObserver::WaitForBlockDevice() {
