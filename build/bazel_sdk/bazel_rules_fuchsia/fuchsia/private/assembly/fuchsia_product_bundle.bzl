@@ -704,6 +704,7 @@ def _build_fuchsia_product_bundle_impl(ctx):
         pb_outdir.path,
     ]
 
+    size_report = None
     if ctx.attr.generate_size_report:
         size_report = ctx.actions.declare_file(ctx.label.name + "_size_report.json")
         all_outputs.append(size_report)

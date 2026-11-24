@@ -118,8 +118,6 @@ def build_fuchsia_package_common_impl(
         ffx_package_is_ffx: A boolean. If True, creates FFX isolated
           directories and uses the ffx CLI interface.
         cmc_tool: The component manifest compiler (cmc) tool executable.
-        meta_content_append_tool: Tool to append subpackage contents to
-          manifests.
         fuchsia_debug_symbol_info: Pre-merged FuchsiaDebugSymbolInfo provider
           for the package.
         api_level: Optionally specify the target API level.

@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Clang toolchain and sysroot target definitions for Fuchsia SDK builds."""
+
 load("@fuchsia_sdk//:generated_constants.bzl", sdk_constants = "constants")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_toolchain_suite")
 load(
@@ -29,7 +31,7 @@ licenses(["notice"])
 
 package(default_visibility = ["//visibility:public"])
 
-setup_clang_repository(clang_constants)
+setup_clang_repository(constants = clang_constants)
 
 # This is the set of CPUs that the Fuchsia SDK provides sysroots for.
 _SDK_SUPPORTED_TARGET_CPUS = sdk_constants.target_cpus

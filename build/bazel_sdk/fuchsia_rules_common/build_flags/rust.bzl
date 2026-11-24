@@ -373,7 +373,7 @@ def wrap_rust_macro_args_with_build_flags(
         )
 
         # Add the response files to the corresponding action attributes.
-        result["rustc_flags"] = ["@$(location {})".format(rustc_flags_response_name)] + (kwargs.get("rustc_flags") or [])
+        result["rustc_flags"] = ["@$(execpath {})".format(rustc_flags_response_name)] + (kwargs.get("rustc_flags") or [])
         result["rustc_env_files"] = (kwargs.get("rustc_env_files") or []) + [":" + rustc_env_file_name]
 
         result["compile_data"] = (kwargs.get("compile_data") or []) + [

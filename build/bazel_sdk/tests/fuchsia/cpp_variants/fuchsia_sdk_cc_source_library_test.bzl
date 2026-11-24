@@ -6,6 +6,7 @@
 versions of the cpp toolchain. """
 
 load("@fuchsia_sdk//:generated_constants.bzl", "ALL_CC_SOURCE_TARGETS")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load(
     "@rules_fuchsia//fuchsia/private:fuchsia_api_level.bzl",
     "FUCHSIA_API_LEVEL_TARGET",
@@ -95,11 +96,11 @@ def fuchsia_sdk_cc_source_library_test(name, cc_version, copts = [], ignored_dep
     # Note: we cannot simply add the copts to this library because copts propagate
     # in the opposite direction. This means that we will not pass them to the sdk
     # libraries which is what we are trying to achieve.
-    native.cc_binary(
+    cc_binary(
         name = driver_binary_name,
         srcs = [driver_src_name],
         # Pass along the c++ SDK deps with any ignored_deps removed.
-        deps = allowed_deps,
+        deps = allowed_deps.keys(),
     )
 
     _fuchsia_sdk_cc_source_library_test(

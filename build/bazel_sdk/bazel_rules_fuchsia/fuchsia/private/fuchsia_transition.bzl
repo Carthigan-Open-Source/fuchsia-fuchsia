@@ -39,8 +39,6 @@ CPU_MAP = {
     fuchsia_platforms.riscv64: "riscv64",
 }
 
-_REPO_DEFAULT_API_LEVEL_TARGET_NAME = "@fuchsia_sdk//flags:repository_default_fuchsia_api_level"
-
 def _fuchsia_api_level_in_effect(settings, attr):
     # The logic for determining what API level to use.
     # The effective precedence is specified below.

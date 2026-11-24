@@ -49,7 +49,7 @@ def fuchsia_devicetree_visitor(name, output_name = None, additional_linker_input
 
     user_link_flags.extend([
         "-Wl,--version-script",
-        "$(location %s)" % visitor_ld_target,
+        "$(execpath %s)" % visitor_ld_target,
     ])
     additional_linker_inputs.append(visitor_ld_target)
 

@@ -60,7 +60,7 @@ def create_validation_script_provider(
         generated_path = paths.relativize(generated, golden_file.root.path)
     else:
         generated_path = generated.short_path
-        initial_runfiles += [generated]
+        initial_runfiles.append(generated)
     if relative_path:
         generated_path = generated_path + "/" + relative_path
 
@@ -69,7 +69,7 @@ def create_validation_script_provider(
         "--golden={}".format(golden_file.short_path),
     ]
     if is_subset:
-        validator_args += ["--subset"]
+        validator_args.append("--subset")
 
     validator_runfiles = ctx.runfiles(
         files = initial_runfiles,

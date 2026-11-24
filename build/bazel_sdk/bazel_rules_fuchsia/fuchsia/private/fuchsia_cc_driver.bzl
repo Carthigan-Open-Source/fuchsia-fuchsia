@@ -59,7 +59,7 @@ def fuchsia_cc_driver(
         # We need to run our own linker script to limit the symbols that are exported
         # and to make the driver framework symbols global.
         "-Wl,--version-script",
-        "$(location %s)" % driver_ld_target,
+        "$(execpath %s)" % driver_ld_target,
     ]
 
     # maintain backwards compatibility with cc_binary

@@ -576,10 +576,10 @@ def wrap_cc_macro_args_with_build_flags(
             # link_deps library paths and user_link_flags (via
             # _final_cc_build_flags(include_link_deps=True)). See "Supporting
             # `cc_shared_library()` targets" in build_flags/README.md.
-            result["user_link_flags"] = ["@$(location :{})".format(link_response_name)] + (kwargs.get("user_link_flags") or [])
+            result["user_link_flags"] = ["@$(execpath :{})".format(link_response_name)] + (kwargs.get("user_link_flags") or [])
             return result
 
-        result["linkopts"] = ["@$(location {})".format(link_response_name)] + (kwargs.get("linkopts") or [])
+        result["linkopts"] = ["@$(execpath {})".format(link_response_name)] + (kwargs.get("linkopts") or [])
 
     common_response_name = _cc_response_file(
         target_name = name,
@@ -609,9 +609,9 @@ def wrap_cc_macro_args_with_build_flags(
     #    flags (`cflags_c` / `cflags_cc`), and
     # 2) Target-specific `copts` appear after default warning/optimization `cflags`
     #    on the compiler command line.
-    result["copts"] = ["@$(location {})".format(common_response_name)] + (kwargs.get("copts") or [])
-    result["cxxopts"] = ["@$(location {})".format(cxx_response_name)] + (kwargs.get("cxxopts") or [])
-    result["conlyopts"] = ["@$(location {})".format(conly_response_name)] + (kwargs.get("conlyopts") or [])
+    result["copts"] = ["@$(execpath {})".format(common_response_name)] + (kwargs.get("copts") or [])
+    result["cxxopts"] = ["@$(execpath {})".format(cxx_response_name)] + (kwargs.get("cxxopts") or [])
+    result["conlyopts"] = ["@$(execpath {})".format(conly_response_name)] + (kwargs.get("conlyopts") or [])
 
     # TODO(https://fxbug.dev/1650836). Use "additional_compiler_inputs" when Bazel 9.1 or higher
     # is used (Fuchsia hasn't upgraded yet). In the meantime, the workaround is to export CcInfo

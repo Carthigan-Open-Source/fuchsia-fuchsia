@@ -36,8 +36,17 @@ def get_fuchsia_host_arch(repo_ctx):
     host_arch = repo_ctx.os.arch
     return _FUCHSIA_HOST_ARCH_MAP.get(host_arch, host_arch)
 
+# buildifier: disable=unused-variable
 def bazel_major_version_is_at_least(repo_ctx, min_major_version):
-    """Return True if this version of Bazel is at least 7."""
+    """Return True if this version of Bazel is at least min_major_version.
+
+    Args:
+      repo_ctx: Unused repository context (kept for API compatibility).
+      min_major_version: Minimum required Bazel major version as an int.
+    Returns:
+      True if the current Bazel major version is at least min_major_version
+      (or if running a development version with an empty version string).
+    """
     version = native.bazel_version
 
     # Expected format is either an empty string, to denote a development version,

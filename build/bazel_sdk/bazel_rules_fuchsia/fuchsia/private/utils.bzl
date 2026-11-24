@@ -367,6 +367,7 @@ def is_lib(file):
     for char in rparts[2].elems():
         if not (char.isdigit() or char == "."):
             return False
+    return True
 
 PREPROCESS_FILE_ATTRS = {
     "_preprocessor_binary": attr.label(

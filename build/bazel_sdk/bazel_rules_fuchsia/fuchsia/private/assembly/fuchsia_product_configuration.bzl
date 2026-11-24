@@ -96,6 +96,20 @@ def fuchsia_prebuilt_product_configuration(
         # products set it to True when necessary.
         allow_empty = True,
         **kwargs):
+    """Use a prebuilt product configuration directory for hybrid assembly.
+
+    Args:
+        name: Name of the target.
+        product_config_dir: Optional directory containing the prebuilt product
+            configuration files. Mutually exclusive with `files`.
+        build_type: Build type of the product config (`eng`, `userdebug`, or
+            `user`). Must match the prebuilts.
+        files: Optional label or list of labels containing the prebuilt product
+            configuration files. Mutually exclusive with `product_config_dir`.
+        allow_empty: Whether `glob()` over `product_config_dir` allows empty
+            results.
+        **kwargs: Additional keyword arguments forwarded to the underlying rule.
+    """
     if product_config_dir and files:
         fail("Cannot specify both `product_config_dir` and `files`.")
     if product_config_dir:
