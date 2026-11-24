@@ -20,11 +20,9 @@ needed:
 ## Running Checks Locally
 
 To run the `shac` checks locally on modified files:
-<!--
-TODO(https://fxbug.dev/538640644): Replace with `fx lint` once it runs these shac checks.
--->
+
 ```sh
-fx host-tool shac check
+fx lint
 ```
 
 To run a specific check on all files in a directory:

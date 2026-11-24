@@ -56,7 +56,7 @@ the `static-checks` CQ bots via SHAC checks. This already includes running
 `buildifier`.
 
 It is recommended to run these checks locally before uploading for review by
-running `fx host-tool shac check`.
+running `fx lint`.
 
 Note: Fuchsia Visual Studio Code workspaces do not currently support
 `buildifier` (see [issue 522972669][fxbug-522972669]{:.external}).

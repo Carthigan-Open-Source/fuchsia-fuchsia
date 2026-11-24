@@ -118,7 +118,7 @@ Always format and run SHAC static checks before committing:
 
 ```posix-terminal
 fx format-code
-fx host-tool shac check
+fx lint
 ```
 
 Choose build/test verification matching what changed (note that

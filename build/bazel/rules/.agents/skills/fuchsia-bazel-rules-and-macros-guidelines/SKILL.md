@@ -219,7 +219,7 @@ Format, run SHAC checks, and **explicitly run `fx bazel test`** on rule tests:
 
 ```posix-terminal
 fx format-code
-fx host-tool shac check
+fx lint
 fx bazel test //build/bazel/rules/<area>/tests:...
 fx build
 ```

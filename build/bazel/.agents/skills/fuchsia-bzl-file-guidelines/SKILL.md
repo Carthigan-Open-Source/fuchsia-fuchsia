@@ -67,7 +67,7 @@ and `bazel_load_visibility`) before committing:
 
 ```posix-terminal
 fx format-code
-fx host-tool shac check
+fx lint
 fx build
 ```
 

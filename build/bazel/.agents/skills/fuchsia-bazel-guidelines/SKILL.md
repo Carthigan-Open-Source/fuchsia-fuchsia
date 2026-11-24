@@ -192,7 +192,7 @@ before committing:
 
 ```posix-terminal
 fx format-code
-fx host-tool shac check
+fx lint
 fx build
 ```
 

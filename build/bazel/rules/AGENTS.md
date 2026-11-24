@@ -44,6 +44,6 @@ this directory tree, read:
   `fuchsia_`; `rustc_*` is the Rust exception), avoid flattening `depset`s in
   analysis, build command lines with `ctx.actions.args()`, and pass tools via
   `attr.label(executable = True, cfg = "exec")`.
-- **Verification**: Run `fx format-code`, `fx host-tool shac check`,
+- **Verification**: Run `fx format-code`, `fx lint`,
   `fx build //build/bazel/rules/tests:quick_tests`, and
   `fx bazel test --config=host //build/bazel/rules/tests:host_tests`.

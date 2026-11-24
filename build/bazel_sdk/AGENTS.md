@@ -40,7 +40,7 @@ reasons. Before modifying or reviewing files here, read:
   must still set `visibility = ["//visibility:private"]`, invalid inputs should
   call `fail(...)` rather than being silently ignored, and wrapper rules must
   forward `OutputGroupInfo` and `InstrumentedFilesInfo`.
-- **Verification**: Run `fx format-code`, `fx host-tool shac check`, and
+- **Verification**: Run `fx format-code`, `fx lint`, and
   `fx build bazel_sdk_tests` or `build/bazel_sdk/tests/scripts/run_tests.py`
   (or `fx build //sdk:final_fuchsia_sdk_tests` / `//sdk:final_fuchsia_sdk`
   when IDK generators or `sdk_templates` change).

@@ -164,10 +164,10 @@ skill and the
 *   **Fuchsia Bazel SDK (`//build/bazel_sdk/`)**: Files in the Fuchsia Bazel
     SDK follow separate out-of-tree SDK conventions; read and follow
     [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
-*   **Static checks and rule tests**: Run `fx format-code` and
-    `fx host-tool shac check` locally before committing, and run
-    `fx bazel test` directly on platform rule/analysis test targets (which do
-    not fail `fx build` or run under `fx test`).
+*   **Static checks and rule tests**: Run `fx format-code` and `fx lint`
+    locally before committing, and run `fx bazel test` directly on platform
+    rule/analysis test targets (which do not fail `fx build` or run under
+    `fx test`).
 
 ## Finding or moving a FIDL method
 
@@ -275,6 +275,8 @@ formats **all tracked files** in the repository, not just your modified files,
 and is slow. `fx lint` takes the same flags.
 
 ### Linting
+
+`fx lint` runs SHAC static checks on modified files.
 
 `fx clippy` runs the Rust linter and for Rust-only changes it can be very useful
 for iteration. It is usually a bit faster than running `fx build`.
