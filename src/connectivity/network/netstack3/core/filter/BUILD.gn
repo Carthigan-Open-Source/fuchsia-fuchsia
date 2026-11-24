@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  public_deps = [ "tests" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -89,33 +84,6 @@ _COMMON_DEPS = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_COMMON_DEPS" ])
 
-rustc_library("netstack3-filter") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS +
-         [ "//src/connectivity/network/netstack3/core/base:netstack3-base" ]
-}
-
-rustc_library("netstack3-filter-instrumented") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "instrumented" ]
-  crate_name = "netstack3_filter"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS + [ "//src/connectivity/network/netstack3/core/base:netstack3-base-instrumented" ]
-}
-
 rustc_library("netstack3-filter-testutils") {
   testonly = true
   sources = _COMMON_SRCS
@@ -132,38 +100,4 @@ rustc_library("netstack3-filter-testutils") {
     "//src/connectivity/network/netstack3/core/*",
   ]
   deps = _COMMON_DEPS + [ "//src/connectivity/network/netstack3/core/base:netstack3-base-testutils" ]
-}
-
-rustc_library("netstack3-filter-benchmarks") {
-  testonly = true
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "testutils" ]
-  crate_name = "netstack3_filter"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS + [ "//src/connectivity/network/netstack3/core/base:netstack3-base-benchmarks" ]
-}
-if (is_host) {
-  rustc_library("netstack3-filter-loom") {
-    testonly = true
-    sources = _COMMON_SRCS
-    configs += _COMMON_BUILD_FLAGS +
-               [ "//src/connectivity/network/netstack3/core:loom" ]
-    features = [ "testutils" ]
-    crate_name = "netstack3_filter"
-    edition = "2024"
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-    visibility = [
-      ":*",
-      "//src/connectivity/network/netstack3/core/*",
-    ]
-    deps =
-        _COMMON_DEPS +
-        [ "//src/connectivity/network/netstack3/core/base:netstack3-base-loom" ]
-  }
 }

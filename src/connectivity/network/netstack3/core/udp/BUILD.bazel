@@ -68,6 +68,7 @@ _TESTUTILS_PROC_MACRO_DEPS = [
     "//src/connectivity/network/netstack3/core/macros:netstack3-macros",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-udp",
     srcs = _COMMON_SRCS,
@@ -106,6 +107,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-udp-benchmarks",
     testonly = True,
@@ -125,6 +127,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-udp-instrumented",
     srcs = _COMMON_SRCS,
@@ -143,6 +146,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-udp-loom",
     testonly = True,
@@ -170,6 +174,7 @@ rustc_library(
 # require `netstack3-base-testutils`, `netstack3-datagram-testutils`,
 # `netstack3-filter-testutils`, `netstack3-ip-testutils`, and
 # `netstack3-trace-testutils`.
+# @bazel2gn:skip
 rustc_test(
     name = "netstack3-udp-instrumented_test",
     srcs = _COMMON_SRCS,
@@ -198,6 +203,7 @@ wrap_host_rust_test(
     binary_name = "netstack3-udp-instrumented_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "netstack3-core-udp-test",
     unit_tests = [":netstack3-udp-instrumented_test"],

@@ -25,12 +25,6 @@ config("netstack3_configs") {
 
 # LINT.ThenChange(BUILD.bazel:netstack3_configs)
 
-bazel_fuchsia_package("netstack3") {
-  package_name = "netstack3"
-  bazel_config = "fuchsia_platform"
-  visibility = [ ":*" ]
-}
-
 # A stand-in for :netstack3 to use as a subpackage in tests.
 bazel_fuchsia_package("package-for-tests") {
   testonly = true
@@ -68,8 +62,5 @@ group("benchmarks") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "bench:tests",
-    "core:tests",
-  ]
+  deps = [ "core:tests" ]
 }

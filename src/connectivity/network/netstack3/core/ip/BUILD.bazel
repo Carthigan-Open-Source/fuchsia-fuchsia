@@ -119,6 +119,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:zerocopy",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-ip",
     srcs = _COMMON_SRCS,
@@ -154,6 +155,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-ip-benchmarks",
     testonly = True,
@@ -171,6 +173,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-ip-instrumented",
     srcs = _COMMON_SRCS,
@@ -187,6 +190,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-ip-loom",
     testonly = True,

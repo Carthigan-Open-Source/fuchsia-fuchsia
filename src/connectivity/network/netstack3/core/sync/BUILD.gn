@@ -2,16 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  public_deps = [
-    ":netstack3-sync($host_toolchain)",
-    ":netstack3-sync-instrumented-package",
-    ":netstack3-sync-instrumented_test($host_toolchain)",
-    ":netstack3-sync-package",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -80,32 +70,6 @@ _COMMON_DEPS = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_COMMON_DEPS" ])
 
-rustc_library("netstack3-sync") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS
-}
-
-rustc_library("netstack3-sync-instrumented") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "rc-debug-names" ]
-  crate_name = "netstack3_sync"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS
-}
-
 rustc_library("netstack3-sync-testutils") {
   testonly = true
   sources = _COMMON_SRCS
@@ -122,55 +86,4 @@ rustc_library("netstack3-sync-testutils") {
     "//src/connectivity/network/netstack3/core/*",
   ]
   deps = _COMMON_DEPS
-}
-if (is_host) {
-  rustc_library("netstack3-sync-loom") {
-    testonly = true
-    sources = _COMMON_SRCS
-    configs += _COMMON_BUILD_FLAGS +
-               [ "//src/connectivity/network/netstack3/core:loom" ]
-    features = [
-      "rc-debug-names",
-      "testutils",
-    ]
-    crate_name = "netstack3_sync"
-    edition = "2024"
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-    visibility = [
-      ":*",
-      "//src/connectivity/network/netstack3/core/*",
-    ]
-    deps = _COMMON_DEPS + [ "//third_party/rust_crates:loom" ]
-  }
-}
-
-rustc_test("netstack3-sync_test") {
-  sources = _COMMON_SRCS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  deps = _COMMON_DEPS + [ "//src/lib/fuchsia-sync" ]
-  configs += _COMMON_BUILD_FLAGS
-  visibility = [ ":*" ]
-}
-
-rustc_test("netstack3-sync-instrumented_test") {
-  sources = _COMMON_SRCS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  deps = _COMMON_DEPS + [ "//src/lib/fuchsia-sync" ]
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "rc-debug-names" ]
-  visibility = [ ":*" ]
-}
-
-fuchsia_unittest_package("netstack3-sync-instrumented-package") {
-  package_name = "netstack3-sync-instrumented-gn"
-  component_name = "netstack3-sync-instrumented"
-  deps = [ ":netstack3-sync-instrumented_test" ]
-}
-
-fuchsia_unittest_package("netstack3-sync-package") {
-  package_name = "netstack3-sync-gn"
-  component_name = "netstack3-sync"
-  deps = [ ":netstack3-sync_test" ]
 }

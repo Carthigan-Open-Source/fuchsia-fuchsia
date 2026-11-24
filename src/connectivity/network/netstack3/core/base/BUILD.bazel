@@ -129,6 +129,7 @@ _TESTUTILS_DEPS = [
     "//third_party/rust_crates/vendor:rand_xorshift",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-base",
     srcs = _COMMON_SRCS,
@@ -160,6 +161,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-base-benchmarks",
     testonly = True,
@@ -175,6 +177,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-base-instrumented",
     srcs = _COMMON_SRCS,
@@ -189,6 +192,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-base-loom",
     testonly = True,

@@ -2,15 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  deps = [
-    ":netstack3-core-icmp-echo-test",
-    ":netstack3-icmp-echo-instrumented_test($host_toolchain)",
-    "tests",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -80,23 +71,6 @@ _COMMON_DEPS = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_COMMON_DEPS" ])
 
-rustc_library("netstack3-icmp-echo") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core:*",
-  ]
-  deps =
-      _COMMON_DEPS + [
-        "//src/connectivity/network/netstack3/core/base:netstack3-base",
-        "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram",
-        "//src/connectivity/network/netstack3/core/ip:netstack3-ip",
-      ]
-}
-
 rustc_library("netstack3-icmp-echo-testutils") {
   testonly = true
   sources = _COMMON_SRCS
@@ -117,89 +91,4 @@ rustc_library("netstack3-icmp-echo-testutils") {
            "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-testutils",
            "//src/connectivity/network/netstack3/core/ip:netstack3-ip-testutils",
          ]
-}
-
-rustc_library("netstack3-icmp-echo-benchmarks") {
-  testonly = true
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS +
-             [ "//src/connectivity/network/netstack3/core:benchmark" ]
-  features = [ "testutils" ]
-  crate_name = "netstack3_icmp_echo"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core:*",
-  ]
-  deps = _COMMON_DEPS + [
-           "//src/connectivity/network/netstack3/core/base:netstack3-base-benchmarks",
-           "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-benchmarks",
-           "//src/connectivity/network/netstack3/core/ip:netstack3-ip-benchmarks",
-         ]
-}
-
-rustc_library("netstack3-icmp-echo-instrumented") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "instrumented" ]
-  crate_name = "netstack3_icmp_echo"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core:*",
-  ]
-  deps = _COMMON_DEPS + [
-           "//src/connectivity/network/netstack3/core/base:netstack3-base-instrumented",
-           "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-instrumented",
-           "//src/connectivity/network/netstack3/core/ip:netstack3-ip-instrumented",
-         ]
-}
-if (is_host) {
-  rustc_library("netstack3-icmp-echo-loom") {
-    testonly = true
-    sources = _COMMON_SRCS
-    configs += _COMMON_BUILD_FLAGS +
-               [ "//src/connectivity/network/netstack3/core:loom" ]
-    features = [
-      "testutils",
-      "instrumented",
-    ]
-    crate_name = "netstack3_icmp_echo"
-    edition = "2024"
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-    visibility = [
-      ":*",
-      "//src/connectivity/network/netstack3/core:*",
-    ]
-    deps = _COMMON_DEPS + [
-             "//src/connectivity/network/netstack3/core/base:netstack3-base-loom",
-             "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-loom",
-             "//src/connectivity/network/netstack3/core/ip:netstack3-ip-loom",
-           ]
-  }
-}
-
-rustc_test("netstack3-icmp-echo-instrumented_test") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "instrumented" ]
-  edition = "2024"
-  proc_macro_deps =
-      _COMMON_PROC_MACRO_DEPS + [ "//src/connectivity/lib/ip-test-macro" ]
-  deps = _COMMON_DEPS + [
-           "//src/connectivity/lib/net-declare",
-           "//src/connectivity/network/netstack3/core/base:netstack3-base-testutils",
-           "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-testutils",
-           "//src/connectivity/network/netstack3/core/ip:netstack3-ip-testutils",
-           "//third_party/rust_crates:assert_matches",
-           "//third_party/rust_crates:test-case",
-         ]
-}
-
-fuchsia_unittest_package("netstack3-core-icmp-echo-test") {
-  package_name = "netstack3-core-icmp-echo-test-gn"
-  component_name = "netstack3-core-icmp-echo-test"
-  deps = [ ":netstack3-icmp-echo-instrumented_test" ]
 }

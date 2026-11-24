@@ -81,6 +81,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:static_assertions",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-device",
     srcs = _COMMON_SRCS,
@@ -117,6 +118,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-device-benchmarks",
     testonly = True,
@@ -135,6 +137,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-device-instrumented",
     srcs = _COMMON_SRCS,
@@ -152,6 +155,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-device-loom",
     testonly = True,
@@ -177,6 +181,7 @@ rustc_library(
 # Cannot attach to `:netstack3-device-instrumented` via `crate` because unit
 # tests require `netstack3-base-testutils`, `netstack3-filter-testutils`,
 # `netstack3-ip-testutils`, and `netstack3-trace-testutils`.
+# @bazel2gn:skip
 rustc_test(
     name = "netstack3-device-instrumented_test",
     srcs = _COMMON_SRCS,
@@ -199,6 +204,7 @@ wrap_host_rust_test(
     binary_name = "netstack3-device-instrumented_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "netstack3-core-device-test",
     unit_tests = [":netstack3-device-instrumented_test"],

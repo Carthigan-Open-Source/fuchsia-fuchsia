@@ -2,14 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  public_deps = [
-    ":lock-order-test-package",
-    ":lock-order_test($host_toolchain)",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -48,22 +40,4 @@ rustc_library("lock-order") {
     ":*",
     "//src/connectivity/network/netstack3/core/*",
   ]
-}
-
-rustc_test("lock-order_test") {
-  sources = [
-    "src/lib.rs",
-    "src/lock.rs",
-    "src/relation.rs",
-    "src/wrap.rs",
-  ]
-  edition = "2024"
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-  visibility = [ ":*" ]
-}
-
-fuchsia_unittest_package("lock-order-test-package") {
-  package_name = "lock-order-test-gn"
-  component_name = "lock-order-test"
-  deps = [ ":lock-order_test" ]
 }

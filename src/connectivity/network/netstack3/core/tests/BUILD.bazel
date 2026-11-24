@@ -35,7 +35,6 @@ host_rustc_test(
     ],
     # The threading tests take a long time to run, and exceed the capabilities of
     # Fuchsia's coverage builders in CI.
-    # @bazel2gn:skip
     target_compatible_with = HOST_OS_CONSTRAINTS + select({
         "//build/bazel/config/select/is_coverage:true": ["@platforms//:incompatible"],
         "//conditions:default": [],

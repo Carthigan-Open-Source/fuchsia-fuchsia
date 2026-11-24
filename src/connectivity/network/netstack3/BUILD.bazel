@@ -304,7 +304,6 @@ _COMMON_SRCS = [
     "src/main.rs",
 ]
 
-# Profile the binary build when requested.
 rustc_binary(
     name = "bin",
     srcs = _COMMON_SRCS,
@@ -326,7 +325,6 @@ rustc_binary(
 
 # Cannot attach to `:bin` via `crate` because unit tests require
 # `:netstack3-core-testutils` instead of `:netstack3-core`.
-# @bazel2gn:raw_attribute:if (netstack3_profile_rustc) { configs += [ ":compiler_profile" ] }
 rustc_test(
     name = "bin_test",
     srcs = _COMMON_SRCS,

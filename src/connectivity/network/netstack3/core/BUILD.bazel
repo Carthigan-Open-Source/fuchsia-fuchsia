@@ -26,7 +26,6 @@ test_suite(
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
 )
 
-# LINT.IfChange(loom)
 # The loom crate documentation recommends compiling with optimizations since
 # the number of iterations can be large enough to make tests unreasonably slow
 # otherwise.
@@ -37,16 +36,13 @@ build_flags(
     subflags = ["//build/config:optimize_moderate"],
     visibility = ["//src/connectivity/network/netstack3/core:__subpackages__"],
 )
-# LINT.ThenChange(BUILD.gn:loom)
 
-# LINT.IfChange(benchmark)
 # @bazel2gn:skip
 build_flags(
     name = "benchmark",
     rustflags = ["--cfg=benchmark"],
     visibility = ["//src/connectivity/network/netstack3:__subpackages__"],
 )
-# LINT.ThenChange(BUILD.gn:benchmark)
 
 # LINT.IfChange(no_lock_order)
 # Disable lock ordering to speed-up compilation.
@@ -57,7 +53,6 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:no_lock_order)
 
-# LINT.IfChange(no_lock_order_except_debug_device)
 # Only re-enabled lock order checks for debug non-host configurations.
 #
 # Keeping it disabled for host builds makes it easier to spot
@@ -70,7 +65,6 @@ build_flags(
         "//conditions:default": [],
     }) if is_debug else ["--cfg=no_lock_order"],
 )
-# LINT.ThenChange(BUILD.gn:no_lock_order_except_debug_device)
 
 rustc_check_cfg_build_flags(
     name = "check_cfg_flags",
@@ -192,7 +186,7 @@ _ALL_CORE_CRATES = [
     "//src/connectivity/network/netstack3/core/udp:netstack3-udp-testutils",
 ]
 
-# @bazel2gn:transformer=deps
+# @bazel2gn:skip
 _CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/base:netstack3-base",
     "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram",
@@ -206,7 +200,7 @@ _CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/udp:netstack3-udp",
 ]
 
-# @bazel2gn:transformer=deps
+# @bazel2gn:skip
 _INSTRUMENTED_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/base:netstack3-base-instrumented",
     "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-instrumented",
@@ -234,7 +228,7 @@ _TESTUTILS_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/udp:netstack3-udp-testutils",
 ]
 
-# @bazel2gn:transformer=deps
+# @bazel2gn:skip
 _BENCHMARKS_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/base:netstack3-base-benchmarks",
     "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-benchmarks",
@@ -248,7 +242,7 @@ _BENCHMARKS_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/udp:netstack3-udp-benchmarks",
 ]
 
-# @bazel2gn:transformer=deps
+# @bazel2gn:skip
 _LOOM_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/base:netstack3-base-loom",
     "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-loom",
@@ -262,7 +256,7 @@ _LOOM_CORE_DEPS = [
     "//src/connectivity/network/netstack3/core/udp:netstack3-udp-loom",
 ]
 
-# @bazel2gn:raw_attribute:assert_no_deps = _ALL_CORE_CRATES - _CORE_DEPS
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-core",
     srcs = _COMMON_SRCS,
@@ -270,14 +264,14 @@ rustc_library(
     edition = "2024",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     # Guard against bad crate variants.
-    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _CORE_DEPS),  # @bazel2gn:skip
+    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _CORE_DEPS),
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
     deps = _COMMON_DEPS + _CORE_DEPS,
 )
 
 # A variant of the netstack3-core library that has additional
 # instrumentation that is useful for debugging and testing.
-# @bazel2gn:raw_attribute:assert_no_deps = _ALL_CORE_CRATES - _INSTRUMENTED_CORE_DEPS
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-core-instrumented",
     srcs = _COMMON_SRCS,
@@ -287,7 +281,7 @@ rustc_library(
     edition = "2024",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     # Guard against bad crate variants.
-    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _INSTRUMENTED_CORE_DEPS),  # @bazel2gn:skip
+    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _INSTRUMENTED_CORE_DEPS),
     visibility = ["//src/connectivity/network/netstack3:__pkg__"],
     deps = _COMMON_DEPS + _INSTRUMENTED_CORE_DEPS,
 )
@@ -314,7 +308,7 @@ rustc_library(
 
 # A variant of the netstack3-core library that is built for running
 # benchmarks.
-# @bazel2gn:raw_attribute:assert_no_deps = _ALL_CORE_CRATES - _BENCHMARKS_CORE_DEPS
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-core-benchmarks",
     testonly = True,
@@ -328,7 +322,7 @@ rustc_library(
     edition = "2024",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     # Guard against bad crate variants.
-    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _BENCHMARKS_CORE_DEPS),  # @bazel2gn:skip
+    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _BENCHMARKS_CORE_DEPS),
     visibility = ["//src/connectivity/network/netstack3/bench:__pkg__"],
     deps = _COMMON_DEPS + _TESTUTILS_DEPS + _BENCHMARKS_CORE_DEPS,
 )
@@ -336,7 +330,7 @@ rustc_library(
 # A variant of the netstack3-core library that is built for running loom
 # tests, by using instrumented loom-provided types for all
 # synchronization.
-# @bazel2gn:raw_attribute:assert_no_deps = _ALL_CORE_CRATES - _LOOM_CORE_DEPS
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-core-loom",
     testonly = True,
@@ -353,7 +347,7 @@ rustc_library(
     edition = "2024",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     # Guard against bad crate variants.
-    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _LOOM_CORE_DEPS),  # @bazel2gn:skip
+    tags = assert_no_deps_tags(_ALL_CORE_CRATES, _LOOM_CORE_DEPS),
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/connectivity/network/netstack3/core/tests:__pkg__"],
     deps = _COMMON_DEPS + _TESTUTILS_DEPS + _LOOM_CORE_DEPS,
@@ -361,6 +355,7 @@ rustc_library(
 
 # Cannot attach to `:netstack3-core-instrumented` via `crate` because unit tests
 # require `-testutils` variants of core subcrates.
+# @bazel2gn:skip
 rustc_test(
     name = "netstack3-core-instrumented_test",
     srcs = _COMMON_SRCS,
@@ -376,6 +371,7 @@ wrap_host_rust_test(
     binary_name = "netstack3-core-instrumented_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "netstack3-core-test-package",
     package_name = "netstack3-core-test",

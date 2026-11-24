@@ -95,6 +95,7 @@ _TESTUTILS_DEPS = [
     "//third_party/rust_crates/vendor:either",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-tcp",
     srcs = _COMMON_SRCS,
@@ -131,6 +132,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-tcp-benchmarks",
     testonly = True,
@@ -149,6 +151,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-tcp-instrumented",
     srcs = _COMMON_SRCS,
@@ -166,6 +169,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-tcp-loom",
     testonly = True,
@@ -191,6 +195,7 @@ rustc_library(
 # Cannot attach to `:netstack3-tcp-instrumented` via `crate` because unit tests
 # require `netstack3-base-testutils`, `netstack3-filter-testutils`,
 # `netstack3-ip-testutils`, and `netstack3-trace-testutils`.
+# @bazel2gn:skip
 rustc_test(
     name = "netstack3-tcp-instrumented_test",
     srcs = _COMMON_SRCS,
@@ -225,6 +230,7 @@ wrap_host_rust_test(
     binary_name = "netstack3-tcp-instrumented_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "netstack3-core-tcp-test",
     unit_tests = [":netstack3-tcp-instrumented_test"],

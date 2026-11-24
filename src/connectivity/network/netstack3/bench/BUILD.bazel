@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -50,4 +60,33 @@ rustc_test(
 fx_unittest_package(
     name = "netstack3-benchmarks-test",
     unit_tests = [":netstack3-benchmarks_test"],
+)
+
+fx_packaged_binary(
+    name = "netstack3_benchmarks_packaged_bin",
+    testonly = True,
+    binary = ":netstack3-benchmarks",
+    binary_name = "netstack3_benchmarks",
+)
+
+fx_component_manifest(
+    name = "netstack3_benchmarks_manifest",
+    testonly = True,
+    component_name = "netstack3_benchmarks",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/netstack3-benchmarks.cml",
+)
+
+fx_test_component(
+    name = "netstack3_benchmarks_component",
+    compiled_manifest = ":netstack3_benchmarks_manifest",
+    deps = [":netstack3_benchmarks_packaged_bin"],
+)
+
+fx_package(
+    name = "netstack3_benchmarks",
+    test_components = [":netstack3_benchmarks_component"],
 )

@@ -64,6 +64,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:thiserror",
 ]
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-datagram",
     srcs = _COMMON_SRCS,
@@ -98,6 +99,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-datagram-benchmarks",
     testonly = True,
@@ -115,6 +117,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-datagram-instrumented",
     srcs = _COMMON_SRCS,
@@ -131,6 +134,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-datagram-loom",
     testonly = True,
@@ -155,6 +159,7 @@ rustc_library(
 # Cannot attach to `:netstack3-datagram-instrumented` via `crate` because unit
 # tests require `netstack3-base-testutils`, `netstack3-filter-testutils`, and
 # `netstack3-ip-testutils`.
+# @bazel2gn:skip
 rustc_test(
     name = "netstack3-datagram-instrumented_test",
     srcs = _COMMON_SRCS,
@@ -178,6 +183,7 @@ wrap_host_rust_test(
     binary_name = "netstack3-datagram-instrumented_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "netstack3-core-datagram-test",
     unit_tests = [":netstack3-datagram-instrumented_test"],

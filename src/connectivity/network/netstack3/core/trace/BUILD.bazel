@@ -23,6 +23,7 @@ _COMMON_DEPS = select({
     "//conditions:default": [],
 })
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-trace",
     srcs = _COMMON_SRCS,
@@ -34,6 +35,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-trace-instrumented",
     srcs = _COMMON_SRCS,
@@ -59,6 +61,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_library(
     name = "netstack3-trace-loom",
     testonly = True,

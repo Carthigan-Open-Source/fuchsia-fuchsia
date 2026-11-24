@@ -145,19 +145,6 @@ _TESTUTILS_DEPS = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_TESTUTILS_DEPS" ])
 
-rustc_library("netstack3-base") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS +
-         [ "//src/connectivity/network/netstack3/core/sync:netstack3-sync" ]
-}
-
 rustc_library("netstack3-base-testutils") {
   testonly = true
   sources = _COMMON_SRCS
@@ -174,56 +161,4 @@ rustc_library("netstack3-base-testutils") {
     "//src/connectivity/network/netstack3/core/*",
   ]
   deps = _COMMON_DEPS + _TESTUTILS_DEPS + [ "//src/connectivity/network/netstack3/core/sync:netstack3-sync-testutils" ]
-}
-
-rustc_library("netstack3-base-benchmarks") {
-  testonly = true
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS +
-             [ "//src/connectivity/network/netstack3/core:benchmark" ]
-  features = [ "testutils" ]
-  crate_name = "netstack3_base"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/*",
-  ]
-  deps = _COMMON_DEPS + _TESTUTILS_DEPS + [ "//src/connectivity/network/netstack3/core/sync:netstack3-sync-testutils" ]
-}
-
-rustc_library("netstack3-base-instrumented") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS
-  features = [ "instrumented" ]
-  crate_name = "netstack3_base"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/core/*",
-  ]
-  deps = _COMMON_DEPS + [ "//src/connectivity/network/netstack3/core/sync:netstack3-sync-instrumented" ]
-}
-if (is_host) {
-  rustc_library("netstack3-base-loom") {
-    testonly = true
-    sources = _COMMON_SRCS
-    configs += _COMMON_BUILD_FLAGS +
-               [ "//src/connectivity/network/netstack3/core:loom" ]
-    features = [
-      "testutils",
-      "instrumented",
-    ]
-    crate_name = "netstack3_base"
-    edition = "2024"
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-    visibility = [
-      ":*",
-      "//src/connectivity/network/netstack3/core/*",
-    ]
-    deps =
-        _COMMON_DEPS + _TESTUTILS_DEPS +
-        [ "//src/connectivity/network/netstack3/core/sync:netstack3-sync-loom" ]
-  }
 }

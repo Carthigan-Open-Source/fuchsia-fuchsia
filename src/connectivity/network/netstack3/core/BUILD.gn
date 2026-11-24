@@ -5,25 +5,6 @@
 import("//build/fuzz.gni")
 import("//build/rust/rustc_fuzzer.gni")
 
-# LINT.IfChange(loom)
-config("loom") {
-  rustflags = [ "--cfg=loom" ]
-
-  # The loom crate documentation recommends compiling with optimizations since
-  # the number of iterations can be large enough to make tests unreasonably slow
-  # otherwise.
-  configs = [ "//build/config:optimize_moderate" ]
-}
-
-# LINT.ThenChange(BUILD.bazel:loom)
-
-# LINT.IfChange(benchmark)
-config("benchmark") {
-  rustflags = [ "--cfg=benchmark" ]
-}
-
-# LINT.ThenChange(BUILD.bazel:benchmark)
-
 # LINT.IfChange(no_lock_order)
 # Disable lock ordering to speed-up compilation.
 config("no_lock_order") {
@@ -32,20 +13,6 @@ config("no_lock_order") {
 }
 
 # LINT.ThenChange(BUILD.bazel:no_lock_order)
-
-# LINT.IfChange(no_lock_order_except_debug_device)
-# Only re-enabled lock order checks for debug non-host configurations.
-#
-# Keeping it disabled for host builds makes it easier to spot
-# conditional compilation problems when building a debug image.
-config("no_lock_order_except_debug_device") {
-  if (!is_debug || is_host) {
-    configs = [ ":no_lock_order" ]
-  }
-  visibility = [ ":*" ]
-}
-
-# LINT.ThenChange(BUILD.bazel:no_lock_order_except_debug_device)
 
 rustc_fuzzer("fuzz-single-device") {
   edition = "2024"
@@ -96,21 +63,7 @@ if (is_fuchsia) {
 
 group("tests") {
   testonly = true
-  public_deps = [
-    ":netstack3-core-fuzzers",
-    ":netstack3-core-instrumented_test($host_toolchain)",
-    ":netstack3-core-test-package",
-    "datagram:tests",
-    "device:tests",
-    "filter:tests",
-    "icmp_echo:tests",
-    "ip:tests",
-    "lock-order:tests",
-    "sync:tests",
-    "tcp:tests",
-    "tests($host_toolchain)",
-    "udp:tests",
-  ]
+  public_deps = [ ":netstack3-core-fuzzers" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -271,40 +224,6 @@ _ALL_CORE_CRATES = [
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_ALL_CORE_CRATES" ])
 
-_CORE_DEPS = [
-  "//src/connectivity/network/netstack3/core/base:netstack3-base",
-  "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram",
-  "//src/connectivity/network/netstack3/core/device:netstack3-device",
-  "//src/connectivity/network/netstack3/core/filter:netstack3-filter",
-  "//src/connectivity/network/netstack3/core/icmp_echo:netstack3-icmp-echo",
-  "//src/connectivity/network/netstack3/core/ip:netstack3-ip",
-  "//src/connectivity/network/netstack3/core/sync:netstack3-sync",
-  "//src/connectivity/network/netstack3/core/tcp:netstack3-tcp",
-  "//src/connectivity/network/netstack3/core/trace:netstack3-trace",
-  "//src/connectivity/network/netstack3/core/udp:netstack3-udp",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_CORE_DEPS" ])
-
-_INSTRUMENTED_CORE_DEPS = [
-  "//src/connectivity/network/netstack3/core/base:netstack3-base-instrumented",
-  "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-instrumented",
-  "//src/connectivity/network/netstack3/core/device:netstack3-device-instrumented",
-  "//src/connectivity/network/netstack3/core/filter:netstack3-filter-instrumented",
-  "//src/connectivity/network/netstack3/core/icmp_echo:netstack3-icmp-echo-instrumented",
-  "//src/connectivity/network/netstack3/core/ip:netstack3-ip-instrumented",
-  "//src/connectivity/network/netstack3/core/sync:netstack3-sync-instrumented",
-  "//src/connectivity/network/netstack3/core/tcp:netstack3-tcp-instrumented",
-  "//src/connectivity/network/netstack3/core/trace:netstack3-trace-instrumented",
-  "//src/connectivity/network/netstack3/core/udp:netstack3-udp-instrumented",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_INSTRUMENTED_CORE_DEPS" ])
-
 _TESTUTILS_CORE_DEPS = [
   "//src/connectivity/network/netstack3/core/base:netstack3-base-testutils",
   "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-testutils",
@@ -321,68 +240,6 @@ _TESTUTILS_CORE_DEPS = [
 # To avoid "Assignment had no effect" from GN.
 # It's possible this variable is only used in if conditions (e.g. is_host).
 not_needed([ "_TESTUTILS_CORE_DEPS" ])
-
-_BENCHMARKS_CORE_DEPS = [
-  "//src/connectivity/network/netstack3/core/base:netstack3-base-benchmarks",
-  "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-benchmarks",
-  "//src/connectivity/network/netstack3/core/device:netstack3-device-benchmarks",
-  "//src/connectivity/network/netstack3/core/filter:netstack3-filter-benchmarks",
-  "//src/connectivity/network/netstack3/core/icmp_echo:netstack3-icmp-echo-benchmarks",
-  "//src/connectivity/network/netstack3/core/ip:netstack3-ip-benchmarks",
-  "//src/connectivity/network/netstack3/core/sync:netstack3-sync-testutils",
-  "//src/connectivity/network/netstack3/core/tcp:netstack3-tcp-benchmarks",
-  "//src/connectivity/network/netstack3/core/trace:netstack3-trace-testutils",
-  "//src/connectivity/network/netstack3/core/udp:netstack3-udp-benchmarks",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_BENCHMARKS_CORE_DEPS" ])
-
-_LOOM_CORE_DEPS = [
-  "//src/connectivity/network/netstack3/core/base:netstack3-base-loom",
-  "//src/connectivity/network/netstack3/core/datagram:netstack3-datagram-loom",
-  "//src/connectivity/network/netstack3/core/device:netstack3-device-loom",
-  "//src/connectivity/network/netstack3/core/filter:netstack3-filter-loom",
-  "//src/connectivity/network/netstack3/core/icmp_echo:netstack3-icmp-echo-loom",
-  "//src/connectivity/network/netstack3/core/ip:netstack3-ip-loom",
-  "//src/connectivity/network/netstack3/core/sync:netstack3-sync-loom",
-  "//src/connectivity/network/netstack3/core/tcp:netstack3-tcp-loom",
-  "//src/connectivity/network/netstack3/core/trace:netstack3-trace-loom",
-  "//src/connectivity/network/netstack3/core/udp:netstack3-udp-loom",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_LOOM_CORE_DEPS" ])
-
-rustc_library("netstack3-core") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS + [ ":no_lock_order" ]
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3:*",
-  ]
-  deps = _COMMON_DEPS + _CORE_DEPS
-  assert_no_deps = _ALL_CORE_CRATES - _CORE_DEPS
-}
-
-rustc_library("netstack3-core-instrumented") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS + [ ":no_lock_order_except_debug_device" ]
-  features = [ "instrumented" ]
-  crate_name = "netstack3_core"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3:*",
-  ]
-  deps = _COMMON_DEPS + _INSTRUMENTED_CORE_DEPS
-  assert_no_deps = _ALL_CORE_CRATES - _INSTRUMENTED_CORE_DEPS
-}
 
 rustc_library("netstack3-core-testutils") {
   testonly = true
@@ -401,61 +258,4 @@ rustc_library("netstack3-core-testutils") {
   ]
   deps = _COMMON_DEPS + _TESTUTILS_DEPS + _TESTUTILS_CORE_DEPS
   assert_no_deps = _ALL_CORE_CRATES - _TESTUTILS_CORE_DEPS
-}
-
-rustc_library("netstack3-core-benchmarks") {
-  testonly = true
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS + [
-               ":benchmark",
-               ":no_lock_order",
-             ]
-  features = [ "testutils" ]
-  crate_name = "netstack3_core"
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  visibility = [
-    ":*",
-    "//src/connectivity/network/netstack3/bench:*",
-  ]
-  deps = _COMMON_DEPS + _TESTUTILS_DEPS + _BENCHMARKS_CORE_DEPS
-  assert_no_deps = _ALL_CORE_CRATES - _BENCHMARKS_CORE_DEPS
-}
-if (is_host) {
-  rustc_library("netstack3-core-loom") {
-    testonly = true
-    sources = _COMMON_SRCS
-    configs += _COMMON_BUILD_FLAGS + [
-                 ":loom",
-                 ":no_lock_order",
-               ]
-    features = [
-      "instrumented",
-      "testutils",
-    ]
-    crate_name = "netstack3_core"
-    edition = "2024"
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-    visibility = [
-      ":*",
-      "//src/connectivity/network/netstack3/core/tests:*",
-    ]
-    deps = _COMMON_DEPS + _TESTUTILS_DEPS + _LOOM_CORE_DEPS
-    assert_no_deps = _ALL_CORE_CRATES - _LOOM_CORE_DEPS
-  }
-}
-
-rustc_test("netstack3-core-instrumented_test") {
-  sources = _COMMON_SRCS
-  configs += _COMMON_BUILD_FLAGS + [ ":no_lock_order_except_debug_device" ]
-  features = [ "instrumented" ]
-  edition = "2024"
-  proc_macro_deps = _COMMON_PROC_MACRO_DEPS
-  deps = _COMMON_DEPS + _TESTUTILS_DEPS + _TESTUTILS_CORE_DEPS
-}
-
-fuchsia_unittest_package("netstack3-core-test-package") {
-  package_name = "netstack3-core-test-gn"
-  component_name = "netstack3-core-test"
-  deps = [ ":netstack3-core-instrumented_test" ]
 }
