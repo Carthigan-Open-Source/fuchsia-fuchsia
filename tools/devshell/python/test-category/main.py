@@ -144,7 +144,10 @@ def load_metadata_from_path(path: str) -> dict[str, typing.Any]:
         print(f"Error: Metadata file not found at {path}")
         sys.exit(1)
     with open(path, "r") as f:
-        return json.load(f)
+        data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        raise TypeError("Expected dict from JSON")
 
 
 def show_details(

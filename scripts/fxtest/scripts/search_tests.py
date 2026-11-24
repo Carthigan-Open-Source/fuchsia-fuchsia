@@ -190,8 +190,7 @@ def color_output(styles: str | list[str], content: str, enabled: bool) -> str:
     for style in styles:
         output += style
     output += content
-    output += colorama.Style.RESET_ALL
-    return output
+    return f"{output}{colorama.Style.RESET_ALL}"
 
 
 class TimingTracker:

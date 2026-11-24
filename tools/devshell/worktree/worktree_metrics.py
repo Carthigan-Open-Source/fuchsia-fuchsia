@@ -47,7 +47,8 @@ class WorktreeMetricsTracker:
             try:
                 content = json.loads(self.metrics_file.read_text())
                 if (
-                    "period_start_ts" in content
+                    isinstance(content, dict)
+                    and "period_start_ts" in content
                     and "last_change_ts" in content
                     and "accumulated_total_seconds" in content
                     and "accumulated_leased_seconds" in content

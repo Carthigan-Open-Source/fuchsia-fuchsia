@@ -168,7 +168,7 @@ def dataparse(cls: T) -> T:
                     Tuple of (base type, optional argument type).
                 """
 
-                def load_union_type() -> typing.Any:
+                def load_union_type() -> tuple[typing.Any, typing.Any]:
                     # Load the union type from incoming_type.
                     # Only support Optional unions.
                     args = typing.get_args(incoming_type)

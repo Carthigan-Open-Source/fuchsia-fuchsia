@@ -2824,7 +2824,7 @@ class AsyncMain:
                     for addr in t.get("addresses", []):
                         ip = addr.get("ip")
                         port = addr.get("ssh_port")
-                        if not ip or port is None:
+                        if not isinstance(ip, str) or not ip or port is None:
                             recorder.emit_warning_message(
                                 f"Invalid address for {nodename}: {addr}"
                             )

@@ -326,7 +326,10 @@ def _wrap(style_list: list[typing.Any], string: str, style: bool = True) -> str:
     b'Hello'
     """
     if style:
-        return "".join(style_list + [string]) + colorama.Style.RESET_ALL
+        return (
+            f"{''.join(str(s) for s in style_list)}"
+            f"{string}{colorama.Style.RESET_ALL}"
+        )
     else:
         return string
 
