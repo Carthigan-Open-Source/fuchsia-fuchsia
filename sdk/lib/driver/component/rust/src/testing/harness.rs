@@ -583,9 +583,12 @@ mod tests {
 
         let start_result = harness.start_driver().await;
         let started_driver = start_result.expect("success");
-        let driver = started_driver.get_driver().expect("failed to get driver");
-        driver.set_tmp("my_temp_var").await;
-        assert_eq!("my_temp_var", driver.get_tmp().await);
+        started_driver
+            .run_on_driver(async |driver| {
+                driver.set_tmp("my_temp_var").await;
+                assert_eq!("my_temp_var", driver.get_tmp().await);
+            })
+            .await;
 
         let service_proxy: ServiceInstance<fexample::EchoService> =
             started_driver.driver_outgoing().service().connect_next().unwrap();
@@ -612,9 +615,12 @@ mod tests {
         for i in 1..=3 {
             let start_result = harness.start_driver().await;
             let started_driver = start_result.expect("success");
-            let driver = started_driver.get_driver().expect("failed to get driver");
-            driver.set_tmp(format!("my_temp_var_{}", i).as_str()).await;
-            assert_eq!(format!("my_temp_var_{}", i), driver.get_tmp().await);
+            started_driver
+                .run_on_driver(async move |driver| {
+                    driver.set_tmp(format!("my_temp_var_{}", i).as_str()).await;
+                    assert_eq!(format!("my_temp_var_{}", i), driver.get_tmp().await);
+                })
+                .await;
 
             let service_proxy: ServiceInstance<fexample::EchoService> =
                 started_driver.driver_outgoing().service().connect_next().unwrap();
@@ -717,35 +723,123 @@ mod tests {
             );
 
         let started_driver = harness.start_driver().await.expect("driver starts");
-        let driver = started_driver.get_driver().expect("driver");
+        let node_token_koid = koid(&node_token);
+        let power_token_koid = koid(&power_token);
+        started_driver
+            .run_on_driver(async move |driver| {
+                assert_eq!(driver.node_name.as_deref(), Some("my-node"));
+                assert_eq!(driver.node_token_ref_koid, Some(node_token_koid));
+                assert_eq!(driver.node_token.as_ref().map(koid), Some(node_token_koid));
+                assert!(driver.has_power_element_args);
+                assert_eq!(driver.power_element_token_ref_koid, Some(power_token_koid));
+                assert_eq!(driver.power_element_token.as_ref().map(koid), Some(power_token_koid));
+                assert_eq!(
+                    driver.power_element_runner.as_ref().map(|s| koid(s.as_ref().into_untyped())),
+                    Some(runner_koid)
+                );
 
-        assert_eq!(driver.node_name.as_deref(), Some("my-node"));
-        assert_eq!(driver.node_token_ref_koid, Some(koid(&node_token)));
-        assert_eq!(driver.node_token.as_ref().map(koid), Some(koid(&node_token)));
-        assert!(driver.has_power_element_args);
-        assert_eq!(driver.power_element_token_ref_koid, Some(koid(&power_token)));
-        assert_eq!(driver.power_element_token.as_ref().map(koid), Some(koid(&power_token)));
-        assert_eq!(
-            driver.power_element_runner.as_ref().map(|s| koid(s.as_ref().into_untyped())),
-            Some(runner_koid)
-        );
+                let as_strs: Vec<(&str, &str)> =
+                    driver.properties.iter().map(|(p, k, _)| (p.as_str(), k.as_str())).collect();
+                assert_eq!(
+                    as_strs,
+                    [
+                        ("default", "fuchsia.BIND_PROTOCOL"),
+                        ("default", "name"),
+                        ("other-parent", "enabled"),
+                        ("other-parent", "kind"),
+                    ]
+                );
+                assert_eq!(driver.properties[0].2.as_int(), Some(7));
+                assert_eq!(driver.properties[0].2.as_str(), None);
+                assert_eq!(driver.properties[1].2.as_str(), Some("value"));
+                assert_eq!(driver.properties[2].2.as_bool(), Some(true));
+                assert_eq!(driver.properties[3].2.as_enum(), Some("Kind.A"));
+            })
+            .await;
+        started_driver.stop_driver().await;
+    }
 
-        let as_strs: Vec<(&str, &str)> =
-            driver.properties.iter().map(|(p, k, _)| (p.as_str(), k.as_str())).collect();
-        assert_eq!(
-            as_strs,
-            [
-                ("default", "fuchsia.BIND_PROTOCOL"),
-                ("default", "name"),
-                ("other-parent", "enabled"),
-                ("other-parent", "kind"),
-            ]
-        );
-        assert_eq!(driver.properties[0].2.as_int(), Some(7));
-        assert_eq!(driver.properties[0].2.as_str(), None);
-        assert_eq!(driver.properties[1].2.as_str(), Some("value"));
-        assert_eq!(driver.properties[2].2.as_bool(), Some(true));
-        assert_eq!(driver.properties[3].2.as_enum(), Some("Kind.A"));
+    /// Keeps state that is neither `Send` nor `Sync`.
+    struct LocalStateDriver {
+        count: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Driver for LocalStateDriver {
+        const NAME: &str = "local_state_driver";
+
+        async fn start(_context: crate::DriverContext) -> Result<Self, DriverError> {
+            Ok(Self { count: Default::default() })
+        }
+
+        async fn stop(self) {}
+    }
+
+    #[fuchsia::test]
+    async fn test_run_on_driver_without_send_or_sync() {
+        let mut harness = TestHarness::<LocalStateDriver>::new();
+        let started_driver = harness.start_driver().await.expect("driver starts");
+
+        started_driver.run_on_driver(async |driver| driver.count.set(driver.count.get() + 1)).await;
+        let count = started_driver
+            .run_on_driver(async |driver| {
+                // The task may await while holding the driver.
+                fasync::Timer::new(fasync::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+                driver.count.get()
+            })
+            .await;
+        assert_eq!(count, 1);
+
+        started_driver.stop_driver().await;
+    }
+
+    /// Records the lifecycle hooks it receives.
+    #[derive(Default)]
+    struct PowerDriver {
+        events: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl Driver for PowerDriver {
+        const NAME: &str = "power_driver";
+
+        async fn start(_context: crate::DriverContext) -> Result<Self, DriverError> {
+            Ok(Self::default())
+        }
+
+        async fn stop(self) {}
+
+        async fn system_suspend(&self) -> Result<(), DriverError> {
+            self.events.borrow_mut().push("suspend");
+            Ok(())
+        }
+
+        async fn system_resume(&self, lease: Option<zx::EventPair>) -> Result<(), DriverError> {
+            self.events.borrow_mut().push(if lease.is_some() {
+                "resume_with_lease"
+            } else {
+                "resume"
+            });
+            Ok(())
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_suspend_and_resume_driver() {
+        let mut harness = TestHarness::<PowerDriver>::new();
+        let started_driver = harness.start_driver().await.expect("driver starts");
+
+        started_driver.suspend_driver().await.expect("suspend");
+        started_driver.resume_driver(None).await.expect("resume");
+        let (lease, _lease_peer) = zx::EventPair::create();
+        started_driver.suspend_driver().await.expect("suspend");
+        started_driver.resume_driver(Some(lease)).await.expect("resume");
+
+        let events =
+            started_driver.run_on_driver(async |driver| driver.events.borrow().clone()).await;
+        assert_eq!(events, ["suspend", "resume", "suspend", "resume_with_lease"]);
+
         started_driver.stop_driver().await;
     }
 
@@ -753,15 +847,18 @@ mod tests {
     async fn test_start_args_accessors_absent() {
         let mut harness = TestHarness::<StartArgsDriver>::new();
         let started_driver = harness.start_driver().await.expect("driver starts");
-        let driver = started_driver.get_driver().expect("driver");
-        assert!(driver.node_name.is_none());
-        assert!(driver.node_token_ref_koid.is_none());
-        assert!(driver.node_token.is_none());
-        assert!(!driver.has_power_element_args);
-        assert!(driver.power_element_token_ref_koid.is_none());
-        assert!(driver.power_element_token.is_none());
-        assert!(driver.power_element_runner.is_none());
-        assert!(driver.properties.is_empty());
+        started_driver
+            .run_on_driver(async |driver| {
+                assert!(driver.node_name.is_none());
+                assert!(driver.node_token_ref_koid.is_none());
+                assert!(driver.node_token.is_none());
+                assert!(!driver.has_power_element_args);
+                assert!(driver.power_element_token_ref_koid.is_none());
+                assert!(driver.power_element_token.is_none());
+                assert!(driver.power_element_runner.is_none());
+                assert!(driver.properties.is_empty());
+            })
+            .await;
         started_driver.stop_driver().await;
     }
 
@@ -776,10 +873,14 @@ mod tests {
             },
         );
         let started_driver = harness.start_driver().await.expect("driver starts");
-        let driver = started_driver.get_driver().expect("driver");
-        assert!(driver.has_power_element_args);
-        assert_eq!(driver.power_element_token_ref_koid, Some(koid(&power_token)));
-        assert_eq!(driver.power_element_token.as_ref().map(koid), Some(koid(&power_token)));
+        let power_token_koid = koid(&power_token);
+        started_driver
+            .run_on_driver(async move |driver| {
+                assert!(driver.has_power_element_args);
+                assert_eq!(driver.power_element_token_ref_koid, Some(power_token_koid));
+                assert_eq!(driver.power_element_token.as_ref().map(koid), Some(power_token_koid));
+            })
+            .await;
         started_driver.stop_driver().await;
     }
 
@@ -855,8 +956,8 @@ mod tests {
         assert_eq!(fast_res, Ok(expected));
 
         // The result was recorded into the inspector the driver owns.
-        let driver = started_driver.get_driver().expect("failed to get driver");
-        assert_data_tree!(driver.inspector, root: {
+        let inspector = started_driver.run_on_driver(async |driver| driver.inspector.clone()).await;
+        assert_data_tree!(inspector, root: {
             driver_health_check: {
                 level: "FAST",
                 status: "OK",
@@ -867,7 +968,7 @@ mod tests {
         // A NOT_SUPPORTED error on DEEP does not overwrite the informative FAST record.
         let deep_res = started_driver.health_check(HealthCheckRequest::Deep).await;
         assert_eq!(deep_res, Err(HealthCheckError::NotSupported));
-        assert_data_tree!(driver.inspector, root: {
+        assert_data_tree!(inspector, root: {
             driver_health_check: {
                 level: "FAST",
                 status: "OK",
@@ -912,10 +1013,13 @@ mod tests {
         };
         assert_eq!(details.conditions.unwrap()[0].reason_code.as_deref(), Some("IN_START"));
 
-        let driver = started_driver.get_driver().expect("failed to get driver");
-        driver
-            .reporter
-            .report_health_alert(HealthAlert::DownstreamNeighborFault(alert_with_reason("LATER")));
+        started_driver
+            .run_on_driver(async |driver| {
+                driver.reporter.report_health_alert(HealthAlert::DownstreamNeighborFault(
+                    alert_with_reason("LATER"),
+                ))
+            })
+            .await;
         let Some(HealthAlert::DownstreamNeighborFault(details)) =
             started_driver.next_health_alert().await
         else {

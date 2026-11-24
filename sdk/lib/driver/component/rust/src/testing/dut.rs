@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::macros::{DriverRegistration, make_driver_registration};
+use crate::server::{DriverServer, TestTask};
 use crate::testing::get_driver_from_token;
 use crate::testing::harness::TestHarness;
 use crate::testing::node::NodeHandle;
@@ -28,6 +29,8 @@ pub struct DriverUnderTest<'a, D> {
     dispatcher: AsyncDispatcher,
     registration: DriverRegistration,
     token: usize,
+    /// Sends [`TestTask`]s to the driver's lifecycle server, see [`Self::run_on_driver`].
+    test_tasks_tx: futures::channel::mpsc::UnboundedSender<TestTask<D>>,
     client: NextClient<NextDriver, DriverChannel>,
     alert_rx: futures::channel::mpsc::Receiver<HealthAlert>,
     client_exit_rx: Option<mpsc::Receiver<()>>,
@@ -114,13 +117,16 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
         let (client_exit_tx, client_exit_rx) = mpsc::channel();
         let (alert_tx, alert_rx) = futures::channel::mpsc::channel(64);
         let (token_tx, token_rx) = oneshot::channel();
-        let initialize_fn = registration.v1.initialize.unwrap();
+        let (test_tasks_tx, test_tasks_rx) = futures::channel::mpsc::unbounded();
         dispatcher
             .post_task_sync(move |status| {
                 assert_eq!(status, Ok(()));
                 // SAFETY: We know it's safe to call initialize from the initial dispatcher and we
                 // know channel_handle is non-zero.
-                token_tx.send(unsafe { initialize_fn(channel_handle) }.addr()).unwrap();
+                let token = unsafe {
+                    DriverServer::<D>::initialize_for_testing(channel_handle, test_tasks_rx)
+                };
+                token_tx.send(token.addr()).unwrap();
             })
             .unwrap();
         let token = token_rx.await.unwrap();
@@ -143,6 +149,7 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
             dispatcher,
             registration,
             token,
+            test_tasks_tx,
             client,
             alert_rx,
             client_exit_rx: Some(client_exit_rx),
@@ -167,7 +174,8 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
 
     /// Returns a reference to the driver instance.
     ///
-    /// The driver runs on its own thread, so this requires `D: Sync`.
+    /// The driver runs on its own thread, so this requires `D: Sync`. Prefer
+    /// [`Self::run_on_driver`], which does not.
     pub fn get_driver(&self) -> Option<&'_ D>
     where
         D: Sync,
@@ -176,6 +184,46 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
             // SAFETY: We know that the driver_token is valid and that the driver is of type T.
             get_driver_from_token(self.token)
         }
+    }
+
+    /// Runs `task` against the driver on the driver's own thread and returns its result.
+    ///
+    /// The driver lives on a single-threaded executor of its own, so tests cannot reach into it
+    /// directly. Instead, `task` is sent to that executor and called with a reference to the
+    /// driver, and its output is sent back. Neither the driver nor the future returned by `task`
+    /// need to be `Send` or `Sync`; only `task` itself and its output cross threads.
+    ///
+    /// `task` runs as its own task on the driver's executor, interleaved with the driver's other
+    /// tasks: it does not get exclusive access to the driver while it awaits. Like health checks,
+    /// it is cancelled before [`Driver::stop`] is called, so it never runs concurrently with or
+    /// after `stop`.
+    ///
+    /// To inspect driver state from the test, either make assertions inside `task` or return
+    /// `Send` values from it, such as plain data, `Arc` clones, or an `Inspector` clone.
+    ///
+    /// To exercise the driver's lifecycle hooks, prefer [`Self::suspend_driver`],
+    /// [`Self::resume_driver`] and [`Self::health_check`], which go through the driver framework
+    /// protocol the way the driver host does, over calling the [`Driver`] methods directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the driver has not been started, or if it is stopped before `task` completes.
+    /// A panic inside `task` happens on the driver's thread.
+    pub async fn run_on_driver<R, F>(&self, task: F) -> R
+    where
+        F: AsyncFnOnce(&D) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let (result_tx, result_rx) = oneshot::channel();
+        let task: TestTask<D> = Box::new(move |driver| {
+            Box::pin(async move {
+                let _ = result_tx.send(task(&driver).await);
+            })
+        });
+        assert!(self.started, "run_on_driver called before the driver was started");
+        // If the driver's message loop has exited, the task is dropped and `result_rx` fails.
+        let _ = self.test_tasks_tx.unbounded_send(task);
+        result_rx.await.expect("the driver stopped before the task completed")
     }
 
     /// Gets the driver's initial dispatcher.
@@ -191,6 +239,24 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
     /// Get a reference to the harness that started the driver.
     pub fn harness(&self) -> &'_ TestHarness<D> {
         self.harness
+    }
+
+    /// Sends a `Suspend` request over the driver channel to the driver under test, as the driver
+    /// host would, and returns the driver's reply.
+    ///
+    /// This calls [`Driver::system_suspend`] through the lifecycle server. Unlike the driver host,
+    /// it does not suspend the driver's dispatchers.
+    pub async fn suspend_driver(&self) -> Result<(), Status> {
+        self.client.suspend().await.expect("suspend FIDL call success")
+    }
+
+    /// Sends a `Resume` request over the driver channel to the driver under test, as the driver
+    /// host would, and returns the driver's reply.
+    ///
+    /// This calls [`Driver::system_resume`] through the lifecycle server with `lease` as the wake
+    /// lease.
+    pub async fn resume_driver(&self, lease: Option<zx::EventPair>) -> Result<(), Status> {
+        self.client.resume(lease).await.expect("resume FIDL call success")
     }
 
     /// Sends a `HealthCheck` request over the driver channel to the driver under test, as the

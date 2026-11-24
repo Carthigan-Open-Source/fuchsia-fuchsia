@@ -4,10 +4,15 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::cell::RefCell;
 use std::num::NonZero;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use futures::future::LocalBoxFuture;
 
 use log::{debug, error, warn};
 use zx::Status;
@@ -53,6 +58,15 @@ pub struct DriverServer<T> {
     driver_for_testing: AtomicPtr<T>,
 }
 
+/// A task sent from a test to run against the driver on the driver's fuchsia-async thread. The
+/// closure is `Send` so that it can be sent from the test's thread, but the future it returns
+/// need not be.
+pub(crate) type TestTask<T> = Box<dyn FnOnce(Rc<T>) -> LocalBoxFuture<'static, ()> + Send>;
+
+/// The running driver, shared between the [`LifecycleHandler`] and the runner of
+/// [`TestTask`]s. Both live on the fuchsia-async thread.
+type DriverSlot<T> = Rc<RefCell<Option<Rc<T>>>>;
+
 impl<T: Driver> DriverServer<T> {
     /// Called by the driver host to start the driver.
     ///
@@ -61,6 +75,31 @@ impl<T: Driver> DriverServer<T> {
     /// The caller must provide a valid non-zero driver transport channel handle for
     /// `server_handle`.
     pub unsafe extern "C" fn initialize(server_handle: fdf_handle_t) -> *mut c_void {
+        // SAFETY: The caller upholds the requirements of `initialize_inner`.
+        unsafe { Self::initialize_inner(server_handle, None) }
+    }
+
+    /// Like [`Self::initialize`], but also runs the [`TestTask`]s received on `test_tasks_rx`
+    /// against the driver once it has started. Only used by the test harness.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::initialize`].
+    pub(crate) unsafe fn initialize_for_testing(
+        server_handle: fdf_handle_t,
+        test_tasks_rx: mpsc::UnboundedReceiver<TestTask<T>>,
+    ) -> *mut c_void {
+        // SAFETY: The caller upholds the requirements of `initialize_inner`.
+        unsafe { Self::initialize_inner(server_handle, Some(test_tasks_rx)) }
+    }
+
+    /// # Safety
+    ///
+    /// The same as [`Self::initialize`].
+    unsafe fn initialize_inner(
+        server_handle: fdf_handle_t,
+        test_tasks_rx: Option<mpsc::UnboundedReceiver<TestTask<T>>>,
+    ) -> *mut c_void {
         // SAFETY: We verify that the pointer returned is non-null, ensuring that this was
         // called from within a driver context.
         let root_dispatcher = NonNull::new(unsafe { fdf_dispatcher_get_current_dispatcher() })
@@ -91,7 +130,7 @@ impl<T: Driver> DriverServer<T> {
         let server = unsafe { &mut *server_ptr };
 
         let root_dispatcher_always_on = root_dispatcher.always_on_dispatcher();
-        server.start_rust_async_dispatcher(root_dispatcher_always_on);
+        server.start_rust_async_dispatcher(root_dispatcher_always_on, test_tasks_rx);
 
         // Take the pointer of the server object to use as the identifier for the server to the
         // driver runtime. It uses this as an opaque identifier and expects no particular layout of
@@ -102,6 +141,7 @@ impl<T: Driver> DriverServer<T> {
     fn start_rust_async_dispatcher(
         &'static mut self,
         read_dispatcher: DriverDispatcherRef<'static>,
+        test_tasks_rx: Option<mpsc::UnboundedReceiver<TestTask<T>>>,
     ) {
         // Build a new dispatcher that we can have spin on a fuchsia-async executor main loop
         // to act as a reactor for non-driver events. Use the always_on_dispatcher on it because
@@ -120,7 +160,7 @@ impl<T: Driver> DriverServer<T> {
             .post_task_sync(move |status| {
                 // bail immediately if we were somehow cancelled before we started
                 if status.is_ok() {
-                    self.run_executor_loop(read_dispatcher);
+                    self.run_executor_loop(read_dispatcher, test_tasks_rx);
                 } else {
                     self.server_handle.take();
                 }
@@ -128,7 +168,11 @@ impl<T: Driver> DriverServer<T> {
             .expect("failure spawning main event loop for rust async dispatch");
     }
 
-    fn run_executor_loop(&'static mut self, read_dispatcher: DriverDispatcherRef<'static>) {
+    fn run_executor_loop(
+        &'static mut self,
+        read_dispatcher: DriverDispatcherRef<'static>,
+        test_tasks_rx: Option<mpsc::UnboundedReceiver<TestTask<T>>>,
+    ) {
         fdf_core::override_current_dispatcher(self.root_dispatcher.clone(), || {
             // create and run a fuchsia-async executor, giving it the "root" dispatcher to
             // actually execute driver tasks on, as this thread will be effectively blocked
@@ -136,7 +180,7 @@ impl<T: Driver> DriverServer<T> {
             let port = zx::Port::create_with_opts(zx::PortOptions::BIND_TO_INTERRUPT);
             let mut executor = LocalExecutorBuilder::new().port(port).build();
             executor.run_singlethreaded(async move {
-                self.message_loop(read_dispatcher).await;
+                self.message_loop(read_dispatcher, test_tasks_rx).await;
             });
         });
     }
@@ -157,19 +201,34 @@ impl<T: Driver> DriverServer<T> {
 
     /// Implements the main message loop for handling start and stop messages from rust
     /// driver host and passing them on to the implementation of [`Driver`] we contain.
-    async fn message_loop(&mut self, dispatcher: DriverDispatcherRef<'_>) {
+    ///
+    /// If `test_tasks_rx` is set, the [`TestTask`]s received on it are run against the driver.
+    async fn message_loop(
+        &mut self,
+        dispatcher: DriverDispatcherRef<'_>,
+        test_tasks_rx: Option<mpsc::UnboundedReceiver<TestTask<T>>>,
+    ) {
         let server_handle = self.server_handle.take().expect("driver server handle already taken");
         let server_end: ServerEnd<DriverProtocol, Transport> = ServerEnd::from_untyped(
             DriverChannel::new_with_dispatcher(AsyncDispatcher::new(&dispatcher), server_handle),
         );
         let server = ServerDispatcher::new(server_end);
         let fidl_server = server.server();
+        let driver: DriverSlot<T> = Default::default();
+        let driver_tasks = fuchsia_async::Scope::new_with_name("driver-tasks");
+        let _test_task_runner = test_tasks_rx.map(|test_tasks_rx| {
+            fuchsia_async::Task::local(run_test_tasks(
+                test_tasks_rx,
+                driver.clone(),
+                driver_tasks.to_handle(),
+            ))
+        });
         let handler = LifecycleHandler {
             server: Some(self),
-            driver: None,
+            driver,
             health_alert_reporter: HealthAlertReporter::new(fidl_server.clone()),
             fidl_server,
-            health_tasks: Some(fuchsia_async::Scope::new_with_name("driver-health")),
+            driver_tasks: Some(driver_tasks),
         };
         match server.run_local(handler).await {
             // The driver host closed the channel without sending `Stop`.
@@ -222,6 +281,21 @@ impl<T: Driver> DriverServer<T> {
     }
 }
 
+/// Runs [`TestTask`]s against the running driver on `driver_tasks`, which is cancelled before the
+/// driver is stopped. Tasks that arrive while no driver is running are dropped.
+async fn run_test_tasks<T>(
+    mut tasks: mpsc::UnboundedReceiver<TestTask<T>>,
+    driver: DriverSlot<T>,
+    driver_tasks: fuchsia_async::ScopeHandle,
+) {
+    while let Some(task) = tasks.next().await {
+        let driver = driver.borrow().clone();
+        if let Some(driver) = driver {
+            driver_tasks.spawn_local(task(driver));
+        }
+    }
+}
+
 /// The `fidl_next` server handler for the driver lifecycle protocol. It borrows the
 /// [`DriverServer`] for the duration of [`DriverServer::message_loop`] only.
 struct LifecycleHandler<'a, T> {
@@ -229,34 +303,39 @@ struct LifecycleHandler<'a, T> {
     /// touched: the driver host is free to destroy it as soon as the channel closes.
     server: Option<&'a mut DriverServer<T>>,
     /// The running driver. The handler only ever lives on the fuchsia-async thread (it is run
-    /// with `run_local`), so the driver is shared with health check tasks through an [`Rc`],
-    /// which requires neither `T: Send` nor `T: Sync`. The health scope is cancelled before the
-    /// driver is taken out of here to be stopped or dropped, so [`Driver::stop`] never runs
-    /// concurrently with a health check.
-    driver: Option<Rc<T>>,
+    /// with `run_local`), so the driver is shared with health check and test tasks through an
+    /// [`Rc`], which requires neither `T: Send` nor `T: Sync`. The driver task scope is
+    /// cancelled before the driver is taken out of here to be stopped or dropped, so
+    /// [`Driver::stop`] never runs concurrently with those tasks.
+    driver: DriverSlot<T>,
     fidl_server: Server<DriverProtocol, Transport>,
     /// The reporter handed to the driver through its [`DriverContext`].
     health_alert_reporter: HealthAlertReporter,
-    /// Owns the in-flight health checks. Cancelled before the driver stops, so health checks
-    /// never run concurrently with [`Driver::stop`] or outlive the driver. `None` afterwards.
-    health_tasks: Option<fuchsia_async::Scope>,
+    /// Owns the in-flight health checks and test tasks. Cancelled before the driver stops, so
+    /// they never run concurrently with [`Driver::stop`] or outlive the driver. `None`
+    /// afterwards.
+    driver_tasks: Option<fuchsia_async::Scope>,
 }
 
 impl<T: Driver> LifecycleHandler<'_, T> {
-    /// Cancels all in-flight health checks and waits for them to finish.
-    async fn cancel_health_tasks(&mut self) {
-        if let Some(health_tasks) = self.health_tasks.take() {
-            health_tasks.cancel().await;
+    /// Cancels all in-flight health checks and test tasks and waits for them to finish.
+    async fn cancel_driver_tasks(&mut self) {
+        if let Some(driver_tasks) = self.driver_tasks.take() {
+            driver_tasks.cancel().await;
         }
     }
 
-    /// Takes the running driver out of the handler, hiding it from
-    /// [`DriverServer::testing_get_driver`] first.
+    /// Takes the running driver out of the handler.
     fn take_driver(&mut self) -> Option<Rc<T>> {
         if let Some(server) = self.server.as_deref() {
             server.driver_for_testing.store(core::ptr::null_mut(), Ordering::Release);
         }
-        self.driver.take()
+        self.driver.borrow_mut().take()
+    }
+
+    /// Returns the running driver, if any.
+    fn running_driver(&self) -> Option<Rc<T>> {
+        self.driver.borrow().clone()
     }
 
     /// Tears down the driver and closes the channel. This is the last thing the handler does
@@ -264,7 +343,7 @@ impl<T: Driver> LifecycleHandler<'_, T> {
     /// is fully stopped.
     async fn finish(&mut self) {
         self.health_alert_reporter.close();
-        self.cancel_health_tasks().await;
+        self.cancel_driver_tasks().await;
         // The driver is dropped here, on the fuchsia-async thread and inside its executor,
         // so that it can release any async resources it holds.
         drop(self.take_driver());
@@ -300,7 +379,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         };
         // A second start is rejected without disturbing the running driver. It must not go
         // through `handle_start`, whose failure closes the channel below.
-        if self.driver.is_some() {
+        if self.driver.borrow().is_some() {
             error!("Driver received start message twice");
             log_reply("Start", responder.respond_err(Status::BAD_STATE).await);
             return;
@@ -311,7 +390,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             .map(|driver| {
                 let driver = Rc::new(driver);
                 server.driver_for_testing.store(Rc::as_ptr(&driver).cast_mut(), Ordering::Release);
-                self.driver = Some(driver);
+                *self.driver.borrow_mut() = Some(driver);
             });
         let reply = match res {
             Ok(()) => responder.respond(()).await,
@@ -327,16 +406,16 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
     }
 
     async fn stop(&mut self) {
-        // Stop accepting health alerts and abandon any health checks still in flight before
-        // calling `Driver::stop`.
+        // Stop accepting health alerts and abandon any health checks and test tasks still in
+        // flight before calling `Driver::stop`.
         self.health_alert_reporter.close();
-        self.cancel_health_tasks().await;
+        self.cancel_driver_tasks().await;
         if self.server.is_some() {
             log::debug!("driver stopping");
             match self.take_driver() {
                 Some(driver) => {
-                    // Health checks were cancelled above, and they hold the only other
-                    // references to the driver, so it can be handed to `stop` by value.
+                    // Health checks and test tasks were cancelled above, and they hold the only
+                    // other references to the driver, so it can be handed to `stop` by value.
                     let driver = Rc::into_inner(driver)
                         .expect("no other references to the driver remain when it is stopped");
                     driver.stop().await;
@@ -352,7 +431,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             return;
         }
         log::debug!("driver suspending");
-        let res = match &self.driver {
+        let res = match self.running_driver() {
             Some(driver) => driver.system_suspend().await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
@@ -373,7 +452,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         }
         log::debug!("driver resuming");
         let lease = request.payload().power_element_lease;
-        let res = match &self.driver {
+        let res = match self.running_driver() {
             Some(driver) => driver.system_resume(lease).await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
@@ -390,19 +469,18 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         responder: Responder<driver::HealthCheck, Transport>,
     ) {
         let request = request.payload().request;
-        let (Some(server), Some(driver), Some(health_tasks)) =
-            (self.server.as_deref(), &self.driver, &self.health_tasks)
+        let (Some(server), Some(driver), Some(driver_tasks)) =
+            (self.server.as_deref(), self.running_driver(), &self.driver_tasks)
         else {
             if let Err(e) = responder.respond_err(HealthCheckError::InvalidState).await {
                 debug!("Failed to reply to HealthCheck: {e}");
             }
             return;
         };
-        let driver = Rc::clone(driver);
         let root_dispatcher = server.root_dispatcher.clone();
         // Run the check as its own task so that it cannot hold up the requests that follow it,
         // including `Stop`. The task owns the responder and replies when the check completes.
-        health_tasks.spawn_local(async move {
+        driver_tasks.spawn_local(async move {
             let result = run_health_check(driver.as_ref(), root_dispatcher, request).await;
             // Unlike Start/Suspend/Resume, whose replies the host always waits for, a health
             // check reply can legitimately arrive after the host has given up and closed the
