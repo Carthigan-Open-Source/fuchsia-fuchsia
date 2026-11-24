@@ -285,20 +285,55 @@ https://fxbug.dev/443982549.
 ## Source path remapping (in-tree vs. OOT)
 
 In-tree Bazel builds emit `DW_AT_comp_dir = "."` and `../../<path>` for
-checked-in `@//` C, C++, and assembly sources via
-`//build/config:relative_paths` (`//build/config/BUILD.bazel`) so DWARF and
-Breakpad `.sym` paths match GN binaries under two-level `out/<name>` build
-directories without modifying `zxdb` or `ffx debug symbolize` (matching Rust
-remapping is tracked under https://fxbug.dev/582745291).
+checked-in `@//` C, C++, Assembly, and pure checked-in Rust crates via
+`//build/config:relative_paths` (`//build/config/BUILD.bazel`) so DWARF,
+Breakpad `.sym`, and `.rodata` location strings (`file!()`,
+`Location::caller()`) match GN binaries under two-level `out/<name>` build
+directories without modifying `zxdb` or `ffx debug symbolize`.
 
-- **Guarded namespaces**: Clang (`-fdebug-prefix-map` and in-tree coverage
-  `-fcoverage-prefix-map`) guards `bazel-out/`, `external/`, and
-  `fuchsia_build_generated/` (including `-iquote .` `./`-prefixed lookups)
-  against `../../` prefixing while passing only `-fmacro-prefix-map=./=`
-  (stripping `-iquote .`'s leading `./`) so both main-file and header C/C++
-  `__FILE__` expansions resolve to `<path>` (vs. GN's `../../<path>`;
-  `FX_LOGS` handles both, while migrated GN tests checking literal `"../../"` in
-  `__FILE__` should expect `<path>`).
+- **Guarded namespaces**: Both Clang (`-fdebug-prefix-map` and in-tree coverage
+  `-fcoverage-prefix-map`, including `-iquote .` `./`-prefixed lookups) and
+  `rustc` (`--remap-path-prefix`, using default `--remap-path-scope=all` so
+  serialized `.rmeta`/`.rlib` crate metadata also stays reproducible across
+  sandboxes) guard `../`, `bazel-out/`, `external/`, and
+  `fuchsia_build_generated/` against `../../` prefixing while passing only C/C++
+  `-fmacro-prefix-map=./=` (stripping `-iquote .`'s leading `./` so both
+  main-file and header `__FILE__` expansions resolve to `<path>`, vs. GN's
+  `../../<path>`; `FX_LOGS` handles both, while migrated GN tests checking
+  literal `"../../"` in `__FILE__` should expect `<path>`) and preserving Rust
+  sandbox stripping (`${output_base}=.`, `${pwd}=.`, `${exec_root}=.`,
+  `-Zremap-cwd-prefix=.`).
+- **Rust `file!()` (`exec` vs. target/host tests), `Span::local_file()`, and
+  diagnostic paths**: Unlike Clang, `rustc` applies `--remap-path-prefix` under
+  a single global scope mask and requires `diagnostics` in
+  `--remap-path-scope=all` so serialized `.rmeta`/`.rlib` metadata stay free of
+  builder sandbox and RBE `/b/f/w` paths. Consequently, non-`exec` Fuchsia and
+  host test crates emit `../../<path>` in `file!()`, `Location::caller().file()`,
+  `proc_macro::Span::file()`, and compiler or Clippy diagnostics even under
+  direct `fx bazel build` (matching `fx build`, `fx clippy`, and
+  `clippy-reporter`, while omitting cross-crate diagnostic source snippets under
+  unsandboxed local builds just as sandboxed/RBE builds already do; runtime
+  tests should resolve assets via runfiles rather than `Path::new(file!())`, and
+  proc-macros inspecting call-site files on disk must use `Span::local_file()`,
+  which retains `Some("<path>")`). Conversely, `exec`-configured Rust compiles
+  (`cargo_build_script`, `rustc_proc_macro`, and `cfg = "exec"` host build
+  tools) omit `--remap-path-prefix==../..` via
+  `rust_toolchain_with_build_flags(exclude_exec_rustc_flags = ...)` in
+  `//build/bazel/toolchains/rust/rust.BUILD.bazel`, keeping `file!()` (and
+  `cfg = "exec"` tool DWARF, matching `main`, unlike `--config=host`
+  `fx_host_tool` binaries which emit `../../<path>`) execroot-relative
+  (`<path>`).
+- **Generated `compile_data` and mixed generated `srcs` (intentional limitation
+  for future work)**: Only `.rust_compile.build_flags` response files injected
+  by `wrap_rust_macro_args_with_build_flags` are temporarily exempted in
+  `@rules_rust`'s `transform_sources()` (until https://fxrev.dev/1991901 moves
+  `build_flags` off `compile_data`). Checked-in Rust crates that attach other
+  generated `compile_data` artifacts (e.g., `//src/sys/component_manager` or
+  `//src/sys/pkg/bin/system-updater`) or mix generated `.rs` files into `srcs`
+  intentionally retain upstream `@rules_rust` `transform_sources()` symlinking
+  under `bazel-out/...` (and therefore emit `bazel-out/...` DWARF and coverage
+  paths) until Fuchsia's Bazel policy for generated `compile_data` and
+  `include_str!` is settled in future work.
 - **OOT isolation**: Standalone out-of-tree `@rules_fuchsia` workspaces keep
   `use_default_build_flags = False` and continue using `relpath_debug_info` in
   `cc_features.bzl`, omitting `../../` so `bazel run :pkg.debug_symbols`

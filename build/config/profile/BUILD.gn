@@ -156,7 +156,7 @@ group("runtime-deps") {
 variant("coverage") {
   # Note: In-tree Bazel coverage matches GN's ../../<path> contract via
   # use_default_build_flags-gated 11-entry -fcoverage-prefix-map in
-  # toolchain_utils.bzl in C/C++ compiles.
+  # toolchain_utils.bzl (C++) and //build/config:relative_paths (Rust).
   configs = [ ":variant-libprefix" ]
 
   # Only instrument C/C++ when C-family files are targeted.
@@ -273,6 +273,9 @@ variant("coverage-cts") {
 # prefix.
 # LINT.IfChange(rust_coverage)
 variant("coverage-rust") {
+  # Note: Bazel Rust coverage relies on //build/config:relative_paths for
+  # `--remap-path-prefix==../..` + namespace guards rather than
+  # template.bazelrc's old `.=../..` flag.
   configs = [ ":variant-libprefix" ]
   deps = [ ":runtime-deps" ]
 

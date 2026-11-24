@@ -86,6 +86,34 @@ _ARGS_PREFIX_CONVERSION_MAP = {
 
 _ARGS_PREFIXES_TO_CONVERT = tuple(_ARGS_PREFIX_CONVERSION_MAP.keys())
 
+_SANDBOX_REMAP_PATH_PREFIX_VALUES = frozenset(
+    (
+        "${pwd}=.",
+        "${exec_root}=.",
+        "${output_base}=.",
+        ".=.",
+    )
+)
+
+# LINT.IfChange(relative_paths)
+# Canonical Rust path-remapping values injected only on in-tree Bazel rustc
+# actions via `//build/config:relative_paths` so checked-in crates match GN's
+# build-dir-relative "../../<path>" DWARF, coverage, and panic-location
+# conventions without rewriting DW_AT_comp_dir or sandbox paths. Stripping
+# this exact canonical set under BazelPathNormalizer avoids false-positive
+# flag diffs during Bazel-vs-GN command comparison while still surfacing
+# non-canonical overrides.
+_CANONICAL_BAZEL_RUSTC_REMAP_VALUES = frozenset(
+    (
+        "=../..",
+        "../=../",
+        "bazel-out/=bazel-out/",
+        "external/=external/",
+        "fuchsia_build_generated/=fuchsia_build_generated/",
+    )
+)
+# LINT.ThenChange(//build/config/BUILD.bazel:relative_paths)
+
 
 def normalize_rustc_cmd(
     cmd: str, normalizer: path_normalizer.PathNormalizer
@@ -113,6 +141,8 @@ def normalize_rustc_cmd(
         "-C": "-C",
         "-o": "-o=",
         "--target": "--target=",
+        "--remap-path-prefix": "--remap-path-prefix=",
+        "--remap-path-scope": "--remap-path-scope=",
     }
 
     for i, token in enumerate(tokens):
@@ -179,11 +209,9 @@ def normalize_rustc_arg(
         # Bazel rules_rust sets --remap-path-prefix=${pwd}=. (and, since
         # rules_rust 0.74, ${exec_root} and ${output_base} as well) for
         # determinism, which GN omits.
-        if val in (
-            "${pwd}=.",
-            "${exec_root}=.",
-            "${output_base}=.",
-            ".=.",
+        if val in _SANDBOX_REMAP_PATH_PREFIX_VALUES or (
+            isinstance(normalizer, path_normalizer.BazelPathNormalizer)
+            and val in _CANONICAL_BAZEL_RUSTC_REMAP_VALUES
         ):
             return ""
         from_path, equal, to_path = val.partition("=")

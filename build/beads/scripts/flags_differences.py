@@ -272,6 +272,7 @@ def categorize_rust_flag(flag: str) -> str:
     # Path remapping and determinism / metadata flags
     if (
         flag.startswith("--remap-path-prefix=")
+        or flag.startswith("--remap-path-scope=")
         or flag.startswith("-Cmetadata=")
         or flag.startswith("--codegen=metadata=")
         or flag.startswith("-Cextra-filename=")

@@ -96,6 +96,7 @@ single_version_override(
 # - fail instead of warning when a C++ library is listed in Rust `deps`.
 # - fix elided_lifetimes_in_paths warnings when building process_wrapper.
 # - support default toolchain build flags and response files without breaking RBE path mapping.
+# - temporarily exempt .rust_compile.build_flags in transform_sources.
 bazel_dep(name = "rules_rust", version = "0.74.0")
 single_version_override(
     module_name = "rules_rust",
@@ -106,6 +107,7 @@ single_version_override(
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0003-rules_rust-fail-on-cc-library-in-deps.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0004-rules_rust-fix-elided-lifetimes-in-process-wrapper.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0005-rules_rust-toolchain-build-flags.patch",
+        "//build/bazel:vendor_patches/rules_rust-0.74.0/0006-rules_rust-exempt-build-flags.patch",
     ],
     version = "0.74.0",
 )

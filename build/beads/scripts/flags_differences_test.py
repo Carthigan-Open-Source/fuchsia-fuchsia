@@ -429,6 +429,10 @@ class FlagsDifferencesTest(unittest.TestCase):
             "Prefix Mappings / Determinism",
         )
         self.assertEqual(
+            categorize("--remap-path-scope=macro,debuginfo,coverage,object"),
+            "Prefix Mappings / Determinism",
+        )
+        self.assertEqual(
             categorize("-Cmetadata=12345"), "Prefix Mappings / Determinism"
         )
         self.assertEqual(

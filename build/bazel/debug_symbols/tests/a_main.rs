@@ -6,8 +6,13 @@ pub fn say_hello() -> &'static str {
     "Hello, Rust!"
 }
 
+#[track_caller]
+fn caller_file() -> &'static str {
+    std::panic::Location::caller().file()
+}
+
 fn main() {
-    println!("{}", say_hello())
+    println!("{} ({}, {})", say_hello(), file!(), caller_file());
 }
 
 #[cfg(test)]

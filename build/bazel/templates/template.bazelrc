@@ -96,12 +96,13 @@ build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 # Host and Fuchsia target Rust coverage flags based on GN's //build/config/profile:coverage-rust
 # and //build/config:optimize_coverage.
 #
-# `remap-path-prefix` is only set in Bazel. It instructs rustc to rewrite source file paths that
-# begin with . (the current working directory) so that they begin with ../.. in the coverage mapping
-# data. This changes source file paths to formats expected by downstream coverage pipeline.
+# `//build/config:relative_paths` supplies `--remap-path-prefix==../..` with
+# namespace guards (`bazel-out/`, `external/`, `fuchsia_build_generated/`,
+# `.=.`), remapping checked-in Rust coverage paths to `../../<path>` without
+# rewriting DW_AT_comp_dir to `../..`.
 # LINT.IfChange(rust_coverage)
-build:host_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Cllvm-args=-runtime-counter-relocation,--remap-path-prefix=.=../..
-build:fuchsia_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Copt-level=1,--remap-path-prefix=.=../..,-Clink-arg=-lzircon,-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld
+build:host_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Cllvm-args=-runtime-counter-relocation
+build:fuchsia_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Copt-level=1,-Clink-arg=-lzircon,-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld
 # LINT.ThenChange(
 #   //build/config/BUILD.gn:optimize_coverage,
 #   //build/config/profile/BUILD.gn:rust_coverage,

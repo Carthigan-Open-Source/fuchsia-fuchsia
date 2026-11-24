@@ -106,10 +106,43 @@ build_flags(
     # outputs for universal reproducibility while keeping the command line
     # free of absolute paths for remote caching benefit.
     # Available since: https://github.com/rust-lang/rust/pull/87320
-    rustflags = ["-Zremap-cwd-prefix=."],
+    #
+    # Note that rustc matches `--remap-path-prefix` entries in reverse order
+    # (the last matching entry wins), and uses default `--remap-path-scope=all`
+    # so serialized crate metadata (`.rmeta`/`.rlib`) stays free of sandbox
+    # execroot paths. Do NOT sort these flags alphabetically: in ASCII,
+    # `"--remap-path-prefix=.=."` (`.` = 0x2E), `"--remap-path-prefix=../=../"`
+    # (`..` sorts before `=`), and `"--remap-path-prefix=${..."` (`$` = 0x24)
+    # sort before `"--remap-path-prefix==../.."` (`=` = 0x3D), which would let
+    # `==../..` override `.=.` and rewrite `DW_AT_comp_dir` from `.` to `../..`.
+    rustflags = [
+        "-Zremap-cwd-prefix=.",
+        "--remap-path-prefix==../..",
+        "--remap-path-prefix=.=.",
+        "--remap-path-prefix=../=../",
+        "--remap-path-prefix=bazel-out/=bazel-out/",
+        "--remap-path-prefix=external/=external/",
+        "--remap-path-prefix=fuchsia_build_generated/=fuchsia_build_generated/",
+        # @rules_rust passes these three flags earlier on the command line to
+        # strip sandbox prefixes, which `==../..` above would otherwise
+        # override. Re-emitting them here restores sandbox stripping.
+        #
+        # `${output_base}`, `${pwd}`, and `${exec_root}` are placeholders
+        # expanded at execution time by @rules_rust's `process_wrapper`
+        # (`${output_base}` first so inner `${pwd}` and `${exec_root}` match
+        # before it). Keeping `${pwd}=.` explicit also avoids relying on
+        # unstable `-Zremap-cwd-prefix=.` ordering relative to `==../..`.
+        "--remap-path-prefix=${output_base}=.",
+        "--remap-path-prefix=${pwd}=.",
+        "--remap-path-prefix=${exec_root}=.",
+    ],
     visibility = ["//visibility:public"],
 )
-# LINT.ThenChange(BUILD.gn:relative_paths)
+# LINT.ThenChange(
+#   BUILD.gn:relative_paths,
+#   //build/bazel/toolchains/rust/rust.BUILD.bazel:relative_paths,
+#   //build/beads/scripts/normalize_rustc_args.py:relative_paths,
+# )
 
 # LINT.IfChange(libcxx_include)
 # This is separate from :compiler so it can be removed from configs when also

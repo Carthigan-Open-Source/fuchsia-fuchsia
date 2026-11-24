@@ -136,6 +136,17 @@ _DEFAULT_COMMON_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS + [
 _EXTRA_HOST_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS
 _EXTRA_HOST_EXEC_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS
 
+# LINT.IfChange(relative_paths)
+# Omit `--remap-path-prefix==../..` (from `//build/config:relative_paths`) in
+# `exec`-configured Rust compiles (`build.rs`, proc-macros, and `cfg = "exec"`
+# host tools) so `file!()` stays execroot-relative (`<path>`) instead of
+# resolving two directories above `execroot/_main`, while preserving
+# `-Zremap-cwd-prefix=.` and sandbox-stripping guards.
+_EXCLUDE_EXEC_RUST_FLAGS = [
+    "--remap-path-prefix==../..",
+]
+# LINT.ThenChange(//build/config/BUILD.bazel:relative_paths)
+
 _EXTRA_TARGET_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS + [
     # GN: //build/config:frame_pointers
     "-Cforce-frame-pointers",
@@ -199,6 +210,7 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_linux_x64_toolchain",
+    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_linux_x64_toolchain_base",
 )
@@ -251,6 +263,7 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_linux_arm64_toolchain",
+    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_linux_arm64_toolchain_base",
 )
@@ -301,6 +314,7 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_x64_toolchain",
+    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_x64_toolchain_base",
 )
@@ -351,6 +365,7 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_arm64_toolchain",
+    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_arm64_toolchain_base",
 )
@@ -413,6 +428,7 @@ rust_toolchain(
 
 rust_toolchain_with_build_flags(
     name = "rust_fuchsia_riscv64_toolchain",
+    exclude_exec_rustc_flags = _EXCLUDE_EXEC_RUST_FLAGS,
     extra_rustc_flags = get_rustc_api_level_flags(),
     toolchain = ":rust_fuchsia_riscv64_toolchain_base",
 )

@@ -12,6 +12,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import types
 from collections.abc import Collection, Mapping, Sequence
 
 # Allow this script to be run directly from the command-line to help debugging.
@@ -26,22 +27,39 @@ import elf
 # Workspace-relative directory of the test fixtures verified in this package.
 _TEST_PKG_PREFIX = "build/bazel/debug_symbols/tests/"
 
-# Expected in-tree "../../"-remapped test package prefix, forbidden in OOT DWARF
-# and expected in in-tree C++/assembly DWARF.
+# Expected UTF-8 bytes and compiled regex for matching _TEST_PKG_PREFIX
+# across in-tree DWARF and Rust .rodata checks.
+_TEST_PKG_PREFIX_BYTES = _TEST_PKG_PREFIX.encode("utf-8")
+_TEST_PKG_PREFIX_RE = re.compile(re.escape(_TEST_PKG_PREFIX_BYTES))
+
+# Expected in-tree "../../"-remapped test package prefix, forbidden in OOT
+# DWARF/C++ .rodata and expected in in-tree DWARF/Rust .rodata.
 _IN_TREE_TEST_PKG_PREFIX = f"../../{_TEST_PKG_PREFIX}"
 
 # Matches any path prefix ending in a directory separator immediately preceding
 # _TEST_PKG_PREFIX in raw .rodata bytes (e.g. "../../", "./", "/abs/path/", or
 # "bazel-out/.../"), without false-matching non-NUL-terminated .rodata.cst*
-# constants that end in ASCII characters (e.g. "Hello wo" before "build/...").
+# constants or adjacent Rust string slices that end in ASCII characters (e.g.
+# "Hello wo" before "build/...").
 _PREFIXED_TEST_PKG_RODATA_RE = re.compile(
-    rb"[A-Za-z0-9_./\\-]*[/\\]" + re.escape(_TEST_PKG_PREFIX.encode("utf-8"))
+    rb"[A-Za-z0-9_./\\-]*[/\\]" + re.escape(_TEST_PKG_PREFIX_BYTES)
 )
 
-# Bazel sandbox and output-base path components whose presence in DWARF or
-# .rodata indicates an unstripped local or RBE build environment path leak.
-_FORBIDDEN_SANDBOX_MARKERS = ("execroot", "output_base")
-_FORBIDDEN_SANDBOX_BYTES = (b"execroot", b"output_base")
+# Bazel sandbox and output-base path components whose presence in DWARF,
+# .rodata, or .rlib/.rmeta archives indicates an unstripped local or RBE build
+# environment path leak.
+_FORBIDDEN_SANDBOX_MARKERS = (
+    "execroot",
+    "output_base",
+    "linux-sandbox",
+    "/b/f/w",
+)
+_FORBIDDEN_SANDBOX_BYTES = (
+    b"execroot",
+    b"output_base",
+    b"linux-sandbox",
+    b"/b/f/w",
+)
 
 # Relative DWARF prefixes that indicate unguarded, double-remapped, or
 # unremapped (`-iquote .`) paths in in_tree mode.
@@ -60,10 +78,9 @@ _PREBUILT_LLVM_RUNTIME_RE = re.compile(r"^(?:\.\./)+llvm-llvm-project(?:/|$)")
 
 # LUCI builder absolute paths (/b/s/w/ir/...) pre-baked into statically linked
 # prebuilt LLVM runtime archives, sysroot headers, and Rust stdlib/third-party
-# crates (pulled in via transitive exec host tools in Fuchsia manifests). Do
-# not widen this to all of /b/s/w/ir/: Fuchsia's own LUCI CQ checkouts run
-# under /b/s/w/ir/, so a broader prefix would mask real workspace path leaks on
-# CQ. Update this allowlist if prebuilt builder layouts change.
+# crates. Do not widen this to all of /b/s/w/ir/: Fuchsia's own LUCI CQ
+# checkouts run under /b/s/w/ir/, so a broader prefix would mask real workspace
+# path leaks on CQ. Update this allowlist if prebuilt builder layouts change.
 _PREBUILT_TOOLCHAIN_ABS_RE = re.compile(
     r"^/b/s/w/ir/(?:x/w(?:$|/(?:llvm-llvm-project|llvm_build|cipd|sdk|rust-rust|fuchsia-third_party-rust)(?:/|$))|(?:x/t/\.cargo|k/rust)(?:/|$))"
 )
@@ -97,6 +114,22 @@ _CPP_MAIN_BASE_TARGETS = frozenset(
         "an_fx_cc_binary_dwarf4",
         "an_fx_cc_binary_thinlto",
     )
+)
+
+# Expected checked-in .rs filenames per test target in //build/bazel/debug_symbols/tests.
+_EXPECTED_RUST_FILES_BY_TARGET = types.MappingProxyType(
+    {
+        "a_rustc_binary_with_build_flags": ("a_rustc_main.rs", "a_library.rs"),
+        "a_rustc_binary_dwarf4": ("a_rustc_main.rs", "a_library.rs"),
+        "a_rustc_binary_thinlto": ("a_rustc_main.rs", "a_library.rs"),
+        "a_rust_dylib_library": ("a_library.rs",),
+        "a_rust_binary": ("a_main.rs",),
+        "a_rust_binary_with_dylib": ("a_main.rs",),
+        "a_rust_test": ("a_main.rs",),
+        "a_wrapped_rust_binary": ("a_main.rs",),
+        "a_wrapped_rust_binary_with_dylib": ("a_main.rs",),
+        "a_wrapped_rust_test": ("a_main.rs",),
+    }
 )
 
 
@@ -441,6 +474,67 @@ def _check_manifest_completeness(
     return errors
 
 
+def _check_no_prefixed_rodata_path(
+    rodata: bytes,
+    label: str,
+    binary_path: pathlib.Path,
+    context: str,
+) -> Sequence[str]:
+    """Reject any path-character prefix before _TEST_PKG_PREFIX in .rodata.
+
+    Args:
+        rodata: Raw .rodata section bytes.
+        label: Bazel target label from the debug symbols manifest.
+        binary_path: Resolved filesystem path to the ELF binary.
+        context: Human-readable target/mode label for the error diagnostic
+            (e.g. "C++" or "OOT Rust").
+
+    Returns:
+        Sequence containing a diagnostic string if a prefixed test path is found.
+    """
+    if (
+        prefixed_rodata_match := _PREFIXED_TEST_PKG_RODATA_RE.search(rodata)
+    ) is None:
+        return ()
+    leaked_prefix = prefixed_rodata_match.group(0).decode(
+        "utf-8", errors="replace"
+    )
+    return (
+        f"{label} ({binary_path}): unexpected prefixed test path {leaked_prefix!r} in {context} .rodata",
+    )
+
+
+def _check_all_test_pkg_paths_remapped(
+    data: bytes,
+    subject: str,
+) -> Sequence[str]:
+    """Verify every _TEST_PKG_PREFIX occurrence in `data` is prefixed by ../../.
+
+    Args:
+        data: Raw binary/archive bytes (`.rodata` section or `.rlib`/`.rmeta`).
+        subject: Human-readable artifact/section description for diagnostics.
+
+    Returns:
+        Sequence of diagnostics for any unremapped or double-prefixed match.
+    """
+    errors = []
+    for match in _TEST_PKG_PREFIX_RE.finditer(data):
+        start = match.start()
+        if (
+            start < 6
+            or data[start - 6 : start] != b"../../"
+            or (start >= 7 and data[start - 7] in (ord("/"), ord("\\")))
+        ):
+            ctx_start = max(0, start - 32)
+            snippet = data[ctx_start : match.end() + 32].decode(
+                "utf-8", errors="replace"
+            )
+            errors.append(
+                f"{subject}: unremapped or double-prefixed Rust test path {snippet!r}"
+            )
+    return errors
+
+
 def _check_cpp_rodata(
     rodata: bytes,
     label: str,
@@ -466,15 +560,9 @@ def _check_cpp_rodata(
             errors.append(
                 f"{label} ({binary_path}): missing unprefixed NUL-terminated __FILE__ string {expected_rodata!r} in .rodata"
             )
-    if (
-        prefixed_rodata_match := _PREFIXED_TEST_PKG_RODATA_RE.search(rodata)
-    ) is not None:
-        leaked_prefix = prefixed_rodata_match.group(0).decode(
-            "utf-8", errors="replace"
-        )
-        errors.append(
-            f"{label} ({binary_path}): unexpected prefixed test path {leaked_prefix!r} in C++ .rodata"
-        )
+    errors.extend(
+        _check_no_prefixed_rodata_path(rodata, label, binary_path, "C++")
+    )
     return errors
 
 
@@ -706,11 +794,85 @@ def _check_binary_dwarf_and_rodata(
             _check_cpp_rodata(rodata, label, binary_path, ("a_library.cc",))
         )
 
+    elif (
+        expected_rust_files := _EXPECTED_RUST_FILES_BY_TARGET.get(base_name)
+    ) is not None:
+        for fname in expected_rust_files:
+            expected_path = f"{expected_prefix}{fname}"
+            if not any(lf == expected_path for lf in normalized_line_files):
+                errors.append(
+                    f"{label} ({binary_path}): missing .debug_line path {expected_path!r}"
+                )
+        if mode == "in_tree":
+            for fname in expected_rust_files:
+                expected_rodata = f"{_IN_TREE_TEST_PKG_PREFIX}{fname}".encode(
+                    "utf-8"
+                )
+                if expected_rodata not in rodata:
+                    errors.append(
+                        f"{label} ({binary_path}): missing remapped Rust file!()/Location::caller() string {expected_rodata.decode('utf-8')!r} in .rodata"
+                    )
+            errors.extend(
+                _check_all_test_pkg_paths_remapped(
+                    rodata, f"{label} ({binary_path}) .rodata"
+                )
+            )
+        else:
+            errors.extend(
+                _check_no_prefixed_rodata_path(
+                    rodata, label, binary_path, "OOT Rust"
+                )
+            )
+
     else:
         errors.append(
             f"{label} ({binary_path}): unhandled test target {base_name!r} in check_debug_binaries.py"
         )
 
+    return errors
+
+
+def _check_rust_artifacts(
+    artifact_paths: Collection[pathlib.Path],
+    mode: str,
+) -> Sequence[str]:
+    """Verify serialized Rust archives (.rlib/.rmeta) do not leak sandbox paths.
+
+    Args:
+        artifact_paths: Filesystem paths to `.rlib` or `.rmeta` files.
+        mode: Verification mode (`"in_tree"` or `"oot"`).
+
+    Returns:
+        Sequence of diagnostic strings for missing, empty, unremapped, or
+        leaky artifacts.
+    """
+    errors = []
+    expected_source_bytes = f"{_IN_TREE_TEST_PKG_PREFIX}a_library.rs".encode(
+        "utf-8"
+    )
+    for artifact_path in artifact_paths:
+        if not artifact_path.is_file():
+            errors.append(f"Rust artifact does not exist: {artifact_path}")
+            continue
+        data = artifact_path.read_bytes()
+        if not data:
+            errors.append(f"Rust artifact is empty: {artifact_path}")
+            continue
+        for marker_bytes in _FORBIDDEN_SANDBOX_BYTES:
+            if marker_bytes in data:
+                errors.append(
+                    f"Rust artifact ({artifact_path}): sandbox marker {marker_bytes.decode('ascii')!r} leaked in archive/metadata"
+                )
+        if mode == "in_tree":
+            if expected_source_bytes not in data:
+                errors.append(
+                    f"Rust artifact ({artifact_path}): missing remapped source path {expected_source_bytes.decode('utf-8')!r}"
+                )
+            errors.extend(
+                _check_all_test_pkg_paths_remapped(
+                    data, f"Rust artifact ({artifact_path})"
+                )
+            )
     return errors
 
 
@@ -773,6 +935,14 @@ def main() -> int:
         help="Expected compilation mode segment in debug path (e.g. dbg, fastbuild, opt; repeatable).",
     )
     parser.add_argument(
+        "--rust-artifact",
+        dest="rust_artifacts",
+        type=pathlib.Path,
+        action="append",
+        default=[],
+        help="Optional .rlib/.rmeta file checked for leaked sandbox paths (repeatable).",
+    )
+    parser.add_argument(
         "--stamp",
         type=pathlib.Path,
         default=None,
@@ -804,6 +974,12 @@ def main() -> int:
             manifest,
             args.expected_targets,
             args.expected_configs,
+        )
+    )
+    errors.extend(
+        _check_rust_artifacts(
+            tuple(args.base_dir / path for path in args.rust_artifacts),
+            args.mode,
         )
     )
 

@@ -120,12 +120,23 @@ def _rust_toolchain_with_build_flags_impl(ctx):
         if k in ("to_json", "to_proto"):
             continue
         fields[k] = getattr(base_info, k)
+    excluded_exec_flags = {flag: True for flag in ctx.attr.exclude_exec_rustc_flags}
+    exec_flags = [
+        flag
+        for flag in extra_flags + ctx.attr.extra_rustc_flags
+        if flag not in excluded_exec_flags
+    ]
     fields["extra_rustc_flags"] = _dedup_list(
         extra_flags + ctx.attr.extra_rustc_flags + getattr(base_info, "extra_rustc_flags", []),
     )
     fields["extra_exec_rustc_flags"] = _dedup_list(
-        extra_flags + ctx.attr.extra_rustc_flags + getattr(base_info, "extra_exec_rustc_flags", []),
+        exec_flags + getattr(base_info, "extra_exec_rustc_flags", []),
     )
+
+    # Expose exclude_exec_rustc_flags on ToolchainInfo so slow-path response
+    # file generation (https://fxrev.dev/1991901) can also omit exec-excluded
+    # default flags when toolchain defaults are disabled on an exec target.
+    fields["exclude_exec_rustc_flags"] = list(ctx.attr.exclude_exec_rustc_flags)
 
     providers = [platform_common.ToolchainInfo(**fields)]
     if platform_common.TemplateVariableInfo in ctx.attr.toolchain:
@@ -144,6 +155,10 @@ rust_toolchain_with_build_flags = rule(
         ),
         "extra_rustc_flags": attr.string_list(
             doc = "Extra flags to append after default build flags.",
+            default = [],
+        ),
+        "exclude_exec_rustc_flags": attr.string_list(
+            doc = "Flags from default build flags and extra_rustc_flags to omit from extra_exec_rustc_flags.",
             default = [],
         ),
         "_use_default_build_flags": attr.label(

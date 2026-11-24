@@ -901,9 +901,21 @@ def transform_sources(ctx, srcs, compile_data, crate_root):
         Tuple(List[File], List[File], File): The transformed srcs, compile_data
                                              and crate_root
     """
+    # Fuchsia: Temporarily ignore `.rust_compile.build_flags` response files
+    # injected into `compile_data` by `wrap_rust_macro_args_with_build_flags`
+    # (until https://fxrev.dev/1991901 moves them to `rustc_flags_files`) so
+    # checked-in Rust crates with per-target `build_flags` keep execroot-anchored
+    # source paths. Other generated `compile_data` inputs intentionally retain
+    # upstream `@rules_rust` symlinking into `bazel-out/` until Fuchsia's Bazel
+    # policy for generated `compile_data` / `include_str!` is finalized in
+    # future work.
     has_generated_sources = (
         len([src for src in srcs if not src.is_source]) +
-        len([src for src in compile_data if not src.is_source]) >
+        len([
+            src
+            for src in compile_data
+            if not src.is_source and not src.basename.endswith(".rust_compile.build_flags")
+        ]) >
         0
     )
 

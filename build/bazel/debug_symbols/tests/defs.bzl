@@ -167,6 +167,16 @@ def _verify_debug_symbols_manifest_impl(ctx):
     default_dwarf_version = (
         ctx.attr._dwarf_version[BuildSettingInfo].value if ctx.attr.mode == "in_tree" else 5
     )
+    rust_artifact_depsets = []
+    for target in ctx.attr.rust_artifacts:
+        target_depsets = [target[DefaultInfo].files]
+        if OutputGroupInfo in target and hasattr(target[OutputGroupInfo], "build_metadata"):
+            target_depsets.append(target[OutputGroupInfo].build_metadata)
+        target_files = depset(transitive = target_depsets)
+        if not target_files.to_list():
+            fail("rust_artifacts target %s produced no .rlib/.rmeta files" % target.label)
+        rust_artifact_depsets.append(target_files)
+    rust_artifact_files = depset(transitive = rust_artifact_depsets)
     args = ctx.actions.args()
     args.add("--manifest", manifest_file)
     args.add("--mode", ctx.attr.mode)
@@ -175,13 +185,17 @@ def _verify_debug_symbols_manifest_impl(ctx):
     args.add("--llvm-readelf", ctx.executable._llvm_readelf)
     args.add_all(ctx.attr.expected_targets, before_each = "--expect-target")
     args.add_all(ctx.attr.expected_configs, before_each = "--expect-config")
+    args.add_all(rust_artifact_files, before_each = "--rust-artifact")
     args.add("--stamp", ctx.outputs.stamp)
     ctx.actions.run(
         executable = ctx.executable._checker,
         arguments = [args],
         inputs = depset(
             [manifest_file],
-            transitive = [ctx.attr.dep[OutputGroupInfo].debug_symbol_files],
+            transitive = [
+                rust_artifact_files,
+                ctx.attr.dep[OutputGroupInfo].debug_symbol_files,
+            ],
         ),
         tools = [ctx.executable._llvm_dwarfdump, ctx.executable._llvm_readelf],
         outputs = [ctx.outputs.stamp],
@@ -211,6 +225,11 @@ verify_debug_symbols_manifest = rule(
             doc = "Set of path invariants to check (in_tree or oot).",
             values = ["in_tree", "oot"],
             mandatory = True,
+        ),
+        "rust_artifacts": attr.label_list(
+            doc = "Optional .rlib/.rmeta targets scanned for leaked sandbox paths.",
+            allow_files = [".rlib", ".rmeta"],
+            default = [],
         ),
         "stamp": attr.output(
             doc = "Stamp file written by the checker when verification succeeds.",

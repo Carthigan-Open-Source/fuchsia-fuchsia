@@ -6,6 +6,7 @@ import pathlib
 import tempfile
 import unittest
 
+from build.bazel.scripts import build_utils
 from build.beads.scripts import normalize_rustc_args, path_normalizer
 
 
@@ -60,6 +61,9 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             ("--remap-path-prefix=${pwd}=.", ""),
             ("--remap-path-prefix=${exec_root}=.", ""),
             ("--remap-path-prefix=${output_base}=.", ""),
+            ("--remap-path-prefix=.=.", ""),
+            ("--remap-path-prefix==../..", "--remap-path-prefix==../.."),
+            ("--remap-path-prefix=../=../", "--remap-path-prefix=../=../"),
             ("-Cdebug-assertions=y", ""),
             ("-Cdebuginfo=2", ""),
             ("-Cembed-bitcode=no", ""),
@@ -88,8 +92,15 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             build_dir = fuchsia_dir / "out" / "default"
             fuchsia_dir.mkdir(parents=True)
             build_dir.mkdir(parents=True)
+            (fuchsia_dir / ".jiri_manifest").write_text("")
+            build_utils.BazelPaths.write_topdir_config_for_test(
+                fuchsia_dir, "gen/build/bazel"
+            )
 
             gn_norm = path_normalizer.GnPathNormalizer(fuchsia_dir, build_dir)
+            bazel_norm = path_normalizer.BazelPathNormalizer(
+                build_utils.BazelPaths(fuchsia_dir, build_dir)
+            )
 
             self.assertEqual(
                 normalize_rustc_args.normalize_rustc_arg(
@@ -99,10 +110,49 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             )
             self.assertEqual(
                 normalize_rustc_args.normalize_rustc_arg(
+                    "--remap-path-prefix==../..", normalizer=gn_norm
+                ),
+                "--remap-path-prefix=={SOURCE_ROOT}",
+            )
+            self.assertEqual(
+                normalize_rustc_args.normalize_rustc_arg(
+                    "--remap-path-scope=macro,debuginfo,coverage,object",
+                    normalizer=gn_norm,
+                ),
+                "--remap-path-scope=macro,debuginfo,coverage,object",
+            )
+            self.assertEqual(
+                normalize_rustc_args.normalize_rustc_arg(
                     f"--remap-path-prefix={fuchsia_dir}=../..",
                     normalizer=gn_norm,
                 ),
                 "--remap-path-prefix={SOURCE_ROOT}={SOURCE_ROOT}",
+            )
+
+            # BazelPathNormalizer strips canonical remap flags while keeping
+            # -Zremap-cwd-prefix=. and non-canonical overrides.
+            bazel_cmd = (
+                "rustc -Zremap-cwd-prefix=. "
+                "--remap-path-prefix =../.. "
+                "--remap-path-prefix=.=. "
+                "--remap-path-prefix=../=../ "
+                "--remap-path-prefix=bazel-out/=bazel-out/ "
+                "--remap-path-prefix=external/=external/ "
+                "--remap-path-prefix=fuchsia_build_generated/=fuchsia_build_generated/ "
+                "--remap-path-prefix=${output_base}=. "
+                "--remap-path-prefix=${pwd}=. "
+                "--remap-path-prefix=${exec_root}=. "
+                "--remap-path-scope debuginfo "
+                "--remap-path-prefix=foo=bar"
+            )
+            self.assertSequenceEqual(
+                normalize_rustc_args.normalize_rustc_cmd(bazel_cmd, bazel_norm),
+                (
+                    "--remap-path-prefix={SOURCE_ROOT}/foo={SOURCE_ROOT}/bar",
+                    "--remap-path-scope=debuginfo",
+                    "-Zremap-cwd-prefix=.",
+                    "rustc",
+                ),
             )
 
 

@@ -349,12 +349,11 @@ config("toolchain_version_stamp") {
 # LINT.ThenChange(BUILD.bazel:toolchain_version_stamp)
 
 # LINT.IfChange(relative_paths)
-
 # GN compiles natively from $BUILD_DIR (two levels below $FUCHSIA_DIR), so it
 # already emits ../../<path> with DW_AT_comp_dir=".". Bazel's matching
-# BUILD.bazel:relative_paths adds compile-only -fdebug-prefix-map and
-# -fmacro-prefix-map=./= flags to match this ../../<path> contract for C, C++,
-# and assembly.
+# BUILD.bazel:relative_paths adds compile-only -fdebug-prefix-map,
+# -fmacro-prefix-map=./=, and rustc --remap-path-prefix flags to match
+# this ../../<path> contract.
 compiler_config("relative_paths") {
   if (is_gcc) {
     # Relativize paths without leaking the build output directory in debug info.
@@ -675,9 +674,13 @@ config("optimize_profile") {
 #   //build/bazel/templates/template.bazelrc:rust_profile,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile,
 # )
+
 # LINT.IfChange(optimize_coverage)
-# Matches -O1 in toolchain_utils.bzl:coverage_feature and -Copt-level=1 in
-# template.bazelrc.
+
+# Matches -O1 (plus use_default_build_flags-gated -fcoverage-prefix-map) in
+# toolchain_utils.bzl:coverage and -Copt-level=1 in
+# template.bazelrc:rust_coverage (which relies on //build/config:relative_paths
+# for ../../ remapping).
 config("optimize_coverage") {
   cflags = [ "-O1" ]
   ldflags = cflags

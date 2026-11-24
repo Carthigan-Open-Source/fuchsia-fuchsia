@@ -8,7 +8,7 @@ Automated CQ coverage (`//build/bazel/rules/tests:quick_tests`):
 - `:verify_fuchsia_debug_binaries` and `:verify_host_debug_binaries` (via
   `:verify_host_and_oot_debug_binaries_from_fuchsia`) validate DWARF
   `.debug_info`, `.debug_line`, and `.rodata` path invariants for focused
-  representative in-tree C++ and assembly targets (including DWARF v4 and
+  representative in-tree C++, assembly, and Rust targets (including DWARF v4 and
   ThinLTO variants).
 - `:verify_oot_debug_binaries` validates Linux out-of-tree
   (`use_default_build_flags = False`) C++ executables (`:a_cc_binary`) and
@@ -27,9 +27,13 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_shared_library")
 load("@rules_fuchsia//common/platforms:utils.bzl", "to_bazel_cpu_name")
 load("@rules_fuchsia//fuchsia:defs.bzl", "fuchsia_cc_binary", "fuchsia_cc_test", "fuchsia_wrap_rust_binary")
 load("@rules_python//python:defs.bzl", "py_binary")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_dylib_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc", "rust_dylib_library", "rust_test")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_proc_macro.bzl", "rustc_proc_macro")
 load(
     ":defs.bzl",
     "debug_symbols_manifest",
@@ -46,6 +50,7 @@ debug_symbols_manifest(
     testonly = True,
     dep = ":binaries",
     output = "debug_symbols.json",
+    tags = ["manual"],
 )
 
 # A script used to check the content of a debug symbols manifest
@@ -54,6 +59,7 @@ debug_symbols_manifest(
 py_binary(
     name = "check_debug_binaries",
     srcs = ["check_debug_binaries.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//build/python/modules/elf"],
 )
 
@@ -64,6 +70,7 @@ multi_compilation_mode_filegroup(
     srcs = [
         ":a_cc_shared_library",
         ":a_rust_dylib_library",
+        ":a_rustc_binary_with_build_flags",
     ] + select({
         "@platforms//os:fuchsia": [
             ":a_fuchsia_cc_binary",
@@ -81,6 +88,7 @@ multi_compilation_mode_filegroup(
             ":an_fx_cc_binary",
         ],
     }),
+    tags = ["manual"],
 )
 
 # Focused representative binary set for quick_tests (Decision 3A),
@@ -90,6 +98,10 @@ filegroup(
     testonly = True,
     srcs = [
         ":a_cc_shared_library",
+        ":a_rust_dylib_library",
+        ":a_rustc_binary_dwarf4",
+        ":a_rustc_binary_thinlto",
+        ":a_rustc_binary_with_build_flags",
         ":an_fx_cc_binary",
         ":an_fx_cc_binary_dwarf4",
         ":an_fx_cc_binary_thinlto",
@@ -140,6 +152,10 @@ debug_symbols_manifest(
 
 _QUICK_IN_TREE_EXPECTED_TARGETS = [
     "a_cc_shared_library",
+    "a_rust_dylib_library",
+    "a_rustc_binary_dwarf4",
+    "a_rustc_binary_thinlto",
+    "a_rustc_binary_with_build_flags",
     "an_fx_cc_binary",
     "an_fx_cc_binary_dwarf4",
     "an_fx_cc_binary_thinlto",
@@ -151,6 +167,11 @@ verify_debug_symbols_manifest(
     dep = ":quick_debug_symbols",
     expected_targets = _QUICK_IN_TREE_EXPECTED_TARGETS,
     mode = "in_tree",
+    rust_artifacts = [
+        ":a_rustc_library",
+        ":a_rustc_library_dwarf4",
+        ":a_rustc_library_thinlto",
+    ],
     stamp = "verify_fuchsia_debug_binaries.stamp",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
@@ -162,6 +183,11 @@ verify_debug_symbols_manifest(
     dep = ":quick_debug_symbols",
     expected_targets = _QUICK_IN_TREE_EXPECTED_TARGETS,
     mode = "in_tree",
+    rust_artifacts = [
+        ":a_rustc_library",
+        ":a_rustc_library_dwarf4",
+        ":a_rustc_library_thinlto",
+    ],
     stamp = "verify_host_debug_binaries.stamp",
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -256,6 +282,10 @@ build_flags(
         "-O0",
     ],
     ldflags = ["-gdwarf-4"],
+    rustflags = [
+        "-Cdwarf-version=4",
+        "-Copt-level=0",
+    ],
     subflags = ["//build/config/lto:no-lto"],
 )
 
@@ -264,6 +294,7 @@ build_flags(
     testonly = True,
     cflags = ["-gdwarf-5"],
     ldflags = ["-gdwarf-5"],
+    rustflags = ["-Cdwarf-version=5"],
     subflags = ["//build/config/lto:thinlto-if-compatible"],
 )
 
@@ -338,6 +369,99 @@ cc_library(
 cc_shared_library(
     name = "a_cc_shared_library",
     deps = [":a_cc_library"],
+)
+
+build_flags(
+    name = "extra_test_rust_flags",
+    testonly = True,
+    rustflags = [
+        "--cfg=debug_symbols_test_build_flag",
+        "--check-cfg=cfg(debug_symbols_test_build_flag)",
+    ],
+)
+
+rustc_proc_macro(
+    name = "a_test_proc_macro",
+    testonly = True,
+    srcs = ["a_proc_macro.rs"],
+    build_flags = [":extra_test_rust_flags"],
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rustc_library(
+    name = "a_rustc_library",
+    testonly = True,
+    srcs = ["a_library.rs"],
+    build_flags = [":extra_test_rust_flags"],
+    edition = "2024",
+)
+
+rustc_library(
+    name = "a_rustc_library_dwarf4",
+    testonly = True,
+    srcs = ["a_library.rs"],
+    build_flags = [
+        ":extra_test_rust_flags",
+        ":dwarf4_unoptimized_flags",
+    ],
+    crate_name = "a_rustc_library",
+    edition = "2024",
+)
+
+rustc_library(
+    name = "a_rustc_library_thinlto",
+    testonly = True,
+    srcs = ["a_library.rs"],
+    build_flags = [
+        ":extra_test_rust_flags",
+        ":dwarf5_thinlto_flags",
+    ],
+    crate_name = "a_rustc_library",
+    edition = "2024",
+)
+
+rustc_binary(
+    name = "a_rustc_binary_with_build_flags",
+    testonly = True,
+    srcs = ["a_rustc_main.rs"],
+    build_flags = [":extra_test_rust_flags"],
+    edition = "2024",
+    proc_macro_deps = [":a_test_proc_macro"],
+    deps = [":a_rustc_library"],
+)
+
+rustc_binary(
+    name = "a_rustc_binary_dwarf4",
+    testonly = True,
+    srcs = ["a_rustc_main.rs"],
+    build_flags = [
+        ":extra_test_rust_flags",
+        ":dwarf4_unoptimized_flags",
+    ],
+    edition = "2024",
+    proc_macro_deps = [":a_test_proc_macro"],
+    deps = [":a_rustc_library_dwarf4"],
+)
+
+rustc_binary(
+    name = "a_rustc_binary_thinlto",
+    testonly = True,
+    srcs = ["a_rustc_main.rs"],
+    build_flags = [
+        ":extra_test_rust_flags",
+        ":dwarf5_thinlto_flags",
+    ],
+    edition = "2024",
+    proc_macro_deps = [":a_test_proc_macro"],
+    deps = [":a_rustc_library_thinlto"],
+)
+
+rust_doc(
+    name = "a_rustc_library_doc",
+    testonly = True,
+    crate = ":a_rustc_library",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
 rust_binary(

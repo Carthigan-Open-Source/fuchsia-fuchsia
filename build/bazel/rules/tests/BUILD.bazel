@@ -128,6 +128,7 @@ filegroup(
         "//src/lib/fidl/rust_next:tests",
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
         # Build-time DWARF, .rodata, and source path remapping verification.
+        "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
         "//build/bazel/debug_symbols/tests:verify_host_and_oot_debug_binaries_from_fuchsia",
     ],
@@ -148,6 +149,7 @@ filegroup(
         # Aspect and component rule tests
         "//build/bazel/aspects/tests",
         "//build/bazel/aspects/tests:build_only_tests",
+        "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/rules/build_flags/tests/cc/analysis_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
