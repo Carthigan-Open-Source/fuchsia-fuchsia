@@ -9,9 +9,9 @@ use log::{info, trace, warn};
 use std::fmt::Debug;
 
 use crate::media::media_types::{
-    MediaInfo, Notification, PlaybackRate, ValidPlayStatus, ValidPlayerApplicationSettings,
-    avrcp_repeat_mode_to_media, avrcp_shuffle_mode_to_media, media_repeat_mode_to_avrcp,
-    media_shuffle_mode_to_avrcp,
+    MediaInfo, NO_TRACK_SELECTED_ID, Notification, PlaybackRate, ValidPlayStatus,
+    ValidPlayerApplicationSettings, avrcp_repeat_mode_to_media, avrcp_shuffle_mode_to_media,
+    media_repeat_mode_to_avrcp, media_shuffle_mode_to_avrcp,
 };
 
 /// A fixed address for a MediaSession.
@@ -38,8 +38,16 @@ impl MediaState {
     }
 
     /// Updates `session_info` with the new `info` changes.
-    pub fn update_session_info(&mut self, info: SessionInfoDelta) {
-        self.session_info.update_session_info(info.player_status, info.metadata);
+    pub fn update_session_info(
+        &mut self,
+        info: SessionInfoDelta,
+        track_id_generator: &mut TrackIdGenerator,
+    ) {
+        self.session_info.update_session_info(
+            info.player_status,
+            info.metadata,
+            track_id_generator,
+        );
     }
 
     /// Updates the saved battery status with the new `status`.
@@ -155,6 +163,19 @@ impl Debug for MediaState {
     }
 }
 
+/// Monotonic allocator for non-zero AVRCP track IDs (`1..NO_TRACK_SELECTED_ID`).
+#[derive(Debug, Default)]
+pub(crate) struct TrackIdGenerator {
+    last_id: u64,
+}
+
+impl TrackIdGenerator {
+    pub fn next(&mut self) -> u64 {
+        self.last_id = self.last_id % (NO_TRACK_SELECTED_ID - 1) + 1;
+        self.last_id
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SessionInfo {
     play_status: ValidPlayStatus,
@@ -162,6 +183,7 @@ pub(crate) struct SessionInfo {
     media_info: MediaInfo,
     playback_rate: Option<PlaybackRate>,
     battery_status: fidl_avrcp::BatteryStatus,
+    track_id: u64,
 }
 
 impl SessionInfo {
@@ -174,7 +196,12 @@ impl SessionInfo {
             media_info: Default::default(),
             playback_rate: None,
             battery_status: fidl_avrcp::BatteryStatus::Normal,
+            track_id: NO_TRACK_SELECTED_ID,
         }
+    }
+
+    pub fn track_id(&self) -> u64 {
+        self.track_id
     }
 
     pub fn get_play_status(&self) -> ValidPlayStatus {
@@ -266,7 +293,7 @@ impl SessionInfo {
                 );
             }
             fidl_avrcp::NotificationEvent::TrackChanged => {
-                notification.media_info = Some(self.media_info.clone());
+                notification.track_id = Some(self.track_id());
             }
             fidl_avrcp::NotificationEvent::TrackPosChanged => {
                 notification.pos = Some(self.get_track_position());
@@ -301,7 +328,9 @@ impl SessionInfo {
         &mut self,
         player_info: Option<fidl_media::PlayerStatus>,
         metadata: Option<fidl_media_types::Metadata>,
+        track_id_generator: &mut TrackIdGenerator,
     ) {
+        let prev_media_info = self.media_info.clone();
         if let Some(info) = player_info {
             if let Some(timeline_fn) = info.timeline_function {
                 self.playback_rate = Some(timeline_fn.into());
@@ -318,10 +347,24 @@ impl SessionInfo {
             self.player_application_settings
                 .update_player_application_settings(info.repeat_mode, info.shuffle_on);
             self.media_info.update_media_info(info.duration, metadata);
+        } else if let Some(m) = metadata {
+            self.media_info.update_metadata(m);
+        }
+        self.update_track_id(&prev_media_info, track_id_generator);
+    }
+
+    fn update_track_id(
+        &mut self,
+        prev_media_info: &MediaInfo,
+        track_id_generator: &mut TrackIdGenerator,
+    ) {
+        if !self.media_info.has_metadata() {
+            self.track_id = NO_TRACK_SELECTED_ID;
             return;
         }
-        if let Some(m) = metadata {
-            self.media_info.update_metadata(m);
+        if self.track_id == NO_TRACK_SELECTED_ID || prev_media_info.track_changed(&self.media_info)
+        {
+            self.track_id = track_id_generator.next();
         }
     }
 
@@ -338,7 +381,7 @@ impl From<SessionInfo> for Notification {
         notification.application_settings = Some(
             src.get_player_application_settings(vec![]).expect("Should get application settings."),
         );
-        notification.media_info = Some(src.get_media_info().clone());
+        notification.track_id = Some(src.track_id());
         notification.pos = Some(src.get_track_position());
         notification.player_id = Some(src.get_player_id());
         notification.battery_status = Some(src.battery_status);
@@ -444,13 +487,15 @@ pub(crate) mod tests {
 
         let (session_proxy, _) = create_proxy::<SessionControlMarker>();
         let mut media_state = MediaState::new(session_proxy);
+        let mut track_id_gen = TrackIdGenerator::default();
+        assert_eq!(media_state.session_info().track_id(), NO_TRACK_SELECTED_ID);
 
         // 1. Only metadata
         let mut info = fidl_media::SessionInfoDelta::default();
         let title = "Sapphire 💖".to_string();
         info.metadata = Some(create_metadata_title(title.clone()));
         info.player_status = None;
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         let expected_play_status = ValidPlayStatus::default();
         let expected_pas = ValidPlayerApplicationSettings::new(None, None, None, None);
@@ -459,13 +504,14 @@ pub(crate) mod tests {
         assert_eq!(media_state.session_info().play_status, expected_play_status);
         assert_eq!(media_state.session_info().player_application_settings, expected_pas);
         assert_eq!(media_state.session_info().media_info, expected_media_info);
+        assert_eq!(media_state.session_info().track_id(), 1);
 
         // 2. Only PlayerStatus
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(654321000));
         let mut info = fidl_media::SessionInfoDelta::default();
         info.metadata = None;
         info.player_status = Some(create_player_status());
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         let expected_play_status =
             ValidPlayStatus::new(Some(123), Some(154), Some(fidl_avrcp::PlaybackStatus::Playing));
@@ -480,6 +526,8 @@ pub(crate) mod tests {
         assert_eq!(media_state.session_info().play_status, expected_play_status);
         assert_eq!(media_state.session_info().player_application_settings, expected_pas);
         assert_eq!(media_state.session_info().media_info, expected_media_info);
+        // Track metadata did not change, so track_id remains 1.
+        assert_eq!(media_state.session_info().track_id(), 1);
 
         // 3. Both
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555555555));
@@ -488,7 +536,7 @@ pub(crate) mod tests {
             player_status: Some(create_player_status()),
             ..Default::default()
         };
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         let expected_play_status =
             ValidPlayStatus::new(Some(123), Some(55), Some(fidl_avrcp::PlaybackStatus::Playing));
@@ -510,14 +558,59 @@ pub(crate) mod tests {
         assert_eq!(media_state.session_info().play_status, expected_play_status);
         assert_eq!(media_state.session_info().player_application_settings, expected_pas);
         assert_eq!(media_state.session_info().media_info, expected_media_info);
+        assert_eq!(media_state.session_info().track_id(), 2);
 
         // 4. Neither, values from (3) should stay the same.
         let info = fidl_media::SessionInfoDelta::default();
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         assert_eq!(media_state.session_info().play_status, expected_play_status);
         assert_eq!(media_state.session_info().player_application_settings, expected_pas);
         assert_eq!(media_state.session_info().media_info, expected_media_info);
+        assert_eq!(media_state.session_info().track_id(), 2);
+
+        // 5. Re-sending identical metadata preserves the same track_id.
+        let info = fidl_media::SessionInfoDelta {
+            metadata: Some(create_metadata()),
+            ..Default::default()
+        };
+        media_state.update_session_info(info, &mut track_id_gen);
+        assert_eq!(media_state.session_info().track_id(), 2);
+
+        // 6. Clearing metadata resets track_id to NO_TRACK_SELECTED_ID, and the next track gets 3.
+        let info = fidl_media::SessionInfoDelta {
+            metadata: Some(fidl_media_types::Metadata { properties: vec![] }),
+            ..Default::default()
+        };
+        media_state.update_session_info(info, &mut track_id_gen);
+        assert_eq!(media_state.session_info().track_id(), NO_TRACK_SELECTED_ID);
+
+        let info = fidl_media::SessionInfoDelta {
+            metadata: Some(create_metadata()),
+            ..Default::default()
+        };
+        media_state.update_session_info(info, &mut track_id_gen);
+        assert_eq!(media_state.session_info().track_id(), 3);
+    }
+
+    #[fuchsia::test]
+    fn test_track_id_wraparound_skips_reserved_values() {
+        let mut session_info = SessionInfo::new();
+        let mut track_id_gen = TrackIdGenerator { last_id: NO_TRACK_SELECTED_ID - 2 };
+
+        session_info.update_session_info(
+            None,
+            Some(create_metadata_title("Track A".to_string())),
+            &mut track_id_gen,
+        );
+        assert_eq!(session_info.track_id(), NO_TRACK_SELECTED_ID - 1);
+
+        session_info.update_session_info(
+            None,
+            Some(create_metadata_title("Track B".to_string())),
+            &mut track_id_gen,
+        );
+        assert_eq!(session_info.track_id(), 1);
     }
 
     #[fuchsia::test]
@@ -533,6 +626,7 @@ pub(crate) mod tests {
 
         let (session_proxy, _) = create_proxy::<SessionControlMarker>();
         let mut media_state = MediaState::new(session_proxy);
+        let mut track_id_gen = TrackIdGenerator::default();
 
         // 1. Query when no state updates.
         let attribute_ids = vec![];
@@ -551,7 +645,7 @@ pub(crate) mod tests {
             player_status: Some(create_player_status()),
             ..Default::default()
         };
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         // 2. Updated state, all settings.
         let attribute_ids = vec![];
@@ -590,6 +684,7 @@ pub(crate) mod tests {
 
         let (session_proxy, _) = create_proxy::<SessionControlMarker>();
         let mut media_state = MediaState::new(session_proxy);
+        let mut track_id_gen = TrackIdGenerator::default();
 
         // Add the media session status.
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555555555));
@@ -598,7 +693,7 @@ pub(crate) mod tests {
             player_status: Some(create_player_status()),
             ..Default::default()
         };
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         let expected_play_status =
             ValidPlayStatus::new(Some(123), Some(55), Some(fidl_avrcp::PlaybackStatus::Playing));
@@ -633,7 +728,7 @@ pub(crate) mod tests {
             player_status: Some(player_status),
             ..Default::default()
         };
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
 
         let expected_play_status =
             ValidPlayStatus::new(Some(123), Some(0), Some(fidl_avrcp::PlaybackStatus::Paused));
@@ -658,6 +753,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555555555));
         let (session_proxy, _) = create_proxy::<SessionControlMarker>();
         let mut media_state = MediaState::new(session_proxy);
+        let mut track_id_gen = TrackIdGenerator::default();
 
         // 1. Unsupported ID.
         let unsupported_id = fidl_avrcp::NotificationEvent::UidsChanged;
@@ -678,7 +774,7 @@ pub(crate) mod tests {
             player_status: Some(create_player_status()),
             ..Default::default()
         };
-        media_state.update_session_info(info);
+        media_state.update_session_info(info, &mut track_id_gen);
         media_state.update_battery_status(fidl_avrcp::BatteryStatus::Critical);
 
         let expected_play_status = fidl_avrcp::PlaybackStatus::Playing;
@@ -700,7 +796,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             fidl_avrcp::Notification { status: Some(expected_play_status), ..Default::default() },
-            fidl_avrcp::Notification { track_id: Some(0), ..Default::default() },
+            fidl_avrcp::Notification { track_id: Some(1), ..Default::default() },
             // 55.555 milliseconds have passed
             fidl_avrcp::Notification { pos: Some(55), ..Default::default() },
             fidl_avrcp::Notification {

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::media::media_state::{
-    MEDIA_SESSION_ADDRESSED_PLAYER_ID, MEDIA_SESSION_DISPLAYABLE_NAME, MediaState,
+    MEDIA_SESSION_ADDRESSED_PLAYER_ID, MEDIA_SESSION_DISPLAYABLE_NAME, MediaState, TrackIdGenerator,
 };
 use crate::media::media_types::Notification;
 use crate::types::bounded_queue::BoundedQueue;
@@ -191,11 +191,18 @@ pub(crate) struct MediaSessionsInner {
     map: HashMap<MediaSessionId, MediaState>,
     // The map of outstanding notifications.
     notifications: HashMap<fidl_avrcp::NotificationEvent, BoundedQueue<NotificationData>>,
+    // Shared monotonic track ID allocator across all sessions on our virtual player.
+    track_id_generator: TrackIdGenerator,
 }
 
 impl MediaSessionsInner {
     pub fn new() -> Self {
-        Self { active_session_id: None, map: HashMap::new(), notifications: HashMap::new() }
+        Self {
+            active_session_id: None,
+            map: HashMap::new(),
+            notifications: HashMap::new(),
+            track_id_generator: TrackIdGenerator::default(),
+        }
     }
 
     pub fn get_active_session(&self) -> Option<MediaState> {
@@ -310,13 +317,14 @@ impl MediaSessionsInner {
     where
         F: Fn(DiscoveryProxy, MediaSessionId) -> Result<SessionControlProxy, Error>,
     {
+        let track_id_generator = &mut self.track_id_generator;
         self.map
             .entry(id)
             .or_insert({
                 let session_proxy = create_fn(discovery, id)?;
                 MediaState::new(session_proxy)
             })
-            .update_session_info(delta);
+            .update_session_info(delta, track_id_generator);
 
         // Update any outstanding notification responders with the change in state.
         self.update_notification_responders();
@@ -366,16 +374,6 @@ impl MediaSessionsInner {
                         r.reference_deadline(zx::MonotonicDuration::from_seconds(interval as i64))
                     });
                 (current_values, response_timeout)
-            }
-            (fidl_avrcp::NotificationEvent::TrackChanged, _) => {
-                // Add in the current media info.
-                (
-                    Notification {
-                        media_info: Some(active_session.session_info().get_media_info().clone()),
-                        ..current
-                    },
-                    None,
-                )
             }
             (fidl_avrcp::NotificationEvent::AddressedPlayerChanged, _) => {
                 responder.drop_without_shutdown();
@@ -856,7 +854,7 @@ pub(crate) mod tests {
         // Update the local media state with session and battery changes.
         {
             let state = sessions.map.get_mut(&id).expect("active session for id exists");
-            state.update_session_info(delta);
+            state.update_session_info(delta, &mut sessions.track_id_generator);
             state.update_battery_status(new_battery_status);
         }
 
@@ -868,7 +866,7 @@ pub(crate) mod tests {
         let n_result_futs = join_all(proxied_futs).await;
 
         let track_changed_notification_current =
-            fidl_avrcp::Notification { track_id: Some(0), ..Default::default() };
+            fidl_avrcp::Notification { track_id: Some(1), ..Default::default() };
 
         let expected_responses: Vec<(NotificationEvent, fidl_avrcp::Notification)> =
             requested_event_ids
@@ -914,15 +912,13 @@ pub(crate) mod tests {
             }
         }
 
-        // Update the media information again, and check that the TrackChanged is still returned,
-        // even though it is still at track_id 0 (because the track has changed).
-
+        // Update the media information again, and verify TrackChanged returns the next track_id.
         let (result_fut, responder) = generate_empty_watch_notification(&mut proxy, &mut stream)
             .await
             .expect("valid request");
         let res = sessions.register_notification(
             NotificationEvent::TrackChanged,
-            track_changed_notification_current.clone().into(),
+            track_changed_notification_current.into(),
             0,
             responder,
         );
@@ -934,10 +930,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        // Update the local media state with session and battery changes.
+        // Update the local media state with session changes.
         {
             let state = sessions.map.get_mut(&id).expect("active session for id exists");
-            state.update_session_info(delta);
+            state.update_session_info(delta, &mut sessions.track_id_generator);
         }
 
         // Update all outstanding notifications.
@@ -945,7 +941,106 @@ pub(crate) mod tests {
 
         let result =
             result_fut.await.expect("FIDL call should have returned").expect("valid notification");
-        assert_eq!(track_changed_notification_current, result);
+        let expected_next_track =
+            fidl_avrcp::Notification { track_id: Some(2), ..Default::default() };
+        assert_eq!(expected_next_track, result);
+    }
+
+    #[fuchsia::test]
+    async fn test_register_track_changed_with_stale_track_id_resolves_immediately() {
+        let (mut proxy, mut stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
+        let id = MediaSessionId(1234);
+        let mut sessions = create_session(discovery, id, true);
+
+        // Advance active session through two tracks before WatchNotification arrives.
+        {
+            let state = sessions.map.get_mut(&id).expect("active session for id exists");
+            state.update_session_info(
+                fidl_media::SessionInfoDelta {
+                    metadata: Some(create_metadata_title("Track 1".to_string())),
+                    ..Default::default()
+                },
+                &mut sessions.track_id_generator,
+            );
+            state.update_session_info(
+                fidl_media::SessionInfoDelta {
+                    metadata: Some(create_metadata_title("Track 2".to_string())),
+                    ..Default::default()
+                },
+                &mut sessions.track_id_generator,
+            );
+        }
+
+        let (result_fut, responder) = generate_empty_watch_notification(&mut proxy, &mut stream)
+            .await
+            .expect("valid request");
+        let stale_current = fidl_avrcp::Notification { track_id: Some(1), ..Default::default() };
+        let res = sessions.register_notification(
+            NotificationEvent::TrackChanged,
+            stale_current.into(),
+            0,
+            responder,
+        );
+        assert_matches!(res, Ok(None));
+
+        let result =
+            result_fut.await.expect("FIDL call should have returned").expect("valid notification");
+        assert_eq!(fidl_avrcp::Notification { track_id: Some(2), ..Default::default() }, result);
+    }
+
+    #[fuchsia::test]
+    async fn test_session_switch_assigns_distinct_track_ids_and_resolves_watch_notification() {
+        let (mut proxy, mut stream) = create_proxy_and_stream::<TargetHandlerMarker>();
+        let (discovery, _request_stream) = create_proxy::<DiscoveryMarker>();
+        let session1_id = MediaSessionId(1);
+        let session2_id = MediaSessionId(2);
+        let mut sessions = create_session(discovery.clone(), session1_id, true);
+
+        // Session 1 plays its first track (gets track_id = 1).
+        sessions
+            .create_or_update_session(
+                discovery.clone(),
+                session1_id,
+                fidl_media::SessionInfoDelta {
+                    metadata: Some(create_metadata_title("Session 1 Song".to_string())),
+                    ..Default::default()
+                },
+                &create_session_control_proxy,
+            )
+            .expect("update session 1");
+        assert_eq!(sessions.get_active_session().expect("active").session_info().track_id(), 1);
+
+        // Before WatchNotification arrives, Session 2 becomes active with its own first track.
+        let _ = sessions.update_target_session_id(Some(session2_id));
+        sessions
+            .create_or_update_session(
+                discovery,
+                session2_id,
+                fidl_media::SessionInfoDelta {
+                    metadata: Some(create_metadata_title("Session 2 Song".to_string())),
+                    ..Default::default()
+                },
+                &create_session_control_proxy,
+            )
+            .expect("update session 2");
+        assert_eq!(sessions.get_active_session().expect("active").session_info().track_id(), 2);
+
+        // WatchNotification arriving with Session 1's track_id (1) resolves immediately with 2.
+        let (result_fut, responder) = generate_empty_watch_notification(&mut proxy, &mut stream)
+            .await
+            .expect("valid request");
+        let res = sessions.register_notification(
+            NotificationEvent::TrackChanged,
+            fidl_avrcp::Notification { track_id: Some(1), ..Default::default() }.into(),
+            0,
+            responder,
+        );
+        assert_matches!(res, Ok(None));
+
+        let result =
+            result_fut.await.expect("FIDL call should have returned").expect("valid notification");
+        assert_eq!(fidl_avrcp::Notification { track_id: Some(2), ..Default::default() }, result);
     }
 
     #[fuchsia::test]

@@ -4,9 +4,10 @@
 
 use fidl_fuchsia_bluetooth_avrcp::{self as fidl_avrcp, MediaAttributes, PlayStatus};
 use fidl_fuchsia_media::{self as fidl_media_types, Metadata, TimelineFunction};
+use fidl_fuchsia_media_sessions2 as fidl_media;
 use fidl_table_validation::ValidFidlTable;
+use fuchsia_async as fasync;
 use log::{debug, trace, warn};
-use {fidl_fuchsia_media_sessions2 as fidl_media, fuchsia_async as fasync};
 
 /// Converts time (i64, in nanoseconds) to milliseconds (u32).
 fn time_nanos_to_millis(t: i64) -> u32 {
@@ -325,6 +326,10 @@ impl From<ValidPlayerApplicationSettings> for fidl_avrcp::PlayerApplicationSetti
     }
 }
 
+/// Track ID indicating no track is currently selected.
+/// Defined in AVRCP 1.6.2 Section 6.7.2, Table 6.32.
+pub(crate) const NO_TRACK_SELECTED_ID: u64 = u64::MAX;
+
 #[derive(Clone, Debug, Default, PartialEq, ValidFidlTable)]
 #[fidl_table_src(MediaAttributes)]
 pub struct MediaInfo {
@@ -365,20 +370,13 @@ impl MediaInfo {
         }
     }
 
-    /// Returns 0x0 if there is metadata present, implying there is currently set media.
-    /// Otherwise returns u64 MAX.
-    /// The track ID value is defined in AVRCP 1.6.2 Section 6.7.2, Table 6.32.
-    pub fn get_track_id(&self) -> u64 {
-        if self.title.is_some()
+    /// Returns true if any track-identifying metadata field is present.
+    pub fn has_metadata(&self) -> bool {
+        self.title.is_some()
             || self.artist_name.is_some()
             || self.album_name.is_some()
             || self.track_number.is_some()
             || self.genre.is_some()
-        {
-            0
-        } else {
-            u64::MAX
-        }
     }
 
     pub fn track_changed(&self, other: &Self) -> bool {
@@ -386,6 +384,7 @@ impl MediaInfo {
             || self.artist_name != other.artist_name
             || self.album_name != other.album_name
             || self.track_number != other.track_number
+            || self.genre != other.genre
     }
 
     /// Updates information about currently playing media.
@@ -414,6 +413,11 @@ impl MediaInfo {
     }
 
     pub fn update_metadata(&mut self, metadata: Metadata) {
+        self.title = None;
+        self.artist_name = None;
+        self.album_name = None;
+        self.track_number = None;
+        self.genre = None;
         for property in metadata.properties {
             match property.label.as_str() {
                 fidl_media_types::METADATA_LABEL_TITLE => {
@@ -446,8 +450,7 @@ impl MediaInfo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Notification {
     pub status: Option<fidl_avrcp::PlaybackStatus>,
-    // Media info currently used to detect track changes when track_id is 0
-    pub media_info: Option<MediaInfo>,
+    pub track_id: Option<u64>,
     pub pos: Option<u32>,
     pub battery_status: Option<fidl_avrcp::BatteryStatus>,
     // SystemStatus
@@ -460,6 +463,7 @@ pub(crate) struct Notification {
 impl Notification {
     fn new(
         status: Option<fidl_avrcp::PlaybackStatus>,
+        track_id: Option<u64>,
         pos: Option<u32>,
         battery_status: Option<fidl_avrcp::BatteryStatus>,
         application_settings: Option<ValidPlayerApplicationSettings>,
@@ -469,13 +473,13 @@ impl Notification {
     ) -> Self {
         Self {
             status,
+            track_id,
             pos,
             battery_status,
             application_settings,
             player_id,
             volume,
             device_connected,
-            media_info: None,
         }
     }
 
@@ -488,7 +492,7 @@ impl Notification {
                 res.status = self.status;
             }
             fidl_avrcp::NotificationEvent::TrackChanged => {
-                res.media_info = self.media_info.clone();
+                res.track_id = self.track_id;
             }
             fidl_avrcp::NotificationEvent::TrackPosChanged => {
                 res.pos = self.pos;
@@ -515,6 +519,7 @@ impl From<fidl_avrcp::Notification> for Notification {
     fn from(src: fidl_avrcp::Notification) -> Notification {
         Notification::new(
             src.status.map(Into::into),
+            src.track_id,
             src.pos,
             src.battery_status,
             src.application_settings.map(|s| s.try_into().expect("Couldn't convert PAS")),
@@ -530,7 +535,7 @@ impl From<Notification> for fidl_avrcp::Notification {
         let mut res = fidl_avrcp::Notification::default();
 
         res.status = src.status.map(Into::into);
-        res.track_id = src.media_info.as_ref().map(MediaInfo::get_track_id);
+        res.track_id = src.track_id;
         res.pos = src.pos;
         res.battery_status = src.battery_status;
         res.application_settings = src.application_settings.map(Into::into);
@@ -618,18 +623,19 @@ mod tests {
     /// Tests correctness of updating the `playing_time` field in MediaInfo.
     fn test_media_info_update_playing_time() {
         let mut info: MediaInfo = Default::default();
-        assert_eq!(info.get_track_id(), u64::MAX);
+        assert!(!info.has_metadata());
 
         // Duration (in nanos), roughly 12 milliseconds.
         let duration = Some(12345678);
         let expected_duration = 12;
         info.update_playing_time(duration);
         assert_eq!(Some(expected_duration.to_string()), info.playing_time);
-        assert_eq!(u64::MAX, info.get_track_id());
+        assert!(!info.has_metadata());
     }
 
     #[fuchsia::test]
-    /// Tests correctness of updating media-related metadata.
+    /// Tests correctness of updating media-related metadata, including clearing fields absent
+    /// in subsequent metadata snapshots and detecting genre changes.
     fn test_media_info_update_metadata() {
         let mut info: MediaInfo = Default::default();
 
@@ -654,9 +660,26 @@ mod tests {
         };
 
         info.update_metadata(metadata);
-        assert_eq!(Some(sample_title), info.title);
+        assert_eq!(Some(sample_title.clone()), info.title);
         assert_eq!(Some(sample_genre), info.genre);
-        assert_eq!(0, info.get_track_id());
+        assert!(info.has_metadata());
+
+        // Updating with new metadata that omits genre clears the stale genre and marks track changed.
+        let prev_info = info.clone();
+        let next_metadata = fidl_media_types::Metadata {
+            properties: vec![fidl_media_types::Property {
+                label: fidl_media_types::METADATA_LABEL_TITLE.to_string(),
+                value: sample_title.clone(),
+            }],
+        };
+        info.update_metadata(next_metadata);
+        assert_eq!(Some(sample_title), info.title);
+        assert_eq!(None, info.genre);
+        assert!(prev_info.track_changed(&info));
+
+        // Updating with empty metadata clears all metadata fields.
+        info.update_metadata(fidl_media_types::Metadata { properties: vec![] });
+        assert!(!info.has_metadata());
     }
 
     #[fuchsia::test]
@@ -675,7 +698,7 @@ mod tests {
         info.update_media_info(None, Some(metadata));
         assert_eq!(None, info.playing_time);
         assert_eq!(Some(sample_title), info.title);
-        assert_eq!(0, info.get_track_id());
+        assert!(info.has_metadata());
     }
 
     #[fuchsia::test]
@@ -952,6 +975,12 @@ mod tests {
             ..Default::default()
         }
         .into();
+
+        // Supported event_id.
+        let event_id = fidl_avrcp::NotificationEvent::TrackChanged;
+        let expected: Notification =
+            fidl_avrcp::Notification { track_id: Some(1000), ..Default::default() }.into();
+        assert_eq!(expected, notif.only_event(&event_id));
 
         // Supported event_id.
         let event_id = fidl_avrcp::NotificationEvent::TrackPosChanged;

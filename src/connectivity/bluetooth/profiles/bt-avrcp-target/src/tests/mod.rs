@@ -482,9 +482,10 @@ fn test_media_and_avrcp_listener() -> Result<(), Error> {
         assert_eq!(Ok(()), res.map_err(|e| format!("{}", e)));
 
         // We expect the `watch` future to resolve now that an update has been received.
+        // `session2` already claimed track_id 1, so `session1`'s first track receives track_id 2.
         assert_eq!(
             watch.await.map_err(|e| format!("{e}")),
-            Ok(Ok(Notification { track_id: Some(0), ..Default::default() }))
+            Ok(Ok(Notification { track_id: Some(2), ..Default::default() }))
         );
 
         // Test the special case TrackPosChanged event.

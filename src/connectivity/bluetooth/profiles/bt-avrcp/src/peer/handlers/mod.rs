@@ -309,12 +309,17 @@ fn notification_response(
             ))
         }
         &NotificationEventId::EventTrackChanged => {
-            let mut track_id = notification.track_id.ok_or(StatusCode::InternalError)?;
-            // According to AVRCP 1.6.2 Section 6.7.2, Table 6.32, if Browsing is
-            // supported, then 0x0 is not allowed.
-            if is_browsing_supported && track_id == 0 {
-                track_id = 1;
-            }
+            let raw_track_id = notification.track_id.ok_or(StatusCode::InternalError)?;
+            // According to AVRCP 1.6.2 Section 6.7.2, Table 6.32:
+            // - u64::MAX indicates no track is currently selected.
+            // - If browsing is not supported and a track is selected, 0x0 must be returned.
+            // - If browsing is supported, 0x0 is not allowed; return a non-zero track UID.
+            let track_id = match (is_browsing_supported, raw_track_id) {
+                (_, u64::MAX) => u64::MAX,
+                (false, _) => 0,
+                (true, 0) => 1,
+                (true, id) => id,
+            };
             Box::new(TrackChangedNotificationResponse::new(track_id))
         }
         &NotificationEventId::EventAddressedPlayerChanged => {
@@ -877,6 +882,7 @@ mod test {
     };
     use fuchsia_bluetooth::profile::Psm;
     use futures::stream::StreamExt;
+    use test_case::test_case;
 
     #[derive(Debug)]
     struct MockAvcCommandResponse {
@@ -1922,6 +1928,33 @@ mod test {
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
             ])
         );
+    }
+
+    #[test_case(Some(42), false, 0 ; "selected_without_browsing")]
+    #[test_case(Some(u64::MAX), false, u64::MAX ; "no_track_without_browsing")]
+    #[test_case(Some(42), true, 42 ; "selected_with_browsing")]
+    #[test_case(Some(0), true, 1 ; "zero_rewritten_with_browsing")]
+    #[test_case(Some(u64::MAX), true, u64::MAX ; "no_track_with_browsing")]
+    #[fuchsia::test]
+    fn track_changed_notification_response_formats_track_id(
+        input_track_id: Option<u64>,
+        supports_browsing: bool,
+        expected_wire_id: u64,
+    ) {
+        let notif = Notification { track_id: input_track_id, ..Default::default() };
+        let encoded = notification_response(
+            &notif,
+            &NotificationEventId::EventTrackChanged,
+            supports_browsing,
+        )
+        .expect("notification response")
+        .encode_packet()
+        .expect("encode packet");
+
+        let expected = TrackChangedNotificationResponse::new(expected_wire_id)
+            .encode_packet()
+            .expect("encode expected");
+        assert_eq!(encoded, expected);
     }
 
     /// test we get a command and it responds as expected.

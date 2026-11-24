@@ -101,17 +101,12 @@ impl NotificationData {
                 Ok(self.current_value.application_settings != new_value.application_settings)
             }
             fidl_avrcp::NotificationEvent::TrackChanged => {
-                // TODO(https://fxbug.dev/42055505): be able to use track_id alone
-                match (&new_value.media_info, &self.current_value.media_info) {
-                    (None, None) => Ok(false),
-                    (Some(_), None) | (None, Some(_)) => Ok(true),
-                    (Some(new), Some(old)) => Ok(old.track_changed(new)),
-                }
+                Ok(self.current_value.track_id != new_value.track_id)
             }
             fidl_avrcp::NotificationEvent::TrackPosChanged => {
                 let flag = self.current_value.pos != new_value.pos
                     || self.current_value.status != new_value.status
-                    || self.current_value.media_info != new_value.media_info
+                    || self.current_value.track_id != new_value.track_id
                     || self
                         .expected_response_time
                         .is_some_and(|t| fasync::MonotonicInstant::now() >= t);
@@ -161,7 +156,6 @@ impl Debug for NotificationData {
 mod tests {
     use super::*;
 
-    use crate::media::media_types::MediaInfo;
     use crate::tests::generate_empty_watch_notification;
 
     use fidl::endpoints::create_proxy_and_stream;
@@ -190,13 +184,48 @@ mod tests {
             .into();
             let data = NotificationData::new(
                 fidl_avrcp::NotificationEvent::TrackChanged,
-                prev_value,
+                prev_value.clone(),
                 0,
                 None,
                 responder,
             );
 
-            let mut curr_value: Notification = fidl_avrcp::Notification {
+            assert_eq!(
+                data.notification_value_changed(
+                    &fidl_avrcp::NotificationEvent::TrackChanged,
+                    &prev_value,
+                )
+                .unwrap(),
+                false
+            );
+            assert_eq!(
+                data.notification_value_changed(
+                    &fidl_avrcp::NotificationEvent::TrackPosChanged,
+                    &prev_value,
+                )
+                .unwrap(),
+                false
+            );
+
+            let track_only_changed = Notification { track_id: Some(800), ..prev_value };
+            assert_eq!(
+                data.notification_value_changed(
+                    &fidl_avrcp::NotificationEvent::TrackChanged,
+                    &track_only_changed,
+                )
+                .unwrap(),
+                true
+            );
+            assert_eq!(
+                data.notification_value_changed(
+                    &fidl_avrcp::NotificationEvent::TrackPosChanged,
+                    &track_only_changed,
+                )
+                .unwrap(),
+                true
+            );
+
+            let curr_value: Notification = fidl_avrcp::Notification {
                 status: Some(fidl_avrcp::PlaybackStatus::Playing),
                 track_id: Some(800),
                 pos: Some(12345),
@@ -209,8 +238,6 @@ mod tests {
                 ..Default::default()
             }
             .into();
-
-            curr_value.media_info = Some(MediaInfo::default());
 
             let res1 = data.notification_value_changed(
                 &fidl_avrcp::NotificationEvent::PlaybackStatusChanged,
