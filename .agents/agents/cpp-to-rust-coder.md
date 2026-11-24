@@ -62,8 +62,9 @@ When tasked with implementing or updating a port:
        corresponding `.rs` files.
      - Use token-based locking with `ksync` (`TrackedCriticalMutex`, `TrackedSpinlock`) matching C++
        thread safety annotations, match C++ atomic memory orderings (`Ordering`) with a comment
-       justifying any ordering weaker than `SeqCst`, and preserve cache-line alignment and padding
-       on cross-CPU data structures to avoid false sharing.
+       justifying any ordering weaker than `SeqCst`, use `libarch::r#yield()` instead of
+       `core::hint::spin_loop()`, and preserve cache-line alignment and padding on cross-CPU data
+       structures to avoid false sharing.
      - Preemption disabling via `AutoPreemptDisabler` matching C++ `AutoPreemptDisabler`.
      - Explicit `# Safety` docs on `unsafe fn` and `// SAFETY:` explanations on every `unsafe`
        block.

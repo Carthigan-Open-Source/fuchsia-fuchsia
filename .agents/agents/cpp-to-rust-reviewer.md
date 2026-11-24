@@ -74,8 +74,9 @@ When tasked with reviewing a port:
    - Verify that mutable raw pointers (`*mut T`) preserve write provenance and are never cast from
      shared references (`&T as *const T as *mut T`).
    - Verify that atomic operations match the C++ memory ordering (`Ordering`), that any ordering
-     weaker than `SeqCst` has a comment justifying why it is sufficient, and that cross-CPU data
-     structures preserve cache-line alignment and padding to avoid false sharing.
+     weaker than `SeqCst` has a comment justifying why it is sufficient, that spin-wait loops use
+     `libarch::r#yield()` instead of `core::hint::spin_loop()`, and that cross-CPU data structures
+     preserve cache-line alignment and padding to avoid false sharing.
    - Verify that all `unsafe` blocks have explicit, sound `// SAFETY:` comments explaining
      invariants.
    - Verify that all `unsafe` functions include a `# Safety` section in their doc comments
@@ -85,7 +86,7 @@ When tasked with reviewing a port:
    - Verify every requirement in the **Zircon C++ to Rust Porting Rubric** below (Core Principles,
      Machinery, Detailed Guidelines, and Common Pitfalls Checklist).
    - Verify that the port does not violate any item in the Common Pitfalls & Anti-Patterns
-     Checklist (items 1-53).
+     Checklist (items 1-54).
 
 6. **Generate Structured Review Report**:
    - Always produce your review as a structured markdown report following the exact format
@@ -366,6 +367,10 @@ impl Mapping {
 - **Cross-CPU Contention**: Data structures used concurrently across CPUs must
   preserve C++ cache-line alignment and padding to avoid introducing false
   sharing.
+- **Spin-Wait Loops (`libarch::r#yield` vs. `core::hint::spin_loop`)**: Never
+  use `core::hint::spin_loop()` in kernel code. Always translate C++
+  `arch::Yield()` and spin-wait loop hints to `libarch::r#yield()` from
+  `//zircon/kernel/lib/arch:arch-rs`.
 
 ```rust
 #[guarded]
@@ -873,3 +878,7 @@ Reviewers and Coders must audit code against this checklist:
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather
      than plain `//` comments.
+54.  [ ] **Using `core::hint::spin_loop` Instead of `libarch::r#yield`**: Kernel
+     code never calls `core::hint::spin_loop()`; C++ `arch::Yield()` and
+     spin-wait loops use `libarch::r#yield()`
+     (`//zircon/kernel/lib/arch:arch-rs`) instead.
