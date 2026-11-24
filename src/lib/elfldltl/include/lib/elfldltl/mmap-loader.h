@@ -128,6 +128,8 @@ static_assert(MmapperApi<PosixMmapper>);
 template <MmapperApi Mmapper = PosixMmapper>
 class MmapLoader {
  public:
+  using LoadFile = Mmapper::File;
+
   // This is returned by Commit(), which completes the use of an MmapLoader.
   // It represents the capability to apply RELRO protections to a loaded image.
   // Unlike the MmapLoader object itself, its lifetime is not tied to the image

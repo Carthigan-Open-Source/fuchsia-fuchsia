@@ -149,7 +149,7 @@ template <class OptionalResult, typename T>
 concept OptionalOwnedResult = OwnedResult<OptionalOf<OptionalResult>, T>;
 
 // The ReadFromFile<T> reads a single datum of fixed size.  If this aspect of
-// the File API is used alone then on allocation is required.  However, the
+// the File API is used alone then no allocation is required.  However, the
 // return value is nonetheless an owning object that (presumably) must be kept
 // alive as long it's used as const T&.  It also must be presumed valid only
 // during the lifetime of the File object itself.  Or it might just be T--but

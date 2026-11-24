@@ -5,24 +5,61 @@
 #ifndef LIB_LD_DECODED_MODULE_IN_MEMORY_H_
 #define LIB_LD_DECODED_MODULE_IN_MEMORY_H_
 
+#include <lib/elfldltl/layout.h>
 #include <lib/elfldltl/load.h>
 #include <lib/elfldltl/memory.h>
 #include <lib/elfldltl/relocation.h>
 #include <lib/elfldltl/soname.h>
 #include <lib/elfldltl/static-vector.h>
 
+#include <concepts>
+
 #include "decoded-module.h"
 #include "load.h"
 
 namespace ld {
 
+// This API is met by classes in <lib/elfldltl/mmap-loader.h> and
+// <lib/elfldltl/vmar-loader.h> to map an ELF module into memory.  Some
+// Diagnostics API and some elfldltl::LoadInfo type are used along
+
+template <class Loader, class Elf, class Diagnostics, class LoadInfo>
+concept LoaderApi = requires(Loader loader, Diagnostics& diag,  //
+                             const LoadInfo& load_info) {
+  requires elfldltl::ElfApi<Elf>;
+
+  // This is the type passed to Load() representing the underlying file.
+  typename Loader::LoadFile;
+
+  // Returns the system page size that will be used for ELF mapping.
+  { loader.page_size() } -> std::convertible_to<typename Elf::size_type>;
+
+  {
+    // Maps segments into the address space according to load_info.
+    loader.Load(diag, load_info, std::declval<typename Loader::LoadFile>())
+  } -> std::convertible_to<bool>;
+
+  // After successful Load(), returns the load bias chosen.
+  { loader.load_bias() } -> std::convertible_to<typename Elf::size_type>;
+
+  // After successful Load(), Returns a Memory API object.
+  { loader.memory() } -> elfldltl::MemoryReader<typename Elf::size_type, typename Elf::Phdr>;
+};
+
+// The regular elfldltl File API is used for loading, but also requires the
+// borrow() method for the underlying file to pass the corresponding Loader.
+template <class File, class Elf, class Loader, class PhdrAllocator>
+concept LoaderFileApi = requires(const File& file) {
+  requires elfldltl::FileApiForLoad<File, Elf, PhdrAllocator>;
+
+  { file.borrow() } -> std::convertible_to<typename Loader::LoadFile>;
+};
+
 // This is a subclass of ld::DecodedModule specifically for decoding a module
-// by loading it with a Loader API object (see <lib/elfldltl/mmap-loader.h> and
-// <lib/elfldltl/vmar-loader.h>), and then decoding its metadata segments in
-// place in the current process's own memory.
-//
-// The LoadFromFile method uses the Loader and File template APIs to populate
-// load_info() and the vaddr / phdrs parts of module().
+// by loading it with a LoaderApi object, and then decoding its metadata
+// segments in place in the current process's own memory.  The LoadFromFile
+// method uses the Loader and File template APIs to populate load_info() and
+// the vaddr / phdrs parts of module().
 
 template <class ElfLayout = elfldltl::Elf<>,
           template <typename> class SegmentContainer =
@@ -86,6 +123,8 @@ class DecodedModuleInMemory : public DecodedModule<ElfLayout, SegmentContainer, 
   // FixedPhdrAllocator object that outlives the return value.
   template <class Diagnostics, class Loader, class File, typename PhdrAllocator,
             class... PhdrObservers>
+    requires(LoaderApi<Loader, Elf, Diagnostics, LoadInfo> &&
+             LoaderFileApi<File, Elf, Loader, PhdrAllocator>)
   constexpr auto LoadFromFile(Diagnostics& diag, Loader& loader, File&& file,
                               PhdrAllocator&& phdr_allocator,
                               PhdrObservers&&... phdr_observers)

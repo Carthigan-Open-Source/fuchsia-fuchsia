@@ -32,6 +32,8 @@ namespace elfldltl {
 /// destroyed without calling other methods.
 class VmarLoader {
  public:
+  using LoadFile = zx::unowned_vmo;
+
   // This is returned by Commit(), which completes the use of an VmarLoader.
   // It represents the capability to apply RELRO protections to a loaded image.
   // Unlike the VmarLoader object itself, its lifetime is not tied to the image

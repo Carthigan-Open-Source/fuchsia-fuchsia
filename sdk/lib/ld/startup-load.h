@@ -60,6 +60,23 @@ struct StartupLoadResult {
 
 inline constexpr LocalRuntimeTlsDescResolver kTlsDescResolver{};
 
+// This is used with ld::DecodedModuleInMemory::LoadFromFile.
+template <class Diagnostics, typename ScratchAllocator>
+struct StartupPhdrAllocator {
+  std::optional<std::span<Phdr>> operator()(size_t count) {
+    if (count > kMaxPhdrs) [[unlikely]] {
+      return std::nullopt;
+    }
+    fbl::AllocChecker ac;
+    Phdr* phdrs = new (scratch, ac) Phdr[count];
+    CheckAlloc(diag, ac, "program headers");
+    return std::span{phdrs, count};
+  }
+
+  Diagnostics& diag;
+  ScratchAllocator& scratch;
+};
+
 // StartupLoadModule is the LoadModule type used in the startup dynamic linker.
 // Its LoadInfo uses fixed storage bounded by kMaxSegments.  The Module is
 // allocated separately using the initial-exec allocator.
@@ -104,7 +121,9 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   // into the link_map list before the next Load call allocates the next one.
   // The scratch allocator is used for data only needed during startup, such as
   // the program headers read from the file.
-  template <class ScratchAllocator, class Allocator, class File, class... PhdrObservers>
+  template <class ScratchAllocator, class Allocator,
+            elfldltl::FileApiForLoad<Elf, StartupPhdrAllocator<Diagnostics, ScratchAllocator>> File,
+            class... PhdrObservers>
   [[nodiscard]] StartupLoadResult Load(Diagnostics& diag, ScratchAllocator& scratch,
                                        Allocator& allocator, File&& file, uint32_t symbolizer_modid,
                                        size_type& max_tls_modid,
@@ -128,16 +147,8 @@ struct StartupLoadModule : public StartupLoadModuleBase,
     // stack, since the startup stack is very small.  Note that module().phdrs
     // might remain empty if the phdrs aren't in the load image, so
     // DecodeFromMemory will keep using the copy read from the file instead.
-    auto phdr_allocator = [&diag, &scratch](size_t count) -> std::optional<std::span<Phdr>> {
-      if (count > kMaxPhdrs) [[unlikely]] {
-        return std::nullopt;
-      }
-      fbl::AllocChecker ac;
-      Phdr* phdrs = new (scratch, ac) Phdr[count];
-      CheckAlloc(diag, ac, "program headers");
-      return std::span{phdrs, count};
-    };
-    auto headers = decoded().LoadFromFile(diag, loader_, std::forward<File>(file), phdr_allocator,
+    auto headers = decoded().LoadFromFile(diag, loader_, std::forward<File>(file),
+                                          StartupPhdrAllocator{diag, scratch},
                                           std::forward<PhdrObservers>(phdr_observers)...);
     if (!headers) [[unlikely]] {
       return {};
