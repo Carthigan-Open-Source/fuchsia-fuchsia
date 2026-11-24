@@ -20,6 +20,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/devices/adc/drivers/adc:target_tests",
+        "//src/devices/bin/driver-host:tests",
         "//src/devices/bin/driver_debug/tests",
         "//src/devices/bin/driver_playground:tests",
         "//src/devices/bin/driver_runtime:tests",

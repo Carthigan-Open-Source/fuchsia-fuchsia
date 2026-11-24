@@ -1,0 +1,235 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":driver-host-unittests"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+# @bazel2gn:transformer=file_paths
+_BIN_COMMON_SRCS = [
+    "src/conversion.rs",
+    "src/driver.rs",
+    "src/driver_host.rs",
+    "src/loader.rs",
+    "src/main.rs",
+    "src/modules.rs",
+    "src/utils.rs",
+]
+
+# @bazel2gn:transformer=deps
+_BIN_COMMON_DEPS = [
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_next",
+    "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust_next",
+    "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+    "//sdk/fidl/fuchsia.data:fuchsia.data_rust_next",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+    "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust_next",
+    "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+    "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_rust",
+    "//sdk/lib/async/rust/scope_dispatcher",
+    "//sdk/lib/driver/component/rust",
+    "//sdk/lib/driver/runtime/rust",
+    "//sdk/lib/driver/runtime/rust/env",
+    "//sdk/lib/driver/runtime/rust/fdf_sys",
+    "//sdk/lib/driver/runtime/rust/fidl",
+    "//sdk/lib/scheduler/rust",
+    "//sdk/rust/zx",
+    "//src/lib/debug/rust",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/driver_symbols:driver_symbols_rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
+    "//src/lib/trace/rust:trace-provider",
+    "//src/memory/lib/scudo:rust",
+    "//src/sys/lib/namespace",
+    "//src/sys/lib/stdout-to-debuglog/rust",
+    "//src/sys/lib/task-exceptions",
+    "//third_party/rust_crates/vendor:anyhow",
+    "//third_party/rust_crates/vendor:futures",
+    "//third_party/rust_crates/vendor:libc",
+    "//third_party/rust_crates/vendor:log",
+]
+
+# @bazel2gn:transformer=deps
+_BIN_COMMON_LINK_DEPS = [
+    "//src/devices/lib/driver-host-passive-abi",
+]
+
+rustc_binary(
+    name = "bin",
+    srcs = _BIN_COMMON_SRCS,
+    binary_name = "driver-host",
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    link_deps = _BIN_COMMON_LINK_DEPS + [
+        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
+        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
+        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
+        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+    ],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = _BIN_COMMON_DEPS,
+)
+
+rustc_binary(
+    name = "bin_with_heapdump",
+    srcs = _BIN_COMMON_SRCS,
+    binary_name = "driver-host-with-heapdump",
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    link_deps = _BIN_COMMON_LINK_DEPS + [
+        "//src/memory/heapdump/instrumentation:autobind",
+        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
+        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
+        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
+        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+    ],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = _BIN_COMMON_DEPS,
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "driver-host",
+)
+
+fx_packaged_binary(
+    name = "bin_with_heapdump_packaged",
+    binary = ":bin_with_heapdump",
+    binary_name = "driver-host-with-heapdump",
+)
+
+# `fx_component_manifest` omits `includes` in GN (`cmc` discovers shards via depfile).
+# @bazel2gn:skip
+_MANIFEST_INCLUDES = [
+    "meta/driver_host.shard.cml",
+    "//sdk/lib/inspect:client.shard",
+    "//sdk/lib/syslog:client.shard",
+]
+
+fx_component_manifest(
+    name = "component_manifest",
+    component_name = "driver_host",
+    includes = _MANIFEST_INCLUDES,
+    manifest = "meta/driver_host.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "next_component_manifest",
+    component_name = "driver_host_next",
+    includes = _MANIFEST_INCLUDES,
+    manifest = "meta/driver_host_next.cml",
+)
+
+fx_component(
+    name = "next_component",
+    compiled_manifest = ":next_component_manifest",
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+        "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:__pkg__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "component_with_heapdump_manifest",
+    component_name = "driver_host",
+    includes = _MANIFEST_INCLUDES,
+    manifest = "meta/driver_host_with_heapdump.cml",
+)
+
+fx_component(
+    name = "component_with_heapdump",
+    compiled_manifest = ":component_with_heapdump_manifest",
+    deps = [":bin_with_heapdump_packaged"],
+)
+
+fx_component_manifest(
+    name = "next_component_with_heapdump_manifest",
+    component_name = "driver_host_next",
+    includes = _MANIFEST_INCLUDES,
+    manifest = "meta/driver_host_next_with_heapdump.cml",
+)
+
+fx_component(
+    name = "next_component_with_heapdump",
+    compiled_manifest = ":next_component_with_heapdump_manifest",
+    deps = [":bin_with_heapdump_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "driver_host",
+    components = [
+        ":component",
+        ":next_component",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "package_with_heapdump",
+    package_name = "driver_host",
+    components = [
+        ":component_with_heapdump",
+        ":next_component_with_heapdump",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_test(
+    name = "bin_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":bin",
+    # Sets GN `output_name` via `bazel2gn` to match the previous `bin_test`
+    # generated by `with_unit_tests = true`.
+    crate_name = "driver_host_bin_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/async/rust"],
+)
+
+fx_unittest_package(
+    name = "driver-host-unittests",
+    max_log_severity = "ERROR",
+    unit_tests = [":bin_test"],
+)
