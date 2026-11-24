@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -92,4 +96,11 @@ fx_component(
     compiled_manifest = ":manifest",
     visibility = ["//src/storage:__subpackages__"],
     deps = [":fvm_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "fvm2",
+    components = [":fvm-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

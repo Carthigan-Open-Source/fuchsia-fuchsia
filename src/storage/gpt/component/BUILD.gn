@@ -50,8 +50,9 @@ fuchsia_unittest_component("gpt-component-test") {
   deps = [ ":lib_test" ]
 }
 
-# Kept in GN because :component transitively depends on rustc_dylib
-# //src/storage/lib/vfs/rust:vfs.
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "gpt2"
   deps = [ ":component" ]
