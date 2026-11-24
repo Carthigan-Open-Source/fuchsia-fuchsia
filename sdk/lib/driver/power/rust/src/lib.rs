@@ -442,6 +442,7 @@ mod tests {
     use fuchsia_component::server::ServiceFs;
     use futures::StreamExt;
     use futures::channel::oneshot;
+    use std::cell::{Cell, RefCell};
 
     struct TestDriver {
         health_latch: HealthAlertLatch,
@@ -449,15 +450,15 @@ mod tests {
         resume_called: Arc<AtomicBool>,
         suspend_enabled: bool,
         stop_called: Arc<AtomicBool>,
-        health_check_called: AtomicBool,
-        stall_timeout: fuchsia_sync::Mutex<Option<MonotonicDuration>>,
-        suspend_blocker: fuchsia_sync::Mutex<Option<oneshot::Receiver<()>>>,
-        resume_blocker: fuchsia_sync::Mutex<Option<oneshot::Receiver<()>>>,
-        on_ping_entered: fuchsia_sync::Mutex<Option<oneshot::Sender<()>>>,
-        ping_blocker: fuchsia_sync::Mutex<Option<oneshot::Receiver<()>>>,
-        on_stop_entered: fuchsia_sync::Mutex<Option<oneshot::Sender<()>>>,
-        stop_blocker: fuchsia_sync::Mutex<Option<oneshot::Receiver<()>>>,
-        deep_delay: fuchsia_sync::Mutex<Option<MonotonicDuration>>,
+        health_check_called: Cell<bool>,
+        stall_timeout: RefCell<Option<MonotonicDuration>>,
+        suspend_blocker: RefCell<Option<oneshot::Receiver<()>>>,
+        resume_blocker: RefCell<Option<oneshot::Receiver<()>>>,
+        on_ping_entered: RefCell<Option<oneshot::Sender<()>>>,
+        ping_blocker: RefCell<Option<oneshot::Receiver<()>>>,
+        on_stop_entered: RefCell<Option<oneshot::Sender<()>>>,
+        stop_blocker: RefCell<Option<oneshot::Receiver<()>>>,
+        deep_delay: RefCell<Option<MonotonicDuration>>,
     }
 
     impl Driver for TestDriver {
@@ -470,24 +471,24 @@ mod tests {
                 resume_called: Arc::new(AtomicBool::new(false)),
                 suspend_enabled: true,
                 stop_called: Arc::new(AtomicBool::new(false)),
-                health_check_called: AtomicBool::new(false),
-                stall_timeout: fuchsia_sync::Mutex::new(Some(MonotonicDuration::from_millis(20))),
-                suspend_blocker: fuchsia_sync::Mutex::new(None),
-                resume_blocker: fuchsia_sync::Mutex::new(None),
-                on_ping_entered: fuchsia_sync::Mutex::new(None),
-                ping_blocker: fuchsia_sync::Mutex::new(None),
-                on_stop_entered: fuchsia_sync::Mutex::new(None),
-                stop_blocker: fuchsia_sync::Mutex::new(None),
-                deep_delay: fuchsia_sync::Mutex::new(None),
+                health_check_called: Cell::new(false),
+                stall_timeout: RefCell::new(Some(MonotonicDuration::from_millis(20))),
+                suspend_blocker: RefCell::new(None),
+                resume_blocker: RefCell::new(None),
+                on_ping_entered: RefCell::new(None),
+                ping_blocker: RefCell::new(None),
+                on_stop_entered: RefCell::new(None),
+                stop_blocker: RefCell::new(None),
+                deep_delay: RefCell::new(None),
             })
         }
 
         async fn stop(self) {
             self.stop_called.store(true, Ordering::SeqCst);
-            if let Some(entered_tx) = self.on_stop_entered.lock().take() {
+            if let Some(entered_tx) = self.on_stop_entered.borrow_mut().take() {
                 let _ = entered_tx.send(());
             }
-            let rx = self.stop_blocker.lock().take();
+            let rx = self.stop_blocker.borrow_mut().take();
             if let Some(rx) = rx {
                 let _ = rx.await;
             }
@@ -497,13 +498,13 @@ mod tests {
             &self,
             request: HealthCheckRequest,
         ) -> Result<HealthCheckResponse, HealthCheckError> {
-            self.health_check_called.store(true, Ordering::SeqCst);
+            self.health_check_called.set(true);
             match request {
                 HealthCheckRequest::Ping => {
-                    if let Some(entered_tx) = self.on_ping_entered.lock().take() {
+                    if let Some(entered_tx) = self.on_ping_entered.borrow_mut().take() {
                         let _ = entered_tx.send(());
                     }
-                    let rx = self.ping_blocker.lock().take();
+                    let rx = self.ping_blocker.borrow_mut().take();
                     if let Some(rx) = rx {
                         let _ = rx.await;
                     }
@@ -520,7 +521,8 @@ mod tests {
                     ..Default::default()
                 }),
                 HealthCheckRequest::Deep => {
-                    let delay = (*self.deep_delay.lock()).ok_or(HealthCheckError::NotSupported)?;
+                    let delay =
+                        (*self.deep_delay.borrow()).ok_or(HealthCheckError::NotSupported)?;
                     fasync::Timer::new(fasync::MonotonicInstant::after(delay)).await;
                     Ok(HealthCheckResponse {
                         conditions: Some(vec![HealthCondition {
@@ -538,7 +540,7 @@ mod tests {
     impl SuspendableDriver for TestDriver {
         async fn suspend(&self) {
             self.suspend_called.store(true, Ordering::SeqCst);
-            let rx = self.suspend_blocker.lock().take();
+            let rx = self.suspend_blocker.borrow_mut().take();
             if let Some(rx) = rx {
                 let _ = rx.await;
             }
@@ -546,7 +548,7 @@ mod tests {
 
         async fn resume(&self) {
             self.resume_called.store(true, Ordering::SeqCst);
-            let rx = self.resume_blocker.lock().take();
+            let rx = self.resume_blocker.borrow_mut().take();
             if let Some(rx) = rx {
                 let _ = rx.await;
             }
@@ -557,13 +559,13 @@ mod tests {
         }
 
         fn power_transition_stall_timeout(&self) -> Option<MonotonicDuration> {
-            *self.stall_timeout.lock()
+            *self.stall_timeout.borrow()
         }
     }
 
     /// A suspendable driver that is neither `Send` nor `Sync`.
     struct LocalDriver {
-        transitions: std::rc::Rc<std::cell::Cell<u32>>,
+        transitions: std::rc::Rc<Cell<u32>>,
     }
 
     impl Driver for LocalDriver {
@@ -632,14 +634,16 @@ mod tests {
         );
 
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
-        let (test_driver_stop_called, test_driver_resume_called, test_driver_suspend_called) = {
-            let suspendable = driver_under_test.get_driver().expect("Failed to get driver");
-            (
-                suspendable.driver.stop_called.clone(),
-                suspendable.driver.resume_called.clone(),
-                suspendable.driver.suspend_called.clone(),
-            )
-        };
+        let (test_driver_stop_called, test_driver_resume_called, test_driver_suspend_called) =
+            driver_under_test
+                .run_on_driver(async |suspendable| {
+                    (
+                        suspendable.driver.stop_called.clone(),
+                        suspendable.driver.resume_called.clone(),
+                        suspendable.driver.suspend_called.clone(),
+                    )
+                })
+                .await;
 
         let runner_proxy = runner_client.into_proxy();
 
@@ -676,28 +680,30 @@ mod tests {
             },
         );
         let driver_under_test = harness.start_driver().await.expect("Failed to start driver");
-        let suspendable = driver_under_test.get_driver().expect("Failed to get driver");
+        driver_under_test
+            .run_on_driver(async |suspendable| {
+                assert!(!suspendable.health_check_called.get());
 
-        assert!(!suspendable.health_check_called.load(Ordering::SeqCst));
+                let result = <Suspendable<TestDriver> as Driver>::health_check(
+                    suspendable,
+                    HealthCheckRequest::Fast,
+                )
+                .await;
+                assert!(suspendable.health_check_called.get());
+                let response = result.expect("FAST is answered by the wrapped driver");
+                let conditions = response.conditions.expect("conditions");
+                assert_eq!(conditions.len(), 1);
+                assert_eq!(conditions[0].status, Some(HealthStatus::Degraded));
+                assert_eq!(conditions[0].reason_code.as_deref(), Some("TEST_DEGRADED"));
 
-        let result = <Suspendable<TestDriver> as Driver>::health_check(
-            suspendable,
-            HealthCheckRequest::Fast,
-        )
-        .await;
-        assert!(suspendable.health_check_called.load(Ordering::SeqCst));
-        let response = result.expect("FAST is answered by the wrapped driver");
-        let conditions = response.conditions.expect("conditions");
-        assert_eq!(conditions.len(), 1);
-        assert_eq!(conditions[0].status, Some(HealthStatus::Degraded));
-        assert_eq!(conditions[0].reason_code.as_deref(), Some("TEST_DEGRADED"));
-
-        let result = <Suspendable<TestDriver> as Driver>::health_check(
-            suspendable,
-            HealthCheckRequest::Deep,
-        )
-        .await;
-        assert_eq!(result, Err(HealthCheckError::NotSupported));
+                let result = <Suspendable<TestDriver> as Driver>::health_check(
+                    suspendable,
+                    HealthCheckRequest::Deep,
+                )
+                .await;
+                assert_eq!(result, Err(HealthCheckError::NotSupported));
+            })
+            .await;
 
         driver_under_test.stop_driver().await;
     }
@@ -749,7 +755,9 @@ mod tests {
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
 
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
-        *driver_under_test.get_driver().unwrap().driver.suspend_blocker.lock() = Some(unblock_rx);
+        driver_under_test
+            .run_on_driver(async move |d| *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx))
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("Failed to set level");
@@ -823,7 +831,9 @@ mod tests {
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
 
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
-        *driver_under_test.get_driver().unwrap().driver.suspend_blocker.lock() = Some(unblock_rx);
+        driver_under_test
+            .run_on_driver(async move |d| *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx))
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("Failed to set level");
@@ -883,11 +893,15 @@ mod tests {
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
 
         // 1. Inner driver raises BUS_TIMEOUT on its shared HealthAlertLatch before suspend stalls.
-        driver_under_test.get_driver().unwrap().driver.health_latch.raise(HealthCondition {
-            status: Some(HealthStatus::Degraded),
-            reason_code: Some("BUS_TIMEOUT".to_string()),
-            ..Default::default()
-        });
+        driver_under_test
+            .run_on_driver(async |d| {
+                d.driver.health_latch.raise(HealthCondition {
+                    status: Some(HealthStatus::Degraded),
+                    reason_code: Some("BUS_TIMEOUT".to_string()),
+                    ..Default::default()
+                })
+            })
+            .await;
         let initial_alert = driver_under_test.next_health_alert().await.expect("bus timeout alert");
         match initial_alert {
             HealthAlert::SelfFault(resp) => {
@@ -898,7 +912,9 @@ mod tests {
 
         // 2. Suspend stalls -> alert carries BOTH BUS_TIMEOUT and POWER_TRANSITION_STALLED.
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
-        *driver_under_test.get_driver().unwrap().driver.suspend_blocker.lock() = Some(unblock_rx);
+        driver_under_test
+            .run_on_driver(async move |d| *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx))
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("set level 1");
@@ -937,7 +953,7 @@ mod tests {
         }
 
         // 4. Inner driver clears BUS_TIMEOUT -> full OK recovery.
-        driver_under_test.get_driver().unwrap().driver.health_latch.clear("BUS_TIMEOUT");
+        driver_under_test.run_on_driver(async |d| d.driver.health_latch.clear("BUS_TIMEOUT")).await;
         let full_recovery = driver_under_test.next_health_alert().await.expect("full recovery");
         match full_recovery {
             HealthAlert::SelfFault(resp) => assert!(resp.conditions.is_none()),
@@ -957,10 +973,13 @@ mod tests {
 
         // Both `None` and `Some(ZERO)` opt out of stall reporting.
         for opt_out_timeout in [None, Some(MonotonicDuration::ZERO)] {
-            *driver_under_test.get_driver().unwrap().driver.stall_timeout.lock() = opt_out_timeout;
             let (opt_out_tx, opt_out_rx) = oneshot::channel::<()>();
-            *driver_under_test.get_driver().unwrap().driver.suspend_blocker.lock() =
-                Some(opt_out_rx);
+            driver_under_test
+                .run_on_driver(async move |d| {
+                    *d.driver.stall_timeout.borrow_mut() = opt_out_timeout;
+                    *d.driver.suspend_blocker.borrow_mut() = Some(opt_out_rx);
+                })
+                .await;
 
             let scope = fasync::Scope::new();
             let proxy_for_suspend = suspend_blocker_proxy.clone();
@@ -986,7 +1005,9 @@ mod tests {
         let suspend_blocker_proxy = blocker_rx.next().await.expect("registered SuspendBlocker");
 
         let (resume_tx, resume_rx) = oneshot::channel::<()>();
-        *driver_under_test.get_driver().unwrap().driver.resume_blocker.lock() = Some(resume_rx);
+        driver_under_test
+            .run_on_driver(async move |d| *d.driver.resume_blocker.borrow_mut() = Some(resume_rx))
+            .await;
 
         let scope = fasync::Scope::new();
         let after_resume_task = scope.compute(async move {
@@ -1034,11 +1055,12 @@ mod tests {
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
         let (_ping_hold_tx, ping_hold_rx) = oneshot::channel::<()>();
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
-        {
-            let inner = &driver_under_test.get_driver().unwrap().driver;
-            *inner.ping_blocker.lock() = Some(ping_hold_rx);
-            *inner.suspend_blocker.lock() = Some(unblock_rx);
-        }
+        driver_under_test
+            .run_on_driver(async move |d| {
+                *d.driver.ping_blocker.borrow_mut() = Some(ping_hold_rx);
+                *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx);
+            })
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("set level 1");
@@ -1082,11 +1104,13 @@ mod tests {
             },
         );
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
-        *driver_under_test.get_driver().unwrap().driver.deep_delay.lock() =
-            Some(MonotonicDuration::from_millis(140));
-
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
-        *driver_under_test.get_driver().unwrap().driver.suspend_blocker.lock() = Some(unblock_rx);
+        driver_under_test
+            .run_on_driver(async move |d| {
+                *d.driver.deep_delay.borrow_mut() = Some(MonotonicDuration::from_millis(140));
+                *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx);
+            })
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("set level 1");
@@ -1130,21 +1154,26 @@ mod tests {
             },
         );
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
-        driver_under_test.get_driver().unwrap().driver.health_latch.raise(HealthCondition {
-            status: Some(HealthStatus::Degraded),
-            reason_code: Some("BUS_TIMEOUT".to_string()),
-            ..Default::default()
-        });
+        driver_under_test
+            .run_on_driver(async |d| {
+                d.driver.health_latch.raise(HealthCondition {
+                    status: Some(HealthStatus::Degraded),
+                    reason_code: Some("BUS_TIMEOUT".to_string()),
+                    ..Default::default()
+                })
+            })
+            .await;
         let _initial_alert = driver_under_test.next_health_alert().await.expect("bus timeout");
 
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
         let (_ping_hold_tx, ping_hold_rx) = oneshot::channel::<()>();
-        {
-            let inner = &driver_under_test.get_driver().unwrap().driver;
-            *inner.suspend_blocker.lock() = Some(unblock_rx);
-            *inner.on_ping_entered.lock() = Some(unblock_tx);
-            *inner.ping_blocker.lock() = Some(ping_hold_rx);
-        }
+        driver_under_test
+            .run_on_driver(async move |d| {
+                *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx);
+                *d.driver.on_ping_entered.borrow_mut() = Some(unblock_tx);
+                *d.driver.ping_blocker.borrow_mut() = Some(ping_hold_rx);
+            })
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("set level 1");
@@ -1162,11 +1191,13 @@ mod tests {
         // the incomplete Ping must return Err(Timeout) rather than Ok([BUS_TIMEOUT]).
         let ping_res = driver_under_test.health_check(HealthCheckRequest::Ping).await;
         assert_eq!(ping_res, Err(HealthCheckError::Timeout));
-        if let Some(tx) =
-            driver_under_test.get_driver().unwrap().driver.on_ping_entered.lock().take()
-        {
-            let _ = tx.send(());
-        }
+        driver_under_test
+            .run_on_driver(async |d| {
+                if let Some(tx) = d.driver.on_ping_entered.borrow_mut().take() {
+                    let _ = tx.send(());
+                }
+            })
+            .await;
         set_level_task.await;
 
         let ping_after = driver_under_test
@@ -1193,17 +1224,18 @@ mod tests {
             },
         );
         let mut driver_under_test = harness.start_driver().await.expect("Failed to start driver");
-        let shared_latch = driver_under_test.get_driver().unwrap().health_latch.clone();
+        let shared_latch = driver_under_test.run_on_driver(async |d| d.health_latch.clone()).await;
 
         let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
         let (stop_entered_tx, stop_entered_rx) = oneshot::channel::<()>();
         let (stop_unblock_tx, stop_unblock_rx) = oneshot::channel::<()>();
-        {
-            let inner = &driver_under_test.get_driver().unwrap().driver;
-            *inner.suspend_blocker.lock() = Some(unblock_rx);
-            *inner.on_stop_entered.lock() = Some(stop_entered_tx);
-            *inner.stop_blocker.lock() = Some(stop_unblock_rx);
-        }
+        driver_under_test
+            .run_on_driver(async move |d| {
+                *d.driver.suspend_blocker.borrow_mut() = Some(unblock_rx);
+                *d.driver.on_stop_entered.borrow_mut() = Some(stop_entered_tx);
+                *d.driver.stop_blocker.borrow_mut() = Some(stop_unblock_rx);
+            })
+            .await;
 
         let runner_proxy = runner_client.into_proxy();
         runner_proxy.set_level(1).await.expect("set level 1");
