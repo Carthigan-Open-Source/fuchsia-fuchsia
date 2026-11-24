@@ -265,7 +265,7 @@ pub use internal::base::{
 pub use internal::counters::{IpCounters, Ipv6RxCounters};
 pub use internal::fragmentation::FragmentationCounters;
 pub use internal::gso::{
-    GsoCounters, GsoSourceCounters, MaybeSegmentableTransportSerializer,
+    GsoCounters, GsoError, GsoIpExt, GsoSourceCounters, MaybeSegmentableTransportSerializer,
     SegmentableTransportBuilder,
 };
 pub use internal::local_delivery::{
@@ -291,6 +291,7 @@ pub use internal::types::{
 pub mod testutil {
     pub use crate::internal::base::testutil::DualStackSendIpPacketMeta;
     pub use crate::internal::counters::testutil::IpCounterExpectations;
+    pub use crate::internal::gso::testutil::segment_packet_bytes;
     pub use crate::internal::local_delivery::testutil::FakeIpHeaderInfo;
     pub use crate::internal::routing::testutil::{
         add_route, del_device_routes, del_routes_to_subnet, set_rules,

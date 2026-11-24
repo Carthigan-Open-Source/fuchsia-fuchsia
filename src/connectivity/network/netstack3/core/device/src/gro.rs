@@ -1684,6 +1684,12 @@ where
     }
 }
 
+#[cfg(any(test, feature = "testutils"))]
+pub(crate) mod testutil {
+    /// The maximum number of concurrent flows tracked by GRO.
+    pub const GRO_MAX_ACTIVE_FLOWS: usize = super::MAX_ACTIVE_FLOWS;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

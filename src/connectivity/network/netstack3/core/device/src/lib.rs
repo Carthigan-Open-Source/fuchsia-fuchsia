@@ -141,4 +141,5 @@ pub use internal::state::{
 pub mod testutil {
     pub use crate::internal::base::testutil::DeviceCounterExpectations;
     pub use crate::internal::ethernet::testutil::IPV6_MIN_IMPLIED_MAX_FRAME_SIZE;
+    pub use crate::internal::gro::testutil::GRO_MAX_ACTIVE_FLOWS;
 }

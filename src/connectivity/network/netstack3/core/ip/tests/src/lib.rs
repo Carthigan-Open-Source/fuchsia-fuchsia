@@ -24,5 +24,6 @@ mod device {
 mod base;
 mod forwarding;
 mod gmp;
+mod gro_gso;
 mod icmp;
 mod socket;

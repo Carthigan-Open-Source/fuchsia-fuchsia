@@ -783,6 +783,41 @@ impl GsoSourceCounters {
     }
 }
 
+/// GSO test utilities.
+#[cfg(any(test, feature = "testutils"))]
+pub(crate) mod testutil {
+    use alloc::vec::Vec;
+
+    use netstack3_base::{GsoInfo, NetworkSerializationContext};
+    use packet::Serializer as _;
+
+    use super::{GsoError, GsoIpExt, segmenter_from_packet_bytes};
+
+    /// Segments the IP packet serialized in `packet_bytes` according to
+    /// `gso_info` and returns the serialized segments, in order.
+    ///
+    /// Returns a [`GsoError`] if the packet can't be segmented, e.g. if its
+    /// headers don't parse or it doesn't carry a segmentable transport.
+    ///
+    /// Panics if a segment fails to serialize.
+    pub fn segment_packet_bytes<I: GsoIpExt>(
+        packet_bytes: &[u8],
+        gso_info: GsoInfo,
+    ) -> Result<Vec<Vec<u8>>, GsoError> {
+        let segmenter = segmenter_from_packet_bytes::<I>(packet_bytes, gso_info)?;
+        Ok(segmenter
+            .map(|(segment, _has_more)| {
+                segment
+                    .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                    .map_err(|(err, _serializer)| err)
+                    .expect("serialize segment")
+                    .unwrap_b()
+                    .into_inner()
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
