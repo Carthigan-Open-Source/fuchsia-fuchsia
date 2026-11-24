@@ -18,6 +18,8 @@ DispatcherCoordinator& GetDispatcherCoordinator() {
 }
 
 uint32_t DispatcherCoordinator::options_ = 0;
+std::atomic_bool DispatcherCoordinator::stall_diagnostics_enabled_for_testing_ = false;
+
 // static
 void DispatcherCoordinator::WaitUntilDispatchersIdle() {
   std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
@@ -52,13 +54,17 @@ void DispatcherCoordinator::DumpDispatchers(std::vector<DumpState>* out_states) 
 }
 
 // static
-void DispatcherCoordinator::DumpThreads(std::vector<ThreadPool::ThreadInfo>* out_threads) {
+void DispatcherCoordinator::DumpThreads(std::vector<DispatcherLoop::ThreadInfo>* out_threads) {
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
   out_threads->clear();
-  coordinator.default_thread_pool_.DumpThreads(out_threads);
-  for (const auto& pool : coordinator.role_to_thread_pool_) {
-    pool.DumpThreads(out_threads);
+  for (auto& driver : coordinator.drivers_) {
+    driver.ForEachDispatcher([out_threads](Dispatcher& dispatcher) {
+      // Unmanaged dispatchers have no dedicated thread.
+      if (auto info = dispatcher.dispatcher_loop()->thread_info(); info.has_value()) {
+        out_threads->push_back(*std::move(info));
+      }
+    });
   }
 }
 
@@ -66,18 +72,28 @@ void DispatcherCoordinator::DumpThreads(std::vector<ThreadPool::ThreadInfo>* out
 void DispatcherCoordinator::WaitUntilDispatchersDestroyed() {
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
-  if (coordinator.AreAllDriversDestroyedLocked()) {
+  while (!coordinator.AreAllDriversDestroyedLocked()) {
+    coordinator.drivers_destroyed_event_.Wait(&coordinator.lock_);
+  }
+
+  // Also wait for the dedicated threads of the destroyed dispatchers to be joined. We cannot do
+  // this if we are running on the house-keeping thread (which joins the threads), or on a
+  // dispatcher thread (which may itself be waiting to be joined), as that would deadlock.
+  if (coordinator.IsHousekeepingThreadLocked() ||
+      thread_context::GetPortLoopDispatcher() != nullptr) {
     return;
   }
-  coordinator.drivers_destroyed_event_.Wait(&coordinator.lock_);
+  while (coordinator.num_pending_thread_reaps_ > 0) {
+    coordinator.thread_reaps_complete_event_.Wait(&coordinator.lock_);
+  }
 }
 
 // static
 zx_status_t DispatcherCoordinator::TestingRun(zx::time deadline, bool once) {
-  std::optional<ThreadPool>& unmanaged_thread_pool =
-      GetDispatcherCoordinator().unmanaged_thread_pool_;
-  if (unmanaged_thread_pool.has_value()) {
-    return unmanaged_thread_pool.value().loop()->Run(deadline, once);
+  std::optional<DispatcherLoop>& unmanaged_dispatcher_loop =
+      GetDispatcherCoordinator().unmanaged_dispatcher_loop_;
+  if (unmanaged_dispatcher_loop.has_value()) {
+    return unmanaged_dispatcher_loop.value().loop()->Run(deadline, once);
   }
 
   return ZX_ERR_BAD_STATE;
@@ -85,10 +101,10 @@ zx_status_t DispatcherCoordinator::TestingRun(zx::time deadline, bool once) {
 
 // static
 zx_status_t DispatcherCoordinator::TestingRunUntilIdle() {
-  std::optional<ThreadPool>& unmanaged_thread_pool =
-      GetDispatcherCoordinator().unmanaged_thread_pool_;
-  if (unmanaged_thread_pool.has_value()) {
-    return unmanaged_thread_pool.value().loop()->RunUntilIdle();
+  std::optional<DispatcherLoop>& unmanaged_dispatcher_loop =
+      GetDispatcherCoordinator().unmanaged_dispatcher_loop_;
+  if (unmanaged_dispatcher_loop.has_value()) {
+    return unmanaged_dispatcher_loop.value().loop()->RunUntilIdle();
   }
 
   return ZX_ERR_BAD_STATE;
@@ -96,19 +112,19 @@ zx_status_t DispatcherCoordinator::TestingRunUntilIdle() {
 
 // static
 void DispatcherCoordinator::TestingQuit() {
-  std::optional<ThreadPool>& unmanaged_thread_pool =
-      GetDispatcherCoordinator().unmanaged_thread_pool_;
-  if (unmanaged_thread_pool.has_value()) {
-    unmanaged_thread_pool.value().loop()->Quit();
+  std::optional<DispatcherLoop>& unmanaged_dispatcher_loop =
+      GetDispatcherCoordinator().unmanaged_dispatcher_loop_;
+  if (unmanaged_dispatcher_loop.has_value()) {
+    unmanaged_dispatcher_loop.value().loop()->Quit();
   }
 }
 
 // static
 zx_status_t DispatcherCoordinator::TestingResetQuit() {
-  std::optional<ThreadPool>& unmanaged_thread_pool =
-      GetDispatcherCoordinator().unmanaged_thread_pool_;
-  if (unmanaged_thread_pool.has_value()) {
-    return unmanaged_thread_pool.value().loop()->ResetQuit();
+  std::optional<DispatcherLoop>& unmanaged_dispatcher_loop =
+      GetDispatcherCoordinator().unmanaged_dispatcher_loop_;
+  if (unmanaged_dispatcher_loop.has_value()) {
+    return unmanaged_dispatcher_loop.value().loop()->ResetQuit();
   }
 
   return ZX_ERR_BAD_STATE;
@@ -133,6 +149,14 @@ zx_status_t DispatcherCoordinator::ShutdownDispatchersAsync(
       observer->handler(driver, observer);
       driver_state_ref->SetDriverShutdownComplete();
     };
+    if (dispatchers.empty()) {
+      // The shutdown callback will be posted to the housekeeping loop below, so make sure it is
+      // running before committing to the shutdown.
+      zx_status_t status = GetDispatcherCoordinator().EnsureHousekeepingThreadLocked();
+      if (status != ZX_OK) {
+        return status;
+      }
+    }
     // Set the driver state so that attempts to create new dispatchers on the driver
     // return an error.
     // If there are no dispatchers to shutdown, we will post a task to call the callback
@@ -148,11 +172,11 @@ zx_status_t DispatcherCoordinator::ShutdownDispatchersAsync(
                     [=]() { dispatcher->ShutdownAsync(); });
   }
   if (dispatchers.empty()) {
-    auto thread_pool = GetDispatcherCoordinator().default_thread_pool();
+    auto& coordinator = GetDispatcherCoordinator();
     ZX_ASSERT(shutdown_callback);
     // The dispatchers have already been shutdown and no calls to |NotifyDispatcherShutdown|
     // will occur, so we need to schedule the handler to be called.
-    async::PostTask(thread_pool->loop()->dispatcher(),
+    async::PostTask(coordinator.housekeeping_loop_.dispatcher(),
                     [callback = std::move(shutdown_callback)]() mutable { callback(); });
   }
   return ZX_OK;
@@ -286,47 +310,69 @@ zx_status_t DispatcherCoordinator::AddDispatcher(fbl::RefPtr<Dispatcher> dispatc
                                                  std::unique_ptr<EventWaiter> event_waiter) {
   fbl::AutoLock lock(&lock_);
 
-  ThreadPool* thread_pool = default_thread_pool();
-  if (scheduler_role != ThreadPool::kNoSchedulerRole) {
-    auto result = GetOrCreateThreadPoolLocked(scheduler_role);
-    if (result.is_error()) {
-      return result.status_value();
-    }
-    thread_pool = *result;
+  // Every managed dispatcher runs on its own dedicated thread with |scheduler_role| applied, so
+  // the role must be allowed for the driver creating the dispatcher.
+  if (scheduler_role != DispatcherLoop::kNoSchedulerRole &&
+      !AllowedSchedulerRoles::Get()->IsAllowed(scheduler_role)) {
+    return ZX_ERR_ACCESS_DENIED;
+  }
+  zx::result role_state = GetOrCreateRoleStateLocked(scheduler_role, /*check_allowed=*/false);
+  if (role_state.is_error()) {
+    return role_state.status_value();
   }
 
-  bool thread_pool_no_sync_calls =
-      thread_pool->scheduler_role_options() & FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS;
+  bool role_no_sync_calls = (*role_state)->options() & FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS;
   // don't allow a sync calls dispatcher that is also unsynchronized or running on a no sync calls
-  // thread pool.
-  if (dispatcher->allow_sync_calls() &&
-      (dispatcher->unsynchronized() || thread_pool_no_sync_calls)) {
+  // scheduler role.
+  if (dispatcher->allow_sync_calls() && (dispatcher->unsynchronized() || role_no_sync_calls)) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
   bool no_thread_migration = dispatcher->options() & FDF_DISPATCHER_OPTION_NO_THREAD_MIGRATION;
   // only allow limiting thread migration when on a no sync calls dispatcher *and* scheduler role
-  if (no_thread_migration && (!thread_pool_no_sync_calls || dispatcher->allow_sync_calls())) {
+  if (no_thread_migration && (!role_no_sync_calls || dispatcher->allow_sync_calls())) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  uint32_t dispatchers_before = thread_pool->num_dispatchers();
+  // Give the dispatcher its own loop and dedicated thread. If anything below fails, the thread
+  // will be stopped and joined when the caller drops its reference to |dispatcher|.
+  auto owned_dispatcher_loop =
+      std::make_unique<DispatcherLoop>(dispatcher.get(), scheduler_role, *role_state);
+  DispatcherLoop* dispatcher_loop = owned_dispatcher_loop.get();
+  dispatcher->SetOwnedDispatcherLoop(std::move(owned_dispatcher_loop));
 
-  // This may fail if the entire driver is being shut down by the driver host.
-  zx_status_t status = RegisterDispatcherLocked(dispatcher, thread_pool, std::move(event_waiter));
+  std::string thread_name = "fdf-dispatcher-thread-";
+  thread_name += dispatcher->name();
+  if (scheduler_role != DispatcherLoop::kNoSchedulerRole) {
+    thread_name += ':';
+    thread_name += scheduler_role;
+  }
+  zx_status_t status = dispatcher_loop->StartThread(thread_name);
   if (status != ZX_OK) {
     return status;
   }
 
-  if (scheduler_role != ThreadPool::kNoSchedulerRole && dispatchers_before == 0) {
-    status = async::PostTask(thread_pool->loop()->dispatcher(), [dispatcher]() mutable {
-      // Each thread in the thread pool will check whether it needs to set the scheduler
-      // role when it wakes up. If this is the first dispatcher, we might as well
-      // post a task so we can get the scheduler role set ASAP. Otherwise, if there
-      // are multiple dispatchers and threads, it becomes less likely that we would
-      // happen to post the task to a thread that doesn't already have the scheduler role set,
-      // so we'll leave any unset thread to set it's role on next wakeup.
-    });
+  // The house-keeping thread is responsible for joining the dispatcher's thread once it is
+  // destroyed.
+  status = EnsureHousekeepingThreadLocked();
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  // This may fail if the entire driver is being shut down by the driver host.
+  status = RegisterDispatcherLocked(dispatcher, std::move(event_waiter));
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  if (dispatcher->allow_sync_calls()) {
+    (*role_state)->IncrementAllowSyncCallDispatchers();
+  }
+
+  if (scheduler_role != DispatcherLoop::kNoSchedulerRole) {
+    // The dispatcher's thread will set its scheduler role the first time it wakes up. Post a task
+    // so that we get the scheduler role set ASAP.
+    status = async::PostTask(dispatcher_loop->loop()->dispatcher(), [] {});
     if (status != ZX_OK) {
       LOGF(ERROR, "Failed to post task to set scheduler role");
     }
@@ -339,47 +385,57 @@ zx_status_t DispatcherCoordinator::AddUnmanagedDispatcher(
     fbl::RefPtr<Dispatcher> dispatcher, std::unique_ptr<EventWaiter> event_waiter) {
   fbl::AutoLock lock(&lock_);
 
-  auto* thread_pool = GetOrCreateUnmanagedThreadPool();
-  return RegisterDispatcherLocked(dispatcher, thread_pool, std::move(event_waiter));
+  auto* dispatcher_loop = GetOrCreateUnmanagedDispatcherLoop();
+  dispatcher->SetDispatcherLoop(dispatcher_loop, dispatcher_loop->loop()->dispatcher());
+  return RegisterDispatcherLocked(dispatcher, std::move(event_waiter));
 }
 
 zx_status_t DispatcherCoordinator::RegisterDispatcherLocked(
-    fbl::RefPtr<Dispatcher> dispatcher, ThreadPool* thread_pool,
-    std::unique_ptr<EventWaiter> event_waiter) {
-  auto driver_state = drivers_.find(dispatcher->owner());
-  if (driver_state == drivers_.end()) {
-    auto new_driver_state = fbl::AdoptRef(new DriverState(dispatcher->owner()));
-    drivers_.insert(new_driver_state);
-    driver_state = drivers_.find(dispatcher->owner());
+    fbl::RefPtr<Dispatcher> dispatcher, std::unique_ptr<EventWaiter> event_waiter) {
+  fbl::RefPtr<DriverState> driver_state;
+  auto driver_state_iter = drivers_.find(dispatcher->owner());
+  if (driver_state_iter == drivers_.end()) {
+    // Don't insert the new driver state until we have succeeded, so that we don't leave behind an
+    // empty driver state on failure.
+    driver_state = fbl::AdoptRef(new DriverState(dispatcher->owner()));
   } else {
     // If the driver is shutting down, we should not allow creating new dispatchers.
-    if (driver_state->IsShuttingDown()) {
+    if (driver_state_iter->IsShuttingDown()) {
       return ZX_ERR_BAD_STATE;
     }
-  }
-
-  zx_status_t status = thread_pool->OnDispatcherAdded(*dispatcher);
-  if (status != ZX_OK) {
-    return status;
+    driver_state = fbl::RefPtr<DriverState>(&(*driver_state_iter));
   }
 
   dispatcher->SetEventWaiter(event_waiter.get());
-  status = EventWaiter::BeginWaitWithRef(std::move(event_waiter), dispatcher,
-                                         thread_pool->loop()->dispatcher());
+  zx_status_t status = EventWaiter::BeginWaitWithRef(
+      std::move(event_waiter), dispatcher, dispatcher->dispatcher_loop()->loop()->dispatcher());
   if (status != ZX_OK) {
-    thread_pool->OnDispatcherRemoved(*dispatcher);
-    if (thread_pool->num_dispatchers() == 0) {
-      DestroyThreadPool(thread_pool);
-    }
     dispatcher->SetEventWaiter(nullptr);
     return status;
   }
 
-  dispatcher->SetThreadPool(thread_pool, thread_pool->loop()->dispatcher());
+  if (!driver_state->InContainer()) {
+    drivers_.insert(driver_state);
+  }
   dispatcher->SetResumeRequester(driver_state->GetResumeRequester());
   driver_state->AddDispatcher(std::move(dispatcher));
 
   return ZX_OK;
+}
+
+zx::result<fbl::RefPtr<SchedulerRoleState>> DispatcherCoordinator::GetOrCreateRoleStateLocked(
+    std::string_view scheduler_role, bool check_allowed) {
+  auto iter = role_states_.find(scheduler_role);
+  if (iter != role_states_.end()) {
+    return zx::ok(iter->second);
+  }
+  if (check_allowed && scheduler_role != DispatcherLoop::kNoSchedulerRole &&
+      !AllowedSchedulerRoles::Get()->IsAllowed(scheduler_role)) {
+    return zx::error(ZX_ERR_ACCESS_DENIED);
+  }
+  auto role_state = fbl::MakeRefCounted<SchedulerRoleState>();
+  role_states_.emplace(std::string(scheduler_role), role_state);
+  return zx::ok(std::move(role_state));
 }
 
 // static
@@ -387,15 +443,11 @@ uint32_t DispatcherCoordinator::GetThreadLimit(std::string_view scheduler_role) 
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
 
-  auto thread_pool = coordinator.default_thread_pool();
-  if (scheduler_role != ThreadPool::kNoSchedulerRole) {
-    auto iter = coordinator.role_to_thread_pool_.find(std::string(scheduler_role));
-    if (iter == coordinator.role_to_thread_pool_.end()) {
-      return ThreadPool::kDefaultThreadLimit;
-    }
-    thread_pool = &(*iter);
+  auto iter = coordinator.role_states_.find(scheduler_role);
+  if (iter == coordinator.role_states_.end()) {
+    return DispatcherLoop::kDefaultThreadLimit;
   }
-  return thread_pool->thread_limit();
+  return iter->second->thread_limit();
 }
 
 // static
@@ -404,15 +456,16 @@ zx_status_t DispatcherCoordinator::SetThreadLimit(std::string_view scheduler_rol
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
 
-  auto thread_pool = coordinator.default_thread_pool();
-  if (scheduler_role != ThreadPool::kNoSchedulerRole) {
-    auto result = coordinator.GetOrCreateThreadPoolLocked(scheduler_role);
-    if (result.is_error()) {
-      return result.error_value();
-    }
-    thread_pool = *result;
+  zx::result role_state =
+      coordinator.GetOrCreateRoleStateLocked(scheduler_role, /*check_allowed=*/true);
+  if (role_state.is_error()) {
+    return role_state.error_value();
   }
-  return thread_pool->set_thread_limit(max_threads);
+  // The thread limit is only stored so that |fdf_env_get_thread_limit| can report it. It does not
+  // affect how many threads are spawned, as each managed dispatcher runs on its own dedicated
+  // thread.
+  (*role_state)->set_thread_limit(max_threads);
+  return ZX_OK;
 }
 
 // static
@@ -420,54 +473,109 @@ uint32_t DispatcherCoordinator::GetSchedulerRoleOpts(std::string_view scheduler_
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
 
-  auto thread_pool = coordinator.default_thread_pool();
-  if (scheduler_role != ThreadPool::kNoSchedulerRole) {
-    auto iter = coordinator.role_to_thread_pool_.find(std::string(scheduler_role));
-    if (iter == coordinator.role_to_thread_pool_.end()) {
-      return 0;
-    }
-    thread_pool = &(*iter);
+  auto iter = coordinator.role_states_.find(scheduler_role);
+  if (iter == coordinator.role_states_.end()) {
+    return 0;
   }
-  return thread_pool->scheduler_role_options();
+  return iter->second->options();
 }
 
 // static
 zx_status_t DispatcherCoordinator::SetSchedulerRoleOpts(std::string_view scheduler_role,
                                                         uint32_t opts) {
+  // reject unknown options
+  if ((opts & ~FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS) != 0) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   auto& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
 
-  auto thread_pool = coordinator.default_thread_pool();
-  if (scheduler_role != ThreadPool::kNoSchedulerRole) {
-    auto result = coordinator.GetOrCreateThreadPoolLocked(scheduler_role);
-    if (result.is_error()) {
-      return result.error_value();
-    }
-    thread_pool = *result;
+  zx::result role_state =
+      coordinator.GetOrCreateRoleStateLocked(scheduler_role, /*check_allowed=*/true);
+  if (role_state.is_error()) {
+    return role_state.error_value();
   }
-  return thread_pool->set_scheduler_role_options(opts);
+  // don't allow setting no-sync-calls if there's already an allow-sync-calls dispatcher.
+  if ((opts & FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS) &&
+      (*role_state)->allow_sync_call_dispatchers() != 0) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  (*role_state)->set_options(opts);
+  return ZX_OK;
 }
 
 zx_duration_mono_t DispatcherCoordinator::ScanThreadsForStalls() {
-  fbl::AutoLock lock(&lock_);
-  bool scan_again = default_thread_pool_.ScanThreadsForStalls();
-  // Thread safety note: It is important that thread pools be removed from this list before
-  // the threads in them stop so that this function won't try to access memory tied to the lifetime
-  // of the thread. If ASAN triggers anywhere in here, that means this invariant has been broken.
-  // See the comment in `ThreadWakeupPrologue` for more information.
-  for (auto& thread_pool : role_to_thread_pool_) {
-    scan_again = thread_pool.ScanThreadsForStalls() || scan_again;
+  // Clear the active flag before inspecting any threads. If a thread enters a dispatch after we
+  // have inspected it, it will observe the cleared flag and trigger the scanner again.
+  stall_scanner_active_.store(false);
+
+  zx::time current_time = zx::time(zx_clock_get_monotonic());
+  zx::time stalled_time = current_time - zx::msec(kStallTimeMs);
+  zx::time stale_time = current_time - zx::msec(kStaleTimeMs);
+  bool any_thread_busy = false;
+  {
+    fbl::AutoLock lock(&lock_);
+    // Thread safety note: A dispatcher's loop outlives the dispatcher's presence in
+    // |drivers_|, so it is safe to inspect it here.
+    for (auto& driver : drivers_) {
+      driver.ForEachDispatcher([&](Dispatcher& dispatcher) {
+        DispatcherLoop* dispatcher_loop = dispatcher.dispatcher_loop();
+        if (dispatcher_loop->is_unmanaged()) {
+          return;
+        }
+        zx::time timestamp(dispatcher_loop->task_entry_time());
+        if (timestamp == zx::time(0)) {
+          return;
+        }
+        any_thread_busy = true;
+        // TODO(468352723): Make these logs less annoying so they can be raised above DEBUG
+        if (timestamp < stalled_time && timestamp > stale_time) {
+          auto info = dispatcher_loop->thread_info();
+          LOGF(DEBUG, "Found a thread (id: %lu, name: '%s') that has been stalled for %ld ms",
+               info ? info->koid : ZX_KOID_INVALID, info ? info->name.c_str() : "",
+               (current_time - timestamp).to_msecs());
+        }
+      });
+    }
   }
-  // tell the caller to check again in half the stall time, so we worst-case to finding stalled
-  // threads in (stalltime*1.5).
-  if (!scan_again) {
+
+  if (!any_thread_busy) {
     return 0;
   }
+  // Tell the caller to check again in half the stall time, so we worst-case to finding stalled
+  // threads in (stalltime*1.5).
+  stall_scanner_active_.store(true);
   return zx::msec(kStallTimeMs / 2).get();
 }
 
 void DispatcherCoordinator::RegisterStallScanner(fdf_env_stall_scanner_t* stall_scanner) {
   stall_scanner_.store(stall_scanner);
+  // Make sure the next thread to enter a dispatch triggers the newly registered scanner.
+  stall_scanner_active_.store(false);
+}
+
+// static
+void DispatcherCoordinator::SetStallDiagnosticsEnabledForTesting(bool enabled) {
+  stall_diagnostics_enabled_for_testing_.store(enabled);
+}
+
+// static
+bool DispatcherCoordinator::AreStallDiagnosticsEnabled() {
+  // Stalls are only reported in DEBUG logs, so there is no need to wake the stall scanner, or for
+  // it to scan, unless those logs will be emitted.
+  return fdf_log::GetLogger().GetSeverity() <= FUCHSIA_LOG_DEBUG ||
+         stall_diagnostics_enabled_for_testing_.load(std::memory_order_relaxed);
+}
+
+void DispatcherCoordinator::MaybeTriggerStallScanner() {
+  if (!AreStallDiagnosticsEnabled()) {
+    return;
+  }
+  if (stall_scanner_active_.exchange(true)) {
+    return;
+  }
+  TriggerStallScanner();
 }
 
 void DispatcherCoordinator::TriggerStallScanner() {
@@ -556,10 +664,10 @@ void DispatcherCoordinator::RemoveDispatcher(Dispatcher& dispatcher) {
   auto driver_state = drivers_.find(dispatcher.owner());
   ZX_ASSERT(driver_state != drivers_.end());
 
-  auto thread_pool = dispatcher.thread_pool();
-  thread_pool->OnDispatcherRemoved(dispatcher);
-  if (thread_pool->num_dispatchers() == 0) {
-    DestroyThreadPool(thread_pool);
+  auto dispatcher_loop = dispatcher.dispatcher_loop();
+  if (!dispatcher_loop->is_unmanaged()) {
+    dispatcher_loop->OnDispatcherRemoved();
+    ReapDispatcherThreadLocked(fbl::RefPtr<Dispatcher>(&dispatcher));
   }
 
   driver_state->RemoveDispatcher(dispatcher);
@@ -574,16 +682,59 @@ void DispatcherCoordinator::RemoveDispatcher(Dispatcher& dispatcher) {
   }
 }
 
+void DispatcherCoordinator::ReapDispatcherThreadLocked(fbl::RefPtr<Dispatcher> dispatcher) {
+  // |RemoveDispatcher| may be called on the dispatcher's own thread (e.g. if the dispatcher is
+  // destroyed from within its shutdown observer), so we cannot join with the thread here.
+  // Instead, the house-keeping thread will wait for the dispatcher's thread to finish its current
+  // port packet dispatch (including the epilogue), and then join it. We hold a reference to the
+  // dispatcher until then, so that the dispatcher outlives the thread.
+  num_pending_thread_reaps_++;
+  zx_status_t status = async::PostTask(housekeeping_loop_.dispatcher(),
+                                       [this, dispatcher = std::move(dispatcher)]() mutable {
+                                         dispatcher->dispatcher_loop()->ShutdownLoop();
+                                         dispatcher.reset();
+
+                                         fbl::AutoLock lock(&lock_);
+                                         ZX_ASSERT(num_pending_thread_reaps_ > 0);
+                                         if (--num_pending_thread_reaps_ == 0) {
+                                           thread_reaps_complete_event_.Broadcast();
+                                         }
+                                       });
+  if (status != ZX_OK) {
+    // This should only happen if the house-keeping loop has been shut down, which only happens
+    // when the coordinator itself is being destroyed.
+    LOGF(WARNING, "Failed to schedule joining a dispatcher thread: %s",
+         zx_status_get_string(status));
+    num_pending_thread_reaps_--;
+  }
+}
+
+zx_status_t DispatcherCoordinator::EnsureHousekeepingThreadLocked() {
+  if (housekeeping_thread_.has_value()) {
+    return ZX_OK;
+  }
+  thrd_t thread;
+  zx_status_t status = housekeeping_loop_.StartThread("fdf-env-housekeeping", &thread);
+  if (status != ZX_OK) {
+    return status;
+  }
+  housekeeping_thread_ = thread;
+  return ZX_OK;
+}
+
+bool DispatcherCoordinator::IsHousekeepingThreadLocked() {
+  return housekeeping_thread_.has_value() && thrd_equal(thrd_current(), *housekeeping_thread_);
+}
+
 zx_status_t DispatcherCoordinator::Start(uint32_t options) {
   DispatcherCoordinator& coordinator = GetDispatcherCoordinator();
   fbl::AutoLock lock(&coordinator.lock_);
-  auto thread_pool = coordinator.default_thread_pool();
-  if (thread_pool->num_threads() != 0) {
+  if (coordinator.housekeeping_thread_.has_value()) {
     return ZX_ERR_BAD_STATE;
   }
   options_ = options;
-  // pre-start the first dispatcher thread
-  return thread_pool->AddThread();
+  // Pre-start the house-keeping thread. Dispatcher threads are started as dispatchers are created.
+  return coordinator.EnsureHousekeepingThreadLocked();
 }
 
 // static
@@ -593,81 +744,33 @@ void DispatcherCoordinator::EnvReset() {
 }
 
 void DispatcherCoordinator::Reset() {
-  fbl::WAVLTree<std::string, std::unique_ptr<ThreadPool>> role_pools;
   {
     fbl::AutoLock al(&lock_);
     ZX_ASSERT(drivers_.is_empty());
-    role_pools = std::move(role_to_thread_pool_);
   }
 
-  for (auto& pool : role_pools) {
-    pool.Reset();
-  }
-  role_pools.clear();
+  // Stop the house-keeping thread, and then complete any work it had not yet gotten to on the
+  // current thread. This includes joining the threads of any recently destroyed dispatchers.
+  housekeeping_loop_.Quit();
+  housekeeping_loop_.JoinThreads();
+  housekeeping_loop_.ResetQuit();
+  housekeeping_loop_.RunUntilIdle();
 
-  default_thread_pool()->Reset();
-  if (unmanaged_thread_pool_.has_value()) {
-    unmanaged_thread_pool_.value().Reset();
+  {
+    fbl::AutoLock al(&lock_);
+    ZX_ASSERT_MSG(num_pending_thread_reaps_ == 0,
+                  "Resetting with %u dispatcher threads that have not been joined",
+                  num_pending_thread_reaps_);
+    housekeeping_thread_.reset();
+    role_states_.clear();
   }
-  unmanaged_thread_pool_.reset();
+
+  if (unmanaged_dispatcher_loop_.has_value()) {
+    unmanaged_dispatcher_loop_.value().Reset();
+  }
+  unmanaged_dispatcher_loop_.reset();
   options_ = 0;
-}
-
-std::optional<ThreadPool*> DispatcherCoordinator::GetThreadPool(std::string_view scheduler_role) {
-  fbl::AutoLock al(&lock_);
-  auto iter = role_to_thread_pool_.find(std::string(scheduler_role));
-  if (iter != role_to_thread_pool_.end()) {
-    return std::make_optional(&(*iter));
-  }
-  return std::nullopt;
-}
-
-zx::result<ThreadPool*> DispatcherCoordinator::GetOrCreateThreadPool(
-    std::string_view scheduler_role) {
-  fbl::AutoLock al(&lock_);
-  return GetOrCreateThreadPoolLocked(scheduler_role);
-}
-
-zx::result<ThreadPool*> DispatcherCoordinator::GetOrCreateThreadPoolLocked(
-    std::string_view scheduler_role) {
-  auto iter = role_to_thread_pool_.find(std::string(scheduler_role));
-  if (iter != role_to_thread_pool_.end()) {
-    return zx::ok(&(*iter));
-  }
-
-  if (!AllowedSchedulerRoles::Get()->IsAllowed(scheduler_role)) {
-    return zx::error(ZX_ERR_ACCESS_DENIED);
-  }
-
-  auto thread_pool = std::make_unique<ThreadPool>(scheduler_role);
-  zx_status_t status = thread_pool->AddThread();
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  auto* thread_pool_ptr = thread_pool.get();
-  role_to_thread_pool_.insert(std::move(thread_pool));
-  return zx::ok(thread_pool_ptr);
-}
-
-void DispatcherCoordinator::DestroyThreadPool(ThreadPool* thread_pool) {
-  if (thread_pool == default_thread_pool()) {
-    return;
-  }
-
-  if (unmanaged_thread_pool_.has_value() && thread_pool == &unmanaged_thread_pool_.value()) {
-    return;
-  }
-
-  // We should immediately remove the thread pool from the coordinator
-  // map, so that a new driver doesn't try to use a destructing thread pool.
-  std::unique_ptr<ThreadPool> owned_thread_pool = role_to_thread_pool_.erase(*thread_pool);
-  ZX_ASSERT(owned_thread_pool != nullptr);
-
-  // Ensure we are running on a default thread pool thread.
-  async::PostTask(default_thread_pool()->loop()->dispatcher(),
-                  [thread_pool = std::move(owned_thread_pool)]() {
-                    // This will destruct the thread pool and join with its threads.
-                  });
+  stall_scanner_active_.store(false);
 }
 
 }  // namespace driver_runtime

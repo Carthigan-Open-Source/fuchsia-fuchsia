@@ -21,14 +21,14 @@
 #include "src/devices/bin/driver_runtime/runtime_test_case.h"
 #include "src/devices/bin/driver_runtime/thread_context.h"
 
-// This is done separately to the DispatcherTest as it shuts down the process
-// wide async loop backing the dispatcher, and that can't be restarted.
+// This is done separately to the DispatcherTest as it shuts down the async loop backing the
+// dispatcher, and that can't be restarted.
 class ShutdownProcessTest : public RuntimeTestCase {
  protected:
   fdf_testing::DriverRuntime runtime;
 };
 
-// Tests shutting down the process async loop while requests are still pending.
+// Tests shutting down the dispatcher's async loop while requests are still pending.
 TEST_F(ShutdownProcessTest, ShutdownProcessAsyncLoop) {
   const void* driver = CreateFakeDriver();
   libsync::Completion shutdown_completion;
@@ -37,6 +37,9 @@ TEST_F(ShutdownProcessTest, ShutdownProcessAsyncLoop) {
   auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
       driver, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "", shutdown_handler);
   ASSERT_FALSE(dispatcher.is_error());
+
+  // Each managed dispatcher is backed by its own dedicated async loop.
+  async::Loop* loop = dispatcher->get()->GetDispatcher()->dispatcher_loop()->loop();
 
   auto channels = fdf::ChannelPair::Create(0);
   ASSERT_OK(channels.status_value());
@@ -49,7 +52,6 @@ TEST_F(ShutdownProcessTest, ShutdownProcessAsyncLoop) {
       [&](fdf_dispatcher_t* dispatcher, fdf::ChannelRead* channel_read, zx_status_t status) {
         entered_read.Signal();
         // Do not let the read callback complete until the loop has entered a shutdown state.
-        auto* loop = driver_runtime::GetDispatcherCoordinator().default_thread_pool()->loop();
         while (loop->GetState() != ASYNC_LOOP_SHUTDOWN) {
         }
       });
@@ -63,7 +65,7 @@ TEST_F(ShutdownProcessTest, ShutdownProcessAsyncLoop) {
 
   ASSERT_OK(entered_read.Wait(zx::time::infinite()));
 
-  driver_runtime::GetDispatcherCoordinator().default_thread_pool()->loop()->Shutdown();
+  loop->Shutdown();
 
   shutdown_completion.Wait();
   ASSERT_OK(fdf_testing_set_default_dispatcher(nullptr));

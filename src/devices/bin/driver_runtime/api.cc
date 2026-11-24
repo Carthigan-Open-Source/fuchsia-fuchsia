@@ -414,7 +414,7 @@ __EXPORT void fdf_env_get_all_threads_dump(fdf_thread_dump_entry_t** out_entries
   if (!out_entries || !out_count) {
     return;
   }
-  std::vector<driver_runtime::ThreadPool::ThreadInfo> threads;
+  std::vector<driver_runtime::DispatcherLoop::ThreadInfo> threads;
   driver_runtime::DispatcherCoordinator::DumpThreads(&threads);
   if (threads.empty()) {
     return;

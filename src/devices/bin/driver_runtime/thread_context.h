@@ -58,12 +58,18 @@ void SetRoleProfileStatus(zx_status_t status);
 
 zx::result<const void*> GetDriverOnTid(zx_koid_t tid);
 
-// Gets the thread koid and the storage for the current thread's task
-// entry time slot, which will be:
-// -1  if no entry time has been recorded yet.
-// 0   if the task has since exited its callback.
-// N>0 a timestamp when this thread was last entered.
-std::pair<zx_koid_t, std::atomic_int64_t*> GetTaskEntryTimeSlot();
+// Records that the current thread is servicing a port packet pulled directly from the port loop
+// owned by |dispatcher|. This is set by the dispatcher's port loop prologue, and cleared by the
+// matching epilogue. Pass nullptr to clear.
+//
+// Unlike |GetCurrentDispatcher|, which reflects the dynamic top of the driver call stack (and so
+// changes when a callback for another dispatcher is inlined onto this thread), this is a static
+// property of the thread for the duration of a port packet dispatch.
+void SetPortLoopDispatcher(driver_runtime::Dispatcher* dispatcher);
+
+// Returns the dispatcher whose port loop is currently being serviced by this thread, or nullptr if
+// the thread is not currently servicing a dispatcher's port loop.
+driver_runtime::Dispatcher* GetPortLoopDispatcher();
 
 }  // namespace thread_context
 

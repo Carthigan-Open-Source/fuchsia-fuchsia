@@ -756,7 +756,12 @@ mod tests {
             driver_host.get_process_info().unwrap();
         assert!(!threads.is_empty());
         assert!(threads.iter().any(|t| t.koid == main_thread_koid));
-        assert!(threads.iter().any(|t| t.name.starts_with("fdf-dispatcher-thread-")));
+        assert!(threads.iter().any(|t| t.name == "fdf-dispatcher-thread-test-dispatcher"));
+        assert!(
+            threads
+                .iter()
+                .any(|t| t.name == "fdf-dispatcher-thread-role-dispatcher:fuchsia.test.role")
+        );
         assert!(threads.iter().any(|t| t.scheduler_role == "fuchsia.test.role"));
         assert_eq!(dispatchers.len(), 2);
         assert!(dispatchers.iter().any(|d| d.name == "test-dispatcher"));

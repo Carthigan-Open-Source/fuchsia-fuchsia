@@ -10,13 +10,27 @@
 #include <lib/fdf/cpp/env.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/interrupt.h>
+#include <lib/zx/thread.h>
+
+#include <set>
 
 #include "src/devices/bin/driver_runtime/dispatcher.h"
 #include "src/devices/bin/driver_runtime/dispatcher_coordinator.h"
 #include "src/devices/bin/driver_runtime/runtime_test_case.h"
 #include "src/devices/bin/driver_runtime/thread_context.h"
 
-class ThreadPoolTest : public RuntimeTestCase {
+namespace {
+
+zx_koid_t GetCurrentThreadKoid() {
+  zx_info_handle_basic_t info;
+  ZX_ASSERT(zx::thread::self()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr,
+                                         nullptr) == ZX_OK);
+  return info.koid;
+}
+
+}  // namespace
+
+class DispatcherLoopTest : public RuntimeTestCase {
  public:
   void SetUp() override;
   void TearDown() override;
@@ -33,21 +47,21 @@ class ThreadPoolTest : public RuntimeTestCase {
   libsync::Completion shutdown_completion_;
 };
 
-void ThreadPoolTest::SetUp() {
+void DispatcherLoopTest::SetUp() {
   // Make sure each test starts with exactly one thread.
   driver_runtime::GetDispatcherCoordinator().Reset();
   ASSERT_EQ(ZX_OK, driver_runtime::GetDispatcherCoordinator().Start(0));
 }
 
-void ThreadPoolTest::TearDown() {
+void DispatcherLoopTest::TearDown() {
   if (dispatcher_.get() != nullptr) {
     dispatcher_.ShutdownAsync();
     shutdown_completion_.Wait();
   }
 }
 
-void ThreadPoolTest::InitTestDispatcher(std::string_view scheduler_role,
-                                        fdf::SynchronizedDispatcher::Options options) {
+void DispatcherLoopTest::InitTestDispatcher(std::string_view scheduler_role,
+                                            fdf::SynchronizedDispatcher::Options options) {
   ZX_ASSERT(dispatcher_.get() == nullptr);
 
   auto fake_driver = CreateFakeDriver();
@@ -58,7 +72,7 @@ void ThreadPoolTest::InitTestDispatcher(std::string_view scheduler_role,
   dispatcher_ = *std::move(dispatcher);
 }
 
-TEST_F(ThreadPoolTest, NoSchedulerRole) {
+TEST_F(DispatcherLoopTest, NoSchedulerRole) {
   constexpr std::string_view kSchedulerRole = "";
   ASSERT_NO_FATAL_FAILURE(InitTestDispatcher(kSchedulerRole));
 
@@ -72,7 +86,7 @@ TEST_F(ThreadPoolTest, NoSchedulerRole) {
   task_completion.Wait();
 }
 
-TEST_F(ThreadPoolTest, WithSchedulerRole) {
+TEST_F(DispatcherLoopTest, WithSchedulerRole) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
   ASSERT_NO_FATAL_FAILURE(InitTestDispatcher(kSchedulerRole));
 
@@ -87,7 +101,7 @@ TEST_F(ThreadPoolTest, WithSchedulerRole) {
   task_completion.Wait();
 }
 
-TEST_F(ThreadPoolTest, BadSchedulerRole) {
+TEST_F(DispatcherLoopTest, BadSchedulerRole) {
   constexpr std::string_view kSchedulerRole = "fuchsia.test-role:not-found";
   ASSERT_NO_FATAL_FAILURE(InitTestDispatcher(kSchedulerRole));
 
@@ -102,7 +116,7 @@ TEST_F(ThreadPoolTest, BadSchedulerRole) {
   task_completion.Wait();
 }
 
-TEST_F(ThreadPoolTest, AllowSyncCalls) {
+TEST_F(DispatcherLoopTest, AllowSyncCalls) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
   ASSERT_NO_FATAL_FAILURE(
       InitTestDispatcher(kSchedulerRole, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls));
@@ -113,19 +127,19 @@ TEST_F(ThreadPoolTest, AllowSyncCalls) {
     ASSERT_TRUE(role_profile_status.has_value());
     ASSERT_OK(role_profile_status.value());
 
-    auto thread_pool = runtime_dispatcher()->thread_pool();
+    auto dispatcher_loop = runtime_dispatcher()->dispatcher_loop();
 
-    ASSERT_EQ(thread_pool->scheduler_role(), kSchedulerRole);
-    ASSERT_EQ(thread_pool->num_threads(), 1u);
-
-    ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 1u);
+    // Each managed dispatcher has its own dedicated thread, with the scheduler role applied.
+    ASSERT_FALSE(dispatcher_loop->is_unmanaged());
+    ASSERT_EQ(dispatcher_loop->scheduler_role(), kSchedulerRole);
+    ASSERT_EQ(dispatcher_loop->num_threads(), 1u);
 
     task_completion.Signal();
   }));
   task_completion.Wait();
 }
 
-TEST_F(ThreadPoolTest, Shutdown) {
+TEST_F(DispatcherLoopTest, Shutdown) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
 
   auto fake_driver = CreateFakeDriver();
@@ -145,15 +159,16 @@ TEST_F(ThreadPoolTest, Shutdown) {
   shutdown_completion.Wait();
 }
 
-class MultipleDispatchersThreadPoolTest : public RuntimeTestCase {
+class MultipleDispatcherLoopsTest : public RuntimeTestCase {
  public:
   void TearDown() override;
 
   zx::result<fdf::Unowned<fdf::SynchronizedDispatcher>> CreateTestDispatcher(
       std::string_view scheduler_role, fdf::SynchronizedDispatcher::Options options);
 
-  driver_runtime::ThreadPool* GetThreadPool(fdf::Unowned<fdf::SynchronizedDispatcher>& dispatcher) {
-    return dispatcher->get()->GetDispatcher()->thread_pool();
+  driver_runtime::DispatcherLoop* GetDispatcherLoop(
+      fdf::Unowned<fdf::SynchronizedDispatcher>& dispatcher) {
+    return dispatcher->get()->GetDispatcher()->dispatcher_loop();
   }
 
  protected:
@@ -164,7 +179,7 @@ class MultipleDispatchersThreadPoolTest : public RuntimeTestCase {
   uint32_t num_dispatchers_shutdown_ __TA_GUARDED(&lock_) = 0;
 };
 
-void MultipleDispatchersThreadPoolTest::TearDown() {
+void MultipleDispatcherLoopsTest::TearDown() {
   for (auto& dispatcher : dispatchers_) {
     dispatcher.ShutdownAsync();
   }
@@ -174,8 +189,8 @@ void MultipleDispatchersThreadPoolTest::TearDown() {
 }
 
 zx::result<fdf::Unowned<fdf::SynchronizedDispatcher>>
-MultipleDispatchersThreadPoolTest::CreateTestDispatcher(
-    std::string_view scheduler_role, fdf::SynchronizedDispatcher::Options options) {
+MultipleDispatcherLoopsTest::CreateTestDispatcher(std::string_view scheduler_role,
+                                                  fdf::SynchronizedDispatcher::Options options) {
   auto fake_driver = CreateFakeDriver();
   auto shutdown_handler = [&](fdf_dispatcher_t* dispatcher) {
     bool signal = false;
@@ -201,91 +216,86 @@ MultipleDispatchersThreadPoolTest::CreateTestDispatcher(
   return zx::ok(unowned);
 }
 
-TEST_F(MultipleDispatchersThreadPoolTest, ManyDispatchers) {
+TEST_F(MultipleDispatcherLoopsTest, ManyDispatchers) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
   constexpr std::string_view kBadSchedulerRole = "fuchsia.test-role:not-found";
   constexpr uint32_t kNumDispatchers = 5;
 
-  driver_runtime::ThreadPool* want_thread_pool = nullptr;
+  std::set<driver_runtime::DispatcherLoop*> dispatcher_loops;
+  std::set<zx_koid_t> thread_koids;
 
   for (uint32_t i = 0; i < kNumDispatchers; i++) {
     auto dispatcher = CreateTestDispatcher(kSchedulerRole, {});
     ASSERT_OK(dispatcher.status_value());
 
-    auto thread_pool = GetThreadPool(*dispatcher);
-    if (want_thread_pool == nullptr) {
-      want_thread_pool = thread_pool;
-    } else {
-      ASSERT_EQ(want_thread_pool, thread_pool);
-    }
+    // Dispatchers sharing a scheduler role do not share threads. Each dispatcher has its
+    // own dedicated thread, which has the scheduler role applied.
+    auto dispatcher_loop = GetDispatcherLoop(*dispatcher);
+    ASSERT_TRUE(dispatcher_loops.insert(dispatcher_loop).second);
+    ASSERT_EQ(dispatcher_loop->scheduler_role(), kSchedulerRole);
 
     libsync::Completion task_completion;
+    zx_koid_t task_thread_koid = ZX_KOID_INVALID;
     ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&] {
       auto role_profile_status = thread_context::GetRoleProfileStatus();
       ASSERT_TRUE(role_profile_status.has_value());
       ASSERT_OK(role_profile_status.value());
 
+      task_thread_koid = GetCurrentThreadKoid();
       task_completion.Signal();
     }));
     task_completion.Wait();
+    ASSERT_TRUE(thread_koids.insert(task_thread_koid).second);
   }
 
   {
     auto dispatcher = CreateTestDispatcher(kBadSchedulerRole, {});
     ASSERT_OK(dispatcher.status_value());
 
-    auto thread_pool = GetThreadPool(*dispatcher);
-    ASSERT_NE(want_thread_pool, thread_pool);
+    auto dispatcher_loop = GetDispatcherLoop(*dispatcher);
+    ASSERT_FALSE(dispatcher_loops.contains(dispatcher_loop));
   }
 }
 
-TEST_F(MultipleDispatchersThreadPoolTest, NumThreads) {
+// Tests that every managed dispatcher gets exactly one dedicated thread, regardless of whether it
+// allows sync calls.
+TEST_F(MultipleDispatcherLoopsTest, NumThreads) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
 
-  {
-    auto dispatcher = CreateTestDispatcher(kSchedulerRole, {});
+  std::set<driver_runtime::DispatcherLoop*> dispatcher_loops;
+  auto check_dispatcher = [&](fdf::SynchronizedDispatcher::Options options) {
+    auto dispatcher = CreateTestDispatcher(kSchedulerRole, options);
     ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(1u, GetThreadPool(*dispatcher)->num_threads());
-  }
-  {
-    auto dispatcher = CreateTestDispatcher(kSchedulerRole, {});
-    ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(1u, GetThreadPool(*dispatcher)->num_threads());
-  }
-  {
-    auto dispatcher =
-        CreateTestDispatcher(kSchedulerRole, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls);
-    ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(2u, GetThreadPool(*dispatcher)->num_threads());
-  }
+    auto dispatcher_loop = GetDispatcherLoop(*dispatcher);
+    ASSERT_EQ(1u, dispatcher_loop->num_threads());
+    ASSERT_TRUE(dispatcher_loops.insert(dispatcher_loop).second);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(check_dispatcher({}));
+  ASSERT_NO_FATAL_FAILURE(check_dispatcher({}));
+  ASSERT_NO_FATAL_FAILURE(check_dispatcher(fdf::SynchronizedDispatcher::Options::kAllowSyncCalls));
+  ASSERT_NO_FATAL_FAILURE(check_dispatcher(fdf::SynchronizedDispatcher::Options::kAllowSyncCalls));
+  ASSERT_NO_FATAL_FAILURE(check_dispatcher({}));
 }
 
-TEST_F(MultipleDispatchersThreadPoolTest, NumThreadsAllowSyncCalls) {
+// Tests that the threads of dispatchers with a scheduler role are reported in the thread dump.
+TEST_F(MultipleDispatcherLoopsTest, DumpThreads) {
   constexpr std::string_view kSchedulerRole = "fuchsia.default";
+  constexpr uint32_t kNumDispatchers = 3;
 
-  // adding sync call dispatchers should always spawn a new thread.
-  {
-    auto dispatcher =
-        CreateTestDispatcher(kSchedulerRole, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls);
-    ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(1u, GetThreadPool(*dispatcher)->num_threads());
-  }
-  {
-    auto dispatcher =
-        CreateTestDispatcher(kSchedulerRole, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls);
-    ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(2u, GetThreadPool(*dispatcher)->num_threads());
-  }
-  // adding a no-sync-calls dispatcher should add a thread if it's the first one.
-  {
+  for (uint32_t i = 0; i < kNumDispatchers; i++) {
     auto dispatcher = CreateTestDispatcher(kSchedulerRole, {});
     ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(3u, GetThreadPool(*dispatcher)->num_threads());
   }
-  // but adding more should not.
-  {
-    auto dispatcher = CreateTestDispatcher(kSchedulerRole, {});
-    ASSERT_OK(dispatcher.status_value());
-    ASSERT_EQ(3u, GetThreadPool(*dispatcher)->num_threads());
+
+  std::vector<driver_runtime::DispatcherLoop::ThreadInfo> threads;
+  driver_runtime::DispatcherCoordinator::DumpThreads(&threads);
+  std::set<zx_koid_t> koids;
+  for (auto& thread : threads) {
+    if (thread.scheduler_role == kSchedulerRole) {
+      EXPECT_EQ(thread.name, "fdf-dispatcher-thread-dispatcher:fuchsia.default");
+      koids.insert(thread.koid);
+    }
   }
+  EXPECT_EQ(koids.size(), kNumDispatchers);
 }

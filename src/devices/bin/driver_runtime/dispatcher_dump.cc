@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 #include "dispatcher.h"
+#include "dispatcher_loop.h"
 #include "dispatcher_state.h"
-#include "thread_pool.h"
 
 namespace driver_runtime {
 

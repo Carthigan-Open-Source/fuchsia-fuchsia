@@ -11,6 +11,7 @@
 #include <lib/fdf/token.h>
 #include <lib/zx/event.h>
 
+#include <memory>
 #include <string>
 #include <unordered_set>
 
@@ -44,7 +45,7 @@ struct fdf_dispatcher : public driver_runtime::DispatcherInterface {
 namespace driver_runtime {
 
 // Forward Declarations
-class ThreadPool;
+class DispatcherLoop;
 class EventWaiter;
 class AsyncWait;
 class AsyncIrq;
@@ -89,10 +90,21 @@ class Dispatcher : public DispatcherInterface,
   }
 
   // This must be called before the dispatcher will actually be running.
-  void SetThreadPool(ThreadPool* thread_pool, async_dispatcher_t* process_shared_dispatcher) {
-    thread_pool_ = thread_pool;
+  // Used for unmanaged dispatchers, which share the coordinator's unmanaged dispatcher loop.
+  void SetDispatcherLoop(DispatcherLoop* dispatcher_loop,
+                         async_dispatcher_t* process_shared_dispatcher) {
+    dispatcher_loop_ = dispatcher_loop;
     process_shared_dispatcher_ = process_shared_dispatcher;
   }
+
+  // This must be called before the dispatcher will actually be running.
+  // Used for managed dispatchers, which each own a dedicated single-threaded loop.
+  void SetOwnedDispatcherLoop(std::unique_ptr<DispatcherLoop> dispatcher_loop);
+
+  // Called by the dispatcher's dedicated port loop thread before invoking any port packet handler.
+  void OnPortLoopPrologue();
+  // Called by the dispatcher's dedicated port loop thread after a port packet handler returns.
+  void OnPortLoopEpilogue();
 
   // fdf_dispatcher_t implementation
   // Returns ownership of the dispatcher in |out_dispatcher|. The caller should call
@@ -241,6 +253,8 @@ class Dispatcher : public DispatcherInterface,
 
   // Returns the dispatcher options specified by the user.
   uint32_t options() const { return options_; }
+  // Returns the name specified by the user.
+  std::string_view name() const { return std::string_view(name_.data(), name_.size()); }
   // Returns the scheduler role specified by the user, or an empty string if none was.
   const std::string& scheduler_role() const { return scheduler_role_; }
   bool unsynchronized() const { return unsynchronized_; }
@@ -249,8 +263,9 @@ class Dispatcher : public DispatcherInterface,
   // Returns the driver which owns this dispatcher.
   const void* owner() const { return owner_; }
 
-  // Returns the thread pool that backs this dispatcher.
-  ThreadPool* thread_pool() { return thread_pool_; }
+  // Returns the dispatcher loop that backs this dispatcher. For managed dispatchers, this is a
+  // loop with a single dedicated thread that is owned by this dispatcher.
+  DispatcherLoop* dispatcher_loop() { return dispatcher_loop_; }
 
   const async_dispatcher_t* process_shared_dispatcher() const { return process_shared_dispatcher_; }
 
@@ -386,8 +401,13 @@ class Dispatcher : public DispatcherInterface,
   // The driver which owns this dispatcher. May be nullptr if undeterminable.
   const void* const owner_;
 
-  ThreadPool* thread_pool_;
-  // Global dispatcher shared across all dispatchers in a process.
+  DispatcherLoop* dispatcher_loop_;
+  // The dispatcher loop owned by this dispatcher, if it is a managed dispatcher.
+  // For managed dispatchers, |dispatcher_loop_| points to this.
+  std::unique_ptr<DispatcherLoop> owned_dispatcher_loop_;
+  // The async dispatcher of the port loop that backs this dispatcher. For managed dispatchers,
+  // this is the dispatcher's own dedicated loop. For unmanaged dispatchers, this is the loop shared
+  // by all unmanaged dispatchers.
   async_dispatcher_t* process_shared_dispatcher_;
   EventWaiter* event_waiter_ __TA_GUARDED(&callback_lock_);
 
