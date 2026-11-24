@@ -47,7 +47,7 @@ inline void PrintTypeDescriptor(const TypeDescriptor& type, const char* prefix =
 #error "__INTPTR_WIDTH__ not predefined?"
 #endif
 
-// This is a helper used below.  It's always inlined so that Report is
+// These are helpers used below.  They're always inlined so that Report is
 // constructed in the frame of the actual handler entrypoint and records as its
 // caller PC the call site in the failing instrumented code.
 [[gnu::always_inline]] inline void HandleNonnullReturn(  //
@@ -62,6 +62,20 @@ inline void PrintTypeDescriptor(const TypeDescriptor& type, const char* prefix =
     Printf("%s:%u:%u: %s specified here\n", data.AttrLoc.filename, data.AttrLoc.line,
            data.AttrLoc.column, annotation);
   }
+}
+
+[[gnu::always_inline]] inline void HandleAlignmentAssumption(
+    const SourceLocation& loc, const SourceLocation* assumption_loc, const TypeDescriptor& type,
+    ValueHandle pointer, ValueHandle alignment, ValueHandle offset) {
+  Report failure("Alignment Assumption violation", loc);
+  if (assumption_loc != nullptr && assumption_loc->filename != nullptr) {
+    Printf("%s:%u:%u: alignment assumption specified here\n", assumption_loc->filename,
+           assumption_loc->line, assumption_loc->column);
+  }
+  PrintTypeDescriptor(type);
+  Printf("Pointer: " UBSAN_FMT_PRIxPTR "\n", pointer);
+  Printf("Alignment: " UBSAN_FMT_PRIxPTR "\n", alignment);
+  Printf("Offset: " UBSAN_FMT_PRIxPTR "\n", offset);
 }
 
 // All the runtime handlers have unmangled C-style external linkage names.
@@ -197,11 +211,17 @@ UBSAN_HANDLER __ubsan_handle_builtin_unreachable(UnreachableData* Data) {
 UBSAN_HANDLER __ubsan_handle_alignment_assumption(AlignmentAssumptionData* Data,
                                                   ValueHandle Pointer, ValueHandle Alignment,
                                                   ValueHandle Offset) {
-  Report failure("Alignment Assumption violation", Data->Loc);
-  PrintTypeDescriptor(Data->Type);
-  Printf("Pointer: " UBSAN_FMT_PRIxPTR "\n", Pointer);
-  Printf("Alignment: " UBSAN_FMT_PRIxPTR "\n", Alignment);
-  Printf("Offset: " UBSAN_FMT_PRIxPTR "\n", Offset);
+  HandleAlignmentAssumption(Data->Loc, &Data->AssumptionLoc, Data->Type, Pointer, Alignment,
+                            Offset);
+}
+
+UBSAN_HANDLER __ubsan_handle_return_alignment_assumption(ReturnAlignmentAssumptionData* Data,
+                                                         SourceLocation* LocPtr,
+                                                         ValueHandle Pointer, ValueHandle Alignment,
+                                                         ValueHandle Offset) {
+  HandleAlignmentAssumption(LocPtr ? *LocPtr : Data->AssumptionLoc,
+                            LocPtr ? &Data->AssumptionLoc : nullptr, Data->Type, Pointer, Alignment,
+                            Offset);
 }
 
 UBSAN_HANDLER __ubsan_handle_invalid_builtin(InvalidBuiltinData& Data) {

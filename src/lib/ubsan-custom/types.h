@@ -133,6 +133,11 @@ struct AlignmentAssumptionData {
   const TypeDescriptor& Type;
 };
 
+struct ReturnAlignmentAssumptionData {
+  SourceLocation AssumptionLoc;
+  const TypeDescriptor& Type;
+};
+
 using ValueHandle = uintptr_t;
 
 struct OverflowData {

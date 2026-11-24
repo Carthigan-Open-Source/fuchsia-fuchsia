@@ -241,6 +241,8 @@ ubsan_runtime_symbols = [
   "__ubsan_handle_out_of_bounds_abort",
   "__ubsan_handle_pointer_overflow",
   "__ubsan_handle_pointer_overflow_abort",
+  "__ubsan_handle_return_alignment_assumption",
+  "__ubsan_handle_return_alignment_assumption_abort",
   "__ubsan_handle_shift_out_of_bounds",
   "__ubsan_handle_shift_out_of_bounds_abort",
   "__ubsan_handle_sub_overflow",

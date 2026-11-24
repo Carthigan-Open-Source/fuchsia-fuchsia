@@ -41,6 +41,7 @@ struct NonNullArgData;
 struct OutOfBoundsData;
 struct OverflowData;
 struct PointerOverflowData;
+struct ReturnAlignmentAssumptionData;
 struct ShiftOutOfBoundsData;
 struct SourceLocation;
 struct TypeMismatchData;
@@ -50,6 +51,8 @@ using ValueHandle = uptr;
 RECOVERABLE(type_mismatch_v1, TypeMismatchData* Data, ValueHandle Pointer)
 RECOVERABLE(alignment_assumption, AlignmentAssumptionData* Data, ValueHandle Pointer,
             ValueHandle Alignment, ValueHandle Offset)
+RECOVERABLE(return_alignment_assumption, ReturnAlignmentAssumptionData* Data,
+            SourceLocation* LocPtr, ValueHandle Pointer, ValueHandle Alignment, ValueHandle Offset)
 RECOVERABLE(add_overflow, OverflowData* Data, ValueHandle LHS, ValueHandle RHS)
 RECOVERABLE(sub_overflow, OverflowData* Data, ValueHandle LHS, ValueHandle RHS)
 RECOVERABLE(mul_overflow, OverflowData* Data, ValueHandle LHS, ValueHandle RHS)
