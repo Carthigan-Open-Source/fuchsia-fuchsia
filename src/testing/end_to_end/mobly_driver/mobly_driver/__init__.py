@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -26,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 _PR_SET_PDEATHSIG = 1
 _PR_SET_CHILD_SUBREAPER = 36
 _LEFTOVER_PROCESS_GRACE_PERIOD = timedelta(seconds=1)
+_ZOMBIE_REAP_INTERVAL_SEC = 2.0
 
 _LIBC: ctypes.CDLL | None = None
 if sys.platform == "linux":
@@ -120,6 +122,29 @@ def _find_descendants(root_pid: int) -> list[tuple[int, str]]:
                 descendants.append((child, proc_info[2]))
             queue.append(child)
     return descendants
+
+
+def _reap_zombie_children(exclude_pid: int) -> int:
+    """Reaps reparented zombie children without blocking.
+
+    Args:
+        exclude_pid: PID to skip (e.g. the direct test child managed by
+            ``subprocess.Popen`` so its exit status stays intact).
+
+    Returns:
+        Number of zombie child processes reaped.
+    """
+    my_pid = os.getpid()
+    reaped = 0
+    for pid, (ppid, state, _) in _list_processes().items():
+        if ppid == my_pid and pid != exclude_pid and state == "Z":
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    reaped += 1
+            except ChildProcessError:
+                pass
+    return reaped
 
 
 def _kill_process_tree(
@@ -365,7 +390,35 @@ def _execute_test(
             previous_sigterm_handler = signal.signal(
                 signal.SIGTERM, sigterm_handler
             )
+            stop_reaper: Optional[threading.Event] = None
+            reaper_thread: Optional[threading.Thread] = None
+            reaped_by_thread = [0]
+            reaper_started = False
+            if sys.platform == "linux":
+                reaper_stop_event = threading.Event()
+                stop_reaper = reaper_stop_event
+
+                def _reap_loop() -> None:
+                    while not reaper_stop_event.wait(_ZOMBIE_REAP_INTERVAL_SEC):
+                        try:
+                            reaped_by_thread[0] += _reap_zombie_children(
+                                exclude_pid=proc.pid
+                            )
+                        except Exception as e:
+                            _LOGGER.warning(
+                                f"Failed to reap zombie children: {e}"
+                            )
+
+                reaper_thread = threading.Thread(
+                    target=_reap_loop,
+                    name="mobly-driver-zombie-reaper",
+                    daemon=True,
+                )
+
             try:
+                if reaper_thread is not None:
+                    reaper_thread.start()
+                    reaper_started = True
                 try:
                     # The main test timeout is the total timeout minus the (optional)
                     # cleanup period and the final grace period.
@@ -463,11 +516,27 @@ def _execute_test(
                     signal.SIGINT, signal.SIG_IGN
                 )
                 try:
+                    if (
+                        stop_reaper is not None
+                        and reaper_thread is not None
+                        and reaper_started
+                    ):
+                        stop_reaper.set()
+                        reaper_thread.join(timeout=1.0)
                     # Whether the test exited normally, failed, timed out or was
                     # killed (e.g. -9), make sure nothing it spawned outlives it.
                     # Because we are a child subreaper, its orphans are now our
                     # direct children, so walk the tree from ourselves.
                     _kill_process_tree(os.getpid(), include_root=False)
+                    if sys.platform == "linux":
+                        reaped_total = reaped_by_thread[
+                            0
+                        ] + _reap_zombie_children(exclude_pid=proc.pid)
+                        if reaped_total > 0:
+                            _LOGGER.info(
+                                f"Reaped {reaped_total} orphaned zombie "
+                                "subprocesses."
+                            )
                 finally:
                     signal.signal(signal.SIGINT, previous_sigint_handler)
                     signal.signal(signal.SIGTERM, previous_sigterm_handler)

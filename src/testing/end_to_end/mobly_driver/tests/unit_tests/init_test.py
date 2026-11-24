@@ -3,10 +3,12 @@
 # found in the LICENSE file.
 """Unit tests for Mobly driver's __init__.py."""
 
+import builtins
 import os
 import signal
 import subprocess
 import sys
+import threading
 import unittest
 from datetime import timedelta
 from typing import Any
@@ -680,3 +682,175 @@ class MoblyDriverLibTest(unittest.TestCase):
             self.skipTest("Linux only")
         mobly_driver._set_pdeathsig()
         mock_libc.prctl.assert_called_once_with(1, signal.SIGKILL)
+
+    @mock.patch.object(os, "waitpid", autospec=True)
+    def test_reap_zombie_children_reaps_only_matching_zombies(
+        self, mock_waitpid: Any
+    ) -> None:
+        """Test that only non-excluded zombie children are reaped."""
+        self._list_processes_patcher.stop()
+        me = os.getpid()
+        unrelated_ppid = me + 50000
+        mock_waitpid.side_effect = [(100, 0), (0, 0)]
+
+        with mock.patch.object(
+            mobly_driver, "_list_processes", autospec=True
+        ) as mock_list_processes:
+            mock_list_processes.return_value = {
+                100: (me, "Z", "ssh"),
+                101: (me, "Z", "mobly"),
+                102: (me, "S", "adb"),
+                103: (unrelated_ppid, "Z", "other"),
+                104: (me, "Z", "ssh2"),
+            }
+            reaped = mobly_driver._reap_zombie_children(exclude_pid=101)
+
+        self.assertEqual(reaped, 1)
+        self.assertEqual(
+            mock_waitpid.call_args_list,
+            [mock.call(100, os.WNOHANG), mock.call(104, os.WNOHANG)],
+        )
+
+    @mock.patch.object(os, "waitpid", autospec=True)
+    def test_reap_zombie_children_ignores_child_process_error(
+        self,
+        mock_waitpid: Any,
+    ) -> None:
+        """Test that ChildProcessError is ignored when reaping zombies."""
+        self._list_processes_patcher.stop()
+        me = os.getpid()
+        mock_waitpid.side_effect = ChildProcessError("already reaped")
+
+        with mock.patch.object(
+            mobly_driver, "_list_processes", autospec=True
+        ) as mock_list_processes:
+            mock_list_processes.return_value = {100: (me, "Z", "ssh")}
+            reaped = mobly_driver._reap_zombie_children(exclude_pid=-1)
+
+        self.assertEqual(reaped, 0)
+        mock_waitpid.assert_called_once_with(100, os.WNOHANG)
+
+    @mock.patch.object(mobly_driver, "_ZOMBIE_REAP_INTERVAL_SEC", 0.01)
+    @mock.patch.object(builtins, "print", autospec=True)
+    @mock.patch.object(mobly_driver._LOGGER, "info", autospec=True)
+    @mock.patch.object(mobly_driver, "_reap_zombie_children", autospec=True)
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_execute_test_reaps_zombie_grandchildren_and_logs(
+        self,
+        mock_popen: Any,
+        mock_reap: Any,
+        mock_info: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test periodic and final zombie reaping and summary logging."""
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        main_thread_id = threading.get_ident()
+        reaped_during_wait = threading.Event()
+        self.mock_process.pid = 4242
+
+        def reap_side_effect(exclude_pid: int) -> int:
+            if threading.get_ident() != main_thread_id:
+                if not reaped_during_wait.is_set():
+                    reaped_during_wait.set()
+                    return 2
+                return 0
+            return 1
+
+        mock_reap.side_effect = reap_side_effect
+
+        def wait_side_effect(*args: Any, **kwargs: Any) -> int:
+            self.assertTrue(
+                reaped_during_wait.wait(timeout=2.0),
+                "Expected background zombie reaper to run during proc.wait",
+            )
+            return 0
+
+        self.mock_process.wait.side_effect = wait_side_effect
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+
+        mobly_driver.run(self.mock_driver, "/py/path", "/test/path")
+
+        self.assertGreaterEqual(mock_reap.call_count, 2)
+        for call in mock_reap.call_args_list:
+            self.assertEqual(call, mock.call(exclude_pid=4242))
+        mock_info.assert_any_call("Reaped 3 orphaned zombie subprocesses.")
+
+    @mock.patch.object(mobly_driver, "_ZOMBIE_REAP_INTERVAL_SEC", 0.01)
+    @mock.patch.object(builtins, "print", autospec=True)
+    @mock.patch.object(mobly_driver._LOGGER, "info", autospec=True)
+    @mock.patch.object(mobly_driver._LOGGER, "warning", autospec=True)
+    @mock.patch.object(mobly_driver, "_reap_zombie_children", autospec=True)
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_execute_test_reaper_loop_survives_exceptions(
+        self,
+        mock_popen: Any,
+        mock_reap: Any,
+        mock_warning: Any,
+        mock_info: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test that the reaper loop logs errors and keeps running."""
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        recovered = threading.Event()
+        self.mock_process.pid = 4242
+        attempts = 0
+
+        def reap_side_effect(exclude_pid: int) -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("boom")
+            if attempts == 2:
+                recovered.set()
+            return 0
+
+        mock_reap.side_effect = reap_side_effect
+
+        def wait_side_effect(*args: Any, **kwargs: Any) -> int:
+            self.assertTrue(
+                recovered.wait(timeout=2.0),
+                "Expected reaper loop to continue after an exception",
+            )
+            return 0
+
+        self.mock_process.wait.side_effect = wait_side_effect
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+
+        mobly_driver.run(self.mock_driver, "/py/path", "/test/path")
+
+        mock_warning.assert_any_call("Failed to reap zombie children: boom")
+        for call in mock_info.call_args_list:
+            self.assertNotIn("Reaped ", str(call))
+
+    @mock.patch.object(builtins, "print", autospec=True)
+    @mock.patch.object(mobly_driver, "_kill_process_tree", autospec=True)
+    @mock.patch.object(threading.Thread, "join", autospec=True)
+    @mock.patch.object(
+        threading.Thread,
+        "start",
+        autospec=True,
+        side_effect=RuntimeError("can't start new thread"),
+    )
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_execute_test_skips_join_if_reaper_start_fails(
+        self,
+        mock_popen: Any,
+        mock_start: Any,
+        mock_join: Any,
+        mock_kill_tree: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test that join is skipped and cleanup runs if start() raises."""
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        self.mock_process.pid = 4242
+        mock_popen.return_value.__enter__.return_value = self.mock_process
+
+        with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+            mobly_driver.run(self.mock_driver, "/py/path", "/test/path")
+
+        mock_start.assert_called_once()
+        mock_join.assert_not_called()
+        mock_kill_tree.assert_called_once_with(os.getpid(), include_root=False)
