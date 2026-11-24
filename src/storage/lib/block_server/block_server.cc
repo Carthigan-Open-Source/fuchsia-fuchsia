@@ -65,6 +65,7 @@ BlockServer::~BlockServer() {
   internal::BlockServer* server;
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    ZX_ASSERT(shutdown_callbacks_.empty());
     server = std::exchange(server_, nullptr);
   }
   if (server) {

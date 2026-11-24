@@ -142,6 +142,7 @@ source_set("block_server_cc") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/fit",
     "//zircon/system/ulib/zx",
   ]
 }

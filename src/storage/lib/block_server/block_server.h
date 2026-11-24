@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/dispatcher.h>
+#include <lib/fit/function.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
@@ -15,7 +16,9 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <vector>
 
 #include "src/storage/lib/block_server/block_server_c.h"
 
@@ -177,9 +180,14 @@ class BlockServer {
         server,
         [](void* arg) {
           auto state = std::unique_ptr<State>(reinterpret_cast<State*>(arg));
+          std::vector<fit::callback<void()>> shutdown_callbacks;
           {
             std::lock_guard<std::mutex> lock(state->self->mutex_);
             state->self->server_ = nullptr;
+            shutdown_callbacks.swap(state->self->shutdown_callbacks_);
+          }
+          for (auto& cb : shutdown_callbacks) {
+            cb();
           }
           state->callback();
         },
@@ -197,11 +205,48 @@ class BlockServer {
   // `fuchsia.storage.block/Session.RegisterKey` to obtain a session-scoped slot for FIFO requests.
   zx::result<zx::eventpair> RegisterKeySlot(uint8_t hw_slot) const;
 
+  // Revokes authorization for `hw_slots` across all sessions and the key registry (or defers
+  // teardown until `DestroyAsync` finishes terminating sessions if shutdown is already in
+  // progress), invoking `on_drained` once all prior in-flight requests (or `DestroyAsync`) have
+  // completed, including synchronously before returning if none are in flight or the server has
+  // already terminated.
+  //
+  // NOTE: `on_drained` may execute synchronously inside `RevokeKeySlots()` or `SendReply()` while
+  // `BlockServer`'s internal mutex is held; it must not call `BlockServer` methods, destroy
+  // `BlockServer`, or acquire locks held across `RevokeKeySlots()` or `SendReply()`.
+  template <typename Callback>
+  void RevokeKeySlots(std::span<const uint8_t> hw_slots, Callback on_drained) const {
+    bool invoke_now = false;
+    {
+      std::scoped_lock lock(mutex_);
+      if (!server_) {
+        invoke_now = true;
+      } else if (shutdown_) {
+        shutdown_callbacks_.emplace_back(std::move(on_drained));
+        return;
+      } else {
+        auto* raw_cb = new Callback(std::move(on_drained));
+        internal::block_server_revoke_key_slots_async(
+            server_, hw_slots.data(), hw_slots.size(),
+            [](void* arg) {
+              std::unique_ptr<Callback> cb(static_cast<Callback*>(arg));
+              (*cb)();
+            },
+            raw_cb);
+        return;
+      }
+    }
+    if (invoke_now) {
+      on_drained();
+    }
+  }
+
  private:
   Interface* interface_ = nullptr;
   mutable std::mutex mutex_;
   internal::BlockServer* server_ __TA_GUARDED(mutex_) = nullptr;
   bool shutdown_ __TA_GUARDED(mutex_) = false;
+  mutable std::vector<fit::callback<void()>> shutdown_callbacks_ __TA_GUARDED(mutex_);
 };
 
 // Splits the request at `block_offset` returning the head and leaving the tail in `request`.

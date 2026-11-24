@@ -129,6 +129,7 @@ fx_cc_library(
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,

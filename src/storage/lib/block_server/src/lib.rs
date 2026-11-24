@@ -14,8 +14,8 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZero;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use storage_device::buffer::Buffer;
 
 pub mod async_interface;
@@ -150,7 +150,7 @@ struct ActiveRequest<S> {
     session: S,
     group_or_request: GroupOrRequest,
     trace_flow_id: TraceFlowId,
-    _epoch_guard: EpochGuard<'static>,
+    epoch_guard: Option<EpochGuard<'static>>,
     status: Result<(), zx::Status>,
     count: u32,
     req_id: Option<u32>,
@@ -186,11 +186,17 @@ struct RegisteredHwKey {
     server_ep: zx::EventPair,
 }
 
+#[derive(Default)]
+struct KeyRegistryInner {
+    tokens: HashMap<zx::Koid, RegisteredHwKey>,
+    authorized_sessions: HashMap<u8, Vec<Weak<SessionKeySlots>>>,
+}
+
 /// Server-wide registry mapping minted inline encryption key tokens (keyed by the retained server
-/// endpoint's KOID) to hardware key slots.
+/// endpoint's KOID) to hardware key slots, along with sessions authorized to use each slot.
 #[derive(Default)]
 pub struct KeyRegistry {
-    keys: Mutex<HashMap<zx::Koid, RegisteredHwKey>>,
+    inner: Mutex<KeyRegistryInner>,
 }
 
 impl KeyRegistry {
@@ -199,10 +205,10 @@ impl KeyRegistry {
         let (server_ep, client_ep) = zx::EventPair::create();
         let server_koid = server_ep.koid()?;
         let key = RegisteredHwKey { hw_slot, server_ep };
-        let mut keys = self.keys.lock();
+        let mut inner = self.inner.lock();
         // Opportunistically prune entries whose client tokens have all been closed, or any existing
         // entry for `hw_slot` in case the hardware key slot was reclaimed and re-registered.
-        keys.retain(|_, k| {
+        inner.tokens.retain(|_, k| {
             k.hw_slot != hw_slot
                 && matches!(
                     k.server_ep.wait_one(
@@ -212,13 +218,45 @@ impl KeyRegistry {
                     zx::WaitResult::TimedOut(_)
                 )
         });
-        keys.insert(server_koid, key);
+        if let Some(sessions) = inner.authorized_sessions.remove(&hw_slot) {
+            for session_keys in sessions.into_iter().filter_map(|s| s.upgrade()) {
+                session_keys.remove(hw_slot);
+            }
+        }
+        inner.tokens.insert(server_koid, key);
         Ok(client_ep)
     }
 
-    /// Looks up the hardware slot for a presented client token's peer (`server_koid`).
-    fn get(&self, server_koid: zx::Koid) -> Option<u8> {
-        self.keys.lock().get(&server_koid).map(|k| k.hw_slot)
+    /// Validates `related_koid` against the registry and atomically authorizes `session_keys`
+    /// while holding the registry lock so concurrent slot revocation cannot race.
+    fn authorize_session(
+        &self,
+        related_koid: zx::Koid,
+        session_keys: &Arc<SessionKeySlots>,
+    ) -> Result<u8, zx::Status> {
+        let mut inner = self.inner.lock();
+        let hw_slot =
+            inner.tokens.get(&related_koid).map(|k| k.hw_slot).ok_or(zx::Status::ACCESS_DENIED)?;
+        session_keys.insert(hw_slot);
+        let sessions = inner.authorized_sessions.entry(hw_slot).or_default();
+        let weak = Arc::downgrade(session_keys);
+        sessions.retain(|s| s.strong_count() > 0 && !s.ptr_eq(&weak));
+        sessions.push(weak);
+        Ok(hw_slot)
+    }
+
+    /// Removes all token and session authorizations for `hw_slots` atomically under the
+    /// registry lock so no session can concurrently authorize or retain any revoked slot.
+    pub fn revoke_key_slots(&self, hw_slots: &[u8]) {
+        let mut inner = self.inner.lock();
+        inner.tokens.retain(|_, k| !hw_slots.contains(&k.hw_slot));
+        for &hw_slot in hw_slots {
+            if let Some(sessions) = inner.authorized_sessions.remove(&hw_slot) {
+                for session_keys in sessions.into_iter().filter_map(|s| s.upgrade()) {
+                    session_keys.remove(hw_slot);
+                }
+            }
+        }
     }
 }
 
@@ -236,7 +274,9 @@ impl<S> ActiveRequests<S> {
         request_id: RequestId,
         status: Result<(), zx::Status>,
     ) -> Option<(S, BlockFifoResponse)> {
-        self.0.lock().complete_and_take_response(request_id, status)
+        let (response, guard) = self.0.lock().complete_and_take_response(request_id, status);
+        drop(guard);
+        response
     }
 
     fn request(&self, request_id: RequestId) -> MappedMutexGuard<'_, ActiveRequest<S>> {
@@ -250,8 +290,13 @@ struct ActiveRequestsInner<S> {
 
 // Keeps track of all the requests that are currently being processed
 impl<S> ActiveRequestsInner<S> {
-    /// Completes a request.
-    fn complete(&mut self, request_id: RequestId, status: Result<(), zx::Status>) {
+    /// Completes a request, returning any released `EpochGuard` if the group's active operation
+    /// count has dropped to zero so callers can drop it outside the lock.
+    fn complete(
+        &mut self,
+        request_id: RequestId,
+        status: Result<(), zx::Status>,
+    ) -> Option<EpochGuard<'static>> {
         let group = &mut self.requests[request_id.0];
 
         group.count = group.count.checked_sub(1).unwrap();
@@ -322,6 +367,14 @@ impl<S> ActiveRequestsInner<S> {
                 }
             });
         }
+
+        if group.count == 0 {
+            // Clear the epoch guard once all submitted operations for this request/group finish so
+            // an open `GROUP_ITEM` sequence without `GROUP_LAST` does not stall `Epoch::global()`.
+            group.epoch_guard.take()
+        } else {
+            None
+        }
     }
 
     /// Takes the response if all requests are finished.
@@ -344,14 +397,14 @@ impl<S> ActiveRequestsInner<S> {
         }
     }
 
-    /// Competes the request and returns a response if the request group is finished.
+    /// Completes the request and returns a response if the request group is finished.
     fn complete_and_take_response(
         &mut self,
         request_id: RequestId,
         status: Result<(), zx::Status>,
-    ) -> Option<(S, BlockFifoResponse)> {
-        self.complete(request_id, status);
-        self.take_response(request_id)
+    ) -> (Option<(S, BlockFifoResponse)>, Option<EpochGuard<'static>>) {
+        let guard = self.complete(request_id, status);
+        (self.take_response(request_id), guard)
     }
 }
 
@@ -630,6 +683,29 @@ impl<SM: SessionManager> BlockServer<SM> {
     /// to obtain a session-scoped slot for FIFO requests.
     pub fn register_key_slot(&self, hw_slot: u8) -> Result<zx::EventPair, zx::Status> {
         self.session_manager().key_registry().register_key_slot(hw_slot)
+    }
+
+    /// Immediately revokes `hw_slots` from `KeyRegistry` and all open sessions, invoking
+    /// `callback` once all in-flight requests decoded prior to revocation have completed.
+    ///
+    /// NOTE: If no prior requests are in flight, `callback` is invoked synchronously on the calling
+    /// thread before `revoke_key_slots_when_idle` returns; callers must not hold locks required by
+    /// `callback` across this call. Otherwise, `callback` runs asynchronously on whichever thread
+    /// completes the last prior in-flight request.
+    pub fn revoke_key_slots_when_idle(
+        &self,
+        hw_slots: &[u8],
+        callback: impl FnOnce() + Send + Unpin + 'static,
+    ) {
+        self.session_manager().key_registry().revoke_key_slots(hw_slots);
+        Epoch::global().defer(callback);
+    }
+
+    /// Immediately revokes `hw_slots` from `KeyRegistry` and all open sessions, returning a
+    /// future that resolves once any in-flight requests decoded prior to revocation have completed.
+    pub fn revoke_key_slots(&self, hw_slots: &[u8]) -> impl Future<Output = ()> + Send + use<SM> {
+        self.session_manager().key_registry().revoke_key_slots(hw_slots);
+        Epoch::global().barrier()
     }
 
     /// Called to process requests for fuchsia.storage.block.Block.
@@ -952,11 +1028,15 @@ struct SessionKeySlots([AtomicU64; 4]);
 
 impl SessionKeySlots {
     fn insert(&self, slot: u8) {
-        self.0[usize::from(slot) / 64].fetch_or(1 << (slot % 64), Ordering::Relaxed);
+        self.0[usize::from(slot) / 64].fetch_or(1 << (slot % 64), Ordering::AcqRel);
+    }
+
+    fn remove(&self, slot: u8) {
+        self.0[usize::from(slot) / 64].fetch_and(!(1 << (slot % 64)), Ordering::AcqRel);
     }
 
     fn contains(&self, slot: u8) -> bool {
-        (self.0[usize::from(slot) / 64].load(Ordering::Relaxed) & (1 << (slot % 64))) != 0
+        (self.0[usize::from(slot) / 64].load(Ordering::Acquire) & (1 << (slot % 64))) != 0
     }
 }
 
@@ -967,7 +1047,7 @@ struct SessionHelper<SM: SessionManager> {
     block_size: u32,
     peer_fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest>,
     vmos: Mutex<BTreeMap<u16, RegisteredVmo>>,
-    keys: SessionKeySlots,
+    keys: Arc<SessionKeySlots>,
 }
 
 struct VmoMapping {
@@ -1022,7 +1102,7 @@ impl<SM: SessionManager> SessionHelper<SM> {
                 block_size,
                 peer_fifo,
                 vmos: Mutex::default(),
-                keys: SessionKeySlots::default(),
+                keys: Arc::new(SessionKeySlots::default()),
             },
             fifo,
         ))
@@ -1037,9 +1117,7 @@ impl<SM: SessionManager> SessionHelper<SM> {
     fn register_key(&self, key_token: zx::EventPair) -> Result<u8, zx::Status> {
         let registry = self.session_manager().key_registry();
         let info = key_token.basic_info()?;
-        let hw_slot = registry.get(info.related_koid).ok_or(zx::Status::ACCESS_DENIED)?;
-        self.keys.insert(hw_slot);
-        Ok(hw_slot)
+        registry.authorize_session(info.related_koid, &self.keys)
     }
 
     /// Validates that `slot` has been registered on this session and returns `InlineCryptoOptions`,
@@ -1137,6 +1215,9 @@ impl<SM: SessionManager> SessionHelper<SM> {
         session: SM::Session,
         request: &BlockFifoRequest,
     ) -> Result<DecodedRequest, Option<BlockFifoResponse>> {
+        // Hold an epoch guard before checking `SessionKeySlots` so any subsequent key slot
+        // revocation waits for this decoded request to finish before evicting hardware slots.
+        let mut epoch_guard = Some(Epoch::global().guard());
         let flags = BlockIoFlag::from_bits_truncate(request.command.flags);
 
         let request_bytes = request.length as u64 * self.block_size as u64;
@@ -1326,6 +1407,13 @@ impl<SM: SessionManager> SessionHelper<SM> {
                     }
                     request_id = Some(RequestId(key));
                     group.count += 1;
+                    if group.epoch_guard.is_none() {
+                        // If `group.epoch_guard` is already `Some`, an earlier in-flight item's
+                        // guard is still held (and stays held until `group.count` drops to 0),
+                        // which already blocks any subsequent `Epoch::global()` barrier or callback
+                        // on behalf of this item too.
+                        group.epoch_guard = epoch_guard.take();
+                    }
                     break;
                 }
             }
@@ -1452,7 +1540,7 @@ impl<SM: SessionManager> SessionHelper<SM> {
                 session,
                 group_or_request,
                 trace_flow_id,
-                _epoch_guard: Epoch::global().guard(),
+                epoch_guard: epoch_guard.take(),
                 status: Ok(()),
                 count: 1,
                 req_id: is_single_request.then_some(request.reqid),
@@ -1464,7 +1552,14 @@ impl<SM: SessionManager> SessionHelper<SM> {
             request_id,
             trace_flow_id,
             operation: operation.map_err(|status| {
-                active_requests.complete_and_take_response(request_id, Err(status)).map(|(_, r)| r)
+                let (resp, guard) =
+                    active_requests.complete_and_take_response(request_id, Err(status));
+                // Explicitly drop `active_requests` before `guard`: `active_requests` was declared
+                // earlier in outer scope, so implicit reverse drop order would otherwise drop
+                // `guard` (running deferred `Epoch` callbacks) while still holding the lock.
+                drop(active_requests);
+                drop(guard);
+                resp.map(|(_, r)| r)
             })?,
             vmo,
         })
@@ -1522,7 +1617,18 @@ impl<SM: SessionManager> SessionHelper<SM> {
     /// NOTE: This should only be called once we are certain that the requests will not be
     /// completed asynchronously  Otherwise, requests might be completed twice.
     fn drop_active_requests(&self, pred: impl Fn(&SM::Session) -> bool) {
-        self.session_manager().active_requests().0.lock().requests.retain(|_, r| !pred(&r.session));
+        // Drop epoch guards outside the `active_requests` lock so deferred `Epoch::global()`
+        // callbacks cannot run while holding it.
+        #[allow(clippy::collection_is_never_read)]
+        let mut guards = Vec::new();
+        self.session_manager().active_requests().0.lock().requests.retain(|_, r| {
+            if pred(&r.session) {
+                guards.extend(r.epoch_guard.take());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Closes all grouped requests for which `pred` is true and which are held open pending the
@@ -1545,7 +1651,12 @@ impl<SM: SessionManager> SessionHelper<SM> {
             // Mark the group as completed, and immediately drop any which have no outstanding
             // requests (since they will otherwise never be dropped).
             request.req_id = Some(u32::MAX);
-            request.count > 0
+            if request.count == 0 {
+                debug_assert!(request.epoch_guard.is_none());
+                false
+            } else {
+                true
+            }
         });
     }
 }
@@ -1772,9 +1883,9 @@ mod tests {
     use fidl_fuchsia_storage_block::{BlockIoFlag, BlockOpcode};
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
-    use futures::FutureExt as _;
-    use futures::channel::oneshot;
+    use futures::channel::{mpsc, oneshot};
     use futures::future::BoxFuture;
+    use futures::{FutureExt as _, StreamExt as _};
     use std::borrow::Cow;
     use std::future::poll_fn;
     use std::num::NonZero;
@@ -4996,6 +5107,8 @@ mod tests {
             // 3. Mint a valid key slot (hw_slot = 42) and register it on session1.
             let client_ep = block_server.register_key_slot(42).unwrap();
             let client_ep_dup = client_ep.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+            let client_ep_revoked_dup =
+                client_ep.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
             let session_slot = session1.register_key(client_ep).await.unwrap().unwrap();
             assert_eq!(session_slot, 42);
 
@@ -5074,6 +5187,217 @@ mod tests {
                 .unwrap();
             reader2.read_entries(&mut resp).await.unwrap();
             assert_eq!(zx::Status::ok(resp.status), Ok(()));
+
+            // 6. Calling `revoke_key_slots` synchronously removes both the registry token and
+            // existing session authorizations even before the returned barrier future is polled,
+            // and re-registering slot 42 later does not implicitly re-authorize old sessions.
+            let revoke_fut = block_server.revoke_key_slots(&[42]);
+
+            for (writer, reader, vmo_id) in
+                [(&mut writer1, &mut reader1, vmo_id1.id), (&mut writer2, &mut reader2, vmo_id2.id)]
+            {
+                writer
+                    .write_entries(&BlockFifoRequest {
+                        command: BlockFifoCommand {
+                            opcode: BlockOpcode::Read.into_primitive(),
+                            flags: BlockIoFlag::INLINE_ENCRYPTION_ENABLED.bits(),
+                            ..Default::default()
+                        },
+                        reqid: 5,
+                        vmoid: vmo_id,
+                        length: 1,
+                        slot: 42,
+                        dun: 7,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                reader.read_entries(&mut resp).await.unwrap();
+                assert_eq!(zx::Status::ok(resp.status), Err(zx::Status::ACCESS_DENIED));
+            }
+
+            let (session3, server3) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+            proxy.open_session(server3).unwrap();
+            assert_eq!(
+                session3.register_key(client_ep_revoked_dup).await.unwrap(),
+                Err(zx::Status::ACCESS_DENIED.into_raw())
+            );
+            revoke_fut.await;
+
+            let new_client_ep = block_server.register_key_slot(42).unwrap();
+            writer1
+                .write_entries(&BlockFifoRequest {
+                    command: BlockFifoCommand {
+                        opcode: BlockOpcode::Read.into_primitive(),
+                        flags: BlockIoFlag::INLINE_ENCRYPTION_ENABLED.bits(),
+                        ..Default::default()
+                    },
+                    reqid: 6,
+                    vmoid: vmo_id1.id,
+                    length: 1,
+                    slot: 42,
+                    dun: 7,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            reader1.read_entries(&mut resp).await.unwrap();
+            assert_eq!(zx::Status::ok(resp.status), Err(zx::Status::ACCESS_DENIED));
+
+            let session3_slot = session3.register_key(new_client_ep).await.unwrap().unwrap();
+            assert_eq!(session3_slot, 42);
+
+            drop(proxy);
+        };
+
+        futures::join!(server_fut, client_fut);
+    }
+
+    #[fuchsia::test]
+    async fn inline_encryption_revoke_key_slots_group_item_transitions() {
+        struct GroupedCryptoInterface {
+            read_tx: mpsc::UnboundedSender<(u64, ReadOptions, oneshot::Sender<()>)>,
+        }
+        impl super::async_interface::Interface for GroupedCryptoInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(test_device_info())
+            }
+            async fn read(
+                &self,
+                device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                let (finish_tx, finish_rx) = oneshot::channel();
+                self.read_tx.unbounded_send((device_block_offset, opts, finish_tx)).unwrap();
+                let _ = finish_rx.await;
+                Ok(())
+            }
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                unreachable!();
+            }
+        }
+
+        let (read_tx, mut read_rx) = mpsc::unbounded();
+        let interface = Arc::new(GroupedCryptoInterface { read_tx });
+        let block_server = Arc::new(BlockServer::new(BLOCK_SIZE, interface));
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fblock::BlockMarker>();
+        let server_clone = block_server.clone();
+        let server_fut = async move {
+            let _ = server_clone.handle_requests(stream).await;
+        };
+
+        let client_fut = async move {
+            let (session, server) = fidl::endpoints::create_proxy::<fblock::SessionMarker>();
+            proxy.open_session(server).unwrap();
+            let mut fifo = fasync::Fifo::from_fifo(session.get_fifo().await.unwrap().unwrap());
+            let (mut reader, mut writer) = fifo.async_io();
+            let vmo = zx::Vmo::create(4096).unwrap();
+            let vmo_id = session
+                .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let key0 = block_server.register_key_slot(0).unwrap();
+            let key1 = block_server.register_key_slot(1).unwrap();
+            assert_eq!(session.register_key(key0).await.unwrap().unwrap(), 0);
+            assert_eq!(session.register_key(key1).await.unwrap().unwrap(), 1);
+
+            // 1. An open group without `GROUP_LAST` whose submitted item has completed must drop
+            // its `EpochGuard` so `revoke_key_slots` does not stall.
+            writer
+                .write_entries(&BlockFifoRequest {
+                    command: BlockFifoCommand {
+                        opcode: BlockOpcode::Read.into_primitive(),
+                        flags: (BlockIoFlag::GROUP_ITEM | BlockIoFlag::INLINE_ENCRYPTION_ENABLED)
+                            .bits(),
+                        ..Default::default()
+                    },
+                    group: 1,
+                    vmoid: vmo_id.id,
+                    dev_offset: 10,
+                    length: 1,
+                    slot: 0,
+                    dun: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (offset1, opts1, finish_tx1) = read_rx.next().await.unwrap();
+            assert_eq!(offset1, 10);
+            assert!(opts1.inline_crypto.is_enabled);
+            assert_eq!(opts1.inline_crypto.slot, 0);
+            finish_tx1.send(()).unwrap();
+
+            block_server.revoke_key_slots(&[0]).await;
+
+            let mut resp = BlockFifoResponse::default();
+            assert!(futures::poll!(pin!(reader.read_entries(&mut resp))).is_pending());
+
+            // 2. A subsequent `GROUP_ITEM` in that same group must re-acquire an `EpochGuard` and
+            // hold `revoke_key_slots` until it completes.
+            writer
+                .write_entries(&BlockFifoRequest {
+                    command: BlockFifoCommand {
+                        opcode: BlockOpcode::Read.into_primitive(),
+                        flags: (BlockIoFlag::GROUP_ITEM
+                            | BlockIoFlag::GROUP_LAST
+                            | BlockIoFlag::INLINE_ENCRYPTION_ENABLED)
+                            .bits(),
+                        ..Default::default()
+                    },
+                    reqid: 99,
+                    group: 1,
+                    vmoid: vmo_id.id,
+                    dev_offset: 20,
+                    length: 1,
+                    slot: 1,
+                    dun: 2,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let (offset2, opts2, finish_tx2) = read_rx.next().await.unwrap();
+            assert_eq!(offset2, 20);
+            assert!(opts2.inline_crypto.is_enabled);
+            assert_eq!(opts2.inline_crypto.slot, 1);
+
+            let mut revoke_fut = pin!(block_server.revoke_key_slots(&[1]));
+            assert!(futures::poll!(revoke_fut.as_mut()).is_pending());
+
+            finish_tx2.send(()).unwrap();
+            revoke_fut.await;
+
+            reader.read_entries(&mut resp).await.unwrap();
+            assert_eq!(zx::Status::ok(resp.status), Ok(()));
+            assert_eq!(resp.reqid, 99);
+            assert_eq!(resp.group, 1);
 
             drop(proxy);
         };

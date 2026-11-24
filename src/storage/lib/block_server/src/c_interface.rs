@@ -503,3 +503,40 @@ pub unsafe extern "C" fn block_server_register_key_slot(
         Err(status) => status.into_raw(),
     }
 }
+
+/// Immediately revokes `hw_slots` (`slots_count` elements at `hw_slots`) from `block_server`,
+/// invoking `callback(arg)` once any in-flight requests decoded prior to revocation have completed
+/// (or synchronously if none are in flight).
+///
+/// # Safety
+///
+/// `block_server` must be a valid reference. If `slots_count > 0`, `hw_slots` must point to
+/// `slots_count` valid bytes for the duration of this call. `callback` must be safe to invoke
+/// once with `arg` either synchronously on the calling thread or on any thread completing an active
+/// request.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn block_server_revoke_key_slots_async(
+    block_server: &BlockServer,
+    hw_slots: *const u8,
+    slots_count: usize,
+    callback: ShutdownCallback,
+    arg: *mut c_void,
+) {
+    let slots = if slots_count == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `hw_slots` is valid for `slots_count` bytes.
+        unsafe { std::slice::from_raw_parts(hw_slots, slots_count) }
+    };
+    struct CallbackCtx(ShutdownCallback, *mut c_void);
+    // SAFETY: Caller guarantees `callback(arg)` is thread-safe (`Send`).
+    unsafe impl Send for CallbackCtx {}
+    impl CallbackCtx {
+        fn call(self) {
+            // SAFETY: Guaranteed by caller.
+            unsafe { (self.0)(self.1) };
+        }
+    }
+    let ctx = CallbackCtx(callback, arg);
+    block_server.server.revoke_key_slots_when_idle(slots, move || ctx.call());
+}

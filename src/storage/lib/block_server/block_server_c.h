@@ -249,9 +249,25 @@ void block_server_send_reply(const BlockServer *block_server, RequestId request_
 ///
 /// # Safety
 ///
-/// `block_server` and `out_handle` must be valid.
+/// `block_server` must be a valid reference.
+/// `out_handle` must be valid for writes, properly aligned, and not accessed concurrently or
+/// aliased by active references for the duration of the write.
 zx_status_t block_server_register_key_slot(const BlockServer *block_server, uint8_t hw_slot,
                                            zx_handle_t *out_handle);
+
+/// Immediately revokes `hw_slots` (`slots_count` elements at `hw_slots`) from `block_server`,
+/// invoking `callback(arg)` once any in-flight requests decoded prior to revocation have completed
+/// (or synchronously if none are in flight).
+///
+/// # Safety
+///
+/// `block_server` must be a valid reference. If `slots_count > 0`, `hw_slots` must point to
+/// `slots_count` valid bytes for the duration of this call. `callback` must be safe to invoke
+/// once with `arg` either synchronously on the calling thread or on any thread completing an active
+/// request.
+void block_server_revoke_key_slots_async(const BlockServer *block_server, const uint8_t *hw_slots,
+                                         uintptr_t slots_count, ShutdownCallback callback,
+                                         void *arg);
 
 }  // extern "C"
 
