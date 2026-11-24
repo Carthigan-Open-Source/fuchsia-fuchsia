@@ -40,6 +40,7 @@ from openwrt_access_point.lib.access_point_config_mapper import (
 logger = logging.getLogger(__name__)
 
 IPERF_DURATION: timedelta = timedelta(seconds=10)
+WHIRLWIND_DOWNLINK_WARMUP_DURATION: timedelta = timedelta(seconds=2)
 FUCHSIAPERF_SUITE_NAME: str = "fuchsia.wlan.throughput_test"
 EXPECTED_METRICS_FILENAME: str = "throughput_expected_metrics.txt"
 # Require at least 72% of the theoretical max PHY rate (b/573545021, b/573502794):
@@ -776,6 +777,18 @@ async def _measure_link_metrics(
     return metrics
 
 
+def _parse_iperf_json(output: str) -> dict[str, Any]:
+    try:
+        data: dict[str, Any] = json.loads(output)
+    except json.JSONDecodeError as e:
+        logger.error("Failed to parse data from command output:")
+        logger.error(output)
+        raise signals.TestError(f"Invalid JSON from iperf3: {e}") from e
+    if "error" in data:
+        raise signals.TestError(f"iperf3 error: {data['error']}")
+    return data
+
+
 @overload
 async def get_iperf_throughput_bps(
     *,
@@ -876,14 +889,7 @@ async def get_iperf_throughput_bps(
         raise
 
     # Check for iperf3 errors before verifying samples were collected
-    try:
-        data = json.loads(output)
-        if "error" in data:
-            raise signals.TestError(f"iperf3 error: {data['error']}")
-    except json.JSONDecodeError as e:
-        logger.error("Failed to parse data from command output:")
-        logger.error(output)
-        raise signals.TestError(f"Invalid JSON from iperf3: {e}") from e
+    data = _parse_iperf_json(output)
 
     asserts.assert_true(samples, "Expected at least one link metrics sample")
     metrics = LinkMetricSummary.from_samples(samples)
@@ -970,6 +976,32 @@ async def run_iperf_measurements(
         tcp_tx_metrics,
         max_phy_mbps,
     )
+
+    if access_point is not None:
+        # Whirlwind (ath10k) rate control can stay stuck at VHT80 MCS5
+        # (234 Mbps) through TCP TX and single-stream TCP RX until a downlink
+        # UDP burst fills the AP TX queue and triggers upward rate adaptation.
+        warmup_secs = int(WHIRLWIND_DOWNLINK_WARMUP_DURATION.total_seconds())
+        logger.info(
+            "Running %ds downlink UDP warmup before TCP RX on Whirlwind AP.",
+            warmup_secs,
+        )
+        warmup_output = await run_iperf_client(
+            [
+                "--client",
+                iperf_server_address,
+                "--time",
+                str(warmup_secs),
+                "--format",
+                "m",
+                "--json",
+                "--udp",
+                "--bandwidth",
+                udp_bandwidth,
+                "--reverse",
+            ]
+        )
+        _parse_iperf_json(warmup_output)
 
     tcp_rx, tcp_rx_metrics = await get_iperf_throughput_bps(
         iperf_server_address=iperf_server_address,
