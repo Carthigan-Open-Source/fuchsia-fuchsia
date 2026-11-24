@@ -170,10 +170,8 @@ use log::{debug, error, info, warn};
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
 use mmio::{Mmio, ReadableRegister};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::mem::take;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -240,9 +238,9 @@ pub enum Bus {
 /// Core UFS driver holding the device state and all owned resources.
 ///
 /// [`Driver::stop`] tears down active work before `Self` is dropped. Field order governs drop
-/// order: `power_worker` and `interrupt_workers` drop before `scope` so worker tasks and threads
-/// finish first, and all three drop before the child nodes and `processor` that own the DMA
-/// buffers.
+/// order: `power_worker` drops before `scope` so worker tasks finish first, and both drop before
+/// the child nodes and `processor` that own the DMA buffers. The IRQ thread is joined only by
+/// [`InterruptWorkers::stop`].
 pub struct UfsDriver {
     /// Whether the framework created a power element (`start_args.power_element_args`). Tracked
     /// separately from `power_worker` because an unserved runner pins the element at level 1 and
@@ -256,8 +254,7 @@ pub struct UfsDriver {
     power_worker: Option<PowerWorker>,
     /// Dedicated OS thread(s) servicing hardware interrupts. Stopped after `quiesce()` in `stop()`.
     interrupt_workers: InterruptWorkers,
-    /// Hosts the I/O stall watchdog, devfs connector, PHY `Ufshci`, and FIDL server tasks. Declared
-    /// after `interrupt_workers` so the IRQ thread is joined before it drops.
+    /// Hosts the I/O stall watchdog, devfs connector, PHY `Ufshci`, and FIDL server tasks.
     scope: fasync::Scope,
     _inspector: Inspector,
     _parent_node: Node,
@@ -1400,7 +1397,7 @@ driver_register!(Suspendable<UfsDriver>);
 #[derive(Default)]
 struct InterruptWorkers {
     /// Interrupt handles and worker thread join handles.
-    inner: Cell<InterruptWorkersInner>,
+    inner: InterruptWorkersInner,
     /// Set by [`InterruptWorkers::take_and_destroy`] to signal worker threads to exit cleanly.
     stop_requested: Arc<AtomicBool>,
     /// Interrupt gate stopped by [`InterruptWorkers::take_and_destroy`] so the parked interrupt
@@ -1419,22 +1416,21 @@ struct InterruptWorkersInner {
 impl InterruptWorkers {
     /// Destroys the interrupt objects so any blocked `wait()` returns `zx::Status::CANCELED`,
     /// stops the interrupt gate so the parked thread unparks, and returns the thread join handles.
-    fn take_and_destroy(&self) -> Vec<JoinHandle<()>> {
+    fn take_and_destroy(self) -> Vec<JoinHandle<()>> {
         self.stop_requested.store(true, Ordering::Release);
         if let Some(interrupt_gate) = &self.interrupt_gate {
             interrupt_gate.stop();
         }
-        let mut inner = self.inner.take();
-        for irq in inner.interrupts.drain(..) {
+        for irq in self.inner.interrupts {
             if let Err(status) = irq.destroy() {
                 warn!(status:%; "Failed to destroy UFS interrupt on stop");
             }
         }
-        take(&mut inner.threads)
+        self.inner.threads
     }
 
     /// Destroys all interrupts and joins the worker threads off the async executor.
-    async fn stop(&self) {
+    async fn stop(self) {
         let threads = self.take_and_destroy();
         if !threads.is_empty() {
             fasync::unblock(move || {
@@ -1443,14 +1439,6 @@ impl InterruptWorkers {
                 }
             })
             .await;
-        }
-    }
-}
-
-impl Drop for InterruptWorkers {
-    fn drop(&mut self) {
-        for handle in self.take_and_destroy() {
-            let _ = handle.join();
         }
     }
 }
@@ -1507,10 +1495,7 @@ where
             DriverError::from(zx::Status::NO_RESOURCES)
         })?;
     Ok(InterruptWorkers {
-        inner: Cell::new(InterruptWorkersInner {
-            interrupts: vec![irq_for_stop],
-            threads: vec![handle],
-        }),
+        inner: InterruptWorkersInner { interrupts: vec![irq_for_stop], threads: vec![handle] },
         stop_requested,
         interrupt_gate: Some(interrupt_gate),
     })
