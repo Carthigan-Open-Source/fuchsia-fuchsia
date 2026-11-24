@@ -3,11 +3,13 @@
 # found in the LICENSE file.
 
 import("//build/packages/prebuilt_package.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 
 # This is the OOT built bt-host component.
 # See https://pigweed.dev/pw_bluetooth_sapphire/.
 prebuilt_package("bt-host") {
   # component-url: fuchsia-pkg://fuchsia.com/bt-host#meta/bt-host.cm
   package_name = "bt-host"
-  archive = "//prebuilt/connectivity/bluetooth/bt-host/$target_cpu/bt-host"
+  deps = [ "//build/prebuilt/connectivity/bluetooth/bt-host:${target_cpu}" ]
+  archive = "${cipd_prebuilt_root}/prebuilt/connectivity/bluetooth/bt-host/${target_cpu}/bt-host"
 }
