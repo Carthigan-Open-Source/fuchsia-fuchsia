@@ -178,6 +178,11 @@ pub trait SynchronousProxy: Sized + Send + Sync {
     /// Convert the proxy back into a channel.
     fn into_channel(self) -> Channel;
 
+    /// Convert the proxy back into a ClientEnd.
+    fn into_client_end(self) -> ClientEnd<Self::Protocol> {
+        ClientEnd::new(self.into_channel())
+    }
+
     /// Get a reference to the proxy's underlying channel.
     ///
     /// This should only be used for non-effectful operations. Reading or
