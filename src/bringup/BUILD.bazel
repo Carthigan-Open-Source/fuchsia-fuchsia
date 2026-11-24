@@ -8,6 +8,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/bringup/bin/auto-slot-committer:tests",
+        "//src/bringup/bin/bootpkg:tests",
         "//src/bringup/bin/console:tests",
         "//src/bringup/bin/critical-services/storage-watchdog:tests",
         "//src/bringup/bin/ptysvc:tests",

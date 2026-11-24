@@ -3,15 +3,35 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":bootpkg-lib-tests",
+        ":bootpkg-test",
+    ],
+    visibility = ["//src/bringup:__pkg__"],
+)
 
 rustc_library(
     name = "lib",
@@ -31,10 +51,11 @@ rustc_library(
     ],
 )
 
-# @bazel2gn:skip
 rustc_test(
     name = "bootpkg_lib_test",
     crate = ":lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
@@ -43,7 +64,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_unittest_package(
     name = "bootpkg-lib-tests",
     unit_tests = [":bootpkg_lib_test"],
@@ -63,6 +83,19 @@ rustc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "bootpkg_packaged",
+    binary = ":bootpkg",
+    binary_name = "bootpkg",
+)
+
+fx_package(
+    name = "package",
+    package_name = "bootpkg",
+    resources = [":bootpkg_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_cc_test_binary(
     name = "bootpkg-test-bin",
     srcs = ["test.cc"],
@@ -72,4 +105,47 @@ fx_cc_test_binary(
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+# Installs the generated `cc_test_executable` at `test/bootpkg-test`, where
+# meta/bootpkg-test.cml expects it (GN `test()` installed it there before).
+fx_packaged_binary(
+    name = "bootpkg-test-renamed",
+    testonly = True,
+    binary = ":bootpkg-test-bin",
+    binary_name = "bootpkg-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "bootpkg-test_manifest",
+    testonly = True,
+    component_name = "bootpkg-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/bootpkg-test.cml",
+)
+
+fx_test_component(
+    name = "bootpkg-test_component",
+    compiled_manifest = ":bootpkg-test_manifest",
+    test_type = "system",
+    deps = [
+        ":bootpkg-test-renamed",
+        ":bootpkg_packaged",
+    ],
+)
+
+fx_package(
+    name = "bootpkg-test_package",
+    package_name = "bootpkg-test",
+    testonly = True,
+    test_components = [":bootpkg-test_component"],
+)
+
+fx_test(
+    name = "bootpkg-test",
+    package = ":bootpkg-test_package",
 )

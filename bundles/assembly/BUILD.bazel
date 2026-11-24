@@ -664,7 +664,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/bootpkg:package",
+        "//src/bringup/bin/bootpkg:package",
         "//bundles/assembly/bazel_inputs/src/devices/bin/driver_tools:package",
         "//bundles/assembly/bazel_inputs/src/devices/bin/lsdev:package",
         "//bundles/assembly/bazel_inputs/src/diagnostics/iquery:package",
