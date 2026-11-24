@@ -14,8 +14,8 @@ use diagnostics_data::Severity;
 use flex_fuchsia_test_manager::{
     self as ftest_manager, LaunchError, SuiteArtifactGeneratedEventDetails,
     SuiteStartedEventDetails, SuiteStoppedEventDetails, TestCaseArtifactGeneratedEventDetails,
-    TestCaseFinishedEventDetails, TestCaseFoundEventDetails, TestCaseStartedEventDetails,
-    TestCaseStoppedEventDetails,
+    TestCaseFinishedEventDetails, TestCaseFoundEventDetails, TestCaseNotRunEventDetails,
+    TestCaseStartedEventDetails, TestCaseStoppedEventDetails,
 };
 use fuchsia_async as fasync;
 use futures::StreamExt;
@@ -296,6 +296,37 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
                                 .into());
                             }
                         },
+                        ftest_manager::EventDetails::TestCaseNotRun(
+                            TestCaseNotRunEventDetails { test_case_id: Some(test_case_id), .. },
+                        ) => {
+                            let entry = test_cases.get_mut(&test_case_id).ok_or(
+                                UnexpectedEventError::CaseEventButNotFound {
+                                    next_state: Lifecycle::Finished,
+                                    test_case_id,
+                                },
+                            )?;
+                            match &entry.lifecycle {
+                                Lifecycle::Found => {
+                                    // test_manager reports a requested case that never started.
+                                    // The reason isn't recorded yet. This is the last event for
+                                    // the case, so no further events are accepted for it.
+                                    entry.reporter.stopped(
+                                        &output::ReportedOutcome::NotRun,
+                                        Timestamp::Unknown,
+                                    )?;
+                                    entry.lifecycle = Lifecycle::Finished;
+                                }
+                                other => {
+                                    return Err(UnexpectedEventError::InvalidCaseEvent {
+                                        last_state: *other,
+                                        next_state: Lifecycle::Finished,
+                                        test_case_name: entry.name.clone(),
+                                        test_case_id,
+                                    }
+                                    .into());
+                                }
+                            }
+                        }
                         ftest_manager::EventDetailsUnknown!() => {
                             warn!("Encountered unrecognized suite event");
                         }
@@ -379,7 +410,7 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
             (Lifecycle::Found, None) => {
                 // The suite run completed normally, but this test case was never started.
                 unfinished_test_case_names.push(name.clone());
-                reporter.stopped(&Outcome::Inconclusive.into(), Timestamp::Unknown)?;
+                reporter.stopped(&output::ReportedOutcome::NotRun, Timestamp::Unknown)?;
             }
             (Lifecycle::Started, None) => {
                 // The suite run completed normally. This test case was started, but never
@@ -1437,6 +1468,77 @@ mod test {
         futures::future::join(serve_all_events(stream, all_events), test_fut).await;
     }
 
+    fn case_not_run_event(timestamp: i64, test_case_id: u32, name: &str) -> ftest_manager::Event {
+        event_from_details(
+            timestamp,
+            ftest_manager::EventDetails::TestCaseNotRun(
+                ftest_manager::TestCaseNotRunEventDetails {
+                    test_case_name: Some(name.into()),
+                    test_case_id: Some(test_case_id),
+                    reason: Some(ftest_manager::TestCaseNotRunReason::SuiteEndedEarly),
+                    ..Default::default()
+                },
+            ),
+        )
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_reports_not_run_case() {
+        let all_events = vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "passing_case"),
+            case_started_event(200, 0),
+            case_stopped_event(300, 0, ftest_manager::TestCaseResult::Passed),
+            case_finished_event(400, 0),
+            case_found_event(450, 1, "not_run_case"),
+            case_not_run_event(500, 1, "not_run_case"),
+            suite_stopped_event(600, ftest_manager::SuiteResult::DidNotFinish),
+        ];
+
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: None,
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            assert_eq!(
+                run_suite_and_collect_logs(
+                    suite,
+                    &suite_reporter,
+                    diagnostics::LogDisplayConfiguration::default(),
+                    futures::future::pending()
+                )
+                .await
+                .expect("collect results")
+                .outcome,
+                Outcome::Inconclusive,
+            );
+            suite_reporter.finished().expect("Reporter finished");
+
+            let reports = reporter.get_reports();
+            let case_report = |case_id| {
+                reports
+                    .iter()
+                    .find(|report| report.id == EntityId::Case { case: CaseId(case_id) })
+                    .unwrap()
+            };
+            assert_eq!(case_report(0).report.outcome, Some(output::ReportedOutcome::Passed));
+            assert_eq!(case_report(1).report.name, "not_run_case");
+            assert_eq!(case_report(1).report.outcome, Some(output::ReportedOutcome::NotRun));
+        };
+
+        futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+    }
+
     #[fuchsia::test]
     async fn collect_events_suite_did_not_finish() {
         let all_events = vec![
@@ -1615,6 +1717,173 @@ mod test {
         };
 
         futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_found_but_never_started_case_is_not_run() {
+        let all_events = vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "never_started"),
+            suite_stopped_event(500, ftest_manager::SuiteResult::Finished),
+        ];
+
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: None,
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            assert_eq!(
+                run_suite_and_collect_logs(
+                    suite,
+                    &suite_reporter,
+                    diagnostics::LogDisplayConfiguration::default(),
+                    futures::future::pending()
+                )
+                .await
+                .expect("collect results"),
+                ExtendedOutcome {
+                    outcome: Outcome::error(UnexpectedEventError::CasesDidNotFinish {
+                        cases: vec!["never_started".to_string()],
+                    }),
+                    setup_succeeded: Some(true),
+                    teardown_succeeded: Some(true),
+                }
+            );
+            suite_reporter.finished().expect("Reporter finished");
+
+            let reports = reporter.get_reports();
+            let case = reports
+                .iter()
+                .find(|report| report.id == EntityId::Case { case: CaseId(0) })
+                .unwrap();
+            assert_eq!(case.report.outcome, Some(output::ReportedOutcome::NotRun));
+        };
+
+        futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_not_run_for_started_case_is_error() {
+        let all_events = vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "my_test_case"),
+            case_started_event(200, 0),
+            case_not_run_event(300, 0, "my_test_case"),
+            suite_stopped_event(500, ftest_manager::SuiteResult::Finished),
+        ];
+
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: None,
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            assert_eq!(
+                run_suite_and_collect_logs(
+                    suite,
+                    &suite_reporter,
+                    diagnostics::LogDisplayConfiguration::default(),
+                    futures::future::pending()
+                )
+                .await
+                .expect("collect results")
+                .outcome,
+                Outcome::error(UnexpectedEventError::InvalidCaseEvent {
+                    last_state: Lifecycle::Started,
+                    next_state: Lifecycle::Finished,
+                    test_case_name: "my_test_case".to_string(),
+                    test_case_id: 0,
+                }),
+            );
+        };
+
+        futures::future::join(serve_all_events(stream, all_events), test_fut).await;
+    }
+
+    /// Runs `all_events` and returns the resulting suite outcome.
+    async fn collect_outcome(all_events: Vec<ftest_manager::Event>) -> Outcome {
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: None,
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            run_suite_and_collect_logs(
+                suite,
+                &suite_reporter,
+                diagnostics::LogDisplayConfiguration::default(),
+                futures::future::pending(),
+            )
+            .await
+            .expect("collect results")
+            .outcome
+        };
+        futures::future::join(serve_all_events(stream, all_events), test_fut).await.1
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_finished_after_not_run_is_error() {
+        let outcome = collect_outcome(vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "my_test_case"),
+            case_not_run_event(200, 0, "my_test_case"),
+            case_finished_event(300, 0),
+            suite_stopped_event(500, ftest_manager::SuiteResult::DidNotFinish),
+        ])
+        .await;
+        assert_eq!(
+            outcome,
+            Outcome::error(UnexpectedEventError::InvalidCaseEvent {
+                last_state: Lifecycle::Finished,
+                next_state: Lifecycle::Finished,
+                test_case_name: "my_test_case".to_string(),
+                test_case_id: 0,
+            })
+        );
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_artifact_after_not_run_is_error() {
+        let (_stdout_write, stdout_read) = fidl::Socket::create_stream();
+        let outcome = collect_outcome(vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "my_test_case"),
+            case_not_run_event(200, 0, "my_test_case"),
+            case_stdout_event(300, 0, stdout_read),
+            suite_stopped_event(500, ftest_manager::SuiteResult::DidNotFinish),
+        ])
+        .await;
+        assert_eq!(
+            outcome,
+            Outcome::error(UnexpectedEventError::CaseArtifactButFinished { test_case_id: 0 })
+        );
     }
 
     #[fuchsia::test]

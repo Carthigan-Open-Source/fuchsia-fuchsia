@@ -248,8 +248,8 @@ type Event = resource table {
 ///
 /// A `test_case_found` event is produced for all test cases found in the suite.
 /// If a particular test case run is enabled (based on `RunSuiteOptions.test_case_filters` and
-/// `RunSuiteOptions.run_disabled_tests`), the following sequence is produced, regardless of whether
-/// the test case is actually run, the run completes or whether or not it succeeds:
+/// `RunSuiteOptions.run_disabled_tests`) and the test case starts, the following sequence is
+/// produced, regardless of whether the run completes or whether or not it succeeds:
 ///
 /// - `test_case_found`
 /// - `test_case_started`
@@ -262,6 +262,18 @@ type Event = resource table {
 ///
 /// If a test case run is not enabled, only the `test_case_found` event will be produced for
 /// that test case.
+///
+/// If the suite run times out, is stopped, or the suite does not finish (for example, because it
+/// crashed) before an enabled test case starts, the following sequence is produced for that test
+/// case instead, before the `suite_stopped` event:
+///
+/// - `test_case_found`
+/// - `test_case_not_run`
+///
+/// These events are not produced if the run is stopped before `suite_started` or is killed. A
+/// stop request is best-effort and may not interrupt test cases that have already been
+/// dispatched to the test suite, so a small suite may run all of its test cases after a stop
+/// request.
 @available(added=20)
 type EventDetails = flexible resource union {
     /// Suite started execution.  `suite_artifact_generated` events may occur before this event.
@@ -284,7 +296,8 @@ type EventDetails = flexible resource union {
     5: test_case_stopped TestCaseStoppedEventDetails;
 
     /// A test case has finished and all artifact events have been dispatched to the client. This
-    /// is always the last event for a given test case.
+    /// is always the last event for a given test case, unless the test case is reported with
+    /// `test_case_not_run`.
     6: test_case_finished TestCaseFinishedEventDetails;
 
     /// Artifact pertaining to the entire suite.
@@ -293,6 +306,11 @@ type EventDetails = flexible resource union {
     /// Suite run stopped executing. This event includes the resulting `SuiteResult` of the suite.
     /// `suite_artifact_generated` events may occur after this event.
     8: suite_stopped SuiteStoppedEventDetails;
+
+    /// An enabled test case was not run because the suite run ended first. This event follows
+    /// the `test_case_found` event and is the last event for that test case.
+    @available(added=NEXT)
+    9: test_case_not_run TestCaseNotRunEventDetails;
 };
 
 /// Details for `suite_started` events.
@@ -314,6 +332,33 @@ type TestCaseFoundEventDetails = table {
     /// Identifies this test case in subsequent events. This field will always be provided
     /// and is unique for a given `SuiteController`.
     2: test_case_id TestCaseId;
+};
+
+/// Details for `test_case_not_run` events.
+@available(added=NEXT)
+type TestCaseNotRunEventDetails = table {
+    /// Name of the test case that was not run. This field will always be provided.
+    1: test_case_name TestCaseName;
+
+    /// The test case to which this event pertains. This event will be preceded by a
+    /// `test_case_found` event with a matching id. This field will always be provided.
+    2: test_case_id TestCaseId;
+
+    /// Why the test case was not run. This field will always be provided.
+    3: reason TestCaseNotRunReason;
+};
+
+/// Why a test case was not run.
+@available(added=NEXT)
+type TestCaseNotRunReason = flexible enum {
+    /// The suite did not finish, for example because it crashed, before the test case started.
+    SUITE_ENDED_EARLY = 1;
+
+    /// The suite run timed out before the test case started.
+    SUITE_TIMED_OUT = 2;
+
+    /// The suite run was stopped before the test case started.
+    SUITE_STOPPED = 3;
 };
 
 /// Details for `test_case_started` events.

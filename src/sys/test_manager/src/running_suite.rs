@@ -18,7 +18,7 @@ use crate::utilities::stream_fn;
 use crate::{diagnostics, facet, resolver};
 use anyhow::{Context, Error, anyhow, format_err};
 use cm_rust::push_box;
-use fidl::endpoints::{ClientEnd, create_proxy};
+use fidl::endpoints::{ClientEnd, Proxy, create_proxy};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_resolution::ResolverProxy;
@@ -29,7 +29,7 @@ use fidl_fuchsia_test as ftest;
 use fidl_fuchsia_test_manager as ftest_manager;
 use fidl_fuchsia_tracing_provider as ftracing_provider;
 use ftest::Invocation;
-use ftest_manager::{LaunchError, SuiteResult, TestCaseResult};
+use ftest_manager::{LaunchError, SuiteResult, TestCaseNotRunReason, TestCaseResult};
 use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_component::client::connect_to_protocol_at_dir_root;
 use fuchsia_component_test::error::Error as RealmBuilderError;
@@ -43,7 +43,7 @@ use futures::{FutureExt, lock};
 use log::{debug, info, warn};
 use moniker::Moniker;
 use resolver::AllowedPackages;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -295,17 +295,18 @@ impl RunningSuite {
             };
 
             let suite = self.connect_to_suite()?;
-            let invocations = match enumerate_test_cases(&suite, matcher.as_ref()).await {
-                Ok(i) if i.is_empty() && matcher.is_some() => {
-                    sender.send(Err(LaunchError::NoMatchingCases)).await.unwrap();
-                    return Err(format_err!("Found no matching cases using {:?}", matcher));
-                }
-                Ok(i) => i,
-                Err(e) => {
-                    sender.send(Err(LaunchError::CaseEnumeration)).await.unwrap();
-                    return Err(e);
-                }
-            };
+            let (invocations, disabled_cases) =
+                match enumerate_test_cases_and_disabled(&suite, matcher.as_ref()).await {
+                    Ok((i, _)) if i.is_empty() && matcher.is_some() => {
+                        sender.send(Err(LaunchError::NoMatchingCases)).await.unwrap();
+                        return Err(format_err!("Found no matching cases using {:?}", matcher));
+                    }
+                    Ok(r) => r,
+                    Err(e) => {
+                        sender.send(Err(LaunchError::CaseEnumeration)).await.unwrap();
+                        return Err(e);
+                    }
+                };
             if let Ok(Some(_)) = stop_recv.try_recv() {
                 sender
                     .send(Ok(SuiteEvents::suite_stopped(SuiteResult::Stopped).into()))
@@ -314,49 +315,33 @@ impl RunningSuite {
                 return Ok(());
             }
 
-            let mut suite_status = SuiteResult::Finished;
-            let mut invocations_iter = invocations.into_iter();
             let counter = AtomicU32::new(0);
             let timeout_time = match options.timeout {
                 Some(t) => zx::MonotonicInstant::after(zx::MonotonicDuration::from_nanos(t)),
                 None => zx::MonotonicInstant::INFINITE,
             };
-            let timeout_fut = fasync::Timer::new(timeout_time).shared();
-
+            let timeout_fut = fasync::Timer::new(timeout_time).boxed().shared();
+            let not_run_excluded = not_run_excluded(options.run_disabled_tests, disabled_cases);
             let run_options = get_invocation_options(options);
 
             sender.send(Ok(SuiteEvents::suite_started(self.runner.clone()).into())).await.unwrap();
 
-            loop {
-                const INVOCATIONS_CHUNK: usize = 50;
-                let chunk = invocations_iter.by_ref().take(INVOCATIONS_CHUNK).collect::<Vec<_>>();
-                if chunk.is_empty() {
-                    break;
-                }
-                if let Ok(Some(_)) = stop_recv.try_recv() {
-                    sender
-                        .send(Ok(SuiteEvents::suite_stopped(SuiteResult::Stopped).into()))
-                        .await
-                        .unwrap();
-                    return self.report_custom_artifacts(&mut sender).await;
-                }
-                let res = match run_invocations(
-                    &suite,
-                    chunk,
-                    run_options.clone(),
-                    &counter,
-                    &mut sender,
-                    timeout_fut.clone(),
-                )
-                .await
-                .context("Error running test cases")
-                {
-                    Ok(success) => success,
-                    Err(e) => {
-                        return Err(e);
-                    }
-                };
-                if res == SuiteResult::TimedOut {
+            const INVOCATIONS_CHUNK: usize = 50;
+            let suite_status = match run_all_invocations(
+                &suite,
+                invocations,
+                INVOCATIONS_CHUNK,
+                run_options,
+                &not_run_excluded,
+                &counter,
+                &mut sender,
+                timeout_fut,
+                &mut stop_recv,
+            )
+            .await?
+            {
+                InvocationsOutcome::Completed(suite_status) => suite_status,
+                InvocationsOutcome::TimedOut => {
                     if let Some(debug_agent) = &self.debug_agent {
                         debug_agent.report_all_backtraces(Some(test_url), sender.clone()).await;
                     }
@@ -366,8 +351,14 @@ impl RunningSuite {
                         .unwrap();
                     return self.report_custom_artifacts(&mut sender).await;
                 }
-                suite_status = concat_suite_status(suite_status, res);
-            }
+                InvocationsOutcome::Stopped => {
+                    sender
+                        .send(Ok(SuiteEvents::suite_stopped(SuiteResult::Stopped).into()))
+                        .await
+                        .unwrap();
+                    return self.report_custom_artifacts(&mut sender).await;
+                }
+            };
             sender.send(Ok(SuiteEvents::suite_stopped(suite_status).into())).await.unwrap();
             if let Some(debug_agent) = &mut self.debug_agent {
                 let mut fatal_exception_receiver = debug_agent.take_fatal_exception_receiver();
@@ -575,10 +566,19 @@ pub(crate) async fn enumerate_test_cases(
     suite: &ftest::SuiteProxy,
     matcher: Option<&CaseMatcher>,
 ) -> Result<Vec<Invocation>, anyhow::Error> {
+    enumerate_test_cases_and_disabled(suite, matcher).await.map(|(invocations, _)| invocations)
+}
+
+/// Enumerates test cases and returns invocations and the names of disabled test cases.
+async fn enumerate_test_cases_and_disabled(
+    suite: &ftest::SuiteProxy,
+    matcher: Option<&CaseMatcher>,
+) -> Result<(Vec<Invocation>, HashSet<String>), anyhow::Error> {
     debug!("enumerating tests");
     let (case_iterator, server_end) = fidl::endpoints::create_proxy();
     suite.get_tests(server_end).map_err(enumeration_error)?;
     let mut invocations = vec![];
+    let mut disabled = HashSet::new();
 
     loop {
         let cases = case_iterator.get_next().await.map_err(enumeration_error)?;
@@ -589,6 +589,9 @@ pub(crate) async fn enumerate_test_cases(
             let case_name =
                 case.name.ok_or_else(|| format_err!("invocation should contain a name."))?;
             if matcher.as_ref().map_or(true, |m| m.matches(&case_name)) {
+                if case.enabled == Some(false) {
+                    disabled.insert(case_name.clone());
+                }
                 invocations.push(Invocation {
                     name: Some(case_name),
                     tag: None,
@@ -600,7 +603,145 @@ pub(crate) async fn enumerate_test_cases(
 
     debug!("invocations: {:#?}", invocations);
 
-    Ok(invocations)
+    Ok((invocations, disabled))
+}
+
+/// Sends `test_case_found` and `test_case_not_run` events for each invocation, except for test
+/// cases in `excluded`.
+async fn report_not_run(
+    invocations: Vec<Invocation>,
+    reason: TestCaseNotRunReason,
+    excluded: &HashSet<String>,
+    counter: &AtomicU32,
+    sender: &mut mpsc::Sender<Result<SuiteEvents, LaunchError>>,
+) {
+    for name in invocations.into_iter().filter_map(|invocation| invocation.name) {
+        if excluded.contains(&name) {
+            continue;
+        }
+        let identifier = counter.fetch_add(1, Ordering::Relaxed);
+        sender.send(Ok(SuiteEvents::case_found(identifier, name.clone()).into())).await.unwrap();
+        sender.send(Ok(SuiteEvents::case_not_run(identifier, name, reason).into())).await.unwrap();
+    }
+}
+
+/// Returns the test cases that should not be reported as not run.
+fn not_run_excluded(
+    run_disabled_tests: Option<bool>,
+    disabled_cases: HashSet<String>,
+) -> HashSet<String> {
+    if run_disabled_tests == Some(true) { HashSet::new() } else { disabled_cases }
+}
+
+#[derive(Debug, PartialEq)]
+enum InvocationsOutcome {
+    Completed(SuiteResult),
+    TimedOut,
+    Stopped,
+}
+
+/// Runs `invocations` in chunks of `chunk_size`, and reports the test cases that never started.
+async fn run_all_invocations(
+    suite: &ftest::SuiteProxy,
+    invocations: Vec<Invocation>,
+    chunk_size: usize,
+    run_options: ftest::RunOptions,
+    not_run_excluded: &HashSet<String>,
+    counter: &AtomicU32,
+    sender: &mut mpsc::Sender<Result<SuiteEvents, LaunchError>>,
+    timeout_fut: future::Shared<future::BoxFuture<'static, ()>>,
+    stop_recv: &mut oneshot::Receiver<()>,
+) -> Result<InvocationsOutcome, Error> {
+    let mut suite_status = SuiteResult::Finished;
+    let mut invocations_iter = invocations.into_iter();
+    loop {
+        let chunk = invocations_iter.by_ref().take(chunk_size).collect::<Vec<_>>();
+        if chunk.is_empty() {
+            return Ok(InvocationsOutcome::Completed(suite_status));
+        }
+        if let Ok(Some(_)) = stop_recv.try_recv() {
+            let unstarted = chunk.into_iter().chain(invocations_iter).collect();
+            report_not_run(
+                unstarted,
+                TestCaseNotRunReason::SuiteStopped,
+                not_run_excluded,
+                counter,
+                sender,
+            )
+            .await;
+            return Ok(InvocationsOutcome::Stopped);
+        }
+        if suite.is_closed() {
+            // The suite channel is closed, for example because the test component crashed while
+            // running an earlier chunk, so none of the remaining test cases can start.
+            let unstarted = chunk.into_iter().chain(invocations_iter).collect();
+            report_not_run(
+                unstarted,
+                TestCaseNotRunReason::SuiteEndedEarly,
+                not_run_excluded,
+                counter,
+                sender,
+            )
+            .await;
+            return Ok(InvocationsOutcome::Completed(concat_suite_status(
+                suite_status,
+                SuiteResult::DidNotFinish,
+            )));
+        }
+        let ChunkOutcome { result, finished, unstarted } = run_invocations(
+            suite,
+            chunk,
+            run_options.clone(),
+            counter,
+            sender,
+            timeout_fut.clone(),
+        )
+        .await
+        .context("Error running test cases")?;
+        if result == SuiteResult::TimedOut {
+            let unstarted = unstarted.into_iter().chain(invocations_iter).collect();
+            report_not_run(
+                unstarted,
+                TestCaseNotRunReason::SuiteTimedOut,
+                not_run_excluded,
+                counter,
+                sender,
+            )
+            .await;
+            return Ok(InvocationsOutcome::TimedOut);
+        }
+        if finished {
+            let names = unstarted
+                .iter()
+                .filter_map(|i| i.name.as_deref())
+                .filter(|name| !not_run_excluded.contains(*name))
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                warn!(
+                    "Suite finished without starting {} enabled test cases, e.g. {:?}",
+                    names.len(),
+                    &names[..names.len().min(3)]
+                );
+            }
+        } else {
+            report_not_run(
+                unstarted,
+                TestCaseNotRunReason::SuiteEndedEarly,
+                not_run_excluded,
+                counter,
+                sender,
+            )
+            .await;
+        }
+        suite_status = concat_suite_status(suite_status, result);
+    }
+}
+
+struct ChunkOutcome {
+    result: SuiteResult,
+    /// Whether the suite reported that it finished running the chunk.
+    finished: bool,
+    unstarted: Vec<Invocation>,
 }
 
 pub(crate) struct CaseMatcher {
@@ -1061,10 +1202,26 @@ async fn run_invocations(
     run_options: fidl_fuchsia_test::RunOptions,
     counter: &AtomicU32,
     sender: &mut mpsc::Sender<Result<SuiteEvents, LaunchError>>,
-    timeout_fut: futures::future::Shared<fasync::Timer>,
-) -> Result<SuiteResult, anyhow::Error> {
+    timeout_fut: future::Shared<future::BoxFuture<'static, ()>>,
+) -> Result<ChunkOutcome, anyhow::Error> {
     let (run_listener_client, mut run_listener) = fidl::endpoints::create_request_stream();
     suite.run(&invocations, &run_options, run_listener_client)?;
+
+    let started_names = std::sync::Mutex::new(HashSet::new());
+    // Test cases whose `case_found` event is queued, but whose `case_started` event isn't yet.
+    let found_not_started = std::sync::Mutex::new(HashMap::new());
+    let unstarted = |invocations: Vec<Invocation>| -> Vec<Invocation> {
+        let started_names = started_names.lock().unwrap();
+        let found_not_started = found_not_started.lock().unwrap();
+        invocations
+            .into_iter()
+            .filter(|i| {
+                i.name.as_ref().is_some_and(|name| {
+                    !started_names.contains(name) && !found_not_started.contains_key(name)
+                })
+            })
+            .collect()
+    };
 
     let tasks = Arc::new(lock::Mutex::new(vec![]));
     let running_test_cases = Arc::new(lock::Mutex::new(HashSet::new()));
@@ -1087,13 +1244,20 @@ async fn run_invocations(
                         .name
                         .ok_or_else(|| format_err!("cannot find name in invocation"))?;
                     let identifier = counter.fetch_add(1, Ordering::Relaxed);
-                    let events = vec![
-                        Ok(SuiteEvents::case_found(identifier, name).into()),
-                        Ok(SuiteEvents::case_started(identifier).into()),
-                    ];
-                    for event in events {
-                        sender_clone.send(event).await.unwrap();
-                    }
+                    // `feed` returns as soon as the event is queued, so the state recorded below
+                    // always matches the events queued so far, even if the run times out while
+                    // test_manager waits for the client to read events.
+                    sender_clone
+                        .feed(Ok(SuiteEvents::case_found(identifier, name.clone()).into()))
+                        .await
+                        .unwrap();
+                    found_not_started.lock().unwrap().insert(name.clone(), identifier);
+                    sender_clone
+                        .feed(Ok(SuiteEvents::case_started(identifier).into()))
+                        .await
+                        .unwrap();
+                    found_not_started.lock().unwrap().remove(&name);
+                    started_names.lock().unwrap().insert(name);
                     let listener = listener.into_stream();
                     running_test_cases.lock().await.insert(identifier);
                     let running_test_cases = running_test_cases.clone();
@@ -1190,6 +1354,24 @@ async fn run_invocations(
             all_tasks.append(&mut tasks);
             drop(tasks);
             drop(all_tasks);
+            // End each test case whose `case_found` event was queued before it could start.
+            let found_not_started = found_not_started
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, identifier)| (name.clone(), *identifier))
+                .collect::<Vec<_>>();
+            for (name, identifier) in found_not_started {
+                sender
+                    .send(Ok(SuiteEvents::case_not_run(
+                        identifier,
+                        name,
+                        TestCaseNotRunReason::SuiteTimedOut,
+                    )
+                    .into()))
+                    .await
+                    .unwrap();
+            }
             let running_test_cases = running_test_cases.lock().await;
             for i in &*running_test_cases {
                 sender
@@ -1201,7 +1383,11 @@ async fn run_invocations(
                     .await
                     .unwrap();
             }
-            return Ok(SuiteResult::TimedOut);
+            return Ok(ChunkOutcome {
+                result: SuiteResult::TimedOut,
+                finished: false,
+                unstarted: unstarted(invocations),
+            });
         }
         r = test_fut => {
             initial_suite_status = match r {
@@ -1221,7 +1407,11 @@ async fn run_invocations(
         .await
         .into_iter()
         .fold(initial_suite_status, get_suite_result_from_test_case_result);
-    Ok(suite_status)
+    Ok(ChunkOutcome {
+        result: suite_status,
+        finished: initial_suite_status == SuiteResult::Finished,
+        unstarted: unstarted(invocations),
+    })
 }
 
 fn concat_suite_status(initial: SuiteResult, new: SuiteResult) -> SuiteResult {
@@ -1291,6 +1481,410 @@ mod tests {
 
     use super::*;
     use maplit::hashset;
+
+    #[fuchsia::test]
+    async fn report_not_run_skips_excluded_cases() {
+        let (mut sender, receiver) = mpsc::channel(10);
+        let counter = AtomicU32::new(5);
+        let invocations = ["a", "disabled", "b"]
+            .into_iter()
+            .map(|name| Invocation { name: Some(name.to_string()), ..Default::default() })
+            .collect();
+        report_not_run(
+            invocations,
+            TestCaseNotRunReason::SuiteTimedOut,
+            &hashset! {"disabled".to_string()},
+            &counter,
+            &mut sender,
+        )
+        .await;
+        drop(sender);
+
+        let details = receiver
+            .map(|event| {
+                let event: ftest_manager::Event = event.expect("event").into();
+                event.details.expect("details")
+            })
+            .collect::<Vec<_>>()
+            .await;
+        let found = |id: u32, name: &str| {
+            ftest_manager::EventDetails::TestCaseFound(ftest_manager::TestCaseFoundEventDetails {
+                test_case_name: Some(name.to_string()),
+                test_case_id: Some(id),
+                ..Default::default()
+            })
+        };
+        let not_run = |id: u32, name: &str| {
+            ftest_manager::EventDetails::TestCaseNotRun(ftest_manager::TestCaseNotRunEventDetails {
+                test_case_name: Some(name.to_string()),
+                test_case_id: Some(id),
+                reason: Some(TestCaseNotRunReason::SuiteTimedOut),
+                ..Default::default()
+            })
+        };
+        assert_eq!(details, vec![found(5, "a"), not_run(5, "a"), found(6, "b"), not_run(6, "b")]);
+    }
+
+    enum ChunkEnd {
+        Finish,
+        /// Closes the run listener, but keeps serving `fuchsia.test.Suite`.
+        Crash,
+        /// Closes the run listener and the `fuchsia.test.Suite` channel, like a crashed test
+        /// component.
+        CrashSuite,
+        Hang,
+    }
+
+    /// How the fake suite handles one `Run` call: it starts the first `start` invocations,
+    /// signals `on_run` if set, then ends as `end`. Started cases pass, unless the chunk hangs.
+    struct ChunkScript {
+        start: usize,
+        end: ChunkEnd,
+        on_run: Option<oneshot::Sender<()>>,
+    }
+
+    fn chunk(start: usize, end: ChunkEnd) -> ChunkScript {
+        ChunkScript { start, end, on_run: None }
+    }
+
+    fn serve_fake_suite(scripts: Vec<ChunkScript>) -> (ftest::SuiteProxy, fasync::Task<()>) {
+        let (proxy, mut stream) = fidl::endpoints::create_proxy_and_stream::<ftest::SuiteMarker>();
+        let task = fasync::Task::spawn(async move {
+            let mut hung_listeners = vec![];
+            let mut hung_cases = vec![];
+            for script in scripts {
+                let Some(Ok(ftest::SuiteRequest::Run { tests, listener, .. })) =
+                    stream.next().await
+                else {
+                    panic!("expected a Run request");
+                };
+                let listener = listener.into_proxy();
+                for invocation in tests.iter().take(script.start) {
+                    let (case_listener, server_end) =
+                        fidl::endpoints::create_proxy::<ftest::CaseListenerMarker>();
+                    listener
+                        .on_test_case_started(invocation, ftest::StdHandles::default(), server_end)
+                        .expect("start case");
+                    if matches!(script.end, ChunkEnd::Hang) {
+                        hung_cases.push(case_listener);
+                        continue;
+                    }
+                    case_listener
+                        .finished(&ftest::Result_ {
+                            status: Some(ftest::Status::Passed),
+                            ..Default::default()
+                        })
+                        .expect("finish case");
+                }
+                if let Some(on_run) = script.on_run {
+                    on_run.send(()).expect("signal");
+                }
+                match script.end {
+                    ChunkEnd::Finish => listener.on_finished().expect("finish"),
+                    ChunkEnd::Crash => drop(listener),
+                    // Returning drops the listener and `stream` in the same poll.
+                    ChunkEnd::CrashSuite => return,
+                    ChunkEnd::Hang => hung_listeners.push(listener),
+                }
+            }
+            let _ = stream.next().await;
+        });
+        (proxy, task)
+    }
+
+    fn invocations(names: &[&str]) -> Vec<Invocation> {
+        names
+            .iter()
+            .map(|name| Invocation { name: Some(name.to_string()), ..Default::default() })
+            .collect()
+    }
+
+    async fn run_with_fake_suite(
+        names: &[&str],
+        chunk_size: usize,
+        scripts: Vec<ChunkScript>,
+        excluded: HashSet<String>,
+        timeout_fut: future::Shared<future::BoxFuture<'static, ()>>,
+        stop_recv: oneshot::Receiver<()>,
+    ) -> (InvocationsOutcome, Vec<(String, TestCaseNotRunReason)>) {
+        let (outcome, details) = run_with_fake_suite_and_counter(
+            names,
+            chunk_size,
+            scripts,
+            excluded,
+            timeout_fut,
+            stop_recv,
+            Arc::new(AtomicU32::new(0)),
+        )
+        .await;
+        (outcome, not_run_events(&details))
+    }
+
+    async fn run_with_fake_suite_and_counter(
+        names: &[&str],
+        chunk_size: usize,
+        scripts: Vec<ChunkScript>,
+        excluded: HashSet<String>,
+        timeout_fut: future::Shared<future::BoxFuture<'static, ()>>,
+        mut stop_recv: oneshot::Receiver<()>,
+        counter: Arc<AtomicU32>,
+    ) -> (InvocationsOutcome, Vec<ftest_manager::EventDetails>) {
+        let (suite, _server) = serve_fake_suite(scripts);
+        let (mut sender, mut receiver) = mpsc::channel(1000);
+        let outcome = run_all_invocations(
+            &suite,
+            invocations(names),
+            chunk_size,
+            ftest::RunOptions::default(),
+            &excluded,
+            &counter,
+            &mut sender,
+            timeout_fut,
+            &mut stop_recv,
+        )
+        .await
+        .expect("run invocations");
+        let mut details = vec![];
+        while let Ok(event) = receiver.try_recv() {
+            let event: ftest_manager::Event = event.expect("event").into();
+            details.extend(event.details);
+        }
+        (outcome, details)
+    }
+
+    /// Returns the name and reason of each `test_case_not_run` event, checking that each one
+    /// follows a `test_case_found` event for the same test case.
+    fn not_run_events(
+        details: &[ftest_manager::EventDetails],
+    ) -> Vec<(String, TestCaseNotRunReason)> {
+        let mut names = HashMap::new();
+        let mut not_run = vec![];
+        for details in details {
+            match details {
+                ftest_manager::EventDetails::TestCaseFound(found) => {
+                    names
+                        .insert(found.test_case_id.unwrap(), found.test_case_name.clone().unwrap());
+                }
+                ftest_manager::EventDetails::TestCaseNotRun(details) => {
+                    let name = names
+                        .get(&details.test_case_id.unwrap())
+                        .expect("test_case_not_run must follow test_case_found");
+                    not_run.push((name.clone(), details.reason.unwrap()));
+                }
+                _ => (),
+            }
+        }
+        not_run
+    }
+
+    fn never() -> future::Shared<future::BoxFuture<'static, ()>> {
+        future::pending().boxed().shared()
+    }
+
+    fn not_run(
+        names: &[&str],
+        reason: TestCaseNotRunReason,
+    ) -> Vec<(String, TestCaseNotRunReason)> {
+        names.iter().map(|name| (name.to_string(), reason)).collect()
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_reports_each_chunk_with_its_own_reason() {
+        let (timeout_sender, timeout_receiver) = oneshot::channel();
+        let (_stop_sender, stop_recv) = oneshot::channel();
+        let (outcome, events) = run_with_fake_suite(
+            &["a", "b", "c", "d", "e", "f"],
+            2,
+            vec![
+                chunk(1, ChunkEnd::Crash),
+                ChunkScript { start: 0, end: ChunkEnd::Hang, on_run: Some(timeout_sender) },
+            ],
+            hashset! {"e".to_string()},
+            timeout_receiver.map(|_| ()).boxed().shared(),
+            stop_recv,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::TimedOut);
+        let mut expected = not_run(&["b"], TestCaseNotRunReason::SuiteEndedEarly);
+        expected.extend(not_run(&["c", "d", "f"], TestCaseNotRunReason::SuiteTimedOut));
+        assert_eq!(events, expected);
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_reports_remaining_chunks_when_suite_channel_closes() {
+        let (_stop_sender, stop_recv) = oneshot::channel();
+        let (outcome, events) = run_with_fake_suite(
+            &["a", "b", "c", "d", "e", "f"],
+            2,
+            vec![chunk(1, ChunkEnd::CrashSuite)],
+            HashSet::new(),
+            never(),
+            stop_recv,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::Completed(SuiteResult::DidNotFinish));
+        assert_eq!(
+            events,
+            not_run(&["b", "c", "d", "e", "f"], TestCaseNotRunReason::SuiteEndedEarly)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_reports_remaining_cases_when_stopped() {
+        let (stop_sender, stop_recv) = oneshot::channel();
+        let (outcome, events) = run_with_fake_suite(
+            &["a", "b", "c", "d"],
+            2,
+            vec![ChunkScript { start: 2, end: ChunkEnd::Finish, on_run: Some(stop_sender) }],
+            hashset! {"d".to_string()},
+            never(),
+            stop_recv,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::Stopped);
+        assert_eq!(events, not_run(&["c"], TestCaseNotRunReason::SuiteStopped));
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_does_not_report_cases_when_suite_finished() {
+        let (_stop_sender, stop_recv) = oneshot::channel();
+        let (outcome, events) = run_with_fake_suite(
+            &["a", "b"],
+            2,
+            vec![chunk(1, ChunkEnd::Finish)],
+            HashSet::new(),
+            never(),
+            stop_recv,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::Completed(SuiteResult::Finished));
+        assert_eq!(events, vec![]);
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_does_not_report_excluded_cases() {
+        let (_stop_sender, stop_recv) = oneshot::channel();
+        let (outcome, events) = run_with_fake_suite(
+            &["a", "b", "c"],
+            3,
+            vec![chunk(1, ChunkEnd::Crash)],
+            hashset! {"b".to_string()},
+            never(),
+            stop_recv,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::Completed(SuiteResult::DidNotFinish));
+        assert_eq!(events, not_run(&["c"], TestCaseNotRunReason::SuiteEndedEarly));
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_reports_found_case_as_not_run_on_timeout_before_started() {
+        // With no buffer, test_manager queues `case_found` for "a", then waits for the client to
+        // read it before it queues `case_started`.
+        let (mut sender, receiver) = mpsc::channel(0);
+        let (suite, _server) = serve_fake_suite(vec![chunk(1, ChunkEnd::Hang)]);
+        let counter = Arc::new(AtomicU32::new(0));
+        let (timeout_sender, timeout_receiver) = oneshot::channel();
+        let (_stop_sender, mut stop_recv) = oneshot::channel();
+        let run_counter = counter.clone();
+        // Drops `sender` when done, which ends the event stream below.
+        let run_fut = async move {
+            run_all_invocations(
+                &suite,
+                invocations(&["a"]),
+                1,
+                ftest::RunOptions::default(),
+                &HashSet::new(),
+                &run_counter,
+                &mut sender,
+                timeout_receiver.map(|_| ()).boxed().shared(),
+                &mut stop_recv,
+            )
+            .await
+            .expect("run invocations")
+        };
+        let to_details = |event: Result<SuiteEvents, LaunchError>| {
+            let event: ftest_manager::Event = event.expect("event").into();
+            event.details.expect("details")
+        };
+        let read_fut = async {
+            // Time out once `case_found` for "a" is queued, without reading any event.
+            while counter.load(Ordering::Relaxed) < 1 {
+                fasync::Timer::new(zx::MonotonicDuration::from_millis(10)).await;
+            }
+            timeout_sender.send(()).expect("time out");
+            // Let test_manager handle the timeout before reading events.
+            fasync::Timer::new(zx::MonotonicDuration::from_millis(10)).await;
+            receiver.map(to_details).collect::<Vec<_>>().await
+        };
+        let (outcome, details) = futures::join!(run_fut, read_fut);
+        assert_eq!(outcome, InvocationsOutcome::TimedOut);
+        assert_eq!(
+            details,
+            vec![
+                ftest_manager::EventDetails::TestCaseFound(
+                    ftest_manager::TestCaseFoundEventDetails {
+                        test_case_name: Some("a".to_string()),
+                        test_case_id: Some(0),
+                        ..Default::default()
+                    }
+                ),
+                ftest_manager::EventDetails::TestCaseNotRun(
+                    ftest_manager::TestCaseNotRunEventDetails {
+                        test_case_name: Some("a".to_string()),
+                        test_case_id: Some(0),
+                        reason: Some(TestCaseNotRunReason::SuiteTimedOut),
+                        ..Default::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn run_all_invocations_does_not_report_started_cases_as_not_run_on_timeout() {
+        let (_stop_sender, stop_recv) = oneshot::channel();
+        let counter = Arc::new(AtomicU32::new(0));
+        // Time out once test_manager has handled the start of the first test case.
+        let started = counter.clone();
+        let timeout_fut = async move {
+            while started.load(Ordering::Relaxed) == 0 {
+                fasync::Timer::new(zx::MonotonicDuration::from_millis(10)).await;
+            }
+        }
+        .boxed()
+        .shared();
+        let (outcome, details) = run_with_fake_suite_and_counter(
+            &["a", "b", "c"],
+            3,
+            vec![chunk(1, ChunkEnd::Hang)],
+            HashSet::new(),
+            timeout_fut,
+            stop_recv,
+            counter,
+        )
+        .await;
+        assert_eq!(outcome, InvocationsOutcome::TimedOut);
+        assert_eq!(
+            not_run_events(&details),
+            not_run(&["b", "c"], TestCaseNotRunReason::SuiteTimedOut)
+        );
+        assert!(details.contains(&ftest_manager::EventDetails::TestCaseStopped(
+            ftest_manager::TestCaseStoppedEventDetails {
+                test_case_id: Some(0),
+                result: Some(TestCaseResult::TimedOut),
+                ..Default::default()
+            }
+        )));
+    }
+
+    #[test]
+    fn not_run_excluded_depends_on_run_disabled_tests() {
+        let disabled = hashset! {"disabled".to_string()};
+        assert_eq!(not_run_excluded(Some(true), disabled.clone()), HashSet::new());
+        assert_eq!(not_run_excluded(Some(false), disabled.clone()), disabled);
+        assert_eq!(not_run_excluded(None, disabled.clone()), disabled);
+    }
 
     #[test]
     fn case_matcher_tests() {

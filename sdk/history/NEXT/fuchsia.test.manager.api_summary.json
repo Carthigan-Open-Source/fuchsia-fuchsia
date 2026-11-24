@@ -202,6 +202,12 @@
     },
     {
         "kind": "union/member",
+        "name": "fuchsia.test.manager/EventDetails.test_case_not_run",
+        "ordinal": "9",
+        "type": "fuchsia.test.manager/TestCaseNotRunEventDetails"
+    },
+    {
+        "kind": "union/member",
         "name": "fuchsia.test.manager/EventDetails.test_case_started",
         "ordinal": "3",
         "type": "fuchsia.test.manager/TestCaseStartedEventDetails"
@@ -727,6 +733,49 @@
         "kind": "alias",
         "name": "fuchsia.test.manager/TestCaseName",
         "type": "string:2048"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunEventDetails.reason",
+        "ordinal": "3",
+        "type": "fuchsia.test.manager/TestCaseNotRunReason"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunEventDetails.test_case_id",
+        "ordinal": "2",
+        "type": "uint32"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunEventDetails.test_case_name",
+        "ordinal": "1",
+        "type": "string:2048"
+    },
+    {
+        "kind": "table",
+        "name": "fuchsia.test.manager/TestCaseNotRunEventDetails"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunReason.SUITE_ENDED_EARLY",
+        "value": "1"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunReason.SUITE_STOPPED",
+        "value": "3"
+    },
+    {
+        "kind": "enum/member",
+        "name": "fuchsia.test.manager/TestCaseNotRunReason.SUITE_TIMED_OUT",
+        "value": "2"
+    },
+    {
+        "kind": "enum",
+        "name": "fuchsia.test.manager/TestCaseNotRunReason",
+        "strictness": "flexible",
+        "type": "uint32"
     },
     {
         "kind": "enum/member",

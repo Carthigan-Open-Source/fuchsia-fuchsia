@@ -6,7 +6,7 @@ use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_test_manager as ftest_manager;
 use ftest_manager::{
     DebugDataIteratorMarker, Event as FidlEvent, EventDetails as FidlEventDetails, SuiteResult,
-    TestCaseResult,
+    TestCaseNotRunReason, TestCaseResult,
 };
 
 #[allow(dead_code)]
@@ -37,6 +37,7 @@ impl RunEvent {
 
 pub(crate) enum SuiteEventPayload {
     CaseFound(String, u32),
+    CaseNotRun(String, u32, TestCaseNotRunReason),
     CaseStarted(u32),
     CaseStopped(u32, TestCaseResult),
     CaseFinished(u32),
@@ -71,6 +72,18 @@ impl Into<FidlEvent> for SuiteEvents {
                     ftest_manager::TestCaseFoundEventDetails {
                         test_case_name: Some(name),
                         test_case_id: Some(identifier),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+            SuiteEventPayload::CaseNotRun(name, identifier, reason) => FidlEvent {
+                timestamp: Some(self.timestamp),
+                details: Some(FidlEventDetails::TestCaseNotRun(
+                    ftest_manager::TestCaseNotRunEventDetails {
+                        test_case_name: Some(name),
+                        test_case_id: Some(identifier),
+                        reason: Some(reason),
                         ..Default::default()
                     },
                 )),
@@ -188,6 +201,13 @@ impl SuiteEvents {
         Self {
             timestamp: zx::MonotonicInstant::get().into_nanos(),
             payload: SuiteEventPayload::CaseFound(name, identifier),
+        }
+    }
+
+    pub fn case_not_run(identifier: u32, name: String, reason: TestCaseNotRunReason) -> Self {
+        Self {
+            timestamp: zx::MonotonicInstant::get().into_nanos(),
+            payload: SuiteEventPayload::CaseNotRun(name, identifier, reason),
         }
     }
 
@@ -322,6 +342,20 @@ mod tests {
             Some(FidlEventDetails::TestCaseFound(ftest_manager::TestCaseFoundEventDetails {
                 test_case_name: Some("case1".into()),
                 test_case_id: Some(1),
+                ..Default::default()
+            }))
+        );
+
+        let event =
+            SuiteEvents::case_not_run(3, "case3".to_string(), TestCaseNotRunReason::SuiteTimedOut)
+                .into_event();
+        assert_matches!(event.timestamp, Some(_));
+        assert_eq!(
+            event.details,
+            Some(FidlEventDetails::TestCaseNotRun(ftest_manager::TestCaseNotRunEventDetails {
+                test_case_name: Some("case3".into()),
+                test_case_id: Some(3),
+                reason: Some(TestCaseNotRunReason::SuiteTimedOut),
                 ..Default::default()
             }))
         );

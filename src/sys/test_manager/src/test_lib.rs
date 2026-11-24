@@ -744,6 +744,7 @@ impl FidlSuiteEventProcessor {
                 }),
             }
             .into(),
+            ftest_manager::EventDetails::TestCaseNotRun(_) => None,
             EventDetailsUnknown!() => panic!("Unrecognized EventDetails"),
         };
         if let Some(item) = e {
