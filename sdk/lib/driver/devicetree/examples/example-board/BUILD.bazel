@@ -14,13 +14,21 @@ load(
     "fuchsia_test_component",
     "fuchsia_test_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "example-board-dml",
+    dml = "meta/example-board.dml",
+    driver_name = "example-board",
+    verify_goldens = False,
+)
 
 fuchsia_driver_bind_bytecode(
     name = "example-board-bind",
     output = "example-board-bind.bindbc",
-    rules = "meta/example-board.bind",
+    rules = ":example-board-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.test.platform",
@@ -54,7 +62,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":example-board-bind",
     driver_lib = ":example-board-driver",
-    manifest = "meta/example-board.cml",
+    manifest = ":example-board-dml.cml",
 )
 
 fuchsia_package(

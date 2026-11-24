@@ -10,13 +10,20 @@ load(
     "fuchsia_driver_component",
     "fuchsia_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "power-dml",
+    dml = "meta/power_driver.dml",
+    driver_name = "power_driver",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "power-bind-bytecode",
     output = "power_driver.bindbc",
-    rules = "meta/power_driver.bind",
+    rules = ":power-dml.bind",
     deps = [
         "//examples/drivers/bind/bindlib:gizmo.example",
     ],
@@ -48,7 +55,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":power-bind-bytecode",
     driver_lib = ":power-driver",
-    manifest = "meta/power_driver.cml",
+    manifest = ":power-dml.cml",
 )
 
 fuchsia_package(

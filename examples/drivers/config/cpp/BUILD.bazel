@@ -10,13 +10,20 @@ load(
     "fuchsia_driver_component",
     "fuchsia_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "example-config-dml",
+    dml = "meta/config_driver.dml",
+    driver_name = "config_driver",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "example-config-bind-bytecode",
     output = "example_config_driver.bindbc",
-    rules = "meta/config_driver.bind",
+    rules = ":example-config-dml.bind",
     deps = [
         "//examples/drivers/bind/bindlib:gizmo.example",
     ],
@@ -47,7 +54,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":example-config-bind-bytecode",
     driver_lib = ":example-config-driver",
-    manifest = "meta/config_driver.cml",
+    manifest = ":example-config-dml.cml",
 )
 
 fuchsia_package(

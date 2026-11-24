@@ -12,13 +12,21 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "simple-dml",
+    dml = "meta/simple_driver.dml",
+    driver_name = "simple_driver",
+    verify_goldens = False,
+)
 
 fuchsia_driver_bind_bytecode(
     name = "simple-bind-bytecode",
     output = "simple_driver.bindbc",
-    rules = "meta/simple_driver.bind",
+    rules = ":simple-dml.bind",
     deps = [
         "//examples/drivers/bind/bindlib:gizmo.example",
     ],
@@ -51,7 +59,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":simple-bind-bytecode",
     driver_lib = ":simple-driver",
-    manifest = "meta/simple_driver.cml",
+    manifest = ":simple-dml.cml",
 )
 
 fuchsia_package(
