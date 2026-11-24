@@ -24,6 +24,14 @@ FuchsiaProductInputBundleInfo = provider(
     },
 )
 
+FuchsiaBoardInputBundleInfo = provider(
+    doc = "A board input bundle info used to contain the board input bundle directory",
+    fields = {
+        "directory": "Directory of the board input bundle container",
+        "build_id_dirs": "Directories containing the debug symbols",
+    },
+)
+
 FuchsiaProductConfigInfo = provider(
     doc = "Info about the ProductConfiguration and its directory containing the product_config.json and all deps.",
     fields = {

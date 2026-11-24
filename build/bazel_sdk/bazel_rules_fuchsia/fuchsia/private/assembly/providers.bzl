@@ -4,7 +4,11 @@
 
 """Assembly related Providers."""
 
-load("@fuchsia_rules_common//assembly:providers.bzl", _PlatformArtifactsInfo = "PlatformArtifactsInfo")
+load(
+    "@fuchsia_rules_common//assembly:providers.bzl",
+    _FuchsiaBoardInputBundleInfo = "FuchsiaBoardInputBundleInfo",
+    _PlatformArtifactsInfo = "PlatformArtifactsInfo",
+)
 load("//fuchsia/private:providers.bzl", _FuchsiaProductBundleInfo = "FuchsiaProductBundleInfo")
 
 FuchsiaConfigDataInfo = provider(
@@ -15,13 +19,7 @@ FuchsiaConfigDataInfo = provider(
     },
 )
 
-FuchsiaBoardInputBundleInfo = provider(
-    doc = "A board input bundle info used to containing the board input bundle directory",
-    fields = {
-        "directory": "Directory of the board input bundle container",
-        "build_id_dirs": "Directories containing the debug symbols",
-    },
-)
+FuchsiaBoardInputBundleInfo = _FuchsiaBoardInputBundleInfo
 
 FuchsiaBoardInputBundleSetInfo = provider(
     doc = "A provider used to containing the board input bundle set directory",
