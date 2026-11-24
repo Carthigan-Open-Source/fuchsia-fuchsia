@@ -11,9 +11,11 @@ import("//build/toolchain/concurrent_jobs.gni")
 import("//src/storage/fshost/generated_fshost_config.gni")
 import("//src/sys/pkg/bin/grand-swd-binary/gsb.gni")
 
-# Assembly consumes this package through its bazel_inputs export: a Bazel
-# package would ship the vfs Rust dylib, whose debug symbols the Bazel
-# build does not export yet.
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
+# //vendor/google/starnix/android/hal/update_engine_aidl/tests also lists this
+# package in `subpackages`.
 fuchsia_package("pkg-cache") {
   deps = [ ":component" ]
 }

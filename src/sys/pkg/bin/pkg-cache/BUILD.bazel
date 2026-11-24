@@ -218,6 +218,12 @@ resource(
     dest = "data/pkgfs_disable_executability_restrictions",
 )
 
+fx_package(
+    name = "pkg-cache",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # The only consumer is the
 # //bundles/assembly:pkgfs_disable_executability_restrictions AIB, which sets
 # allowed_in = ["eng"], so assembly keeps it out of production builds.
