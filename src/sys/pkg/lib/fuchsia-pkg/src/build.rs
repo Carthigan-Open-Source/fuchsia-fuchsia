@@ -10,6 +10,7 @@ use fuchsia_url::RelativePackageUrl;
 use std::collections::{BTreeMap, btree_map};
 use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io};
 use tempfile::NamedTempFile;
 use version_history::AbiRevision;
@@ -35,6 +36,7 @@ pub(crate) fn build(
     subpackages: Vec<SubpackageEntry>,
     repository: Option<String>,
     abi_revision: AbiRevision,
+    precomputed_blobs: &BTreeMap<String, (Hash, u64)>,
 ) -> Result<PackageManifest, BuildError> {
     build_with_file_system(
         creation_manifest,
@@ -43,12 +45,13 @@ pub(crate) fn build(
         subpackages,
         repository,
         abi_revision,
+        precomputed_blobs,
         &ActualFileSystem {},
     )
 }
 
 // Used to mock out native filesystem for testing
-pub(crate) trait FileSystem<'a> {
+pub(crate) trait FileSystem<'a>: Sync {
     type File: io::Read;
     fn open(&'a self, path: &str) -> Result<Self::File, io::Error>;
     fn len(&self, path: &str) -> Result<u64, io::Error>;
@@ -70,6 +73,7 @@ impl FileSystem<'_> for ActualFileSystem {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_with_file_system<'a>(
     creation_manifest: &PackageBuildManifest,
     meta_far_path: impl Into<PathBuf>,
@@ -77,6 +81,7 @@ pub(crate) fn build_with_file_system<'a>(
     subpackages: Vec<SubpackageEntry>,
     repository: Option<String>,
     abi_revision: AbiRevision,
+    precomputed_blobs: &BTreeMap<String, (Hash, u64)>,
     file_system: &'a impl FileSystem<'a>,
 ) -> Result<PackageManifest, BuildError> {
     let meta_far_path = meta_far_path.into();
@@ -91,8 +96,11 @@ pub(crate) fn build_with_file_system<'a>(
     );
     let mut blobs: BTreeMap<String, BlobEntry> = BTreeMap::new();
 
-    let external_content_infos =
-        get_external_content_infos(creation_manifest.external_contents(), file_system)?;
+    let external_content_infos = get_external_content_infos(
+        creation_manifest.external_contents(),
+        precomputed_blobs,
+        file_system,
+    )?;
 
     for (path, info) in external_content_infos.iter() {
         blobs.insert(
@@ -175,25 +183,126 @@ struct ExternalContentInfo<'a> {
     hash: Hash,
 }
 
+// Cap parallel Merkle hashing workers so high-core-count hosts (e.g., 64-128+ vCPU
+// builders/workstations) avoid excessive thread-spawning overhead and concurrent open
+// file descriptors, while keeping enough concurrency to saturate both CPU-bound hashing
+// and on-demand blob fetches on virtualized filesystems such as casfs.
+const MAX_HASHING_THREADS: usize = 32;
+
+fn hash_external_content<'a, 'b>(
+    resource_path: &'a str,
+    source_path: &'a str,
+    file_system: &'b impl FileSystem<'b>,
+) -> Result<(String, ExternalContentInfo<'a>), BuildError> {
+    let mut file = file_system.open(source_path).map_err(|e| (e, source_path.into()))?;
+    let mut builder = fuchsia_merkle::BufferedMerkleRootBuilder::default();
+    let size = io::copy(&mut file, &mut builder).map_err(|e| (e, source_path.into()))?;
+    let hash = builder.complete();
+    Ok((resource_path.to_string(), ExternalContentInfo { source_path, size, hash }))
+}
+
+fn hash_external_contents<'a, 'b>(
+    to_hash: &[(&'a str, &'a str)],
+    file_system: &'b impl FileSystem<'b>,
+) -> Result<Vec<(String, ExternalContentInfo<'a>)>, BuildError> {
+    let num_threads = if to_hash.len() <= 1 {
+        to_hash.len()
+    } else {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(MAX_HASHING_THREADS)
+            .min(to_hash.len())
+    };
+
+    if num_threads <= 1 {
+        return to_hash
+            .iter()
+            .map(|&(resource_path, source_path)| {
+                hash_external_content(resource_path, source_path, file_system)
+            })
+            .collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let first_err_idx = AtomicUsize::new(usize::MAX);
+    let mut indexed_results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..num_threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= first_err_idx.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some(&(resource_path, source_path)) = to_hash.get(idx) else {
+                            break;
+                        };
+                        let res = hash_external_content(resource_path, source_path, file_system);
+                        if res.is_err() {
+                            first_err_idx.fetch_min(idx, Ordering::Relaxed);
+                        }
+                        local.push((idx, res));
+                    }
+                    local
+                })
+            })
+            .collect();
+
+        let mut all = Vec::with_capacity(to_hash.len());
+        for handle in handles {
+            all.extend(handle.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        all
+    });
+
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+    indexed_results.into_iter().map(|(_, res)| res).collect()
+}
+
 fn get_external_content_infos<'a, 'b>(
     external_contents: &'a BTreeMap<String, String>,
+    precomputed_blobs: &BTreeMap<String, (Hash, u64)>,
     file_system: &'b impl FileSystem<'b>,
 ) -> Result<BTreeMap<String, ExternalContentInfo<'a>>, BuildError> {
-    external_contents
-        .iter()
-        .map(|(resource_path, source_path)| -> Result<(String, ExternalContentInfo<'_>), BuildError> {
-            let file = file_system.open(source_path)
-                .map_err(|e| (e, source_path.into()))?;
-            Ok((
-                resource_path.clone(),
-                ExternalContentInfo {
-                    source_path,
-                    size: file_system.len(source_path)?,
-                    hash: fuchsia_merkle::root_from_reader(file)?,
-                },
-            ))
-        })
-        .collect()
+    let mut results = BTreeMap::new();
+    let mut to_hash: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut precomputed_err: Option<BuildError> = None;
+
+    for (resource_path, source_path) in external_contents {
+        if let Some(&(hash, expected_size)) = precomputed_blobs.get(resource_path) {
+            match file_system.len(source_path) {
+                Ok(actual_size) if actual_size == expected_size => {
+                    results.insert(
+                        resource_path.clone(),
+                        ExternalContentInfo { source_path, size: expected_size, hash },
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let err = BuildError::from((e, source_path.into()));
+                    if to_hash.is_empty() {
+                        return Err(err);
+                    }
+                    // Defer until earlier entries in `to_hash` are processed so errors remain in
+                    // strict `external_contents` key order.
+                    precomputed_err = Some(err);
+                    break;
+                }
+            }
+        }
+        to_hash.push((resource_path.as_str(), source_path.as_str()));
+    }
+
+    for (path, info) in hash_external_contents(&to_hash, file_system)? {
+        results.insert(path, info);
+    }
+    if let Some(err) = precomputed_err {
+        return Err(err);
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -292,6 +401,7 @@ mod test_build_with_file_system {
             vec![],
             None,
             FAKE_ABI_REVISION,
+            &BTreeMap::new(),
             &file_system,
         )
         .unwrap();
@@ -338,6 +448,7 @@ mod test_build_with_file_system {
             vec![],
             None,
             FAKE_ABI_REVISION,
+            &BTreeMap::new(),
             &file_system,
         );
         assert_matches!(
@@ -346,6 +457,463 @@ mod test_build_with_file_system {
                 conflicting_resource_path: path
             }) if path == *"meta/contents"
         );
+    }
+
+    struct TrackingFileSystem {
+        content_map: HashMap<String, Vec<u8>>,
+        open_counts: std::sync::Mutex<HashMap<String, usize>>,
+        len_counts: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    impl TrackingFileSystem {
+        fn new(content_map: HashMap<String, Vec<u8>>) -> Self {
+            Self {
+                content_map,
+                open_counts: std::sync::Mutex::new(HashMap::new()),
+                len_counts: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn open_count(&self, path: &str) -> usize {
+            self.open_counts
+                .lock()
+                .expect("open_counts mutex poisoned")
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn len_count(&self, path: &str) -> usize {
+            self.len_counts
+                .lock()
+                .expect("len_counts mutex poisoned")
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl<'a> FileSystem<'a> for TrackingFileSystem {
+        type File = &'a [u8];
+        fn open(&'a self, path: &str) -> Result<Self::File, io::Error> {
+            let mut open_counts = self
+                .open_counts
+                .lock()
+                .map_err(|e| io::Error::other(format!("open_counts mutex poisoned: {e}")))?;
+            *open_counts.entry(path.to_string()).or_insert(0) += 1;
+            self.content_map
+                .get(path)
+                .map(|v| v.as_slice())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path))
+        }
+        fn len(&self, path: &str) -> Result<u64, io::Error> {
+            let mut len_counts = self
+                .len_counts
+                .lock()
+                .map_err(|e| io::Error::other(format!("len_counts mutex poisoned: {e}")))?;
+            *len_counts.entry(path.to_string()).or_insert(0) += 1;
+            self.content_map
+                .get(path)
+                .map(|v| v.len() as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path))
+        }
+        fn read(&self, path: &str) -> Result<Vec<u8>, io::Error> {
+            self.content_map
+                .get(path)
+                .cloned()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path))
+        }
+    }
+
+    fn serialized_meta_package() -> Result<Vec<u8>> {
+        let mut bytes = vec![];
+        let meta_package = MetaPackage::from_name_and_variant_zero("my-package-name".parse()?);
+        meta_package.serialize(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_meta_contents(meta_far_path: &std::path::Path) -> Result<MetaContents> {
+        let mut reader = fuchsia_archive::Utf8Reader::new(File::open(meta_far_path)?)?;
+        let raw = reader.read_file("meta/contents")?;
+        Ok(MetaContents::deserialize(raw.as_slice())?)
+    }
+
+    #[test]
+    fn test_precomputed_blobs_skip_file_open_and_fallback_on_size_mismatch() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+
+        let keep_bytes = b"unchanged blob contents".to_vec();
+        let keep_hash = fuchsia_merkle::root_from_slice(&keep_bytes);
+        let resized_bytes = b"modified blob contents with new length".to_vec();
+        let resized_hash = fuchsia_merkle::root_from_slice(&resized_bytes);
+        let fresh_bytes = b"newly added blob contents".to_vec();
+        let fresh_hash = fuchsia_merkle::root_from_slice(&fresh_bytes);
+
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([
+                ("data/keep".to_string(), "host/keep".to_string()),
+                ("data/resized".to_string(), "host/resized".to_string()),
+                ("data/fresh".to_string(), "host/fresh".to_string()),
+            ]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+
+        let precomputed = BTreeMap::from([
+            ("data/keep".to_string(), (keep_hash, keep_bytes.len() as u64)),
+            // Stale size forces fallback to open() + re-hash.
+            ("data/resized".to_string(), (Hash::from([0xaa; 32]), 5)),
+        ]);
+
+        let file_system = TrackingFileSystem::new(HashMap::from([
+            ("host/keep".to_string(), keep_bytes.clone()),
+            ("host/resized".to_string(), resized_bytes.clone()),
+            ("host/fresh".to_string(), fresh_bytes.clone()),
+            ("host/meta/package".to_string(), serialized_meta_package()?),
+        ]));
+
+        let manifest = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &precomputed,
+            &file_system,
+        )?;
+
+        // Precomputed unmodified blob must never be opened or read.
+        assert_eq!(file_system.open_count("host/keep"), 0);
+        assert_eq!(file_system.len_count("host/keep"), 1);
+        // Size-mismatched and newly added blobs must be opened and hashed without redundant stat.
+        assert_eq!(file_system.open_count("host/resized"), 1);
+        assert_eq!(file_system.len_count("host/resized"), 1);
+        assert_eq!(file_system.open_count("host/fresh"), 1);
+        assert_eq!(file_system.len_count("host/fresh"), 0);
+
+        let by_path: HashMap<&str, (Hash, u64)> =
+            manifest.blobs().iter().map(|b| (b.path.as_str(), (b.merkle, b.size))).collect();
+        assert_eq!(by_path["data/keep"], (keep_hash, keep_bytes.len() as u64));
+        assert_eq!(by_path["data/resized"], (resized_hash, resized_bytes.len() as u64));
+        assert_eq!(by_path["data/fresh"], (fresh_hash, fresh_bytes.len() as u64));
+
+        let meta_contents = read_meta_contents(&meta_far_path)?;
+        assert_eq!(
+            meta_contents,
+            MetaContents::from([
+                ("data/keep", keep_hash),
+                ("data/resized", resized_hash),
+                ("data/fresh", fresh_hash),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_all_precomputed_blobs_fast_path() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+
+        let blob_a = b"first precomputed blob".to_vec();
+        let hash_a = fuchsia_merkle::root_from_slice(&blob_a);
+        let blob_b = b"second precomputed blob with different size".to_vec();
+        let hash_b = fuchsia_merkle::root_from_slice(&blob_b);
+
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([
+                ("data/a".to_string(), "host/a".to_string()),
+                ("data/b".to_string(), "host/b".to_string()),
+            ]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let precomputed = BTreeMap::from([
+            ("data/a".to_string(), (hash_a, blob_a.len() as u64)),
+            ("data/b".to_string(), (hash_b, blob_b.len() as u64)),
+        ]);
+        let file_system = TrackingFileSystem::new(HashMap::from([
+            ("host/a".to_string(), blob_a.clone()),
+            ("host/b".to_string(), blob_b.clone()),
+            ("host/meta/package".to_string(), serialized_meta_package()?),
+        ]));
+
+        let manifest = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &precomputed,
+            &file_system,
+        )?;
+
+        assert_eq!(file_system.open_count("host/a"), 0);
+        assert_eq!(file_system.open_count("host/b"), 0);
+        assert_eq!(file_system.len_count("host/a"), 1);
+        assert_eq!(file_system.len_count("host/b"), 1);
+
+        let by_path: HashMap<&str, (Hash, u64)> =
+            manifest.blobs().iter().map(|b| (b.path.as_str(), (b.merkle, b.size))).collect();
+        assert_eq!(by_path["data/a"], (hash_a, blob_a.len() as u64));
+        assert_eq!(by_path["data/b"], (hash_b, blob_b.len() as u64));
+
+        let meta_contents = read_meta_contents(&meta_far_path)?;
+        assert_eq!(meta_contents, MetaContents::from([("data/a", hash_a), ("data/b", hash_b)]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_precomputed_blob_missing_file_returns_error() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([("data/missing".to_string(), "host/missing".to_string())]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let precomputed =
+            BTreeMap::from([("data/missing".to_string(), (Hash::from([0x11; 32]), 42))]);
+        let file_system = TrackingFileSystem::new(HashMap::from([(
+            "host/meta/package".to_string(),
+            serialized_meta_package()?,
+        )]));
+
+        let result = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &precomputed,
+            &file_system,
+        );
+        assert_matches!(
+            result,
+            Err(BuildError::IoErrorWithPath { path, .. }) if path == PathBuf::from("host/missing")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_precomputed_and_fresh_missing_preserves_key_order() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([
+                ("a/fresh".to_string(), "host/a_fresh".to_string()),
+                ("z/precomputed".to_string(), "host/z_precomputed".to_string()),
+            ]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let precomputed =
+            BTreeMap::from([("z/precomputed".to_string(), (Hash::from([0x22; 32]), 10))]);
+        let file_system = TrackingFileSystem::new(HashMap::from([(
+            "host/meta/package".to_string(),
+            serialized_meta_package()?,
+        )]));
+
+        let result = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &precomputed,
+            &file_system,
+        );
+        assert_matches!(
+            result,
+            Err(BuildError::IoErrorWithPath { path, .. }) if path == PathBuf::from("host/a_fresh")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_error_preserves_source_path() -> Result<()> {
+        struct FailingRead;
+        impl io::Read for FailingRead {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated casfs read failure"))
+            }
+        }
+
+        struct FailingReadFileSystem {
+            meta_pkg_bytes: Vec<u8>,
+        }
+
+        impl<'a> FileSystem<'a> for FailingReadFileSystem {
+            type File = FailingRead;
+            fn open(&'a self, _path: &str) -> Result<Self::File, io::Error> {
+                Ok(FailingRead)
+            }
+            fn len(&self, _path: &str) -> Result<u64, io::Error> {
+                Ok(0)
+            }
+            fn read(&self, path: &str) -> Result<Vec<u8>, io::Error> {
+                if path == "host/meta/package" {
+                    Ok(self.meta_pkg_bytes.clone())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, path))
+                }
+            }
+        }
+
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([("data/unreadable".to_string(), "host/unreadable".to_string())]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let file_system = FailingReadFileSystem { meta_pkg_bytes: serialized_meta_package()? };
+
+        let result = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &BTreeMap::new(),
+            &file_system,
+        );
+        assert_matches!(
+            result,
+            Err(BuildError::IoErrorWithPath { cause, path })
+                if path == PathBuf::from("host/unreadable")
+                    && cause.kind() == io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_hashing_returns_lowest_index_error() -> Result<()> {
+        struct DelayedErrorFileSystem {
+            meta_pkg_bytes: Vec<u8>,
+            higher_failed: (std::sync::Mutex<bool>, std::sync::Condvar),
+            wait_for_higher: bool,
+        }
+
+        impl<'a> FileSystem<'a> for DelayedErrorFileSystem {
+            type File = &'a [u8];
+            fn open(&'a self, path: &str) -> Result<Self::File, io::Error> {
+                if path == "host/blob_0" && self.wait_for_higher {
+                    let (lock, cvar) = &self.higher_failed;
+                    if let Ok(guard) = lock.lock() {
+                        let _ = cvar.wait_timeout_while(
+                            guard,
+                            std::time::Duration::from_millis(200),
+                            |failed| !*failed,
+                        );
+                    }
+                } else if path == "host/blob_1" {
+                    let (lock, cvar) = &self.higher_failed;
+                    if let Ok(mut failed) = lock.lock() {
+                        *failed = true;
+                        cvar.notify_all();
+                    }
+                }
+                Err(io::Error::new(io::ErrorKind::NotFound, path))
+            }
+            fn len(&self, path: &str) -> Result<u64, io::Error> {
+                Err(io::Error::new(io::ErrorKind::NotFound, path))
+            }
+            fn read(&self, path: &str) -> Result<Vec<u8>, io::Error> {
+                if path == "host/meta/package" {
+                    Ok(self.meta_pkg_bytes.clone())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, path))
+                }
+            }
+        }
+
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            BTreeMap::from([
+                ("data/blob_0".to_string(), "host/blob_0".to_string()),
+                ("data/blob_1".to_string(), "host/blob_1".to_string()),
+                ("data/blob_2".to_string(), "host/blob_2".to_string()),
+                ("data/blob_3".to_string(), "host/blob_3".to_string()),
+            ]),
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let wait_for_higher =
+            std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1) >= 2;
+        let file_system = DelayedErrorFileSystem {
+            meta_pkg_bytes: serialized_meta_package()?,
+            higher_failed: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+            wait_for_higher,
+        };
+
+        let result = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &BTreeMap::new(),
+            &file_system,
+        );
+        assert_matches!(
+            result,
+            Err(BuildError::IoErrorWithPath { path, .. }) if path == PathBuf::from("host/blob_0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_external_content_hashing_many_blobs() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let meta_far_path = outdir.path().join("meta.far");
+
+        let mut external_contents = BTreeMap::new();
+        let mut content_map =
+            HashMap::from([("host/meta/package".to_string(), serialized_meta_package()?)]);
+        let mut expected = HashMap::new();
+
+        for i in 0..64usize {
+            let pkg_path = format!("data/blob_{i:03}");
+            let host_path = format!("host/blob_{i:03}");
+            let bytes = format!("blob payload number {i} with distinct length {}", "x".repeat(i))
+                .into_bytes();
+            let hash = fuchsia_merkle::root_from_slice(&bytes);
+            expected.insert(pkg_path.clone(), (hash, bytes.len() as u64));
+            external_contents.insert(pkg_path, host_path.clone());
+            content_map.insert(host_path, bytes);
+        }
+
+        let creation_manifest = PackageBuildManifest::from_external_and_far_contents(
+            external_contents,
+            BTreeMap::from([("meta/package".to_string(), "host/meta/package".to_string())]),
+        )?;
+        let file_system = TrackingFileSystem::new(content_map);
+
+        let manifest = build_with_file_system(
+            &creation_manifest,
+            &meta_far_path,
+            "published-name",
+            vec![],
+            None,
+            FAKE_ABI_REVISION,
+            &BTreeMap::new(),
+            &file_system,
+        )?;
+
+        for (pkg_path, (expected_hash, expected_size)) in &expected {
+            let entry = manifest
+                .blobs()
+                .iter()
+                .find(|b| &b.path == pkg_path)
+                .unwrap_or_else(|| panic!("missing blob {pkg_path}"));
+            assert_eq!(entry.merkle, *expected_hash);
+            assert_eq!(entry.size, *expected_size);
+        }
+        Ok(())
     }
     proptest! {
         #![proptest_config(ProptestConfig{
@@ -373,6 +941,7 @@ mod test_build_with_file_system {
                 vec![],
                 None,
                 FAKE_ABI_REVISION,
+                &BTreeMap::new(),
                 &file_system,
             )
                 .unwrap();
@@ -412,6 +981,7 @@ mod test_build_with_file_system {
                 vec![],
                 None,
                 FAKE_ABI_REVISION,
+                &BTreeMap::new(),
                 &file_system,
             )
                 .unwrap();
@@ -444,6 +1014,7 @@ mod test_build_with_file_system {
                 vec![],
                 None,
                 FAKE_ABI_REVISION,
+                &BTreeMap::new(),
                 &file_system,
             )
                 .unwrap();
@@ -564,6 +1135,7 @@ mod test_build {
                 vec![],
                 None,
                 FAKE_ABI_REVISION,
+                &BTreeMap::new(),
             )
                 .unwrap();
             let mut reader =

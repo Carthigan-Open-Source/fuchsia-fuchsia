@@ -37,6 +37,11 @@ pub struct PackageBuilder {
     /// The contents that are to be attached to the package as external blobs.
     blobs: BTreeMap<String, String>,
 
+    /// Pre-computed `(merkle, size)` metadata for unmodified blobs imported via
+    /// [`PackageBuilder::from_manifest`], keyed by package path. Entries are
+    /// invalidated whenever a blob path is overwritten or removed.
+    precomputed_blobs: BTreeMap<String, (Hash, u64)>,
+
     /// Optional path to serialize the PackageManifest to
     manifest_path: Option<Utf8PathBuf>,
 
@@ -72,6 +77,7 @@ impl PackageBuilder {
             abi_revision,
             far_contents: BTreeMap::default(),
             blobs: BTreeMap::default(),
+            precomputed_blobs: BTreeMap::default(),
             manifest_path: None,
             blob_sources_relative: RelativeTo::default(),
             published_name: None,
@@ -150,10 +156,19 @@ impl PackageBuilder {
 
     /// Create a PackageBuilder from an existing manifest. Requires an out directory for temporarily
     /// unpacking `meta.far` contents.
+    ///
+    /// Imported external blobs reuse their precomputed `(merkle, size)` metadata from
+    /// `original_manifest` during [`PackageBuilder::build`] unless replaced or removed via
+    /// `PackageBuilder` methods. Callers must treat imported `source_path` files as immutable
+    /// (in-place edits that preserve byte length will not be detected).
     pub fn from_manifest(
         original_manifest: PackageManifest,
         outdir: impl AsRef<Path>,
     ) -> Result<Self> {
+        ensure!(
+            original_manifest.delivery_blob_type().is_none(),
+            "PackageBuilder::from_manifest does not support delivery blob manifests"
+        );
         // parse the existing manifest, copying everything over
         let mut abi_rev = None;
         let mut inner_name = None;
@@ -170,7 +185,8 @@ impl PackageBuilder {
                 inner_name = Some(name);
                 meta_blobs = meta_contents;
             } else {
-                blob_paths.insert(blob.path.clone(), blob.source_path.clone());
+                blob_paths
+                    .insert(blob.path.clone(), (blob.source_path.clone(), blob.merkle, blob.size));
             }
         }
         for subpackage in original_manifest.subpackages() {
@@ -195,10 +211,11 @@ impl PackageBuilder {
                 .with_context(|| format!("adding {path} to far"))?;
         }
 
-        for (path, source_path) in blob_paths {
+        for (path, (source_path, merkle, size)) in blob_paths {
             builder
                 .add_file_as_blob(&path, &source_path)
                 .with_context(|| format!("adding {path}"))?;
+            builder.precomputed_blobs.insert(path, (merkle, size));
         }
 
         for (name, (merkle, manifest_path)) in subpackage_names {
@@ -332,6 +349,7 @@ impl PackageBuilder {
         let file = file.as_ref();
         self.validate_ok_to_add_as_blob(at_path)?;
 
+        self.precomputed_blobs.remove(at_path);
         self.blobs.insert(at_path.to_string(), file.to_string());
 
         Ok(())
@@ -349,9 +367,35 @@ impl PackageBuilder {
         let file = file.as_ref();
 
         if let Some(existing_file) = self.blobs.get(at_path) {
-            let existing_contents =
-                std::fs::read(existing_file).context(format!("reading {}", existing_file))?;
-            let new_contents = std::fs::read(file).context(format!("reading {}", file))?;
+            if let Some(&(expected_merkle, expected_size)) = self.precomputed_blobs.get(at_path) {
+                let existing_size = std::fs::metadata(existing_file)
+                    .with_context(|| format!("reading metadata for {}", existing_file))?
+                    .len();
+                if existing_size == expected_size {
+                    let mut new_file =
+                        File::open(file).with_context(|| format!("reading {}", file))?;
+                    let new_meta_size = new_file
+                        .metadata()
+                        .with_context(|| format!("reading metadata for {}", file))?
+                        .len();
+                    if new_meta_size == expected_size {
+                        let mut builder = fuchsia_merkle::BufferedMerkleRootBuilder::default();
+                        let new_size = std::io::copy(&mut new_file, &mut builder)
+                            .with_context(|| format!("reading {}", file))?;
+                        if new_size == expected_size && builder.complete() == expected_merkle {
+                            return Ok(());
+                        }
+                    }
+                    return self.add_file_as_blob(at_path, file);
+                }
+                // Existing file size changed on disk; drop the stale precomputed entry and fall
+                // back to comparing contents directly.
+                self.precomputed_blobs.remove(at_path);
+            }
+
+            let existing_contents = std::fs::read(existing_file)
+                .with_context(|| format!("reading {}", existing_file))?;
+            let new_contents = std::fs::read(file).with_context(|| format!("reading {}", file))?;
 
             // If the exact contents already exist, we're done. Otherwise continue on to the default
             // behavior which may either error out or override the existing blob.
@@ -370,6 +414,7 @@ impl PackageBuilder {
     /// Will return an error if the file is not already in the package contents
     pub fn remove_blob_file(&mut self, at_path: impl AsRef<str>) -> Result<()> {
         self.validate_ok_to_modify(at_path.as_ref())?;
+        self.precomputed_blobs.remove(at_path.as_ref());
         match self.blobs.remove(at_path.as_ref()) {
             Some(_key) => Ok(()),
             None => Err(anyhow!("file not in package contents")),
@@ -492,6 +537,7 @@ impl PackageBuilder {
             abi_revision,
             mut far_contents,
             blobs,
+            precomputed_blobs,
             manifest_path,
             blob_sources_relative,
             published_name,
@@ -546,6 +592,7 @@ impl PackageBuilder {
                 .collect(),
             repository,
             abi_revision,
+            &precomputed_blobs,
         )
         .with_context(|| format!("building package manifest {}", metafar_path.display()))?;
 
@@ -1243,5 +1290,196 @@ mod tests {
         );
         assert!(builder.subpackages.get(&url).unwrap().0 == package_hash2);
         assert!(builder.subpackages.get(&url).unwrap().1 == package_manifest_path2);
+    }
+
+    #[test]
+    fn test_from_manifest_precomputed_blobs_and_invalidation() -> Result<()> {
+        let first_outdir = TempDir::new()?;
+        let keep_file = first_outdir.path().join("keep.bin");
+        let overwrite_file = first_outdir.path().join("overwrite.bin");
+        let contents_file = first_outdir.path().join("contents.bin");
+        let dedup_same_file = first_outdir.path().join("dedup_same.bin");
+        let dedup_overwrite_file = first_outdir.path().join("dedup_overwrite.bin");
+        let dedup_resized_file = first_outdir.path().join("dedup_resized.bin");
+        let remove_file = first_outdir.path().join("remove.bin");
+        let remove_readd_file = first_outdir.path().join("remove_readd.bin");
+        std::fs::write(&keep_file, b"keep payload")?;
+        std::fs::write(&overwrite_file, b"original payload")?;
+        std::fs::write(&contents_file, b"contents before!")?;
+        std::fs::write(&dedup_same_file, b"dedup unchanged!")?;
+        std::fs::write(&dedup_overwrite_file, b"dedup original!!")?;
+        std::fs::write(&dedup_resized_file, b"short")?;
+        std::fs::write(&remove_file, b"removed payload")?;
+        std::fs::write(&remove_readd_file, b"readded before!")?;
+
+        let mut first_builder = PackageBuilder::new("test_pkg", FAKE_ABI_REVISION);
+        first_builder.add_file_as_blob("data/keep", keep_file.path_to_string()?)?;
+        first_builder.add_file_as_blob("data/overwrite", overwrite_file.path_to_string()?)?;
+        first_builder.add_file_as_blob("data/contents", contents_file.path_to_string()?)?;
+        first_builder.add_file_as_blob("data/dedup_same", dedup_same_file.path_to_string()?)?;
+        first_builder
+            .add_file_as_blob("data/dedup_overwrite", dedup_overwrite_file.path_to_string()?)?;
+        first_builder
+            .add_file_as_blob("data/dedup_resized", dedup_resized_file.path_to_string()?)?;
+        first_builder.add_file_as_blob("data/remove", remove_file.path_to_string()?)?;
+        first_builder.add_file_as_blob("data/remove_readd", remove_readd_file.path_to_string()?)?;
+        let first_manifest =
+            first_builder.build(&first_outdir, first_outdir.path().join("meta.far"))?;
+
+        let second_outdir = TempDir::new()?;
+        let mut second_builder =
+            PackageBuilder::from_manifest(first_manifest.clone(), second_outdir.path())?;
+        assert_eq!(second_builder.precomputed_blobs.len(), 8);
+
+        // Attempting to overwrite with `overwrite_files == false` fails and preserves precomputed.
+        let rejected_file = second_outdir.path().join("rejected.bin");
+        std::fs::write(&rejected_file, b"other keep!!")?;
+        assert!(
+            second_builder.add_file_as_blob("data/keep", rejected_file.path_to_string()?).is_err()
+        );
+        assert!(second_builder.precomputed_blobs.contains_key("data/keep"));
+
+        // `add_file_as_blob_with_dedup` with matching bytes succeeds and retains precomputed.
+        let dedup_match_file = second_outdir.path().join("dedup_match.bin");
+        std::fs::write(&dedup_match_file, b"dedup unchanged!")?;
+        second_builder
+            .add_file_as_blob_with_dedup("data/dedup_same", dedup_match_file.path_to_string()?)?;
+        assert!(second_builder.precomputed_blobs.contains_key("data/dedup_same"));
+
+        // `add_file_as_blob_with_dedup` with different bytes fails when `overwrite_files == false`
+        // and leaves the precomputed entry intact.
+        let dedup_diff_same_len = second_outdir.path().join("dedup_diff_same_len.bin");
+        assert_eq!(b"dedup original!!".len(), b"dedup replaced!!".len());
+        std::fs::write(&dedup_diff_same_len, b"dedup replaced!!")?;
+        assert!(
+            second_builder
+                .add_file_as_blob_with_dedup(
+                    "data/dedup_overwrite",
+                    dedup_diff_same_len.path_to_string()?,
+                )
+                .is_err()
+        );
+        assert!(second_builder.precomputed_blobs.contains_key("data/dedup_overwrite"));
+
+        // If `existing_file` was resized on disk to match the new file, dedup succeeds and drops
+        // the stale precomputed entry so `build()` recomputes the Merkle root.
+        let dedup_resized_match = second_outdir.path().join("dedup_resized_match.bin");
+        std::fs::write(&dedup_resized_file, b"mutated longer payload")?;
+        std::fs::write(&dedup_resized_match, b"mutated longer payload")?;
+        second_builder.add_file_as_blob_with_dedup(
+            "data/dedup_resized",
+            dedup_resized_match.path_to_string()?,
+        )?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/dedup_resized"));
+
+        // Removing a blob and re-adding the same path with `overwrite_files == false` and
+        // same-length content invalidates the old precomputed entry.
+        second_builder.remove_blob_file("data/remove_readd")?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/remove_readd"));
+        let readded_file = second_outdir.path().join("readded.bin");
+        assert_eq!(b"readded before!".len(), b"readded after!!".len());
+        std::fs::write(&readded_file, b"readded after!!")?;
+        second_builder.add_file_as_blob("data/remove_readd", readded_file.path_to_string()?)?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/remove_readd"));
+
+        // Overwriting blobs with same-length payloads must rely on invalidation, not size mismatch.
+        second_builder.overwrite_files(true);
+        let replacement_file = second_outdir.path().join("replacement.bin");
+        assert_eq!(b"original payload".len(), b"replaced payload".len());
+        std::fs::write(&replacement_file, b"replaced payload")?;
+        second_builder.add_file_as_blob("data/overwrite", replacement_file.path_to_string()?)?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/overwrite"));
+
+        assert_eq!(b"contents before!".len(), b"contents after!!".len());
+        second_builder.add_contents_as_blob(
+            "data/contents",
+            b"contents after!!",
+            second_outdir.path(),
+        )?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/contents"));
+
+        second_builder.add_file_as_blob_with_dedup(
+            "data/dedup_overwrite",
+            dedup_diff_same_len.path_to_string()?,
+        )?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/dedup_overwrite"));
+
+        // Removing a blob also removes its precomputed entry.
+        second_builder.remove_blob_file("data/remove")?;
+        assert!(!second_builder.precomputed_blobs.contains_key("data/remove"));
+        assert!(second_builder.precomputed_blobs.contains_key("data/keep"));
+
+        let second_manifest =
+            second_builder.build(&second_outdir, second_outdir.path().join("meta.far"))?;
+
+        let by_path: BTreeMap<&str, (Hash, u64)> =
+            second_manifest.blobs().iter().map(|b| (b.path.as_str(), (b.merkle, b.size))).collect();
+        assert_eq!(
+            by_path["data/keep"],
+            (fuchsia_merkle::root_from_slice(b"keep payload"), b"keep payload".len() as u64)
+        );
+        assert_eq!(
+            by_path["data/overwrite"],
+            (
+                fuchsia_merkle::root_from_slice(b"replaced payload"),
+                b"replaced payload".len() as u64,
+            )
+        );
+        assert_eq!(
+            by_path["data/contents"],
+            (
+                fuchsia_merkle::root_from_slice(b"contents after!!"),
+                b"contents after!!".len() as u64,
+            )
+        );
+        assert_eq!(
+            by_path["data/dedup_same"],
+            (
+                fuchsia_merkle::root_from_slice(b"dedup unchanged!"),
+                b"dedup unchanged!".len() as u64,
+            )
+        );
+        assert_eq!(
+            by_path["data/dedup_overwrite"],
+            (
+                fuchsia_merkle::root_from_slice(b"dedup replaced!!"),
+                b"dedup replaced!!".len() as u64,
+            )
+        );
+        assert_eq!(
+            by_path["data/dedup_resized"],
+            (
+                fuchsia_merkle::root_from_slice(b"mutated longer payload"),
+                b"mutated longer payload".len() as u64,
+            )
+        );
+        assert_eq!(
+            by_path["data/remove_readd"],
+            (fuchsia_merkle::root_from_slice(b"readded after!!"), b"readded after!!".len() as u64,)
+        );
+        assert!(!by_path.contains_key("data/remove"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_manifest_rejects_delivery_blob_manifest() -> Result<()> {
+        let outdir = TempDir::new()?;
+        let mut builder = PackageBuilder::new("test_pkg", FAKE_ABI_REVISION);
+        builder.add_contents_as_blob("data/a", b"payload", outdir.path())?;
+        let manifest = builder.build(&outdir, outdir.path().join("meta.far"))?;
+        let mut manifest_builder = crate::PackageManifestBuilder::new(
+            MetaPackage::from_name_and_variant_zero("test_pkg".parse()?),
+        )
+        .delivery_blob_type(Some(delivery_blob::DeliveryBlobType::Type1));
+        for blob in manifest.blobs() {
+            manifest_builder = manifest_builder.add_blob(blob.clone());
+        }
+        let delivery_manifest = manifest_builder.build();
+
+        let err = PackageBuilder::from_manifest(delivery_manifest, outdir.path())
+            .err()
+            .expect("from_manifest should reject delivery blob manifests");
+        assert!(err.to_string().contains("delivery blob"));
+        Ok(())
     }
 }
