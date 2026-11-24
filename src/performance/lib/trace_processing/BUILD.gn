@@ -32,6 +32,10 @@ python_library("trace_processing") {
     "metrics/wakeup.py",
     "run_cpu_breakdown.py",
     "run_graphics_metrics.py",
+    "run_odpm_power_metrics.py",
+    "run_power_metrics.py",
+    "run_suspend_metrics.py",
+    "run_wakeup_metrics.py",
     "trace_importing.py",
     "trace_importing_fxt.py",
     "trace_metrics.py",
@@ -62,10 +66,7 @@ executable("process_monitor") {
 python_binary("run_cpu_breakdown_bin") {
   testonly = true
   main_source = "run_cpu_breakdown.py"
-  deps = [
-    ":trace_processing",
-    "//src/performance/trace2json",
-  ]
+  deps = [ ":trace_processing" ]
   output_name = "run_cpu_breakdown.pyz"
 }
 
@@ -100,10 +101,7 @@ install_host_tools("run_odpm_power_metrics") {
 python_binary("run_odpm_power_metrics_bin") {
   testonly = true
   main_source = "run_odpm_power_metrics.py"
-  deps = [
-    ":trace_processing",
-    "//src/performance/trace2json",
-  ]
+  deps = [ ":trace_processing" ]
   output_name = "run_odpm_power_metrics.pyz"
 }
 
@@ -131,10 +129,7 @@ python_binary("run_power_metrics_bin") {
 python_binary("run_suspend_metrics_bin") {
   testonly = true
   main_source = "run_suspend_metrics.py"
-  deps = [
-    ":trace_processing",
-    "//src/performance/trace2json",
-  ]
+  deps = [ ":trace_processing" ]
   output_name = "run_suspend_metrics.pyz"
 }
 
@@ -177,10 +172,7 @@ install_host_tools("run_suspend_metrics") {
 python_binary("run_wakeup_metrics_bin") {
   testonly = true
   main_source = "run_wakeup_metrics.py"
-  deps = [
-    ":trace_processing",
-    "//src/performance/trace2json",
-  ]
+  deps = [ ":trace_processing" ]
   output_name = "run_wakeup_metrics.pyz"
 }
 

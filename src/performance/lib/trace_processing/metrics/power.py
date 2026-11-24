@@ -167,7 +167,7 @@ class PowerMetricsProcessor(trace_metrics.MetricsProcessor):
     @property
     @typing.override
     def event_patterns(self) -> set[str]:
-        return suspend_metrics.EVENT_PATTERNS
+        return suspend_metrics.EVENT_PATTERNS | {"Metrics"}
 
     @typing.override
     def process_metrics(

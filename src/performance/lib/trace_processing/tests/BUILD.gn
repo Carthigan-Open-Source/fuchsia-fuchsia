@@ -124,6 +124,22 @@ python_host_test("power_metrics_test") {
   libraries = [ "//src/performance/lib/trace_processing" ]
 }
 
+host_test_data("zstd_test_data") {
+  sources = [ "${root_out_dir}/zstd" ]
+  outputs = [ "${target_out_dir}/runtime_deps/{{source_file_part}}" ]
+  deps = [ "//third_party/zstd:zstdcli" ]
+}
+
+python_host_test("run_cli_tools_test") {
+  main_source = "run_cli_tools_test.py"
+  sources = [ "test_utils.py" ]
+  libraries = [
+    "//src/performance/lib/trace_processing",
+    "//src/performance/lib/trace_writing",
+  ]
+  deps = [ ":zstd_test_data" ]
+}
+
 python_host_test("run_graphics_metrics_test") {
   main_source = "run_graphics_metrics_test.py"
   sources = [ "test_utils.py" ]
@@ -208,6 +224,7 @@ group("tests") {
     ":memory_test",
     ":odpm_power_metrics_test",
     ":power_metrics_test",
+    ":run_cli_tools_test",
     ":run_graphics_metrics_test",
     ":scenic_metrics_test",
     ":scheduler_test",

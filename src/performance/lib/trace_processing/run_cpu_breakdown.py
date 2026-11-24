@@ -9,8 +9,7 @@ Returns CPU breakdown in a JSON file.
 
 import argparse
 import json
-import pathlib
-import sys
+from collections.abc import Sequence
 from typing import cast
 
 from trace_processing import hardware_configs, trace_importing, trace_model
@@ -21,14 +20,13 @@ from trace_processing.metrics import agg_cpu_breakdown, cpu
 DEFAULT_PERCENT_CUTOFF = 0.0
 
 
-def main() -> None:
-    argv = sys.argv[1:]
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Breaks down CPU usage by threads that use the highest"
         " percentage of the CPU over the runtime of the trace.",
     )
     """
-    Takes in a trace file in JSON format and outputs
+    Takes in a trace file (.fxt or .fxt.zst) and outputs
     a free-form JSON with breakdown metrics to `output_path`.
     """
 
@@ -47,7 +45,7 @@ def main() -> None:
     cpu_subparser.add_argument(
         "path_to_trace",
         type=str,
-        help="Path to trace file, either .fxt or .json",
+        help="Path to trace file (.fxt or .fxt.zst)",
     )
     cpu_subparser.add_argument(
         "output_path", type=str, help="Output path for CPU breakdown, as .json"
@@ -74,7 +72,7 @@ def main() -> None:
     agg_subparser.add_argument(
         "path_to_trace",
         type=str,
-        help="Path to trace file, either .fxt or .json",
+        help="Path to trace file (.fxt or .fxt.zst)",
     )
     agg_subparser.add_argument(
         "output_path", type=str, help="Output path for CPU breakdown, as .json"
@@ -92,32 +90,31 @@ def main() -> None:
         help="percent cutoff (CPU usage less than this percent will not be logged)",
     )
     cpu_subparser.set_defaults(
-        func=lambda args: RunCpuBreakdown(args, trace_path_json)
+        func=lambda args: RunCpuBreakdown(args, args.path_to_trace)
     )
     agg_subparser.set_defaults(
-        func=lambda args: RunAggBreakdown(args, trace_path_json)
+        func=lambda args: RunAggBreakdown(args, args.path_to_trace)
     )
 
     args: argparse.Namespace = parser.parse_args(argv)
-    trace_path_json: str = args.path_to_trace
-
-    if args.path_to_trace.endswith(".fxt"):
-        trace2json_path = pathlib.Path(sys.argv[0]).parent / "trace2json"
-        trace_path_json = trace_importing.convert_trace_file_to_json(
-            trace_path=args.path_to_trace,
-            trace2json_path=trace2json_path,
-        )
-    elif not args.path_to_trace.endswith(".json"):
-        parser.print_help()
-        return
+    if not args.path_to_trace.endswith((".fxt", ".fxt.zst")):
+        parser.error("Trace file must be in .fxt or .fxt.zst format")
     args.func(args)
 
 
-# Gets the CPU breakdown and outputs it as a freeform JSON file.
-def RunCpuBreakdown(args: argparse.Namespace, trace_path_json: str) -> None:
-    model: trace_model.Model = trace_importing.create_model_from_file_path(
-        trace_path_json
+def _create_model(trace_path: str) -> trace_model.Model:
+    processor = cpu.CpuMetricsProcessor()
+    return trace_importing.create_model_from_trace_file_path(
+        trace_path,
+        patterns=processor.event_patterns,
+        categories=processor.category_names,
+        without_json_conversion=True,
     )
+
+
+# Gets the CPU breakdown and outputs it as a freeform JSON file.
+def RunCpuBreakdown(args: argparse.Namespace, trace_path: str) -> None:
+    model = _create_model(trace_path)
     processor = cpu.CpuMetricsProcessor(percent_cutoff=args.percent_cutoff)
 
     # TODO(https://github.com/python/mypy/issues/18176): eliminate this cast
@@ -139,10 +136,8 @@ def RunCpuBreakdown(args: argparse.Namespace, trace_path_json: str) -> None:
 
 # Gets the CPU breakdown and aggregates it over the CPU frequencies,
 # outputting it as a freeform JSON file.
-def RunAggBreakdown(args: argparse.Namespace, trace_path_json: str) -> None:
-    model: trace_model.Model = trace_importing.create_model_from_file_path(
-        trace_path_json
-    )
+def RunAggBreakdown(args: argparse.Namespace, trace_path: str) -> None:
+    model = _create_model(trace_path)
     (breakdown, total_time) = cpu.process_metrics_and_get_total_time(model)
     hardware_profile = hardware_configs.configs[args.hardware_profile]
     agg_breakdown = agg_cpu_breakdown.AggCpuBreakdownMetricsProcessor(
@@ -154,4 +149,4 @@ def RunAggBreakdown(args: argparse.Namespace, trace_path_json: str) -> None:
 
 
 if __name__ == "__main__":
-    print(sys.argv[:1])
+    main()

@@ -9,26 +9,34 @@ Returns power metrics in a JSON file.
 
 import argparse
 import pathlib
+from collections.abc import Sequence
 
 from reporting import metrics
-from trace_processing import trace_importing, trace_model
+from trace_processing import trace_importing
 from trace_processing.metrics import power
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     """
-    Takes in a trace file in JSON format and writes metrics in fuchsiaperf.json format to
+    Takes in a trace file (.fxt or .fxt.zst) and writes metrics in fuchsiaperf.json format to
     `output_path`.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("path_to_trace_json", type=str)
+    parser.add_argument("path_to_trace", type=str)
     parser.add_argument("output_path", type=str)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    model: trace_model.Model = trace_importing.create_model_from_file_path(
-        args.path_to_trace_json
+    if not args.path_to_trace.endswith((".fxt", ".fxt.zst")):
+        raise ValueError("trace must be in .fxt or .fxt.zst format")
+
+    processor = power.PowerMetricsProcessor()
+    model = trace_importing.create_model_from_trace_file_path(
+        args.path_to_trace,
+        patterns=processor.event_patterns,
+        categories=processor.category_names,
+        without_json_conversion=True,
     )
-    trace_results = power.PowerMetricsProcessor().process_metrics(model)
+    trace_results = processor.process_metrics(model)
 
     metrics.TestCaseResult.write_fuchsiaperf_json(
         results=trace_results,

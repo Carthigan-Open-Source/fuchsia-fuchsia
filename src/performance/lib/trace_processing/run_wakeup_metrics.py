@@ -9,25 +9,25 @@ import argparse
 import json
 import logging
 import pathlib
-import sys
+from collections.abc import Sequence
 
 from reporting import metrics
-from trace_processing import trace_importing, trace_model
+from trace_processing import trace_importing
 from trace_processing.metrics import wakeup
 
 logging.basicConfig(level=logging.INFO)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     """
-    Takes in a trace file (in either .FXT or JSON format) and writes metrics in
+    Takes in a trace file (.fxt or .fxt.zst) and writes metrics in
     fuchsiaperf.json format to `output_path`.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("path_to_config", type=str)
     parser.add_argument("path_to_trace", type=str)
     parser.add_argument("output_path", type=str)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     with open(args.path_to_config, "r") as file:
         try:
@@ -40,21 +40,14 @@ def main() -> None:
     if not event_names:
         raise Exception("can't parse trace without a list of events")
 
-    if args.path_to_trace.endswith(".json"):
-        path_to_trace_json = args.path_to_trace
-    elif args.path_to_trace.endswith(".fxt"):
-        trace2json_path = pathlib.Path(sys.argv[0]).parent / "trace2json"
-        path_to_trace_json = trace_importing.convert_trace_file_to_json(
-            trace_path=args.path_to_trace,
-            trace2json_path=trace2json_path,
-        )
-    else:
-        raise Exception("trace must be in either fxt or json format")
-
     if not args.output_path.endswith(".fuchsiaperf.json"):
         raise Exception("output path must use .fuchsiaperf.json extension")
-    model: trace_model.Model = trace_importing.create_model_from_file_path(
-        path_to_trace_json
+
+    if not args.path_to_trace.endswith((".fxt", ".fxt.zst")):
+        raise ValueError("trace must be in .fxt or .fxt.zst format")
+
+    model = trace_importing.create_model_from_trace_file_path(
+        args.path_to_trace, without_json_conversion=True
     )
     trace_results = wakeup.WakeupMetricsProcessor(
         label, event_names

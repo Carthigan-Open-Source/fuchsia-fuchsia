@@ -321,7 +321,7 @@ class AggCpuBreakdownTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as temp_dir,
             unittest.mock.patch.object(
                 trace_importing,
-                "create_model_from_file_path",
+                "create_model_from_trace_file_path",
                 return_value=model,
             ),
         ):
@@ -331,7 +331,7 @@ class AggCpuBreakdownTest(unittest.TestCase):
                 percent_cutoff=40.0,
                 output_path=output_path,
             )
-            run_cpu_breakdown.RunAggBreakdown(args, "unused.json")
+            run_cpu_breakdown.RunAggBreakdown(args, "unused.fxt")
             with open(output_path, "r") as json_file:
                 agg_breakdown = json.load(json_file)
 

@@ -4,29 +4,30 @@
 # found in the LICENSE file.
 
 """
-Extracts ODPM power metrics from a trace file (FXT or JSON) into fuchsiaperf.json format.
+Extracts ODPM power metrics from a trace file (.fxt or .fxt.zst) into fuchsiaperf.json format.
 """
 
 import argparse
 import logging
 import pathlib
+from collections.abc import Sequence
 
 from reporting import metrics
-from trace_processing import trace_importing, trace_model
+from trace_processing import trace_importing
 from trace_processing.metrics import odpm_power
 
 logging.basicConfig(level=logging.INFO)
 
 
-def main() -> None:
-    """Takes in a trace file (FXT or JSON) and writes ODPM power metrics in fuchsiaperf.json format."""
+def main(argv: Sequence[str] | None = None) -> None:
+    """Takes in a trace file (.fxt or .fxt.zst) and writes ODPM power metrics in fuchsiaperf.json format."""
     parser = argparse.ArgumentParser(
         description="Extract ODPM power metrics from a Fuchsia trace file."
     )
     parser.add_argument(
         "path_to_trace",
         type=str,
-        help="Path to input trace file (.fxt or .json).",
+        help="Path to input trace file (.fxt or .fxt.zst).",
     )
     parser.add_argument(
         "output_path",
@@ -75,7 +76,7 @@ def main() -> None:
             "duration-weighted PowerAverage_<suffix> metrics."
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not (args.rails or args.all_rails or args.list_rails or args.sum_rails):
         parser.error(
@@ -117,19 +118,14 @@ def main() -> None:
         aggregates_only=not args.raw_samples,
     )
 
-    if args.path_to_trace.endswith(".json"):
-        path_to_trace_json = args.path_to_trace
-    elif args.path_to_trace.endswith(".fxt"):
-        path_to_trace_json = trace_importing.convert_trace_file_to_json(
-            trace_path=args.path_to_trace,
-            patterns=processor.event_patterns,
-            categories=processor.category_names,
-        )
-    else:
-        raise ValueError("Trace file must be in either .fxt or .json format")
+    if not args.path_to_trace.endswith((".fxt", ".fxt.zst")):
+        raise ValueError("Trace file must be in .fxt or .fxt.zst format")
 
-    model: trace_model.Model = trace_importing.create_model_from_file_path(
-        path_to_trace_json
+    model = trace_importing.create_model_from_trace_file_path(
+        args.path_to_trace,
+        patterns=processor.event_patterns,
+        categories=processor.category_names,
+        without_json_conversion=True,
     )
 
     if args.list_rails:
