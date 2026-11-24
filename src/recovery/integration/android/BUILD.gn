@@ -53,6 +53,10 @@ fuchsia_test_component("component") {
 fuchsia_test_package("recovery_android_integration_test") {
   test_components = [ ":component" ]
   test_specs = {
+    # Run one realm at a time so concurrent startup does not starve Carnelian's
+    # 200ms input-device GetDescriptor timeout under slow or coverage builders
+    # (test_pilot does not inherit the default coverage parallel=1 setting).
+    parallel = 1
     log_settings = {
       max_severity = "ERROR"
     }
