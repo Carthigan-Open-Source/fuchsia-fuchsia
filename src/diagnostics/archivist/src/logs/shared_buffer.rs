@@ -14,7 +14,8 @@ use diagnostics_log_encoding::{Header, TRACING_FORMAT_LOG_RECORD_TYPE};
 use fidl_fuchsia_diagnostics::{ComponentSelector, StreamMode};
 use fuchsia_async as fasync;
 use fuchsia_async::condition::{Condition, ConditionGuard};
-use fuchsia_inspect::Node;
+use fuchsia_inspect::{Inspector, LazyNode, Node};
+use futures::FutureExt;
 use log::debug;
 use ring_buffer::{MAX_MESSAGE_SIZE, Reader, RingBuffer, ring_buffer_record_len};
 use std::collections::VecDeque;
@@ -81,6 +82,20 @@ struct CompressedChunk {
 
     // Contiguous range of message IDs stored in this chunk.
     msg_ids: Range<u64>,
+
+    // Monotonic timestamp recorded when the first message in this chunk was ingested.
+    first_monotonic_time: zx::MonotonicInstant,
+}
+
+// How long the logs currently held in the buffer have been there, as reported by the
+// `buffer_duration` Inspect node.
+struct BufferDuration {
+    // Monotonic time elapsed since the oldest buffered chunk was started, or `None` if the buffer
+    // holds no messages.
+    duration: Option<zx::MonotonicDuration>,
+
+    // True once at least one sealed chunk has been evicted to make room for new logs.
+    at_capacity: bool,
 }
 
 pub struct SharedBuffer {
@@ -92,6 +107,9 @@ pub struct SharedBuffer {
     // The task responsible for draining the IOBuffer ring buffer into the compressed buffer and
     // waking cursors whenever new data arrives.
     _buffer_monitor_task: fasync::Task<()>,
+
+    // Lazy Inspect node exposing monotonic buffer retention duration.
+    _buffer_duration_node: LazyNode,
 
     /// Metric for tracking buffer saturation.
     pub(crate) saturation_curve: Arc<SaturationCurve>,
@@ -175,6 +193,16 @@ struct Inner {
 
     // True, when the buffer has been terminated.
     terminated: bool,
+
+    // Executor handle used to read the monotonic clock safely from any thread (including
+    // non-executor threads in benchmarks) and to respect fake time in unit tests.
+    ehandle: fasync::EHandle,
+
+    // Monotonic timestamp recorded when the first message in `active_chunk` was ingested.
+    active_chunk_first_monotonic: Option<zx::MonotonicInstant>,
+
+    // True once at least one sealed chunk has been evicted to make room for new logs.
+    has_evicted: bool,
 }
 
 pub struct SharedBufferOptions {
@@ -203,27 +231,60 @@ impl SharedBuffer {
         let Buffer { reader: ring_buffer, capacity } = ring_buffer;
         let saturation_curve =
             Arc::new(SaturationCurve::new(inspect_node, options.saturation_curve_size));
-        Arc::new_cyclic(|weak: &Weak<Self>| Self {
-            inner: Condition::new(Inner {
-                ring_buffer: Arc::clone(&ring_buffer),
-                containers: Containers::default(),
-                tail: 0,
-                data: vec![0; capacity].into_boxed_slice(),
-                compressed_head: 0,
-                chunks: VecDeque::new(),
-                active_chunk: Vec::with_capacity(CHUNK_SIZE),
-                active_msg_ids: 0..0,
-                next_msg_id: 0,
-                iob_peers: Slab::default(),
-                terminated: false,
-            }),
-            on_inactive,
-            saturation_curve,
-            _buffer_monitor_task: fasync::Task::spawn(Self::buffer_monitor_task(
-                Weak::clone(weak),
-                ring_buffer,
-                options.sleep_time,
-            )),
+        let ehandle = fasync::EHandle::local();
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let buffer_weak = Weak::clone(weak);
+            let _buffer_duration_node =
+                inspect_node.create_lazy_child("buffer_duration", move || {
+                    let buffer_weak = Weak::clone(&buffer_weak);
+                    async move {
+                        let inspector = Inspector::default();
+                        if let Some(buffer) = buffer_weak.upgrade() {
+                            let BufferDuration { duration, at_capacity } =
+                                buffer.inner.lock().monotonic_duration_snapshot();
+                            let root = inspector.root();
+                            root.record_bool("at_capacity", at_capacity);
+                            root.record_int(
+                                "monotonic_duration_ns",
+                                duration.unwrap_or(zx::MonotonicDuration::ZERO).into_nanos(),
+                            );
+                            if at_capacity && let Some(duration) = duration {
+                                root.record_int(
+                                    "monotonic_duration_at_capacity_mins",
+                                    duration.into_minutes(),
+                                );
+                            }
+                        }
+                        Ok(inspector)
+                    }
+                    .boxed()
+                });
+            Self {
+                inner: Condition::new(Inner {
+                    ring_buffer: Arc::clone(&ring_buffer),
+                    containers: Containers::default(),
+                    tail: 0,
+                    data: vec![0; capacity].into_boxed_slice(),
+                    compressed_head: 0,
+                    chunks: VecDeque::new(),
+                    active_chunk: Vec::with_capacity(CHUNK_SIZE),
+                    active_msg_ids: 0..0,
+                    next_msg_id: 0,
+                    iob_peers: Slab::default(),
+                    terminated: false,
+                    ehandle,
+                    active_chunk_first_monotonic: None,
+                    has_evicted: false,
+                }),
+                on_inactive,
+                saturation_curve,
+                _buffer_monitor_task: fasync::Task::spawn(Self::buffer_monitor_task(
+                    Weak::clone(weak),
+                    ring_buffer,
+                    options.sleep_time,
+                )),
+                _buffer_duration_node,
+            }
         })
     }
 
@@ -289,6 +350,25 @@ impl Inner {
         self.chunks.front().map(|c| c.msg_ids.start).unwrap_or(self.active_msg_ids.start)
     }
 
+    fn ensure_active_chunk_timestamp(&mut self) {
+        if self.active_chunk_first_monotonic.is_none() {
+            self.active_chunk_first_monotonic = Some(self.ehandle.now().into_zx());
+        }
+    }
+
+    fn monotonic_duration_snapshot(&self) -> BufferDuration {
+        let oldest = self
+            .chunks
+            .front()
+            .map(|c| c.first_monotonic_time)
+            .or(self.active_chunk_first_monotonic);
+        let duration = oldest.map(|oldest| {
+            let now = self.ehandle.now().into_zx();
+            (now - oldest).max(zx::MonotonicDuration::ZERO)
+        });
+        BufferDuration { duration, at_capacity: self.has_evicted }
+    }
+
     fn chunk_bytes(&self, chunk: &CompressedChunk) -> &[u8] {
         let phys_start = (chunk.range.start % self.data.len() as u64) as usize;
         let len = (chunk.range.end - chunk.range.start) as usize;
@@ -315,6 +395,7 @@ impl Inner {
             self.compressed_head + uncompressed_len as u64 - oldest.range.start > cap as u64
         }) {
             self.chunks.pop_front();
+            self.has_evicted = true;
         }
 
         let stored_len = if let Ok(compressed_len) =
@@ -335,6 +416,7 @@ impl Inner {
                 self.compressed_head + uncompressed_len as u64 - oldest.range.start > cap as u64
             }) {
                 self.chunks.pop_front();
+                self.has_evicted = true;
             }
             // Retry compressing at the start of `self.data`. If compression still fails, the data
             // is incompressible, so store it uncompressed at `0..uncompressed_len`.
@@ -357,11 +439,16 @@ impl Inner {
             uncompressed_len
         };
 
+        let first_monotonic_time = self
+            .active_chunk_first_monotonic
+            .take()
+            .unwrap_or_else(|| self.ehandle.now().into_zx());
         let range = self.compressed_head..self.compressed_head + stored_len as u64;
         self.chunks.push_back(CompressedChunk {
             range: range.clone(),
             uncompressed_len: uncompressed_len as u32,
             msg_ids: self.active_msg_ids.clone(),
+            first_monotonic_time,
         });
         self.compressed_head = range.end;
         self.active_chunk.clear();
@@ -377,6 +464,8 @@ impl Inner {
         if !self.active_chunk.is_empty() && self.active_chunk.len() + record_bytes > CHUNK_SIZE {
             self.seal_active_chunk();
         }
+
+        self.ensure_active_chunk_timestamp();
 
         let severity = (msg_len >= 8)
             .then(|| Header::read_from_bytes(&message[0..8]).unwrap().severity().into());
@@ -497,6 +586,8 @@ impl<'a> InnerGuard<'a> {
             {
                 self.seal_active_chunk();
             }
+
+            self.ensure_active_chunk_timestamp();
 
             // Copy `[container_id, msg_len, message]` from the ring buffer into `active_chunk`.
             let (container_id, severity) = {
@@ -830,7 +921,7 @@ impl<T> Slab<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedBuffer, SharedBufferOptions, Slab, create_ring_buffer};
+    use super::{CHUNK_SIZE, SharedBuffer, SharedBufferOptions, Slab, create_ring_buffer};
     use crate::identity::ComponentIdentity;
     use crate::logs::stats::LogStreamStats;
     use crate::logs::testing::make_message;
@@ -845,6 +936,9 @@ mod tests {
     use futures::future::OptionFuture;
     use futures::stream::{FuturesUnordered, StreamExt as _};
     use moniker::ExtendedMoniker;
+    use rand::SeedableRng;
+    use rand::distr::{Alphanumeric, SampleString};
+    use rand::rngs::SmallRng;
     use ring_buffer::MAX_MESSAGE_SIZE;
     use selectors::SelectorExt;
     use std::future::poll_fn;
@@ -1456,16 +1550,10 @@ mod tests {
 
         // Push > 64 KiB (`CHUNK_SIZE`) of incompressible messages to force sealing an
         // incompressible chunk when the requested capacity was smaller than `CHUNK_SIZE`.
-        let mut rng_state = 0x1234_5678_9abc_def0u64;
+        let mut rng = SmallRng::seed_from_u64(0x1234_5678_9abc_def0);
         for ts in 0..70 {
-            let text: String = (0..1000)
-                .map(|_| {
-                    rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    (b'!' + ((rng_state >> 32) % 94) as u8) as char
-                })
-                .collect();
-            let msg = make_message(&text, None, zx::BootInstant::from_nanos(ts));
-            container.push_back(msg.bytes());
+            let msg = make_incompressible_message_bytes(&mut rng, zx::BootInstant::from_nanos(ts));
+            container.push_back(&msg);
         }
 
         let cursor = pin!(container_cursor(&buffer, &container, StreamMode::Snapshot).unwrap());
@@ -1473,5 +1561,292 @@ mod tests {
         assert!(!messages.is_empty());
 
         buffer.terminate();
+    }
+
+    fn read_inspect_hierarchy(
+        exec: &mut fasync::TestExecutor,
+        inspector: &Inspector,
+    ) -> fuchsia_inspect::reader::DiagnosticsHierarchy {
+        let mut fut = pin!(fuchsia_inspect::reader::read(inspector));
+        match exec.run_until_stalled(&mut fut) {
+            Poll::Ready(Ok(hierarchy)) => hierarchy,
+            other => panic!("expected immediate Inspect read, got {other:?}"),
+        }
+    }
+
+    // Returns an encoded log message with 1000 characters of random text. Random text does not
+    // compress, so a sealed chunk of these messages takes up nearly all of a `CHUNK_SIZE` buffer
+    // and sealing the next chunk evicts it.
+    fn make_incompressible_message_bytes(
+        rng: &mut SmallRng,
+        boot_timestamp: zx::BootInstant,
+    ) -> Vec<u8> {
+        let text = Alphanumeric.sample_string(rng, 1000);
+        make_message(&text, None, boot_timestamp).bytes().to_vec()
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_empty_buffer() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(
+            zx::MonotonicDuration::from_seconds(10).into_nanos(),
+        ));
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(MAX_MESSAGE_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: false,
+                monotonic_duration_ns: 0i64,
+            }
+        });
+        buffer.terminate();
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_under_capacity_tracks_monotonic_time() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_nanos(
+            zx::MonotonicDuration::from_seconds(10).into_nanos(),
+        );
+        exec.set_fake_time(t0);
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(MAX_MESSAGE_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+        let msg = make_message("hello", None, zx::BootInstant::from_nanos(1));
+        container.push_back(msg.bytes());
+
+        let five_mins = zx::MonotonicDuration::from_minutes(5);
+        exec.set_fake_time(t0 + five_mins);
+
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: false,
+                monotonic_duration_ns: five_mins.into_nanos(),
+            }
+        });
+        buffer.terminate();
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_at_capacity_after_eviction() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::ZERO;
+        exec.set_fake_time(t0);
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(CHUNK_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+
+        let mut rng = SmallRng::seed_from_u64(0x1234_5678_9abc_def0);
+        let mut ts = 1i64;
+
+        // Fill chunk 1 at T0 until it is sealed.
+        while buffer.inner.lock().chunks.is_empty() {
+            let msg = make_incompressible_message_bytes(&mut rng, zx::BootInstant::from_nanos(ts));
+            ts += 1;
+            let record_bytes = 8 + msg.len();
+            if buffer.inner.lock().active_chunk.len() + record_bytes > CHUNK_SIZE {
+                // Advance to T1 before pushing the message that seals chunk 1 and starts chunk 2.
+                let t1 = t0 + zx::MonotonicDuration::from_minutes(10);
+                exec.set_fake_time(t1);
+            }
+            container.push_back(&msg);
+        }
+
+        // Chunk 1 (T0) is sealed and chunk 2 (T1) is active; no eviction has occurred yet.
+        assert!(!buffer.inner.lock().has_evicted);
+
+        // Continue filling chunk 2 at T1 until sealing it evicts chunk 1.
+        while !buffer.inner.lock().has_evicted {
+            let msg = make_incompressible_message_bytes(&mut rng, zx::BootInstant::from_nanos(ts));
+            ts += 1;
+            let record_bytes = 8 + msg.len();
+            if buffer.inner.lock().active_chunk.len() + record_bytes > CHUNK_SIZE {
+                // Advance to T2 = 20m before pushing the message that seals chunk 2 and starts
+                // chunk 3, so that the oldest sealed chunk (chunk 2, T1 = 10m) and the active
+                // chunk (chunk 3, T2 = 20m) have different timestamps.
+                let t2 = t0 + zx::MonotonicDuration::from_minutes(20);
+                exec.set_fake_time(t2);
+            }
+            container.push_back(&msg);
+        }
+
+        // Advance to T3 = 35m. The duration is measured from the oldest surviving chunk (chunk 2,
+        // T1 = 10m), so it is 25m. Measuring from the active chunk (T2 = 20m) would give 15m.
+        let t3 = t0 + zx::MonotonicDuration::from_minutes(35);
+        exec.set_fake_time(t3);
+
+        let expected = zx::MonotonicDuration::from_minutes(25);
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: true,
+                monotonic_duration_ns: expected.into_nanos(),
+                monotonic_duration_at_capacity_mins: 25i64,
+            }
+        });
+        buffer.terminate();
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_iob_drain_path() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_nanos(
+            zx::MonotonicDuration::from_seconds(30).into_nanos(),
+        );
+        exec.set_fake_time(t0);
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(MAX_MESSAGE_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+        let iob = container.iob();
+        let msg = make_message("via-iob", None, zx::BootInstant::from_nanos(1));
+        iob.write(Default::default(), 0, msg.bytes()).unwrap();
+
+        // Flush drains the ring buffer via `drain_ring_buffer()` at T0.
+        buffer.flush();
+
+        let seven_mins = zx::MonotonicDuration::from_minutes(7);
+        exec.set_fake_time(t0 + seven_mins);
+
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: false,
+                monotonic_duration_ns: seven_mins.into_nanos(),
+            }
+        });
+        drop(iob);
+        buffer.terminate();
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_ignores_boot_time_suspend_jump() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::ZERO;
+        exec.set_fake_time(t0);
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(CHUNK_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+
+        let mut rng = SmallRng::seed_from_u64(0xfeed_face_cafe_beef);
+        let mut boot_ts = zx::BootInstant::from_nanos(1_000);
+
+        // Fill chunk 1 at T0 with low boot timestamps until it is sealed.
+        while buffer.inner.lock().chunks.is_empty() {
+            let msg = make_incompressible_message_bytes(&mut rng, boot_ts);
+            boot_ts += zx::BootDuration::from_nanos(1);
+            container.push_back(&msg);
+        }
+
+        // Simulate a 2-hour suspend jump in boot time while monotonic time does not move.
+        boot_ts += zx::BootDuration::from_hours(2);
+
+        // Fill chunk 2 at T0 (boot time jumped +2h) until chunk 1 is evicted.
+        while !buffer.inner.lock().has_evicted {
+            let msg = make_incompressible_message_bytes(&mut rng, boot_ts);
+            boot_ts += zx::BootDuration::from_nanos(1);
+            container.push_back(&msg);
+        }
+
+        // Advance monotonic time by only 2 minutes (while boot timestamps spanned >2 hours).
+        let two_mins = zx::MonotonicDuration::from_minutes(2);
+        exec.set_fake_time(t0 + two_mins);
+
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: true,
+                monotonic_duration_ns: two_mins.into_nanos(),
+                monotonic_duration_at_capacity_mins: 2i64,
+            }
+        });
+        buffer.terminate();
+    }
+
+    #[fuchsia::test]
+    fn buffer_duration_updates_during_quiet_period_and_drops_cleanly() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::ZERO;
+        exec.set_fake_time(t0);
+        let inspector = Inspector::default();
+        let buffer = SharedBuffer::new(
+            create_ring_buffer(CHUNK_SIZE),
+            Box::new(|_| {}),
+            Default::default(),
+            inspector.root(),
+        );
+        let buffer_weak = Arc::downgrade(&buffer);
+        let container = buffer.new_container_buffer(Arc::new(vec!["a"].into()), test_stats());
+
+        let mut rng = SmallRng::seed_from_u64(0xdead_beef_0123_4567);
+        let mut ts = 1i64;
+        while !buffer.inner.lock().has_evicted {
+            let msg = make_incompressible_message_bytes(&mut rng, zx::BootInstant::from_nanos(ts));
+            ts += 1;
+            container.push_back(&msg);
+        }
+
+        // At T0 + 3m (quiet since eviction), duration is 3m.
+        let t1 = t0 + zx::MonotonicDuration::from_minutes(3);
+        exec.set_fake_time(t1);
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: true,
+                monotonic_duration_ns: zx::MonotonicDuration::from_minutes(3).into_nanos(),
+                monotonic_duration_at_capacity_mins: 3i64,
+            }
+        });
+
+        // Advance 10 more minutes with no new messages ingested.
+        let t2 = t1 + zx::MonotonicDuration::from_minutes(10);
+        exec.set_fake_time(t2);
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert_data_tree!(@executor exec, hierarchy, root: contains {
+            buffer_duration: {
+                at_capacity: true,
+                monotonic_duration_ns: zx::MonotonicDuration::from_minutes(13).into_nanos(),
+                monotonic_duration_at_capacity_mins: 13i64,
+            }
+        });
+
+        // Dropping ContainerBuffer and SharedBuffer must release all strong references (no cycle)
+        // and detach the lazy Inspect node cleanly.
+        buffer.terminate();
+        drop(container);
+        drop(buffer);
+        assert!(buffer_weak.upgrade().is_none());
+
+        // Reading the Inspector after drop succeeds without panicking and no longer has
+        // `buffer_duration`.
+        let hierarchy = read_inspect_hierarchy(&mut exec, &inspector);
+        assert!(hierarchy.get_child("buffer_duration").is_none());
     }
 }
