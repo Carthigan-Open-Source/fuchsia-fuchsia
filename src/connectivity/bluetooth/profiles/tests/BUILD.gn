@@ -9,6 +9,7 @@ group("tests") {
     # expressed in the `test_specs` section of a Fuchsia Test Package. Instead,
     # this test will be included in product-specific test targets.
     # "bt-a2dp-loopback:tests",
+    "bt-a2dp-offload-integration-tests:tests",
     "bt-a2dp-source-integration-tests:tests",
 
     # Fake cobalt component that is injected into the integration tests.

@@ -142,6 +142,7 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:*",
+      "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-offload-integration-tests:*",
       "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:*",
     ]
     deps = [ ":bin" ]

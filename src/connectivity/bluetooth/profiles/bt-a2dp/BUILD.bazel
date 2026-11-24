@@ -133,6 +133,7 @@ fx_component(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-offload-integration-tests:__pkg__",
         "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
     ],
     deps = [":bin_packaged_bin"],
