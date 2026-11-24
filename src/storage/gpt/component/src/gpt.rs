@@ -935,7 +935,9 @@ mod tests {
     use fidl_fuchsia_storage_partitions as fpartitions;
     use fuchsia_async as fasync;
     use fuchsia_component::client::connect_to_named_protocol_at_dir_root;
+    use fuchsia_sync::Mutex;
     use futures::StreamExt as _;
+    use futures::channel::oneshot;
     use gpt::{Gpt, Guid, PartitionInfo};
     use std::num::NonZero;
     use std::sync::Arc;
@@ -2385,15 +2387,15 @@ mod tests {
         runner.shutdown().await;
     }
 
-    #[fuchsia::test(threads = 2)]
+    #[fuchsia::test]
     async fn reset_partition_table_with_in_flight_io_succeeds() {
         const PART_TYPE_GUID: [u8; 16] = [2u8; 16];
         const PART_1_INSTANCE_GUID: [u8; 16] = [2u8; 16];
         const PART_1_NAME: &str = "part";
 
         struct PauseObserver {
-            started_tx: std::sync::mpsc::Sender<()>,
-            resume_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            started_tx: Mutex<Option<oneshot::Sender<()>>>,
+            resume_rx: Mutex<std::sync::mpsc::Receiver<()>>,
         }
 
         impl Observer for PauseObserver {
@@ -2406,13 +2408,15 @@ mod tests {
             ) {
                 // Only pause partition reads (LBA 4 is the start of the partition).
                 if device_block_offset >= 4 {
-                    let _ = self.started_tx.send(());
-                    let _ = self.resume_rx.lock().unwrap().recv();
+                    if let Some(started_tx) = self.started_tx.lock().take() {
+                        let _ = started_tx.send(());
+                    }
+                    let _ = self.resume_rx.lock().recv();
                 }
             }
         }
 
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
 
         let (block_device, partitions_dir) = setup_with_options(
@@ -2420,8 +2424,8 @@ mod tests {
                 initial_contents: InitialContents::FromCapacity(1048576 / 512),
                 block_size: 512,
                 observer: Some(Box::new(PauseObserver {
-                    started_tx,
-                    resume_rx: std::sync::Mutex::new(resume_rx),
+                    started_tx: Mutex::new(Some(started_tx)),
+                    resume_rx: Mutex::new(resume_rx),
                 })),
                 ..Default::default()
             },
@@ -2436,7 +2440,19 @@ mod tests {
         )
         .await;
 
-        let runner = GptManager::new(block_device.connect(), partitions_dir.clone())
+        // Serve the mock block device on its own thread because PauseObserver::read blocks
+        // synchronously, which must not run on the test's executor thread.
+        let (block_proxy, block_server) = fidl::endpoints::create_proxy::<fblock::BlockMarker>();
+        let server_thread = std::thread::Builder::new()
+            .name("gpt-mock-block-server".to_string())
+            .spawn(move || {
+                fasync::LocalExecutor::default().run_singlethreaded(async move {
+                    let _ = block_device.serve(block_server.into_stream()).await;
+                });
+            })
+            .expect("spawn mock block server thread");
+
+        let runner = GptManager::new(block_proxy, partitions_dir.clone())
             .await
             .expect("load should succeed");
 
@@ -2461,7 +2477,7 @@ mod tests {
         });
 
         // Deterministically wait for the read to arrive at the underlying disk.
-        started_rx.recv().expect("Failed to receive read start notification");
+        started_rx.await.expect("Failed to receive read start notification");
 
         let nil_entry = PartitionInfo {
             label: "".to_string(),
@@ -2497,6 +2513,7 @@ mod tests {
         read_task.await.expect_err("in-flight read should fail");
 
         runner.shutdown().await;
+        server_thread.join().expect("mock block server panicked");
     }
 
     #[fuchsia::test]
