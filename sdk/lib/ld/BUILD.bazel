@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This provides access to the <lib/ld/...> headers that specify the passive ABI
+# defined in the `ld::abi` C++ namespace.
+fx_cc_library_headers(
+    name = "abi-headers",
+    hdrs = [
+        "include/lib/ld/abi.h",
+        "include/lib/ld/module.h",
+        "include/lib/ld/tls.h",
+    ],
+    visibility = [
+        "//sdk/lib/c/ld:__pkg__",
+        "//sdk/lib/ld:__subpackages__",
+        "//src/devices/lib/driver-host-passive-abi:__pkg__",
+    ],
+    deps = ["//src/lib/elfldltl:headers"],
+)
