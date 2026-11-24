@@ -1136,58 +1136,6 @@ impl vfs::node::Node for FxDirectory {
 }
 
 impl VfsDirectory for FxDirectory {
-    fn deprecated_open(
-        self: Arc<Self>,
-        scope: ExecutionScope,
-        flags: fio::OpenFlags,
-        path: Path,
-        server_end: ServerEnd<fio::NodeMarker>,
-    ) {
-        scope.clone().spawn(flags.to_object_request(server_end).handle_async(
-            async move |object_request| {
-                let node =
-                    self.lookup(&flags, path, object_request).await.map_err(map_to_status)?;
-                if node.is::<FxDirectory>() {
-                    let directory =
-                        node.downcast::<FxDirectory>().unwrap_or_else(|_| unreachable!()).take();
-                    object_request
-                        .create_connection::<MutableConnection<_>, _>(scope, directory, flags)
-                        .await
-                } else if node.is::<FxFile>() {
-                    let node = node.downcast::<FxFile>().unwrap_or_else(|_| unreachable!());
-                    if flags.contains(fio::OpenFlags::BLOCK_DEVICE) {
-                        if node.is_verified_file() {
-                            log::error!("Tried to expose a verified file as a block device.");
-                            return Err(zx::Status::NOT_SUPPORTED);
-                        }
-                        if !flags.contains(fio::OpenFlags::RIGHT_READABLE) {
-                            log::error!(
-                                "Opening a file as block device requires at least RIGHT_READABLE."
-                            );
-                            return Err(zx::Status::ACCESS_DENIED);
-                        }
-                        let server = BlockServer::new(node, object_request.take().into_channel());
-                        scope.spawn(server.run());
-                        Ok(())
-                    } else {
-                        FxFile::create_connection_async(node, scope, flags, object_request).await
-                    }
-                } else if node.is::<FxSymlink>() {
-                    let node = node.downcast::<FxSymlink>().unwrap_or_else(|_| unreachable!());
-                    object_request
-                        .create_connection::<symlink::Connection<_>, _>(
-                            scope.clone(),
-                            node.take(),
-                            flags,
-                        )
-                        .await
-                } else {
-                    unreachable!();
-                }
-            },
-        ));
-    }
-
     fn open(
         self: Arc<Self>,
         scope: ExecutionScope,

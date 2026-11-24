@@ -28,7 +28,7 @@ use vfs::directory::traversal_position::TraversalPosition;
 use vfs::execution_scope::ExecutionScope;
 use vfs::file::{FidlIoConnection, File, FileIo, FileLike, FileOptions, SyncMode};
 use vfs::node::Node;
-use vfs::{ObjectRequestRef, ToObjectRequest, attributes, immutable_attributes};
+use vfs::{ObjectRequestRef, attributes, immutable_attributes};
 use zx::{self as zx, Status};
 
 // To avoid dependency cycles, FxfsDebug stores weak references back to internal structures.  This
@@ -213,23 +213,6 @@ impl Node for LazyInternalDirectory {
 }
 
 impl Directory for LazyInternalDirectory {
-    fn deprecated_open(
-        self: Arc<Self>,
-        scope: ExecutionScope,
-        flags: fio::OpenFlags,
-        path: vfs::path::Path,
-        server_end: fidl::endpoints::ServerEnd<fio::NodeMarker>,
-    ) {
-        scope.clone().spawn(async move {
-            match self.upgrade().await {
-                Ok(dir) => dir.deprecated_open(scope, flags, path, server_end),
-                Err(status) => {
-                    let _ = server_end.close_with_epitaph(status);
-                }
-            }
-        });
-    }
-
     fn open(
         self: Arc<Self>,
         scope: ExecutionScope,
@@ -425,41 +408,6 @@ impl Node for ObjectDirectory {
 }
 
 impl Directory for ObjectDirectory {
-    fn deprecated_open(
-        self: Arc<Self>,
-        scope: ExecutionScope,
-        flags: fio::OpenFlags,
-        mut path: vfs::path::Path,
-        server_end: fidl::endpoints::ServerEnd<fio::NodeMarker>,
-    ) {
-        flags.to_object_request(server_end).handle(|object_request| {
-            match path.next_with_ref() {
-                (remaining_path, Some(name)) => {
-                    if !remaining_path.is_empty() {
-                        return Err(Status::NOT_DIR);
-                    }
-                    // Lookup an object by id and return it.
-                    let object_id = name.parse().map_err(|_| Status::NOT_FOUND)?;
-                    if object_id == INVALID_OBJECT_ID {
-                        return Err(Status::NOT_FOUND);
-                    }
-                    vfs::file::serve(
-                        InternalFile::new(object_id, self.store.clone()),
-                        scope,
-                        &flags,
-                        object_request,
-                    )
-                }
-                (_, None) => {
-                    object_request
-                        .take()
-                        .create_connection_sync::<ImmutableConnection<_>, _>(scope, self, flags);
-                    Ok(())
-                }
-            }
-        });
-    }
-
     fn open(
         self: Arc<Self>,
         scope: ExecutionScope,

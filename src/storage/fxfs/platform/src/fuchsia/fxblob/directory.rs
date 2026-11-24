@@ -18,7 +18,7 @@ use fidl_fuchsia_fxfs::{
     BlobCreatorMarker, BlobCreatorRequest, BlobCreatorRequestStream, BlobWriterMarker,
     CreateBlobError,
 };
-use fidl_fuchsia_io::{self as fio, FilesystemInfo, NodeMarker, WatchMask};
+use fidl_fuchsia_io::{self as fio, FilesystemInfo, WatchMask};
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping::MappingProviderMarker;
 use fuchsia_hash::Hash;
@@ -29,6 +29,7 @@ use fxfs::object_store::{self, HandleOptions, ObjectDescriptor, ObjectStore, Sto
 use fxfs_macros::ToWeakNode;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use std::sync::Arc;
+use vfs::ObjectRequestRef;
 use vfs::directory::dirents_sink;
 use vfs::directory::entry::{DirectoryEntry, EntryInfo, GetEntryInfo, OpenRequest};
 use vfs::directory::entry_container::{
@@ -40,7 +41,6 @@ use vfs::directory::simple::Simple;
 use vfs::directory::traversal_position::TraversalPosition;
 use vfs::execution_scope::ExecutionScope;
 use vfs::path::Path;
-use vfs::{ObjectRequestRef, ProtocolsExt, ToObjectRequest};
 use zx::Status;
 
 /// A flat directory containing content-addressable blobs (names are their hashes).
@@ -264,7 +264,7 @@ impl BlobDirectory {
         self: Arc<Self>,
         scope: ExecutionScope,
         path: Path,
-        flags: impl ProtocolsExt,
+        flags: fio::Flags,
         object_request: ObjectRequestRef<'_>,
     ) -> Result<(), Status> {
         if path.is_empty() {
@@ -355,18 +355,6 @@ impl vfs::node::Node for BlobDirectory {
 
 /// Implements VFS entry container trait for directories, allowing manipulation of their contents.
 impl VfsDirectory for BlobDirectory {
-    fn deprecated_open(
-        self: Arc<Self>,
-        scope: ExecutionScope,
-        flags: fio::OpenFlags,
-        path: Path,
-        server_end: ServerEnd<NodeMarker>,
-    ) {
-        scope.clone().spawn(flags.to_object_request(server_end).handle_async(
-            async move |object_request| self.open_impl(scope, path, flags, object_request).await,
-        ));
-    }
-
     fn open(
         self: Arc<Self>,
         scope: ExecutionScope,
