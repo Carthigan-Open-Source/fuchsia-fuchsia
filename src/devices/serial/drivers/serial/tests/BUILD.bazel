@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":serial-unittest"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+exports_files(
+    ["tests.json"],
+    visibility = ["//src/devices/serial/drivers/serial:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "serial-unittest-bin",
+    srcs = ["serial-test.cc"],
+    # Required for angled workspace-root #include <sdk/lib/...> and #include <src/...>,
+    # and parent directory #include "serial.h".
+    copts = [
+        "-I.",
+        "-Isrc/devices/serial/drivers/serial",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/serial/drivers/serial:common",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "serial-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":serial-unittest-bin"],
+)

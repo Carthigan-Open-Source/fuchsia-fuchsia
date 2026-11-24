@@ -9,6 +9,7 @@ test_suite(
     tests = [
         "//src/devices/adc/drivers/adc:host_tests",
         "//src/devices/board/lib/dml-config:host_tests",
+        "//src/devices/serial/drivers/serial:host_tests",
         "//src/devices/tests/fhcp:host_tests",
         "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
         "//src/devices/tools/fidlgen_banjo/tests:host_tests",
@@ -46,6 +47,7 @@ test_suite(
         "//src/devices/registers/bin/register-util:tests",
         "//src/devices/registers/testing/mock-registers:mock-registers-test-package",
         "//src/devices/rtc/lib/rtc:fuchsia-rtc-test",
+        "//src/devices/serial/drivers/serial/tests",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",
         "//src/devices/testing/driver-unit-test/test:tests",

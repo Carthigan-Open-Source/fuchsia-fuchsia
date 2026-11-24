@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":serial_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "serial-dml",
+    dml = "meta/serial.dml",
+    driver_name = "serial",
+)
+
+# Preserve the GN bind host test copy while this package remains dual-built.
+# @bazel2gn:raw_attribute:tests = "tests/tests.json"
+driver_bind_bytecode(
+    name = "serial_bind",
+    bind_output = "serial.bindbc",
+    dml = ":serial-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.serial",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "serial_bind_test",
+    bytecode = ":serial_bind",
+    test_specification = "//src/devices/serial/drivers/serial/tests:tests.json",
+)
+
+fx_component_manifest(
+    name = "serial_manifest",
+    component_name = "serial",
+    includes = [
+        "//sdk/lib/driver_component:driver.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/serial.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "serial_config",
+    cm_label = ":serial_manifest",
+    visibility = ["//src/devices/serial/bin/serialutil:__pkg__"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["serial.cc"],
+    hdrs = ["serial.h"],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    visibility = [
+        "//src/devices/serial/bin/serialutil:__pkg__",
+        "//src/devices/serial/drivers/serial/tests:__pkg__",
+    ],
+    deps = [
+        ":serial_config",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/node/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.serial:fuchsia.serial_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "serial-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "serial",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "serial",
+    component_name = "serial",
+    dml = ":serial-dml",
+    visibility = [
+        "//src/devices/serial:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":serial-driver",
+        ":serial_bind",
+    ],
+)
