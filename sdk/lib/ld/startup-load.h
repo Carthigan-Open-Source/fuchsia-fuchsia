@@ -16,6 +16,7 @@
 #include <lib/elfldltl/soname.h>
 #include <lib/elfldltl/static-vector.h>
 #include <lib/ld/decoded-module-in-memory.h>
+#include <lib/ld/fetch.h>
 #include <lib/ld/load-module.h>
 #include <lib/ld/load.h>
 #include <lib/ld/tls.h>
@@ -41,6 +42,7 @@ using Ehdr = Elf::Ehdr;
 using Phdr = Elf::Phdr;
 using Sym = Elf::Sym;
 using Dyn = Elf::Dyn;
+using Soname = elfldltl::Soname<>;
 using TlsDescGot = Elf::TlsDescGot<>;
 
 // StartupLoadModule::Load returns this.
@@ -61,7 +63,7 @@ struct StartupLoadResult {
 inline constexpr LocalRuntimeTlsDescResolver kTlsDescResolver{};
 
 // This is used with ld::DecodedModuleInMemory::LoadFromFile.
-template <class Diagnostics, typename ScratchAllocator>
+template <typename ScratchAllocator>
 struct StartupPhdrAllocator {
   std::optional<std::span<Phdr>> operator()(size_t count) {
     if (count > kMaxPhdrs) [[unlikely]] {
@@ -100,13 +102,13 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   StartupLoadModule(StartupLoadModule&&) = default;
 
   template <typename... LoaderArgs>
-  explicit StartupLoadModule(const elfldltl::Soname<>& name, LoaderArgs&&... loader_args)
+  explicit StartupLoadModule(const Soname& name, LoaderArgs&&... loader_args)
       : StartupLoadModuleBase{name}, loader_{std::forward<LoaderArgs>(loader_args)...} {}
 
   // This uses the given scratch allocator to create a new module object.
   template <class Allocator, typename... LoaderArgs>
-  static StartupLoadModule* New(Diagnostics& diag, Allocator& allocator,
-                                const elfldltl::Soname<>& name, LoaderArgs&&... loader_args) {
+  static StartupLoadModule* New(Diagnostics& diag, Allocator& allocator, const Soname& name,
+                                LoaderArgs&&... loader_args) {
     fbl::AllocChecker ac;
     StartupLoadModule* module =
         new (allocator, ac) StartupLoadModule{name, std::forward<LoaderArgs>(loader_args)...};
@@ -122,7 +124,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   // The scratch allocator is used for data only needed during startup, such as
   // the program headers read from the file.
   template <class ScratchAllocator, class Allocator,
-            elfldltl::FileApiForLoad<Elf, StartupPhdrAllocator<Diagnostics, ScratchAllocator>> File,
+            elfldltl::FileApiForLoad<Elf, StartupPhdrAllocator<ScratchAllocator>> File,
             class... PhdrObservers>
   [[nodiscard]] StartupLoadResult Load(Diagnostics& diag, ScratchAllocator& scratch,
                                        Allocator& allocator, File&& file, uint32_t symbolizer_modid,
@@ -201,11 +203,15 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   // This is only valid until CommitAndProtectRelro() is called.
   auto& memory() { return loader_.memory(); }
 
-  template <typename ScratchAllocator, typename InitialExecAllocator, typename GetDepFile,
-            typename... LoaderArgs>
+  template <
+      typename ScratchAllocator, typename InitialExecAllocator,
+      PrefetchApi<Elf, Diagnostics, StartupLoadModule> Prefetch,
+      FetchApi<Elf, Diagnostics, StartupLoadModule, Loader, StartupPhdrAllocator<ScratchAllocator>>
+          Fetch,
+      typename... LoaderArgs>
   static void LinkModules(Diagnostics& diag, ScratchAllocator& scratch,
                           InitialExecAllocator& initial_exec, StartupLoadModule* main_executable,
-                          GetDepFile&& get_dep_file, StartupBootstrap& bootstrap,
+                          Prefetch&& prefetch, Fetch&& fetch, StartupBootstrap& bootstrap,
                           size_t executable_needed_count, LoaderArgs&&... loader_args) {
     main_executable->decoded().module().symbols_visible = true;
 
@@ -222,7 +228,8 @@ struct StartupLoadModule : public StartupLoadModuleBase,
     size_type max_tls_modid = main_executable->tls_module_id();
 
     LoadDeps(diag, scratch, initial_exec, modules, preloaded_modules, executable_needed_count,
-             std::forward<GetDepFile>(get_dep_file), max_tls_modid, loader_args...);
+             std::forward<Prefetch>(prefetch), std::forward<Fetch>(fetch), max_tls_modid,
+             std::forward<LoaderArgs>(loader_args)...);
     CheckErrors(diag);
 
     // This assigns static TLS offsets, so it must happen before relocation.
@@ -263,7 +270,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
     return preloaded_modules;
   }
 
-  void AddToPassiveAbi(typename List::iterator it, bool symbols_visible) {
+  void AddToPassiveAbi(List::iterator it, bool symbols_visible) {
     decoded().module().symbols_visible = symbols_visible;
     auto& ins_link_map = it->decoded().module().link_map;
     auto& this_link_map = decoded().module().link_map;
@@ -274,7 +281,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   // If `soname` is found in `preloaded_modules` it will be removed from that
   // list and pushed into `modules`, making the symbols from those modules
   // visible to the program.
-  static bool FindModule(List& modules, List& preloaded_modules, const elfldltl::Soname<>& soname) {
+  static bool FindModule(List& modules, List& preloaded_modules, const Soname& soname) {
     if (std::find(modules.begin(), modules.end(), soname) != modules.end()) {
       return true;
     }
@@ -287,17 +294,19 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   }
 
   template <typename Allocator, typename... LoaderArgs>
-  void EnqueueDeps(Diagnostics& diag, Allocator& allocator, List& modules, List& preloaded_modules,
-                   size_t needed_count, LoaderArgs&&... loader_args) {
+  void EnqueueDeps(Diagnostics& diag, Allocator& allocator,
+                   PrefetchApi<Elf, Diagnostics, StartupLoadModule> auto&& prefetch, List& modules,
+                   List& preloaded_modules, size_t needed_count, LoaderArgs&&... loader_args) {
     auto handle_needed = [&](std::string_view soname_str) {
       assert(needed_count > 0);
-      elfldltl::Soname<> soname{soname_str};
+      --needed_count;
+      Soname soname{soname_str};
       if (!FindModule(modules, preloaded_modules, soname)) {
         modules.push_back(New(diag, allocator, soname, loader_args...));
+        prefetch(diag, soname, modules.back(), needed_count > 0);
       }
-      return --needed_count > 0;
+      return needed_count > 0;
     };
-
     auto observer = elfldltl::DynamicNeededObserver(symbol_info(), handle_needed);
     elfldltl::DecodeDynamic(diag, memory(), dynamic_, observer);
   }
@@ -305,12 +314,13 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   // `get_dep_file` is called as `std::optional<File>(std::string_view)`.
   // File must meet the requirements of a File type described in
   // lib/elfldltl/memory.h.
-  template <typename ScratchAllocator, typename InitialExecAllocator, typename GetDepFile,
-            typename... LoaderArgs>
-  static void LoadDeps(Diagnostics& diag, ScratchAllocator& scratch,
-                       InitialExecAllocator& initial_exec, List& modules, List& preloaded_modules,
-                       size_t needed_count, GetDepFile&& get_dep_file, size_type& max_tls_modid,
-                       LoaderArgs&&... loader_args) {
+  template <typename ScratchAllocator>
+  static void LoadDeps(Diagnostics& diag, ScratchAllocator& scratch, auto& initial_exec,
+                       List& modules, List& preloaded_modules, size_t needed_count,
+                       PrefetchApi<Elf, Diagnostics, StartupLoadModule> auto&& prefetch,
+                       FetchApi<Elf, Diagnostics, StartupLoadModule, Loader,
+                                StartupPhdrAllocator<ScratchAllocator>> auto&& fetch,
+                       size_type& max_tls_modid, auto&&... loader_args) {
     // Note, this assumes that ModuleList iterators are not invalidated after
     // push_back(), done by `EnqueueDeps`. This is true of lists and
     // StaticVector. No assumptions are made on the validity of the end()
@@ -320,26 +330,32 @@ struct StartupLoadModule : public StartupLoadModuleBase,
       const bool was_already_loaded = it->IsLoaded();
       if (was_already_loaded) {
         it->decoded().module().symbolizer_modid = symbolizer_modid++;
-      } else if (auto file = get_dep_file(it->name())) {
+      } else if (auto file = fetch(diag, it->name(), *it); file.is_ok()) {
         needed_count =
             it->Load(diag, scratch, initial_exec, *file, symbolizer_modid++, max_tls_modid)
                 .needed_count;
         assert(it->IsLoaded());
-      } else {
-        diag.MissingDependency(it->name().str());
-        return;
+      } else [[unlikely]] {
+        // The error value says whether to keep going and try to load mode deps.
+        if (!file.error_value()) {
+          return;
+        }
+        continue;
       }
       // The main executable is always first in the list, so its prev is
       // already correct and adding the second module will set its next.
       if (it != modules.begin()) {
-        it->AddToPassiveAbi(std::prev(it), true);
+        if (auto prev = std::prev(it); prev->HasModule()) [[likely]] {
+          it->AddToPassiveAbi(prev, true);
+        }
         // Referenced preloaded modules can't have DT_NEEDED, do don't bother
         // enqueuing their deps.
         if (was_already_loaded) {
           continue;
         }
       }
-      it->EnqueueDeps(diag, scratch, modules, preloaded_modules, needed_count, loader_args...);
+      it->EnqueueDeps(diag, scratch, prefetch, modules, preloaded_modules, needed_count,
+                      loader_args...);
     }
   }
 
@@ -404,7 +420,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
                              List& modules, size_type max_tls_modid) {
     if (max_tls_modid > 0) {
       auto new_array = [&diag, &initial_exec_allocator, max_tls_modid](auto& result) {
-        using T = typename std::decay_t<decltype(result.front())>;
+        using T = std::decay_t<decltype(result.front())>;
         fbl::AllocChecker ac;
         T* array = new (initial_exec_allocator, ac) T[max_tls_modid];
         CheckAlloc(diag, ac, "passive ABI for TLS modules");

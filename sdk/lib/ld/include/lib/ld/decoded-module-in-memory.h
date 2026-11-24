@@ -11,8 +11,10 @@
 #include <lib/elfldltl/relocation.h>
 #include <lib/elfldltl/soname.h>
 #include <lib/elfldltl/static-vector.h>
+#include <lib/fit/result.h>
 
 #include <concepts>
+#include <type_traits>
 
 #include "decoded-module.h"
 #include "load.h"
@@ -53,6 +55,18 @@ concept LoaderFileApi = requires(const File& file) {
   requires elfldltl::FileApiForLoad<File, Elf, PhdrAllocator>;
 
   { file.borrow() } -> std::convertible_to<typename Loader::LoadFile>;
+};
+
+// This matches some fit::result<Error, File> of a LoaderFileApi.  The last
+// parameter is optional to require a particular Error type.
+template <typename T, class Elf, class Loader, class PhdrAllocator, typename Error = void>
+concept LoaderFileResultApi = requires {
+  typename T::error_type;
+  typename T::value_type;
+  requires std::same_as<T, fit::result<typename T::error_type,  //
+                                       typename T::value_type>>;
+  requires LoaderFileApi<typename T::value_type, Elf, Loader, PhdrAllocator>;
+  requires std::is_void_v<Error> || std::same_as<Error, typename T::error_type>;
 };
 
 // This is a subclass of ld::DecodedModule specifically for decoding a module

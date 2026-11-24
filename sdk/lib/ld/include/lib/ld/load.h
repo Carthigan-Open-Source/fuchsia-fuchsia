@@ -5,6 +5,7 @@
 #ifndef LIB_LD_LOAD_H_
 #define LIB_LD_LOAD_H_
 
+#include <lib/elfldltl/concepts.h>
 #include <lib/elfldltl/dynamic.h>
 #include <lib/elfldltl/layout.h>
 #include <lib/elfldltl/memory.h>
@@ -12,6 +13,7 @@
 #include <lib/elfldltl/phdr.h>
 #include <lib/fit/result.h>
 
+#include <concepts>
 #include <tuple>
 
 #include "memory.h"

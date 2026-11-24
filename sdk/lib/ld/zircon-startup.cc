@@ -272,15 +272,15 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
     startup.ConfigLdsvc(diag, config);
   }
 
-  auto get_vmo_file = [&diag,
-                       &startup](const elfldltl::Soname<>& soname) -> std::optional<VmoFile> {
+  auto fetch = [&startup](Diagnostics& diag, Soname soname,
+                          StartupModule& module) -> fit::result<bool, VmoFile> {
     if (zx::vmo vmo = startup.GetLibraryVmo(diag, soname.c_str())) {
-      return VmoFile{std::move(vmo), diag};
+      return fit::ok(VmoFile{std::move(vmo), diag});
     }
-    return {};
+    return fit::error{true};
   };
 
-  StartupModule::LinkModules(diag, scratch, initial_exec, main.module, get_vmo_file, bootstrap,
+  StartupModule::LinkModules(diag, scratch, initial_exec, main.module, NoPrefetch, fetch, bootstrap,
                              main.needed_count, startup.vmar);
 
   // Bail out before relocation if there were any loading errors.

@@ -71,6 +71,8 @@ zx::vmo LoaderServiceRpc(Diagnostics& diag, const zx::channel& ldsvc, const Ldsv
     if (rsp->rv != ZX_ERR_NOT_FOUND) {
       diag.SystemError("fuchsia.ldsvc/", type.call, "(\"", name, "\") ",
                        elfldltl::ZirconError{rsp->rv});
+    } else {
+      diag.MissingDependency(name);
     }
     return {};
   }

@@ -244,18 +244,22 @@ extern "C" uintptr_t StartLd(StartupStack& stack) {
   auto [main_executable, needed_count] =
       LoadExecutable(diag, startup, scratch, initial_exec, entry, phdr, phnum);
 
-  auto open_file = [&diag](const elfldltl::Soname<>& soname) -> std::optional<UniqueFdFile> {
+  auto fetch = [](Diagnostics& diag, Soname soname,
+                  StartupModule& module) -> fit::result<bool, UniqueFdFile> {
     if (fbl::unique_fd fd{open(soname.c_str(), O_RDONLY)}) {
-      return UniqueFdFile{std::move(fd), diag};
+      return fit::ok(UniqueFdFile{std::move(fd), diag});
     }
-    if (errno != ENOENT) {
-      diag.SystemError("cannot open dependency ", soname.str(), ": ", elfldltl::PosixError{errno});
+    if (errno == ENOENT) {
+      return fit::error{diag.MissingDependency(soname.str())};
     }
-    return {};
+    return fit::error{
+        diag.SystemError("cannot open dependency ", soname.str(), ": ",
+                         elfldltl::PosixError{errno}),
+    };
   };
 
-  StartupModule::LinkModules(diag, scratch, initial_exec, main_executable, open_file, bootstrap,
-                             needed_count, startup.page_size);
+  StartupModule::LinkModules(diag, scratch, initial_exec, main_executable, NoPrefetch, fetch,
+                             bootstrap, needed_count, startup.page_size);
 
   // Bail out before relocation if there were any loading errors.
   CheckErrors(diag);
