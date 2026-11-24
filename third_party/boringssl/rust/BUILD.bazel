@@ -15,14 +15,6 @@ package(default_applicable_licenses = ["//:license"])
 # //third_party/boringssl/src, which belongs to the //third_party/boringssl
 # package in Bazel (see --deleted_packages in template.bazelrc).
 
-rustc_library(
-    name = "bssl-macros",
-    srcs = ["//third_party/boringssl:src/rust/bssl-macros/src/lib.rs"],
-    crate_root = "//third_party/boringssl:src/rust/bssl-macros/src/lib.rs",  # @bazel2gn:raw_overwrite:"//third_party/boringssl/src/rust/bssl-macros/src/lib.rs"
-    edition = "2024",
-    visibility = ["//third_party/rust_crates:__pkg__"],
-)
-
 # This provides the implementations of some error-handing utilities declared in
 # the bindings and used in the crate.
 fx_cc_library(
@@ -90,7 +82,6 @@ rustc_library(
     link_deps = [":rust-wrapper"],
     rustc_env = {"BINDGEN_RS_FILE": "bindgen.rs"},
     visibility = ["//visibility:private"],
-    deps = [":bssl-macros"],
 )
 
 # LINT.IfChange(bssl_crypto_allows)

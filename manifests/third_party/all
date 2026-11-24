@@ -95,7 +95,7 @@
              path="third_party/boringssl/src"
              remote="https://boringssl.googlesource.com/boringssl"
              gerrithost="https://boringssl-review.googlesource.com"
-             revision="66da97b9420113c1cab4ca567b4f4d6f2aa2178c"/>
+             revision="ebd922adc708a48b0cccfcdf81e854a3fdc1b7b6"/>
     <project name="chromium-zucchini"
              path="third_party/chromium-zucchini/src"
              remote="https://fuchsia.googlesource.com/third_party/chromium.googlesource.com/chromium/src/components/zucchini"

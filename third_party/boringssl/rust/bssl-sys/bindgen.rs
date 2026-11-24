@@ -497,7 +497,7 @@ impl<const N: usize> __BindgenBitfieldUnit<[u8; N]> {
 }
 pub const OPENSSL_VERSION_NUMBER: i32 = 269488255;
 pub const SSLEAY_VERSION_NUMBER: i32 = 269488255;
-pub const BORINGSSL_API_VERSION: i32 = 43;
+pub const BORINGSSL_API_VERSION: i32 = 45;
 pub const AES_ENCRYPT: i32 = 1;
 pub const AES_DECRYPT: i32 = 0;
 pub const AES_MAXNR: i32 = 14;
@@ -697,6 +697,7 @@ pub const V_ASN1_EXTERNAL: i32 = 8;
 pub const V_ASN1_REAL: i32 = 9;
 pub const V_ASN1_ENUMERATED: i32 = 10;
 pub const V_ASN1_UTF8STRING: i32 = 12;
+pub const V_ASN1_RELATIVE_OID: i32 = 13;
 pub const V_ASN1_SEQUENCE: i32 = 16;
 pub const V_ASN1_SET: i32 = 17;
 pub const V_ASN1_NUMERICSTRING: i32 = 18;
@@ -912,6 +913,7 @@ pub const CBS_ASN1_NULL: i32 = 5;
 pub const CBS_ASN1_OBJECT: i32 = 6;
 pub const CBS_ASN1_ENUMERATED: i32 = 10;
 pub const CBS_ASN1_UTF8STRING: i32 = 12;
+pub const CBS_ASN1_RELATIVE_OID: i32 = 13;
 pub const CBS_ASN1_SEQUENCE: i32 = 536870928;
 pub const CBS_ASN1_SET: i32 = 536870929;
 pub const CBS_ASN1_NUMERICSTRING: i32 = 18;
@@ -1071,6 +1073,8 @@ pub const ED25519_PUBLIC_KEY_LEN: i32 = 32;
 pub const ED25519_SIGNATURE_LEN: i32 = 64;
 pub const SPAKE2_MAX_MSG_SIZE: i32 = 32;
 pub const SPAKE2_MAX_KEY_SIZE: i32 = 64;
+pub const CPACE_MSG_LEN: i32 = 32;
+pub const CPACE_SHARED_SECRET_LEN: i32 = 64;
 pub const DES_ENCRYPT: i32 = 1;
 pub const DES_DECRYPT: i32 = 0;
 pub const DES_CBC_MODE: i32 = 0;
@@ -1097,11 +1101,11 @@ pub const DH_R_DECODE_ERROR: i32 = 104;
 pub const DH_R_ENCODE_ERROR: i32 = 105;
 pub const DH_R_INVALID_PARAMETERS: i32 = 106;
 pub const EVP_MAX_MD_SIZE: i32 = 64;
-pub const EVP_MAX_MD_BLOCK_SIZE: i32 = 128;
+pub const EVP_MAX_MD_BLOCK_SIZE: i32 = 136;
 pub const EVP_MD_FLAG_DIGALGID_ABSENT: i32 = 2;
 pub const EVP_MD_FLAG_XOF: i32 = 4;
 pub const EVP_MD_CTX_FLAG_NON_FIPS_ALLOW: i32 = 0;
-pub const EVP_MAX_MD_DATA_SIZE: i32 = 208;
+pub const EVP_MAX_MD_DATA_SIZE: i32 = 240;
 pub const DIGEST_R_INPUT_NOT_INITIALIZED: i32 = 100;
 pub const DIGEST_R_DECODE_ERROR: i32 = 101;
 pub const DIGEST_R_UNKNOWN_HASH: i32 = 102;
@@ -3528,22 +3532,26 @@ pub const LN_ML_KEM_768: &[u8; 11] = b"ML-KEM-768\0";
 pub const NID_ML_KEM_768: i32 = 970;
 pub const SN_X_Wing: &[u8; 7] = b"X-Wing\0";
 pub const NID_X_Wing: i32 = 972;
-pub const SN_alg_mtcProof_draft: &[u8; 19] = b"alg-mtcProof-draft\0";
-pub const NID_alg_mtcProof_draft: i32 = 976;
-pub const SN_rdna_trustAnchorID_draft: &[u8; 25] = b"rdna-trustAnchorID-draft\0";
-pub const NID_rdna_trustAnchorID_draft: i32 = 977;
-pub const SN_pe_mtcCertificationAuthority_draft: &[u8; 35] =
-    b"pe-mtcCertificationAuthority-draft\0";
-pub const NID_pe_mtcCertificationAuthority_draft: i32 = 978;
 pub const SN_SLH_DSA_SHA2_128s: &[u8; 21] = b"id-slh-dsa-sha2-128s\0";
 pub const LN_SLH_DSA_SHA2_128s: &[u8; 18] = b"SLH-DSA-SHA2-128s\0";
-pub const NID_SLH_DSA_SHA2_128s: i32 = 979;
+pub const NID_SLH_DSA_SHA2_128s: i32 = 973;
 pub const SN_SLH_DSA_SHAKE_256f: &[u8; 22] = b"id-slh-dsa-shake-256f\0";
 pub const LN_SLH_DSA_SHAKE_256f: &[u8; 19] = b"SLH-DSA-SHAKE-256f\0";
-pub const NID_SLH_DSA_SHAKE_256f: i32 = 980;
+pub const NID_SLH_DSA_SHAKE_256f: i32 = 974;
 pub const SN_SLH_DSA_SHA2_128s_WITH_SHA256: &[u8; 38] = b"id-hash-slh-dsa-sha2-128s-with-sha256\0";
 pub const LN_SLH_DSA_SHA2_128s_WITH_SHA256: &[u8; 30] = b"SLH-DSA-SHA2-128s-WITH-SHA256\0";
-pub const NID_SLH_DSA_SHA2_128s_WITH_SHA256: i32 = 981;
+pub const NID_SLH_DSA_SHA2_128s_WITH_SHA256: i32 = 975;
+pub const SN_alg_mtcProof: &[u8; 13] = b"alg-mtcProof\0";
+pub const NID_alg_mtcProof: i32 = 976;
+pub const SN_rdna_trustAnchorID: &[u8; 19] = b"rdna-trustAnchorID\0";
+pub const NID_rdna_trustAnchorID: i32 = 977;
+pub const SN_pe_mtcCertificationAuthority_SHA256: &[u8; 36] =
+    b"pe-mtcCertificationAuthority-SHA256\0";
+pub const NID_pe_mtcCertificationAuthority_SHA256: i32 = 978;
+pub const SN_alg_unsigned: &[u8; 13] = b"alg-unsigned\0";
+pub const NID_alg_unsigned: i32 = 979;
+pub const SN_rdna_unsigned: &[u8; 14] = b"rdna-unsigned\0";
+pub const NID_rdna_unsigned: i32 = 980;
 pub const EVP_PKEY_NONE: i32 = 0;
 pub const EVP_PKEY_RSA: i32 = 6;
 pub const EVP_PKEY_RSA_PSS: i32 = 912;
@@ -3559,6 +3567,9 @@ pub const EVP_PKEY_ML_DSA_87: i32 = 969;
 pub const EVP_PKEY_ML_KEM_768: i32 = 970;
 pub const EVP_PKEY_ML_KEM_1024: i32 = 966;
 pub const EVP_PKEY_XWING: i32 = 972;
+pub const EVP_PKEY_SLH_DSA_SHA2_128S: i32 = 973;
+pub const EVP_PKEY_SLH_DSA_SHAKE_256F: i32 = 974;
+pub const EVP_PKEY_SLH_DSA_SHA2_128S_WITH_SHA256: i32 = 975;
 pub const EVP_PKEY_RSA2: i32 = 19;
 pub const EVP_PKEY_X448: i32 = 961;
 pub const EVP_PKEY_ED448: i32 = 960;
@@ -3592,6 +3603,7 @@ pub const MD4_CBLOCK: i32 = 64;
 pub const MD4_DIGEST_LENGTH: i32 = 16;
 pub const MD5_CBLOCK: i32 = 64;
 pub const MD5_DIGEST_LENGTH: i32 = 16;
+pub const MD5_STATE_MAX_BYTES: i32 = 87;
 pub const MLDSA_SEED_BYTES: i32 = 32;
 pub const MLDSA_MU_BYTES: i32 = 64;
 pub const MLDSA65_PUBLIC_KEY_BYTES: i32 = 1952;
@@ -3876,7 +3888,6 @@ pub const X509_V_FLAG_USE_CHECK_TIME: i32 = 2;
 pub const X509_V_FLAG_CRL_CHECK: i32 = 4;
 pub const X509_V_FLAG_CRL_CHECK_ALL: i32 = 8;
 pub const X509_V_FLAG_IGNORE_CRITICAL: i32 = 16;
-pub const X509_V_FLAG_X509_STRICT: i32 = 0;
 pub const X509_V_FLAG_ALLOW_PROXY_CERTS: i32 = 64;
 pub const X509_V_FLAG_POLICY_CHECK: i32 = 128;
 pub const X509_V_FLAG_EXPLICIT_POLICY: i32 = 256;
@@ -3885,13 +3896,15 @@ pub const X509_V_FLAG_INHIBIT_MAP: i32 = 1024;
 pub const X509_V_FLAG_NOTIFY_POLICY: i32 = 2048;
 pub const X509_V_FLAG_EXTENDED_CRL_SUPPORT: i32 = 4096;
 pub const X509_V_FLAG_USE_DELTAS: i32 = 8192;
-pub const X509_V_FLAG_CHECK_SS_SIGNATURE: i32 = 16384;
-pub const X509_V_FLAG_TRUSTED_FIRST: i32 = 0;
 pub const X509_V_FLAG_PARTIAL_CHAIN: i32 = 524288;
-pub const X509_V_FLAG_NO_ALT_CHAINS: i32 = 0;
 pub const X509_V_FLAG_NO_CHECK_TIME: i32 = 2097152;
+pub const X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07: i32 = 4194304;
 pub const X509_V_FLAG_ALLOW_TIMEZONE_OFFSET: i32 = 16777216;
-pub const X509_V_FLAG_USE_MTC_DRAFT_PLANTS_05: i32 = 4194304;
+pub const X509_V_FLAG_ALLOW_SHA1: i32 = 33554432;
+pub const X509_V_FLAG_X509_STRICT: i32 = 0;
+pub const X509_V_FLAG_CHECK_SS_SIGNATURE: i32 = 0;
+pub const X509_V_FLAG_TRUSTED_FIRST: i32 = 0;
+pub const X509_V_FLAG_NO_ALT_CHAINS: i32 = 0;
 pub const X509_CHECK_FLAG_NO_WILDCARDS: i32 = 2;
 pub const X509_CHECK_FLAG_NEVER_CHECK_SUBJECT: i32 = 32;
 pub const X509_PURPOSE_SSL_CLIENT: i32 = 1;
@@ -4327,8 +4340,6 @@ pub const SSL_ERROR_WANT_PRIVATE_KEY_OPERATION: i32 = 13;
 pub const SSL_ERROR_PENDING_TICKET: i32 = 14;
 pub const SSL_ERROR_EARLY_DATA_REJECTED: i32 = 15;
 pub const SSL_ERROR_WANT_CERTIFICATE_VERIFY: i32 = 16;
-pub const SSL_ERROR_HANDOFF: i32 = 17;
-pub const SSL_ERROR_HANDBACK: i32 = 18;
 pub const SSL_ERROR_WANT_RENEGOTIATE: i32 = 19;
 pub const SSL_ERROR_HANDSHAKE_HINTS_READY: i32 = 20;
 pub const DTLS1_VERSION_MAJOR: i32 = 254;
@@ -4837,6 +4848,7 @@ pub const SSL_R_INVALID_RAW_PUBLIC_KEY: i32 = 336;
 pub const SSL_R_UNUSABLE_ECH_CONFIG_LIST: i32 = 337;
 pub const SSL_R_INVALID_CIPHER_FLAGS: i32 = 338;
 pub const SSL_R_DUPLICATE_CIPHER: i32 = 339;
+pub const SSL_R_INVALID_TRUST_ANCHOR_ID: i32 = 340;
 pub const SSL_R_SSLV3_ALERT_CLOSE_NOTIFY: i32 = 1000;
 pub const SSL_R_SSLV3_ALERT_UNEXPECTED_MESSAGE: i32 = 1010;
 pub const SSL_R_SSLV3_ALERT_BAD_RECORD_MAC: i32 = 1020;
@@ -5081,6 +5093,12 @@ pub struct conf_st {
 }
 pub type CONF = conf_st;
 pub type CONF_VALUE = conf_value_st;
+#[repr(C)]
+#[derive(Debug)]
+pub struct cpace_ctx_st {
+    _unused: [u8; 0],
+}
+pub type CPACE_CTX = cpace_ctx_st;
 #[repr(C)]
 #[derive(Debug)]
 pub struct crypto_buffer_pool_st {
@@ -6594,6 +6612,9 @@ unsafe extern "C" {
     pub fn BIO_up_ref(bio: *mut BIO) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn BIO_dup_ref(bio: *const BIO) -> *mut BIO;
+}
+unsafe extern "C" {
     pub fn BIO_read(
         bio: *mut BIO,
         data: *mut ::core::ffi::c_void,
@@ -7961,13 +7982,17 @@ unsafe extern "C" {
     pub fn ASN1_STRING_get0_data(str_: *const ASN1_STRING) -> *const ::core::ffi::c_uchar;
 }
 unsafe extern "C" {
-    pub fn ASN1_STRING_data(str_: *mut ASN1_STRING) -> *mut ::core::ffi::c_uchar;
-}
-unsafe extern "C" {
-    pub fn ASN1_STRING_length(str_: *const ASN1_STRING) -> ::core::ffi::c_int;
+    pub fn ASN1_STRING_get_length(str_: *const ASN1_STRING) -> usize;
 }
 unsafe extern "C" {
     pub fn ASN1_STRING_cmp(a: *const ASN1_STRING, b: *const ASN1_STRING) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn ASN1_STRING_set1_data(
+        str_: *mut ASN1_STRING,
+        data: *const u8,
+        len: usize,
+    ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn ASN1_STRING_set(
@@ -9367,6 +9392,12 @@ unsafe extern "C" {
     pub fn ASN1_STRING_TABLE_cleanup();
 }
 unsafe extern "C" {
+    pub fn ASN1_STRING_data(str_: *mut ASN1_STRING) -> *mut ::core::ffi::c_uchar;
+}
+unsafe extern "C" {
+    pub fn ASN1_STRING_length(str_: *const ASN1_STRING) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
     pub fn ASN1_INTEGER_set(a: *mut ASN1_INTEGER, v: ::core::ffi::c_long) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -9970,6 +10001,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn CBS_is_unsigned_asn1_integer(cbs: *const CBS) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn CBS_is_valid_asn1_set_of(cbs: *const CBS) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn CBS_is_valid_asn1_oid(cbs: *const CBS) -> ::core::ffi::c_int;
@@ -11103,161 +11137,6 @@ unsafe extern "C" {
     pub fn OPENSSL_no_config();
 }
 unsafe extern "C" {
-    pub fn SHA224_Init(sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA224_Update(
-        sha: *mut SHA256_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA224_Final(out: *mut u8, sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA224(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA256_Init(sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA256_Update(
-        sha: *mut SHA256_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA256_Final(out: *mut u8, sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA256_Transform(sha: *mut SHA256_CTX, block: *const u8);
-}
-unsafe extern "C" {
-    pub fn SHA256_TransformBlocks(state: *mut u32, data: *const u8, num_blocks: usize);
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct sha256_state_st {
-    pub h: [u32; 8usize],
-    pub Nl: u32,
-    pub Nh: u32,
-    pub data: [u8; 64usize],
-    pub num: ::core::ffi::c_uint,
-    pub md_len: ::core::ffi::c_uint,
-}
-unsafe extern "C" {
-    pub fn SHA384_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA384_Update(
-        sha: *mut SHA512_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA384_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA384(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA512_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512_Update(
-        sha: *mut SHA512_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA512_Transform(sha: *mut SHA512_CTX, block: *const u8);
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct sha512_state_st {
-    pub h: [u64; 8usize],
-    pub num: u16,
-    pub md_len: u16,
-    pub bytes_so_far_high: u32,
-    pub bytes_so_far_low: u64,
-    pub p: [u8; 128usize],
-}
-unsafe extern "C" {
-    pub fn SHA512_256_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512_256_Update(
-        sha: *mut SHA512_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512_256_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA512_256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA1_Init(sha: *mut SHA_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA1_Update(
-        sha: *mut SHA_CTX,
-        data: *const ::core::ffi::c_void,
-        len: usize,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA1_Final(out: *mut u8, sha: *mut SHA_CTX) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SHA1(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
-}
-unsafe extern "C" {
-    pub fn SHA1_Transform(sha: *mut SHA_CTX, block: *const u8);
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct sha_state_st {
-    pub __bindgen_anon_1: sha_state_st__bindgen_ty_1,
-    pub Nl: u32,
-    pub Nh: u32,
-    pub data: [u8; 64usize],
-    pub num: ::core::ffi::c_uint,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub union sha_state_st__bindgen_ty_1 {
-    pub h: [u32; 5usize],
-    pub __bindgen_anon_1: sha_state_st__bindgen_ty_1__bindgen_ty_1,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct sha_state_st__bindgen_ty_1__bindgen_ty_1 {
-    pub h0: u32,
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
-}
-unsafe extern "C" {
-    pub fn CRYPTO_fips_186_2_prf(out: *mut u8, out_len: usize, xkey: *const u8);
-}
-unsafe extern "C" {
     pub fn OPENSSL_malloc(size: usize) -> *mut ::core::ffi::c_void;
 }
 unsafe extern "C" {
@@ -11426,6 +11305,167 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn OPENSSL_secure_clear_free(ptr: *mut ::core::ffi::c_void, len: usize);
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sha256_state_st {
+    pub h: [u32; 8usize],
+    pub Nl: u32,
+    pub Nh: u32,
+    pub data: [u8; 64usize],
+    pub num: ::core::ffi::c_uint,
+    pub md_len: ::core::ffi::c_uint,
+}
+unsafe extern "C" {
+    pub fn SHA224_Init(sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA224_Update(
+        sha: *mut SHA256_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA224_Final(out: *mut u8, sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA224__extern"]
+    pub fn SHA224(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn SHA256_Init(sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA256_Update(
+        sha: *mut SHA256_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA256_Final(out: *mut u8, sha: *mut SHA256_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA256__extern"]
+    pub fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn SHA256_Transform(sha: *mut SHA256_CTX, block: *const u8);
+}
+unsafe extern "C" {
+    pub fn SHA256_TransformBlocks(state: *mut u32, data: *const u8, num_blocks: usize);
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sha512_state_st {
+    pub h: [u64; 8usize],
+    pub num: u16,
+    pub md_len: u16,
+    pub bytes_so_far_high: u32,
+    pub bytes_so_far_low: u64,
+    pub p: [u8; 128usize],
+}
+unsafe extern "C" {
+    pub fn SHA384_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA384_Update(
+        sha: *mut SHA512_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA384_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA384__extern"]
+    pub fn SHA384(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn SHA512_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA512_Update(
+        sha: *mut SHA512_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA512_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA512__extern"]
+    pub fn SHA512(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn SHA512_Transform(sha: *mut SHA512_CTX, block: *const u8);
+}
+unsafe extern "C" {
+    pub fn SHA512_256_Init(sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA512_256_Update(
+        sha: *mut SHA512_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA512_256_Final(out: *mut u8, sha: *mut SHA512_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA512_256__extern"]
+    pub fn SHA512_256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct sha_state_st {
+    pub __bindgen_anon_1: sha_state_st__bindgen_ty_1,
+    pub Nl: u32,
+    pub Nh: u32,
+    pub data: [u8; 64usize],
+    pub num: ::core::ffi::c_uint,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union sha_state_st__bindgen_ty_1 {
+    pub h: [u32; 5usize],
+    pub __bindgen_anon_1: sha_state_st__bindgen_ty_1__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sha_state_st__bindgen_ty_1__bindgen_ty_1 {
+    pub h0: u32,
+    pub h1: u32,
+    pub h2: u32,
+    pub h3: u32,
+    pub h4: u32,
+}
+unsafe extern "C" {
+    pub fn SHA1_Init(sha: *mut SHA_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA1_Update(
+        sha: *mut SHA_CTX,
+        data: *const ::core::ffi::c_void,
+        len: usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SHA1_Final(out: *mut u8, sha: *mut SHA_CTX) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    #[link_name = "SHA1__extern"]
+    pub fn SHA1(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn SHA1_Transform(sha: *mut SHA_CTX, block: *const u8);
+}
+unsafe extern "C" {
+    pub fn CRYPTO_fips_186_2_prf(out: *mut u8, out_len: usize, xkey: *const u8);
 }
 unsafe extern "C" {
     pub fn CRYPTO_num_locks() -> ::core::ffi::c_int;
@@ -11781,6 +11821,38 @@ unsafe extern "C" {
         their_msg_len: usize,
     ) -> ::core::ffi::c_int;
 }
+pub const cpace_role_t_cpace_role_initiator: cpace_role_t = 0;
+pub const cpace_role_t_cpace_role_responder: cpace_role_t = 1;
+pub type cpace_role_t = ::core::ffi::c_uint;
+unsafe extern "C" {
+    pub fn CPACE_CTX_new(
+        role: cpace_role_t,
+        password: *const u8,
+        password_len: usize,
+        channel_id: *const u8,
+        channel_id_len: usize,
+        assoc_data: *const u8,
+        assoc_data_len: usize,
+        session_id: *const u8,
+        session_id_len: usize,
+    ) -> *mut CPACE_CTX;
+}
+unsafe extern "C" {
+    pub fn CPACE_CTX_free(ctx: *mut CPACE_CTX);
+}
+unsafe extern "C" {
+    pub fn CPACE_generate_msg(ctx: *mut CPACE_CTX, out_msg: *mut u8) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn CPACE_process_msg(
+        ctx: *mut CPACE_CTX,
+        in_msg: *const u8,
+        peer_assoc_data: *const u8,
+        peer_assoc_data_len: usize,
+        shared_secret: *mut u8,
+        sid_out: *mut u8,
+    ) -> ::core::ffi::c_int;
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct DES_cblock_st {
@@ -11887,6 +11959,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn DH_up_ref(dh: *mut DH) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn DH_dup_ref(dh: *const DH) -> *mut DH;
 }
 unsafe extern "C" {
     pub fn DH_bits(dh: *const DH) -> ::core::ffi::c_uint;
@@ -12073,6 +12148,21 @@ unsafe extern "C" {
     pub fn EVP_md5_sha1() -> *const EVP_MD;
 }
 unsafe extern "C" {
+    pub fn EVP_sha3_256() -> *const EVP_MD;
+}
+unsafe extern "C" {
+    pub fn EVP_sha3_384() -> *const EVP_MD;
+}
+unsafe extern "C" {
+    pub fn EVP_sha3_512() -> *const EVP_MD;
+}
+unsafe extern "C" {
+    pub fn EVP_turboshake256() -> *const EVP_MD;
+}
+unsafe extern "C" {
+    pub fn EVP_shake256() -> *const EVP_MD;
+}
+unsafe extern "C" {
     pub fn EVP_get_digestbynid(nid: ::core::ffi::c_int) -> *const EVP_MD;
 }
 unsafe extern "C" {
@@ -12128,6 +12218,13 @@ unsafe extern "C" {
         ctx: *mut EVP_MD_CTX,
         md_out: *mut u8,
         out_size: *mut ::core::ffi::c_uint,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn EVP_DigestSqueeze(
+        ctx: *mut EVP_MD_CTX,
+        out: *mut ::core::ffi::c_uchar,
+        len: usize,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -12259,7 +12356,7 @@ pub struct env_md_ctx_st {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union env_md_ctx_st__bindgen_ty_1 {
-    pub md_data: [u8; 208usize],
+    pub md_data: [u8; 240usize],
     pub alignment: u64,
 }
 unsafe extern "C" {
@@ -12270,6 +12367,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn DSA_up_ref(dsa: *mut DSA) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn DSA_dup_ref(dsa: *const DSA) -> *mut DSA;
 }
 unsafe extern "C" {
     pub fn DSA_bits(dsa: *const DSA) -> ::core::ffi::c_uint;
@@ -12910,6 +13010,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn EC_KEY_up_ref(key: *mut EC_KEY) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn EC_KEY_dup_ref(key: *const EC_KEY) -> *mut EC_KEY;
 }
 unsafe extern "C" {
     pub fn EC_KEY_is_opaque(key: *const EC_KEY) -> ::core::ffi::c_int;
@@ -13610,6 +13713,15 @@ unsafe extern "C" {
     pub fn EVP_pkey_ml_dsa_87() -> *const EVP_PKEY_ALG;
 }
 unsafe extern "C" {
+    pub fn EVP_pkey_slh_dsa_sha2_128s() -> *const EVP_PKEY_ALG;
+}
+unsafe extern "C" {
+    pub fn EVP_pkey_slh_dsa_sha2_128s_with_sha256() -> *const EVP_PKEY_ALG;
+}
+unsafe extern "C" {
+    pub fn EVP_pkey_slh_dsa_shake_256f() -> *const EVP_PKEY_ALG;
+}
+unsafe extern "C" {
     pub fn EVP_pkey_ml_kem_768() -> *const EVP_PKEY_ALG;
 }
 unsafe extern "C" {
@@ -13631,7 +13743,7 @@ unsafe extern "C" {
     pub fn EVP_pkey_rsa_pss_sha512() -> *const EVP_PKEY_ALG;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_set1_RSA(pkey: *mut EVP_PKEY, key: *mut RSA) -> ::core::ffi::c_int;
+    pub fn EVP_PKEY_set1_RSA(pkey: *mut EVP_PKEY, key: *const RSA) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_assign_RSA(pkey: *mut EVP_PKEY, key: *mut RSA) -> ::core::ffi::c_int;
@@ -13643,7 +13755,7 @@ unsafe extern "C" {
     pub fn EVP_PKEY_get1_RSA(pkey: *const EVP_PKEY) -> *mut RSA;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_set1_DSA(pkey: *mut EVP_PKEY, key: *mut DSA) -> ::core::ffi::c_int;
+    pub fn EVP_PKEY_set1_DSA(pkey: *mut EVP_PKEY, key: *const DSA) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_assign_DSA(pkey: *mut EVP_PKEY, key: *mut DSA) -> ::core::ffi::c_int;
@@ -13655,7 +13767,7 @@ unsafe extern "C" {
     pub fn EVP_PKEY_get1_DSA(pkey: *const EVP_PKEY) -> *mut DSA;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_set1_EC_KEY(pkey: *mut EVP_PKEY, key: *mut EC_KEY) -> ::core::ffi::c_int;
+    pub fn EVP_PKEY_set1_EC_KEY(pkey: *mut EVP_PKEY, key: *const EC_KEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_assign_EC_KEY(pkey: *mut EVP_PKEY, key: *mut EC_KEY) -> ::core::ffi::c_int;
@@ -13667,7 +13779,7 @@ unsafe extern "C" {
     pub fn EVP_PKEY_get1_EC_KEY(pkey: *const EVP_PKEY) -> *mut EC_KEY;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_set1_DH(pkey: *mut EVP_PKEY, key: *mut DH) -> ::core::ffi::c_int;
+    pub fn EVP_PKEY_set1_DH(pkey: *mut EVP_PKEY, key: *const DH) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_assign_DH(pkey: *mut EVP_PKEY, key: *mut DH) -> ::core::ffi::c_int;
@@ -13757,7 +13869,7 @@ unsafe extern "C" {
         pctx: *mut *mut EVP_PKEY_CTX,
         type_: *const EVP_MD,
         e: *mut ENGINE,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -13789,7 +13901,7 @@ unsafe extern "C" {
         pctx: *mut *mut EVP_PKEY_CTX,
         type_: *const EVP_MD,
         e: *mut ENGINE,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -13837,7 +13949,7 @@ unsafe extern "C" {
         ctx: *const EVP_MD_CTX,
         sig: *mut u8,
         out_sig_len: *mut ::core::ffi::c_uint,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -13862,7 +13974,7 @@ unsafe extern "C" {
         ctx: *mut EVP_MD_CTX,
         sig: *const u8,
         sig_len: usize,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -13927,7 +14039,7 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_CTX_new(pkey: *mut EVP_PKEY, e: *mut ENGINE) -> *mut EVP_PKEY_CTX;
+    pub fn EVP_PKEY_CTX_new(pkey: *const EVP_PKEY, e: *mut ENGINE) -> *mut EVP_PKEY_CTX;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_CTX_new_id(id: ::core::ffi::c_int, e: *mut ENGINE) -> *mut EVP_PKEY_CTX;
@@ -13939,7 +14051,7 @@ unsafe extern "C" {
     pub fn EVP_PKEY_CTX_dup(ctx: *mut EVP_PKEY_CTX) -> *mut EVP_PKEY_CTX;
 }
 unsafe extern "C" {
-    pub fn EVP_PKEY_CTX_get0_pkey(ctx: *mut EVP_PKEY_CTX) -> *mut EVP_PKEY;
+    pub fn EVP_PKEY_CTX_get0_pkey(ctx: *const EVP_PKEY_CTX) -> *mut EVP_PKEY;
 }
 unsafe extern "C" {
     pub fn EVP_PKEY_sign_init(ctx: *mut EVP_PKEY_CTX) -> ::core::ffi::c_int;
@@ -14007,7 +14119,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn EVP_PKEY_derive_set_peer(
         ctx: *mut EVP_PKEY_CTX,
-        peer: *mut EVP_PKEY,
+        peer: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -14235,6 +14347,13 @@ unsafe extern "C" {
     pub fn EVP_PKEY_CTX_set_ec_paramgen_curve_nid(
         ctx: *mut EVP_PKEY_CTX,
         nid: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn EVP_marshal_public_key_with_ec_point_format(
+        cbb: *mut CBB,
+        key: *const EVP_PKEY,
+        format: point_conversion_form_t,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -14642,6 +14761,12 @@ unsafe extern "C" {
     pub fn EVP_hpke_mlkem1024() -> *const EVP_HPKE_KEM;
 }
 unsafe extern "C" {
+    pub fn EVP_kem_dhkem_p256_hkdf_sha256() -> *const EVP_KEM;
+}
+unsafe extern "C" {
+    pub fn EVP_kem_dhkem_x25519_hkdf_sha256() -> *const EVP_KEM;
+}
+unsafe extern "C" {
     pub fn EVP_HPKE_KEM_id(kem: *const EVP_HPKE_KEM) -> u16;
 }
 unsafe extern "C" {
@@ -14920,8 +15045,6 @@ pub struct evp_hpke_ctx_st {
 #[derive(Debug, Copy, Clone)]
 pub struct evp_hpke_key_st {
     pub kem: *const EVP_HPKE_KEM,
-    pub private_key: [u8; 64usize],
-    pub public_key: [u8; 1568usize],
     pub pkey: *mut EVP_PKEY,
 }
 #[repr(C)]
@@ -15039,6 +15162,16 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn MD5(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+unsafe extern "C" {
+    pub fn MD5_marshal_state(
+        md5: *const MD5_CTX,
+        out: *mut u8,
+        out_len: *mut usize,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn MD5_parse_state(md5: *mut MD5_CTX, in_: *const u8, in_len: usize) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn MD5_Transform(md5: *mut MD5_CTX, block: *const u8);
@@ -15783,9 +15916,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn PKCS7_sign(
-        sign_cert: *mut X509,
-        pkey: *mut EVP_PKEY,
-        certs: *mut stack_st_X509,
+        sign_cert: *const X509,
+        pkey: *const EVP_PKEY,
+        certs: *const stack_st_X509,
         data: *mut BIO,
         flags: ::core::ffi::c_int,
     ) -> *mut PKCS7;
@@ -15976,6 +16109,9 @@ unsafe extern "C" {
     pub fn CRYPTO_BUFFER_POOL_up_ref(pool: *mut CRYPTO_BUFFER_POOL) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn CRYPTO_BUFFER_POOL_dup_ref(pool: *const CRYPTO_BUFFER_POOL) -> *mut CRYPTO_BUFFER_POOL;
+}
+unsafe extern "C" {
     pub fn CRYPTO_BUFFER_new(
         data: *const u8,
         len: usize,
@@ -16042,6 +16178,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn RSA_up_ref(rsa: *mut RSA) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn RSA_dup_ref(rsa: *const RSA) -> *mut RSA;
 }
 unsafe extern "C" {
     pub fn RSA_bits(rsa: *const RSA) -> ::core::ffi::c_uint;
@@ -16665,7 +16804,7 @@ unsafe extern "C" {
     pub fn X509_dup_ref(x509: *const X509) -> *mut X509;
 }
 unsafe extern "C" {
-    pub fn X509_chain_up_ref(chain: *mut stack_st_X509) -> *mut stack_st_X509;
+    pub fn X509_chain_up_ref(chain: *const stack_st_X509) -> *mut stack_st_X509;
 }
 unsafe extern "C" {
     pub fn X509_dup(x509: *const X509) -> *mut X509;
@@ -16682,13 +16821,13 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn X509_parse_with_algorithms(
-        buf: *mut CRYPTO_BUFFER,
+        buf: *const CRYPTO_BUFFER,
         algs: *const *const EVP_PKEY_ALG,
         num_algs: usize,
     ) -> *mut X509;
 }
 unsafe extern "C" {
-    pub fn X509_parse_from_buffer(buf: *mut CRYPTO_BUFFER) -> *mut X509;
+    pub fn X509_parse_from_buffer(buf: *const CRYPTO_BUFFER) -> *mut X509;
 }
 unsafe extern "C" {
     pub fn i2d_X509(x509: *const X509, outp: *mut *mut u8) -> ::core::ffi::c_int;
@@ -16734,22 +16873,22 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    pub fn X509_get_extension_flags(x509: *mut X509) -> u32;
+    pub fn X509_get_extension_flags(x509: *const X509) -> u32;
 }
 unsafe extern "C" {
-    pub fn X509_get_pathlen(x509: *mut X509) -> ::core::ffi::c_long;
+    pub fn X509_get_pathlen(x509: *const X509) -> ::core::ffi::c_long;
 }
 unsafe extern "C" {
-    pub fn X509_get_key_usage(x509: *mut X509) -> u32;
+    pub fn X509_get_key_usage(x509: *const X509) -> u32;
 }
 unsafe extern "C" {
-    pub fn X509_get_extended_key_usage(x509: *mut X509) -> u32;
+    pub fn X509_get_extended_key_usage(x509: *const X509) -> u32;
 }
 unsafe extern "C" {
-    pub fn X509_get0_subject_key_id(x509: *mut X509) -> *const ASN1_OCTET_STRING;
+    pub fn X509_get0_subject_key_id(x509: *const X509) -> *const ASN1_OCTET_STRING;
 }
 unsafe extern "C" {
-    pub fn X509_get0_authority_key_id(x509: *mut X509) -> *const ASN1_OCTET_STRING;
+    pub fn X509_get0_authority_key_id(x509: *const X509) -> *const ASN1_OCTET_STRING;
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -16931,10 +17070,10 @@ unsafe extern "C" {
 }
 pub type GENERAL_NAMES = stack_st_GENERAL_NAME;
 unsafe extern "C" {
-    pub fn X509_get0_authority_issuer(x509: *mut X509) -> *const GENERAL_NAMES;
+    pub fn X509_get0_authority_issuer(x509: *const X509) -> *const GENERAL_NAMES;
 }
 unsafe extern "C" {
-    pub fn X509_get0_authority_serial(x509: *mut X509) -> *const ASN1_INTEGER;
+    pub fn X509_get0_authority_serial(x509: *const X509) -> *const ASN1_INTEGER;
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -16996,7 +17135,7 @@ unsafe extern "C" {
     pub fn i2d_X509_tbs(x509: *const X509, outp: *mut *mut u8) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_verify(x509: *const X509, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_verify(x509: *const X509, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_get1_email(x509: *const X509) -> *mut stack_st_OPENSSL_STRING;
@@ -17041,7 +17180,7 @@ unsafe extern "C" {
     pub fn X509_set_subject_name(x509: *mut X509, name: *const X509_NAME) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_set_pubkey(x509: *mut X509, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_set_pubkey(x509: *mut X509, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_delete_ext(x: *mut X509, loc: ::core::ffi::c_int) -> *mut X509_EXTENSION;
@@ -17063,8 +17202,14 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_sign(x509: *mut X509, pkey: *mut EVP_PKEY, md: *const EVP_MD)
-        -> ::core::ffi::c_int;
+    pub fn X509_sign(
+        x509: *mut X509,
+        pkey: *const EVP_PKEY,
+        md: *const EVP_MD,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn X509_set_unsigned(x509: *mut X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_sign_ctx(x509: *mut X509, ctx: *mut EVP_MD_CTX) -> ::core::ffi::c_int;
@@ -17455,6 +17600,9 @@ unsafe extern "C" {
     pub fn X509_CRL_up_ref(crl: *mut X509_CRL) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn X509_CRL_dup_ref(crl: *const X509_CRL) -> *mut X509_CRL;
+}
+unsafe extern "C" {
     pub fn X509_CRL_dup(crl: *const X509_CRL) -> *mut X509_CRL;
 }
 unsafe extern "C" {
@@ -17557,7 +17705,7 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_CRL_verify(crl: *const X509_CRL, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_CRL_verify(crl: *const X509_CRL, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_CRL_new() -> *mut X509_CRL;
@@ -17610,7 +17758,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn X509_CRL_sign(
         crl: *mut X509_CRL,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
         md: *const EVP_MD,
     ) -> ::core::ffi::c_int;
 }
@@ -17807,7 +17955,7 @@ unsafe extern "C" {
     pub fn X509_REQ_get_signature_nid(req: *const X509_REQ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_REQ_verify(req: *const X509_REQ, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_REQ_verify(req: *const X509_REQ, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_REQ_get1_email(req: *const X509_REQ) -> *mut stack_st_OPENSSL_STRING;
@@ -17824,11 +17972,11 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn X509_REQ_set_subject_name(
         req: *mut X509_REQ,
-        name: *mut X509_NAME,
+        name: *const X509_NAME,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_REQ_set_pubkey(req: *mut X509_REQ, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_REQ_set_pubkey(req: *mut X509_REQ, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_REQ_delete_attr(req: *mut X509_REQ, loc: ::core::ffi::c_int)
@@ -17883,7 +18031,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn X509_REQ_sign(
         req: *mut X509_REQ,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
         md: *const EVP_MD,
     ) -> ::core::ffi::c_int;
 }
@@ -18448,7 +18596,7 @@ unsafe extern "C" {
     pub fn i2d_X509_PUBKEY(key: *const X509_PUBKEY, outp: *mut *mut u8) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_PUBKEY_set(x: *mut *mut X509_PUBKEY, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn X509_PUBKEY_set(x: *mut *mut X509_PUBKEY, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_PUBKEY_get0(key: *const X509_PUBKEY) -> *mut EVP_PKEY;
@@ -20879,13 +21027,16 @@ unsafe extern "C" {
     pub fn X509_STORE_up_ref(store: *mut X509_STORE) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn X509_STORE_dup_ref(store: *const X509_STORE) -> *mut X509_STORE;
+}
+unsafe extern "C" {
     pub fn X509_STORE_free(store: *mut X509_STORE);
 }
 unsafe extern "C" {
-    pub fn X509_STORE_add_cert(store: *mut X509_STORE, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn X509_STORE_add_cert(store: *mut X509_STORE, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn X509_STORE_add_crl(store: *mut X509_STORE, crl: *mut X509_CRL) -> ::core::ffi::c_int;
+    pub fn X509_STORE_add_crl(store: *mut X509_STORE, crl: *const X509_CRL) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_STORE_get0_param(store: *mut X509_STORE) -> *mut X509_VERIFY_PARAM;
@@ -21147,9 +21298,6 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn X509_STORE_CTX_get_current_cert(ctx: *const X509_STORE_CTX) -> *mut X509;
-}
-unsafe extern "C" {
-    pub fn X509_STORE_CTX_get0_current_crl(ctx: *const X509_STORE_CTX) -> *mut X509_CRL;
 }
 unsafe extern "C" {
     pub fn X509_STORE_CTX_get0_store(ctx: *const X509_STORE_CTX) -> *mut X509_STORE;
@@ -21434,8 +21582,8 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn NETSCAPE_SPKI_verify(
-        spki: *mut NETSCAPE_SPKI,
-        pkey: *mut EVP_PKEY,
+        spki: *const NETSCAPE_SPKI,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -21445,7 +21593,7 @@ unsafe extern "C" {
     ) -> *mut NETSCAPE_SPKI;
 }
 unsafe extern "C" {
-    pub fn NETSCAPE_SPKI_b64_encode(spki: *mut NETSCAPE_SPKI) -> *mut ::core::ffi::c_char;
+    pub fn NETSCAPE_SPKI_b64_encode(spki: *const NETSCAPE_SPKI) -> *mut ::core::ffi::c_char;
 }
 unsafe extern "C" {
     pub fn NETSCAPE_SPKI_get_pubkey(spki: *const NETSCAPE_SPKI) -> *mut EVP_PKEY;
@@ -21453,13 +21601,13 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn NETSCAPE_SPKI_set_pubkey(
         spki: *mut NETSCAPE_SPKI,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn NETSCAPE_SPKI_sign(
         spki: *mut NETSCAPE_SPKI,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
         md: *const EVP_MD,
     ) -> ::core::ffi::c_int;
 }
@@ -22044,7 +22192,7 @@ unsafe extern "C" {
         algor1: *const X509_ALGOR,
         signature: *const ASN1_BIT_STRING,
         data: *mut ::core::ffi::c_void,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -22054,7 +22202,7 @@ unsafe extern "C" {
         algor2: *mut X509_ALGOR,
         signature: *mut ASN1_BIT_STRING,
         data: *mut ::core::ffi::c_void,
-        pkey: *mut EVP_PKEY,
+        pkey: *const EVP_PKEY,
         type_: *const EVP_MD,
     ) -> ::core::ffi::c_int;
 }
@@ -22124,14 +22272,14 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn X509_check_purpose(
-        x509: *mut X509,
+        x509: *const X509,
         purpose: ::core::ffi::c_int,
         ca: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn X509_check_trust(
-        x509: *mut X509,
+        x509: *const X509,
         id: ::core::ffi::c_int,
         flags: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
@@ -23458,7 +23606,7 @@ unsafe extern "C" {
         password: *const ::core::ffi::c_char,
         name: *const ::core::ffi::c_char,
         pkey: *const EVP_PKEY,
-        cert: *mut X509,
+        cert: *const X509,
         chain: *const stack_st_X509,
         key_nid: ::core::ffi::c_int,
         cert_nid: ::core::ffi::c_int,
@@ -23736,6 +23884,9 @@ unsafe extern "C" {
     pub fn SSL_CTX_up_ref(ctx: *mut SSL_CTX) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn SSL_CTX_dup_ref(ctx: *const SSL_CTX) -> *mut SSL_CTX;
+}
+unsafe extern "C" {
     pub fn SSL_CTX_free(ctx: *mut SSL_CTX);
 }
 unsafe extern "C" {
@@ -23951,7 +24102,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_set1_private_key(
         cred: *mut SSL_CREDENTIAL,
-        key: *mut EVP_PKEY,
+        key: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -23971,19 +24122,19 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_set1_ocsp_response(
         cred: *mut SSL_CREDENTIAL,
-        ocsp: *mut CRYPTO_BUFFER,
+        ocsp: *const CRYPTO_BUFFER,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_set1_certificate_properties(
         cred: *mut SSL_CREDENTIAL,
-        cert_property_list: *mut CRYPTO_BUFFER,
+        cert_property_list: *const CRYPTO_BUFFER,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_set1_signed_cert_timestamp_list(
         cred: *mut SSL_CREDENTIAL,
-        sct_list: *mut CRYPTO_BUFFER,
+        sct_list: *const CRYPTO_BUFFER,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -24015,34 +24166,35 @@ unsafe extern "C" {
     pub fn SSL_get0_selected_credential(ssl: *const SSL) -> *const SSL_CREDENTIAL;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_use_certificate(ctx: *mut SSL_CTX, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_use_certificate(ctx: *mut SSL_CTX, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_use_certificate(ssl: *mut SSL, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_use_certificate(ssl: *mut SSL, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_use_PrivateKey(ctx: *mut SSL_CTX, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_use_PrivateKey(ctx: *mut SSL_CTX, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_use_PrivateKey(ssl: *mut SSL, pkey: *mut EVP_PKEY) -> ::core::ffi::c_int;
+    pub fn SSL_use_PrivateKey(ssl: *mut SSL, pkey: *const EVP_PKEY) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_set0_chain(ctx: *mut SSL_CTX, chain: *mut stack_st_X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_set1_chain(ctx: *mut SSL_CTX, chain: *mut stack_st_X509) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_set1_chain(ctx: *mut SSL_CTX, chain: *const stack_st_X509)
+        -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_set0_chain(ssl: *mut SSL, chain: *mut stack_st_X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_set1_chain(ssl: *mut SSL, chain: *mut stack_st_X509) -> ::core::ffi::c_int;
+    pub fn SSL_set1_chain(ssl: *mut SSL, chain: *const stack_st_X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_add0_chain_cert(ctx: *mut SSL_CTX, x509: *mut X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_add1_chain_cert(ctx: *mut SSL_CTX, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_add1_chain_cert(ctx: *mut SSL_CTX, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_add0_chain_cert(ssl: *mut SSL, x509: *mut X509) -> ::core::ffi::c_int;
@@ -24051,7 +24203,7 @@ unsafe extern "C" {
     pub fn SSL_CTX_add_extra_chain_cert(ctx: *mut SSL_CTX, x509: *mut X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_add1_chain_cert(ssl: *mut SSL, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_add1_chain_cert(ssl: *mut SSL, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_clear_chain_certs(ctx: *mut SSL_CTX) -> ::core::ffi::c_int;
@@ -24222,7 +24374,7 @@ unsafe extern "C" {
         ctx: *mut SSL_CTX,
         certs: *const *mut CRYPTO_BUFFER,
         num_certs: usize,
-        privkey: *mut EVP_PKEY,
+        privkey: *const EVP_PKEY,
         privkey_method: *const SSL_PRIVATE_KEY_METHOD,
     ) -> ::core::ffi::c_int;
 }
@@ -24231,7 +24383,7 @@ unsafe extern "C" {
         ssl: *mut SSL,
         certs: *const *mut CRYPTO_BUFFER,
         num_certs: usize,
-        privkey: *mut EVP_PKEY,
+        privkey: *const EVP_PKEY,
         privkey_method: *const SSL_PRIVATE_KEY_METHOD,
     ) -> ::core::ffi::c_int;
 }
@@ -24242,10 +24394,10 @@ unsafe extern "C" {
     pub fn SSL_get0_chain(ssl: *const SSL) -> *const stack_st_CRYPTO_BUFFER;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_use_RSAPrivateKey(ctx: *mut SSL_CTX, rsa: *mut RSA) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_use_RSAPrivateKey(ctx: *mut SSL_CTX, rsa: *const RSA) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_use_RSAPrivateKey(ssl: *mut SSL, rsa: *mut RSA) -> ::core::ffi::c_int;
+    pub fn SSL_use_RSAPrivateKey(ssl: *mut SSL, rsa: *const RSA) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_use_certificate_ASN1(
@@ -24757,6 +24909,9 @@ unsafe extern "C" {
     pub fn SSL_SESSION_up_ref(session: *mut SSL_SESSION) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn SSL_SESSION_dup_ref(session: *const SSL_SESSION) -> *mut SSL_SESSION;
+}
+unsafe extern "C" {
     pub fn SSL_SESSION_free(session: *mut SSL_SESSION);
 }
 unsafe extern "C" {
@@ -24937,7 +25092,7 @@ unsafe extern "C" {
     pub fn SSL_CTX_get_session_cache_mode(ctx: *const SSL_CTX) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_set_session(ssl: *mut SSL, session: *mut SSL_SESSION) -> ::core::ffi::c_int;
+    pub fn SSL_set_session(ssl: *mut SSL, session: *const SSL_SESSION) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_set_timeout(ctx: *mut SSL_CTX, timeout: u32) -> u32;
@@ -25419,10 +25574,10 @@ unsafe extern "C" {
     pub fn SSL_CTX_get_client_CA_list(ctx: *const SSL_CTX) -> *mut stack_st_X509_NAME;
 }
 unsafe extern "C" {
-    pub fn SSL_add_client_CA(ssl: *mut SSL, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_add_client_CA(ssl: *mut SSL, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_add_client_CA(ctx: *mut SSL_CTX, x509: *mut X509) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_add_client_CA(ctx: *mut SSL_CTX, x509: *const X509) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_load_client_CA_file(file: *const ::core::ffi::c_char) -> *mut stack_st_X509_NAME;
@@ -25528,7 +25683,7 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_set_SSL_CTX(ssl: *mut SSL, ctx: *mut SSL_CTX) -> *mut SSL_CTX;
+    pub fn SSL_set_SSL_CTX(ssl: *mut SSL, ctx: *const SSL_CTX) -> *mut SSL_CTX;
 }
 unsafe extern "C" {
     pub fn SSL_CTX_set_alpn_protos(
@@ -25673,12 +25828,14 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn SSL_CTX_set1_tls_channel_id(
         ctx: *mut SSL_CTX,
-        private_key: *mut EVP_PKEY,
+        private_key: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_set1_tls_channel_id(ssl: *mut SSL, private_key: *mut EVP_PKEY)
-        -> ::core::ffi::c_int;
+    pub fn SSL_set1_tls_channel_id(
+        ssl: *mut SSL,
+        private_key: *const EVP_PKEY,
+    ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_get_tls_channel_id(ssl: *mut SSL, out: *mut u8, max_out: usize) -> usize;
@@ -26001,15 +26158,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_set1_delegated_credential(
         cred: *mut SSL_CREDENTIAL,
-        dc: *mut CRYPTO_BUFFER,
+        dc: *const CRYPTO_BUFFER,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CREDENTIAL_new_raw_public_key(pkey: *mut EVP_PKEY) -> *mut SSL_CREDENTIAL;
+    pub fn SSL_CREDENTIAL_new_raw_public_key(pkey: *const EVP_PKEY) -> *mut SSL_CREDENTIAL;
 }
 unsafe extern "C" {
     pub fn SSL_CREDENTIAL_new_raw_public_key_custom(
-        pubkey: *mut EVP_PKEY,
+        pubkey: *const EVP_PKEY,
         method: *const SSL_PRIVATE_KEY_METHOD,
     ) -> *mut SSL_CREDENTIAL;
 }
@@ -26206,7 +26363,7 @@ unsafe extern "C" {
     pub fn SSL_SESSION_early_data_capable(session: *const SSL_SESSION) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_SESSION_copy_without_early_data(session: *mut SSL_SESSION) -> *mut SSL_SESSION;
+    pub fn SSL_SESSION_copy_without_early_data(session: *const SSL_SESSION) -> *mut SSL_SESSION;
 }
 unsafe extern "C" {
     pub fn SSL_early_data_accepted(ssl: *const SSL) -> ::core::ffi::c_int;
@@ -26287,6 +26444,9 @@ unsafe extern "C" {
     pub fn SSL_ECH_KEYS_up_ref(keys: *mut SSL_ECH_KEYS);
 }
 unsafe extern "C" {
+    pub fn SSL_ECH_KEYS_dup_ref(keys: *const SSL_ECH_KEYS) -> *mut SSL_ECH_KEYS;
+}
+unsafe extern "C" {
     pub fn SSL_ECH_KEYS_free(keys: *mut SSL_ECH_KEYS);
 }
 unsafe extern "C" {
@@ -26309,7 +26469,10 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_set1_ech_keys(ctx: *mut SSL_CTX, keys: *mut SSL_ECH_KEYS) -> ::core::ffi::c_int;
+    pub fn SSL_CTX_set1_ech_keys(
+        ctx: *mut SSL_CTX,
+        keys: *const SSL_ECH_KEYS,
+    ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_ech_accepted(ssl: *const SSL) -> ::core::ffi::c_int;
@@ -26723,9 +26886,6 @@ unsafe extern "C" {
     pub fn SSL_CTX_set_grease_enabled(ctx: *mut SSL_CTX, enabled: ::core::ffi::c_int);
 }
 unsafe extern "C" {
-    pub fn SSL_CTX_set_grease_sigalgs_enabled(ctx: *mut SSL_CTX, enabled: ::core::ffi::c_int);
-}
-unsafe extern "C" {
     pub fn SSL_CTX_set_permute_extensions(ctx: *mut SSL_CTX, enabled: ::core::ffi::c_int);
 }
 unsafe extern "C" {
@@ -26753,6 +26913,42 @@ unsafe extern "C" {
         in_: *const u8,
         len: usize,
     ) -> ::core::ffi::c_int;
+}
+pub const ssl_compliance_policy_t_ssl_compliance_policy_none: ssl_compliance_policy_t = 0;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_fips_202205: ssl_compliance_policy_t = 1;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_fips_202609: ssl_compliance_policy_t = 2;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_wpa3_192_202304: ssl_compliance_policy_t =
+    3;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa_202407: ssl_compliance_policy_t = 4;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa1_202603: ssl_compliance_policy_t = 5;
+pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa2_202603: ssl_compliance_policy_t = 6;
+pub type ssl_compliance_policy_t = ::core::ffi::c_uint;
+unsafe extern "C" {
+    pub fn SSL_CTX_set_compliance_policy(
+        ctx: *mut SSL_CTX,
+        policy: ssl_compliance_policy_t,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SSL_CTX_get_compliance_policy(ctx: *const SSL_CTX) -> ssl_compliance_policy_t;
+}
+unsafe extern "C" {
+    pub fn SSL_set_compliance_policy(
+        ssl: *mut SSL,
+        policy: ssl_compliance_policy_t,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn SSL_get_compliance_policy(ssl: *const SSL) -> ssl_compliance_policy_t;
+}
+unsafe extern "C" {
+    pub fn SSL_set_server_padding_request(ssl: *mut SSL, num_bytes: u16);
+}
+unsafe extern "C" {
+    pub fn SSL_set_server_padding_enabled(ssl: *mut SSL, enabled: ::core::ffi::c_int);
+}
+unsafe extern "C" {
+    pub fn SSL_server_sent_requested_padding(ssl: *const SSL) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn SSL_library_init() -> ::core::ffi::c_int;
@@ -27337,7 +27533,7 @@ unsafe extern "C" {
     pub fn SSL_get_session(ssl: *const SSL) -> *mut SSL_SESSION;
 }
 unsafe extern "C" {
-    pub fn SSL_get1_session(ssl: *mut SSL) -> *mut SSL_SESSION;
+    pub fn SSL_get1_session(ssl: *const SSL) -> *mut SSL_SESSION;
 }
 unsafe extern "C" {
     pub fn OPENSSL_init_ssl(
@@ -27427,42 +27623,6 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn SSL_CTX_set0_buffer_pool(ctx: *mut SSL_CTX, pool: *mut CRYPTO_BUFFER_POOL);
-}
-pub const ssl_compliance_policy_t_ssl_compliance_policy_none: ssl_compliance_policy_t = 0;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_fips_202205: ssl_compliance_policy_t = 1;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_fips_202609: ssl_compliance_policy_t = 2;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_wpa3_192_202304: ssl_compliance_policy_t =
-    3;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa_202407: ssl_compliance_policy_t = 4;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa1_202603: ssl_compliance_policy_t = 5;
-pub const ssl_compliance_policy_t_ssl_compliance_policy_cnsa2_202603: ssl_compliance_policy_t = 6;
-pub type ssl_compliance_policy_t = ::core::ffi::c_uint;
-unsafe extern "C" {
-    pub fn SSL_CTX_set_compliance_policy(
-        ctx: *mut SSL_CTX,
-        policy: ssl_compliance_policy_t,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SSL_CTX_get_compliance_policy(ctx: *const SSL_CTX) -> ssl_compliance_policy_t;
-}
-unsafe extern "C" {
-    pub fn SSL_set_compliance_policy(
-        ssl: *mut SSL,
-        policy: ssl_compliance_policy_t,
-    ) -> ::core::ffi::c_int;
-}
-unsafe extern "C" {
-    pub fn SSL_get_compliance_policy(ssl: *const SSL) -> ssl_compliance_policy_t;
-}
-unsafe extern "C" {
-    pub fn SSL_set_server_padding_request(ssl: *mut SSL, num_bytes: u16);
-}
-unsafe extern "C" {
-    pub fn SSL_set_server_padding_enabled(ssl: *mut SSL, enabled: ::core::ffi::c_int);
-}
-unsafe extern "C" {
-    pub fn SSL_server_sent_requested_padding(ssl: *const SSL) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn CRYPTO_tls1_prf(
@@ -27732,7 +27892,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn TRUST_TOKEN_CLIENT_set_srr_key(
         ctx: *mut TRUST_TOKEN_CLIENT,
-        key: *mut EVP_PKEY,
+        key: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -27802,7 +27962,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn TRUST_TOKEN_ISSUER_set_srr_key(
         ctx: *mut TRUST_TOKEN_ISSUER,
-        key: *mut EVP_PKEY,
+        key: *const EVP_PKEY,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
@@ -27946,6 +28106,7 @@ pub struct CRYPTO_dynlock_value {
 //    //third_party/boringssl/src/include/openssl/srtp.h |
 //    //third_party/boringssl/src/include/openssl/ssl.h |
 //    //third_party/boringssl/src/include/openssl/ssl3.h |
+//    //third_party/boringssl/src/include/openssl/ssl_deprecated.h |
 //    //third_party/boringssl/src/include/openssl/stack.h |
 //    //third_party/boringssl/src/include/openssl/target.h |
 //    //third_party/boringssl/src/include/openssl/thread.h |

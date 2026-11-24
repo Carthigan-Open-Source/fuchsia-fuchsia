@@ -430,13 +430,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "third_party/boringssl/rust/BUILD.bazel",
-            "targets": [
-                "bssl-macros"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "third_party/libpng/BUILD.bazel",
             "targets": [
                 "libpng"

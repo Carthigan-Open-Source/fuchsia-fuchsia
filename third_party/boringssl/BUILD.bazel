@@ -35,7 +35,6 @@ exports_files(["src/LICENSE"])
 exports_files(
     [
         "src/rust/bssl-crypto/src/lib.rs",
-        "src/rust/bssl-macros/src/lib.rs",
         "src/rust/bssl-sys/wrapper.h",
     ],
     visibility = ["//third_party/boringssl/rust:__pkg__"],

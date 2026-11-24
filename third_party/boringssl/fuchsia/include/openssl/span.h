@@ -12,8 +12,8 @@
 #include <span>
 
 namespace bssl {
-template <typename T>
-using Span = std::span<T>;
+template <typename T, size_t Extent = std::dynamic_extent>
+using Span = std::span<T, Extent>;
 }  // namespace bssl
 
 #endif  // defined(__cplusplus) && defined(BORINGSSL_NO_CXX)

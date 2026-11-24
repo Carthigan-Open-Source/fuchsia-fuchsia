@@ -1,7 +1,7 @@
 Name: boringssl
 URL: https://boringssl.googlesource.com/boringssl
-Revision: 66da97b9420113c1cab4ca567b4f4d6f2aa2178c
-Upstream Revision: https://boringssl.googlesource.com/boringssl/+/66da97b9420113c1cab4ca567b4f4d6f2aa2178c/
+Revision: ebd922adc708a48b0cccfcdf81e854a3fdc1b7b6
+Upstream Revision: https://boringssl.googlesource.com/boringssl/+/ebd922adc708a48b0cccfcdf81e854a3fdc1b7b6/
 Security Critical: yes
 
 License: Apache-2.0, BSD-3-Clause, ISC

@@ -426,7 +426,11 @@ CURL_HEADERS = [
 
 cc_library(
     name = "libcurl",
-    srcs = CURL_SOURCES + [":copy_curl_config"],
+    srcs = CURL_SOURCES + [
+        # TODO(https://fxbug.dev/587084669): Remove once curl rolls to >= 8.24.0.
+        "fuchsia/include/openssl/asn1.h",
+        ":copy_curl_config",
+    ],
     hdrs = CURL_HEADERS,
     copts = [
         "-Wno-string-plus-int",
@@ -441,6 +445,8 @@ cc_library(
         "-DCURL_NO_OLDIES",
         "-D_ALL_SOURCE",
         "-D_GNU_SOURCE",
+        # TODO(https://fxbug.dev/587084669): Remove once curl rolls to >= 8.24.0.
+        "-Ithird_party/curl/fuchsia/include",
         "-Ithird_party/curl/src/lib",  # for curl_setup.h
     ],
     includes = [

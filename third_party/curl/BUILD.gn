@@ -456,6 +456,9 @@ target(default_library_type, "libcurl") {
     "_ALL_SOURCE",
     "_GNU_SOURCE",
   ]
+
+  # TODO(https://fxbug.dev/587084669): Remove once curl rolls to >= 8.24.0.
+  include_dirs = [ "fuchsia/include" ]
   public_configs = [ ":curl_config" ]
   configs += [ ":suppress_warnings" ]
 }

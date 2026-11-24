@@ -5017,10 +5017,6 @@ rustc_library("borsh-v1_8_1") {
   applicable_licenses = [ "//build/licenses:fuchsia_license" ]
 }
 
-group("bssl-macros-v0_1_0") {
-  public_deps = [ "//third_party/boringssl/rust:bssl-macros" ]
-}
-
 group("bssl-sys-v0_1_0") {
   public_deps = [ "//third_party/boringssl/rust:bssl-sys" ]
 }
