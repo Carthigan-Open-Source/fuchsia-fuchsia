@@ -257,7 +257,7 @@ class DebugSymbolsManifestParser(object):
         assert "debug" in entry, f"Invalid debug manifest entry {entry}"
 
         # First, look at the debug value if it looks like ../.build-id/xx/yyyyyyyy.debug
-        debug = entry["debug"]
+        debug = T.cast(str, entry["debug"])
         pos = debug.find(".build-id/")
         if pos >= 0:
             pos += len(".build-id/")
@@ -269,7 +269,7 @@ class DebugSymbolsManifestParser(object):
         # Second, look for an elf_build_id_file path.
         build_id_file = entry.get("elf_build_id_file")
         if build_id_file:
-            build_id_file_path = self._build_dir / build_id_file
+            build_id_file_path = self._build_dir / T.cast(str, build_id_file)
             self._visited_paths.add(build_id_file_path)
             # Some files list an elf_build_id_file but do not generate
             # anything at that location. E.g.: XXXX

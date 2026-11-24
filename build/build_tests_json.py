@@ -333,7 +333,7 @@ def is_pure_host_test(test: dict[str, Any]) -> bool:
 
 def test_is_build_only(test: dict[str, Any]) -> bool:
     """Return True if the test spec describes a build-only test."""
-    return test.get("build_only", False)
+    return bool(test.get("build_only", False))
 
 
 def set_environments_for_test(

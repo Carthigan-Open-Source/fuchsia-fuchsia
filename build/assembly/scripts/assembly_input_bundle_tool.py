@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import typing
 from typing import Any, TextIO
 
 from assembly import (
@@ -332,7 +333,7 @@ def add_bootfs_files_from_list(
 
 def _read_json_file(pkg_list_file: TextIO) -> list[dict[str, Any]]:
     try:
-        return json.load(pkg_list_file)
+        return typing.cast(list[dict[str, Any]], json.load(pkg_list_file))
     except:
         logger.exception(f"While parsing {pkg_list_file.name}")
         raise
@@ -525,7 +526,7 @@ def main() -> int:
 
     if "handler" in args:
         # Dispatch to the handler fn.
-        return args.handler(args)
+        return typing.cast(int, args.handler(args))
     else:
         # argparse doesn't seem to automatically catch that not subparser was
         # called, and so if there isn't a handler function (which is set by

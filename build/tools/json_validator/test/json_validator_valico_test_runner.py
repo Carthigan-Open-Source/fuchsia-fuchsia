@@ -36,7 +36,7 @@ def main() -> int:
         assert os.path.exists(
             path
         ), f"Resolved path does not exist for Rlocation: {rlocation}\n  --> {path}, PWD={os.getcwd()}, RUNFILES_DIR={os.environ.get('RUNFILES_DIR')}"
-        return path
+        return str(path)
 
     json_validator_valico = resolve(args.json_validator_valico)
     test_schema = resolve(args.test_schema)

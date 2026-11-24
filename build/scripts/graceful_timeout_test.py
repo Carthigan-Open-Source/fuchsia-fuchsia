@@ -52,7 +52,7 @@ class FakeManagedProcess:
             if isinstance(resp, Exception):
                 raise resp
             self.poll_responses = [resp]
-            return resp
+            return int(resp)
         return self.returncode if self.returncode is not None else 0
 
     def send_signal(

@@ -242,7 +242,7 @@ def _parse_value_into[
     C
 ](
     value: Any,
-    cls: type[Any],
+    cls: type[C],
 ) -> (
     dict[str, Any] | list[Any] | tuple[Any, ...] | set[Any] | C | None
 ):
@@ -255,7 +255,7 @@ def _parse_value_into[
             "Cannot deserialize to Any. Use JSONValue for arbitrary JSON instead."
         )
     if cls is JSONValue:
-        return value
+        return typing.cast(C, value)
 
     if typing.get_origin(cls) is dict:
         # dict values need to have a type
@@ -338,7 +338,7 @@ def _parse_value_into[
         # like str, or are very general like dict, set, and list, so lets
         # extract those, and do them last.
         possible_special_types = [dict, set, list, str]
-        special_types_to_try = []
+        special_types_to_try: list[Any] = []
 
         for special_type in possible_special_types:
             if special_type in type_options:
@@ -377,7 +377,7 @@ def _parse_value_into[
 
     else:
         # It's probably a simple type, so directly instantiate it
-        return cls(value)
+        return typing.cast(Callable[[Any], C], cls)(value)
 
 
 ####
@@ -455,7 +455,7 @@ def make_dict_value_for(obj: Any) -> dict[str, Any] | list[Any] | str | int:
     else:
         # It doesn't support type hints, so just use it as-is, and hope for the
         # best.
-        return obj
+        return typing.cast(dict[str, Any] | list[Any] | str | int, obj)
 
 
 ####

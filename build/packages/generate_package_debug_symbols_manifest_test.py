@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import typing
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -107,7 +108,10 @@ class GeneratePackageDebugSymbolsManifestTest(unittest.TestCase):
             return generate_package_debug_symbols_manifest.main()
 
     def _debug_manifest(self) -> list[dict[str, str]]:
-        return json.loads((self.root / "debug.json").read_text())
+        return typing.cast(
+            list[dict[str, str]],
+            json.loads((self.root / "debug.json").read_text()),
+        )
 
     def test_single_package_manifest(self) -> None:
         manifest = self._write_package(

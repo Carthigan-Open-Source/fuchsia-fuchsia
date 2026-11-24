@@ -788,26 +788,30 @@ class FingerprintTest(unittest.TestCase):
 
     def test_cm_fingerprint_keeps_the_section(self) -> None:
         def moved(section: str) -> str:
-            return self.finding(
-                cu.Diff(
-                    "cm",
-                    "meta/x.cm",
-                    "",
-                    "protocol: fuchsia.Foo",
-                    item="protocol: fuchsia.Foo",
-                    detail="+    protocol: fuchsia.Foo",
-                    section=section,
-                )
-            )["fingerprint"]
+            return str(
+                self.finding(
+                    cu.Diff(
+                        "cm",
+                        "meta/x.cm",
+                        "",
+                        "protocol: fuchsia.Foo",
+                        item="protocol: fuchsia.Foo",
+                        detail="+    protocol: fuchsia.Foo",
+                        section=section,
+                    )
+                )["fingerprint"]
+            )
 
         self.assertNotEqual(moved("expose"), moved("offer"))
         self.assertEqual(moved("expose"), moved("expose"))
 
     def test_text_size_fingerprint_keeps_only_the_direction(self) -> None:
         def size(gn: int, bazel: int) -> str:
-            return self.finding(
-                cu.Diff("elf_text_size", "bin/x", str(gn), f"{bazel} (+x%)")
-            )["fingerprint"]
+            return str(
+                self.finding(
+                    cu.Diff("elf_text_size", "bin/x", str(gn), f"{bazel} (+x%)")
+                )["fingerprint"]
+            )
 
         self.assertEqual(size(100000, 150000), size(100000, 160000))
         self.assertNotEqual(size(100000, 150000), size(100000, 50000))

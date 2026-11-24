@@ -210,7 +210,7 @@ class ScriptCommandList(object):
               recommended to enable this for high verbosity levels only.
         """
         try:
-            return args.func(args)
+            return T.cast(int, args.func(args))
         except AttributeError as e:
             # If --verbose --verbose is used, raise the error, as
             # this is useful when debugging this script to catch

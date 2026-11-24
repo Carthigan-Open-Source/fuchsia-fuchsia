@@ -1401,9 +1401,11 @@ def compare_facts(
     def presence(path: str, g: T.Any, b: T.Any) -> bool:
         if b is None:
             diffs.append(Diff("missing_blob", path, "present", "absent"))
-        elif g is None:
+            return False
+        if g is None:
             diffs.append(Diff("extra_blob", path, "absent", "present"))
-        return g is not None and b is not None
+            return False
+        return True
 
     for path in sorted(set(gn["blobs"]) | set(bazel["blobs"])):
         g, b = gn["blobs"].get(path), bazel["blobs"].get(path)
@@ -1562,7 +1564,7 @@ def load_normalizations(path: str) -> list[dict[str, T.Any]]:
                 raise ValueError(
                     f"normalization {e.get('id', '?')}: missing {field!r}"
                 )
-    return entries
+    return T.cast(list[dict[str, T.Any]], entries)
 
 
 def normalization_matches(entry: dict[str, T.Any], diff: Diff) -> bool:

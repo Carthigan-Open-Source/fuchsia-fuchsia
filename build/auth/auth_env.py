@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from build.auth import gcloud, gcloud_creds, loas, select_auth_method
@@ -461,6 +461,10 @@ def _main_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _MainArgs(argparse.Namespace):
+    func: Callable[[argparse.Namespace, Sequence[str], Mapping[str, str]], int]
+
+
 def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     if "--" in argv:
         sep = argv.index("--")
@@ -469,7 +473,8 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         cli_args, extra_args = argv, ()
 
     parser = _main_arg_parser()
-    parsed = parser.parse_args(cli_args)
+    parsed = _MainArgs()
+    parser.parse_args(cli_args, namespace=parsed)
     return parsed.func(parsed, extra_args, env)
 
 

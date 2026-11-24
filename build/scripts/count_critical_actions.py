@@ -29,11 +29,11 @@ def load_buildstats(gsutil: pathlib.Path, bid: str) -> dict[str, T.Any]:
         if cmd.returncode == 0:
             if not p.endswith(".gz"):
                 # This is a regular JSON file.
-                return json.loads(cmd.stdout)
+                return T.cast(dict[str, T.Any], json.loads(cmd.stdout))
 
             # This is a gzip-compressed JSON trace file.
             with gzip.open(io.BytesIO(cmd.stdout), mode="rb") as g:
-                return json.load(g)
+                return T.cast(dict[str, T.Any], json.load(g))
 
     raise Exception(f"buildstats.json for {bid} not found, tried: {gs_paths}")
 

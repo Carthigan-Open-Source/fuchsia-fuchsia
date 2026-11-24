@@ -11,6 +11,7 @@ import gzip
 import json
 import os
 import subprocess
+import typing
 from collections.abc import Iterable
 from concurrent import futures
 from pathlib import Path
@@ -35,7 +36,7 @@ def _subbuild_ninja_target(build_dir: Path) -> str:
 
 def load_compressed_trace(trace_path: Path) -> list[JsonTrace]:
     with gzip.open(trace_path) as f:
-        return json.load(f)
+        return typing.cast(list[JsonTrace], json.load(f))
 
 
 def write_compressed_trace(

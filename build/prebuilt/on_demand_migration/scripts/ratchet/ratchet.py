@@ -10,6 +10,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import typing
 from collections.abc import Iterable, Mapping, Sequence
 
 import languages
@@ -73,7 +74,10 @@ def _remediation_message(family: languages.LanguageFamily) -> str:
 def _load_allowlist(allowlist_path: pathlib.Path) -> Mapping[str, int]:
     """Loads per-file baseline counts, or returns an empty mapping if absent."""
     try:
-        return json.loads(allowlist_path.read_text(encoding="utf-8"))
+        return typing.cast(
+            Mapping[str, int],
+            json.loads(allowlist_path.read_text(encoding="utf-8")),
+        )
     except FileNotFoundError:
         return {}
 

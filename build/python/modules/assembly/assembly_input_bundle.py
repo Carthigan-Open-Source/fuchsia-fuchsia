@@ -82,7 +82,7 @@ class PackageDetails:
         return hash(self.package)
 
     def __lt__(self, other: Any) -> bool:
-        return self.package < other.package
+        return bool(self.package < other.package)
 
 
 PackageDetailsList = list[PackageDetails]

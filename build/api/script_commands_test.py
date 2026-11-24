@@ -22,7 +22,7 @@ class ExitCodeCommand(ScriptCommandBase):
 
     @staticmethod
     def run(args: argparse.Namespace) -> int:
-        return args.exit_code
+        return int(args.exit_code)
 
 
 class StatusCodeTestCommand(ScriptCommandBase):

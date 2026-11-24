@@ -125,7 +125,7 @@ class Project(object):
         """
         meta: dict[str, T.Any] = self.targets[target]
         if meta["type"] in ("source_set", "group"):
-            return meta["deps"]
+            return T.cast(list[str], meta["deps"])
         return None
 
     def find_test_targets(self, source_root: str) -> list[str]:
@@ -183,7 +183,7 @@ def lookup_gn_pkg_name(
     if for_workspace:
         return mangle_label(target)
     metadata: dict[str, T.Any] = project.targets[target]
-    return metadata["output_name"]
+    return T.cast(str, metadata["output_name"])
 
 
 def rebase_gn_path(

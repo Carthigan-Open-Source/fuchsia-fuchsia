@@ -253,7 +253,7 @@ class PrebuildMap(object):
 
     def label_to_idk_name(self, label: str) -> str:
         """Retrieve the IDK name of a given atom label."""
-        return self._labels_map[label]["idk_name"]
+        return T.cast(str, self._labels_map[label]["idk_name"])
 
     def _deps_labels_to_atom_types(
         self, deps_labels: T.Sequence[str], atom_types: T.Sequence[str]

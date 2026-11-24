@@ -568,4 +568,4 @@ class ServiceProfileManager(Generic[T]):
             args.verbose = False
             return self._cmd_active(args, environ)
 
-        return args.func(args, environ)
+        return typing.cast(int, args.func(args, environ))

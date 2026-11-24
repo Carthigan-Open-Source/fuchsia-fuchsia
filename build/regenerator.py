@@ -146,7 +146,7 @@ FAILED COMMAND STDOUT
             file=sys.stderr,
         )
 
-    return ret.returncode
+    return int(ret.returncode)
 
 
 def patch_build_ninja_d(
@@ -441,7 +441,7 @@ def main() -> int:
                 "ERROR: Failed to generate in-tree IDK meta file contents from prebuild metadata!",
                 file=sys.stderr,
             )
-            return result
+            return int(result)
         extra_ninja_build_inputs |= {Path(p) for p in additional_files_read}
 
         idk_export_dir_path = Path(
@@ -455,7 +455,7 @@ def main() -> int:
                 "ERROR: Failed to generate in-tree IDK export directory from prebuild metadata!",
                 file=sys.stderr,
             )
-            return result
+            return int(result)
 
         time_profile.start(
             "@fuchsia_in_tree_idk",

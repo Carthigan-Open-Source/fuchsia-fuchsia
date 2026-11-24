@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+import typing
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Self, TextIO
@@ -635,7 +636,7 @@ def normalize_resultstore_value(val: Any) -> str:
         return "all"
     elif val is False or val is None or val == "none":
         return "none"
-    elif val in ("ninja", "bazel"):
+    elif isinstance(val, str) and val in ("ninja", "bazel"):
         return val
     return "none"
 
@@ -2530,7 +2531,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     try:
         exec_info = args.func(context, unknown)
         invocation = exec_info.invocation
-        return exec_info.run().return_code
+        return typing.cast(int, exec_info.run().return_code)
     except BuildConfigurationError as e:
         msg(f"Error: {e}", file=sys.stderr)
         return 1

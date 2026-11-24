@@ -9,6 +9,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import typing
 import unittest
 
 # These are variables will be substituted with the real values at run time.
@@ -62,7 +63,7 @@ def get_test_suite_artifact_dir(
         test_summary = test_summary["data"]
         for suite in test_summary["suites"]:
             if test_suite_name in suite["name"]:
-                return suite["artifact_dir"]
+                return typing.cast(str, suite["artifact_dir"])
     return ""
 
 
