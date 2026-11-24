@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Non-SDK rule for generating a Fuchsia product configuration."""
+
 load("@fuchsia_rules_common//assembly:json_utils.bzl", "extract_labels")
 load(
     "@fuchsia_rules_common//assembly:product_configuration.bzl",

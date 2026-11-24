@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `board_input_bundle_from_fuchsia_platform()` and `validation.bzl`."""
+
+load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/testing:defs.bzl",
+    "analysis_failure_test",
+)
+load(
+    ":board_input_bundle_test.bzl",
+    "bib_sdk_platform_failure_test",
+    "board_input_bundle_from_platform_info_test",
+    "board_input_bundle_info_test",
+    "build_in_fuchsia_sdk",
+    "sdk_only_dummy",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":bib_both_version_and_version_file_failure_test",
+        ":bib_from_platform_info_test",
+        ":bib_info_test",
+        ":bib_missing_version_failure_test",
+        ":bib_sdk_platform_failure_test",
+        ":bib_version_file_from_platform_info_test",
+        ":validate_fuchsia_sdk_only_failure_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_package(
+    name = "test_bib_package",
+    package_name = "test-bib-package",
+    testonly = True,
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "test_bib",
+    testonly = True,
+    bootfs_packages = [":test_bib_package"],
+    tags = ["manual"],
+    version = "0.0.1",
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "test_bib_version_file",
+    testonly = True,
+    bootfs_driver_packages = ["//build/bazel/rules/drivers/tests:test_driver_package"],
+    tags = ["manual"],
+    version_file = "test_version.txt",
+)
+
+board_input_bundle_info_test(
+    name = "bib_info_test",
+    expected_dir_name = "test_bib_platform",
+    target_under_test = ":test_bib_platform",
+)
+
+board_input_bundle_from_platform_info_test(
+    name = "bib_from_platform_info_test",
+    expected_dir_name = "test_bib_platform",
+    target_under_test = ":test_bib",
+)
+
+board_input_bundle_from_platform_info_test(
+    name = "bib_version_file_from_platform_info_test",
+    expected_dir_name = "test_bib_version_file_platform",
+    target_under_test = ":test_bib_version_file",
+)
+
+bib_sdk_platform_failure_test(
+    name = "bib_sdk_platform_failure_test",
+    expected_message = "`_board_input_bundle` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
+    target_under_test = ":test_bib_platform",
+)
+
+sdk_only_dummy(
+    name = "bad_sdk_only_in_platform",
+    testonly = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "validate_fuchsia_sdk_only_failure_test",
+    expected_message = "`sdk_only_dummy` can only be evaluated in the SDK-based `fuchsia_sdk` Bazel configuration.",
+    target_under_test = ":bad_sdk_only_in_platform",
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "bad_bib_missing_version",
+    testonly = True,
+    bootfs_packages = [":test_bib_package"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "bib_missing_version_failure_test",
+    expected_message = 'Exactly one of "version" or "version_file" must be set.',
+    target_under_test = ":bad_bib_missing_version_platform",
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "bad_bib_both_version_and_version_file",
+    testonly = True,
+    bootfs_packages = [":test_bib_package"],
+    tags = ["manual"],
+    version = "0.0.1",
+    version_file = "test_version.txt",
+)
+
+analysis_failure_test(
+    name = "bib_both_version_and_version_file_failure_test",
+    expected_message = 'Exactly one of "version" or "version_file" must be set.',
+    target_under_test = ":bad_bib_both_version_and_version_file_platform",
+)
+
+build_in_fuchsia_sdk(
+    name = "build_sdk_bib_tests",
+    testonly = True,
+    deps = [
+        ":test_bib",
+        ":test_bib_version_file",
+    ],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [":build_sdk_bib_tests"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

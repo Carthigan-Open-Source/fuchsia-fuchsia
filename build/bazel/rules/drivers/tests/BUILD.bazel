@@ -274,6 +274,7 @@ fx_package(
         ":test_cm_label_driver_component",
         ":test_rust_driver",
     ],
+    visibility = ["//build/bazel/rules/assembly/tests:__pkg__"],
 )
 
 fx_package(

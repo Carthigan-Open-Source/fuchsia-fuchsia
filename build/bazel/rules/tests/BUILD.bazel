@@ -85,6 +85,7 @@ filegroup(
         ":quick_build_only_tests_in_host_configuration",
         "//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/bazel_idk/tests:build_only_tests",
+        "//build/bazel/rules/assembly/tests:build_only_tests",
         "//build/bazel/rules/bind/tests:build_only_tests",
         "//build/bazel/rules/devicetree/tests:build_only_tests",
         "//build/bazel/rules/drivers/tests:build_only_tests",
@@ -300,6 +301,7 @@ test_suite(
     name = "analysis_tests",
     tests = [
         "//build/bazel/bazel_idk/tests:analysis_tests",
+        "//build/bazel/rules/assembly/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/drivers/tests:analysis_tests",
     ],

@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+"""Non-SDK rules for collecting Assembly Input Bundles into platform artifacts."""
+
 load("@fuchsia_build_info//:args.bzl", "build_info_version", "target_cpu")
 load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 load(
@@ -9,28 +11,26 @@ load(
     "AssemblyInputBundleInfo",
     "PlatformArtifactsInfo",
 )
+load(
+    "//build/bazel/platforms:validation.bzl",
+    "FUCHSIA_PLATFORM_ONLY_ATTRS",
+    "SDK_TO_PLATFORM_TRANSITION_ATTRS",
+    "validate_fuchsia_platform_only",
+    "validate_fuchsia_sdk_only",
+)
 load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_transition")
 
 visibility(["//build/bazel/assembly/assembly_input_bundles", "//bundles/assembly"])
 
 def _platform_artifacts_impl(ctx):
-    # The platform_artifacts rule can only be created in the non-sdk
-    # `fuchsia_platform` bazel platform configuration.  So validate that here.
-    # We don't use the standard 'target_compatible_with = ...' parameter because
-    # this allows enforcement on every instance fo the rule, and lets us provide
-    # a custom error message that says which targets should be used instead.
-
-    is_fuchsia = ctx.target_platform_has_constraint(
-        ctx.attr._fuchsia_constraint[platform_common.ConstraintValueInfo],
+    validate_fuchsia_platform_only(
+        ctx,
+        "platform_artifacts",
+        sdk_alternative = (
+            "Use the targets in `//build/bazel/assembly/assembly_input_bundles` " +
+            "to reference platform artifacts from the SDK platform (`fuchsia_sdk`)."
+        ),
     )
-    is_without_sdk = ctx.target_platform_has_constraint(
-        ctx.attr._without_sdk_rules_constraint[platform_common.ConstraintValueInfo],
-    )
-    if not is_fuchsia or not is_without_sdk:
-        fail("platform_artifacts can only be created in the non-SDK Fuchsia platform " +
-             "('fuchsia_platform') configuration.  Use the targets in " +
-             "'//build/bazel/assembly/assembly_input_bundles' to reference platform " +
-             "artifacts from the SDK platform ('fuchsia_sdk').")
 
     # Now proceed with the actual implementation
 
@@ -101,6 +101,7 @@ def _platform_artifacts_impl(ctx):
 platform_artifacts = rule(
     doc = "Generates a directory of platform artifacts for out-of-tree consumption.",
     implementation = _platform_artifacts_impl,
+    provides = [PlatformArtifactsInfo],
     attrs = {
         "assembly_input_bundles": attr.label_list(
             mandatory = True,
@@ -138,33 +139,21 @@ platform_artifacts = rule(
             executable = True,
             cfg = "exec",
         ),
-        "_fuchsia_constraint": attr.label(
-            default = "@platforms//os:fuchsia",
-        ),
-        "_without_sdk_rules_constraint": attr.label(
-            default = "//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules",
-        ),
-    },
+    } | FUCHSIA_PLATFORM_ONLY_ATTRS,
 )
 
 def _platform_artifacts_from_fuchsia_platform_impl(ctx):
     # While using the transition targets appears to be idempotent, and doesn't cause problems,
-    # we'll make sure people using the 'fuchsia_platform' configuration don't use these targets.
+    # we'll make sure people using the 'fuchsia_platform' configuration don't use these targets
     # and instead depend on the ones that are meant to be used from 'fuchsia_sdk'.
-    #
-    # We don't use the standard 'target_compatible_with = ...' parameter because
-    # it doesn't let us provide a custom error message that says which targets
-    # should be used instead.
-
-    is_fuchsia = ctx.target_platform_has_constraint(
-        ctx.attr._fuchsia_constraint[platform_common.ConstraintValueInfo],
+    validate_fuchsia_sdk_only(
+        ctx,
+        "platform_artifacts_from_fuchsia_platform",
+        platform_alternative = (
+            "Depend on the underlying `fuchsia_platform` target directly when " +
+            "already in `fuchsia_platform`."
+        ),
     )
-    is_with_sdk = ctx.target_platform_has_constraint(
-        ctx.attr._with_sdk_rules_constraint[platform_common.ConstraintValueInfo],
-    )
-    if not is_fuchsia or not is_with_sdk:
-        fail("You're using the targets meant to transition from the 'fuchsia_sdk' Bazel platfrom " +
-             "to the 'fuchsia_platform' with a platform other than 'fuchsia_sdk'")
 
     actual = ctx.attr.platform_artifacts[0]
     return [
@@ -175,17 +164,12 @@ def _platform_artifacts_from_fuchsia_platform_impl(ctx):
 platform_artifacts_from_fuchsia_platform = rule(
     doc = "Transition target that returns the platform_artifacts from the non-sdk fuchsia_platform configuration, for use in the sdk-based rules.",
     implementation = _platform_artifacts_from_fuchsia_platform_impl,
+    provides = [PlatformArtifactsInfo],
     attrs = {
         "platform_artifacts": attr.label(
             mandatory = True,
             providers = [DefaultInfo, PlatformArtifactsInfo],
             cfg = sdk_to_platform_transition,
         ),
-        "_fuchsia_constraint": attr.label(
-            default = "@platforms//os:fuchsia",
-        ),
-        "_with_sdk_rules_constraint": attr.label(
-            default = "//build/bazel/platforms:fuchsia_artifacts_build_with_sdk_rules",
-        ),
-    },
+    } | SDK_TO_PLATFORM_TRANSITION_ATTRS,
 )

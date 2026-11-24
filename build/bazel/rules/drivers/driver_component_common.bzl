@@ -43,9 +43,9 @@ def _check_driver_deps_impl(ctx):
         ctx,
         "driver_component",
         sdk_alternative = (
-            "Bundle non-SDK-based driver packages with `board_input_bundle()` from " +
-            "//build/bazel/rules/assembly:board_input_bundle.bzl and expose them to " +
-            "SDK boards via `board_input_bundle_from_fuchsia_platform()`."
+            "Bundle non-SDK-based driver packages with " +
+            "`board_input_bundle_from_fuchsia_platform()` from " +
+            "//build/bazel/rules/assembly:board_input_bundle.bzl."
         ),
     )
 
