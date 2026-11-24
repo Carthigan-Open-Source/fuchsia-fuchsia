@@ -6,6 +6,7 @@
 
 import argparse
 import os
+import posixpath
 import sys
 import zipfile
 
@@ -23,6 +24,24 @@ def main() -> int:
         "--compression-level",
         help=f"Compression level, default is {_DEFAULT_COMPRESSION_LEVEL}",
     )
+    parser.add_argument(
+        "--extra-source-dir",
+        action="append",
+        default=[],
+        help=(
+            "Additional source directory whose contents will be added to the "
+            "archive, optionally formatted as DEST_PREFIX=SRC_DIR."
+        ),
+    )
+    parser.add_argument(
+        "--extra-source-file",
+        action="append",
+        default=[],
+        help=(
+            "Additional source file to add to the archive, optionally "
+            "formatted as DEST_PATH=SRC_FILE."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -38,20 +57,61 @@ def main() -> int:
                 f"Invalid compression level {args.compression_level}, valid values are 0 to 9!"
             )
 
-    # Get source files list.
-    source_files: list[str] = []
-    for root, dirs, files in os.walk(args.source_dir):
-        source_files.extend(
-            os.path.join(root, f)
-            for f in files
-            # exclude cache files for determinism
-            if not ("__pycache__" in root or f.endswith(".pyc"))
-        )
+    def _split_spec(spec: str) -> tuple[str, str]:
+        if not os.path.exists(spec) and "=" in spec:
+            dest, _, src = spec.partition("=")
+            stripped = dest.strip("/")
+            if not stripped:
+                return ("", src)
+            norm_dest = posixpath.normpath(stripped)
+            if norm_dest == "..":
+                parser.error(f"Invalid archive destination path: {dest!r}")
+            if norm_dest.startswith("../"):
+                parser.error(f"Invalid archive destination path: {dest!r}")
+            return ("" if norm_dest == "." else norm_dest, src)
+        return ("", spec)
 
-    # Create zip archive.
-    source_dir_prefix = args.source_dir
-    if not source_dir_prefix.endswith("/"):
-        source_dir_prefix += "/"
+    dir_specs = [("", args.source_dir)] + [
+        _split_spec(spec) for spec in args.extra_source_dir
+    ]
+
+    # Map normalized archive entry path -> source file path.
+    source_files: dict[str, str] = {}
+
+    def _add_source_file(dst_file: str, src_file: str) -> None:
+        if dst_file in source_files:
+            parser.error(
+                f"Duplicate archive entry {dst_file!r}: "
+                f"{source_files[dst_file]} vs {src_file}"
+            )
+        source_files[dst_file] = src_file
+
+    for dest_prefix, src_dir in dir_specs:
+        if not os.path.isdir(src_dir):
+            parser.error(f"Source directory does not exist: {src_dir}")
+        for root, dirs, files in os.walk(src_dir):
+            # Exclude metadata and cache directories for determinism and size.
+            dirs[:] = sorted(
+                d for d in dirs if d not in (".git", "__pycache__")
+            )
+            for fname in files:
+                if fname.endswith(".pyc"):
+                    continue
+                src_file = os.path.join(root, fname)
+                rel_path = os.path.relpath(src_file, src_dir).replace(
+                    os.sep, "/"
+                )
+                dst_file = (
+                    f"{dest_prefix}/{rel_path}" if dest_prefix else rel_path
+                )
+                _add_source_file(dst_file, src_file)
+
+    for spec in args.extra_source_file:
+        dest_path, src_file = _split_spec(spec)
+        if not os.path.isfile(src_file):
+            parser.error(f"Source file does not exist: {src_file}")
+        dst_file = dest_path or os.path.basename(src_file)
+        _add_source_file(dst_file, src_file)
 
     zip_compression = (
         zipfile.ZIP_STORED if compression_level == 0 else zipfile.ZIP_DEFLATED
@@ -62,17 +122,9 @@ def main() -> int:
         compression=zip_compression,
         compresslevel=compression_level,
     ) as zip_out:
-        for src_file in source_files:
-            assert src_file.startswith(
-                source_dir_prefix
-            ), "Invalid source file %s does not start with %s" % (
-                src_file,
-                source_dir_prefix,
-            )
-
+        for dst_file, src_file in sorted(source_files.items()):
             # Create zip entry with fixed mtime. The ZipInfo() constructor
             # uses 1980-1-1 0:0;0 by default.
-            dst_file = src_file[len(source_dir_prefix) :]
             dst_entry = zipfile.ZipInfo(dst_file)
 
             with open(src_file, "rb") as f:

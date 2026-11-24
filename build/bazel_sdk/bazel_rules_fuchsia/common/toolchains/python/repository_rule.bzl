@@ -16,7 +16,7 @@ To do so requires the following:
 
 3) A wrapper script that sets PYTHONPATH to point to lib_python<version>.zip directly,
    and invokes python3-real with the -S flag (to avoid reading site-specific
-   module installs).
+   module installs) unless FUCHSIA_PYTHON_COVERAGE_DIR is set.
 
 Example usage:
 
@@ -130,6 +130,8 @@ def _compact_python_runtime_impl(repo_ctx):
     if repo_ctx.attr.lib_python_zip:
         if repo_ctx.attr.lib_python_path:
             fail("Only one of lib_python_zip or lib_python_path can be defined!")
+        if repo_ctx.attr.extra_source_dirs or repo_ctx.attr.extra_source_files:
+            fail("extra_source_dirs and extra_source_files cannot be used with lib_python_zip!")
         lib_python_zip_path = _make_path_from_str(repo_ctx, repo_ctx.attr.lib_python_zip)
         repo_ctx.symlink(lib_python_zip_path, lib_python_zip)
     else:
@@ -145,13 +147,29 @@ def _compact_python_runtime_impl(repo_ctx):
         # On Linux, this is slightly slower than using the host zip command
         # (i.e. 0.77s vs 0.483s).
         zip_directory_script = repo_ctx.path(Label("//common:scripts/zip-directory.py"))
+        zip_cmd = [
+            str(python_interpreter),
+            str(zip_directory_script),
+            str(lib_python_zip),
+            str(lib_python_path),
+        ]
+        for flag, extra_specs in (
+            ("--extra-source-dir", repo_ctx.attr.extra_source_dirs),
+            ("--extra-source-file", repo_ctx.attr.extra_source_files),
+        ):
+            for extra_spec in extra_specs:
+                dest, sep, path_str = extra_spec.partition("=")
+                if not sep:
+                    path_str = dest
+                    dest = ""
+                _record_path_dependency(repo_ctx, path_str)
+                extra_path = _make_path_from_str(repo_ctx, path_str)
+                if not extra_path.exists:
+                    fail("Missing extra source path: %s" % extra_path)
+                arg = "%s=%s" % (dest, extra_path) if dest else str(extra_path)
+                zip_cmd.extend([flag, arg])
         ret = repo_ctx.execute(
-            [
-                str(python_interpreter),
-                str(zip_directory_script),
-                str(lib_python_zip),
-                str(lib_python_path),
-            ],
+            zip_cmd,
             quiet = False,  # False for debugging!
         )
         if ret.return_code != 0:
@@ -171,7 +189,8 @@ def _compact_python_runtime_impl(repo_ctx):
     # - PYTHONPATH is extended to point to the zip archive, and allows the
     #   interpreter to find all system libraries from it.
     #
-    # - The `-S` flag disables site-specific module lookups.
+    # - The `-S` flag disables site-specific module lookups (omitted when
+    #   FUCHSIA_PYTHON_COVERAGE_DIR is set so sitecustomize.py can run).
     #
     # - The `-s` flag disables user-specific module lookups.
     #
@@ -191,9 +210,13 @@ def _compact_python_runtime_impl(repo_ctx):
 # rules_python.
 readonly _REAL_SCRIPT="$(realpath "${{BASH_SOURCE[0]}}")"
 readonly _SCRIPT_DIR="$(dirname "${{_REAL_SCRIPT}}")"
+_SITE_FLAG="-S"
+if [[ -n "${{FUCHSIA_PYTHON_COVERAGE_DIR:-}}" ]]; then
+  _SITE_FLAG=""
+fi
 PYTHONHOME="${{_SCRIPT_DIR}}" \\
 PYTHONPATH="${{_SCRIPT_DIR}}/{lib_python_zip}:${{PYTHONPATH}}" \\
-exec "${{_SCRIPT_DIR}}/{python3_real}" -S -s "$@"
+exec "${{_SCRIPT_DIR}}/{python3_real}" ${{_SITE_FLAG}} -s "$@"
 '''.format(python3_real = python3_real, lib_python_zip = lib_python_zip),
         executable = True,
     )
@@ -278,6 +301,14 @@ with lib_python_zip.""",
         "content_hash_file": attr.string(
             doc = "Path to content hash file for this repository, relative to workspace root.",
             mandatory = False,
+        ),
+        "extra_source_dirs": attr.string_list(
+            default = [],
+            doc = "Extra source directories (optionally formatted as dest_prefix=path) to include in lib_python<version>.zip.",
+        ),
+        "extra_source_files": attr.string_list(
+            default = [],
+            doc = "Extra source files (optionally formatted as dest_path=path) to include in lib_python<version>.zip.",
         ),
     },
 )
