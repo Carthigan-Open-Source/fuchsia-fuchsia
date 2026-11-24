@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -75,6 +79,12 @@ fx_component(
     name = "component",
     compiled_manifest = ":component-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "process-resolver",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

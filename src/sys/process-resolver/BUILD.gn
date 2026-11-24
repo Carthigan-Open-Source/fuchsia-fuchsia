@@ -4,6 +4,9 @@
 
 import("//build/components.gni")
 
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 fuchsia_package("process-resolver") {
   visibility = [
     ":*",
