@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/utils/errors.h"
 #include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/files/file.h"
@@ -244,23 +245,31 @@ AttachmentData PreviousBootInspect::ReadAttachmentData() const {
   return AttachmentData(std::move(inspect_json));
 }
 
-::fpromise::promise<AttachmentData> PreviousBootInspect::Get(const uint64_t ticket) {
+AttachmentKeys PreviousBootInspect::GetKeys() const {
+  return {feedback_data::kAttachmentInspectPreviousBoot};
+}
+
+::fpromise::promise<AttachmentDataMap> PreviousBootInspect::Get(const uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
   if (files::IsFile(path_)) {
-    return ::fpromise::make_ok_promise(ReadAttachmentData());
+    return ::fpromise::make_ok_promise(
+        MakeAttachmentDataMap(feedback_data::kAttachmentInspectPreviousBoot, ReadAttachmentData()));
   }
 
   if (error_.has_value()) {
-    return ::fpromise::make_ok_promise(AttachmentData(*error_));
+    return ::fpromise::make_ok_promise(MakeAttachmentDataMap(
+        feedback_data::kAttachmentInspectPreviousBoot, AttachmentData(*error_)));
   }
 
-  ::fpromise::bridge<AttachmentData, void> bridge;
+  ::fpromise::bridge<AttachmentDataMap, void> bridge;
   completers_[ticket] = [completer = std::move(bridge.completer)](AttachmentData value) mutable {
-    completer.complete_ok(std::move(value));
+    completer.complete_ok(
+        MakeAttachmentDataMap(feedback_data::kAttachmentInspectPreviousBoot, std::move(value)));
   };
 
-  return bridge.consumer.promise_or(::fpromise::ok(AttachmentData(Error::kLogicError)));
+  return bridge.consumer.promise_or(::fpromise::ok(MakeAttachmentDataMap(
+      feedback_data::kAttachmentInspectPreviousBoot, AttachmentData(Error::kLogicError))));
 }
 
 void PreviousBootInspect::ForceCompletion(const uint64_t ticket, const Error error) {

@@ -55,6 +55,12 @@ class DiskBackedSystemLogTest : public UnitTestFixture {
   IdentityRedactor redactor_{inspect::BoolProperty()};
 };
 
+TEST_F(DiskBackedSystemLogTest, CheckKeys) {
+  DiskBackedSystemLog system_log(dispatcher(), services(), std::make_unique<MonotonicBackoff>(),
+                                 Redactor(), Cobalt());
+  EXPECT_THAT(system_log.GetKeys(), ElementsAre(feedback_data::kAttachmentLogSystem));
+}
+
 TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSuccess) {
   stubs::SystemLogRecorder stub;
   stub.SetResponse(fit::ok("stub logs content"));
@@ -67,8 +73,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSuccess) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -90,8 +96,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsError) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -113,8 +119,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsEmptyLog) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -137,8 +143,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsMissingLogs) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -166,8 +172,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsReconnects) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket1)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -183,8 +189,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsReconnects) {
   result = AttachmentData(Error::kNotSet);
   callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket2)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -212,8 +218,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsResetsBackoffOnSuccess) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket1)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -229,8 +235,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsResetsBackoffOnSuccess) {
   result = AttachmentData(Error::kNotSet);
   callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket2)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -247,8 +253,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsResetsBackoffOnSuccess) {
   result = AttachmentData(Error::kNotSet);
   callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket3)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -265,8 +271,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsResetsBackoffOnSuccess) {
   result = AttachmentData(Error::kNotSet);
   callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket4)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -294,8 +300,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsDoesNotReconnectOnNotFound) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket1)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -311,8 +317,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsDoesNotReconnectOnNotFound) {
   result = AttachmentData(Error::kNotSet);
   callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket2)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -335,8 +341,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsForceCompletion) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -361,10 +367,11 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSourceDisk) {
 
   const uint64_t kTicket = 1234;
   AttachmentData result(Error::kNotSet);
-  GetExecutor().schedule_task(
-      system_log.Get(kTicket)
-          .and_then([&result](AttachmentData& res) { result = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
+  GetExecutor().schedule_task(system_log.Get(kTicket)
+                                  .and_then([&result](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
 
   RunLoopUntilIdle();
   ASSERT_TRUE(result.HasValue());
@@ -385,10 +392,11 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsSourceStream) {
 
   const uint64_t kTicket = 1234;
   AttachmentData result(Error::kNotSet);
-  GetExecutor().schedule_task(
-      system_log.Get(kTicket)
-          .and_then([&result](AttachmentData& res) { result = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
+  GetExecutor().schedule_task(system_log.Get(kTicket)
+                                  .and_then([&result](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
 
   RunLoopUntilIdle();
   ASSERT_TRUE(result.HasValue());
@@ -412,8 +420,8 @@ TEST_F(DiskBackedSystemLogTest, NullServiceDirectory) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -435,8 +443,8 @@ TEST_F(DiskBackedSystemLogTest, DestructionResolvesPromise) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log->Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -459,7 +467,7 @@ TEST_F(DiskBackedSystemLogTest, DuplicateTicketPanics) {
 
   const uint64_t kTicket = 1234;
   GetExecutor().schedule_task(
-      system_log.Get(kTicket).and_then([](AttachmentData&) {}).or_else([] {}));
+      system_log.Get(kTicket).and_then([](AttachmentDataMap&) {}).or_else([] {}));
 
   ASSERT_DEATH({ system_log.Get(kTicket); }, "Ticket used twice");
 }
@@ -478,8 +486,9 @@ TEST_F(DiskBackedSystemLogTest, ConcurrentRequestsIndependentResolution) {
   AttachmentData result1(Error::kNotSet);
   bool callback1_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket1)
-                                  .and_then([&result1, &callback1_called](AttachmentData& res) {
-                                    result1 = std::move(res);
+                                  .and_then([&result1, &callback1_called](AttachmentDataMap& res) {
+                                    result1 =
+                                        std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback1_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -487,8 +496,9 @@ TEST_F(DiskBackedSystemLogTest, ConcurrentRequestsIndependentResolution) {
   AttachmentData result2(Error::kNotSet);
   bool callback2_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket2)
-                                  .and_then([&result2, &callback2_called](AttachmentData& res) {
-                                    result2 = std::move(res);
+                                  .and_then([&result2, &callback2_called](AttachmentDataMap& res) {
+                                    result2 =
+                                        std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback2_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -524,8 +534,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsCobaltLogsIfAtCapacity) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -560,8 +570,8 @@ TEST_F(DiskBackedSystemLogTest, GetCurrentBootLogsNoCobaltLogsIfUnderCapacity) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -583,8 +593,8 @@ TEST_F(DiskBackedSystemLogTest, AddsSourceMetadata) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));
@@ -608,8 +618,8 @@ TEST_F(DiskBackedSystemLogTest, AddsSourceMetadataOnError) {
   AttachmentData result(Error::kNotSet);
   bool callback_called = false;
   GetExecutor().schedule_task(system_log.Get(kTicket)
-                                  .and_then([&result, &callback_called](AttachmentData& res) {
-                                    result = std::move(res);
+                                  .and_then([&result, &callback_called](AttachmentDataMap& res) {
+                                    result = std::move(res.at(feedback_data::kAttachmentLogSystem));
                                     callback_called = true;
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Bad path"; }));

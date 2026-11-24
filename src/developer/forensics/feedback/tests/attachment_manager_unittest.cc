@@ -28,29 +28,44 @@
 namespace forensics::feedback {
 namespace {
 
-using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
-using ::testing::Eq;
 using ::testing::HasSubstr;
-using ::testing::IsEmpty;
-using ::testing::Not;
 using ::testing::Pair;
-using ::testing::UnorderedElementsAreArray;
+using ::testing::UnorderedElementsAre;
 
 class SimpleAttachmentProvider : public AttachmentProvider {
  public:
-  SimpleAttachmentProvider(async_dispatcher_t* dispatcher, zx::duration delay, std::string data)
-      : dispatcher_(dispatcher), delay_(delay), data_(std::move(data)) {}
+  SimpleAttachmentProvider(async_dispatcher_t* dispatcher, zx::duration delay,
+                           std::map<AttachmentKey, std::string> data)
+      : dispatcher_(dispatcher), delay_(delay), data_(std::move(data)), get_count_(0) {}
 
-  ::fpromise::promise<AttachmentData> Get(uint64_t ticket) override {
-    ::fpromise::bridge<AttachmentData> bridge;
+  SimpleAttachmentProvider(async_dispatcher_t* dispatcher, zx::duration delay, AttachmentKey key,
+                           std::string data)
+      : SimpleAttachmentProvider(dispatcher, delay, {{std::move(key), std::move(data)}}) {}
+
+  AttachmentKeys GetKeys() const override {
+    AttachmentKeys keys;
+    for (const auto& [key, _] : data_) {
+      keys.insert(key);
+    }
+    return keys;
+  }
+
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override {
+    ++get_count_;
+    ::fpromise::bridge<AttachmentDataMap> bridge;
     completers_[ticket] = std::move(bridge.completer);
 
     async::PostDelayedTask(
         dispatcher_,
         [this, ticket] {
           if (completers_.contains(ticket)) {
-            completers_[ticket].complete_ok(AttachmentData(data_));
+            AttachmentDataMap result;
+            for (const auto& [key, value] : data_) {
+              result.emplace(key, AttachmentData(value));
+            }
+            completers_[ticket].complete_ok(std::move(result));
             completers_.erase(ticket);
           }
         },
@@ -61,88 +76,207 @@ class SimpleAttachmentProvider : public AttachmentProvider {
 
   void ForceCompletion(uint64_t ticket, Error error) override {
     if (completers_.contains(ticket)) {
-      completers_[ticket].complete_ok(AttachmentData(error));
+      AttachmentDataMap result;
+      for (const auto& [key, _] : data_) {
+        result.emplace(key, AttachmentData(error));
+      }
+      completers_[ticket].complete_ok(std::move(result));
       completers_.erase(ticket);
     }
   }
+
+  size_t GetCount() const { return get_count_; }
 
  private:
   async_dispatcher_t* dispatcher_;
 
   zx::duration delay_;
-  std::string data_;
-  std::map<uint64_t, ::fpromise::completer<AttachmentData>> completers_;
+  std::map<AttachmentKey, std::string> data_;
+  size_t get_count_;
+  std::map<uint64_t, ::fpromise::completer<AttachmentDataMap>> completers_;
 };
 
 class AttachmentManagerTest : public UnitTestFixture {
+ public:
+  AttachmentManagerTest() : executor_(dispatcher()), clock_(dispatcher()) {}
+
  protected:
-  timekeeper::AsyncTestClock clock_{dispatcher()};
+  Attachments Run(::fpromise::promise<Attachments> promise,
+                  const std::optional<zx::duration> run_loop_for = std::nullopt) {
+    Attachments attachments;
+    bool completed = false;
+    executor_.schedule_task(promise
+                                .and_then([&attachments, &completed](Attachments& result) {
+                                  attachments = std::move(result);
+                                  completed = true;
+                                })
+                                .or_else([] { FX_LOGS(FATAL) << "Unreachable branch"; }));
+
+    if (run_loop_for.has_value()) {
+      RunLoopFor(*run_loop_for);
+    } else {
+      RunLoopUntilIdle();
+    }
+
+    FX_CHECK(completed);
+    return attachments;
+  }
+
+  timekeeper::Clock* Clock() { return &clock_; }
+
+ private:
+  async::Executor executor_;
+  timekeeper::AsyncTestClock clock_;
 };
 
 TEST_F(AttachmentManagerTest, Dynamic) {
-  async::Executor executor(dispatcher());
+  SimpleAttachmentProvider provider1(dispatcher(), zx::sec(1), "dynamic1", "value1");
+  SimpleAttachmentProvider provider2(dispatcher(), zx::sec(3), "dynamic2", "value2");
 
-  SimpleAttachmentProvider provider1(dispatcher(), zx::sec(1), "value1");
-  SimpleAttachmentProvider provider2(dispatcher(), zx::sec(3), "value2");
+  AttachmentManager manager(dispatcher(), Clock(), {"dynamic1", "dynamic2"},
+                            {&provider1, &provider2});
 
-  AttachmentManager manager(dispatcher(), &clock_, {"dynamic1", "dynamic2"},
-                            {
-                                {"dynamic1", &provider1},
-                                {"dynamic2", &provider2},
-                            });
+  EXPECT_THAT(Run(manager.GetAttachments(zx::sec(1)), zx::sec(1)),
+              ElementsAreArray({
+                  Pair("dynamic1", AttachmentValueIs("value1")),
+                  Pair("dynamic2", AttachmentValueIs(Error::kTimeout)),
+              }));
 
-  Attachments attachments;
-  executor.schedule_task(
-      manager.GetAttachments(zx::sec(1))
-          .and_then([&attachments](Attachments& result) { attachments = std::move(result); })
-          .or_else([] { FX_LOGS(FATAL) << "Unreachable branch"; }));
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite()), zx::sec(3)),
+              ElementsAreArray({
+                  Pair("dynamic1", AttachmentValueIs("value1")),
+                  Pair("dynamic2", AttachmentValueIs("value2")),
+              }));
+}
 
-  RunLoopFor(zx::sec(1));
-  EXPECT_THAT(attachments, ElementsAreArray({
-                               Pair("dynamic1", AttachmentValueIs("value1")),
-                               Pair("dynamic2", AttachmentValueIs(Error::kTimeout)),
-                           }));
+TEST_F(AttachmentManagerTest, MultiKeyProvider) {
+  SimpleAttachmentProvider single_provider(dispatcher(), zx::sec(1), "single", "single_value");
+  SimpleAttachmentProvider multi_provider(dispatcher(), zx::sec(3),
+                                          {
+                                              {"multi1", "value1"},
+                                              {"multi2", "value2"},
+                                              {"empty", ""},
+                                              {"dropped", "ignored"},
+                                          });
+  SimpleAttachmentProvider unallowlisted_provider(dispatcher(), zx::sec(1), "unlisted", "unused");
 
-  attachments.clear();
+  AttachmentManager manager(dispatcher(), Clock(), {"single", "multi1", "multi2", "empty"},
+                            {&single_provider, &multi_provider, &unallowlisted_provider});
 
-  executor.schedule_task(
-      manager.GetAttachments(zx::duration::infinite())
-          .and_then([&attachments](Attachments& result) { attachments = std::move(result); })
-          .or_else([] { FX_LOGS(FATAL) << "Unreachable branch"; }));
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite()), zx::sec(3)),
+              UnorderedElementsAre(Pair("single", AttachmentValueIs("single_value")),
+                                   Pair("multi1", AttachmentValueIs("value1")),
+                                   Pair("multi2", AttachmentValueIs("value2")),
+                                   Pair("empty", AttachmentValueIs(Error::kMissingValue))));
+  EXPECT_EQ(multi_provider.GetCount(), 1u);
+  EXPECT_EQ(unallowlisted_provider.GetCount(), 0u);
+}
 
-  RunLoopFor(zx::sec(3));
-  EXPECT_THAT(attachments, ElementsAreArray({
-                               Pair("dynamic1", AttachmentValueIs("value1")),
-                               Pair("dynamic2", AttachmentValueIs("value2")),
-                           }));
+TEST_F(AttachmentManagerTest, MultiKeyProviderTimeout) {
+  SimpleAttachmentProvider single_provider(dispatcher(), zx::sec(1), "single", "single_value");
+  SimpleAttachmentProvider multi_provider(dispatcher(), zx::sec(3),
+                                          {
+                                              {"multi1", "value1"},
+                                              {"multi2", "value2"},
+                                              {"dropped", "ignored"},
+                                          });
+
+  AttachmentManager manager(dispatcher(), Clock(), {"single", "multi1", "multi2"},
+                            {&single_provider, &multi_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::sec(1)), zx::sec(1)),
+              UnorderedElementsAre(Pair("single", AttachmentValueIs("single_value")),
+                                   Pair("multi1", AttachmentValueIs(Error::kTimeout)),
+                                   Pair("multi2", AttachmentValueIs(Error::kTimeout))));
 }
 
 TEST_F(AttachmentManagerTest, CollectionDuration) {
-  async::Executor executor(dispatcher());
   timekeeper::TestClock clock;
 
-  SimpleAttachmentProvider provider(dispatcher(), zx::sec(5), "value");
-  AttachmentManager manager(dispatcher(), &clock, {"key"}, {{"key", &provider}});
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(5),
+                                    {{"key1", "value1"}, {"key2", "value2"}});
+  AttachmentManager manager(dispatcher(), &clock, {"key1", "key2"}, {&provider});
 
-  Attachments attachments;
-  executor.schedule_task(
-      manager.GetAttachments(zx::duration::infinite())
-          .and_then([&attachments](Attachments& result) { attachments = std::move(result); })
-          .or_else([] { FX_LOGS(FATAL) << "Unreachable branch"; }));
-
+  ::fpromise::promise<Attachments> promise = manager.GetAttachments(zx::duration::infinite());
   clock.SetMonotonic(zx::time_monotonic(0) + zx::sec(5));
-  RunLoopFor(zx::sec(5));
+  const Attachments attachments = Run(std::move(promise), zx::sec(5));
 
-  EXPECT_THAT(attachments, ElementsAreArray({
-                               Pair("key", AttachmentValueIs("value")),
-                           }));
-  EXPECT_EQ(attachments.at("key").CollectionDuration(), zx::sec(5));
+  EXPECT_THAT(attachments, ElementsAre(Pair("key1", AttachmentValueIs("value1")),
+                                       Pair("key2", AttachmentValueIs("value2"))));
+  EXPECT_EQ(attachments.at("key1").CollectionDuration(), zx::sec(5));
+  EXPECT_EQ(attachments.at("key2").CollectionDuration(), zx::sec(5));
 }
 
 TEST_F(AttachmentManagerTest, NoProvider) {
   ASSERT_DEATH(
-      { AttachmentManager manager(dispatcher(), &clock_, {"unknown.attachment"}); },
+      { AttachmentManager manager(dispatcher(), Clock(), {"unknown.attachment"}); },
       HasSubstr("Attachment \"unknown.attachment\" collected by 0 providers"));
+}
+
+TEST_F(AttachmentManagerTest, DuplicateProviderKey) {
+  SimpleAttachmentProvider provider1(dispatcher(), zx::sec(1),
+                                     {{"shared", "value1"}, {"only1", "value1"}});
+  SimpleAttachmentProvider provider2(dispatcher(), zx::sec(1), "shared", "value2");
+
+  ASSERT_DEATH(
+      {
+        AttachmentManager manager(dispatcher(), Clock(), {"shared", "only1"},
+                                  {&provider1, &provider2});
+      },
+      HasSubstr("Attachment \"shared\" collected by 2 providers"));
+}
+
+class PartialOrErrorProvider : public AttachmentProvider {
+ public:
+  PartialOrErrorProvider(AttachmentKeys keys,
+                         std::optional<std::map<AttachmentKey, std::string>> returned)
+      : keys_(std::move(keys)), returned_(std::move(returned)) {}
+
+  AttachmentKeys GetKeys() const override { return keys_; }
+
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override {
+    if (!returned_.has_value()) {
+      return ::fpromise::make_result_promise<AttachmentDataMap>(::fpromise::error());
+    }
+
+    AttachmentDataMap result;
+    for (const auto& [key, value] : *returned_) {
+      result.emplace(key, AttachmentData(value));
+    }
+    return ::fpromise::make_ok_promise(std::move(result));
+  }
+
+  void ForceCompletion(uint64_t ticket, Error error) override {}
+
+ private:
+  AttachmentKeys keys_;
+  std::optional<std::map<AttachmentKey, std::string>> returned_;
+};
+
+TEST_F(AttachmentManagerTest, MissingAndUndeclaredKeysFromProvider) {
+  // Declares "present" and "missing", omits "missing", and returns an undeclared key "other" owned
+  // by |other_provider|.
+  PartialOrErrorProvider partial_provider(
+      {"present", "missing"},
+      std::map<AttachmentKey, std::string>{{"present", "value1"}, {"other", "wrong"}});
+  SimpleAttachmentProvider other_provider(dispatcher(), zx::sec(0), "other", "value2");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"present", "missing", "other"},
+                            {&partial_provider, &other_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("present", AttachmentValueIs("value1")),
+                                   Pair("missing", AttachmentValueIs(Error::kLogicError)),
+                                   Pair("other", AttachmentValueIs("value2"))));
+}
+
+TEST_F(AttachmentManagerTest, ProviderPromiseErrorReturnsLogicError) {
+  PartialOrErrorProvider error_provider({"key1", "key2"}, /*returned=*/std::nullopt);
+  AttachmentManager manager(dispatcher(), Clock(), {"key1", "key2"}, {&error_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("key1", AttachmentValueIs(Error::kLogicError)),
+                                   Pair("key2", AttachmentValueIs(Error::kLogicError))));
 }
 
 }  // namespace

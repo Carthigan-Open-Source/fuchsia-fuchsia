@@ -8,36 +8,45 @@
 #include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
 
 namespace forensics::feedback {
-namespace {
-
-template <typename T>
-void EraseNotAllowlisted(std::map<std::string, T>& c, const std::set<std::string>& allowlist) {
-  for (auto it = c.begin(); it != c.end();) {
-    if (!allowlist.contains(it->first)) {
-      FX_LOGS(INFO) << "Attachment \"" << it->first << "\" not allowlisted, dropping";
-      c.erase(it++);
-    } else {
-      ++it;
-    }
-  }
-}
-
-}  // namespace
 
 AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                                      const std::set<std::string>& allowlist,
-                                     std::map<std::string, AttachmentProvider*> providers)
-    : dispatcher_(dispatcher), clock_(clock), providers_(std::move(providers)) {
-  // Remove any providers that return attachments not in |allowlist_|.
-  EraseNotAllowlisted(providers_, allowlist);
+                                     const std::vector<AttachmentProvider*>& providers)
+    : dispatcher_(dispatcher), clock_(clock) {
+  for (AttachmentProvider* provider : providers) {
+    FX_CHECK(provider != nullptr);
+    AttachmentKeys allowed_keys;
+    for (const AttachmentKey& key : provider->GetKeys()) {
+      if (allowlist.contains(key)) {
+        allowed_keys.insert(key);
+      } else {
+        FX_LOGS(INFO) << "Attachment \"" << key << "\" not allowlisted, dropping";
+      }
+    }
+
+    if (!allowed_keys.empty()) {
+      providers_.push_back(ActiveProvider{
+          .keys = std::move(allowed_keys),
+          .provider = provider,
+      });
+    }
+  }
 
   for (const std::string& k : allowlist) {
-    const size_t num_providers = providers_.count(k);
+    size_t num_providers = 0;
+    for (const ActiveProvider& active : providers_) {
+      num_providers += active.keys.count(k);
+    }
 
     FX_CHECK(num_providers == 1) << "Attachment \"" << k << "\" collected by " << num_providers
                                  << " providers";
@@ -45,32 +54,54 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
 }
 
 ::fpromise::promise<Attachments> AttachmentManager::GetAttachments(const zx::duration timeout) {
-  std::vector<std::string> keys;
-  std::vector<::fpromise::promise<AttachmentValue>> promises;
+  std::vector<::fpromise::promise<Attachments>> promises;
 
   const uint64_t ticket = ++next_ticket_;
-  for (auto& [k, p] : providers_) {
-    keys.push_back(k);
+  for (ActiveProvider& active : providers_) {
     const zx::time_monotonic start = clock_->MonotonicNow();
-    promises.push_back(p->Get(ticket).then(
-        [clock = clock_,
-         start](::fpromise::result<AttachmentData>& result) -> ::fpromise::result<AttachmentValue> {
+    promises.push_back(active.provider->Get(ticket).then(
+        [clock = clock_, start, allowed_keys = active.keys](
+            ::fpromise::result<AttachmentDataMap>& result) -> ::fpromise::result<Attachments> {
           const zx::time_monotonic end = clock->MonotonicNow();
-          if (result.is_ok()) {
-            return ::fpromise::ok(AttachmentValue(result.take_value(), end - start));
+          const zx::duration duration = end - start;
+
+          Attachments collected;
+          if (!result.is_ok()) {
+            FX_LOGS(WARNING) << "Attachment provider returned an error";
+            for (const AttachmentKey& key : allowed_keys) {
+              collected.emplace(key, AttachmentValue(Error::kLogicError, duration));
+            }
+            return ::fpromise::ok(std::move(collected));
           }
-          return ::fpromise::error();
+
+          AttachmentDataMap data_map = result.take_value();
+          for (const AttachmentKey& key : allowed_keys) {
+            if (!data_map.contains(key)) {
+              FX_LOGS(WARNING) << "Attachment \"" << key << "\" missing from provider result";
+              collected.emplace(key, AttachmentValue(Error::kLogicError, duration));
+              continue;
+            }
+
+            AttachmentData data = std::move(data_map.at(key));
+            // Consider any attachments without content as missing attachments.
+            if (data.HasValue() && data.Value().empty()) {
+              data = AttachmentData(data.HasError() ? data.Error() : Error::kMissingValue);
+            }
+            collected.emplace(key, AttachmentValue(std::move(data), duration));
+          }
+
+          return ::fpromise::ok(std::move(collected));
         }));
   }
 
-  // Complete the collection after |timeout| elapses
+  // Complete the collection after |timeout| elapses.
   fxl::WeakPtr<AttachmentManager> self = weak_factory_.GetWeakPtr();
   async::PostDelayedTask(
       dispatcher_,
       [ticket, self] {
         if (self) {
-          for (auto& [k, p] : self->providers_) {
-            p->ForceCompletion(ticket, Error::kTimeout);
+          for (ActiveProvider& active : self->providers_) {
+            active.provider->ForceCompletion(ticket, Error::kTimeout);
           }
         }
       },
@@ -79,20 +110,13 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
   auto join = ::fpromise::join_promise_vector(std::move(promises));
   using result_t = decltype(join)::value_type;
 
-  Attachments attachments;
-
-  // Start with the static attachments and the add the dynamically collected values to them.
-  return join.and_then([keys, attachments = std::move(attachments)](result_t& results) mutable {
-    for (size_t i = 0; i < results.size(); ++i) {
-      attachments.insert({keys[i], results[i].take_value()});
-
-      // Consider any attachments without content as missing attachments.
-      if (AttachmentValue& attachment = attachments.at(keys[i]);
-          attachment.HasValue() && attachment.Value().empty()) {
-        attachment = AttachmentValue(
-            AttachmentData(attachment.HasError() ? attachment.Error() : Error::kMissingValue),
-            attachment.CollectionDuration());
-      }
+  return join.and_then([](result_t& results) {
+    Attachments attachments;
+    for (auto& result : results) {
+      FX_CHECK(result.is_ok());
+      Attachments collected = result.take_value();
+      attachments.merge(collected);
+      FX_CHECK(collected.empty()) << "Duplicate attachment key: " << collected.begin()->first;
     }
 
     return ::fpromise::ok(std::move(attachments));

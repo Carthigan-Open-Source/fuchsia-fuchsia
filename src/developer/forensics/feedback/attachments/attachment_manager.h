@@ -7,10 +7,12 @@
 
 #include <lib/async/dispatcher.h>
 #include <lib/fpromise/promise.h>
-#include <lib/sys/cpp/service_directory.h>
 #include <lib/zx/time.h>
 
-#include <memory>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "src/developer/forensics/feedback/attachments/provider.h"
 #include "src/developer/forensics/feedback/attachments/types.h"
@@ -19,23 +21,25 @@
 
 namespace forensics::feedback {
 
-// Responsible for the storage and collection of attachments
-//
-// Attachments are either static and collected once at startup or dynamic and collected at runtime
-// each time they're needed.
+// Responsible for the storage and collection of attachments.
 class AttachmentManager {
  public:
   explicit AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                              const std::set<std::string>& allowlist,
-                             std::map<std::string, AttachmentProvider*> providers = {});
+                             const std::vector<AttachmentProvider*>& providers = {});
 
   ::fpromise::promise<Attachments> GetAttachments(zx::duration timeout);
 
  private:
+  struct ActiveProvider {
+    AttachmentKeys keys;
+    AttachmentProvider* provider;
+  };
+
   async_dispatcher_t* dispatcher_;
   timekeeper::Clock* clock_;
 
-  std::map<std::string, AttachmentProvider*> providers_;
+  std::vector<ActiveProvider> providers_;
   uint64_t next_ticket_{0};
   fxl::WeakPtrFactory<AttachmentManager> weak_factory_{this};
 };

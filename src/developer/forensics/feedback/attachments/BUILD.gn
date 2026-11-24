@@ -108,6 +108,7 @@ source_set("kernel_log") {
 
   deps = [
     "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/utils:errors",
   ]
 }
@@ -134,6 +135,7 @@ source_set("previous_boot_inspect") {
     "//sdk/lib/fdio",
     "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/utils:errors",
     "//src/developer/forensics/utils:storage_size",
     "//src/lib/files",
@@ -170,6 +172,7 @@ source_set("process_tree") {
 
   deps = [
     "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/utils:errors",
     "//zircon/system/ulib/task-utils",
   ]

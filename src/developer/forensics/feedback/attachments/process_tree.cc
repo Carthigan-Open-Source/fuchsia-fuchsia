@@ -21,6 +21,8 @@
 
 #include <task-utils/walker.h>
 
+#include "src/developer/forensics/feedback_data/constants.h"
+
 namespace forensics::feedback {
 namespace {
 
@@ -308,23 +310,29 @@ class DumpEnumerator : public TaskEnumerator {
 
 ProcessTree::ProcessTree(zx::job job) : job_(std::move(job)) {}
 
-::fpromise::promise<AttachmentData> ProcessTree::Get(uint64_t ticket) {
+AttachmentKeys ProcessTree::GetKeys() const { return {feedback_data::kAttachmentProcessTree}; }
+
+::fpromise::promise<AttachmentDataMap> ProcessTree::Get(uint64_t ticket) {
   if (!job_.is_valid()) {
-    return fpromise::make_ok_promise(AttachmentData(Error::kMissingValue));
+    return fpromise::make_ok_promise(MakeAttachmentDataMap(feedback_data::kAttachmentProcessTree,
+                                                           AttachmentData(Error::kMissingValue)));
   }
 
   DumpEnumerator enumerator;
   if (const zx_status_t status = enumerator.WalkJobTree(job_.get()); status != ZX_OK) {
     FX_PLOGS(WARNING, status) << "Failed to walk job tree for process tree";
-    return fpromise::make_ok_promise(AttachmentData(Error::kMissingValue));
+    return fpromise::make_ok_promise(MakeAttachmentDataMap(feedback_data::kAttachmentProcessTree,
+                                                           AttachmentData(Error::kMissingValue)));
   }
 
   std::string dump = enumerator.RenderTable();
   if (dump.empty()) {
-    return fpromise::make_ok_promise(AttachmentData(Error::kMissingValue));
+    return fpromise::make_ok_promise(MakeAttachmentDataMap(feedback_data::kAttachmentProcessTree,
+                                                           AttachmentData(Error::kMissingValue)));
   }
 
-  return fpromise::make_ok_promise(AttachmentData(std::move(dump)));
+  return fpromise::make_ok_promise(MakeAttachmentDataMap(feedback_data::kAttachmentProcessTree,
+                                                         AttachmentData(std::move(dump))));
 }
 
 void ProcessTree::ForceCompletion(uint64_t ticket, Error error) {}

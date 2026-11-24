@@ -26,22 +26,22 @@ AttachmentProviders::AttachmentProviders(
       previous_boot_inspect_(dispatcher, services, AttachmentProviderBackoff(), redactor,
                              kPreviousBootInspectPath),
       previous_boot_log_(dispatcher, clock, delete_previous_boot_log_at, kPreviousLogsFilePath),
-      previous_boot_kernel_log_(forensics::feedback::kPreviousBootKernelLogPath,
+      previous_boot_kernel_log_(feedback_data::kAttachmentLogKernelPrevious,
+                                forensics::feedback::kPreviousBootKernelLogPath,
                                 /*warn_if_unavailable=*/false),
-      kernel_boot_options_(kKernelBootOptionsPath),
+      kernel_boot_options_(feedback_data::kAttachmentKernelBootOptions, kKernelBootOptionsPath),
       process_tree_(std::move(root_job)),
-      attachment_manager_(
-          dispatcher, clock, allowlist,
-          {
-              {feedback_data::kAttachmentLogKernel, &kernel_log_},
-              {feedback_data::kAttachmentLogKernelPrevious, &previous_boot_kernel_log_},
-              {feedback_data::kAttachmentLogSystem, &system_log_},
-              {feedback_data::kAttachmentLogSystemPrevious, &previous_boot_log_},
-              {feedback_data::kAttachmentInspect, &inspect_},
-              {feedback_data::kAttachmentInspectPreviousBoot, &previous_boot_inspect_},
-              {feedback_data::kAttachmentKernelBootOptions, &kernel_boot_options_},
-              {feedback_data::kAttachmentProcessTree, &process_tree_},
-          }) {
+      attachment_manager_(dispatcher, clock, allowlist,
+                          {
+                              &kernel_log_,
+                              &previous_boot_kernel_log_,
+                              &system_log_,
+                              &previous_boot_log_,
+                              &inspect_,
+                              &previous_boot_inspect_,
+                              &kernel_boot_options_,
+                              &process_tree_,
+                          }) {
   if (allowlist.empty()) {
     FX_LOGS(WARNING)
         << "Attachment allowlist is empty, no platform attachments will be collected or returned";

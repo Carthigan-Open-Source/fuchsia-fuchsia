@@ -80,7 +80,7 @@ class DataProviderTest : public UnitTestFixture {
       const std::set<std::string>& default_snapshot_annotations = kDefaultAnnotations,
       const feedback::AttachmentKeys& attachment_allowlist = {},
       const std::map<std::string, ErrorOrString>& startup_annotations = {},
-      const std::map<std::string, feedback::AttachmentProvider*>& attachment_providers = {}) {
+      const std::vector<feedback::AttachmentProvider*>& attachment_providers = {}) {
     std::set<std::string> allowlist;
     for (const auto& [k, v] : startup_annotations) {
       allowlist.insert(k);
@@ -414,8 +414,8 @@ TEST_F(DataProviderTest, GetSnapshot_Timeout) {
   const std::string kSuccessValue = "success value";
   const std::string kTimeoutValue = "timeout value";
 
-  StubAttachmentProvider provider_successful(kTimeoutValue);
-  StubAttachmentProvider provider_timeout(kTimeoutValue);
+  StubAttachmentProvider provider_successful(kSuccessFile, kTimeoutValue);
+  StubAttachmentProvider provider_timeout(kTimeoutFile, kTimeoutValue);
 
   SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/
                     {
@@ -425,8 +425,8 @@ TEST_F(DataProviderTest, GetSnapshot_Timeout) {
                     /*startup_annotations=*/{},
                     /*attachment_providers=*/
                     {
-                        {kSuccessFile, &provider_successful},
-                        {kTimeoutFile, &provider_timeout},
+                        &provider_successful,
+                        &provider_timeout,
                     });
 
   feedback::Annotations annotations;

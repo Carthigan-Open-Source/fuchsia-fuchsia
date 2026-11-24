@@ -19,6 +19,7 @@
 
 #include "src/developer/forensics/feedback/attachments/kernel_log.h"
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/testing/gmatchers.h"
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
@@ -27,7 +28,7 @@
 namespace forensics::feedback {
 namespace {
 
-using testing::UnorderedElementsAreArray;
+using ::testing::ElementsAre;
 
 class CollectKernelLogTest : public gtest::RealLoopFixture {
  public:
@@ -43,8 +44,9 @@ class CollectKernelLogTest : public gtest::RealLoopFixture {
     KernelLog kernel_log(dispatcher(), environment_services_, nullptr, redactor_.get());
     ::fpromise::result<AttachmentData> attachment(::fpromise::error());
     executor_.schedule_task(kernel_log.Get(kTicket)
-                                .and_then([&attachment](AttachmentData& result) {
-                                  attachment = ::fpromise::ok(std::move(result));
+                                .and_then([&attachment](AttachmentDataMap& result) {
+                                  attachment = ::fpromise::ok(
+                                      std::move(result.at(feedback_data::kAttachmentLogKernel)));
                                 })
                                 .or_else([] { FX_LOGS(FATAL) << "Unreachable branch"; }));
 
@@ -72,6 +74,11 @@ void SendToKernelLog(std::string_view str) {
   zx_debuglog_write(log.get(), 0, str.data(), str.size());
 }
 
+TEST_F(CollectKernelLogTest, CheckKeys) {
+  KernelLog kernel_log(dispatcher(), environment_services_, nullptr, redactor_.get());
+  EXPECT_THAT(kernel_log.GetKeys(), ElementsAre(feedback_data::kAttachmentLogKernel));
+}
+
 TEST_F(CollectKernelLogTest, Succeed_BasicCase) {
   const std::string output(
       fxl::StringPrintf("<<GetLogTest_Succeed_BasicCase: %zu>>", zx_clock_get_monotonic()));
@@ -94,8 +101,10 @@ TEST_F(CollectKernelLogTest, GetTerminatesDueToForceCompletion) {
   ::fpromise::result<AttachmentData> attachment(::fpromise::error());
 
   KernelLog kernel_log(dispatcher(), environment_services_, nullptr, redactor_.get());
-  GetExecutor().schedule_task(kernel_log.Get(kTicket).and_then(
-      [&attachment](AttachmentData& result) { attachment = ::fpromise::ok(std::move(result)); }));
+  GetExecutor().schedule_task(
+      kernel_log.Get(kTicket).and_then([&attachment](AttachmentDataMap& result) {
+        attachment = ::fpromise::ok(std::move(result.at(feedback_data::kAttachmentLogKernel)));
+      }));
   kernel_log.ForceCompletion(kTicket, Error::kDefault);
 
   RunLoopUntil([&attachment] { return attachment.is_ok(); });
@@ -115,8 +124,10 @@ TEST_F(CollectKernelLogTest, ForceCompletionCalledAfterTermination) {
   ::fpromise::result<AttachmentData> attachment(::fpromise::error());
 
   KernelLog kernel_log(dispatcher(), environment_services_, nullptr, redactor_.get());
-  GetExecutor().schedule_task(kernel_log.Get(kTicket).and_then(
-      [&attachment](AttachmentData& result) { attachment = ::fpromise::ok(std::move(result)); }));
+  GetExecutor().schedule_task(
+      kernel_log.Get(kTicket).and_then([&attachment](AttachmentDataMap& result) {
+        attachment = ::fpromise::ok(std::move(result.at(feedback_data::kAttachmentLogKernel)));
+      }));
 
   RunLoopUntil([&attachment] { return attachment.is_ok(); });
   log = attachment.take_value();
@@ -137,8 +148,8 @@ TEST_F(CollectKernelLogTest, GetCalledWithSameTicket) {
   // Expect a crash because a ticket cannot be reused.
   ASSERT_DEATH(
       {
-        const ::fpromise::promise<AttachmentData> log1 = kernel_log.Get(kTicket);
-        const ::fpromise::promise<AttachmentData> log2 = kernel_log.Get(kTicket);
+        const ::fpromise::promise<AttachmentDataMap> log1 = kernel_log.Get(kTicket);
+        const ::fpromise::promise<AttachmentDataMap> log2 = kernel_log.Get(kTicket);
       },
       "Ticket used twice: ");
 }

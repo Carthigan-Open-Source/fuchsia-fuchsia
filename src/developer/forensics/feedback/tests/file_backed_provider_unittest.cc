@@ -14,6 +14,7 @@
 #include "src/lib/files/scoped_temp_dir.h"
 
 namespace forensics::feedback {
+namespace {
 
 class FileBackedProviderTest : public UnitTestFixture {
  public:
@@ -39,17 +40,23 @@ class FileBackedProviderTest : public UnitTestFixture {
   files::ScopedTempDir dir_;
 };
 
+TEST_F(FileBackedProviderTest, CheckKeys) {
+  FileBackedProvider provider("attachment.txt", "/unused/path");
+  EXPECT_EQ(provider.GetKeys(), AttachmentKeys{"attachment.txt"});
+}
+
 TEST_F(FileBackedProviderTest, MalformedFilePath) {
   const uint64_t kTicket = 21;
   const std::string kBadPath = "/bad/path";
 
-  FileBackedProvider file_backed_provider_(kBadPath);
+  FileBackedProvider file_backed_provider_("attachment.txt", kBadPath);
 
   AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(
-      file_backed_provider_.Get(kTicket)
-          .and_then([&attachment](AttachmentData& res) { attachment = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(file_backed_provider_.Get(kTicket)
+                                  .and_then([&attachment](AttachmentDataMap& res) {
+                                    attachment = std::move(res.at("attachment.txt"));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
   RunLoopUntilIdle();
 
@@ -60,13 +67,14 @@ TEST_F(FileBackedProviderTest, EmptyFile) {
   const std::string path = NewFile();
   const uint64_t kTicket = 21;
 
-  FileBackedProvider file_backed_provider_(path);
+  FileBackedProvider file_backed_provider_("attachment.txt", path);
 
   AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(
-      file_backed_provider_.Get(kTicket)
-          .and_then([&attachment](AttachmentData& res) { attachment = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(file_backed_provider_.Get(kTicket)
+                                  .and_then([&attachment](AttachmentDataMap& res) {
+                                    attachment = std::move(res.at("attachment.txt"));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
   RunLoopUntilIdle();
 
@@ -78,13 +86,14 @@ TEST_F(FileBackedProviderTest, NonEmptyFile) {
   const std::string path = NewFile(data);
   const uint64_t kTicket = 21;
 
-  FileBackedProvider file_backed_provider_(path);
+  FileBackedProvider file_backed_provider_("attachment.txt", path);
 
   AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(
-      file_backed_provider_.Get(kTicket)
-          .and_then([&attachment](AttachmentData& res) { attachment = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(file_backed_provider_.Get(kTicket)
+                                  .and_then([&attachment](AttachmentDataMap& res) {
+                                    attachment = std::move(res.at("attachment.txt"));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
   RunLoopUntilIdle();
 
@@ -95,17 +104,19 @@ TEST_F(FileBackedProviderTest, ForceCompletionCalledWhenPromiseIsIncomplete) {
   const std::string path = NewFile();
   const uint64_t kTicket = 21;
 
-  FileBackedProvider file_backed_provider_(path);
+  FileBackedProvider file_backed_provider_("attachment.txt", path);
 
   AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(
-      file_backed_provider_.Get(kTicket)
-          .and_then([&attachment](AttachmentData& res) { attachment = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(file_backed_provider_.Get(kTicket)
+                                  .and_then([&attachment](AttachmentDataMap& res) {
+                                    attachment = std::move(res.at("attachment.txt"));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
   file_backed_provider_.ForceCompletion(kTicket, Error::kDefault);
 
   EXPECT_TRUE(files::IsFile(path));
 }
 
+}  // namespace
 }  // namespace forensics::feedback

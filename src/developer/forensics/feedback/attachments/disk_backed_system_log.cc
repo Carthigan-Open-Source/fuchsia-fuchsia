@@ -107,7 +107,11 @@ void DiskBackedSystemLog::handle_unknown_event(
   FX_LOGS(ERROR) << "Unexpected event ordinal: " << metadata.event_ordinal;
 }
 
-::fpromise::promise<AttachmentData> DiskBackedSystemLog::Get(uint64_t ticket) {
+AttachmentKeys DiskBackedSystemLog::GetKeys() const {
+  return {feedback_data::kAttachmentLogSystem};
+}
+
+::fpromise::promise<AttachmentDataMap> DiskBackedSystemLog::Get(uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
   AttachmentMetadata metadata({
@@ -116,7 +120,8 @@ void DiskBackedSystemLog::handle_unknown_event(
 
   if (!client_.is_valid()) {
     return ::fpromise::make_ok_promise(
-        AttachmentData(Error::kConnectionError, std::move(metadata)));
+        MakeAttachmentDataMap(feedback_data::kAttachmentLogSystem,
+                              AttachmentData(Error::kConnectionError, std::move(metadata))));
   }
 
   auto [complete_ok, complete_error, consume] = CompletesAndConsume();
@@ -189,9 +194,11 @@ void DiskBackedSystemLog::handle_unknown_event(
 
   return consume.then([self, ticket, metadata = std::move(metadata)](
                           ::fpromise::result<LogData, Error>& result) mutable
-                          -> ::fpromise::result<AttachmentData> {
+                          -> ::fpromise::result<AttachmentDataMap> {
     if (!self) {
-      return ::fpromise::ok(AttachmentData(Error::kLogicError, std::move(metadata)));
+      return ::fpromise::ok(
+          MakeAttachmentDataMap(feedback_data::kAttachmentLogSystem,
+                                AttachmentData(Error::kLogicError, std::move(metadata))));
     }
 
     self->completers_.erase(ticket);
@@ -200,7 +207,9 @@ void DiskBackedSystemLog::handle_unknown_event(
       if (result.error() == Error::kLogicError) {
         FX_LOGS(FATAL) << "Log collection promise was incorrectly dropped";
       }
-      return ::fpromise::ok(AttachmentData(result.error(), std::move(metadata)));
+      return ::fpromise::ok(
+          MakeAttachmentDataMap(feedback_data::kAttachmentLogSystem,
+                                AttachmentData(result.error(), std::move(metadata))));
     }
 
     LogData& data = result.value();
@@ -221,7 +230,9 @@ void DiskBackedSystemLog::handle_unknown_event(
       }
     }
 
-    return ::fpromise::ok(AttachmentData(std::move(data.contents), std::move(metadata)));
+    return ::fpromise::ok(
+        MakeAttachmentDataMap(feedback_data::kAttachmentLogSystem,
+                              AttachmentData(std::move(data.contents), std::move(metadata))));
   });
 }
 

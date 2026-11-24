@@ -9,6 +9,7 @@
 
 #include <string>
 
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/lib/files/path.h"
 
 namespace forensics::feedback {
@@ -16,7 +17,7 @@ namespace forensics::feedback {
 SinglePreviousBootLogs::SinglePreviousBootLogs(
     async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
     const std::optional<zx::duration> delete_previous_boot_log_at, std::string path)
-    : FileBackedProvider(path),
+    : FileBackedProvider(feedback_data::kAttachmentLogSystemPrevious, path),
       dispatcher_(dispatcher),
       clock_(clock),
       is_file_deleted_(false),
@@ -44,7 +45,7 @@ SinglePreviousBootLogs::SinglePreviousBootLogs(
       zx::time_monotonic(0) + *delete_previous_boot_log_at - clock_->MonotonicNow());
 }
 
-::fpromise::promise<AttachmentData> SinglePreviousBootLogs::Get(const uint64_t ticket) {
+::fpromise::promise<AttachmentDataMap> SinglePreviousBootLogs::Get(const uint64_t ticket) {
   // Lazily check if the previous boot log should be deleted because we have no easy way to schedule
   // async work based on the boot clock.
   if (!is_file_deleted_ && delete_previous_boot_log_at_.has_value() &&
@@ -55,7 +56,8 @@ SinglePreviousBootLogs::SinglePreviousBootLogs(
   }
 
   if (is_file_deleted_) {
-    return fpromise::make_ok_promise(AttachmentData(Error::kCustom));
+    return fpromise::make_ok_promise(MakeAttachmentDataMap(
+        feedback_data::kAttachmentLogSystemPrevious, AttachmentData(Error::kCustom)));
   }
 
   return FileBackedProvider::Get(ticket);

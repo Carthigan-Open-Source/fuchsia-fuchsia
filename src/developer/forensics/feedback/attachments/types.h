@@ -131,8 +131,15 @@ class AttachmentValue {
   zx::duration collection_duration_;
 };
 
+using AttachmentDataMap = std::map<AttachmentKey, AttachmentData>;
 using Attachment = std::pair<AttachmentKey, AttachmentValue>;
 using Attachments = std::map<AttachmentKey, AttachmentValue>;
+
+inline AttachmentDataMap MakeAttachmentDataMap(AttachmentKey key, AttachmentData data) {
+  AttachmentDataMap attachments;
+  attachments.emplace(std::move(key), std::move(data));
+  return attachments;
+}
 
 }  // namespace forensics::feedback
 

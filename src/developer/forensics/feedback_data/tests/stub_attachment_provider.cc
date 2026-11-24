@@ -9,11 +9,17 @@
 namespace forensics::feedback_data {
 
 using feedback::AttachmentData;
+using feedback::AttachmentDataMap;
+using feedback::AttachmentKey;
+using feedback::AttachmentKeys;
+using feedback::MakeAttachmentDataMap;
 
-StubAttachmentProvider::StubAttachmentProvider(std::string timeout_value)
-    : timeout_value_(std::move(timeout_value)) {}
+StubAttachmentProvider::StubAttachmentProvider(AttachmentKey key, std::string timeout_value)
+    : key_(std::move(key)), timeout_value_(std::move(timeout_value)) {}
 
-fpromise::promise<AttachmentData> StubAttachmentProvider::Get(const uint64_t ticket) {
+AttachmentKeys StubAttachmentProvider::GetKeys() const { return {key_}; }
+
+fpromise::promise<AttachmentDataMap> StubAttachmentProvider::Get(const uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
   fpromise::bridge<std::string, Error> bridge;
@@ -35,15 +41,15 @@ fpromise::promise<AttachmentData> StubAttachmentProvider::Get(const uint64_t tic
   fxl::WeakPtr<StubAttachmentProvider> self = ptr_factory_.GetWeakPtr();
 
   return consume
-      .and_then([self, ticket](std::string& success_value) {
+      .and_then([self, ticket, key = key_](std::string& success_value) {
         if (self) {
           self->completers_.erase(ticket);
         }
 
-        return fpromise::ok(AttachmentData(success_value));
+        return fpromise::ok(MakeAttachmentDataMap(key, AttachmentData(success_value)));
       })
-      .or_else([timeout_value = timeout_value_](const Error& error) {
-        return fpromise::ok(AttachmentData(timeout_value, error));
+      .or_else([key = key_, timeout_value = timeout_value_](const Error& error) {
+        return fpromise::ok(MakeAttachmentDataMap(key, AttachmentData(timeout_value, error)));
       });
 }
 

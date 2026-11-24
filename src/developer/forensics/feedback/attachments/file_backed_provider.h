@@ -18,15 +18,18 @@ namespace forensics::feedback {
 // Returns a file's content as an attachment or an error indicating why the content is missing.
 class FileBackedProvider : public AttachmentProvider {
  public:
-  explicit FileBackedProvider(std::string path, bool warn_if_unavailable = true);
+  FileBackedProvider(AttachmentKey key, std::string path, bool warn_if_unavailable = true);
+
+  AttachmentKeys GetKeys() const override;
 
   // Returns an immediately ready promise containing the file's content.
-  ::fpromise::promise<AttachmentData> Get(uint64_t ticket) override;
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;
 
   // No-op because collection happens synchronously
   void ForceCompletion(uint64_t ticket, Error error) override;
 
  private:
+  AttachmentKey key_;
   std::string path_;
   bool warn_if_unavailable_;
 };

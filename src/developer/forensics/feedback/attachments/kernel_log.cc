@@ -13,6 +13,7 @@
 
 #include <variant>
 
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/utils/errors.h"
 #include "src/lib/fxl/strings/join_strings.h"
 #include "src/lib/fxl/strings/string_printf.h"
@@ -57,11 +58,14 @@ void KernelLog::on_fidl_error(const fidl::UnbindInfo error) {
       backoff_->GetNext());
 }
 
-::fpromise::promise<AttachmentData> KernelLog::Get(const uint64_t ticket) {
+AttachmentKeys KernelLog::GetKeys() const { return {feedback_data::kAttachmentLogKernel}; }
+
+::fpromise::promise<AttachmentDataMap> KernelLog::Get(const uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
   if (!read_only_log_.is_valid()) {
-    return ::fpromise::make_ok_promise(AttachmentData(Error::kConnectionError));
+    return ::fpromise::make_ok_promise(MakeAttachmentDataMap(
+        feedback_data::kAttachmentLogKernel, AttachmentData(Error::kConnectionError)));
   }
 
   ::fpromise::bridge<zx::debuglog, Error> bridge;
@@ -127,12 +131,17 @@ void KernelLog::on_fidl_error(const fidl::UnbindInfo error) {
 
         if (messages.empty()) {
           FX_LOGS(ERROR) << "Empty kernel log";
-          return ::fpromise::ok(AttachmentData(Error::kMissingValue));
+          return ::fpromise::ok(MakeAttachmentDataMap(feedback_data::kAttachmentLogKernel,
+                                                      AttachmentData(Error::kMissingValue)));
         }
 
-        return ::fpromise::ok(AttachmentData(fxl::JoinStrings(messages)));
+        return ::fpromise::ok(MakeAttachmentDataMap(feedback_data::kAttachmentLogKernel,
+                                                    AttachmentData(fxl::JoinStrings(messages))));
       })
-      .or_else([](const Error& error) { return ::fpromise::ok(AttachmentData(error)); });
+      .or_else([](const Error& error) {
+        return ::fpromise::ok(
+            MakeAttachmentDataMap(feedback_data::kAttachmentLogKernel, AttachmentData(error)));
+      });
 }
 
 void KernelLog::ForceCompletion(const uint64_t ticket, const Error error) {

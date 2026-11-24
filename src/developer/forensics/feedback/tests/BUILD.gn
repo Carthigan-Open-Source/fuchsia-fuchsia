@@ -353,6 +353,7 @@ cc_test_executable("kernel_log_integration_test_exe") {
     "//sdk/lib/component/incoming/cpp",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/attachments:kernel_log",
+    "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/testing:gmatchers",
     "//src/developer/forensics/utils:errors",
     "//src/lib/fxl",

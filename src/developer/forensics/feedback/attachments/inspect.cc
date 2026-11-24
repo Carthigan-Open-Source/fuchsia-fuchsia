@@ -159,11 +159,14 @@ void InspectCollector::Run() {
 
 }  // namespace
 
-::fpromise::promise<AttachmentData> Inspect::Get(const uint64_t ticket) {
+AttachmentKeys Inspect::GetKeys() const { return {feedback_data::kAttachmentInspect}; }
+
+::fpromise::promise<AttachmentDataMap> Inspect::Get(const uint64_t ticket) {
   FX_CHECK(!completers_.contains(ticket)) << "Ticket used twice: " << ticket;
 
   if (!archive_accessor_.is_valid()) {
-    return ::fpromise::make_ok_promise(AttachmentData(Error::kConnectionError));
+    return ::fpromise::make_ok_promise(MakeAttachmentDataMap(
+        feedback_data::kAttachmentInspect, AttachmentData(Error::kConnectionError)));
   }
 
   ::fpromise::bridge<void, Error> bridge;
@@ -215,12 +218,13 @@ void InspectCollector::Run() {
   // Keep |collector| alive until Inspect collection has completed (for any reason).
   return consume.then([self, ticket, collector = std::move(collector)](
                           const ::fpromise::result<void, Error>& result) mutable
-                          -> ::fpromise::result<AttachmentData> {
+                          -> ::fpromise::result<AttachmentDataMap> {
     const std::vector<std::string>& inspect = collector->Inspect();
     if (inspect.empty()) {
       FX_LOGS(WARNING) << "Inspect data was empty";
       const Error error = result.is_ok() ? Error::kMissingValue : result.error();
-      return ::fpromise::ok(AttachmentData(error));
+      return ::fpromise::ok(
+          MakeAttachmentDataMap(feedback_data::kAttachmentInspect, AttachmentData(error)));
     }
 
     if (self) {
@@ -236,7 +240,8 @@ void InspectCollector::Run() {
                                ? AttachmentData(std::move(joined_data))
                                : AttachmentData(std::move(joined_data), result.error());
 
-    return ::fpromise::ok(std::move(value));
+    return ::fpromise::ok(
+        MakeAttachmentDataMap(feedback_data::kAttachmentInspect, std::move(value)));
   });
 }
 

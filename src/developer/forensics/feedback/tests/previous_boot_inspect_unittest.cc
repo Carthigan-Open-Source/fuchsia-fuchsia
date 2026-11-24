@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/testing/backoff.h"
 #include "src/developer/forensics/testing/gmatchers.h"
 #include "src/developer/forensics/testing/stubs/previous_boot_data_provider.h"
@@ -29,6 +30,8 @@
 
 namespace forensics::feedback {
 namespace {
+
+using ::testing::ElementsAre;
 
 // Compresses |data| into a single RFC 1950 zlib stream, the way Persistence stores it.
 std::string ZlibCompress(const std::string& data) {
@@ -87,11 +90,14 @@ class PreviousBootInspectTest : public UnitTestFixture {
     return fidl::ClientEnd<fuchsia_io::File>(zx::channel(handle));
   }
 
-  AttachmentData Run(::fpromise::promise<AttachmentData> promise) {
+  AttachmentData Run(::fpromise::promise<AttachmentDataMap> promise) {
     AttachmentData attachment(Error::kNotSet);
-    executor_.schedule_task(
-        promise.and_then([&attachment](AttachmentData& result) { attachment = std::move(result); })
-            .or_else([]() { FX_LOGS(FATAL) << "Unexpected branch"; }));
+    executor_.schedule_task(promise
+                                .and_then([&attachment](AttachmentDataMap& result) {
+                                  attachment = std::move(
+                                      result.at(feedback_data::kAttachmentInspectPreviousBoot));
+                                })
+                                .or_else([] { FX_LOGS(FATAL) << "Unexpected branch"; }));
 
     RunLoopUntilIdle();
     return attachment;
@@ -116,6 +122,12 @@ class PreviousBootInspectTest : public UnitTestFixture {
   std::unique_ptr<RedactorBase> redactor_;
   files::ScopedTempDir dir_;
 };
+
+TEST_F(PreviousBootInspectTest, CheckKeys) {
+  PreviousBootInspect provider(dispatcher(), services(), std::make_unique<MonotonicBackoff>(),
+                               GetRedactor(), InspectPath());
+  EXPECT_THAT(provider.GetKeys(), ElementsAre(feedback_data::kAttachmentInspectPreviousBoot));
+}
 
 TEST_F(PreviousBootInspectTest, SucceedsReturnsInspectData) {
   const std::string kInspectData = "[{\"root\": {\"value\": 123}}]";
@@ -190,10 +202,12 @@ TEST_F(PreviousBootInspectTest, ReconnectsReturnsDataAfterRetry) {
                                GetRedactor(), InspectPath());
 
   AttachmentData result(Error::kNotSet);
-  GetExecutor().schedule_task(
-      provider.Get(1)
-          .and_then([&result](AttachmentData& val) { result = std::move(val); })
-          .or_else([]() { FX_LOGS(FATAL) << "Unexpected branch"; }));
+  GetExecutor().schedule_task(provider.Get(1)
+                                  .and_then([&result](AttachmentDataMap& val) {
+                                    result = std::move(
+                                        val.at(feedback_data::kAttachmentInspectPreviousBoot));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Unexpected branch"; }));
 
   RunLoopUntilIdle();
   EXPECT_FALSE(result.HasValue());
@@ -226,10 +240,12 @@ TEST_F(PreviousBootInspectTest, ForceCompletionTimeout) {
   PreviousBootInspect provider(dispatcher(), services(), std::make_unique<MonotonicBackoff>(),
                                GetRedactor(), InspectPath());
   AttachmentData result(Error::kNotSet);
-  GetExecutor().schedule_task(
-      provider.Get(1)
-          .and_then([&result](AttachmentData& val) { result = std::move(val); })
-          .or_else([]() { FX_LOGS(FATAL) << "Unexpected branch"; }));
+  GetExecutor().schedule_task(provider.Get(1)
+                                  .and_then([&result](AttachmentDataMap& val) {
+                                    result = std::move(
+                                        val.at(feedback_data::kAttachmentInspectPreviousBoot));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Unexpected branch"; }));
 
   RunLoopUntilIdle();
   EXPECT_FALSE(result.HasValue());
@@ -367,10 +383,12 @@ TEST_F(PreviousBootInspectTest, FileDeletedAfterBeingCached) {
   EXPECT_FALSE(files::IsFile(InspectPath()));
 
   AttachmentData result2(Error::kNotSet);
-  GetExecutor().schedule_task(
-      provider.Get(2)
-          .and_then([&result2](AttachmentData& val) { result2 = std::move(val); })
-          .or_else([]() { FX_LOGS(FATAL) << "Unexpected branch"; }));
+  GetExecutor().schedule_task(provider.Get(2)
+                                  .and_then([&result2](AttachmentDataMap& val) {
+                                    result2 = std::move(
+                                        val.at(feedback_data::kAttachmentInspectPreviousBoot));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Unexpected branch"; }));
 
   RunLoopUntilIdle();
   EXPECT_FALSE(result2.HasValue());

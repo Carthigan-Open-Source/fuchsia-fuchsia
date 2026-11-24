@@ -12,14 +12,20 @@
 
 namespace forensics::feedback {
 
-// Abstract base class for collecting attachments asynchronously.
+// Abstract base class for collecting one or more attachments asynchronously.
 class AttachmentProvider {
  public:
   virtual ~AttachmentProvider() = default;
 
-  // Returns a promise to the data collection, where collection can be terminated early with
-  // |ticket|
-  virtual ::fpromise::promise<AttachmentData> Get(uint64_t ticket) = 0;
+  // Returns the attachment keys this provider collects.
+  virtual AttachmentKeys GetKeys() const = 0;
+
+  // Returns a promise to the collected attachments keyed by attachment name, where collection can
+  // be terminated early with |ticket|.
+  //
+  // Implementations must always resolve with an ok result containing an entry for every key
+  // returned by GetKeys(), reporting collection failures inside AttachmentData.
+  virtual ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) = 0;
 
   // Completes the data collection promise associated with |ticket| early, if it hasn't
   // already completed.

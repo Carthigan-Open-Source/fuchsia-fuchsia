@@ -21,9 +21,11 @@ class ProcessTree : public AttachmentProvider {
   // the task tree.
   explicit ProcessTree(zx::job job);
 
-  // Returns a promise containing the process tree string table as an AttachmentData.
+  AttachmentKeys GetKeys() const override;
+
+  // Returns a promise containing the process tree string table in an AttachmentDataMap.
   // Returns Error::kMissingValue if the root job handle is invalid or tree walking fails.
-  ::fpromise::promise<AttachmentData> Get(uint64_t ticket) override;
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;
 
   // Completes the process tree collection promise associated with |ticket| early, if it hasn't
   // already completed (no-op as collection runs synchronously).

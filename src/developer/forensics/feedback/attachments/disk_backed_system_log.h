@@ -35,9 +35,11 @@ class DiskBackedSystemLog
                       std::unique_ptr<backoff::Backoff> backoff, RedactorBase* redactor,
                       cobalt::Logger* cobalt);
 
+  AttachmentKeys GetKeys() const override;
+
   // Returns a promise to the system log and allows collection to be terminated early with
   // |ticket|.
-  ::fpromise::promise<AttachmentData> Get(uint64_t ticket) override;
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override;
 
   // Completes the system log collection promise associated with |ticket| early, if it hasn't
   // already completed.

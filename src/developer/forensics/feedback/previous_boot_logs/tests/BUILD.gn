@@ -31,6 +31,7 @@ cc_test_executable("single_previous_boot_logs_unittest_exe") {
     "//sdk/lib/async:async-cpp",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/previous_boot_logs",
+    "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/testing:unit_test_fixture",

@@ -12,10 +12,13 @@
 
 namespace forensics::feedback {
 
-FileBackedProvider::FileBackedProvider(std::string path, bool warn_if_unavailable)
-    : path_(std::move(path)), warn_if_unavailable_(warn_if_unavailable) {}
+FileBackedProvider::FileBackedProvider(AttachmentKey key, std::string path,
+                                       bool warn_if_unavailable)
+    : key_(std::move(key)), path_(std::move(path)), warn_if_unavailable_(warn_if_unavailable) {}
 
-::fpromise::promise<AttachmentData> FileBackedProvider::Get(const uint64_t ticket) {
+AttachmentKeys FileBackedProvider::GetKeys() const { return {key_}; }
+
+::fpromise::promise<AttachmentDataMap> FileBackedProvider::Get(const uint64_t ticket) {
   AttachmentData data(Error::kNotSet);
 
   if (std::string content; files::ReadFileToString(path_, &content)) {
@@ -33,7 +36,7 @@ FileBackedProvider::FileBackedProvider(std::string path, bool warn_if_unavailabl
     data = AttachmentData(Error::kFileReadFailure);
   }
 
-  return fpromise::make_ok_promise(std::move(data));
+  return fpromise::make_ok_promise(MakeAttachmentDataMap(key_, std::move(data)));
 }
 
 void FileBackedProvider::ForceCompletion(const uint64_t ticket, const Error error) {}

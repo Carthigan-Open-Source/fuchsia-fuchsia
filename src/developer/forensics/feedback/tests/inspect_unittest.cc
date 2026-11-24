@@ -34,6 +34,8 @@
 namespace forensics::feedback {
 namespace {
 
+using ::testing::ElementsAre;
+
 class InspectTest : public UnitTestFixture {
  public:
   InspectTest()
@@ -58,12 +60,15 @@ class InspectTest : public UnitTestFixture {
         std::make_unique<feedback_data::InspectDataBudget>(false, &inspect_node_manager_, &cobalt_);
   }
 
-  AttachmentData Run(::fpromise::promise<AttachmentData> promise,
+  AttachmentData Run(::fpromise::promise<AttachmentDataMap> promise,
                      const std::optional<zx::duration> run_loop_for = std::nullopt) {
     AttachmentData attachment(Error::kNotSet);
-    executor_.schedule_task(
-        promise.and_then([&attachment](AttachmentData& result) { attachment = std::move(result); })
-            .or_else([]() { FX_LOGS(FATAL) << "Unexpected branch"; }));
+    executor_.schedule_task(promise
+                                .and_then([&attachment](AttachmentDataMap& result) {
+                                  attachment =
+                                      std::move(result.at(feedback_data::kAttachmentInspect));
+                                })
+                                .or_else([] { FX_LOGS(FATAL) << "Unexpected branch"; }));
 
     if (run_loop_for.has_value()) {
       RunLoopFor(*run_loop_for);
@@ -88,6 +93,12 @@ class InspectTest : public UnitTestFixture {
   std::unique_ptr<stubs::DiagnosticsArchiveBase> inspect_server_;
   std::unique_ptr<RedactorBase> redactor_;
 };
+
+TEST_F(InspectTest, CheckKeys) {
+  Inspect inspect(dispatcher(), services(), std::make_unique<MonotonicBackoff>(), DataBudget(),
+                  GetRedactor());
+  EXPECT_THAT(inspect.GetKeys(), ElementsAre(feedback_data::kAttachmentInspect));
+}
 
 TEST_F(InspectTest, DataBudget) {
   const uint64_t kTicket = 1234;
@@ -199,8 +210,8 @@ TEST_F(InspectTest, GetCalledWithSameTicket) {
   // Expect a crash because a ticket cannot be reused.
   ASSERT_DEATH(
       {
-        const ::fpromise::promise<AttachmentData> attachment1 = inspect.Get(kTicket);
-        const ::fpromise::promise<AttachmentData> attachment2 = inspect.Get(kTicket);
+        const ::fpromise::promise<AttachmentDataMap> attachment1 = inspect.Get(kTicket);
+        const ::fpromise::promise<AttachmentDataMap> attachment2 = inspect.Get(kTicket);
       },
       "Ticket used twice: ");
 }

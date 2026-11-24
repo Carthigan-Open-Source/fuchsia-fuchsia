@@ -22,10 +22,12 @@ namespace forensics::feedback_data {
 
 class StubAttachmentProvider : public feedback::AttachmentProvider {
  public:
-  explicit StubAttachmentProvider(std::string timeout_value);
+  StubAttachmentProvider(feedback::AttachmentKey key, std::string timeout_value);
+
+  feedback::AttachmentKeys GetKeys() const override;
 
   // Returns a promise to the data and allows collection to be terminated early with |ticket|.
-  fpromise::promise<feedback::AttachmentData> Get(uint64_t ticket) override;
+  fpromise::promise<feedback::AttachmentDataMap> Get(uint64_t ticket) override;
 
   // Completes *all* data collection promises successfully using a value of |success_value|, if it
   // hasn't already completed.
@@ -36,6 +38,7 @@ class StubAttachmentProvider : public feedback::AttachmentProvider {
   void ForceCompletion(uint64_t ticket, Error error) override;
 
  private:
+  const feedback::AttachmentKey key_;
   const std::string timeout_value_;
   std::map<uint64_t, fit::callback<void(std::variant<std::string, Error>)>> completers_;
 

@@ -7,6 +7,7 @@
 #include <lib/async/cpp/executor.h>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/testing/gpretty_printers.h"  // IWYU pragma: keep
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/errors.h"
@@ -17,6 +18,7 @@
 #include "src/lib/timekeeper/test_clock.h"
 
 namespace forensics::feedback {
+namespace {
 
 class SinglePreviousBootLogsTest : public UnitTestFixture {
  public:
@@ -46,6 +48,14 @@ class SinglePreviousBootLogsTest : public UnitTestFixture {
   files::ScopedTempDir dir_;
 };
 
+TEST_F(SinglePreviousBootLogsTest, CheckKeys) {
+  SinglePreviousBootLogs previous_boot_log(dispatcher(), Clock(),
+                                           /*delete_previous_boot_log_at=*/std::nullopt,
+                                           "/unused/path");
+  EXPECT_EQ(previous_boot_log.GetKeys(),
+            AttachmentKeys{feedback_data::kAttachmentLogSystemPrevious});
+}
+
 TEST_F(SinglePreviousBootLogsTest, PreviousBootLogDeletedAfterDeviceUptimeThresholdReached) {
   const uint64_t kTicket = 21;
   const std::string path = NewFile();
@@ -58,12 +68,18 @@ TEST_F(SinglePreviousBootLogsTest, PreviousBootLogDeletedAfterDeviceUptimeThresh
 
   RunLoopFor(zx::sec(5));
 
+  bool called = false;
   GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([](const AttachmentData& result) {
-                                    ASSERT_TRUE(result.HasError());
-                                    EXPECT_EQ(result.Error(), Error::kCustom);
+                                  .and_then([&called](const AttachmentDataMap& result) {
+                                    called = true;
+                                    const AttachmentData& data =
+                                        result.at(feedback_data::kAttachmentLogSystemPrevious);
+                                    ASSERT_TRUE(data.HasError());
+                                    EXPECT_EQ(data.Error(), Error::kCustom);
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(called);
 
   // Check that the file is deleted after 5 seconds.
   EXPECT_FALSE(files::IsFile(path));
@@ -76,10 +92,12 @@ TEST_F(SinglePreviousBootLogsTest, ForceCompletionCalledWhenPromiseIsIncomplete)
   SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(), zx::sec(5), path);
 
   AttachmentData attachment(Error::kNotSet);
-  GetExecutor().schedule_task(
-      previous_boot_log_.Get(kTicket)
-          .and_then([&attachment](AttachmentData& res) { attachment = std::move(res); })
-          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
+                                  .and_then([&attachment](AttachmentDataMap& res) {
+                                    attachment = std::move(
+                                        res.at(feedback_data::kAttachmentLogSystemPrevious));
+                                  })
+                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
   previous_boot_log_.ForceCompletion(kTicket, Error::kDefault);
 
@@ -98,9 +116,11 @@ TEST_F(SinglePreviousBootLogsTest, NoPreviousBootLog) {
   SinglePreviousBootLogs previous_boot_log_(dispatcher(), Clock(),
                                             /*delete_previous_boot_log_at=*/std::nullopt, path);
   GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([](const AttachmentData& result) {
-                                    ASSERT_TRUE(result.HasError());
-                                    EXPECT_EQ(result.Error(), Error::kMissingValue);
+                                  .and_then([](const AttachmentDataMap& result) {
+                                    const AttachmentData& data =
+                                        result.at(feedback_data::kAttachmentLogSystemPrevious);
+                                    ASSERT_TRUE(data.HasError());
+                                    EXPECT_EQ(data.Error(), Error::kMissingValue);
                                   })
                                   .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
 
@@ -120,11 +140,12 @@ TEST_F(SinglePreviousBootLogsTest, LazilyDeleted) {
   EXPECT_TRUE(files::IsFile(path));
 
   std::optional<AttachmentData> result = std::nullopt;
-  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([&result](AttachmentData& promise_result) mutable {
-                                    result = std::move(promise_result);
-                                  })
-                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(
+      previous_boot_log_.Get(kTicket)
+          .and_then([&result](AttachmentDataMap& promise_result) mutable {
+            result = std::move(promise_result.at(feedback_data::kAttachmentLogSystemPrevious));
+          })
+          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
   RunLoopUntilIdle();
 
   ASSERT_TRUE(result.has_value());
@@ -133,11 +154,12 @@ TEST_F(SinglePreviousBootLogsTest, LazilyDeleted) {
 
   clock.SetBoot(clock.BootNow() + zx::sec(5));
   result = std::nullopt;
-  GetExecutor().schedule_task(previous_boot_log_.Get(kTicket)
-                                  .and_then([&result](AttachmentData& promise_result) {
-                                    result = std::move(promise_result);
-                                  })
-                                  .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+  GetExecutor().schedule_task(
+      previous_boot_log_.Get(kTicket)
+          .and_then([&result](AttachmentDataMap& promise_result) {
+            result = std::move(promise_result.at(feedback_data::kAttachmentLogSystemPrevious));
+          })
+          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
   RunLoopUntilIdle();
 
   ASSERT_TRUE(result.has_value());
@@ -148,4 +170,5 @@ TEST_F(SinglePreviousBootLogsTest, LazilyDeleted) {
   EXPECT_FALSE(files::IsFile(path));
 }
 
+}  // namespace
 }  // namespace forensics::feedback
