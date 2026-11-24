@@ -13,6 +13,7 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 # ========================
 # Composite driver (DFv2).
@@ -20,10 +21,17 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+dml_outputs(
+    name = "aml-g12-composite-dml",
+    dml = "meta/aml-g12-composite.dml",
+    driver_name = "aml-g12-composite",
+    golden_bind = "meta/aml_composite.bind",
+)
+
 fuchsia_driver_bind_bytecode(
     name = "aml-g12-composite-bind",
     output = "aml-g12-composite.bindbc",
-    rules = "meta/aml_composite.bind",
+    rules = ":aml-g12-composite-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -78,9 +86,9 @@ fuchsia_cc_driver(
 
 fuchsia_driver_component(
     name = "aml-g12-composite-component",
-    bind_bytecode = "aml-g12-composite-bind",
+    bind_bytecode = ":aml-g12-composite-bind",
     driver_lib = ":aml-g12-composite-driver",
-    manifest = "meta/aml-g12-composite.cml",
+    manifest = ":aml-g12-composite-dml.cml",
 )
 
 fuchsia_package(

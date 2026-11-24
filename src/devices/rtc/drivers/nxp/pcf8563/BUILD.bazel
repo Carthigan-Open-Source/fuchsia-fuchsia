@@ -13,6 +13,7 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -23,10 +24,17 @@ FUCHSIA_API_LEVEL = "HEAD"
 
 exports_files(["README.fuchsia"])
 
+dml_outputs(
+    name = "pcf8563-dml",
+    dml = "meta/pcf8563.dml",
+    driver_name = "pcf8563",
+    verify_goldens = False,
+)
+
 fuchsia_driver_bind_bytecode(
     name = "bind_bytecode",
     output = "pcf8563.bindbc",
-    rules = "pcf8563.bind",
+    rules = ":pcf8563-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
     ],
@@ -59,7 +67,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "manifest",
-    src = "meta/pcf8563.cml",
+    src = ":pcf8563-dml.cml",
 )
 
 fuchsia_driver_component(

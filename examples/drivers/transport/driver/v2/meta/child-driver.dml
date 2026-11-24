@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "child-driver",
+    program: {
+        binary: "driver/libdriver-transport-child.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: { service: "fuchsia.hardware.i2cimpl.Service" },
+    },
+    use: [
+        { service: "fuchsia.hardware.i2cimpl.Service" },
+    ],
+    include_inspect: false,
+}

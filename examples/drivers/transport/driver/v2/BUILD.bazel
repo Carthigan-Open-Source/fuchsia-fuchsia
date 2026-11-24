@@ -12,13 +12,21 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "parent-driver-dml",
+    dml = "meta/parent-driver.dml",
+    driver_name = "parent-driver",
+    verify_goldens = False,
+)
 
 fuchsia_driver_bind_bytecode(
     name = "parent-driver-bind-bytecode",
     output = "parent-driver.bindbc",
-    rules = "meta/parent-driver.bind",
+    rules = ":parent-driver-dml.bind",
     deps = [
         "//examples/drivers/bind/bindlib:gizmo.example",
         "@fuchsia_sdk//bind/fuchsia.test",
@@ -51,7 +59,7 @@ fuchsia_driver_component(
     name = "driver_transport_parent",
     bind_bytecode = ":parent-driver-bind-bytecode",
     driver_lib = ":driver-transport-parent",
-    manifest = "meta/parent-driver.cml",
+    manifest = ":parent-driver-dml.cml",
 )
 
 fuchsia_package(
@@ -63,10 +71,17 @@ fuchsia_package(
     visibility = ["//visibility:public"],
 )
 
+dml_outputs(
+    name = "child-driver-dml",
+    dml = "meta/child-driver.dml",
+    driver_name = "child-driver",
+    verify_goldens = False,
+)
+
 fuchsia_driver_bind_bytecode(
     name = "child-driver-bind-bytecode",
     output = "child-driver.bindbc",
-    rules = "meta/child-driver.bind",
+    rules = ":child-driver-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
     ],
@@ -97,7 +112,7 @@ fuchsia_driver_component(
     name = "driver_transport_child",
     bind_bytecode = ":child-driver-bind-bytecode",
     driver_lib = ":driver-transport-child",
-    manifest = "meta/child-driver.cml",
+    manifest = ":child-driver-dml.cml",
 )
 
 fuchsia_package(
