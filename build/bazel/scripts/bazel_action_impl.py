@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import typing as T
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableSet, Sequence, Set
 from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(__file__)
@@ -306,6 +306,101 @@ def _create_buildfiles_genqueries(
     return generated_targets, genquery_build_file
 
 
+def _add_target_label_variants(target_set: MutableSet[str], label: str) -> None:
+    target_set.add(label)
+    target_set.add(build_utils.canonicalize_label(label))
+    target_set.add(build_utils.normalize_label(label))
+
+
+def _remove_target_label_variants(
+    target_set: MutableSet[str], label: str
+) -> None:
+    target_set.discard(label)
+    target_set.discard(build_utils.canonicalize_label(label))
+    target_set.discard(build_utils.normalize_label(label))
+
+
+def _is_target_in(label: str, target_set: Set[str]) -> bool:
+    """Return True if label's canonical form is in a _add_target_label_variants-populated set."""
+    return build_utils.canonicalize_label(label) in target_set
+
+
+def _index_aspect_json_manifests(
+    execroot: Path,
+    manifest_relpaths: Sequence[str],
+    list_field: str,
+) -> dict[str, list[str]]:
+    """Index valid on-disk aspect-generated JSON manifests by target label.
+
+    Reads each candidate manifest file under `execroot`, validates that it
+    contains a canonical main-workspace `"label"` (`"@@//..."`) and a list under
+    `list_field`, and groups valid manifest paths by their canonicalized target
+    label. Missing, truncated, or malformed JSON files (e.g. from an aborted
+    Bazel invocation) and internal `//buildfiles_genquery` manifests are
+    skipped.
+
+    Args:
+        execroot: Path to the Bazel execroot directory.
+        manifest_relpaths: Execroot-relative paths to aspect-generated JSON
+            manifest files (such as `.fuchsia_source_files.json` or
+            `.fuchsia_rust_analyzer_manifest.json`).
+        list_field: Required JSON key holding the manifest's list payload (for
+            example, `"sources"` or `"crate_specs"`), used to verify schema
+            integrity.
+
+    Returns:
+        Dict mapping each canonicalized Bazel target label (`"@@//pkg:target"`)
+        to the list of valid execroot-relative manifest paths for that target.
+    """
+    manifests_by_target: dict[str, list[str]] = {}
+    for manifest_relpath in manifest_relpaths:
+        manifest_file = execroot / manifest_relpath
+        if not manifest_file.is_file():
+            continue
+        try:
+            with manifest_file.open() as f:
+                manifest_json = json.load(f)
+            manifest_label = manifest_json["label"]
+            manifest_entries = manifest_json[list_field]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            continue
+        if (
+            not isinstance(manifest_label, str)
+            or not manifest_label.startswith("@@//")
+            or not isinstance(manifest_entries, list)
+        ):
+            continue
+        if build_utils.normalize_label(manifest_label).startswith(
+            "//buildfiles_genquery"
+        ):
+            continue
+        manifests_by_target.setdefault(
+            build_utils.canonicalize_label(manifest_label), []
+        ).append(manifest_relpath)
+    return manifests_by_target
+
+
+def _are_target_info_outputs_available(
+    workspace: Path, target_info: bazel_action_utils.BazelTargetInfo
+) -> bool:
+    """Return True if target_info has no extra targets and its workspace outputs exist on disk."""
+    if target_info.extra_bazel_targets_file:
+        return False
+    for file_output in target_info.copy_outputs:
+        if not (workspace / file_output.bazel_path).is_file():
+            return False
+    for dir_output in target_info.directory_outputs:
+        src_dir = workspace / dir_output.bazel_path
+        if not src_dir.is_dir():
+            return False
+        if not all((src_dir / tf).is_file() for tf in dir_output.tracked_files):
+            return False
+    for symlink_output in target_info.final_symlink_outputs:
+        if not (workspace / symlink_output.bazel_path).exists():
+            return False
+    return True
+
+
 class BazelActionRunner(object):
     """Used to run Bazel actions and copy all the outputs back to the Ninja outdir.
 
@@ -543,12 +638,13 @@ class BazelActionRunner(object):
                 canonical_requested_targets = {
                     build_utils.canonicalize_label(req) for req in targets
                 }
-                real_successful_targets = {
-                    t
-                    for t in e.successful_targets
-                    if build_utils.canonicalize_label(t)
-                    in canonical_requested_targets
-                }
+                real_successful_targets: set[str] = set()
+                for t in e.successful_targets:
+                    if (
+                        build_utils.canonicalize_label(t)
+                        in canonical_requested_targets
+                    ):
+                        _add_target_label_variants(real_successful_targets, t)
 
                 # If no real requested targets succeeded, re-raise immediately without partial result.
                 if not real_successful_targets or not e.partial_outputs:
@@ -576,74 +672,6 @@ class BazelActionRunner(object):
 
             genquery_files_to_cleanup.extend(genquery_output_map.values())
 
-            if invocation_error is not None:
-                # Drop any target from successful_targets whose genquery or source
-                # manifest did not complete on disk, so we do not generate corrupted
-                # empty depfiles for it.
-                incomplete_targets = set()
-                for t in list(successful_targets):
-                    genquery_file = genquery_output_map.get(t)
-                    source_manifest = (
-                        aspect_manifest_outputs.fuchsia_sources_manifests.get(t)
-                    )
-                    if not (
-                        genquery_file
-                        and genquery_file.is_file()
-                        and source_manifest
-                        and (self.paths.execroot / source_manifest).is_file()
-                    ):
-                        incomplete_targets.add(t)
-                        incomplete_targets.add(
-                            build_utils.canonicalize_label(t)
-                        )
-                        incomplete_targets.add(build_utils.normalize_label(t))
-                successful_targets.difference_update(incomplete_targets)
-                if not any(t in successful_targets for t in targets):
-                    raise invocation_error
-
-                def is_target_successful(label: str) -> bool:
-                    return (
-                        label in successful_targets
-                        or build_utils.canonicalize_label(label)
-                        in successful_targets
-                        or build_utils.normalize_label(label)
-                        in successful_targets
-                    )
-
-                # On a partial batch failure, the Bazel invocation aborted early or some targets
-                # failed. Any unbuilt target's declared outputs (files, packages, directories)
-                # do not exist on disk, and attempting to copy them would raise FileNotFoundError
-                # or corrupt the incremental build state.
-                #
-                # Filter input_files_genqueries and target_infos to only the subset of targets that
-                # actually succeeded and had both their genquery and source manifest completed.
-                # This ensures that depfile generation and file copying only proceed for genuine,
-                # completed outputs.
-                input_files_genqueries = {
-                    t: q
-                    for t, q in input_files_genqueries.items()
-                    if is_target_successful(t)
-                }
-
-                if target_infos:
-                    successful_target_infos = [
-                        ti
-                        for ti in target_infos
-                        if is_target_successful(ti.bazel_target)
-                    ]
-                    outputs, _ = merge_target_info_outputs(
-                        successful_target_infos
-                    )
-                else:
-                    outputs = BazelActionOutputs(
-                        files=[],
-                        directories=[],
-                        packages=[],
-                        final_symlinks=[],
-                        copy_debug_symbols=False,
-                        export_test_packages=False,
-                    )
-
             debug_symbol_manifest_paths = [
                 entry
                 for entry in aspect_manifest_outputs.debug_symbol_manifest_paths
@@ -659,9 +687,136 @@ class BazelActionRunner(object):
                 for p in aspect_manifest_outputs.rust_analyzer_manifest_paths
                 if (self.paths.execroot / p).is_file()
             ]
-            source_files_manifest_paths = (
+            source_files_manifest_paths = list(
                 aspect_manifest_outputs.source_files_manifest_paths
             )
+
+            if invocation_error is not None:
+                # Drop any target from successful_targets whose genquery, source
+                # manifest, or declared workspace outputs did not complete on disk,
+                # so we do not generate corrupted depfiles or fail copying missing outputs.
+                source_manifests_by_target: dict[str, list[str]] = (
+                    _index_aspect_json_manifests(
+                        self.paths.execroot,
+                        source_files_manifest_paths,
+                        "sources",
+                    )
+                    if command == "build"
+                    else {}
+                )
+                rust_manifests_by_target = _index_aspect_json_manifests(
+                    self.paths.execroot,
+                    rust_manifest_paths,
+                    "crate_specs",
+                )
+                target_infos_by_canonical_label: dict[
+                    str, list[bazel_action_utils.BazelTargetInfo]
+                ] = {}
+                if target_infos is not None:
+                    for ti in target_infos:
+                        target_infos_by_canonical_label.setdefault(
+                            build_utils.canonicalize_label(ti.bazel_target), []
+                        ).append(ti)
+
+                verified_targets: set[str] = set()
+                for (
+                    primary_target,
+                    group_targets,
+                ) in action_target_groups.items():
+                    if any(t != primary_target for t in group_targets):
+                        continue
+                    if not _is_target_in(primary_target, successful_targets):
+                        continue
+                    canonical_primary = build_utils.canonicalize_label(
+                        primary_target
+                    )
+                    if command == "build":
+                        genquery_info = input_files_genqueries.get(
+                            primary_target
+                        )
+                        genquery_file = (
+                            genquery_output_map.get(
+                                genquery_info.genquery_target_label
+                            )
+                            if genquery_info is not None
+                            else None
+                        )
+                        source_manifests = source_manifests_by_target.get(
+                            canonical_primary
+                        )
+                        if not (
+                            genquery_file is not None
+                            and genquery_file.is_file()
+                            and source_manifests
+                        ):
+                            continue
+                    if target_infos is not None:
+                        matching_infos = target_infos_by_canonical_label.get(
+                            canonical_primary
+                        )
+                        if not matching_infos or not all(
+                            _are_target_info_outputs_available(
+                                self.paths.workspace, ti
+                            )
+                            for ti in matching_infos
+                        ):
+                            continue
+                    _add_target_label_variants(verified_targets, primary_target)
+
+                successful_targets = verified_targets
+                if not successful_targets:
+                    raise invocation_error
+
+                # On a partial batch failure, the Bazel invocation aborted early or some targets
+                # failed. Any unbuilt target's declared outputs (files, packages, directories)
+                # do not exist on disk, and attempting to copy them would fail or corrupt
+                # the incremental build state.
+                #
+                # Filter genqueries, manifests, and target_infos to only the subset of targets
+                # that actually succeeded and materialized all required outputs on disk.
+                input_files_genqueries = {
+                    t: q
+                    for t, q in input_files_genqueries.items()
+                    if _is_target_in(t, successful_targets)
+                }
+                source_files_manifest_paths = [
+                    relpath
+                    for label, relpaths in source_manifests_by_target.items()
+                    if _is_target_in(label, successful_targets)
+                    for relpath in relpaths
+                ]
+                debug_symbol_manifest_paths = [
+                    entry
+                    for entry in debug_symbol_manifest_paths
+                    if _is_target_in(
+                        entry.partition(",")[0], successful_targets
+                    )
+                ]
+                rust_manifest_paths = [
+                    relpath
+                    for label, relpaths in rust_manifests_by_target.items()
+                    if _is_target_in(label, successful_targets)
+                    for relpath in relpaths
+                ]
+
+                if target_infos is not None:
+                    successful_target_infos = [
+                        ti
+                        for ti in target_infos
+                        if _is_target_in(ti.bazel_target, successful_targets)
+                    ]
+                    outputs, _ = merge_target_info_outputs(
+                        successful_target_infos
+                    )
+                else:
+                    outputs = BazelActionOutputs(
+                        files=[],
+                        directories=[],
+                        packages=[],
+                        final_symlinks=[],
+                        copy_debug_symbols=False,
+                        export_test_packages=False,
+                    )
 
             input_files = {}
             if command == "build":
@@ -692,6 +847,56 @@ class BazelActionRunner(object):
             package_archive_files = self.query_for_package_archives(
                 configured_args, outputs.packages
             )
+            if invocation_error is not None:
+                valid_packages: list[bazel_action_utils.PackageOutput] = []
+                valid_archive_files: list[bazel_action_utils.FileOutput] = []
+                for pkg, archive_fo in zip(
+                    outputs.packages, package_archive_files
+                ):
+                    if (self.paths.workspace / archive_fo.bazel_path).is_file():
+                        valid_packages.append(pkg)
+                        valid_archive_files.append(archive_fo)
+                    else:
+                        _remove_target_label_variants(
+                            successful_targets, pkg.package_label
+                        )
+                        input_files.pop(pkg.package_label, None)
+                        input_files.pop(
+                            build_utils.canonicalize_label(pkg.package_label),
+                            None,
+                        )
+                        input_files.pop(
+                            build_utils.normalize_label(pkg.package_label), None
+                        )
+                if len(valid_packages) != len(outputs.packages):
+                    if not successful_targets:
+                        raise invocation_error
+                    debug_symbol_manifest_paths = [
+                        entry
+                        for entry in debug_symbol_manifest_paths
+                        if _is_target_in(
+                            entry.partition(",")[0], successful_targets
+                        )
+                    ]
+                    rust_manifest_paths = [
+                        relpath
+                        for label, relpaths in rust_manifests_by_target.items()
+                        if _is_target_in(label, successful_targets)
+                        for relpath in relpaths
+                    ]
+                    if target_infos is not None:
+                        outputs, _ = merge_target_info_outputs(
+                            [
+                                ti
+                                for ti in target_infos
+                                if _is_target_in(
+                                    ti.bazel_target, successful_targets
+                                )
+                            ]
+                        )
+                    else:
+                        outputs.packages = valid_packages
+                package_archive_files = valid_archive_files
             outputs.files.extend(package_archive_files)
 
         # Now copy all the outputs.  This is a separate function to help break up the run()
@@ -753,8 +958,9 @@ class BazelActionRunner(object):
             with manifest_path.open() as f:
                 manifest_json = json.load(f)
                 crate_spec_paths.update(
-                    self.paths.execroot / spec
+                    spec_path
                     for spec in manifest_json["crate_specs"]
+                    if (spec_path := self.paths.execroot / spec).is_file()
                 )
 
         rust_crate_specs = (
@@ -1167,11 +1373,14 @@ class BazelActionRunner(object):
             #
             # NOTE: Path to command.log should be stable, because we explicitly set
             # output_base. See https://bazel.build/run/scripts#command-log.
-            verify_error_msg = verify_unknown_gn_targets(
-                (self.paths.output_base / "command.log")
-                .read_text()
-                .splitlines(),
-                targets,
+            command_log = self.paths.output_base / "command.log"
+            verify_error_msg = (
+                verify_unknown_gn_targets(
+                    command_log.read_text().splitlines(),
+                    targets,
+                )
+                if command_log.is_file()
+                else ""
             )
             raise BazelActionError(
                 verify_error_msg or "",
@@ -1319,13 +1528,9 @@ def extract_completed_targets(
         ):
             continue
         if tc.success:
-            successful_targets.add(tc.label)
-            successful_targets.add(build_utils.canonicalize_label(tc.label))
-            successful_targets.add(build_utils.normalize_label(tc.label))
+            _add_target_label_variants(successful_targets, tc.label)
         else:
-            failed_targets.add(tc.label)
-            failed_targets.add(build_utils.canonicalize_label(tc.label))
-            failed_targets.add(build_utils.normalize_label(tc.label))
+            _add_target_label_variants(failed_targets, tc.label)
     # Keep successful_targets and failed_targets strictly disjoint.
     successful_targets.difference_update(failed_targets)
     return successful_targets, failed_targets

@@ -3,14 +3,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import dataclasses
 import json
+import shutil
 import struct
 import tempfile
+import typing as T
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from build.api import debug_symbols
-from build.bazel.scripts import bazel_action_impl, bazel_build_events
+from build.bazel.scripts import (
+    bazel_action_impl,
+    bazel_action_utils,
+    bazel_build_events,
+    build_utils,
+)
 from build.bazel.scripts.bazel_action_utils import BazelTargetInfosMap
 from build.bazel.scripts.bazel_ninja_delayed_actions import (
     DelayedAction,
@@ -24,6 +33,7 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     validate_export_test_packages_owners,
     validate_extra_bazel_targets,
 )
+from build.rbe import rbe_settings
 
 _HOST = "//build/bazel/platforms:linux_x64"
 _FUCHSIA = "//build/bazel/platforms:fuchsia_x64"
@@ -1365,6 +1375,555 @@ class CreateBuildfilesGenqueriesTest(unittest.TestCase):
                 bazel_action_impl._create_buildfiles_genqueries(
                     workspace, {"//src/a:bad": ['//src/a:it\'s_"bad"']}
                 )
+
+
+class BazelActionRunnerPartialFailureTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.fuchsia_dir = Path(self._td.name) / "fuchsia"
+        self.fuchsia_dir.mkdir()
+        (self.fuchsia_dir / ".jiri_manifest").write_text("")
+        build_utils.BazelPaths.write_topdir_config_for_test(
+            self.fuchsia_dir, "gen/build/bazel"
+        )
+
+        self.build_dir = self.fuchsia_dir / "out/default"
+        self.build_dir.mkdir(parents=True)
+        (self.build_dir / "rbe_settings.json").write_text(
+            json.dumps({"final": dataclasses.asdict(rbe_settings.fake())})
+            if hasattr(rbe_settings, "fake")
+            else "{}"
+        )
+        repo_mapping = (
+            self.build_dir / "regenerator_outputs/root_repo_mapping.json"
+        )
+        repo_mapping.parent.mkdir(parents=True)
+        repo_mapping.write_text("{}")
+
+        self.bazel_paths = build_utils.BazelPaths(
+            self.fuchsia_dir, self.build_dir
+        )
+        self.bazel_paths.workspace.mkdir(parents=True)
+        self.bazel_paths.execroot.mkdir(parents=True)
+        (self.bazel_paths.output_base / "external").mkdir(parents=True)
+
+        self.global_args = bazel_action_utils.BazelGlobalArguments(
+            quiet=True,
+            sandbox_debug=False,
+            auto_refresh_compdb=False,
+            rust_sysroot=self.fuchsia_dir / "sysroot",
+            package_tool="package-tool",
+        )
+        self.query_cache = build_utils.BazelQueryCache(
+            self.bazel_paths.workspace / "query_cache"
+        )
+        self.runner = bazel_action_impl.BazelActionRunner(
+            self.bazel_paths, self.global_args, self.query_cache
+        )
+
+    def _write_source(self, rel_path: str, content: str = "// src\n") -> None:
+        for base in (self.fuchsia_dir, self.bazel_paths.workspace):
+            p = base / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+
+    def _write_target_artifacts(
+        self,
+        label: str,
+        *,
+        bazel_out_rel: str | None = None,
+        sources: list[str] | None = None,
+        buildfiles: list[str] | None = None,
+        write_genquery: bool = True,
+        write_source_manifest: bool = True,
+        write_bazel_output: bool = True,
+        write_rust_manifest: bool = False,
+    ) -> dict[str, str]:
+        name = label.split(":")[-1]
+        pkg = label.removeprefix("//").split(":")[0]
+        gq_name = bazel_action_impl.filename_from_target_label(
+            label, "buildfiles.txt"
+        )
+        gq_rel = f"bazel-out/k8-fastbuild/bin/buildfiles_genquery/{gq_name}"
+        src_manifest_rel = (
+            f"bazel-out/k8-fastbuild/bin/{pkg}/{name}.fuchsia_source_files.json"
+        )
+        rust_manifest_rel = f"bazel-out/k8-fastbuild/bin/{pkg}/{name}.fuchsia_rust_analyzer_manifest.json"
+
+        if write_genquery:
+            gq_file = self.bazel_paths.execroot / gq_rel
+            gq_file.parent.mkdir(parents=True, exist_ok=True)
+            gq_file.write_text("\n".join(buildfiles or []) + "\n")
+
+        if write_source_manifest:
+            sm_file = self.bazel_paths.execroot / src_manifest_rel
+            sm_file.parent.mkdir(parents=True, exist_ok=True)
+            sm_file.write_text(
+                json.dumps(
+                    {
+                        "label": build_utils.canonicalize_label(label),
+                        "sources": sources or [],
+                    }
+                )
+            )
+
+        if write_rust_manifest:
+            spec_rel = f"bazel-out/k8-fastbuild/bin/{pkg}/{name}.rust_analyzer_crate_spec.json"
+            spec_file = self.bazel_paths.execroot / spec_rel
+            spec_file.parent.mkdir(parents=True, exist_ok=True)
+            spec_file.write_text(
+                json.dumps(
+                    {
+                        "crate_id": f"id-{name}",
+                        "display_name": name,
+                        "edition": "2024",
+                        "root_module": f"__WORKSPACE__/{pkg}/{name}.rs",
+                        "is_workspace_member": True,
+                        "deps": [],
+                        "cfg": [],
+                        "env": {},
+                        "target": "x86_64-unknown-linux-gnu",
+                        "crate_type": "bin",
+                        "is_test": False,
+                    }
+                )
+            )
+            rm_file = self.bazel_paths.execroot / rust_manifest_rel
+            rm_file.parent.mkdir(parents=True, exist_ok=True)
+            rm_file.write_text(
+                json.dumps(
+                    {
+                        "label": build_utils.canonicalize_label(label),
+                        "crate_specs": [spec_rel],
+                    }
+                )
+            )
+
+        if bazel_out_rel and write_bazel_output:
+            out_file = self.bazel_paths.workspace / bazel_out_rel
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(f"built:{label}")
+
+        return {
+            "gq_label": f"@@//buildfiles_genquery:{gq_name}",
+            "gq_rel": gq_rel,
+            "src_manifest_rel": src_manifest_rel,
+            "rust_manifest_rel": rust_manifest_rel,
+        }
+
+    @staticmethod
+    def _bep_events_for_target(
+        label: str,
+        *,
+        success: bool,
+        gq_label: str | None = None,
+        gq_rel: str | None = None,
+        src_manifest_rel: str | None = None,
+        rust_manifest_rel: str | None = None,
+    ) -> list[dict[str, T.Any]]:
+        events: list[dict[str, T.Any]] = [
+            {
+                "id": {"targetCompleted": {"label": label}},
+                "completed": {"success": success},
+            }
+        ]
+        if src_manifest_rel is not None:
+            set_id = f"src-{label}"
+            events.extend(
+                [
+                    {
+                        "id": {"namedSet": {"id": set_id}},
+                        "namedSetOfFiles": {
+                            "files": [{"name": src_manifest_rel}]
+                        },
+                    },
+                    {
+                        "id": {
+                            "targetCompleted": {
+                                "label": label,
+                                "aspect": "//build/bazel/aspects:source_files.bzl%generate_source_files_manifest",
+                            }
+                        },
+                        "completed": {
+                            "success": True,
+                            "outputGroup": [
+                                {
+                                    "name": "fuchsia_sources_manifest",
+                                    "fileSets": [{"id": set_id}],
+                                }
+                            ],
+                        },
+                    },
+                ]
+            )
+        if rust_manifest_rel is not None:
+            rust_set_id = f"rust-{label}"
+            events.extend(
+                [
+                    {
+                        "id": {"namedSet": {"id": rust_set_id}},
+                        "namedSetOfFiles": {
+                            "files": [{"name": rust_manifest_rel}]
+                        },
+                    },
+                    {
+                        "id": {
+                            "targetCompleted": {
+                                "label": label,
+                                "aspect": "//build/bazel/aspects:rust_analyzer.bzl%generate_rust_analyzer_manifest",
+                            }
+                        },
+                        "completed": {
+                            "success": True,
+                            "outputGroup": [
+                                {
+                                    "name": "fuchsia_rust_analyzer_manifest",
+                                    "fileSets": [{"id": rust_set_id}],
+                                }
+                            ],
+                        },
+                    },
+                ]
+            )
+        if gq_label is not None and gq_rel is not None:
+            gq_set_id = f"gq-{label}"
+            events.extend(
+                [
+                    {
+                        "id": {"namedSet": {"id": gq_set_id}},
+                        "namedSetOfFiles": {"files": [{"name": gq_rel}]},
+                    },
+                    {
+                        "id": {"targetCompleted": {"label": gq_label}},
+                        "completed": {
+                            "success": True,
+                            "outputGroup": [
+                                {
+                                    "name": "default",
+                                    "fileSets": [{"id": gq_set_id}],
+                                }
+                            ],
+                        },
+                    },
+                ]
+            )
+        return events
+
+    def _mock_failed_bazel_run(
+        self, events: list[dict[str, T.Any]]
+    ) -> T.Callable[..., build_utils.CommandResult]:
+        def _fake_run(
+            cmd_args: list[str], **_kwargs: T.Any
+        ) -> build_utils.CommandResult:
+            for arg in cmd_args:
+                if arg.startswith("--build_event_json_file="):
+                    bep_path = Path(arg.partition("=")[2])
+                    bep_path.write_text(
+                        "\n".join(json.dumps(e) for e in events) + "\n"
+                    )
+            return build_utils.CommandResult(returncode=1)
+
+        return _fake_run
+
+    def test_partial_batch_failure_recovers_succeeded_target(self) -> None:
+        self._write_source("pkg/BUILD.bazel")
+        self._write_source("pkg/good.rs")
+        self._write_source("pkg/bad.rs")
+
+        good_meta = self._write_target_artifacts(
+            "//pkg:good",
+            bazel_out_rel="bazel-bin/pkg/good_bin",
+            sources=["pkg/good.rs"],
+            buildfiles=["//pkg:BUILD.bazel"],
+            write_rust_manifest=True,
+        )
+        # Simulate source_files.bzl and rust_analyzer.bzl aspects succeeding for
+        # //pkg:bad even though compiling //pkg:bad failed (reproducing b/588350904).
+        bad_meta = self._write_target_artifacts(
+            "//pkg:bad",
+            bazel_out_rel="bazel-bin/pkg/bad_bin",
+            sources=["pkg/bad.rs"],
+            buildfiles=["//pkg:BUILD.bazel"],
+            write_bazel_output=False,
+            write_rust_manifest=True,
+        )
+
+        good_dst = self.build_dir / "obj/pkg/good_bin"
+        bad_dst = self.build_dir / "obj/pkg/bad_bin"
+        target_infos = [
+            bazel_action_utils.BazelTargetInfo(
+                bazel_target="//pkg:good",
+                bazel_platform_label=_HOST,
+                bazel_platform_config="host",
+                ninja_depfile=str(self.build_dir / "gen/good.d"),
+                gn_targets_manifest=str(self.build_dir / "gen/good.manifest"),
+                stamp_path=str(self.build_dir / "obj/good.stamp"),
+                copy_outputs=[
+                    bazel_action_utils.FileOutput(
+                        bazel_path="bazel-bin/pkg/good_bin",
+                        ninja_path=str(good_dst),
+                    )
+                ],
+            ),
+            bazel_action_utils.BazelTargetInfo(
+                bazel_target="//pkg:bad",
+                bazel_platform_label=_HOST,
+                bazel_platform_config="host",
+                ninja_depfile=str(self.build_dir / "gen/bad.d"),
+                gn_targets_manifest=str(self.build_dir / "gen/bad.manifest"),
+                stamp_path=str(self.build_dir / "obj/bad.stamp"),
+                copy_outputs=[
+                    bazel_action_utils.FileOutput(
+                        bazel_path="bazel-bin/pkg/bad_bin",
+                        ninja_path=str(bad_dst),
+                    )
+                ],
+            ),
+        ]
+        merged_outputs, _ = bazel_action_impl.merge_target_info_outputs(
+            target_infos
+        )
+
+        events = self._bep_events_for_target(
+            "//pkg:good",
+            success=True,
+            gq_label=good_meta["gq_label"],
+            gq_rel=good_meta["gq_rel"],
+            src_manifest_rel=good_meta["src_manifest_rel"],
+            rust_manifest_rel=good_meta["rust_manifest_rel"],
+        ) + self._bep_events_for_target(
+            "//pkg:bad",
+            success=False,
+            gq_label=bad_meta["gq_label"],
+            gq_rel=bad_meta["gq_rel"],
+            src_manifest_rel=bad_meta["src_manifest_rel"],
+            rust_manifest_rel=bad_meta["rust_manifest_rel"],
+        )
+
+        with mock.patch.object(
+            self.runner.launcher,
+            "run_bazel_command",
+            autospec=True,
+            side_effect=self._mock_failed_bazel_run(events),
+        ):
+            with self.assertRaises(bazel_action_impl.BazelActionError) as ctx:
+                self.runner.run(
+                    command="build",
+                    platform_config="host",
+                    platform_label=_HOST,
+                    action_target_groups={
+                        "//pkg:good": ("//pkg:good",),
+                        "//pkg:bad": ("//pkg:bad",),
+                    },
+                    outputs=merged_outputs,
+                    time_profile=build_utils.TimeProfile(),
+                    target_infos=target_infos,
+                )
+
+        err = ctx.exception
+        self.assertIsNotNone(err.partial_action_result)
+        assert err.partial_action_result is not None
+        self.assertTrue(good_dst.is_file())
+        self.assertFalse(bad_dst.exists())
+        self.assertIn("//pkg:good", err.successful_targets)
+        self.assertNotIn("//pkg:bad", err.successful_targets)
+        self.assertIn("//pkg:bad", err.failed_targets)
+        self.assertIn("//pkg:good", err.partial_action_result.source_files)
+        self.assertNotIn("//pkg:bad", err.partial_action_result.source_files)
+        self.assertEqual(
+            [c["display_name"] for c in err.partial_action_result.rust_crates],
+            ["good"],
+        )
+        self.assertFalse(
+            (self.bazel_paths.workspace / "buildfiles_genquery").exists()
+        )
+
+    def test_partial_batch_failure_drops_incomplete_targets(self) -> None:
+        self._write_source("pkg/BUILD.bazel")
+        self._write_source("pkg/src.rs")
+
+        for case_name, artifact_kwargs in (
+            ("missing_genquery", {"write_genquery": False}),
+            ("missing_source_manifest", {"write_source_manifest": False}),
+            ("missing_bazel_output", {"write_bazel_output": False}),
+        ):
+            with self.subTest(case=case_name):
+                shutil.rmtree(
+                    self.bazel_paths.execroot / "bazel-out", ignore_errors=True
+                )
+                shutil.rmtree(
+                    self.bazel_paths.workspace / "bazel-bin", ignore_errors=True
+                )
+                inc_meta = self._write_target_artifacts(
+                    "//pkg:incomplete",
+                    bazel_out_rel="bazel-bin/pkg/inc_bin",
+                    sources=["pkg/src.rs"],
+                    buildfiles=["//pkg:BUILD.bazel"],
+                    **artifact_kwargs,
+                )
+                inc_dst = self.build_dir / f"obj/pkg/{case_name}_bin"
+                target_infos = [
+                    bazel_action_utils.BazelTargetInfo(
+                        bazel_target="//pkg:incomplete",
+                        bazel_platform_label=_HOST,
+                        bazel_platform_config="host",
+                        ninja_depfile=str(self.build_dir / "gen/inc.d"),
+                        gn_targets_manifest=str(
+                            self.build_dir / "gen/inc.manifest"
+                        ),
+                        stamp_path=str(self.build_dir / "obj/inc.stamp"),
+                        copy_outputs=[
+                            bazel_action_utils.FileOutput(
+                                bazel_path="bazel-bin/pkg/inc_bin",
+                                ninja_path=str(inc_dst),
+                            )
+                        ],
+                    ),
+                ]
+                merged_outputs, _ = bazel_action_impl.merge_target_info_outputs(
+                    target_infos
+                )
+                events = self._bep_events_for_target(
+                    "//pkg:incomplete",
+                    success=True,
+                    gq_label=inc_meta["gq_label"],
+                    gq_rel=inc_meta["gq_rel"],
+                    src_manifest_rel=inc_meta["src_manifest_rel"],
+                ) + self._bep_events_for_target("//pkg:bad", success=False)
+
+                with mock.patch.object(
+                    self.runner.launcher,
+                    "run_bazel_command",
+                    autospec=True,
+                    side_effect=self._mock_failed_bazel_run(events),
+                ):
+                    with self.assertRaises(
+                        bazel_action_impl.BazelActionError
+                    ) as ctx:
+                        self.runner.run(
+                            command="build",
+                            platform_config="host",
+                            platform_label=_HOST,
+                            action_target_groups={
+                                "//pkg:incomplete": ("//pkg:incomplete",),
+                                "//pkg:bad": ("//pkg:bad",),
+                            },
+                            outputs=merged_outputs,
+                            time_profile=build_utils.TimeProfile(),
+                            target_infos=target_infos,
+                        )
+
+                self.assertIsNone(ctx.exception.partial_action_result)
+                self.assertFalse(inc_dst.exists())
+
+    def test_partial_batch_failure_excludes_extra_targets_and_test_package_export(
+        self,
+    ) -> None:
+        self._write_source("pkg/BUILD.bazel")
+        self._write_source("pkg/good.cc")
+
+        good_meta = self._write_target_artifacts(
+            "//pkg:good",
+            bazel_out_rel="bazel-bin/pkg/good_bin",
+            sources=["pkg/good.cc"],
+            buildfiles=["//pkg:BUILD.bazel"],
+        )
+        stamp_meta = self._write_target_artifacts(
+            "//build/bazel/target_tests:target_tests_stamp",
+            bazel_out_rel="bazel-bin/target_tests.stamp",
+            sources=[],
+            buildfiles=["//pkg:BUILD.bazel"],
+        )
+
+        good_dst = self.build_dir / "obj/pkg/good_bin"
+        stamp_dst = self.build_dir / "target_tests.stamp"
+        target_infos = [
+            bazel_action_utils.BazelTargetInfo(
+                bazel_target="//pkg:good",
+                bazel_platform_label=_FUCHSIA,
+                bazel_platform_config="fuchsia",
+                ninja_depfile=str(self.build_dir / "gen/good.d"),
+                gn_targets_manifest=str(self.build_dir / "gen/good.manifest"),
+                stamp_path=str(self.build_dir / "obj/good.stamp"),
+                copy_outputs=[
+                    bazel_action_utils.FileOutput(
+                        bazel_path="bazel-bin/pkg/good_bin",
+                        ninja_path=str(good_dst),
+                    )
+                ],
+            ),
+            bazel_action_utils.BazelTargetInfo(
+                bazel_target="//build/bazel/target_tests:target_tests_stamp",
+                bazel_platform_label=_FUCHSIA,
+                bazel_platform_config="fuchsia",
+                ninja_depfile=str(self.build_dir / "gen/tests.d"),
+                gn_targets_manifest=str(self.build_dir / "gen/tests.manifest"),
+                stamp_path=str(self.build_dir / "obj/tests.stamp"),
+                extra_bazel_targets_file="bazel_target_test_suites_to_build.txt",
+                export_test_packages=True,
+                copy_outputs=[
+                    bazel_action_utils.FileOutput(
+                        bazel_path="bazel-bin/target_tests.stamp",
+                        ninja_path=str(stamp_dst),
+                    )
+                ],
+            ),
+        ]
+        merged_outputs, _ = bazel_action_impl.merge_target_info_outputs(
+            target_infos
+        )
+
+        events = (
+            self._bep_events_for_target(
+                "//pkg:good",
+                success=True,
+                gq_label=good_meta["gq_label"],
+                gq_rel=good_meta["gq_rel"],
+                src_manifest_rel=good_meta["src_manifest_rel"],
+            )
+            + self._bep_events_for_target(
+                "//build/bazel/target_tests:target_tests_stamp",
+                success=True,
+                gq_label=stamp_meta["gq_label"],
+                gq_rel=stamp_meta["gq_rel"],
+                src_manifest_rel=stamp_meta["src_manifest_rel"],
+            )
+            + self._bep_events_for_target("//suite:failing_test", success=False)
+        )
+
+        with mock.patch.object(
+            self.runner.launcher,
+            "run_bazel_command",
+            autospec=True,
+            side_effect=self._mock_failed_bazel_run(events),
+        ):
+            with self.assertRaises(bazel_action_impl.BazelActionError) as ctx:
+                self.runner.run(
+                    command="build",
+                    platform_config="fuchsia",
+                    platform_label=_FUCHSIA,
+                    action_target_groups={
+                        "//pkg:good": ("//pkg:good",),
+                        "//build/bazel/target_tests:target_tests_stamp": (
+                            "//build/bazel/target_tests:target_tests_stamp",
+                            "//suite:tests",
+                        ),
+                    },
+                    outputs=merged_outputs,
+                    time_profile=build_utils.TimeProfile(),
+                    target_infos=target_infos,
+                )
+
+        err = ctx.exception
+        self.assertIsNotNone(err.partial_action_result)
+        self.assertTrue(good_dst.is_file())
+        self.assertFalse(stamp_dst.exists())
+        self.assertIn("//pkg:good", err.successful_targets)
+        self.assertNotIn(
+            "//build/bazel/target_tests:target_tests_stamp",
+            err.successful_targets,
+        )
 
 
 if __name__ == "__main__":
