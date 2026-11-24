@@ -2,11 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":diagnostics-assertions-tests"],
+    visibility = ["//src/lib/diagnostics:__pkg__"],
 )
 
 rustc_library(
@@ -19,6 +23,7 @@ rustc_library(
         "//src/lib/fuchsia",
     ],
     version = "0.1.0",
+    visibility = ["//:__subpackages__"],
     with_unit_tests = True,
     deps = [
         "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
@@ -34,4 +39,11 @@ alias(
     name = "rust",
     testonly = True,
     actual = ":diagnostics-assertions",
+    visibility = ["//:__subpackages__"],
+)
+
+fx_unittest_package(
+    name = "diagnostics-assertions-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":diagnostics-assertions_test"],
 )
