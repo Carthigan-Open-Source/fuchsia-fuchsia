@@ -21,12 +21,14 @@ def main() -> int:
     parser.add_argument("build_dir", type=str, help="The build directory.")
     args = parser.parse_args()
     build_dir = Path(args.build_dir).resolve()
-    # LINT.IfChange(bazel_device_tests_debug_symbols_json)
     manifest_files = [
+        # LINT.IfChange(bazel_host_tests_debug_symbols_json)
         build_dir / "bazel_host_tests.debug_symbols.json",
+        # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:bazel_host_tests_debug_symbols_json)
+        # LINT.IfChange(bazel_device_tests_debug_symbols_json)
         build_dir / "bazel_device_tests.debug_symbols.json",
+        # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:bazel_device_tests_debug_symbols_json)
     ]
-    # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:bazel_device_tests_debug_symbols_json)
     existing_manifests = [f for f in manifest_files if f.exists()]
     if not existing_manifests:
         print("Manifest file not found", file=sys.stderr)

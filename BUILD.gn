@@ -671,10 +671,7 @@ build_api_module("debug_symbols") {
     "debug_symbol_files",
     "debug_symbol_manifests",
   ]
-  deps = [
-    ":default",
-    "//:bazel_host_test_suites",
-  ]
+  deps = [ ":default" ]
 }
 
 # Lists the board configurations that are defined in this build.
@@ -1513,16 +1510,6 @@ generated_file("bazel_host_test_suites") {
            # Pull in tests from the non-device type-specific test groups.
            "//:host_tests",
          ]
-  metadata = {
-    debug_symbol_manifests = [
-      {
-        label = get_label_info(":$target_name", "label_no_toolchain")
-        manifest =
-            rebase_path("${root_build_dir}/bazel_host_tests.debug_symbols.json",
-                        root_build_dir)
-      },
-    ]
-  }
 }
 
 # Collect labels of ungrouped Bazel test_suite() and fx_test() targets that run
@@ -2453,10 +2440,7 @@ group("target_tests") {
   testonly = true
   visibility = [ ":*" ]
 
-  deps = [
-    "//build/bazel/target_tests",
-    "//build/bazel/target_tests:debug_symbols",
-  ]
+  deps = [ "//build/bazel/target_tests" ]
 }
 
 # Can be any test-type. This is for local-developer use only.  It is not for use

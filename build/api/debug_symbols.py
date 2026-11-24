@@ -651,6 +651,7 @@ class DebugSymbolExporter(object):
         # a proper GNU BuildID note). "debug" paths will be relative to the output
         # directory.
         self._debug_symbols: list[DebugSymbolEntryType] = []
+        self._debug_symbols_by_build_id: dict[str, DebugSymbolEntryType] = {}
 
     def parse_debug_symbols(
         self, debug_entries: list[DebugSymbolEntryType]
@@ -678,7 +679,9 @@ class DebugSymbolExporter(object):
                 continue
 
             label = entry.get("label", "")
-            if build_id not in self._build_ids_to_labels or label:
+            if build_id not in self._build_ids_to_labels or (
+                not self._build_ids_to_labels[build_id] and label
+            ):
                 self._build_ids_to_labels[build_id] = label
             if entry["os"] == "fuchsia":
                 self._fuchsia_build_ids.add(build_id)
@@ -688,7 +691,8 @@ class DebugSymbolExporter(object):
                 Path(".build-id") / build_id[:2] / f"{build_id[2:]}.debug"
             )
             debug_src_path = self._build_dir / entry["debug"]
-            self._symlink_map[debug_dst_path] = debug_src_path
+            if debug_dst_path not in self._symlink_map:
+                self._symlink_map[debug_dst_path] = debug_src_path
 
             # If a stripped file is provided, add a symlink to it as well.
             if entry.get("stripped", "") != "":
@@ -696,7 +700,8 @@ class DebugSymbolExporter(object):
                 stripped_dst_path = (
                     Path(".build-id") / build_id[:2] / f"{build_id[2:]}"
                 )
-                self._symlink_map[stripped_dst_path] = stripped_src_path
+                if stripped_dst_path not in self._symlink_map:
+                    self._symlink_map[stripped_dst_path] = stripped_src_path
 
             # If a breakpad file path is provided by the entry, record a .sym symlink in the
             # map. Otherwise, add an entry in breakpad_map to ensure a breakpad symbol
@@ -707,10 +712,11 @@ class DebugSymbolExporter(object):
             )
             breakpad_file = entry.get("breakpad")
             if breakpad_file:
-                self._symlink_map[breakpad_dst_path] = (
-                    self._build_dir / breakpad_file
-                )
-                self._breakpad_map.pop(breakpad_dst_path, None)
+                if breakpad_dst_path not in self._symlink_map:
+                    self._symlink_map[breakpad_dst_path] = (
+                        self._build_dir / breakpad_file
+                    )
+                    self._breakpad_map.pop(breakpad_dst_path, None)
             elif (
                 entry["os"] == "fuchsia"
                 and self._dump_syms_tool
@@ -722,8 +728,11 @@ class DebugSymbolExporter(object):
             gsym_dst_path = Path(str(debug_dst_path).replace(".debug", ".gsym"))
             gsym_file = entry.get("gsym")
             if gsym_file:
-                self._symlink_map[gsym_dst_path] = self._build_dir / gsym_file
-                self._gsym_map.pop(gsym_dst_path, None)
+                if gsym_dst_path not in self._symlink_map:
+                    self._symlink_map[gsym_dst_path] = (
+                        self._build_dir / gsym_file
+                    )
+                    self._gsym_map.pop(gsym_dst_path, None)
             elif (
                 entry["os"] == "fuchsia"
                 and self._gsymutil_tool
@@ -748,7 +757,27 @@ class DebugSymbolExporter(object):
             ):
                 debug_symbol["breakpad"] = str(breakpad_dst_path)
             debug_symbol.pop("elf_build_id_file", None)
-            self._debug_symbols.append(debug_symbol)
+
+            # Deduplicate exported entries by BuildID so distinct build
+            # configurations (for example, --config=host and cfg = "exec") that
+            # produce identical BuildIDs do not emit duplicate .build-id paths.
+            existing_symbol = self._debug_symbols_by_build_id.get(build_id)
+            if existing_symbol is None:
+                self._debug_symbols_by_build_id[build_id] = debug_symbol
+                self._debug_symbols.append(debug_symbol)
+            else:
+                for key in (
+                    "cpu",
+                    "label",
+                    "dest_path",
+                    "stripped",
+                    "breakpad",
+                    "gsym",
+                ):
+                    if not existing_symbol.get(key) and (
+                        value := debug_symbol.get(key)
+                    ):
+                        existing_symbol[key] = value
 
     def get_debug_symbols_to_build_id_copies(
         self, build_id_dir: Path | str

@@ -30,6 +30,7 @@ class BuildApiModulesFilterTest(unittest.TestCase):
             "gen/bar",
             "obj/build/images/fuchsia/product_bundle/product_bundle.json",
             "obj/some_prebuilt_package/qux.debug_symbols.json",
+            "obj/build/bazel/host_tests/host_tests.debug_symbols.json",
         ]
         ninja_sources = [
             "../../src/foo.cc",
@@ -137,6 +138,18 @@ class BuildApiModulesFilterTest(unittest.TestCase):
                             "label": "//build/toolchain/runtime:shared-rust-libstd-deps(//build/toolchain/fuchsia:arm64-shared)",
                             "os": "fuchsia",
                         },
+                        {
+                            "manifest": "bazel_host_tests.debug_symbols.json",
+                            "label": "//:bazel_host_test_suites",
+                        },
+                        {
+                            "manifest": "obj/build/bazel/host_tests/host_tests.debug_symbols.json",
+                            "label": "//build/bazel/host_tests:host_tests",
+                        },
+                        {
+                            "manifest": "obj/build/bazel/target_tests/target_tests.debug_symbols.json",
+                            "label": "//build/bazel/target_tests:target_tests",
+                        },
                     ],
                     [
                         {
@@ -155,6 +168,10 @@ class BuildApiModulesFilterTest(unittest.TestCase):
                             "debug": "../../prebuilt/third_party/zoom/bin",
                             "label": "//prebuilt/third_party/zoom(//build/toolchain:host_x64)",
                             "os": "linux",
+                        },
+                        {
+                            "label": "//build/bazel/host_tests:host_tests",
+                            "manifest": "obj/build/bazel/host_tests/host_tests.debug_symbols.json",
                         },
                         {
                             "breakpad": "../../prebuilt/third_party/rust/linux-x64/lib/debug/.build-id/b2/9e5a6d40fb2c76081f0d86fe458e33ba253cfe.sym",

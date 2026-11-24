@@ -1654,6 +1654,133 @@ with open(args.out_file, "wt") as f:
                 sym_file.read_text(), "MODULE Linux x86_64 aabbcc libfoo.so"
             )
 
+    def test_export_debug_symbols_deduplicates_by_build_id(self) -> None:
+        build_id = "11223344556677889900"
+        host_bin = self._root / "x86_64-opt" / "tool"
+        exec_bin = self._root / "linux_x64-opt-exec" / "tool"
+        exec_stripped = self._root / "linux_x64-opt-exec" / "tool.stripped"
+        for p in (host_bin, exec_bin, exec_stripped):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(generate_elf_with_build_id(bytes.fromhex(build_id)))
+
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "cpu": "",
+                    "debug": "x86_64-opt/tool",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": "linux_x64-opt-exec/tool",
+                    "stripped": "linux_x64-opt-exec/tool.stripped",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:exec_tool",
+                    "os": "linux",
+                },
+            ]
+        )
+
+        output_dir = self._root / "out_dedup_build_id"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        exported_debug_symbols = json.loads(
+            (output_dir / "debug_symbols.json").read_text()
+        )
+        self.assertEqual(
+            exported_debug_symbols,
+            [
+                {
+                    "cpu": "x64",
+                    "debug": ".build-id/11/223344556677889900.debug",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                    "stripped": ".build-id/11/223344556677889900",
+                }
+            ],
+        )
+        self.assertEqual(
+            json.loads((output_dir / "build-ids.json").read_text()),
+            {build_id: "@@//tools:my_tool"},
+        )
+        debug_symlink = (
+            output_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+        )
+        self.assertTrue(debug_symlink.is_symlink())
+        self.assertEqual(debug_symlink.resolve(), host_bin.resolve())
+        stripped_symlink = (
+            output_dir / ".build-id" / build_id[:2] / build_id[2:]
+        )
+        self.assertTrue(stripped_symlink.is_symlink())
+        self.assertEqual(stripped_symlink.resolve(), exec_stripped.resolve())
+
+    def test_export_debug_symbols_deduplicates_by_build_id_backfills_label(
+        self,
+    ) -> None:
+        build_id = "aabbccddeeff99887766"
+        unlabeled_bin = self._root / "unlabeled" / "tool"
+        labeled_bin = self._root / "x86_64-opt" / "tool"
+        for p in (unlabeled_bin, labeled_bin):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(generate_elf_with_build_id(bytes.fromhex(build_id)))
+
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "cpu": "x64",
+                    "debug": "unlabeled/tool",
+                    "elf_build_id": build_id,
+                    "label": "",
+                    "os": "linux",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": "x86_64-opt/tool",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                },
+            ]
+        )
+
+        output_dir = self._root / "out_dedup_backfill_label"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        self.assertEqual(
+            json.loads((output_dir / "debug_symbols.json").read_text()),
+            [
+                {
+                    "cpu": "x64",
+                    "debug": ".build-id/aa/bbccddeeff99887766.debug",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                }
+            ],
+        )
+        self.assertEqual(
+            json.loads((output_dir / "build-ids.json").read_text()),
+            {build_id: "@@//tools:my_tool"},
+        )
+        debug_symlink = (
+            output_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+        )
+        self.assertTrue(debug_symlink.is_symlink())
+        self.assertEqual(debug_symlink.resolve(), unlabeled_bin.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

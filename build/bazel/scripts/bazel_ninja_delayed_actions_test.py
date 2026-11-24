@@ -26,6 +26,7 @@ from build.bazel.scripts.bazel_ninja_delayed_actions import (
     DelayedActionsResponse,
     DelayedActionStatus,
     TargetWithPlatform,
+    compute_debug_symbols_by_owner,
     compute_per_action_statuses,
     compute_sources_by_owner,
     read_extra_bazel_targets,
@@ -190,6 +191,64 @@ class ValidateExtraBazelTargetsTest(unittest.TestCase):
             _target_infos(("//a:stamp", _HOST), ("//b:stamp", _FUCHSIA)),
         )
 
+    def test_shorthand_and_qualified_labels_detected_as_overlap(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, r"is both declared by a bazel_action\(\)"
+        ):
+            validate_extra_bazel_targets(
+                {
+                    TargetWithPlatform(
+                        "//build/bazel/host_tests:stamp", _HOST
+                    ): ["//foo/tests"]
+                },
+                _target_infos(
+                    ("//build/bazel/host_tests:stamp", _HOST),
+                    ("//foo/tests:tests", _HOST),
+                ),
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, r"is both declared by a bazel_action\(\)"
+        ):
+            validate_extra_bazel_targets(
+                {
+                    TargetWithPlatform(
+                        "//build/bazel/host_tests:stamp", _HOST
+                    ): ["@//foo/bar:bar"]
+                },
+                _target_infos(
+                    ("//build/bazel/host_tests:stamp", _HOST),
+                    ("//foo/bar", _HOST),
+                ),
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, r"is named by the extra_bazel_targets_file"
+        ):
+            validate_extra_bazel_targets(
+                {
+                    TargetWithPlatform("//a:stamp", _HOST): ["//foo/tests"],
+                    TargetWithPlatform("//b:stamp", _HOST): [
+                        "@//foo/tests:tests"
+                    ],
+                },
+                _target_infos(("//a:stamp", _HOST), ("//b:stamp", _HOST)),
+            )
+
+    def test_multiple_extra_targets_owners_on_same_platform_disallowed(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(
+            ValueError, r"At most one bazel_action\(\) per platform"
+        ):
+            validate_extra_bazel_targets(
+                {
+                    TargetWithPlatform("//a:stamp", _HOST): ["//foo:tests"],
+                    TargetWithPlatform("//b:stamp", _HOST): ["//bar:tests"],
+                },
+                _target_infos(("//a:stamp", _HOST), ("//b:stamp", _HOST)),
+            )
+
 
 class ValidateExportTestPackagesOwnersTest(unittest.TestCase):
     def _infos(self, *exporters: str) -> BazelTargetInfosMap:
@@ -311,6 +370,221 @@ class ComputeSourcesByOwnerTest(unittest.TestCase):
         ):
             compute_sources_by_owner(
                 {"//foo:foo_test": ["foo_test.cc"]},
+                ["//a:stamp"],
+                {},
+                _HOST,
+            )
+
+    def test_unqualified_and_prefixed_labels_match_owners(self) -> None:
+        bar_owner = TargetWithPlatform("//src/foo/bar", _FUCHSIA)
+        tests_owner = TargetWithPlatform("//target_tests:stamp", _FUCHSIA)
+        self.assertEqual(
+            compute_sources_by_owner(
+                {
+                    "//src/foo/bar:bar": ["bar.cc"],
+                    "//foo/tests:tests": ["foo/tests/BUILD.bazel"],
+                    "//bar:tests": ["bar/BUILD.bazel"],
+                },
+                ["//src/foo/bar", "//target_tests:stamp"],
+                {tests_owner: ["//foo/tests", "@//bar:tests"]},
+                _FUCHSIA,
+            ),
+            {
+                bar_owner: ["bar.cc"],
+                tests_owner: ["foo/tests/BUILD.bazel", "bar/BUILD.bazel"],
+            },
+        )
+
+
+class ComputeDebugSymbolsByOwnerTest(unittest.TestCase):
+    def test_requested_targets_own_their_own_debug_symbols(self) -> None:
+        a_entry = {"debug": "obj/a", "elf_build_id": "aaaa"}
+        b_entry = {"debug": "obj/b", "elf_build_id": "bbbb"}
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {"//a:stamp": [a_entry], "//b:stamp": [b_entry]},
+                ["//a:stamp", "//b:stamp"],
+                {},
+                _HOST,
+            ),
+            {
+                TargetWithPlatform("//a:stamp", _HOST): [a_entry],
+                TargetWithPlatform("//b:stamp", _HOST): [b_entry],
+            },
+        )
+
+    def test_unqualified_requested_owner_matches_bep_label(self) -> None:
+        bar_entry = {"debug": "obj/bar", "elf_build_id": "bbbb"}
+        test_entry = {"debug": "obj/test", "elf_build_id": "cccc"}
+        bar_owner = TargetWithPlatform("//src/foo/bar", _FUCHSIA)
+        tests_owner = TargetWithPlatform("//target_tests:stamp", _FUCHSIA)
+
+        # Unbatched targeted build must match without raising ValueError.
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {"//src/foo/bar:bar": [bar_entry]},
+                ["//src/foo/bar"],
+                {},
+                _FUCHSIA,
+            ),
+            {bar_owner: [bar_entry]},
+        )
+
+        # Batched alongside an extra_bazel_targets_file action must not leak
+        # //src/foo/bar:bar into target_tests via fallback_owners.
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {
+                    "//src/foo/bar:bar": [bar_entry],
+                    "//some/suite:test": [test_entry],
+                },
+                ["//src/foo/bar", "//target_tests:stamp"],
+                {tests_owner: ["//some/suite"]},
+                _FUCHSIA,
+            ),
+            {
+                bar_owner: [bar_entry],
+                tests_owner: [test_entry],
+            },
+        )
+
+    def test_shorthand_extra_targets_match_bep_labels(self) -> None:
+        first = TargetWithPlatform("//a:stamp", _HOST)
+        tests_owner = TargetWithPlatform("//b:stamp", _HOST)
+        a_entry = {"debug": "obj/a", "elf_build_id": "aaaa"}
+        suite_entry = {"debug": "obj/suite", "elf_build_id": "bbbb"}
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {
+                    "//a:stamp": [a_entry],
+                    "//foo/tests:tests": [suite_entry],
+                },
+                ["//a:stamp", "//b:stamp"],
+                {tests_owner: ["@//foo/tests"]},
+                _HOST,
+            ),
+            {first: [a_entry], tests_owner: [suite_entry]},
+        )
+
+    def test_requested_target_without_debug_symbols_is_still_present(
+        self,
+    ) -> None:
+        self.assertEqual(
+            compute_debug_symbols_by_owner({}, ["//a:stamp"], {}, _HOST),
+            {TargetWithPlatform("//a:stamp", _HOST): []},
+        )
+
+    def test_expanded_suite_members_dedupe_and_merge_dest_path(self) -> None:
+        owner = TargetWithPlatform("//target_tests:stamp", _FUCHSIA)
+        shared_without_dest = {"debug": "obj/libfdio.so", "elf_build_id": "11"}
+        shared_with_dest = {
+            "debug": "obj/libfdio.so",
+            "elf_build_id": "11",
+            "dest_path": "lib/libfdio.so",
+        }
+        bar_entry = {"debug": "obj/bar", "elf_build_id": "22"}
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {
+                    "//foo:foo_test": [shared_without_dest],
+                    "//bar:bar_test": [shared_with_dest, bar_entry],
+                },
+                ["//target_tests:stamp"],
+                {owner: ["//foo:tests", "//bar:tests"]},
+                _FUCHSIA,
+            ),
+            {owner: [shared_with_dest, bar_entry]},
+        )
+
+    def test_deterministic_order_and_winner_across_bep_permutations(
+        self,
+    ) -> None:
+        owner = TargetWithPlatform("//target_tests:stamp", _FUCHSIA)
+        shared_a = {
+            "debug": "obj/shared",
+            "elf_build_id": "11",
+            "label": "@@//a:a_test",
+        }
+        shared_z = {
+            "debug": "obj/shared",
+            "elf_build_id": "11",
+            "label": "@@//z:z_test",
+            "dest_path": "bin/z",
+        }
+        a_only = {"debug": "obj/a", "elf_build_id": "aa", "label": "@@//a:a"}
+        z_only = {"debug": "obj/z", "elf_build_id": "zz", "label": "@@//z:z"}
+        expected = {
+            owner: [
+                {
+                    "debug": "obj/shared",
+                    "elf_build_id": "11",
+                    "label": "@@//a:a_test",
+                    "dest_path": "bin/z",
+                },
+                a_only,
+                z_only,
+            ]
+        }
+        res_za = compute_debug_symbols_by_owner(
+            {
+                "//z:z_test": [shared_z, z_only],
+                "//a:a_test": [shared_a, a_only],
+            },
+            ["//target_tests:stamp"],
+            {owner: ["//a:tests", "//z:tests"]},
+            _FUCHSIA,
+        )
+        res_az = compute_debug_symbols_by_owner(
+            {
+                "//a:a_test": [shared_a, a_only],
+                "//z:z_test": [shared_z, z_only],
+            },
+            ["//target_tests:stamp"],
+            {owner: ["//a:tests", "//z:tests"]},
+            _FUCHSIA,
+        )
+        self.assertEqual(res_za, expected)
+        self.assertEqual(res_az, expected)
+
+    def test_directly_named_extra_targets_belong_only_to_their_owner(
+        self,
+    ) -> None:
+        first = TargetWithPlatform("//a:stamp", _HOST)
+        second = TargetWithPlatform("//b:stamp", _HOST)
+        foo_entry = {"debug": "obj/foo", "elf_build_id": "aaaa"}
+        bar_entry = {"debug": "obj/bar", "elf_build_id": "bbbb"}
+        self.assertEqual(
+            compute_debug_symbols_by_owner(
+                {"//foo:tests": [foo_entry], "//bar:tests": [bar_entry]},
+                ["//a:stamp", "//b:stamp"],
+                {first: ["//foo:tests"], second: ["//bar:tests"]},
+                _HOST,
+            ),
+            {first: [foo_entry], second: [bar_entry]},
+        )
+
+    def test_expanded_members_with_multiple_extras_owners_raises_error(
+        self,
+    ) -> None:
+        first = TargetWithPlatform("//a:stamp", _HOST)
+        second = TargetWithPlatform("//b:stamp", _HOST)
+        entry = {"debug": "obj/foo_test", "elf_build_id": "aaaa"}
+        with self.assertRaisesRegex(
+            ValueError, r"multiple actions set extra_bazel_targets_file"
+        ):
+            compute_debug_symbols_by_owner(
+                {"//foo:foo_test": [entry]},
+                ["//a:stamp", "//b:stamp"],
+                {first: ["//foo:tests"], second: ["//bar:tests"]},
+                _HOST,
+            )
+
+    def test_unaccountable_target_is_an_error(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, r"//foo:foo_test .* which no bazel_action\(\) requested"
+        ):
+            compute_debug_symbols_by_owner(
+                {"//foo:foo_test": [{"debug": "obj/foo", "elf_build_id": "1"}]},
                 ["//a:stamp"],
                 {},
                 _HOST,

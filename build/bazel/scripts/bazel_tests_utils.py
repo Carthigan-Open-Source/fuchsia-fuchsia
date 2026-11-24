@@ -364,12 +364,11 @@ def _generate_host_tests_json(
     bazel_host_tests_debug_manifest = (
         bazel_paths.ninja_build_dir / "bazel_host_tests.debug_symbols.json"
     )
-    # LINT.ThenChange(//build/api/build_api_filter.py:bazel_host_tests_debug_symbols_json)
+    # LINT.ThenChange(//build/bazel/scripts/copy_bazel_debug_symbols.py:bazel_host_tests_debug_symbols_json)
 
-    # We must guarantee this file exists on disk even if no Bazel tests are discovered.
-    # GN's metadata phase unconditionally outputs a pointer to this file in debug_symbols.json,
-    # and LastBuildApiFilter propagates it. Initializing it with an empty structure prevents
-    # FileNotFoundError in downstream infra scripts.
+    # Guarantee this file exists on disk even when no Bazel host tests are
+    # discovered so local `copy_bazel_debug_symbols.py` invocations (e.g.
+    # `fx coverage`) do not fail.
     bazel_host_tests_debug_manifest.write_text("[]\n")
 
     suites = bazel_host_test_suites_file.read_text().splitlines()
@@ -405,9 +404,9 @@ def _generate_host_tests_json(
     )
     targets_missing_test_info |= wrong_kind_targets
 
-    # Write out the top-level debug_symbols.json manifest for all Bazel host
-    # tests so GN debug_symbol_manifests metadata on //:bazel_host_test_suites
-    # can reference it.
+    # Write out the debug_symbols.json manifest for all Bazel host tests
+    # so `copy_bazel_debug_symbols.py` can populate `$BUILD_DIR/.build-id/`
+    # for local workflows (e.g. `fx coverage`).
     bazel_host_tests_debug_manifest.write_text(
         json.dumps(host_test_debug_manifests, indent=2) + "\n"
     )

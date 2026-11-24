@@ -76,6 +76,19 @@ def read_extra_bazel_targets(path: Path) -> list[str]:
     ]
 
 
+def _qualify_bazel_label(label: str) -> str:
+    """Strip `@`/`@@` prefixes and expand shorthand `//pkg/foo` to `//pkg/foo:foo`."""
+    normalized = build_utils.normalize_label(label)
+    if ":" in normalized:
+        return normalized
+    _, sep, pkg_path = normalized.partition("//")
+    if sep and pkg_path:
+        last_component = pkg_path.rsplit("/", 1)[-1]
+        if last_component:
+            return f"{normalized}:{last_component}"
+    return normalized
+
+
 def validate_extra_bazel_targets(
     extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
     bazel_target_infos_map: BazelTargetInfosMap,
@@ -85,19 +98,28 @@ def validate_extra_bazel_targets(
     Nothing keys off an extra target the way the stamp file keys off
     `bazel_target`, so an overlap would silently give one label two owners:
     results for it would be attributed to the wrong action, or to several.
+    Also enforces at most one `extra_bazel_targets_file` owner per platform so
+    expanded suite debug symbols cannot cross-contaminate sibling actions.
 
     Raises:
         ValueError: if a label is both declared as some action's
             `bazel_target` and named by another action's extra targets file,
-            or is named by two actions' extra targets files.
+            is named by two actions' extra targets files, or if multiple
+            actions on the same platform set `extra_bazel_targets_file`.
     """
+    declared_actions: set[TargetWithPlatform] = {
+        TargetWithPlatform(
+            _qualify_bazel_label(info.bazel_target), info.bazel_platform_label
+        )
+        for info in bazel_target_infos_map.all_infos()
+    }
     seen: dict[TargetWithPlatform, TargetWithPlatform] = {}
     for owner, extra_targets in sorted(extra_targets_by_owner.items()):
         for extra_target in extra_targets:
             extra_with_platform = TargetWithPlatform(
-                extra_target, owner.platform
+                _qualify_bazel_label(extra_target), owner.platform
             )
-            if bazel_target_infos_map.get_info(extra_target, owner.platform):
+            if extra_with_platform in declared_actions:
                 raise ValueError(
                     f"Bazel target {extra_target} is both declared by a "
                     f"bazel_action() and named by {owner.target}'s "
@@ -110,6 +132,17 @@ def validate_extra_bazel_targets(
                     f"extra_bazel_targets_file of both {previous_owner.target} "
                     f"and {owner.target}, for platform {owner.platform}."
                 )
+
+    owners_by_platform: dict[str, list[str]] = {}
+    for owner in sorted(extra_targets_by_owner):
+        owners_by_platform.setdefault(owner.platform, []).append(owner.target)
+    for platform, owners in owners_by_platform.items():
+        if len(owners) > 1:
+            raise ValueError(
+                "At most one bazel_action() per platform may set "
+                f"extra_bazel_targets_file (platform {platform}): "
+                f"{', '.join(owners)}"
+            )
 
 
 def validate_export_test_packages_owners(
@@ -133,6 +166,95 @@ def validate_export_test_packages_owners(
             "At most one bazel_action() may set export_test_packages, "
             f"but these do: {', '.join(owners)}"
         )
+
+
+def _build_owner_lookup(
+    requested_targets: T.Iterable[str],
+    extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
+    platform_label: str,
+) -> tuple[
+    list[TargetWithPlatform],
+    dict[TargetWithPlatform, TargetWithPlatform],
+    dict[TargetWithPlatform, TargetWithPlatform],
+    list[TargetWithPlatform],
+]:
+    requested_owners = list(
+        dict.fromkeys(
+            TargetWithPlatform(target, platform_label)
+            for target in requested_targets
+        )
+    )
+    requested_owner_by_qualified: dict[
+        TargetWithPlatform, TargetWithPlatform
+    ] = {
+        TargetWithPlatform(
+            _qualify_bazel_label(owner.target), owner.platform
+        ): (owner)
+        for owner in requested_owners
+    }
+    extra_target_to_owner_map: dict[TargetWithPlatform, TargetWithPlatform] = {}
+    fallback_owners: list[TargetWithPlatform] = []
+    for owner, extra_targets in extra_targets_by_owner.items():
+        matched_owner = requested_owner_by_qualified.get(
+            TargetWithPlatform(
+                _qualify_bazel_label(owner.target), owner.platform
+            )
+        )
+        if matched_owner is None:
+            continue
+        fallback_owners.append(matched_owner)
+        for extra_target in extra_targets:
+            extra_target_to_owner_map[
+                TargetWithPlatform(
+                    _qualify_bazel_label(extra_target), platform_label
+                )
+            ] = matched_owner
+    return (
+        requested_owners,
+        requested_owner_by_qualified,
+        extra_target_to_owner_map,
+        fallback_owners,
+    )
+
+
+def _resolve_target_owners(
+    target: str,
+    platform_label: str,
+    requested_owner_by_qualified: T.Mapping[
+        TargetWithPlatform, TargetWithPlatform
+    ],
+    extra_target_to_owner_map: T.Mapping[
+        TargetWithPlatform, TargetWithPlatform
+    ],
+    fallback_owners: T.Sequence[TargetWithPlatform],
+    *,
+    allow_multiple_fallbacks: bool = True,
+) -> T.Sequence[TargetWithPlatform]:
+    target_with_platform = TargetWithPlatform(
+        _qualify_bazel_label(target), platform_label
+    )
+    if (
+        owner := requested_owner_by_qualified.get(target_with_platform)
+    ) is not None:
+        return [owner]
+    if (
+        owner := extra_target_to_owner_map.get(target_with_platform)
+    ) is not None:
+        return [owner]
+    if fallback_owners:
+        if not allow_multiple_fallbacks and len(fallback_owners) > 1:
+            raise ValueError(
+                f"Bazel reported debug symbols for expanded target {target} "
+                f"on platform {platform_label}, but multiple actions set "
+                "extra_bazel_targets_file: "
+                f"{', '.join(o.target for o in fallback_owners)}"
+            )
+        return fallback_owners
+    raise ValueError(
+        f"Bazel reported results for target {target} on platform "
+        f"{platform_label}, which no bazel_action() requested and no "
+        "extra_bazel_targets_file could have expanded to."
+    )
 
 
 def compute_sources_by_owner(
@@ -161,36 +283,92 @@ def compute_sources_by_owner(
     Raises:
         ValueError: if Bazel reported a target that nothing can account for.
     """
+    (
+        requested_owners,
+        requested_owner_by_qualified,
+        extra_target_to_owner_map,
+        fallback_owners,
+    ) = _build_owner_lookup(
+        requested_targets, extra_targets_by_owner, platform_label
+    )
     sources_by_owner: dict[TargetWithPlatform, list[str]] = {
-        TargetWithPlatform(target, platform_label): []
-        for target in requested_targets
+        owner: [] for owner in requested_owners
     }
-    extra_target_to_owner_map: dict[TargetWithPlatform, TargetWithPlatform] = {
-        TargetWithPlatform(extra_target, platform_label): owner
-        for owner, extra_targets in extra_targets_by_owner.items()
-        if owner in sources_by_owner
-        for extra_target in extra_targets
-    }
-    fallback_owners = [
-        owner for owner in extra_targets_by_owner if owner in sources_by_owner
-    ]
     for target, sources in source_files.items():
-        target_with_platform = TargetWithPlatform(target, platform_label)
-        if target_with_platform in sources_by_owner:
-            owners: T.Sequence[TargetWithPlatform] = [target_with_platform]
-        elif target_with_platform in extra_target_to_owner_map:
-            owners = [extra_target_to_owner_map[target_with_platform]]
-        else:
-            owners = fallback_owners
-        if not owners:
-            raise ValueError(
-                f"Bazel reported results for target {target} on platform "
-                f"{platform_label}, which no bazel_action() requested and no "
-                "extra_bazel_targets_file could have expanded to."
-            )
+        owners = _resolve_target_owners(
+            target,
+            platform_label,
+            requested_owner_by_qualified,
+            extra_target_to_owner_map,
+            fallback_owners,
+            allow_multiple_fallbacks=True,
+        )
         for owner in owners:
             sources_by_owner[owner].extend(sources)
     return sources_by_owner
+
+
+def compute_debug_symbols_by_owner(
+    debug_symbols: T.Mapping[str, T.Sequence[dict[str, T.Any]]],
+    requested_targets: T.Iterable[str],
+    extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
+    platform_label: str,
+) -> dict[TargetWithPlatform, list[dict[str, T.Any]]]:
+    """Maps each requested Bazel target to the debug symbols it owns.
+
+    Mirrors `compute_sources_by_owner()` so debug symbols from expanded
+    `extra_bazel_targets_file` targets (such as `//build/bazel/host_tests`
+    and `//build/bazel/target_tests`) are attributed to their owning action's
+    `<action>.debug_symbols.json` manifest instead of only matching
+    `owner.target` directly.
+
+    Targets are iterated in canonical label order so `<action>.debug_symbols.json`
+    manifests and first-entry-wins deduplication are deterministic regardless of
+    Bazel BEP completion order. Entries for a given owner are deduplicated by
+    `"debug"` path, preserving `"dest_path"` if any attributed target supplied
+    one.
+
+    Raises:
+        ValueError: if Bazel reported debug symbols for a target that no
+            action requested or could have expanded from an
+            `extra_bazel_targets_file`, or if an expanded target has multiple
+            `extra_bazel_targets_file` owners in the same batch.
+    """
+    (
+        requested_owners,
+        requested_owner_by_qualified,
+        extra_target_to_owner_map,
+        fallback_owners,
+    ) = _build_owner_lookup(
+        requested_targets, extra_targets_by_owner, platform_label
+    )
+    entries_by_owner: dict[TargetWithPlatform, dict[str, dict[str, T.Any]]] = {
+        owner: {} for owner in requested_owners
+    }
+    for target, entries in sorted(
+        debug_symbols.items(), key=lambda kv: _qualify_bazel_label(kv[0])
+    ):
+        owners = _resolve_target_owners(
+            target,
+            platform_label,
+            requested_owner_by_qualified,
+            extra_target_to_owner_map,
+            fallback_owners,
+            allow_multiple_fallbacks=False,
+        )
+        for owner in owners:
+            owner_entries = entries_by_owner[owner]
+            for entry in entries:
+                src_debug = entry["debug"]
+                existing = owner_entries.get(src_debug)
+                if existing is None:
+                    owner_entries[src_debug] = dict(entry)
+                elif "dest_path" in entry and "dest_path" not in existing:
+                    existing["dest_path"] = entry["dest_path"]
+    return {
+        owner: list(owner_entries.values())
+        for owner, owner_entries in entries_by_owner.items()
+    }
 
 
 def should_update_stamp(
@@ -216,9 +394,8 @@ def should_update_stamp(
     # Targets from an `extra_bazel_targets_file` (e.g. Bazel test packages)
     # write outputs that no Ninja edge declares, so their changes are
     # invisible here. Downstream actions that read those outputs through
-    # depfiles (e.g. `//build/bazel/target_tests:debug_symbols` and the
-    # amber-files publish) only rerun if the stamp changes, so assume they
-    # changed.
+    # depfiles (e.g. the amber-files publish) only rerun if the stamp changes,
+    # so assume they changed.
     if has_extra_targets:
         return True
     return any(Path(output) in updated_outputs for output in declared_outputs)
@@ -573,6 +750,12 @@ def main() -> int:
                     extra_targets_by_owner,
                     platform_label,
                 )
+                debug_symbols_by_owner = compute_debug_symbols_by_owner(
+                    action_result.debug_symbols,
+                    platform_targets.keys(),
+                    extra_targets_by_owner,
+                    platform_label,
+                )
             except ValueError as e:
                 raise bazel_action_impl.BazelActionError(str(e)) from e
 
@@ -587,6 +770,7 @@ def main() -> int:
                         in target_set
                         or build_utils.normalize_label(target_label)
                         in target_set
+                        or _qualify_bazel_label(target_label) in target_set
                     )
 
                 owner_extra_targets = extra_targets_by_owner.get(owner)
@@ -629,12 +813,12 @@ def main() -> int:
                         bazel_paths.ninja_build_dir
                         / target_info.debug_symbols_manifest
                     )
-                    owner_debug_symbols = action_result.debug_symbols.get(
-                        owner.target, []
-                    )
+                    owner_debug_symbols = debug_symbols_by_owner[owner]
                     if write_file_if_changed(
                         debug_manifest_path,
-                        json.dumps(owner_debug_symbols, indent=2),
+                        json.dumps(
+                            owner_debug_symbols, indent=2, sort_keys=True
+                        ),
                     ):
                         updated_outputs.add(
                             Path(target_info.debug_symbols_manifest)

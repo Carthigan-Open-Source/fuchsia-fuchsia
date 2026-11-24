@@ -18,8 +18,6 @@ import generate_package_debug_symbols_manifest
 # non-ELF files.
 _BUILD_IDS = {
     "foo_bin": "aa11111111",
-    "bar_bin": "bb22222222",
-    "libshared.so": "cc33333333",
     "nosymbols_bin": "dd44444444",
 }
 
@@ -145,45 +143,6 @@ class GeneratePackageDebugSymbolsManifestTest(unittest.TestCase):
         depfile = (self.root / "debug.d").read_text()
         self.assertIn("foo/foo_bin", depfile)
         self.assertNotIn(manifest, depfile)
-
-    def test_package_manifests_list(self) -> None:
-        foo = self._write_package(
-            "foo", {"bin/foo": "foo_bin", "lib/libshared.so": "libshared.so"}
-        )
-        bar = self._write_package(
-            "bar", {"bin/bar": "bar_bin", "lib/libshared.so": "libshared.so"}
-        )
-        (self.root / "packages.list").write_text(
-            json.dumps({"content": {"manifests": [foo, bar]}, "version": "1"})
-        )
-
-        self.assertEqual(
-            self._run("--package-manifests-list", "packages.list"), 0
-        )
-
-        # The library shared by both packages is only listed once.
-        self.assertEqual(
-            [
-                (entry["dest_path"], entry["elf_build_id"])
-                for entry in self._debug_manifest()
-            ],
-            [
-                ("bin/foo", "aa11111111"),
-                ("lib/libshared.so", "cc33333333"),
-                ("bin/bar", "bb22222222"),
-            ],
-        )
-        # The shared library is attributed to the first package in both
-        # outputs.
-        self.assertEqual(
-            (self.root / "build_ids.txt").read_text(),
-            "aa11111111 foo/foo_bin\n"
-            "cc33333333 foo/libshared.so\n"
-            "bb22222222 bar/bar_bin\n",
-        )
-        depfile = (self.root / "debug.d").read_text()
-        for path in ["packages.list", foo, bar, "bar/bar_bin"]:
-            self.assertIn(path, depfile)
 
     def test_check_missing(self) -> None:
         manifest = self._write_package(

@@ -755,25 +755,30 @@ The generic `host_test()` rule exposes the `unstripped_binary` field in its
 
 ### Propagation to infra and debuginfod
 
-When Bazel host tests are exported to the GN build:
+When Bazel tests are exported to the GN build:
 
-1. **Test Query**: `bazel_tests_utils.py` runs a `bazel cquery` using
-   `//build/bazel/starlark/FuchsiaHostTestInfo.cquery`, extracting the
-   execroot path of `unstripped_binary` for all registered host tests.
+1. **Aspect Collection on Build**: Building `//build/bazel/host_tests` or
+   `//build/bazel/target_tests` runs the
+   `//build/bazel/debug_symbols:aspects.bzl%generate_manifest` aspect across
+   every member of the expanded `test_suite()` targets listed in
+   `extra_bazel_targets_file`.
 
-2. **Host Test Manifest**: The paths are normalized relative to the Ninja build
-   directory and written to
-   `${root_build_dir}/bazel_host_tests.debug_symbols.json`.
+2. **Per-Action Debug Manifests**: `bazel_ninja_delayed_actions.py` calls
+   `compute_debug_symbols_by_owner()` to attribute those expanded test suite
+   manifests back to their owning Ninja action, writing
+   `obj/build/bazel/host_tests/host_tests.debug_symbols.json` and
+   `obj/build/bazel/target_tests/target_tests.debug_symbols.json`.
 
-3. **GN Build API Integration**: `//:bazel_host_test_suites` in `BUILD.gn`
-   attaches `debug_symbol_manifests` metadata pointing to
-   `bazel_host_tests.debug_symbols.json`, which is consumed by the
-   `build_api_module("debug_symbols")` target.
+3. **GN Build API Integration**: `bazel_action()` attaches
+   `debug_symbol_manifests` metadata pointing to its per-action
+   `<target>.debug_symbols.json`, which feeds the
+   `build_api_module("debug_symbols")` target and respects `--last-build-only`
+   Ninja filtering.
 
-4. **Artifactory Upload**: In CI/CQ builds, Artifactory processes
-   `debug_symbols.json` and uploads the unstripped ELF binaries to cloud
-   storage / debuginfod servers, allowing tools like `covargs` to resolve
-   Build IDs.
+4. **Artifactory Upload**: In CI/CQ builds, `export_last_build_debug_symbols`
+   and Artifactory process `debug_symbols.json` and upload the unstripped ELF
+   binaries to cloud storage / debuginfod servers, allowing tools like
+   `covargs` to resolve Build IDs.
 
 ### Local development and `fx coverage`
 
