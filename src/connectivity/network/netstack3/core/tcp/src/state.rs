@@ -18,10 +18,10 @@ use assert_matches::assert_matches;
 use derivative::Derivative;
 use explicit::ResultExt as _;
 use netstack3_base::{
-    Control, EffectiveMss, HandshakeOptions, Instant, Milliseconds, Mss, MssSizeLimiters, Options,
-    Payload, PayloadLen as _, ResetOptions, RxTimestampOption, SackBlocks, Segment, SegmentHeader,
-    SegmentOptions, SeqNum, Timestamp, TimestampOption, TxTimestampOption, UnscaledWindowSize,
-    WindowScale, WindowSize,
+    Control, EffectiveMss, HandshakeOptions, Instant, MAX_GSO_PAYLOAD_LEN, Milliseconds, Mss,
+    MssSizeLimiters, Options, Payload, PayloadLen as _, ResetOptions, RxTimestampOption,
+    SackBlocks, Segment, SegmentHeader, SegmentOptions, SeqNum, Timestamp, TimestampOption,
+    TxTimestampOption, UnscaledWindowSize, WindowScale, WindowSize,
 };
 use netstack3_trace::{TraceResourceId, trace_instant};
 use packet_formats::utils::NonZeroDuration;
@@ -90,6 +90,7 @@ const SWS_BUFFER_FACTOR: u32 = 2;
 const TCP_GSO_MAX_PAYLOAD: u32 = u16::MAX as u32
     - packet_formats::ipv4::MAX_HDR_LEN as u32
     - packet_formats::tcp::MAX_HDR_LEN as u32;
+const _: () = assert!(TCP_GSO_MAX_PAYLOAD <= MAX_GSO_PAYLOAD_LEN as u32);
 
 /// Whether Generic Segmentation Offload (GSO) is enabled when polling for
 /// outgoing segments.
