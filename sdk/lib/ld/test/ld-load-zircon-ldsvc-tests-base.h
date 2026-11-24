@@ -14,7 +14,10 @@
 
 #include <filesystem>
 #include <initializer_list>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "ld-load-tests-base.h"
 
@@ -97,6 +100,9 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
         mock_.ExpectMissing(name);
       }
     }
+    for (auto& [name, vmo] : std::exchange(needed_vmos_, {})) {
+      mock_.ExpectLoadObject(name, std::move(vmo));
+    }
   }
 
   MockLoaderServiceForTest& mock() { return mock_; }
@@ -104,6 +110,7 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
  private:
   MockLoaderServiceForTest mock_;
   std::vector<std::string> args_, env_;
+  std::vector<std::pair<std::string, zx::vmo>> needed_vmos_;
 };
 
 }  // namespace ld::testing

@@ -116,10 +116,12 @@ void LdStartupSpawnProcessTests::Load(std::string_view executable_name,
   // itself calling Needed.
   std::string interp;
   ASSERT_NO_FATAL_FAILURE(interp = FindInterp(executable_.borrow()));
-  if (!interp.empty() && !expected_config) {
-    ASSERT_NO_FATAL_FAILURE(LdsvcExpectDependency(interp));
+  std::optional<std::string> config = ConfigFromInterp(interp, expected_config);
+  if (!interp.empty()) {
+    ASSERT_NO_FATAL_FAILURE(
+        mock().ExpectLoadObject(interp, GetInterp(executable_name, expected_config)));
   }
-  LdsvcExpectConfig(ConfigFromInterp(interp, expected_config));
+  LdsvcExpectConfig(config);
 
   // Prime the mock loader service from the Needed() calls.
   ASSERT_NO_FATAL_FAILURE(LdsvcExpectNeeded());

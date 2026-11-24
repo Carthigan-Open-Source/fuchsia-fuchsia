@@ -36,10 +36,7 @@ std::string LdLoadZirconLdsvcTestsBase::FindInterp(zx::unowned_vmo vmo) {
 std::optional<std::string> LdLoadZirconLdsvcTestsBase::ConfigFromInterp(  //
     const std::filesystem::path& interp, std::optional<std::string_view> expected_config) {
   std::optional<std::string> config = ld::testing::ConfigFromInterp(interp, expected_config);
-  if (expected_config) {
-    return std::nullopt;
-  }
-  if (config) {
+  if (config && !expected_config) {
     mock_.path_prefix_append(*config);
   }
   return config;
@@ -96,7 +93,9 @@ void LdLoadZirconLdsvcTestsBase::NeededViaLoadSet(  //
     auto it = soname_map.find(elfldltl::Soname<>{std::string{dep}});
     ASSERT_NE(it, soname_map.end()) << dep << " for " << set_name;
     LdsvcPathPrefix(set_name.str(), it->second.libprefix);
-    ASSERT_NO_FATAL_FAILURE(LdsvcExpectDependency(dep));
+    zx::vmo vmo;
+    ASSERT_NO_FATAL_FAILURE(vmo = GetLibVmo(dep));
+    needed_vmos_.emplace_back(dep, std::move(vmo));
   }
 }
 
