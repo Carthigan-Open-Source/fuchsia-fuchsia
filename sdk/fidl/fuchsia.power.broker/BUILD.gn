@@ -50,6 +50,7 @@ fidl("fuchsia.power.broker") {
     "//sdk/fidl/fuchsia.session.power/*",
     "//sdk/fidl/fuchsia.wlan.device.service/*",
     "//sdk/fidl/fuchsia.wlan.phy/*",
+    "//sdk/lib/driver/component/rust/*",
     "//sdk/lib/driver/power/cpp/*",
     "//sdk/lib/driver/power/rust/*",
     "//src/connectivity/network/netstack3:*",

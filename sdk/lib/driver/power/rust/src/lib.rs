@@ -248,11 +248,7 @@ impl<T: SuspendableDriver> Driver for Suspendable<T> {
 
     async fn start(mut context: DriverContext) -> Result<Self, DriverError> {
         let health_latch = context.health_alert_latch();
-        let mut runner = context
-            .start_args
-            .power_element_args
-            .as_mut()
-            .and_then(|args| args.runner_server.take());
+        let mut runner = context.take_power_element_runner();
 
         let (svc, svc_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
         context

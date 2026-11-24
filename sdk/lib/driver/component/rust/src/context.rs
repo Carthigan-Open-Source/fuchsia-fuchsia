@@ -162,12 +162,33 @@ impl DriverContext {
         self.start_args.node_name.as_deref()
     }
 
+    /// Returns a reference to the node token from the start arguments, if the driver host provided
+    /// one. The token identifies the driver's node to other framework services, such as the power
+    /// framework.
+    pub fn node_token(&self) -> Option<&zx::Event> {
+        self.start_args.node_token.as_ref()
+    }
+
     /// Takes the node token from the start arguments, if the driver host provided one. The token
     /// identifies the driver's node to other framework services, such as the power framework.
     ///
     /// After calling this, [`DriverStartArgs::node_token`] in [`Self::start_args`] will be `None`.
     pub fn take_node_token(&mut self) -> Option<zx::Event> {
         self.start_args.node_token.take()
+    }
+
+    /// Returns whether power element arguments were provided in the start arguments.
+    ///
+    /// The driver host provides power element arguments on platforms where system suspend is
+    /// enabled and the driver's manifest opts in.
+    pub fn has_power_element_args(&self) -> bool {
+        self.start_args.power_element_args.is_some()
+    }
+
+    /// Returns a reference to the power element dependency token from the start arguments, if the
+    /// driver host provided one.
+    pub fn power_element_token(&self) -> Option<&zx::Event> {
+        self.start_args.power_element_args.as_ref()?.token.as_ref()
     }
 
     /// Takes the power element dependency token from the start arguments. The driver host
@@ -177,6 +198,18 @@ impl DriverContext {
     /// [`Self::start_args`] will be `None`.
     pub fn take_power_element_token(&mut self) -> Option<zx::Event> {
         self.start_args.power_element_args.as_mut()?.token.take()
+    }
+
+    /// Takes the power element runner server end from the start arguments, if the driver host
+    /// provided one.
+    ///
+    /// After calling this, the `runner_server` of [`DriverStartArgs::power_element_args`] in
+    /// [`Self::start_args`] will be `None`.
+    pub fn take_power_element_runner(
+        &mut self,
+    ) -> Option<fidl_next::ServerEnd<fidl_next_fuchsia_power_broker::ElementRunner, zx::Channel>>
+    {
+        self.start_args.power_element_args.as_mut()?.runner_server.take()
     }
 
     /// Returns the properties of the driver's parent node(s) from the start arguments, in the

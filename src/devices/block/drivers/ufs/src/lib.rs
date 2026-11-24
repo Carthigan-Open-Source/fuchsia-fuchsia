@@ -687,10 +687,7 @@ impl UfsDriver {
     /// after the CPU enters suspend.
     async fn configure_power_dependency(context: &DriverContext) -> Result<(), zx::Status> {
         let token = context
-            .start_args
-            .power_element_args
-            .as_ref()
-            .and_then(|args| args.token.as_ref())
+            .power_element_token()
             .ok_or(zx::Status::NOT_FOUND)?
             .duplicate_handle(zx::Rights::SAME_RIGHTS)?;
         let cpu_mgr: fpower_system::CpuElementManagerProxy = context.incoming.connect_protocol()?;
@@ -1045,7 +1042,7 @@ impl UfsDriver {
         runtime_pm_enabled: bool,
         system_suspend_enabled: bool,
     ) -> Result<Self, DriverError> {
-        let framework_suspend_enabled = context.start_args.power_element_args.is_some();
+        let framework_suspend_enabled = context.has_power_element_args();
         let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks } = resources;
         let scope = fasync::Scope::new();
 

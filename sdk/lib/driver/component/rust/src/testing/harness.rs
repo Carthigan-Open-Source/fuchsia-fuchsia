@@ -642,8 +642,13 @@ mod tests {
     /// Records what the `DriverContext` start-argument accessors returned.
     struct StartArgsDriver {
         node_name: Option<String>,
+        node_token_ref_koid: Option<zx::Koid>,
         node_token: Option<zx::Event>,
+        has_power_element_args: bool,
+        power_element_token_ref_koid: Option<zx::Koid>,
         power_element_token: Option<zx::Event>,
+        power_element_runner:
+            Option<NextServerEnd<fidl_next_fuchsia_power_broker::ElementRunner, zx::Channel>>,
         properties: Vec<(String, String, crate::PropertyValue)>,
     }
 
@@ -655,15 +660,26 @@ mod tests {
                 .node_properties()
                 .map(|p| (p.parent.to_string(), p.key.to_string(), p.value))
                 .collect();
+            let has_power_element_args = context.has_power_element_args();
+            let node_token_ref_koid = context.node_token().map(koid);
+            let power_element_token_ref_koid = context.power_element_token().map(koid);
             let driver = Self {
                 node_name: context.node_name().map(str::to_string),
+                node_token_ref_koid,
                 node_token: context.take_node_token(),
+                has_power_element_args,
+                power_element_token_ref_koid,
                 power_element_token: context.take_power_element_token(),
+                power_element_runner: context.take_power_element_runner(),
                 properties,
             };
-            // Taking is one-shot.
+            // Taking is one-shot; `has_power_element_args` remains unchanged.
+            assert!(context.node_token().is_none());
             assert!(context.take_node_token().is_none());
+            assert_eq!(context.has_power_element_args(), has_power_element_args);
+            assert!(context.power_element_token().is_none());
             assert!(context.take_power_element_token().is_none());
+            assert!(context.take_power_element_runner().is_none());
             Ok(driver)
         }
 
@@ -678,9 +694,16 @@ mod tests {
     async fn test_start_args_accessors() {
         let node_token = zx::Event::create();
         let power_token = zx::Event::create();
+        let (_runner_client, runner_server) =
+            fidl_next::fuchsia::create_channel::<fidl_next_fuchsia_power_broker::ElementRunner>();
+        let runner_koid = koid(runner_server.as_ref().into_untyped());
         let mut harness = TestHarness::<StartArgsDriver>::new()
             .set_node_name("my-node")
             .set_node_token(node_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .set_power_element_args(df_next::PowerElementArgs {
+                runner_server: Some(runner_server),
+                ..Default::default()
+            })
             .set_power_element_token(power_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
             .add_node_property("default", "fuchsia.BIND_PROTOCOL", 7u32)
             .add_node_property("default", "name", "value")
@@ -697,8 +720,15 @@ mod tests {
         let driver = started_driver.get_driver().expect("driver");
 
         assert_eq!(driver.node_name.as_deref(), Some("my-node"));
+        assert_eq!(driver.node_token_ref_koid, Some(koid(&node_token)));
         assert_eq!(driver.node_token.as_ref().map(koid), Some(koid(&node_token)));
+        assert!(driver.has_power_element_args);
+        assert_eq!(driver.power_element_token_ref_koid, Some(koid(&power_token)));
         assert_eq!(driver.power_element_token.as_ref().map(koid), Some(koid(&power_token)));
+        assert_eq!(
+            driver.power_element_runner.as_ref().map(|s| koid(s.as_ref().into_untyped())),
+            Some(runner_koid)
+        );
 
         let as_strs: Vec<(&str, &str)> =
             driver.properties.iter().map(|(p, k, _)| (p.as_str(), k.as_str())).collect();
@@ -725,8 +755,12 @@ mod tests {
         let started_driver = harness.start_driver().await.expect("driver starts");
         let driver = started_driver.get_driver().expect("driver");
         assert!(driver.node_name.is_none());
+        assert!(driver.node_token_ref_koid.is_none());
         assert!(driver.node_token.is_none());
+        assert!(!driver.has_power_element_args);
+        assert!(driver.power_element_token_ref_koid.is_none());
         assert!(driver.power_element_token.is_none());
+        assert!(driver.power_element_runner.is_none());
         assert!(driver.properties.is_empty());
         started_driver.stop_driver().await;
     }
@@ -743,6 +777,8 @@ mod tests {
         );
         let started_driver = harness.start_driver().await.expect("driver starts");
         let driver = started_driver.get_driver().expect("driver");
+        assert!(driver.has_power_element_args);
+        assert_eq!(driver.power_element_token_ref_koid, Some(koid(&power_token)));
         assert_eq!(driver.power_element_token.as_ref().map(koid), Some(koid(&power_token)));
         started_driver.stop_driver().await;
     }
