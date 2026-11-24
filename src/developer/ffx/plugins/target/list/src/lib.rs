@@ -77,7 +77,6 @@ pub enum ListError {
 }
 
 #[derive(FfxTool)]
-#[target(None)]
 #[main_error(ListError)]
 pub struct ListTool {
     #[command]

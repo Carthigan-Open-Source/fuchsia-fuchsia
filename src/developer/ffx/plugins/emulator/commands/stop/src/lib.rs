@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 /// Sub-sub tool for `emu stop`
 #[derive(FfxTool)]
-#[target(None)]
 pub struct EmuStopTool {
     #[command]
     cmd: StopCommand,

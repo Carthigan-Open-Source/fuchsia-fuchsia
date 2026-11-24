@@ -116,21 +116,24 @@ experimental status and exits early if it's not enabled. When writing a new
 subcommand, it should have this declaration on it to discourage people from relying
 on it before it's ready for wider use.
 
-##### No Target Connection
-If a subtool does not require a target connection, it may declare this with
-`#[target(None)]`:
+##### Target Connection Requirements
+`#[derive(FfxTool)]` infers whether a subtool requires `--target` in
+`ffx --strict` from its `TryFromEnv` / `TryFromEnvWith` fields:
+- Tools with no target holders or proxies automatically infer `TargetNeed::None`
+  (no annotation needed).
+- Tools with only `Deferred<...>` target holders infer `TargetNeed::Optional`.
+- Tools with target holders or connectors infer `TargetNeed::Required`.
+
+If a subtool resolves targets manually (or needs to override the inferred
+requirement), it may declare `#[target(None)]`, `#[target(Optional)]`, or
+`#[target(Required)]`:
 ```rust
 #[derive(FfxTool)]
-#[target(None)]
+#[target(Required)]
 pub struct MyTool {
     ...
 }
 ```
-
-This is only _required_ when a command supports `ffx --strict`, which will
-verify that the target is specified on the command line, unless the tool has
-this declaration. However, it is good practice to add this attribute to any tool
-that does not interact with a target device.
 
 ## FIDL protocols {#fidl-proxy}
 

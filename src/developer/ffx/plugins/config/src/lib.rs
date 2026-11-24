@@ -24,7 +24,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct ConfigTool {
     #[command]
     config: ConfigCommand,

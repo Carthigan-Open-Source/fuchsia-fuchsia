@@ -67,7 +67,6 @@ pub struct ConnectionStatusInfo {
 }
 
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct StatusTool {
     #[command]
     pub(crate) cmd: StatusCommand,

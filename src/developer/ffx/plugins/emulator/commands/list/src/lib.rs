@@ -64,7 +64,6 @@ impl<T: Instances> TryFromEnvWith for WithInstances<T> {
 
 /// Sub-sub tool for `emu list`
 #[derive(FfxTool)]
-#[target(None)]
 pub struct EmuListTool<T: Instances> {
     #[command]
     cmd: ListCommand,

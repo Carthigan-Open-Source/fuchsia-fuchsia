@@ -35,7 +35,6 @@ pub struct InputResult {
 }
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct InputTool {
     #[command]
     pub cmd: InputCommand,

@@ -20,7 +20,6 @@ pub struct ScreenshotResult {
 }
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct ScreenshotTool {
     #[command]
     pub cmd: ScreenshotCommand,

@@ -12,7 +12,6 @@ use std::io::Read;
 use walkdir::WalkDir;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct FarCreateTool {
     #[command]
     pub cmd: CreateCommand,

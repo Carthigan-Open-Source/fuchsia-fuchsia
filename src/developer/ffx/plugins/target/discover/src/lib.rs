@@ -93,7 +93,6 @@ impl DiscoveryRunner for RealDiscoveryRunner {
 }
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct DiscoverTool {
     #[command]
     cmd: DiscoverCommand,

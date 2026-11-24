@@ -8,7 +8,6 @@ use fho::{FfxMain, FfxTool, Result};
 use scrutiny_frontend::Scrutiny;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct ScrutinyComponentsTool {
     #[command]
     pub cmd: ScrutinyComponentsCommand,

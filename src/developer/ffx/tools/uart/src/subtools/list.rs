@@ -9,7 +9,6 @@ use ffx_writer::{MachineWriter, ToolIO};
 use fho::{FfxMain, FfxTool, Result};
 
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct ListTool {
     #[command]
     pub(crate) cmd: ListCommand,

@@ -22,7 +22,6 @@ pub enum AssemblyResult {
 }
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct AssemblyTool {
     #[command]
     cmd: AssemblyCommand,

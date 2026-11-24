@@ -45,7 +45,6 @@ struct LaunchParameters {
 }
 
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct ConnectTool {
     #[command]
     pub(crate) cmd: ConnectCommand,

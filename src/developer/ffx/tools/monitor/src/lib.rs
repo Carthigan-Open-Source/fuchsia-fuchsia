@@ -45,7 +45,6 @@ const AGGREGATIONS_VERSION: u16 = 2;
 const DEFERRED_NOTICE_TIMEOUT_MS: u64 = 5000;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct MonitorTool {
     #[command]
     cmd: MonitorCommand,

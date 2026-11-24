@@ -48,7 +48,6 @@ pub struct ProbeResult {
 }
 
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct ProbeTool {
     #[command]
     pub(crate) cmd: ProbeCommand,

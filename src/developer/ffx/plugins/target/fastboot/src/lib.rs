@@ -28,7 +28,6 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct FastbootTool {
     #[command]
     cmd: FastbootCommand,

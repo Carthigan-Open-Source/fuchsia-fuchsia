@@ -44,7 +44,6 @@ pub(crate) enum FixOutcome {
 
 /// Subtool for diagnosing and optionally repairing UART connections (`ffx uart doctor`).
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct DoctorTool {
     #[command]
     pub(crate) cmd: DoctorCommand,

@@ -67,7 +67,6 @@ impl std::fmt::Display for AgentOutput {
 
 /// Primary tool struct for `ffx agent`.
 #[derive(FfxTool)]
-#[target(None)]
 pub struct AgentTool {
     #[command]
     cmd: AgentCommand,

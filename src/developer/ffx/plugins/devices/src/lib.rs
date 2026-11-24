@@ -9,7 +9,6 @@ use fho::{FfxMain, FfxTool};
 use target_formatter::JsonTarget;
 
 #[derive(FfxTool)]
-#[target(None)]
 #[main_error(ffx_list::ListError)]
 pub struct DevicesTool {
     #[command]

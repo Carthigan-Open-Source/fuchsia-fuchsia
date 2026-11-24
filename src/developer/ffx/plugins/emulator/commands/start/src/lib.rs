@@ -206,7 +206,6 @@ impl EngineOperations for EngineOperationsData {
 
 /// Sub-sub tool for `emu start`
 #[derive(FfxTool)]
-#[target(None)]
 pub struct EmuStartTool<T: EngineOperations> {
     #[command]
     cmd: StartCommand,

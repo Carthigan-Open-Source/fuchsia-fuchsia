@@ -22,7 +22,6 @@ mod args;
 pub use args::DownloadCommand;
 
 #[derive(FfxTool)]
-#[target(None)]
 pub struct PbDownloadTool {
     #[command]
     cmd: DownloadCommand,

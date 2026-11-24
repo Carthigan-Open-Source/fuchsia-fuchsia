@@ -27,7 +27,6 @@ pub enum SnapshotOutput {
 
 /// Sub-sub tool for `emu snapshot`
 #[derive(FfxTool)]
-#[target(None)]
 pub struct EmuSnapshotTool {
     #[command]
     cmd: SnapshotCommand,

@@ -23,7 +23,6 @@ fn remove_file_if_exists(path: &Path, label: &str) {
 }
 
 #[derive(Debug, FfxTool)]
-#[target(None)]
 pub struct DisconnectTool {
     #[command]
     pub(crate) cmd: DisconnectCommand,
