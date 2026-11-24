@@ -11,8 +11,6 @@ import("//build/testing/cc_test_executable.gni")
 fuchsia_driver_dml("bt_transport_usb-dml") {
   dml = "meta/usb.dml"
   driver_name = "bt-transport-usb"
-  golden_bind = "meta/usb.bind"
-  golden_cml = "meta/usb.cml"
 }
 
 driver_bind_rules("bt_transport_usb_bind") {

@@ -29,7 +29,6 @@ fuchsia_driver_dml("dml-dfv1") {
   dml = "meta/da7219-dfv1.dml"
   driver_name = "da7219-dfv1"
   component_name = "da7219"
-  golden_bind = "meta/da7219.bind"
 }
 
 driver_bind_rules("bind") {
@@ -150,7 +149,6 @@ fuchsia_cc_driver("driver-dfv2") {
 fuchsia_driver_dml("dml-dfv2") {
   dml = "meta/da7219-dfv2.dml"
   driver_name = "da7219-dfv2"
-  golden_cml = "meta/da7219.cml"
   disable_autobind = true
 }
 

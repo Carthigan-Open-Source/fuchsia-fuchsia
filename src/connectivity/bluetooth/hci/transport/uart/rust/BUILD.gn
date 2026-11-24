@@ -10,8 +10,6 @@ fuchsia_driver_dml("uart-dml") {
   dml = "meta/uart.dml"
   driver_name = "uart"
   component_name = "bt-transport-uart-rust"
-  golden_cml = "meta/uart.cml"
-  golden_bind = "meta/uart.bind"
 }
 
 driver_bind_rules("bt_transport_uart_rust_bind") {

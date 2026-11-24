@@ -11,8 +11,6 @@ import("//build/zbi/kernel_cmdline.gni")
 fuchsia_driver_dml("virtual-audio_dml") {
   dml = "meta/virtual-audio.dml"
   driver_name = "virtual-audio-driver"
-  golden_bind = "meta/virtual-audio.bind"
-  golden_cml = "meta/virtual-audio.cml"
 }
 
 driver_bind_rules("virtual-audio-driver-bind") {

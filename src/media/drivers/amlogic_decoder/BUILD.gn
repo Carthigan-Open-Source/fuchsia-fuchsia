@@ -16,8 +16,6 @@ declare_args() {
 fuchsia_driver_dml("amlogic_video_decoder-dml") {
   dml = "meta/amlogic_video_decoder.dml"
   driver_name = "amlogic_video_decoder"
-  golden_bind = "meta/amlogic_decoder.bind"
-  golden_cml = "meta/amlogic_decoder.cml"
 }
 
 driver_bind_rules("amlogic_video_bind") {

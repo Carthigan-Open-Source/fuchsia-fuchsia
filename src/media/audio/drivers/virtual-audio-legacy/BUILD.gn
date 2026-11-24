@@ -11,8 +11,6 @@ import("//build/zbi/kernel_cmdline.gni")
 fuchsia_driver_dml("virtual-audio-legacy_dml") {
   dml = "meta/virtual-audio-legacy.dml"
   driver_name = "virtual-audio-legacy-driver"
-  golden_bind = "meta/virtual-audio-legacy.bind"
-  golden_cml = "meta/virtual-audio-legacy.cml"
 }
 
 fuchsia_driver_package("virtual-audio-legacy") {

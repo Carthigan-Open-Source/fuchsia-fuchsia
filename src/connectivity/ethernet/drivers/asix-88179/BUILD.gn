@@ -23,7 +23,6 @@ driver_bind_rules("ethernet_ax88179_bind") {
 fuchsia_driver_dml("fake-asix-88179-dml") {
   dml = "meta/fake-asix-88179.dml"
   driver_name = "fake-asix-88179"
-  golden_bind = "meta/fake_usb_ax88179.bind"
 }
 
 driver_bind_rules("fake_usb_ax88179_bind") {

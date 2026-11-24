@@ -12,7 +12,6 @@ import("//build/testing/cc_test_executable.gni")
 
 fuchsia_driver_dml("intel-hda-dml") {
   dml = "meta/intel-hda.dml"
-  golden_bind = "meta/controller.bind"
   driver_name = "intel-hda"
 }
 

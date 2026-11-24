@@ -10,7 +10,6 @@ fuchsia_driver_dml("fake_at_driver-dml") {
   dml = "meta/fake_at_driver.dml"
   driver_name = "fake_at_driver"
   component_name = "at-fake-transport"
-  golden_bind = "meta/at_fake.bind"
 }
 
 driver_bind_rules("at_fake_bind") {

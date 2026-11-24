@@ -24,7 +24,6 @@ fuchsia_driver_dml("test-codec2_dml") {
 fuchsia_driver_dml("audio-test-root_dml") {
   dml = "meta/audio-test-root.dml"
   driver_name = "audio-test-root"
-  golden_bind = "meta/test-root.bind"
 }
 
 bind_library("fuchsia.test.audio") {
