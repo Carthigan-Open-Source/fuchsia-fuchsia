@@ -164,10 +164,14 @@ These multi-path operations do the following:
 
 ### Mounting {:#mounting}
 
-Fshost is responsible for mounting filesystems on the system. At time of
-writing, changes are underway to make filesystems run as components (although
-fshost will still control mounting of these filesystems). Where possible,
-static routing will be used. See the fuchsia.fs.startup/Startup protocol.
+[`fshost`](/docs/concepts/filesystems/fshost.md) discovers block devices and
+manages Fuchsia's componentized storage stack. Partition managers (`gpt2`),
+multi-volume containers (`fxfs` and `fvm2`), and single-volume filesystems
+(`blobfs`, `minfs`, `f2fs`, and `memfs`) run as components controlled via
+[`fuchsia.fs.startup.Startup`](/src/storage/fidl/fuchsia.fs.startup/startup.fidl)
+(and `fuchsia.fs.startup.Volumes` for multi-volume containers). `fshost` exposes
+the mounted filesystem roots to the rest of the system through static capability
+routing.
 
 ### Filesystem Management
 
@@ -183,26 +187,33 @@ Due to the modular nature of Fuchsia’s architecture, it is straightforward to
 add filesystems to the system. At the moment, a handful of filesystems exist,
 intending to satisfy a variety of distinct needs.
 
+### Fxfs {:#fxfs}
+
+[Fxfs](/src/storage/fxfs) is Fuchsia's default persistent, log-structured,
+multi-volume filesystem written in Rust. Managed by
+[`fshost`](/docs/concepts/filesystems/fshost.md), a single Fxfs container hosts
+a content-addressed `blob` volume (Fxblob) for software packages, an
+`unencrypted` volume for wrapped key metadata, an encrypted `data` volume
+backed by [`fxfs-crypt`](/src/storage/crypt/fxfs), and optional application
+volumes.
+
 ### MemFS: An in-memory filesystem
 
 [MemFS](/src/storage/memfs)
-is used to implement requests to temporary filesystems like `/tmp`, where files
-exist entirely in RAM, and are not transmitted to an underlying block device.
-This filesystem is also currently used for the “bootfs” protocol, where a
-large, read-only VMO representing a collection of files and directories is
-unwrapped into user-accessible Vnodes at boot (these files are accessible in
-`/boot`).
+implements temporary in-memory filesystems such as `/tmp` (run by `fshost` as
+its `#tmpfs` child component), where files exist entirely in RAM without an
+underlying block device. (The read-only `/boot` filesystem from `bootfs` is
+served directly by Component Manager.)
 
 ### MinFS: A persistent filesystem
 
 [MinFS](/src/storage/minfs/bin/)
-is a simple, traditional filesystem that is capable of storing files
-persistently. Like MemFS, it makes extensive use of the VFS layers mentioned
-earlier, but unlike MemFS, it requires an additional handle to a block device
-(which is transmitted on startup to a new MinFS process). For ease of use,
-MinFS also supplies a variety of tools: “mkfs” for formatting, “fsck” for
-verification, as well as “mount” and “umount” for adding and subtracting MinFS
-filesystems to a namespace from the command line.
+is a legacy persistent filesystem retained for FVM-based configurations
+(`data_filesystem_format = "minfs"`). Like MemFS, it makes extensive use of the
+C++ VFS layer, and receives its block device via `fuchsia.fs.startup.Startup`
+when managed by `fvm2`. For ease of use, MinFS also supplies tools: `mkfs` for
+formatting, `fsck` for verification, as well as `mount` and `umount` for adding
+and removing MinFS filesystems from the command line.
 
 ### Blobfs: An immutable, integrity-verifying package storage filesystem
 
@@ -218,6 +229,10 @@ typical filesystem. It can be mounted and unmounted, it appears to contain a
 single flat directory of hashes, and blobs can be accessed by operations like
 “open”, “read”, “stat” and “mmap”.
 
+On modern configurations, Fxfs's `blob` volume (Fxblob) serves this role;
+standalone BlobFS runs as a component managed by `fvm2` on FVM-based
+configurations.
+
 ### FVM {:#fvm}
 
 [Fuchsia Volume Manager](/src/storage/fvm/)
@@ -231,7 +246,10 @@ native block size. Metadata aside, the rest of the device is divided into
 slices. Each slice is either free or it belongs to one and only one partition.
 If a slice belongs to a partition, FVM maintains metadata about which
 partition is using the slice, and the virtual address of the slice within
-that partition.
+that partition. Under [`fshost`](/docs/concepts/filesystems/fshost.md), FVM
+runs as the `fvm2` component with integrated
+[zxcrypt](/docs/concepts/filesystems/zxcrypt.md) encryption for mutable data
+volumes, hosting BlobFS and MinFS on FVM-based builds.
 
 The on-disk layout of the FVM looks like the following, and is declared
 [here](/src/storage/fvm/format.h#27).

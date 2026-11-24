@@ -4,6 +4,11 @@ MinFS is a simple, unix-like filesystem built for Zircon.
 
 It currently supports files up to 4 GB in size.
 
+Note: Modern Fuchsia products use
+[Fxfs](/docs/concepts/filesystems/filesystems.md#fxfs) by default. MinFS is
+retained for [FVM](/docs/concepts/filesystems/filesystems.md#fvm)-based
+configurations managed by [`fshost`](/docs/concepts/filesystems/fshost.md).
+
 ## Using MinFS
 
 ### Host Device (QEMU Only)
@@ -17,17 +22,18 @@ It currently supports files up to 4 GB in size.
  * Execute the run zircon script on your platform with the '--' to pass
    arguments directly to QEMU and then use '-hda' to point to the file. If you
    wish to attach additional devices, you can supply them with '-hdb', '-hdc,
-   and so on.
+   and so on. Include a configuration that provides `/core/fs_realm` (such as
+   `core.x64`; `bringup` builds omit `fs_realm`).
 
   ```shell
-  fx set bringup.x64
+  fx set core.x64
   fx build
   fx qemu -- -hda blk.bin
   ```
 
 ### Target Device (QEMU and Real Hardware)
 
-Warning: On real hardware, `/block/...` refers to **REAL** storage
+Warning: On real hardware, block device paths refer to **REAL** storage
 devices (USBs, SSDs, etc).
 
 **BE CAREFUL NOT TO FORMAT THE WRONG DEVICE.** If in doubt, only run the
@@ -35,91 +41,61 @@ following commands through QEMU.
 The `lsblk` command can be used to see more information about the devices
 accessible from Zircon.
 
- * Within zircon, `lsblk` can be used to list the block devices currently on
-   the system. On this example system below, `/block/000/fuchsia.storage.block.Block`
-   is a raw block device.
+ * In `eng` builds, `fshost` routes its `debug_block` directory to `/block` in
+   the developer toolbox shell, and `lsblk` lists all discovered block devices:
 
   ```
   > lsblk
-  ID  DEV      DRV      SIZE TYPE           LABEL
-  000 block    block     16G
+  ID  SIZE TYPE             LABEL                FLAGS  DEVICE
+  000  16G                                              /svc/fuchsia.hardware.block.volume.Service/000
   ```
 
- * Let's add a GPT to this block device.
+ * Note that `/block/<id>/fuchsia.storage.block.Block` and `gpt2` partition
+   services expose `fuchsia.storage.block.Block` without
+   `fuchsia.device.Controller`. However, `gpt` opens `<DEVFS_BLOCK_PATH>`
+   (`fuchsia.storage.block.Block`) and `<DEVFS_BLOCK_PATH>/device_controller`
+   (`fuchsia.device.Controller`), while `mkfs`, `mount`, and `umount` connect to
+   `/core/fs_realm` and `mkfs`/`mount` open `<DEVFS_PARTITION_PATH>/device_controller`
+   (`fuchsia.device.Controller`). Use a legacy `devfs` block device path that
+   serves `fuchsia.device.Controller` with those tools.
+
+ * Let's add a GPT to the `devfs` block device (`<DEVFS_BLOCK_PATH>`):
 
   ```
-  > gpt init /block/000/fuchsia.storage.block.Block
-  ...
-  > lsblk
-  ID  DEV      DRV      SIZE TYPE           LABEL
-  002 block    block     16G
+  > gpt init <DEVFS_BLOCK_PATH>
   ```
 
- * Now that we have a GPT on this device, let's check what we can do with it.
-   (NOTE: after manipulating the gpt, the device number may change. Use `lsblk`
-   to keep track of how to refer to the block device).
+ * Now that we have a GPT on this device, inspect its usable blocks (`gpt dump`
+   prints the block size in hexadecimal, such as `0x200` for 512 bytes):
 
   ```
-  > gpt dump /block/002/fuchsia.storage.block.Block
-  blocksize=512 blocks=33554432
+  > gpt dump <DEVFS_BLOCK_PATH>
+  blocksize=0x200 blocks=33554432
   Partition table is valid
   GPT contains usable blocks from 34 to 33554398 (inclusive)
   Total: 0 partitions
   ```
 
- * `gpt dump` tells us some important info: it tells us (1) How big blocks are,
-   and (2) which blocks we can actually use.
-   Let's fill part of the disk with a MinFS filesystem.
+ * `gpt dump` tells us (1) how big blocks are, and (2) which blocks we can
+   actually use. Let's fill part of the disk with a MinFS partition:
 
   ```
-  > gpt add 34 20000000 minfs /block/002/fuchsia.storage.block.Block
+  > gpt add 34 20000000 minfs <DEVFS_BLOCK_PATH>
   ```
 
- * Within Zircon, format the partition as MinFS. Using `lsblk` you should see
-   a block device, which is the whole disk, and a slightly smaller device, which
-   is the partition. In the above output, the partition is device 003, and would
-   have the path `/block/003/fuchsia.storage.block.Block`
+ * Format the new partition (`<DEVFS_PARTITION_PATH>/device_controller`) as
+   MinFS, mount it manually under `/mnt`, and check the mount with `df`:
 
   ```
-  > mkfs <PARTITION_PATH> minfs
+  > mkfs <DEVFS_PARTITION_PATH>/device_controller minfs
+  > mount <DEVFS_PARTITION_PATH>/device_controller /mnt/minfs
+  > df /mnt/minfs
+  > umount /mnt/minfs
   ```
 
- * If you want the device to be mounted automatically on reboot, use the GPT
-   tool to set its type. As we did above, **you must** use `lsblk` **again**
-   to locate the entry for the disk. We want to edit the type of the zero-th
-   partition.  Here we use the keyword 'fuchsia-data' to set the type GUID, but
-   if you wanted to use an arbitrary GUID you would supply it where
-   'fuchsia-data' is used.
-
-  ```
-  > gpt edit 0 type fuchsia-data <DEVICE_PATH>
-  ```
-
- * On any future boots, the partition will be mounted automatically at `/data`.
-
- * If you don't want the partition to be mounted automatically, you can update
-   the visibility (or GUID) of the partition, and simply mount it manually.
-
-  ```
-  > mount <PARTITION_PATH> /data
-  ```
-
- * Any files written to `/data` (the mount point for this GUID) will persist
-   across boots. To test this, try making a file on the new MinFS volume,
-   rebooting, and observing it still exists.
-
-  ```
-  > touch /data/foobar
-  > power reboot
-  > ls /data
-  ```
-
- * To find out which block device/file system is mounted at each subdirectory
-   under a given path, use the following command:
-
-  ```
-  > df <PATH>
-  ```
+  Note: `fshost` does not automatically mount standalone GPT MinFS partitions at
+  `/data` (system `/data` volumes are managed inside Fxfs or FVM), and `mount`
+  supports manual mounts only under `/mnt`.
 
 ## Minfs operations
 

@@ -1,8 +1,9 @@
 # BlobFS
 
 **BlobFS** is a content-addressable filesystem optimized for write-once,
-read-often files, such as binaries and libraries. On Fuchsia, BlobFS is the
-storage system used for all software packages.
+read-often files, such as binaries and libraries. On [FVM][fvm-section]-based
+Fuchsia configurations, BlobFS stores software packages (modern configurations
+default to [Fxfs][fxfs-section]'s `blob` volume, known as Fxblob).
 
 When mounted, BlobFS presents a single logical directory containing all files
 (a.k.a., blobs):
@@ -252,29 +253,11 @@ non-leaf node can contain up to 8192 / 32 == 256 children).
 
 ### Implementation of BlobFS
 
-Like other Fuchsia filesystems, BlobFS is implemented as a userspace process
-that serves clients through a FIDL interface.
+On [FVM][fvm-section]-based configurations managed by [`fshost`][fshost-doc],
+BlobFS ([`/src/storage/blobfs`](/src/storage/blobfs)) runs as a component in
+`fvm2`'s `#blobfs-collection` and serves `blob-exec`,
+`fuchsia.fxfs.BlobCreator`, and `fuchsia.fxfs.BlobReader` to `pkg-cache`.
 
-<!--
-
-#### Startup and initialization
-
-TODO
-
-#### Blob lifecycle
-
-##### Creation
-
-TODO
-
-##### Deletion
-
-TODO
-
-## BlobFS and Fuchsia
-
-TODO: Finish this section describing Blobfs' role in the Fuchsia system and its
-relationship to other components, such as pkgfs.
-
--->
-
+[fvm-section]: /docs/concepts/filesystems/filesystems.md#fvm
+[fxfs-section]: /docs/concepts/filesystems/filesystems.md#fxfs
+[fshost-doc]: /docs/concepts/filesystems/fshost.md

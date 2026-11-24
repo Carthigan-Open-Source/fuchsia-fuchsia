@@ -70,7 +70,7 @@ fuchsia_board_configuration(
 )
 ```
 
-This configuration is provided to `fshost` , which will match for GPT partitions
+This configuration is provided to [`fshost`](/docs/concepts/filesystems/fshost.md), which will match for GPT partitions
 with the label "my-partition-label" and provide them at "/block/my_partition"
 (and similarly for my-other-partition-label).
 
@@ -151,7 +151,7 @@ use block_client::RemoteBlockClient;
 
 async fn connect_to_my_partition() -> Result<(), anyhow::Error> {
     let proxy = fuchsia_component::client::connect_to_protocol_at::<BlockMarker>(
-        "/block/my_partition/fuchsia.storage.block.Block"
+        "/block/my_partition"
     )?;
     let block_client = RemoteBlockClient::new(proxy).await?;
     // ... use the block client

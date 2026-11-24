@@ -71,7 +71,8 @@ specified.
 To check if an update is available, the `system-update-checker` checks the
 following conditions:
 
-* Is the hash of the currently running system image (located in `/pkgfs/system/meta`) different from
+* Is the hash of the currently running system image (located in `/system/meta`,
+  served from `system_image` by `pkg-cache`) different from
   the hash of system image (found in `packages.json`) in the update package?
 * If the system image isn’t different, is the vbmeta that’s currently running on the system
   different from the vbmeta of the update package?
@@ -257,9 +258,9 @@ packages, the package management system only fetches BLOBs that are required for
 only those BLOBs that aren't already present. The package management system fetches entire BLOBs,
 as opposed to a diff of whatever might currently be on the system.
 
-Once all packages have been fetched, a BlobFS sync is triggered to flush the
+Once all packages have been fetched, `pkg-cache` syncs blob storage to flush the
 BLOBs to persistent storage. This process ensures that all the necessary BLOBs
-for the system update are available in BlobFS.
+for the system update are persisted in blob storage (Fxblob or BlobFS).
 
 ![Figure: Fetch remaining packages](images/resolve-packages.png)
 
@@ -376,10 +377,11 @@ slot B.
 Note: For more information on how the bootloader determines the slot to boot
 into, see [`flow.c`][flow-c].
 
-After early boot, `fshost` launches `pkgfs` using the new system-image package.
-This is the system image package that is referenced in the `packages.json`
-while staging the update. The system-image package has a `static_packages` file
-in it that lists the base packages for the new system. For example:
+After early boot, `fshost` mounts the blob volume and exposes it to `pkg-cache`.
+`pkg-cache` loads the new `system_image` package specified by boot arguments
+(referenced in `packages.json` while staging the update), which contains a
+`data/static_packages` file listing the base packages for the new system. For
+example:
 
 ```
 pkg-resolver/0 = new-version-hash-pkg-resolver
@@ -390,16 +392,17 @@ bar/0 = new-version-hash-bar
 // because it's impossible for it to refer to its own hash.
 ```
 
-`pkgfs` then loads all these packages as base packages. The packages appear in
-`/pkgfs/{packages, versions}`, which indicate that the packages are installed
-or activated. Then, the system starts the `pkg-resolver`, `pkg-cache`,
-`netstack`, etc...
+`pkg-cache` loads these base packages and serves them through `base_resolver`
+before component manager starts `pkg-resolver`, `netstack`, and the rest of
+userspace.
 
 ### Committing the update {#committing-update}
 
 The `system-update-committer` component runs various checks to verify if the
-new update was successful. For example, it instructs BlobFs to arbitrarily
-read 1MiB of data. If the system is already committed on boot, these checks are
+new update was successful. For storage, `fuchsia.update.verify.HealthVerification`
+invokes `fshost`'s `fuchsia.update.verify.ComponentOtaHealthCheck` capability
+(verifying BlobFS health on FVM builds, or returning `Healthy` on Fxfs builds).
+If the system is already committed on boot, these checks are
 skipped. If the check fails and depending on how the system is configured, the
 `system-update-committer` may trigger a reboot.
 

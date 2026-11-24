@@ -8,6 +8,8 @@
 toc:
 - title: "Filesystem architecture"
   path: /docs/concepts/filesystems/filesystems.md
+- title: "Fshost"
+  path: /docs/concepts/filesystems/fshost.md
 - title: "MinFS"
   path: /docs/concepts/filesystems/minfs.md
 - title: "BlobFS"

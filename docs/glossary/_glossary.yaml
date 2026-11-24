@@ -1019,6 +1019,21 @@
   related_guides: [""]
   area: ["General", "System"]
 
+- term: "Fshost"
+  short_description: "The bootstrap component that discovers block devices and
+  manages Fuchsia's componentized storage stack."
+  full_description: "<code>fshost</code> is a critical component under
+  <code>/bootstrap</code> that watches block volume services from boot storage
+  drivers, launches partition and volume manager components (such as GUID
+  Partition Table (GPT), <a href=\"/docs/glossary#fxfs\">Fxfs</a>, and
+  <a href=\"/docs/glossary#fuchsia-volume-manager\">FVM</a>), mounts system
+  volumes, and exposes filesystem directories, volume protocols, and configured
+  block devices to the rest of Fuchsia."
+  see_also: ["<a href=\"/docs/concepts/filesystems/fshost.md\">Fshost</a>",
+             "<a href=\"/docs/concepts/filesystems/filesystems.md\">Filesystem architecture</a>"]
+  related_guides: ["<a href=\"/docs/development/storage/storage-partition-routing.md\">Routing a storage partition to a component</a>"]
+  area: ["Storage", "System"]
+
 - term: "Fuchsia tools"
   short_description: "Programs designed to help work with Fuchsia. For example,
   tools to compile FIDL IDL (interactive data language), or tools to get logs
@@ -1044,6 +1059,21 @@
   see_also: [""]
   related_guides: [""]
   area: ["UI", "HCI"]
+
+- term: "Fxfs"
+  short_description: "Fuchsia's default log-structured, multi-volume persistent
+  filesystem."
+  full_description: "Fxfs is a log-structured, multi-volume persistent
+  filesystem written in Rust. Managed by
+  <a href=\"/docs/glossary#fshost\">fshost</a>, an Fxfs container hosts
+  multiple independent volumes within a single partition, including an immutable
+  content-addressed blob volume (Fxblob) for software packages, an encrypted
+  persistent data volume, a key-storage volume, and optional application
+  volumes."
+  see_also: ["<a href=\"/docs/concepts/filesystems/filesystems.md#fxfs\">Filesystems</a>",
+             "<a href=\"/docs/concepts/filesystems/fshost.md\">Fshost</a>"]
+  related_guides: [""]
+  area: ["Storage", "System"]
 
 - term: "GN"
   short_description: "GN is a meta-build system that generates build files."

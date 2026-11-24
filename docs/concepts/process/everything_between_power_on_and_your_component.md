@@ -111,24 +111,22 @@ found base drivers.
 
 #### fshost
 
-Fshost is a component responsible for finding block devices, starting
-filesystem processes to service these block devices, and
-[providing handles][fshost-exposes] for these filesystems to the rest of
-Fuchsia. To accomplish this, fshost attempts to access the /dev handle in its
-namespace. This capability is
-[provided by driver manager][driver-manager-exposes].
+[`fshost`][fshost] is responsible for finding block devices, starting partition
+and volume manager components, and [exposing storage capabilities][fshost-exposes]
+to the rest of Fuchsia. It watches `fuchsia.hardware.block.volume.Service`
+instances published by boot storage drivers under `#boot-drivers`.
 
-As fshost finds block devices, it
-[reads headers from each device][fshost-magic-headers] to detect the filesystem
-type. It will initially find the
-[Fuchsia Volume Manager][glossary.fuchsia-volume-manager] (fvm) block, which
-points to partitions for other block devices. Fshost will
-use devfs to cause driver manager to run the fvm driver for this block device,
-which causes other block devices to appear for fshost to inspect. It does a
-similar thing when it discovers a [zxcrypt][zxcrypt] partition, as the disk will
-need to be decrypted to be usable. Once fvm and zxcrypt are loaded, fshost will
-find the appropriate block devices and start the [minfs][minfs] and
-[blobfs][blobfs] filesystems, which are needed for a fully functioning system.
+As `fshost` discovers non-removable block devices, it inspects partition labels,
+type GUIDs, and [on-disk magic headers][fshost-magic-headers]. When a disk
+contains a GPT, `fshost` starts a `gpt2` component and watches its
+`fuchsia.storage.partitions.PartitionService` for individual partitions. It then
+mounts the system storage container:
+
+* **Fxfs (default)**: Starts [Fxfs][fxfs], mounts the `blob` volume (Fxblob),
+  and unlocks and mounts the encrypted `data` volume using `fxfs-crypt`.
+* **FVM**: On [FVM][glossary.fuchsia-volume-manager] builds, starts `fvm2` with
+  integrated [zxcrypt][zxcrypt] encryption when enabled, and mounts
+  [blobfs][blobfs] and a data filesystem such as [minfs][minfs].
 
 ### Startup sequence
 
@@ -137,11 +135,12 @@ something accessing a capability provided by the component. Components may also
 be marked as "eager", which causes the component to start at the same point its
 parent starts.
 
-Once running, fshost attempts to access the `/dev` handle from driver manager,
-which causes driver manager to start. Together they bring up drivers and
-filesystems, eventually culminating in pkgfs running. At this point fshost
-starts responding to requests on the `/pkgfs` handle, and component manager
-proceeds to start the rest of userspace.
+During boot, `#boot-drivers` publishes block devices via
+`fuchsia.hardware.block.volume.Service`, and `fshost` starts GPT and Fxfs (or
+`fvm2`) while queuing incoming capability requests until `blob` and `data`
+mount. `pkg-cache` then connects to `fshost`'s `blob-exec` directory and blob
+protocols, loads `system_image`, and serves base packages via `base_resolver`
+so component manager can start `core` and the rest of userspace.
 
 TODO(https://fxbug.dev/42053321): This diagram is no longer accurate as of
 https://cs.opensource.google/fuchsia/fuchsia/+/124f955ae0d1db1c7e991684c7e8a9b4528d6806.
@@ -170,12 +169,13 @@ component_manager.
 [critical-processes]: /reference/syscalls/job_set_critical.md
 [devfs]: /docs/development/drivers/concepts/device_driver_model/device-model.md
 [driver-communication]: /docs/concepts/drivers/driver_communication.md
-[driver-manager-exposes]: /src/devices/bin/driver_manager/meta/driver-manager-base.shard.cml?l=83&drc=2deafe53a4a1626b5be2263c13e3dd57024be7db
 [dynamic-linking]: https://en.wikipedia.org/wiki/Dynamic_linker
 [fs-mount]: /docs/concepts/filesystems/filesystems.md#mounting
-[fshost-exposes]: /src/storage/fshost/meta/base_fshost.cml?l=73&drc=fe4110848aaad498a65278ac05d65fd8201f5ca2
-[fshost-magic-headers]: /src/storage/lib/fs_management/cpp/format.cc?l=60-61&drc=de246ad54cb9d6aab36ab29b48fdae69820c814e
+[fshost]: /docs/concepts/filesystems/fshost.md
+[fshost-exposes]: /src/storage/fshost/meta/base_fshost.cml
+[fshost-magic-headers]: /src/storage/lib/fs_management/rust/src/format.rs
 [fuchsia-io]: https://fuchsia.dev/reference/fidl/fuchsia.io
+[fxfs]: /docs/concepts/filesystems/filesystems.md#fxfs
 [job]: /docs/reference/kernel_objects/job.md
 [kernel-command-line]: /docs/reference/kernel/kernel_cmdline.md
 [memfs]: /docs/concepts/filesystems/filesystems.md#memfs_an_in-memory_filesystem

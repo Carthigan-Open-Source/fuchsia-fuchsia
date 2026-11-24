@@ -197,12 +197,11 @@ merely understand the FIDL wire format. As a consequence, there could be
 any number of “VFS” implementations in a language. There are currently these
 implementations:
 
-  * [In-tree C++ VFS](/src/storage/lib/vfs/cpp): Used by Fuchsia's "main" filesystems minfs and
-    blobfs. It currently has the most features of any VFS implementation, but can also be the most
-    difficult to use.
-  * [In-tree Rust VFS](/src/storage/lib/vfs/rust): This is used by some Rust filesystems including
-    the fat32 implementation. It is newer and currently has fewer features than the C++
-    implementation.
+  * [In-tree Rust VFS](/src/storage/lib/vfs/rust): Used by Rust filesystems and
+    storage and system components including Fxfs, `fshost`, `fvm2`, `gpt2`, and
+    Component Manager.
+  * [In-tree C++ VFS](/src/storage/lib/vfs/cpp): Used by C++ filesystems such as
+    MinFS, BlobFS, and MemFS.
   * [SDK C++ VFS](/sdk/lib/vfs/cpp): A somewhat simplified version of the "in-tree" C++ version
     for SDK users. This is most commonly used for simpler uses like service discovery.
 

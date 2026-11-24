@@ -304,7 +304,6 @@ $ ffx component list
 /
 /bootstrap
 /bootstrap/archivist
-/bootstrap/base_resolver
 /bootstrap/console
 /bootstrap/console-launcher
 /bootstrap/cr50_agent
@@ -313,28 +312,44 @@ $ ffx component list
 /bootstrap/driver_manager
 /bootstrap/flashmap
 /bootstrap/fshost
-/bootstrap/fshost/blobfs
-/bootstrap/fshost/blobfs/decompressor
+/bootstrap/fshost/fxfs
+/bootstrap/fshost/tmpfs
+/bootstrap/pkg-cache
 ...
 ```
 
-You can use the `component capability` command to search for components that use/expose
-a capability with a given name.
+You can use the `component capability` command to inspect components that
+declare, expose, offer, or use a capability matching a given query string.
 
-The following command will display all components that use/expose the `diagnostics` capability:
+The following command will display components routing the `diagnostics`
+capability (including `/bootstrap/fshost` offering `diagnostics` to
+collection `#fs-collection`):
 
 ```none
 $ ffx component capability diagnostics
-Exposed:
-  /bootstrap/archivist
-  /bootstrap/base_resolver
-  /bootstrap/driver_manager
-  /bootstrap/fshost
-  /bootstrap/fshost/blobfs
-  /bootstrap/fshost/blobfs/decompressor
-  /bootstrap/fshost/minfs
-  /bootstrap/pkg-cache
-  /bootstrap/power_manager
+Declarations:
+  `/bootstrap` declared capability `diagnostics`
+  `/bootstrap/archivist` declared capability `diagnostics-accessors`
+  ...
+
+Exposes:
+  `/bootstrap` exposed `diagnostics` from self to parent
+  `/bootstrap/archivist` exposed `diagnostics-accessors` from self to parent
+  `/bootstrap/archivist` exposed `fuchsia.diagnostics.LogSettings` from self to parent
+  ...
+
+Offers:
+  `/` offered `diagnostics` from child `#bootstrap` to child `#toolbox`
+  `/bootstrap` offered `diagnostics` from self to child `#critical-services`
+  `/bootstrap` offered `diagnostics` from self to child `#driver_manager`
+  `/bootstrap` offered `diagnostics` from self to child `#fshost`
+  `/bootstrap` offered `diagnostics` from self to child `#pkg-cache`
+  `/bootstrap/fshost` offered `diagnostics` from parent to collection `#fs-collection`
+  ...
+
+Uses:
+  `/bootstrap/critical-services` used `fuchsia.diagnostics.ArchiveAccessor` from parent
+  `/bootstrap/driver_manager` used `fuchsia.diagnostics.LogFlusher` from parent
   ...
 ```
 
@@ -367,6 +382,7 @@ $ ffx component show dhcpd
                 Job ID:  28641
             Process ID:  28690
  Outgoing Capabilities:  fuchsia.net.dhcp.Server
+```
 
 ### Exploring a component
 
