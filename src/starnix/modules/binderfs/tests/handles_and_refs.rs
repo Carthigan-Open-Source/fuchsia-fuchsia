@@ -118,6 +118,41 @@ async fn set_context_mgr_enforces_ebusy_and_euid_lock() {
 }
 
 #[fuchsia::test]
+async fn set_context_mgr_ext_retains_unknown_flags() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let manager = BinderProcessFixture::new_current(current_task, &device);
+        const UNKNOWN_BITS: u32 = 0x8000_0000;
+        let expected_flags =
+            UNKNOWN_BITS | uapi::flat_binder_object_flags_FLAT_BINDER_FLAG_ACCEPTS_FDS;
+        let obj_bytes = struct_with_union_into_bytes!(flat_binder_object {
+            hdr.type_: BINDER_TYPE_BINDER,
+            flags: expected_flags,
+            cookie: 0,
+            __bindgen_anon_1.binder: 0,
+        });
+        let addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        current_task.write_memory(addr, &obj_bytes).expect("write flat_binder_object");
+
+        device
+            .ioctl(
+                current_task,
+                &manager.proc,
+                None,
+                uapi::BINDER_SET_CONTEXT_MGR_EXT,
+                addr.into(),
+                Vec::new(),
+            )
+            .expect("BINDER_SET_CONTEXT_MGR_EXT");
+
+        let (context_manager, _) =
+            device.get_context_manager(current_task).expect("context manager registered");
+        assert_eq!(context_manager.flags.bits(), expected_flags);
+    })
+    .await;
+}
+
+#[fuchsia::test]
 async fn fail_to_retrieve_non_existing_handle() {
     spawn_kernel_and_run(async |current_task| {
         let device = BinderDevice::default();

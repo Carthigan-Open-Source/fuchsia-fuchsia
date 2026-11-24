@@ -873,7 +873,7 @@ impl BinderDriver {
                         let flat_binder_object = binder_proc
                             .get_memory_accessor(current_task, remote_memory_accessor)
                             .read_object(user_ref)?;
-                        BinderObjectFlags::parse(flat_binder_object.flags)?
+                        BinderObjectFlags::from_bits_retain(flat_binder_object.flags)
                     } else {
                         BinderObjectFlags::empty()
                     };

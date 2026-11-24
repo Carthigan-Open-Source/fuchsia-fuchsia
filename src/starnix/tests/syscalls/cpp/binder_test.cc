@@ -606,7 +606,7 @@ TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
 }
 
 // The commands returned by binder reads, except BR_NOOP, and the payloads of the returned
-// BR_TRANSACTION commands.
+// BR_TRANSACTION and BR_REPLY commands.
 struct BinderReadResult {
   std::vector<binder_driver_return_protocol> commands;
   std::vector<binder_transaction_data> transactions;
@@ -649,7 +649,7 @@ BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffe
     binder_driver_return_protocol command;
     memcpy(&command, data + offset, sizeof(command));
     offset += sizeof(command);
-    if (command == BR_TRANSACTION) {
+    if (command == BR_TRANSACTION || command == BR_REPLY) {
       binder_transaction_data transaction;
       memcpy(&transaction, data + offset, sizeof(transaction));
       result.transactions.push_back(transaction);
@@ -1259,6 +1259,108 @@ TEST_F(BinderTest, FreezeWithMoreThan16BinderFds) {
   EXPECT_THAT(ioctl(binder.get(), BINDER_FREEZE, &freeze_info), SyscallSucceeds());
 
   ASSERT_THAT(write(done.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BinderTest, UnknownObjectFlagsRetained) {
+  using namespace starnix_binder;
+  constexpr uint32_t kUnknownFlag = 0x80000000u;
+  constexpr uint32_t kExpectedFlags = kLocalObject.flags | kUnknownFlag;
+  static_assert(kExpectedFlags != kLocalObject.flags);
+
+  auto extract_object = [](const binder_transaction_data& tx, flat_binder_object* out) {
+    ASSERT_EQ(tx.offsets_size, sizeof(binder_size_t));
+    ASSERT_NE(tx.data.ptr.offsets, 0u);
+    ASSERT_NE(tx.data.ptr.buffer, 0u);
+    binder_size_t obj_offset = 0;
+    memcpy(&obj_offset, reinterpret_cast<const void*>(static_cast<uintptr_t>(tx.data.ptr.offsets)),
+           sizeof(obj_offset));
+    ASSERT_GE(tx.data_size, sizeof(flat_binder_object));
+    ASSERT_LE(obj_offset, tx.data_size - sizeof(flat_binder_object));
+    memcpy(
+        out,
+        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tx.data.ptr.buffer)) + obj_offset,
+        sizeof(*out));
+  };
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  test_helper::ScopedPipe done_pipe;
+  auto ready = test_helper::MakeRendezvous();
+
+  fork_helper.RunInForkedProcess([&] {
+    done_pipe.WriteSide().reset();
+    auto fd_and_mapping = OpenBinderAndMap(TestPath("binderfs"));
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+    const fbl::unique_fd& cm_binder = fd_and_mapping.fd_;
+
+    flat_binder_object ctx_mgr_obj = {};
+    ctx_mgr_obj.hdr.type = BINDER_TYPE_BINDER;
+    ctx_mgr_obj.flags = FLAT_BINDER_FLAG_ACCEPTS_FDS | kUnknownFlag;
+    ASSERT_THAT(ioctl(cm_binder.get(), BINDER_SET_CONTEXT_MGR_EXT, &ctx_mgr_obj),
+                SyscallSucceeds());
+    EnterLooper(cm_binder);
+    ready.poker.poke();
+
+    while (true) {
+      struct pollfd pfds[2] = {
+          {.fd = cm_binder.get(), .events = POLLIN, .revents = 0},
+          {.fd = done_pipe.ReadSide().get(), .events = POLLIN, .revents = 0},
+      };
+      int ready_fds = HANDLE_EINTR(poll(pfds, 2, 10'000));
+      ASSERT_THAT(ready_fds, SyscallSucceeds());
+      ASSERT_GT(ready_fds, 0) << "timed out waiting for binder transaction or done signal";
+      if (pfds[1].revents & (POLLIN | POLLHUP)) {
+        break;
+      }
+      if (pfds[0].revents & POLLIN) {
+        BinderReadResult cm_read = WriteRead(cm_binder, nullptr, 0);
+        if (!cm_read.transactions.empty()) {
+          flat_binder_object received_obj = {};
+          ASSERT_NO_FATAL_FAILURE(extract_object(cm_read.transactions.front(), &received_obj));
+          EXPECT_EQ(received_obj.hdr.type, BINDER_TYPE_HANDLE);
+          EXPECT_EQ(received_obj.flags, kExpectedFlags);
+
+          binder_size_t reply_offset = 0;
+          const ReplyWriteBuffer reply = {
+              .command = BC_REPLY,
+              .data = TransactionDataWithObject(0, 0, &received_obj, &reply_offset),
+          };
+          EXPECT_THAT(WriteRead(cm_binder, &reply, sizeof(reply)).commands,
+                      testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+        }
+      }
+    }
+  });
+  done_pipe.ReadSide().reset();
+  ready.poker = test_helper::Poker();
+  ready.holder.hold();
+
+  auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const auto& binder = binder_and_map.fd_;
+
+  flat_binder_object obj = kLocalObject;
+  obj.flags = kExpectedFlags;
+  binder_size_t offset = 0;
+  const TransactionWriteBuffer tx = {
+      .command = BC_TRANSACTION,
+      .data = TransactionDataWithObject(kServiceManagerHandle, 0, &obj, &offset),
+  };
+  BinderReadResult result = ReadUntil(binder, WriteRead(binder, &tx, sizeof(tx)), BR_REPLY);
+  EXPECT_TRUE(result.Contains(BR_TRANSACTION_COMPLETE));
+  EXPECT_TRUE(result.Contains(BR_REPLY));
+  EXPECT_FALSE(result.Contains(BR_ERROR));
+  EXPECT_FALSE(result.Contains(BR_FAILED_REPLY));
+  ASSERT_EQ(result.transactions.size(), 1u);
+  flat_binder_object replied_obj = {};
+  ASSERT_NO_FATAL_FAILURE(extract_object(result.transactions.front(), &replied_obj));
+  EXPECT_EQ(replied_obj.hdr.type, BINDER_TYPE_BINDER);
+  EXPECT_EQ(replied_obj.flags, kExpectedFlags);
+
+  ASSERT_THAT(write(done_pipe.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 

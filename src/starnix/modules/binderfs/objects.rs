@@ -8,7 +8,7 @@ use crate::thread::{BinderThread, Command, QueuedCommand};
 use bitflags::bitflags;
 use starnix_core::task::Pid;
 use starnix_core::vfs::FdNumber;
-use starnix_logging::{log_error, log_trace, track_stub};
+use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{BinderObjectLevel, LockDepGuard, LockDepMutex};
 use starnix_types::ownership::{DropGuard, Releasable, WeakRef};
 use starnix_uapi::arc_key::ArcKey;
@@ -381,6 +381,7 @@ pub struct BinderObjectMutableState {
 }
 
 bitflags! {
+    /// Flags for a binder object; unknown bits are retained to match Linux Binder.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct BinderObjectFlags: u32 {
         /// Not implemented.
@@ -394,14 +395,6 @@ bitflags! {
         const PRIORITY_MASK = uapi::flat_binder_object_flags_FLAT_BINDER_FLAG_PRIORITY_MASK;
         /// Not implemented
         const SCHED_POLICY_MASK = uapi::flat_binder_object_flags_FLAT_BINDER_FLAG_SCHED_POLICY_MASK;
-    }
-}
-impl BinderObjectFlags {
-    pub fn parse(value: u32) -> Result<Self, Errno> {
-        Self::from_bits(value).ok_or_else(|| {
-            log_error!("Unknown flag value for object: {:#}", value);
-            errno!(EINVAL)
-        })
     }
 }
 
@@ -881,7 +874,7 @@ impl SerializedBinderObject {
                         weak_ref_addr: UserAddress::from(unsafe { object.__bindgen_anon_1.binder }),
                         strong_ref_addr: UserAddress::from(object.cookie),
                     },
-                    flags: BinderObjectFlags::parse(object.flags)?,
+                    flags: BinderObjectFlags::from_bits_retain(object.flags),
                 })
             }
             BINDER_TYPE_HANDLE => {
@@ -890,7 +883,7 @@ impl SerializedBinderObject {
                 Ok(Self::Handle {
                     // SAFETY: Union read.
                     handle: unsafe { object.__bindgen_anon_1.handle }.into(),
-                    flags: BinderObjectFlags::parse(object.flags)?,
+                    flags: BinderObjectFlags::from_bits_retain(object.flags),
                     cookie: object.cookie,
                 })
             }
