@@ -1,21 +1,28 @@
 ---
 name: fuchsia-bazel-guidelines
 description: >
-  Fuchsia platform Bazel formatting, target visibility, platform-SDK
-  dependency boundaries, language wrapper rules, host constraints, and three-
-  layer test_suite conventions. Use when authoring, modifying, or code-
-  reviewing BUILD.bazel, .bazel, and .bzl files in the Fuchsia platform build.
-  Do NOT use for vendored or upstream third-party Bazel files, or as a
-  standalone review orchestrator (use /review). For //build/bazel_sdk/, see
+  Fuchsia Bazel formatting, target visibility, platform-SDK dependency
+  boundaries, language wrapper rules, host constraints, and test_suite
+  conventions. Use for authoring, modifying, or code-reviewing BUILD.bazel,
+  .bazel, and .bzl files except as noted below. Do NOT use for vendored or
+  upstream third-party Bazel files, or as a standalone review orchestrator
+  (use /review). For //build/bazel_sdk/, see
   build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
 ---
 
 # Fuchsia Bazel guidelines
 
 Apply these rules when authoring, modifying, or reviewing `BUILD.bazel`,
-`.bazel`, and `.bzl` files in the Fuchsia platform build. These conventions
-distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
-[BUILD.bazel files][bazel-build], and [tests and test suites][bazel-tests]).
+`.bazel`, and `.bzl` files (outside `//build/bazel_sdk/` and vendored or
+generated `third_party/` directories). These conventions distill the [Fuchsia
+Bazel style guide][bazel-style] ([common][bazel-common], [BUILD.bazel
+files][bazel-build], and [tests and test suites][bazel-tests]).
+
+> [!IMPORTANT]
+> **`vendor/google/` new-files-only scope (temporary):** For files under
+> `vendor/google/`, apply these guidelines only to **new** `BUILD.bazel` and
+> `*.bzl` files. Do **not** flag or enforce these conventions when editing
+> pre-existing `vendor/google/` files.
 
 - When authoring or reviewing `.bzl` files, also apply
   [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
@@ -30,9 +37,9 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 - **Standard `BUILD.bazel` layout:** Order sections as:
   1.  Copyright header (and optional package overview comment)
   2.  `load()` statements
-  3.  `package(default_applicable_licenses = ["//:license"])` (required in
-      `fuchsia.git` per [build_bazel_header_template.md][header-template])
-  4.  Package `test_suite()` targets (`"tests"` and/or `"host_tests"`)
+  3.  `package(default_applicable_licenses = ["//:license"])` (required per
+      [build_bazel_header_template.md][header-template])
+  4.  Package `test_suite()` targets (`"tests"` and/or `"host_tests"`) when used
   5.  Production and package-private `*_test` target declarations
 - **Keep `BUILD.bazel` DAMP and avoid top-level comprehensions:** Declare
   targets explicitly rather than generating targets with top-level `[... for
@@ -43,8 +50,9 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 - **Never use `glob()` or recursive globs (`**`):** List source and data files
   explicitly (SHAC error). Because `fx build` invokes Bazel from Ninja actions,
   Ninja cannot detect newly added files that match an existing `glob()`, causing
-  stale incremental builds and `fx test` runs. Do not edit
-  `build/bazel/shac/*glob_allowlist.json` without Build team approval.
+  stale incremental builds and `fx test` runs. Do not edit `glob_allowlist.json`
+  files (such as `build/bazel/shac/*glob_allowlist.json`) without Build team
+  approval.
 - **Shared list variables:** Local variables are permitted in `BUILD.bazel` for
   large, substantially similar `srcs`, `deps`, or `visibility` lists. Never
   remove or subtract items from a list variable.
@@ -61,7 +69,8 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
     subsystem's lowest common ancestor (such as
     `["//src/storage:__subpackages__"]`) rather than enumerating individual
     `:__pkg__` callers -- without collapsing all the way to
-    `//src:__subpackages__` or `//:__subpackages__` unless genuinely tree-wide.
+    `//src:__subpackages__` or a repository root `:__subpackages__` (such as
+    `//:__subpackages__`) unless genuinely tree-wide or repo-wide.
   - Define a `package_group()` when several packages share the same multi-tree
     audience (such as driver or IDK history packages). Note that negative
     package specs work in target `visibility` but not in `.bzl` load
@@ -75,8 +84,9 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
     must depend on a public `//sdk/lib/...` wrapper).
 - **Avoid package `default_visibility`:** Specify `visibility` per exported
   target instead of setting `package(default_visibility = [...])`. Broad
-  `default_visibility` (`"//visibility:public"`, `"//:__subpackages__"`, or
-  `"//src:__subpackages__"`) is a SHAC error.
+  `default_visibility` (`"//visibility:public"`, `"//:__subpackages__"`,
+  `"//src:__subpackages__"`, or a repository root `:__subpackages__`) is
+  disallowed.
 - **Omit `visibility` on package-private targets:** Targets in `BUILD.bazel` are
   package-private (`:__pkg__`) by default, unlike GN where targets default to
   public. Exceptions:
@@ -88,25 +98,34 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 - **Mandatory `visibility` on public-by-default rules:** Always specify explicit
   `visibility` on `config_setting()` and `exports_files()` (SHAC error), which
   Bazel otherwise defaults to public.
-- **Vendor visibility restrictions:** Public `fuchsia.git` files must never name
-  vendor subpaths or partner names in visibility lists (SHAC error). Only
-  `//vendor:__pkg__`, `//vendor:__subpackages__`, `//vendor/google:__pkg__`, and
-  `//vendor/google:__subpackages__` are allowed in `BUILD.bazel`.
+- **Vendor visibility restrictions:** Public `fuchsia.git` `BUILD.bazel` files
+  (outside `//vendor/`) must never name vendor subpaths or partner names in
+  visibility lists (SHAC error); consult
+  `//scripts/shac/bazel_lint/checks/visibility_utils.py` if you need vendor
+  visibility in `fuchsia.git`. Files under `//vendor/` may reference
+  `//vendor/...` subpaths in `visibility`.
 
 ## Platform boundaries, language wrappers, constraints, and labels
 
-- **Do not mix platform and Bazel SDK symbols or repositories:** Platform
-  targets (including AIBs and IDK inputs) must never reference `bazel_sdk` paths
-  or load/depend on `@fuchsia_sdk//`, `@internal_sdk//`, or
-  `@rules_fuchsia//fuchsia` (SHAC error). `@fuchsia_rules_common//` is reserved
-  for Build-team rules that share implementation with the SDK.
-- **Avoid the `fuchsia_` prefix:** Do not name platform `.bzl` files, rules, or
-  macros `fuchsia_*`; that prefix belongs to the Fuchsia Bazel SDK. Platform
-  wrappers around common rules use `fx_*` (`fx_cc_library()`, `fx_package()`).
-- **Use Fuchsia language wrappers (SHAC error):**
+- **Do not mix platform and Bazel SDK symbols or repositories:**
+  - **Platform targets** (including AIBs and IDK inputs) must never reference
+    `bazel_sdk` paths or load/depend on `@fuchsia_sdk//`, `@internal_sdk//`, or
+    `@rules_fuchsia//fuchsia` (SHAC error). `@fuchsia_rules_common//` is
+    reserved for Build-team rules that share implementation with the SDK.
+  - **SDK-based targets** (such as drivers, components, packages, boards, and
+    products built with `@rules_fuchsia//` and `@fuchsia_sdk//`, including via
+    `@rules_cc//`) must not load or depend on platform `//build/bazel/rules/...`
+    wrappers outside intentional build-graph bridges (such as prebuilt or
+    product configuration bridges).
+- **Avoid the `fuchsia_` prefix for platform rules and macros:** Do not name
+  platform `.bzl` files, rules, or macros `fuchsia_*`; that prefix belongs to
+  the Fuchsia Bazel SDK. Platform wrappers around common rules use `fx_*`
+  (`fx_cc_library()`, `fx_package()`).
+- **Use Fuchsia language wrappers for platform targets (SHAC error):**
   - **C/C++:** Load `fx_cc_*()` from `//build/bazel/rules/cc/...` (and
     `fx_cc_*_library_zx()` for Zircon libraries), never `cc_*` from
-    `@rules_cc//`.
+    `@rules_cc//`. (SDK-based targets use `@rules_fuchsia//` or `@rules_cc//`
+    instead.)
   - **Rust:** Load `rustc_*()` from `//build/bazel/rules/rust/...`, never
     `rust_*` from `@rules_rust//`.
   - **Go and Python:** Fuchsia has no custom wrappers; load directly from
@@ -139,7 +158,9 @@ distill the [Fuchsia Bazel style guide][bazel-style] ([common][bazel-common],
 
 ## Tests and test_suite organization
 
-Fuchsia connects Bazel tests to the build in three strict layers:
+For platform packages (excluding SDK test packages such as
+`fuchsia_unittest_package()`), Fuchsia connects Bazel tests to the build in
+three strict layers:
 
 1.  **Individual packages (`BUILD.bazel`):**
     - Name all test targets ending in `_test` and keep them **package-private**
@@ -188,7 +209,7 @@ Fuchsia connects Bazel tests to the build in three strict layers:
 ## Verification and review workflow
 
 After authoring or modifying Bazel files, run the Build -> Lint -> Test loop
-before committing:
+from the modified repository root before committing:
 
 ```posix-terminal
 fx format-code
@@ -209,17 +230,17 @@ fx build
   no `glob()`, recursive `**` globs, top-level comprehensions,
   workspace-root-relative `//:dir/foo` labels (except `"//:prebuilt/..."`), or
   `//pkg:a/b` colon-slash labels.
-- [ ] No `"//visibility:public"`, broad `default_visibility`, or vendor
-  subpaths; visibility describes an audience (subsystem LCA or `package_group`
-  rather than long caller lists); `config_setting()` and `exports_files()` set
-  explicit visibility.
+- [ ] No `"//visibility:public"`, broad `default_visibility`, or disallowed
+  vendor subpaths; visibility describes an audience (subsystem LCA or
+  `package_group` rather than long caller lists); `config_setting()` and
+  `exports_files()` set explicit visibility.
 - [ ] No `@fuchsia_sdk//`, `@internal_sdk//`, `@rules_fuchsia//`, or `fuchsia_*`
-  definitions in non-SDK platform packages.
-- [ ] C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers.
+  definitions in platform packages.
+- [ ] Platform C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers.
 - [ ] Host tools and host-only libraries use `HOST_OS_CONSTRAINTS` (not
   `HOST_CONSTRAINTS` or `@platforms//os:linux`), and `target_compatible_with`
   does not accidentally narrow multi-platform libraries.
-- [ ] `*_test` targets are package-private; `test_suite()` (`tests` /
+- [ ] Platform `*_test` targets are package-private; `test_suite()` (`tests` /
   `host_tests`) appears first, does not mix platforms with `tests = []`, does
   not recurse into subpackages, and connects via `bazel_test_suite()` wired into
   a reachable `group("tests")` in `BUILD.gn`.

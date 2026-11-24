@@ -2,23 +2,29 @@
 name: fuchsia-bzl-file-guidelines
 description: >
   Fuchsia Starlark .bzl file load visibility, private symbol naming, vendor
-  visibility restrictions, and file naming conventions. Use when authoring,
-  modifying, or code-reviewing .bzl files in the Fuchsia platform build. Do
-  NOT use for BUILD.bazel-only changes without .bzl files, vendored or
-  upstream third-party Bazel files, or as a standalone review orchestrator
-  (use /review). For //build/bazel_sdk/, see
-  build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
+  visibility restrictions, and file naming conventions. Use for authoring,
+  modifying, or code-reviewing .bzl files except as noted below. Do NOT use
+  for changes without .bzl files, vendored or upstream third-party Bazel
+  files, or as a standalone review orchestrator (use /review). See
+  build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md for
+  //build/bazel_sdk/.
 ---
 
 # Fuchsia .bzl file guidelines
 
-Apply these rules when authoring, modifying, or reviewing `.bzl` files in the
-Fuchsia platform build. This skill distills the [.bzl files style
-guide][bazel-bzl] and complements
+Apply these rules when authoring, modifying, or reviewing `.bzl` files (outside
+`//build/bazel_sdk/` and vendored or generated `third_party/` directories). This
+skill distills the [.bzl files style guide][bazel-bzl] and complements
 [fuchsia-bazel-guidelines](/build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
 (common Bazel conventions) and
 [fuchsia-bazel-rules-and-macros-guidelines](/build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md)
 (defining rules, macros, providers, and functions).
+
+> [!IMPORTANT]
+> **`vendor/google/` new-files-only scope (temporary):** For files under
+> `vendor/google/`, apply these guidelines only to **new** `*.bzl` files. Do
+> **not** flag or enforce these conventions when editing pre-existing
+> `vendor/google/` files.
 
 - Files under `//build/bazel_sdk/` follow separate SDK conventions covered by
   [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
@@ -45,9 +51,11 @@ guide][bazel-bzl] and complements
   - Negative visibility specs are **not** supported in `.bzl` load
     `visibility(...)` (even via `package_group`).
 - **Vendor load visibility restrictions:** Public `fuchsia.git` `.bzl` files
-  must never name vendor subpaths or partner names in `visibility([...])` (SHAC
-  error). Only `"//vendor"`, `"//vendor/..."`, `"//vendor/google"`, and
-  `"//vendor/google/..."` may be referenced.
+  (outside `//vendor/`) must never name vendor subpaths or partner names in
+  `visibility([...])` (SHAC error); consult
+  `//scripts/shac/bazel_lint/checks/visibility_utils.py` if you need vendor
+  visibility in `fuchsia.git`. Files under `//vendor/` may reference
+  `//vendor/...` subpaths in `visibility([...])`.
 
 ## Symbol visibility and file naming
 
@@ -62,8 +70,9 @@ guide][bazel-bzl] and complements
 
 ## Verification workflow
 
-Format and run SHAC static checks (including `bazel_bzl_require_load_visibility`
-and `bazel_load_visibility`) before committing:
+Format and run SHAC static checks (`fx lint`, including
+`bazel_bzl_require_load_visibility` and `bazel_load_visibility`) from the
+modified repository root before committing:
 
 ```posix-terminal
 fx format-code

@@ -423,10 +423,56 @@ configs: {
                 os.path.isfile(os.path.join(root, rel_skill)),
                 msg=f"missing resolved skill: {rel_skill}",
             )
-        vendor_bazel_resolved = resolve_skills.resolve(
-            text, bazel_files, root, project="vendor/google"
+        vendor_bazel_files = [
+            "BUILD.bazel",
+            "boards/example/BUILD.bazel",
+            "drivers/example/BUILD.bazel",
+            "build/bazel/helpers.bzl",
+            "boards/example/post_processing.bzl",
+        ]
+        vendor_bazel_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, vendor_bazel_files, root, project="vendor/google"
+            )
+        }
+        self.assertEqual(
+            vendor_bazel_resolved.get(
+                "build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md"
+            ),
+            [
+                "BUILD.bazel",
+                "boards/example/BUILD.bazel",
+                "boards/example/post_processing.bzl",
+                "build/bazel/helpers.bzl",
+                "drivers/example/BUILD.bazel",
+            ],
         )
-        self.assertEqual(vendor_bazel_resolved, [])
+        self.assertEqual(
+            vendor_bazel_resolved.get(
+                "build/bazel/.agents/skills/"
+                "fuchsia-bzl-file-guidelines/SKILL.md"
+            ),
+            [
+                "boards/example/post_processing.bzl",
+                "build/bazel/helpers.bzl",
+            ],
+        )
+        self.assertEqual(
+            vendor_bazel_resolved.get(
+                "build/bazel/rules/.agents/skills/"
+                "fuchsia-bazel-rules-and-macros-guidelines/SKILL.md"
+            ),
+            [
+                "boards/example/post_processing.bzl",
+                "build/bazel/helpers.bzl",
+            ],
+        )
+        self.assertNotIn(
+            "build/bazel_sdk/.agents/skills/"
+            "fuchsia-bazel-sdk-guidelines/SKILL.md",
+            vendor_bazel_resolved,
+        )
 
         wlan_fuchsia_files = [
             "sdk/fidl/fuchsia.wlan.device.service/service.fidl",

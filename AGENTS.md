@@ -147,12 +147,15 @@ and [`docs/development/languages/python/testing.md`](docs/development/languages/
 
 ### Bazel Development
 
-When authoring or reviewing non-SDK Bazel (`BUILD.bazel`, `.bazel`, and `.bzl`)
-files, follow the
+When authoring or reviewing Bazel (`BUILD.bazel`, `.bazel`, and `.bzl`)
+files outside `//build/bazel_sdk/`, follow the
 [`fuchsia-bazel-guidelines`](build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
 skill and the
 [Bazel style guide](docs/development/languages/bazel/style/README.md).
 
+*   **`vendor/google` transition**: For `vendor/google/`, apply these Bazel
+    guidelines and skills only to **new** `BUILD.bazel` and `*.bzl` files (do
+    not enforce them when editing pre-existing `vendor/google/` files).
 *   **`.bzl` files, rules, and macros**: When authoring or modifying `.bzl`
     files, also read and follow
     [`fuchsia-bzl-file-guidelines`](build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
@@ -165,9 +168,9 @@ skill and the
     SDK follow separate out-of-tree SDK conventions; read and follow
     [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 *   **Static checks and rule tests**: Run `fx format-code` and `fx lint`
-    locally before committing, and run `fx bazel test` directly on platform
-    rule/analysis test targets (which do not fail `fx build` or run under
-    `fx test`).
+    locally from the modified repository root before committing, and run
+    `fx bazel test` directly on platform rule/analysis test targets (which do
+    not fail `fx build` or run under `fx test`).
 
 ## Finding or moving a FIDL method
 

@@ -193,13 +193,12 @@ configs: {
 configs: {
   id: "fuchsia-bazel-guidelines"
   display_name: "Fuchsia Bazel Guidelines"
-  description: "Fuchsia platform BUILD.bazel, target visibility, wrapper rules, host constraints, and test_suite() conventions."
+  description: "Fuchsia BUILD.bazel, target visibility, platform/SDK boundaries, wrapper rules, host constraints, and test_suite() conventions."
   tags: "code-review-agent"
   skills: "build/bazel/.agents/skills/fuchsia-bazel-guidelines"
   include_filters: {
     project: "fuchsia"
-    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
-    # Fuchsia Bazel SDK-using files.
+    project: "vendor/google"
     path_regex: ".*\\.(bazel|bzl)"
   }
   exclude_filters: {
@@ -225,8 +224,7 @@ configs: {
   skills: "build/bazel/.agents/skills/fuchsia-bzl-file-guidelines"
   include_filters: {
     project: "fuchsia"
-    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
-    # Fuchsia Bazel SDK-using files.
+    project: "vendor/google"
     path_regex: ".*\\.bzl"
   }
   exclude_filters: {
@@ -252,8 +250,7 @@ configs: {
   skills: "build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines"
   include_filters: {
     project: "fuchsia"
-    # TODO(https://fxbug.dev/585597432): Cover "vendor/google" after tuning for
-    # Fuchsia Bazel SDK-using files.
+    project: "vendor/google"
     path_regex: ".*\\.bzl"
   }
   exclude_filters: {

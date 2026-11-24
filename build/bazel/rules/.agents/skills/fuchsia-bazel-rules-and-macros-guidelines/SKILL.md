@@ -3,26 +3,34 @@ name: fuchsia-bazel-rules-and-macros-guidelines
 description: >
   Fuchsia Starlark rules, symbolic and legacy macros, configurable select
   attributes, depset and action performance, macro visibility, and AI
-  antipattern rules for .bzl files. Use when authoring, modifying, or code-
-  reviewing rules, macros, providers, or helper functions in .bzl files in the
-  Fuchsia platform build (including //build/bazel/rules/... and
-  //build/bazel_sdk/fuchsia_rules_common/...). Do NOT use for BUILD.bazel-only
-  changes without .bzl edits, vendored or upstream third-party Bazel files, or
-  as a standalone review orchestrator (use /review). For //build/bazel_sdk/,
-  see build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
+  antipattern rules for .bzl files. Use for authoring, modifying, or reviewing
+  rules, macros, providers, or helper functions in .bzl files (including
+  //build/bazel/rules/... and //build/bazel_sdk/fuchsia_rules_common/...)
+  except as noted below. Do NOT use for changes without .bzl files, vendored
+  or upstream third-party Bazel files, or as a standalone review orchestrator
+  (use /review). For //build/bazel_sdk/, see
+  build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md.
 ---
 
 # Fuchsia Bazel rules, macros, and Starlark functions
 
 Apply these rules when authoring, modifying, or reviewing Starlark `rule()`,
 `macro()`, `provider()`, legacy `def` macros, and helper functions in `.bzl`
-files in the Fuchsia platform build (especially under `//build/bazel/rules/...`
-and shared implementations in `//build/bazel_sdk/fuchsia_rules_common/...`).
-This skill distills [Defining Bazel rules, macros, and functions][rules-macros]
-alongside official Bazel `.bzl` style and performance rules, and complements
+files (including `//build/bazel/rules/...`, shared implementations in
+`//build/bazel_sdk/fuchsia_rules_common/...`, and area-local `.bzl` files,
+outside `//build/bazel_sdk/` and vendored or generated `third_party/`
+directories). This skill distills [Defining Bazel rules, macros, and
+functions][rules-macros] alongside official Bazel `.bzl` style and performance
+rules, and complements
 [fuchsia-bazel-guidelines](/build/bazel/.agents/skills/fuchsia-bazel-guidelines/SKILL.md)
 and
 [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md).
+
+> [!IMPORTANT]
+> **`vendor/google/` new-files-only scope (temporary):** For files under
+> `vendor/google/`, apply these guidelines only to **new** `*.bzl` files. Do
+> **not** flag or enforce these conventions when editing pre-existing
+> `vendor/google/` files.
 
 - Files under `//build/bazel_sdk/` (outside `fuchsia_rules_common/`) follow
   separate SDK conventions covered by
@@ -46,7 +54,8 @@ and
     `rules/<area>/tests/`.
 - **Non-SDK vs. `@fuchsia_rules_common` placement:**
   - Rules under `//build/bazel/rules/...` must never `load()` or depend on
-    `@rules_fuchsia` or `@fuchsia_sdk`.
+    `@rules_fuchsia` or `@fuchsia_sdk`. (Area-local `.bzl` files for SDK-based
+    targets may wrap `@rules_fuchsia` or `@fuchsia_sdk` rules.)
   - Only place providers, helpers, and scripts in
     `//build/bazel_sdk/fuchsia_rules_common/` when they are genuinely shared
     with `@rules_fuchsia` (the SDK). Keep in-tree-only providers under
@@ -174,11 +183,11 @@ fx_example = macro(
   inner targets when removed from `**kwargs`.
 - **Bind sibling target names to variables:** Store intermediate target names in
   a local variable passed to both `name =` and `deps = [":" + var]`.
-- **Prefix platform wrappers with `fx_`:** Wrap built-in or upstream symbols
-  with `fx_` (`fx_cc_library`, `fx_package`), never `fuchsia_` (`rustc_*` is the
-  established Rust exception). Update the `bazel_fuchsia_wrappers` SHAC check
-  per `//build/bazel/rules/{cc,rust}/README.md` when adding C++ or Rust
-  wrappers.
+- **Prefix platform wrappers with `fx_`:** Wrap built-in or upstream symbols for
+  platform rules with `fx_` (`fx_cc_library`, `fx_package`), never `fuchsia_`
+  (`rustc_*` is the established Rust exception). Update the
+  `bazel_fuchsia_wrappers` SHAC check per
+  `//build/bazel/rules/{cc,rust}/README.md` when adding C++ or Rust wrappers.
 - **Fail loudly and forward complete providers:** Call `fail(...)` with a clear
   diagnostic on invalid or unsupported attribute combinations rather than
   silently ignoring arguments, and never commit `print()` statements. In wrapper
@@ -215,7 +224,8 @@ fx_example = macro(
 
 ## Verification workflow
 
-Format, run SHAC checks, and **explicitly run `fx bazel test`** on rule tests:
+Format and run SHAC checks from the modified repository root, and **explicitly
+run `fx bazel test`** on rule tests:
 
 ```posix-terminal
 fx format-code
