@@ -15,6 +15,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -319,6 +320,19 @@ rustc_binary(
     deps = _COMPONENT_MANAGER_DEPS,
 )
 
+fx_packaged_binary(
+    name = "bin_bootfs_packaged",
+    binary = ":bin",
+    binary_name = "component_manager",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "component_manager.bootfs_files_package",
+    resources = [":bin_bootfs_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bin_test",
     build_flags = [
@@ -429,6 +443,19 @@ fx_packaged_binary(
         "//src/lib/fuchsia-component-test/tests:__pkg__",
         "//src/sys/component_manager:__subpackages__",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_with_tracing_bootfs_packaged",
+    binary = ":bin_with_tracing",
+    binary_name = "component_manager",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs_with_tracing",
+    package_name = "component_manager_with_tracing.bootfs_files_package",
+    resources = [":bin_with_tracing_bootfs_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # @bazel2gn:skip
@@ -600,10 +627,3 @@ test_suite(
         "//src/sys/component_manager/tests/utc-time:tests",
     ],
 )
-
-# Retained in GN (`BUILD.gn`): `bootfs` and `bootfs_with_tracing` remain
-# `bootfs_files_for_assembly` targets in GN because `:bin` and
-# `:bin_with_tracing` link the dual-built `//src/storage/lib/vfs/rust:vfs_dylib`
-# and shared C/C++ libraries (`libcrypto.so`, `libfdio.so`, `libtrace-engine.so`,
-# `libasync-default.so`), which collide in BootFS with GN-built
-# `bootfs_files_package` targets.

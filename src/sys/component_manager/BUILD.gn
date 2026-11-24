@@ -377,24 +377,21 @@ group("hermetic_tests") {
   ]
 }
 
-# Retained in GN because `:bin` links the dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib` and shared C/C++ libraries
-# (`libcrypto.so`, `libfdio.so`, `libtrace-engine.so`), which collide in
-# BootFS with GN-built `bootfs_files_package` targets.
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 bootfs_files_for_assembly("bootfs") {
   deps = [ ":bin" ]
 }
 
+# Kept in GN with `bootfs_with_tracing` until all Astro bootfs libvfs users
+# switch to Bazel together (https://fxbug.dev/583936559).
 renamed_binary("renamed_bin_with_tracing") {
   dest = "bin/component_manager"
   source = "$root_out_dir/component_manager_with_tracing"
   source_deps = [ ":bin_with_tracing" ]
 }
 
-# Retained in GN because `:bin_with_tracing` links the dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib` and shared C/C++ libraries
-# (`libcrypto.so`, `libfdio.so`, `libtrace-engine.so`, `libasync-default.so`),
-# which collide in BootFS with GN-built `bootfs_files_package` targets.
 bootfs_files_for_assembly("bootfs_with_tracing") {
   deps = [ ":renamed_bin_with_tracing" ]
 }
