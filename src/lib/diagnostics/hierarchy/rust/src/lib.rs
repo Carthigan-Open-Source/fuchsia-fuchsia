@@ -153,12 +153,19 @@ pub enum MissingValueReason {
     MaxDepthExceeded,
 }
 
-/// Compares the names of two properties or nodes. If both are unsigned integers, then it compares
-/// their numerical value.
-fn name_partial_cmp(a: &str, b: &str) -> Ordering {
+/// Compares the names of two properties or nodes. This is a total order, which sorting requires:
+///
+/// - Two names that are unsigned integers (that parse as `u64`) are compared by their numerical
+///   value and, when the values are equal, as for "1" and "01", as strings.
+/// - A name that is an unsigned integer is compared with a name that isn't one as if it were "0":
+///   it goes after names such as "" and "-1", and before names such as "1a" and "foo".
+/// - Two names that aren't unsigned integers are compared as strings.
+fn name_cmp(a: &str, b: &str) -> Ordering {
     match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(n), Ok(m)) => n.partial_cmp(&m).unwrap(),
-        _ => a.partial_cmp(b).unwrap(),
+        (Ok(n), Ok(m)) => n.cmp(&m).then_with(|| a.cmp(b)),
+        (Ok(_), Err(_)) => "0".cmp(b),
+        (Err(_), Ok(_)) => a.cmp("0"),
+        (Err(_), Err(_)) => a.cmp(b),
     }
 }
 
@@ -168,8 +175,8 @@ where
 {
     /// Sorts the properties and children of the diagnostics hierarchy by name.
     pub fn sort(&mut self) {
-        self.properties.sort_by(|p1, p2| name_partial_cmp(p1.name(), p2.name()));
-        self.children.sort_by(|c1, c2| name_partial_cmp(&c1.name, &c2.name));
+        self.properties.sort_by(|p1, p2| name_cmp(p1.name(), p2.name()));
+        self.children.sort_by(|c1, c2| name_cmp(&c1.name, &c2.name));
         for child in self.children.iter_mut() {
             child.sort();
         }
@@ -1661,6 +1668,124 @@ mod tests {
                 ]
             )
         );
+    }
+
+    // Names of properties or nodes, in the order in which `sort` must leave them.
+    const SORTED_NAMES: [&str; 28] = [
+        // Not unsigned integers, and less than "0" as strings.
+        "",
+        " 7",
+        "+",
+        "+x",
+        "-1",
+        "-2",
+        // Unsigned integers, by value and then as strings. The last one is `u64::MAX`.
+        "0",
+        "00",
+        "+1",
+        "01",
+        "1",
+        "2",
+        "9",
+        "10",
+        "11",
+        "100",
+        "18446744073709551615",
+        // All other names, as strings. The two longest ones are too large for a `u64`.
+        "0x10",
+        "18446744073709551616",
+        "1a",
+        "2b",
+        "99999999999999999999",
+        "9z",
+        "A",
+        "a",
+        "a1",
+        "a10",
+        "a2",
+    ];
+
+    fn properties(names: &[&str]) -> Vec<Property> {
+        names.iter().map(|&name| Property::Uint(name.to_string(), 0)).collect()
+    }
+
+    fn nodes(names: &[&str]) -> Vec<DiagnosticsHierarchy> {
+        names.iter().map(|&name| DiagnosticsHierarchy::new(name, vec![], vec![])).collect()
+    }
+
+    #[fuchsia::test]
+    fn name_cmp_is_a_total_order() {
+        // The comparison used to order these three names in a cycle: "2" before "10" as numbers,
+        // "10" before "1a" as strings and "1a" before "2" as strings.
+        assert_eq!(name_cmp("2", "10"), Ordering::Less);
+        assert_eq!(name_cmp("10", "1a"), Ordering::Less);
+        assert_eq!(name_cmp("2", "1a"), Ordering::Less);
+
+        let less_or_equal = |a: &str, b: &str| name_cmp(a, b) != Ordering::Greater;
+        for a in SORTED_NAMES {
+            for b in SORTED_NAMES {
+                let a_b = name_cmp(a, b);
+                assert_eq!(a_b, name_cmp(b, a).reverse(), "{a:?} and {b:?}");
+                assert_eq!(a_b == Ordering::Equal, a == b, "{a:?} and {b:?}");
+                for c in SORTED_NAMES {
+                    if less_or_equal(a, b) && less_or_equal(b, c) {
+                        assert!(less_or_equal(a, c), "{a:?}, {b:?} and {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn name_cmp_matches_sorted_names() {
+        for (i, a) in SORTED_NAMES.iter().enumerate() {
+            for (j, b) in SORTED_NAMES.iter().enumerate() {
+                assert_eq!(name_cmp(a, b), i.cmp(&j), "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn sort_mixed_names() {
+        let mut hierarchy = DiagnosticsHierarchy::new(
+            "root",
+            properties(&["b", "3", "2b", "", "1", "-1", "01"]),
+            vec![DiagnosticsHierarchy::new(
+                "child",
+                properties(&["1a", "10", "2"]),
+                nodes(&["b", "1a", "10", "", "2", "-x", "+1", "1", "0x1", "A"]),
+            )],
+        );
+        hierarchy.sort();
+
+        let expected = DiagnosticsHierarchy::new(
+            "root",
+            properties(&["", "-1", "01", "1", "3", "2b", "b"]),
+            vec![DiagnosticsHierarchy::new(
+                "child",
+                properties(&["2", "10", "1a"]),
+                nodes(&["", "-x", "+1", "1", "2", "10", "0x1", "1a", "A", "b"]),
+            )],
+        );
+        assert_eq!(hierarchy, expected);
+    }
+
+    #[fuchsia::test]
+    fn sort_many_mixed_names() {
+        // There are more than 20 names because, when this test was written, `sort_by` sorted
+        // shorter slices by insertion and could only panic on a comparison that isn't a total
+        // order with longer ones. Every step is coprime with the number of names, so every order
+        // has each name once. The last step gives the first name and then the others in reverse.
+        let count = SORTED_NAMES.len();
+        let sorted =
+            DiagnosticsHierarchy::new("root", properties(&SORTED_NAMES), nodes(&SORTED_NAMES));
+        for step in [5, 15, 19, count - 1] {
+            let names: Vec<&str> = (0..count).map(|i| SORTED_NAMES[i * step % count]).collect();
+            let mut hierarchy =
+                DiagnosticsHierarchy::new("root", properties(&names), nodes(&names));
+            hierarchy.sort();
+            assert_eq!(hierarchy, sorted, "sorting {names:?}");
+        }
     }
 
     #[test_case(DiagnosticsHierarchy::new_root() ; "empty")]

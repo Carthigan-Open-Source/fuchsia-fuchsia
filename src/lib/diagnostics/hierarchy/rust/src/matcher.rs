@@ -265,7 +265,9 @@ where
         // Otherwise, we explore the children of the current node and the properties.
         if node_path_index != node_path.len() - 1 {
             // If this node matches the next selector we are looking at, then explore its children.
-            for child in node.children.iter() {
+            // Push children in reverse order onto the LIFO stack so traversal visits them in
+            // forward pre-order matching `node.children`.
+            for child in node.children.iter().rev() {
                 stack.push(StackEntry {
                     node: child,
                     node_path_index: node_path_index + 1,
@@ -782,5 +784,88 @@ mod tests {
                 prop.name()
             );
         }
+    }
+
+    #[fuchsia::test]
+    fn test_select_from_hierarchy_preserves_forward_order() {
+        let mut hierarchy = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new(
+                "power transitions",
+                vec![],
+                vec![
+                    DiagnosticsHierarchy::new(
+                        "10",
+                        vec![
+                            Property::Uint("power state".to_string(), 10),
+                            Property::Uint("seq".to_string(), 110),
+                        ],
+                        vec![],
+                    ),
+                    DiagnosticsHierarchy::new(
+                        "2",
+                        vec![
+                            Property::Uint("power state".to_string(), 2),
+                            Property::Uint("seq".to_string(), 102),
+                        ],
+                        vec![],
+                    ),
+                    DiagnosticsHierarchy::new(
+                        "0",
+                        vec![
+                            Property::Uint("power state".to_string(), 0),
+                            Property::Uint("seq".to_string(), 100),
+                        ],
+                        vec![],
+                    ),
+                    DiagnosticsHierarchy::new(
+                        "1",
+                        vec![
+                            Property::Uint("power state".to_string(), 1),
+                            Property::Uint("seq".to_string(), 101),
+                        ],
+                        vec![],
+                    ),
+                ],
+            )],
+        );
+        hierarchy.sort();
+
+        // Property wildcard selector across numerically indexed children preserves forward order.
+        let prop_selector =
+            selectors::parse_selector::<VerboseError>(r"*:root/power\ transitions/*:power\ state")
+                .expect("valid property selector");
+        let Ok(SelectResult::Properties(props)) = select_from_hierarchy(&hierarchy, &prop_selector)
+        else {
+            panic!("must be properties");
+        };
+        let prop_values: Vec<u64> = props.iter().map(|p| p.uint().unwrap()).collect();
+        assert_eq!(prop_values, vec![0, 1, 2, 10]);
+
+        // Subtree/node wildcard selector across numerically indexed children preserves forward
+        // order.
+        let node_selector =
+            selectors::parse_selector::<VerboseError>(r"*:root/power\ transitions/*")
+                .expect("valid node selector");
+        let Ok(SelectResult::Nodes(nodes)) = select_from_hierarchy(&hierarchy, &node_selector)
+        else {
+            panic!("must be nodes");
+        };
+        let node_names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(node_names, vec!["0", "1", "2", "10"]);
+
+        // A wildcard property selector returns the properties node by node, each node's
+        // properties in their stored order. Reversing the whole result instead of the order in
+        // which children are visited would not produce this.
+        let all_selector =
+            selectors::parse_selector::<VerboseError>(r"*:root/power\ transitions/*:*")
+                .expect("valid wildcard property selector");
+        let Ok(SelectResult::Properties(all)) = select_from_hierarchy(&hierarchy, &all_selector)
+        else {
+            panic!("must be properties");
+        };
+        let all_values: Vec<u64> = all.iter().map(|p| p.uint().unwrap()).collect();
+        assert_eq!(all_values, vec![0, 100, 1, 101, 2, 102, 10, 110]);
     }
 }

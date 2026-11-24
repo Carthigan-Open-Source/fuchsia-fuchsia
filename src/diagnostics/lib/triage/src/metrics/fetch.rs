@@ -363,7 +363,7 @@ impl TryFrom<Vec<JsonValue>> for InspectFetcher {
                     bail!("Neither 'payload' nor 'contents' found in Inspect component")
                 })
             })?;
-            let processed_data: DiagnosticsHierarchy = match raw_contents {
+            let mut processed_data: DiagnosticsHierarchy = match raw_contents {
                 v if v.is_null() => {
                     // If the payload is null, leave the hierarchy empty.
                     DiagnosticsHierarchy::new_root()
@@ -374,6 +374,7 @@ impl TryFrom<Vec<JsonValue>> for InspectFetcher {
                     )
                 })?,
             };
+            processed_data.sort();
             Ok(ComponentInspectInfo { moniker, processed_data, tree_name })
         });
 
@@ -934,6 +935,208 @@ mod test {
             SelectorString::try_from("INSPECT:*/foo/*:root:data:Int".to_string()),
             Err(_)
         );
+
+        Ok(())
+    }
+
+    // Every deserialization of a hierarchy fills freshly seeded `HashMap`s, so without sorting
+    // the order of children and properties changes from one deserialization to the next. The
+    // tests below deserialize the same data this many times, so that code which only produces
+    // the expected order for some of those orders fails reliably rather than by chance.
+    const DESERIALIZATION_ROUNDS: usize = 50;
+
+    #[fuchsia::test]
+    fn test_inspect_fetch_deterministic_numerical_ordering() -> Result<(), Error> {
+        let json = r#"[
+            {
+                "data_source": "Inspect",
+                "moniker": "core/audio",
+                "metadata": {},
+                "payload": {
+                    "root": {
+                        "power transitions": {
+                            "10": {"timestamp": 400, "power state": false, "seq": 10},
+                            "2": {"timestamp": 300, "power state": true, "seq": 2},
+                            "0": {"timestamp": 100, "power state": true, "seq": 0},
+                            "1": {"timestamp": 200, "power state": false, "seq": 1}
+                        },
+                        "node": {
+                            "z": 1,
+                            "a": 2,
+                            "10": 3,
+                            "2": 4
+                        }
+                    }
+                }
+            }
+        ]"#;
+
+        let expected_states = vec![
+            MetricValue::Bool(true),
+            MetricValue::Bool(false),
+            MetricValue::Bool(true),
+            MetricValue::Bool(false),
+        ];
+        let expected_seqs = vec![
+            MetricValue::Int(0),
+            MetricValue::Int(1),
+            MetricValue::Int(2),
+            MetricValue::Int(10),
+        ];
+        let expected_all_props = vec![
+            MetricValue::Bool(true),
+            MetricValue::Int(0),
+            MetricValue::Int(100),
+            MetricValue::Bool(false),
+            MetricValue::Int(1),
+            MetricValue::Int(200),
+            MetricValue::Bool(true),
+            MetricValue::Int(2),
+            MetricValue::Int(300),
+            MetricValue::Bool(false),
+            MetricValue::Int(10),
+            MetricValue::Int(400),
+        ];
+        let expected_node_props = vec![
+            MetricValue::Int(4),
+            MetricValue::Int(3),
+            MetricValue::Int(2),
+            MetricValue::Int(1),
+        ];
+
+        for _ in 0..DESERIALIZATION_ROUNDS {
+            let fetcher = InspectFetcher::try_from(json)?;
+            assert_eq!(
+                fetcher.fetch_str(r"INSPECT:core/audio:root/power\ transitions/*:power\ state"),
+                expected_states
+            );
+            assert_eq!(
+                fetcher.fetch_str(r"INSPECT:core/audio:root/power\ transitions/*:seq"),
+                expected_seqs
+            );
+            assert_eq!(
+                fetcher.fetch_str(r"INSPECT:core/audio:root/power\ transitions/*:*"),
+                expected_all_props
+            );
+            // A node selector returns the properties of each matching node, node by node.
+            assert_eq!(
+                fetcher.fetch_str(r"INSPECT:core/audio:root/power\ transitions/*"),
+                expected_all_props
+            );
+            assert_eq!(fetcher.fetch_str("INSPECT:core/audio:root/node:*"), expected_node_props);
+        }
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_boolean_fold_deterministic() -> Result<(), Error> {
+        let power_events_selector =
+            SelectorString::try_from(r"INSPECT:core/audio:root/power\ transitions/*:*".to_owned())?;
+
+        let cases = [
+            (
+                "two_transitions",
+                r#"[
+                    {
+                        "data_source": "Inspect",
+                        "moniker": "core/audio",
+                        "metadata": {},
+                        "payload": {
+                            "root": {
+                                "power transitions": {
+                                    "0": {"power state": true, "timestamp": 100},
+                                    "1": {"power state": false, "timestamp": 200}
+                                }
+                            }
+                        }
+                    }
+                ]"#,
+                false,
+            ),
+            (
+                "three_transitions",
+                r#"[
+                    {
+                        "data_source": "Inspect",
+                        "moniker": "core/audio",
+                        "metadata": {},
+                        "payload": {
+                            "root": {
+                                "power transitions": {
+                                    "0": {"power state": true, "timestamp": 100},
+                                    "1": {"power state": false, "timestamp": 200},
+                                    "2": {"power state": true, "timestamp": 300}
+                                }
+                            }
+                        }
+                    }
+                ]"#,
+                true,
+            ),
+            // Numerical order (0..=10) yields true (last transition "10" is true after false "9"),
+            // whereas lexicographical order ("0", "1", "10", "2".."9") or reverse order yields
+            // false.
+            (
+                "multi_digit_indices",
+                r#"[
+                    {
+                        "data_source": "Inspect",
+                        "moniker": "core/audio",
+                        "metadata": {},
+                        "payload": {
+                            "root": {
+                                "power transitions": {
+                                    "0": {"power state": false, "timestamp": 100},
+                                    "1": {"power state": true, "timestamp": 200},
+                                    "2": {"power state": false, "timestamp": 300},
+                                    "3": {"power state": false, "timestamp": 400},
+                                    "4": {"power state": false, "timestamp": 500},
+                                    "5": {"power state": false, "timestamp": 600},
+                                    "6": {"power state": false, "timestamp": 700},
+                                    "7": {"power state": false, "timestamp": 800},
+                                    "8": {"power state": false, "timestamp": 900},
+                                    "9": {"power state": false, "timestamp": 1000},
+                                    "10": {"power state": true, "timestamp": 1100}
+                                }
+                            }
+                        }
+                    }
+                ]"#,
+                true,
+            ),
+        ];
+
+        for (case_name, json, expected) in cases {
+            for iter in 0..DESERIALIZATION_ROUNDS {
+                // Metrics cache the values they evaluate to, so every evaluation gets new ones.
+                let metrics = make_metrics!({
+                    "audio_state": {
+                        eval: {
+                            "just_the_transitions":
+                                "Filter(Fn([a], Or(a == True(), a == False())), power_events)",
+                            "is_active":
+                                "Fold(Fn([a,b], And((a != b), b)), just_the_transitions, False())"
+                        }
+                        select: {
+                            "power_events": [power_events_selector]
+                        }
+                    }
+                });
+                let data = vec![DiagnosticData::new(
+                    "inspect.json".to_string(),
+                    Source::Inspect,
+                    json.to_string(),
+                )?];
+                let fetcher = FileDataFetcher::new(&data);
+                let state = MetricState::new(&metrics, Fetcher::FileData(fetcher), None);
+                assert_eq!(
+                    state.evaluate_variable("audio_state", variable!("is_active")),
+                    MetricValue::Bool(expected),
+                    "case {case_name} failed on iteration {iter}"
+                );
+            }
+        }
 
         Ok(())
     }

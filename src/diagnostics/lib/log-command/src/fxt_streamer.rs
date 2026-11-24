@@ -436,7 +436,7 @@ mod tests {
     }
 
     // Validates https://fxbug.dev/586102325 (parent https://fxbug.dev/306199648):
-    // LogsDataBuilder::build() currently calls payload.sort() using name_partial_cmp
+    // LogsDataBuilder::build() currently calls payload.sort() using name_cmp
     // (lexicographical, or numeric when both keys parse as u64) rather than preserving
     // FXT insertion order. Update this expectation when insertion-order preservation
     // is implemented in diagnostics_data / log-command.
