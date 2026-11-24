@@ -226,12 +226,20 @@ impl Idle {
             Err(e) => {
                 let msg = format!("Failed to build protection IEs: {e}");
                 error!("{}", msg);
+                let bss_protection = cmd.bss.protection();
                 let _ = state_change_ctx.replace(StateChangeContext::Connect {
                     msg,
                     bssid: cmd.bss.bssid,
                     ssid: cmd.bss.ssid,
                 });
-                // TODO(https://fxbug.dev/481036835): Send a failed connect result to the sink.
+                report_connect_finished(
+                    &mut cmd.connect_txn_sink,
+                    AssociationFailure {
+                        bss_protection,
+                        code: fidl_ieee80211::StatusCode::InternalFailure,
+                    }
+                    .into(),
+                );
                 return Err(self);
             }
         };
@@ -5834,7 +5842,7 @@ mod tests {
     fn connect_failure_rsne_wrapped_in_legacy_wpa() {
         let (supplicant, _suppl_mock) = mock_psk_supplicant();
 
-        let (mut command, _connect_txn_stream) = connect_command_wpa2(supplicant);
+        let (mut command, mut connect_txn_stream) = connect_command_wpa2(supplicant);
         let bss = command.bss.clone();
         // Take the RSNA and wrap it in LegacyWpa to make it invalid.
         if let Protection::Rsna(rsna) = command.protection {
@@ -5846,8 +5854,22 @@ mod tests {
         let mut h = TestHelper::new();
         let state = idle_state().connect(command, &mut h.context);
 
-        // State did not change to Connecting because command is invalid, thus ignored.
+        // State did not change to Connecting because command is invalid.
         assert_matches!(state, ClientState::Idle(_));
+
+        // No connect request should be sent to MLME.
+        assert_matches!(h.mlme_stream.try_recv(), Err(_));
+
+        // Failed connect result should be sent to the connect transaction sink.
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+                assert_eq!(result, AssociationFailure {
+                    bss_protection: bss.protection(),
+                    code: fidl_ieee80211::StatusCode::InternalFailure,
+                }.into());
+            }
+        );
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
@@ -5869,7 +5891,7 @@ mod tests {
     fn connect_failure_legacy_wpa_wrapped_in_rsna() {
         let (supplicant, _suppl_mock) = mock_psk_supplicant();
 
-        let (mut command, _connect_txn_stream) = connect_command_wpa1(supplicant);
+        let (mut command, mut connect_txn_stream) = connect_command_wpa1(supplicant);
         let bss = command.bss.clone();
         // Take the LegacyWpa RSNA and wrap it in Rsna to make it invalid.
         if let Protection::LegacyWpa(rsna) = command.protection {
@@ -5882,8 +5904,22 @@ mod tests {
         let state = idle_state();
         let state = state.connect(command, &mut h.context);
 
-        // State did not change to Connecting because command is invalid, thus ignored.
+        // State did not change to Connecting because command is invalid.
         assert_matches!(state, ClientState::Idle(_));
+
+        // No connect request should be sent to MLME.
+        assert_matches!(h.mlme_stream.try_recv(), Err(_));
+
+        // Failed connect result should be sent to the connect transaction sink.
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false }) => {
+                assert_eq!(result, AssociationFailure {
+                    bss_protection: bss.protection(),
+                    code: fidl_ieee80211::StatusCode::InternalFailure,
+                }.into());
+            }
+        );
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
             usme: contains {
