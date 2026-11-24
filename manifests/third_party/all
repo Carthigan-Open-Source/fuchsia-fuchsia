@@ -290,7 +290,7 @@
              revision="f12ec0d6ef78d5f506dd36a0964085e63c887974"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
-             revision="33f050d7d40c960f81ac17c8e01cbfed387064e5"
+             revision="9c8278a640d964292a0322c0248ace22177aff1a"
              remote="https://fuchsia.googlesource.com/third_party/luci-go"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/lz4"
