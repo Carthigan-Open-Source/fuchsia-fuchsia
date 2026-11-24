@@ -931,9 +931,13 @@ zx_status_t Ufs::Init() {
     return result.error_value();
   }
 
-  if (zx::result<> result = InitDeviceInterface(controller_node); result.is_error()) {
-    if (zx::result<> retry_result =
-            RetryInitDeviceInterface(controller_node, result.status_value());
+  zx::result<DeviceManager::UicPowerModeResult> init_result =
+      InitDeviceInterface(controller_node, /*fail_on_degraded_lanes=*/true);
+  if (init_result.is_error() ||
+      init_result.value() == DeviceManager::UicPowerModeResult::kDegradedLanes) {
+    const std::optional<zx_status_t> first_error =
+        init_result.is_error() ? std::optional(init_result.status_value()) : std::nullopt;
+    if (zx::result<> retry_result = RetryInitDeviceInterface(controller_node, first_error);
         retry_result.is_error()) {
       fdf::error("Failed to initialize device interface: {}", retry_result);
       return retry_result.error_value();
@@ -1178,7 +1182,8 @@ void Ufs::ClearLinkStartupUicErrors() {
   InterruptStatusReg::Get().FromValue(0).set_uic_error(true).WriteTo(&mmio);
 }
 
-zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
+zx::result<DeviceManager::UicPowerModeResult> Ufs::InitDeviceInterface(
+    inspect::Node& controller_node, bool fail_on_degraded_lanes) {
   const fdf::MmioBuffer& mmio = mmio_.value();
 
   // Send Link Startup UIC command to start the link startup procedure.
@@ -1270,9 +1275,14 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
       return result.take_error();
     }
 
-    if (zx::result<> result = device_manager_->InitUicPowerMode(unipro_node); result.is_error()) {
-      fdf::error("Failed to initialize UIC power mode {}", result);
-      return result.take_error();
+    zx::result<DeviceManager::UicPowerModeResult> power_mode_result =
+        device_manager_->InitUicPowerMode(unipro_node, fail_on_degraded_lanes);
+    if (power_mode_result.is_error()) {
+      fdf::error("Failed to initialize UIC power mode {}", power_mode_result);
+      return power_mode_result.take_error();
+    }
+    if (power_mode_result.value() == DeviceManager::UicPowerModeResult::kDegradedLanes) {
+      return zx::ok(DeviceManager::UicPowerModeResult::kDegradedLanes);
     }
   }
 
@@ -1311,20 +1321,27 @@ zx::result<> Ufs::InitDeviceInterface(inspect::Node& controller_node) {
     component_inspector_->inspector().emplace(std::move(attributes_node));
   }
 
-  return zx::ok();
+  return zx::ok(DeviceManager::UicPowerModeResult::kConfigured);
 }
 
 zx::result<> Ufs::RetryInitDeviceInterface(inspect::Node& controller_node,
-                                           zx_status_t first_error) {
-  fdf::warn("Initial UFS device bring-up failed ({}); resetting controller to retry once",
-            zx_status_get_string(first_error));
+                                           std::optional<zx_status_t> first_error) {
+  if (first_error.has_value()) {
+    fdf::warn("Initial UFS device bring-up failed ({}); resetting controller to retry once",
+              zx_status_get_string(*first_error));
+  } else {
+    fdf::warn(
+        "Initial UFS link connected fewer lanes than available; resetting controller to retry "
+        "once");
+  }
 
   const fdf::MmioBuffer& mmio = GetMmio();
   // Mark the link not resumed before taking admin_slot_lock_ (preserving power_lock_ ->
   // admin_slot_lock_ order), mask interrupts and drain the IRQ/admin workers so Isr() cannot race
-  // on read-to-clear UEC* registers or touch MMIO across HCE 1->0, dump error registers, then stop
-  // the controller and release any timed-out admin slot once HCE=0 stops DMA.
-  auto stop_controller = [&](const char* failure_context) -> zx_status_t {
+  // on read-to-clear UEC* registers or touch MMIO across HCE 1->0, dump error registers on error,
+  // then stop the controller and release any timed-out admin slot once HCE=0 stops DMA.
+  auto stop_controller = [&](const char* failure_context,
+                             bool dump_error_registers) -> zx_status_t {
     device_manager_->ForgetLinkCapabilities();
     std::scoped_lock admin_lock(transfer_request_processor_->admin_slot_lock());
     {
@@ -1340,7 +1357,9 @@ zx::result<> Ufs::RetryInitDeviceInterface(inspect::Node& controller_node,
       ReadDataSynchronizationBarrier();
     }
     DrainIrqAndAdminWorkers();
-    DumpErrorRegisters();
+    if (dump_error_registers) {
+      DumpErrorRegisters();
+    }
     // kReset/kInit are unused by ufs_pdev; the retry's kPreLinkStartup resets a live PHY.
     const zx_status_t disable_status = DisableHostController();
     if (disable_status != ZX_OK) {
@@ -1353,9 +1372,11 @@ zx::result<> Ufs::RetryInitDeviceInterface(inspect::Node& controller_node,
     return ZX_OK;
   };
 
-  if (stop_controller("before bring-up retry") != ZX_OK) {
+  if (const zx_status_t stop_status = stop_controller(
+          "before bring-up retry", /*dump_error_registers=*/first_error.has_value());
+      stop_status != ZX_OK) {
     // Do not release any request slot while HCE remains set and DMA may still be active.
-    return zx::error(first_error);
+    return zx::error(first_error.value_or(stop_status));
   }
 
   if (zx_status_t status = EnableHostController(); status != ZX_OK) {
@@ -1373,14 +1394,15 @@ zx::result<> Ufs::RetryInitDeviceInterface(inspect::Node& controller_node,
   }
 
   properties_.bring_up_retries.Add(1);
-  zx::result<> retry_result = InitDeviceInterface(controller_node);
+  zx::result<DeviceManager::UicPowerModeResult> retry_result =
+      InitDeviceInterface(controller_node, /*fail_on_degraded_lanes=*/false);
   if (retry_result.is_ok()) {
     fdf::info("UFS device bring-up succeeded on retry");
     return zx::ok();
   }
 
   fdf::error("UFS device bring-up retry failed: {}", retry_result);
-  std::ignore = stop_controller("after bring-up retry failure");
+  std::ignore = stop_controller("after bring-up retry failure", /*dump_error_registers=*/true);
   return retry_result.take_error();
 }
 

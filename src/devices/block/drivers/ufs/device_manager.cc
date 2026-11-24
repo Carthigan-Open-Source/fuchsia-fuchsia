@@ -10,6 +10,7 @@
 #include <lib/zx/clock.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
 #include <format>
 #include <string>
 #include <utility>
@@ -909,7 +910,8 @@ zx::result<> DeviceManager::ConfigureUniproAttributes() {
   return zx::ok();
 }
 
-zx::result<> DeviceManager::InitUicPowerMode(inspect::Node &unipro_node) {
+zx::result<DeviceManager::UicPowerModeResult> DeviceManager::InitUicPowerMode(
+    inspect::Node &unipro_node, bool fail_on_degraded_lanes) {
   properties_.pa_active_tx_data_lanes = unipro_node.CreateUint("PA_ActiveTxDataLanes", 0);
   properties_.pa_active_rx_data_lanes = unipro_node.CreateUint("PA_ActiveRxDataLanes", 0);
   properties_.pa_max_rx_hs_gear = unipro_node.CreateUint("PA_MaxRxHSGear", 0);
@@ -919,48 +921,138 @@ zx::result<> DeviceManager::InitUicPowerMode(inspect::Node &unipro_node) {
   properties_.rx_termination = unipro_node.CreateBool("rx_termination", false);
   properties_.pa_hs_series = unipro_node.CreateUint("PA_HSSeries", 0);
   properties_.power_mode = unipro_node.CreateUint("power_mode", 0);
-  return ConfigureUicPowerMode();
+  return ConfigureUicPowerMode(fail_on_degraded_lanes);
 }
 
-zx::result<> DeviceManager::ConfigureUicPowerMode() {
+zx::result<DeviceManager::UicPowerModeResult> DeviceManager::ConfigureUicPowerMode(
+    bool fail_on_degraded_lanes) {
   Ufs::ScopedAutoHibernateDisable ah8_guard(controller_);
+
+  // Re-read connected lanes after every link startup (initial boot and PowerDown resume) because
+  // only lanes that link startup connected can be made active (JESD220F section 9.6.6). A value
+  // of 0 means no connected lane.
+  zx::result<uint32_t> tx_lanes_res = DmeGet(PA_ConnectedTxDataLanes);
+  if (tx_lanes_res.is_error()) {
+    return tx_lanes_res.take_error();
+  }
+  zx::result<uint32_t> rx_lanes_res = DmeGet(PA_ConnectedRxDataLanes);
+  if (rx_lanes_res.is_error()) {
+    return rx_lanes_res.take_error();
+  }
+  const uint32_t tx_lanes = tx_lanes_res.value();
+  const uint32_t rx_lanes = rx_lanes_res.value();
+  if (tx_lanes == 0 || rx_lanes == 0) {
+    fdf::error("Invalid connected data lane count: tx={}, rx={}", tx_lanes, rx_lanes);
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+
+  // Compare connected lanes against min(local available, opposite-end peer available) before
+  // notifying kPrePowerModeChange so a degraded return does not leave the PHY prepared for a mode
+  // change that will not run, and a 1-lane peer on a 2-lane host does not trigger a false reset
+  // (JESD220F section 9.6.6 Table 9.2: host TX connects to peer RX and host RX to peer TX).
+  //
+  // Available lane counts are static, so each is read once and reused across PowerDown resumes.
+  // A failed or zero read is logged and leaves the count unknown, which skips the check for that
+  // direction. A timed-out read fails instead: later UIC commands would most likely time out as
+  // well (5 s each).
+  auto read_avail_lanes = [](std::optional<uint32_t> &cached, const char *label,
+                             auto read) -> zx::result<> {
+    if (cached.has_value()) {
+      return zx::ok();
+    }
+    zx::result<uint32_t> res = read();
+    if (res.status_value() == ZX_ERR_TIMED_OUT) {
+      fdf::error("Timed out reading {}", label);
+      return res.take_error();
+    }
+    if (res.is_error()) {
+      fdf::warn("Failed to read {} for degraded-lane check: {}", label, res);
+    } else if (res.value() == 0) {
+      fdf::warn("Unexpected {} = 0 during degraded-lane check", label);
+    } else {
+      cached = res.value();
+    }
+    return zx::ok();
+  };
+  if (zx::result<> result =
+          read_avail_lanes(cached_local_avail_tx_lanes_, "local PA_AvailTxDataLanes",
+                           [&] { return DmeGet(PA_AvailTxDataLanes); });
+      result.is_error()) {
+    return result.take_error();
+  }
+  if (zx::result<> result =
+          read_avail_lanes(cached_local_avail_rx_lanes_, "local PA_AvailRxDataLanes",
+                           [&] { return DmeGet(PA_AvailRxDataLanes); });
+      result.is_error()) {
+    return result.take_error();
+  }
+
+  // Connected lanes can only be below min(local, peer) when they are below the local count, so the
+  // peer count is read (DME_PEER_GET) only then.
+  bool degraded_lanes = false;
+  if (cached_local_avail_tx_lanes_.has_value() && tx_lanes < *cached_local_avail_tx_lanes_) {
+    if (zx::result<> result =
+            read_avail_lanes(cached_peer_avail_rx_lanes_, "peer PA_AvailRxDataLanes",
+                             [&] { return DmePeerGet(PA_AvailRxDataLanes); });
+        result.is_error()) {
+      return result.take_error();
+    }
+    if (cached_peer_avail_rx_lanes_.has_value() && tx_lanes < *cached_peer_avail_rx_lanes_) {
+      fdf::warn("Connected TX data lanes ({}) lower than available (local={}, peer_rx={})",
+                tx_lanes, *cached_local_avail_tx_lanes_, *cached_peer_avail_rx_lanes_);
+      degraded_lanes = true;
+    }
+  }
+  if (cached_local_avail_rx_lanes_.has_value() && rx_lanes < *cached_local_avail_rx_lanes_) {
+    if (zx::result<> result =
+            read_avail_lanes(cached_peer_avail_tx_lanes_, "peer PA_AvailTxDataLanes",
+                             [&] { return DmePeerGet(PA_AvailTxDataLanes); });
+        result.is_error()) {
+      return result.take_error();
+    }
+    if (cached_peer_avail_tx_lanes_.has_value() && rx_lanes < *cached_peer_avail_tx_lanes_) {
+      fdf::warn("Connected RX data lanes ({}) lower than available (local={}, peer_tx={})",
+                rx_lanes, *cached_local_avail_rx_lanes_, *cached_peer_avail_tx_lanes_);
+      degraded_lanes = true;
+    }
+  }
+  if (degraded_lanes && fail_on_degraded_lanes) {
+    return zx::ok(UicPowerModeResult::kDegradedLanes);
+  }
 
   if (zx::result<> result = controller_.Notify(NotifyEvent::kPrePowerModeChange, 0);
       result.is_error()) {
     return result.take_error();
   }
 
-  // Query available TX/RX lanes and max HS-GEAR once at initial boot and reuse the cached
-  // capability values across PowerDown resumes, as these are static link capabilities determined
-  // during UniPro link startup.
-  uint32_t tx_lanes = 0;
-  uint32_t rx_lanes = 0;
+  // Query static local and peer max HS-GEAR once at initial boot and reuse them across PowerDown
+  // resumes (HS-GEAR1..5, JESD220F section 8.4). A value of 0 means no HS gear is supported.
   uint32_t max_rx_hs_gear = 0;
-  if (cached_avail_tx_lanes_.has_value() && cached_avail_rx_lanes_.has_value() &&
-      cached_max_rx_hs_gear_.has_value()) {
-    tx_lanes = *cached_avail_tx_lanes_;
-    rx_lanes = *cached_avail_rx_lanes_;
+  uint32_t peer_max_rx_hs_gear = 0;
+  if (cached_max_rx_hs_gear_.has_value() && cached_peer_max_rx_hs_gear_.has_value()) {
     max_rx_hs_gear = *cached_max_rx_hs_gear_;
+    peer_max_rx_hs_gear = *cached_peer_max_rx_hs_gear_;
   } else {
-    zx::result<uint32_t> tx_lanes_res = DmeGet(PA_AvailTxDataLanes);
-    if (tx_lanes_res.is_error()) {
-      return tx_lanes_res.take_error();
-    }
-    zx::result<uint32_t> rx_lanes_res = DmeGet(PA_AvailRxDataLanes);
-    if (rx_lanes_res.is_error()) {
-      return rx_lanes_res.take_error();
-    }
     zx::result<uint32_t> max_rx_hs_gear_res = DmeGet(PA_MaxRxHSGear);
     if (max_rx_hs_gear_res.is_error()) {
       return max_rx_hs_gear_res.take_error();
     }
-    tx_lanes = tx_lanes_res.value();
-    rx_lanes = rx_lanes_res.value();
+    zx::result<uint32_t> peer_max_rx_hs_gear_res = DmePeerGet(PA_MaxRxHSGear);
+    if (peer_max_rx_hs_gear_res.is_error()) {
+      return peer_max_rx_hs_gear_res.take_error();
+    }
+    if (max_rx_hs_gear_res.value() == 0 || peer_max_rx_hs_gear_res.value() == 0) {
+      fdf::error("No shared HS gear supported: local={}, peer={}", max_rx_hs_gear_res.value(),
+                 peer_max_rx_hs_gear_res.value());
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
+    }
+
     max_rx_hs_gear = max_rx_hs_gear_res.value();
-    cached_avail_tx_lanes_ = tx_lanes;
-    cached_avail_rx_lanes_ = rx_lanes;
+    peer_max_rx_hs_gear = peer_max_rx_hs_gear_res.value();
     cached_max_rx_hs_gear_ = max_rx_hs_gear;
+    cached_peer_max_rx_hs_gear_ = peer_max_rx_hs_gear;
   }
+  const uint32_t hs_gear = std::min(max_rx_hs_gear, peer_max_rx_hs_gear);
 
   // Set data lanes.
   if (zx::result<> result = DmeSet(PA_ActiveTxDataLanes, tx_lanes); result.is_error()) {
@@ -970,11 +1062,11 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
     return result.take_error();
   }
 
-  // Set HS-GEAR to max gear.
-  if (zx::result<> result = DmeSet(PA_TxGear, max_rx_hs_gear); result.is_error()) {
+  // Set HS-GEAR to the highest gear both endpoints support.
+  if (zx::result<> result = DmeSet(PA_TxGear, hs_gear); result.is_error()) {
     return result.take_error();
   }
-  if (zx::result<> result = DmeSet(PA_RxGear, max_rx_hs_gear); result.is_error()) {
+  if (zx::result<> result = DmeSet(PA_RxGear, hs_gear); result.is_error()) {
     return result.take_error();
   }
 
@@ -1000,14 +1092,14 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   constexpr uint32_t kPaInitialAdapt = 1;
   constexpr uint32_t kPaNoAdapt = 3;
   constexpr uint32_t kMinAdaptGear = 4;
-  const bool needs_adapt = max_rx_hs_gear >= kMinAdaptGear;
+  const bool needs_adapt = hs_gear >= kMinAdaptGear;
   const uint32_t adapt_type = needs_adapt ? kPaInitialAdapt : kPaNoAdapt;
   if (zx::result<> result = DmeSet(PA_TxHsAdaptType, adapt_type); result.is_error()) {
     if (needs_adapt) {
       return result.take_error();
     }
-    fdf::warn("Failed to set PA_TxHsAdaptType = NO_ADAPT for HS-G{}; continuing: {}",
-              max_rx_hs_gear, result);
+    fdf::warn("Failed to set PA_TxHsAdaptType = NO_ADAPT for HS-G{}; continuing: {}", hs_gear,
+              result);
   }
 
   // Set Timeout values.
@@ -1057,7 +1149,7 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   constexpr uint32_t kRxBitShift = 4;
   constexpr uint32_t kPwrMode = kFastMode << kRxBitShift | kFastMode;
   if (zx::result<> result = DmeSet(PA_PWRMode, kPwrMode); result.is_error()) {
-    LogRejectedPowerMode(tx_lanes, rx_lanes, max_rx_hs_gear, adapt_type, kPwrMode, result);
+    LogRejectedPowerMode(tx_lanes, rx_lanes, hs_gear, adapt_type, kPwrMode, result);
     return result.take_error();
   }
 
@@ -1105,20 +1197,20 @@ zx::result<> DeviceManager::ConfigureUicPowerMode() {
   properties_.pa_active_tx_data_lanes.Set(tx_lanes);
   properties_.pa_active_rx_data_lanes.Set(rx_lanes);
   properties_.pa_max_rx_hs_gear.Set(max_rx_hs_gear);
-  properties_.pa_tx_gear.Set(max_rx_hs_gear);
-  properties_.pa_rx_gear.Set(max_rx_hs_gear);
+  properties_.pa_tx_gear.Set(hs_gear);
+  properties_.pa_rx_gear.Set(hs_gear);
   properties_.tx_termination.Set(true);
   properties_.rx_termination.Set(true);
   properties_.pa_hs_series.Set(kHsSeries);
   properties_.power_mode.Set(kPwrMode);
 
   if (!uic_power_mode_logged_) {
-    fdf::info("Configured UIC power mode: HS-G{}, tx_lanes={}, rx_lanes={}", max_rx_hs_gear,
-              tx_lanes, rx_lanes);
+    fdf::info("Configured UIC power mode: HS-G{}, tx_lanes={}, rx_lanes={}", hs_gear, tx_lanes,
+              rx_lanes);
     uic_power_mode_logged_ = true;
   }
 
-  return zx::ok();
+  return zx::ok(UicPowerModeResult::kConfigured);
 }
 
 void DeviceManager::LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, uint32_t gear,
@@ -1159,9 +1251,12 @@ void DeviceManager::LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, u
 }
 
 void DeviceManager::ForgetLinkCapabilities() {
-  cached_avail_tx_lanes_.reset();
-  cached_avail_rx_lanes_.reset();
   cached_max_rx_hs_gear_.reset();
+  cached_peer_max_rx_hs_gear_.reset();
+  cached_local_avail_tx_lanes_.reset();
+  cached_local_avail_rx_lanes_.reset();
+  cached_peer_avail_tx_lanes_.reset();
+  cached_peer_avail_rx_lanes_.reset();
   cached_host_granularity_.reset();
   cached_device_granularity_.reset();
   cached_initial_host_t_activate_.reset();
@@ -1198,7 +1293,7 @@ zx::result<> DeviceManager::RestoreDeviceAndLinkConfig() {
         return result.take_error();
       }
     }
-    if (zx::result<> result = ConfigureUicPowerMode(); result.is_error()) {
+    if (zx::result<UicPowerModeResult> result = ConfigureUicPowerMode(); result.is_error()) {
       return result.take_error();
     }
     if (device_descriptor_.bInitActiveICCLevel != kHighestActiveIcclevel) {

@@ -172,10 +172,19 @@ class DeviceManager {
   // device may enter runtime Sleep.
   zx::result<WriteBoosterFlushState> QueryWriteBoosterFlushState();
 
+  // Outcome of UIC power-mode setup. kDegradedLanes is returned only when
+  // fail_on_degraded_lanes is true so initial bring-up can reset and retry once without treating
+  // a missing-lane first link-up as an error.
+  enum class UicPowerModeResult : uint8_t {
+    kConfigured,
+    kDegradedLanes,
+  };
+
   // Device power management.
   zx::result<> InitReferenceClock(inspect::Node &controller_node);
   zx::result<> InitUniproAttributes(inspect::Node &unipro_node);
-  zx::result<> InitUicPowerMode(inspect::Node &unipro_node);
+  zx::result<UicPowerModeResult> InitUicPowerMode(inspect::Node &unipro_node,
+                                                  bool fail_on_degraded_lanes = false);
   zx::result<> InitUfsPowerMode(inspect::Node &controller_node, inspect::Node &attributes_node)
       TA_EXCL(power_lock_);
   zx::result<> RestoreDeviceAndLinkConfig();
@@ -250,7 +259,7 @@ class DeviceManager {
 
   zx::result<> ConfigureReferenceClock();
   zx::result<> ConfigureUniproAttributes();
-  zx::result<> ConfigureUicPowerMode();
+  zx::result<UicPowerModeResult> ConfigureUicPowerMode(bool fail_on_degraded_lanes = false);
   void LogRejectedPowerMode(uint32_t tx_lanes, uint32_t rx_lanes, uint32_t gear,
                             uint32_t adapt_type, uint32_t pwr_mode, const zx::result<> &status);
 
@@ -312,11 +321,16 @@ class DeviceManager {
   UserSpaceConfigurationOption user_space_configuration_option_;
 
   // Static UniPro link capabilities and baseline timing attributes, queried once during initial
-  // boot so PowerDown resume does not repeat the DME_GETs and PA_TActivate / PA_Hibern8Time are
-  // restored idempotently.
-  std::optional<uint32_t> cached_avail_tx_lanes_;
-  std::optional<uint32_t> cached_avail_rx_lanes_;
+  // boot so PowerDown resume does not repeat those DME_GETs and PA_TActivate / PA_Hibern8Time are
+  // restored idempotently. Connected lane counts are re-queried after every link startup.
   std::optional<uint32_t> cached_max_rx_hs_gear_;
+  std::optional<uint32_t> cached_peer_max_rx_hs_gear_;
+  // Available lane counts. The peer counts stay empty unless link startup connects fewer lanes
+  // than the local count, the only case that needs them.
+  std::optional<uint32_t> cached_local_avail_tx_lanes_;
+  std::optional<uint32_t> cached_local_avail_rx_lanes_;
+  std::optional<uint32_t> cached_peer_avail_tx_lanes_;
+  std::optional<uint32_t> cached_peer_avail_rx_lanes_;
   std::optional<uint32_t> cached_host_granularity_;
   std::optional<uint32_t> cached_device_granularity_;
   std::optional<uint32_t> cached_initial_host_t_activate_;

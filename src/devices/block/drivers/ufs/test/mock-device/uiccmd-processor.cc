@@ -286,6 +286,10 @@ void UicCmdProcessor::DefaultDmePeerGetHandler(UfsMockDevice &mock_device, uint3
     case PA_MaxRxHSGear:
       mib_value = kMaxGear;
       break;
+    case PA_AvailTxDataLanes:
+    case PA_AvailRxDataLanes:
+      mib_value = kConnectedDataLanes;
+      break;
     case PA_TActivate:
       mib_value = kTActivate;
       break;

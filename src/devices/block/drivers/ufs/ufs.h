@@ -498,9 +498,11 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
 
   zx::result<> InitMmioBuffer();
   zx::result<> InitController();
-  zx::result<> InitDeviceInterface(inspect::Node &controller_node);
+  zx::result<DeviceManager::UicPowerModeResult> InitDeviceInterface(
+      inspect::Node &controller_node, bool fail_on_degraded_lanes = false);
   void ClearLinkStartupUicErrors();
-  zx::result<> RetryInitDeviceInterface(inspect::Node &controller_node, zx_status_t first_error);
+  zx::result<> RetryInitDeviceInterface(inspect::Node &controller_node,
+                                        std::optional<zx_status_t> first_error);
   zx::result<> GetControllerDescriptor();
   zx::result<uint32_t> AddLogicalUnits();
 

@@ -1109,15 +1109,17 @@ TEST_F(PowerTest, PowerDownSuspendWithPhyFailureStillRecordsPowerDown) {
 
 // Resuming from PowerDown re-initializes the link and the device, but skips work whose result
 // cannot have changed across the power cycle: the persistent bRefClkFreq is only rewritten when the
-// device reports a different frequency, and the UniPro attributes that only feed inspect are not
-// re-read. The UIC power mode, which the link startup reset, is still re-applied.
+// device reports a different frequency, and static UniPro attributes (version, timing bases, gear
+// limits, available lanes) are not re-read. Connected lane counts are re-read after link startup
+// and the UIC power mode is re-applied.
 TEST_F(PowerTest, PowerDownResumeSkipsRedundantReconfiguration) {
   TestUfs::SetSupportsPowerDownSuspend(true);
 
   libsync::Completion sleep_complete;
   std::atomic<uint32_t> reference_clock_reads{0};
   std::atomic<uint32_t> reference_clock_writes{0};
-  std::atomic<uint32_t> unipro_attribute_reads{0};
+  std::atomic<uint32_t> cached_unipro_attribute_reads{0};
+  std::atomic<uint32_t> connected_lane_reads{0};
   std::atomic<uint32_t> power_mode_changes{0};
   auto reset_hooks = fit::defer([&] {
     mock_device_.GetQueryRequestProcessor().Reset();
@@ -1139,10 +1141,14 @@ TEST_F(PowerTest, PowerDownResumeSkipsRedundantReconfiguration) {
           case PA_LocalVerInfo:
           case PA_TActivate:
           case PA_Granularity:
+          case PA_MaxRxHSGear:
           case PA_AvailTxDataLanes:
           case PA_AvailRxDataLanes:
-          case PA_MaxRxHSGear:
-            unipro_attribute_reads.fetch_add(1);
+            cached_unipro_attribute_reads.fetch_add(1);
+            break;
+          case PA_ConnectedTxDataLanes:
+          case PA_ConnectedRxDataLanes:
+            connected_lane_reads.fetch_add(1);
             break;
           default:
             break;
@@ -1153,7 +1159,7 @@ TEST_F(PowerTest, PowerDownResumeSkipsRedundantReconfiguration) {
   mock_device_.GetUicCmdProcessor().SetHook(
       UicCommandOpcode::kDmePeerGet,
       [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
-        unipro_attribute_reads.fetch_add(1);
+        cached_unipro_attribute_reads.fetch_add(1);
         mock_device_.GetUicCmdProcessor().DefaultDmePeerGetHandler(mock_device, ucmdarg1, ucmdarg2,
                                                                    ucmdarg3);
       });
@@ -1193,23 +1199,33 @@ TEST_F(PowerTest, PowerDownResumeSkipsRedundantReconfiguration) {
   ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
   EXPECT_EQ(reference_clock_writes.load(), 1u);
   EXPECT_EQ(mock_device_.GetAttribute(Attributes::bRefClkFreq), kRefClk38_4MHz);
-  EXPECT_GT(unipro_attribute_reads.load(), 0u);
+  EXPECT_GT(cached_unipro_attribute_reads.load(), 0u);
+  EXPECT_EQ(connected_lane_reads.load(), 2u);
   EXPECT_EQ(power_mode_changes.load(), 1u);
+  // Link startup connected every local lane, so the peer available lane counts are not needed.
+  EXPECT_EQ(mock_device_.GetUicCmdProcessor().GetDmeGetCount(PA_AvailTxDataLanes, /*peer=*/true),
+            0u);
+  EXPECT_EQ(mock_device_.GetUicCmdProcessor().GetDmeGetCount(PA_AvailRxDataLanes, /*peer=*/true),
+            0u);
 
   ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() { sleep_complete.Wait(); }));
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kPowerDown);
 
-  // 2. Resume while the device still reports the expected reference clock.
+  // 2. Resume while the device still reports the expected reference clock: cached static UniPro
+  // attributes and every DME_PEER_GET are skipped, while connected lanes are re-queried after link
+  // startup.
   reference_clock_reads.store(0);
   reference_clock_writes.store(0);
-  unipro_attribute_reads.store(0);
+  cached_unipro_attribute_reads.store(0);
+  connected_lane_reads.store(0);
   power_mode_changes.store(0);
   SetPowerLevelSync(Ufs::kPowerLevelOn);
   ASSERT_TRUE(dut_->IsResumed());
   EXPECT_EQ(reference_clock_reads.load(), 1u);
   EXPECT_EQ(reference_clock_writes.load(), 0u);
-  EXPECT_EQ(unipro_attribute_reads.load(), 0u);
+  EXPECT_EQ(cached_unipro_attribute_reads.load(), 0u);
+  EXPECT_EQ(connected_lane_reads.load(), 2u);
   EXPECT_EQ(power_mode_changes.load(), 1u);
 
   // 3. Resume while the device reports a different reference clock: it is rewritten.
@@ -1223,6 +1239,48 @@ TEST_F(PowerTest, PowerDownResumeSkipsRedundantReconfiguration) {
   ASSERT_TRUE(dut_->IsResumed());
   EXPECT_EQ(reference_clock_writes.load(), 1u);
   EXPECT_EQ(mock_device_.GetAttribute(Attributes::bRefClkFreq), kRefClk38_4MHz);
+}
+
+TEST_F(PowerTest, PowerDownResumeContinuesOnDegradedLanes) {
+  TestUfs::SetSupportsPowerDownSuspend(true);
+  auto& uic = mock_device_.GetUicCmdProcessor();
+  libsync::Completion sleep_complete;
+  auto reset_hooks = fit::defer([&] { uic.Reset(); });
+
+  uic.SetHook(
+      UicCommandOpcode::kDmeHibernateEnter,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        UicCmdProcessor::DefaultDmeHibernateEnterHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+        sleep_complete.Signal();
+      });
+
+  // Boot with 2 TX / 2 RX lanes connected.
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{2u}));
+
+  // Suspend into PowerDown, then simulate link startup connecting 2 TX / 1 RX on resume.
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() { sleep_complete.Wait(); }));
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kPowerDown);
+
+  uic.SetMibValue(PA_ConnectedTxDataLanes, 2);
+  uic.SetMibValue(PA_ConnectedRxDataLanes, 1);
+
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveTxDataLanes), (std::vector<uint32_t>{2u, 2u}));
+  EXPECT_EQ(uic.GetDmeSets(PA_ActiveRxDataLanes), (std::vector<uint32_t>{2u, 1u}));
+
+  fpromise::result<inspect::Hierarchy> hierarchy =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
+  ASSERT_TRUE(hierarchy.is_ok());
+  const auto* unipro = hierarchy.value().GetByPath({"ufs", "controller", "unipro"});
+  ASSERT_NE(unipro, nullptr);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveTxDataLanes")->value(), 2u);
+  EXPECT_EQ(
+      unipro->node().get_property<inspect::UintPropertyValue>("PA_ActiveRxDataLanes")->value(), 1u);
 }
 
 TEST_F(PowerTest, PowerDownSuspendFallsBackToSleepWithCryptoKeys) {
