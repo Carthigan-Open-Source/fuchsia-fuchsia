@@ -22,22 +22,40 @@ pub struct UsbConfig {
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UsbPeripheralConfig {
-    /// Optional list of functions that will be published by the USB peripheral driver.
-    /// See |UsbPeripheralFunction| for the list of supported functions.
-    /// If this is `None`, |UsbPeripheralFunction::Cdc| shall be set as the default.
+    /// Optional list of functions that will be published by the USB peripheral driver
+    /// on boards that provide `fuchsia::usb_peripheral_support`.
+    ///
+    /// Functions are validated for duplicates, compatibility with the product's
+    /// `feature_set_level` and `build_type`, and supported multi-function composite
+    /// PID combinations (`["cdc", "test"]`, `["cdc", "adb"]`,
+    /// `["adb", "vsock_bridge"]`, `["cdc", "vsock_bridge"]`, `["cdc", "fastboot"]`,
+    /// `["fastboot", "vsock_bridge"]`, `["cdc", "adb", "vsock_bridge"]`,
+    /// `["cdc", "adb", "fastboot"]`, and `["cdc", "fastboot", "vsock_bridge"]`). On
+    /// boards without `fuchsia::usb_peripheral_support`, assembly emits an empty
+    /// function list and omits peripheral function bundles.
+    ///
+    /// See `UsbPeripheralFunction` for the supported functions and their eligibility.
+    /// An explicit empty list (`[]`) disables all peripheral functions.
+    /// If omitted, the platform selects defaults based on `build_type` and
+    /// `feature_set_level`:
+    /// - `user`: `[]` (no peripheral functions).
+    /// - `userdebug` / `eng` on `utility` / `standard`: `["cdc", "vsock_bridge"]`.
+    /// - `userdebug` / `eng` on `bootstrap` / `embeddable`: `["cdc"]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub functions: Option<Vec<UsbPeripheralFunction>>,
 }
 
-static DEFAULT_PERIPHERAL_FUNCTIONS: &[UsbPeripheralFunction] =
-    &[UsbPeripheralFunction::Cdc, UsbPeripheralFunction::VsockBridge];
-
-impl UsbPeripheralConfig {
-    pub fn functions(&self) -> &[UsbPeripheralFunction] {
-        self.functions.as_deref().unwrap_or(DEFAULT_PERIPHERAL_FUNCTIONS)
-    }
-}
-
+/// Supported USB peripheral functions and their allowed `(feature_set_level, build_type)`
+/// combinations:
+/// - `adb`: `utility` / `standard` on `userdebug` / `eng`.
+/// - `cdc`: `utility` / `standard` on all build types; `bootstrap` / `embeddable` on
+///   `userdebug` / `eng`.
+/// - `fastboot`: `utility` / `standard` on `userdebug` / `eng`.
+/// - `vsock_bridge`: `utility` / `standard` on `userdebug` / `eng`.
+/// - `rndis`: `utility` / `standard` on all build types; `bootstrap` / `embeddable` on
+///   `userdebug` / `eng`.
+/// - `test`: `utility` / `standard` on `eng`.
+/// - `ums`: `utility` / `standard` on `eng`.
 #[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum UsbPeripheralFunction {

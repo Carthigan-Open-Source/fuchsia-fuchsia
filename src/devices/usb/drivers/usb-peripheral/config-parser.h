@@ -61,6 +61,7 @@ const std::map<uint8_t, uint16_t> kPidLookup = {
 // LINT.ThenChange(
 //   //src/devices/usb/lib/usb-peripheral-descriptors/src/lib.rs,
 //   //src/devices/usb/lib/usb/include/usb/peripheral.h,
+//   //src/lib/assembly/platform_configuration/src/subsystems/usb.rs,
 //   //src/tests/end_to_end/usb/lib/fuchsia_usb_pids.json,
 // )
 
