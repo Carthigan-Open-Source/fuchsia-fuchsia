@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -146,4 +148,28 @@ rustc_test(
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:test-case",
     ],
+)
+
+# Assembly exposes both `iquery` and `inspect` shell commands backed by this
+# package (both paths share the same content-addressed blob in bootfs).
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "iquery",
+)
+
+fx_packaged_binary(
+    name = "inspect_packaged_bin",
+    binary = ":bin",
+    binary_name = "inspect",
+)
+
+fx_package(
+    name = "package",
+    package_name = "iquery",
+    resources = [
+        ":bin_packaged_bin",
+        ":inspect_packaged_bin",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
