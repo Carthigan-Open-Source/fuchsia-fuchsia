@@ -104,6 +104,7 @@ rustc_library("core") {
     "mm/mod.rs",
     "mm/prefetch_pool.rs",
     "mm/private_anonymous_memory_manager.rs",
+    "mm/procfs.rs",
     "mm/protection_flags.rs",
     "mm/syscalls.rs",
     "mm/userfault.rs",
