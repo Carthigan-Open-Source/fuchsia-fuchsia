@@ -90,6 +90,7 @@ rustc_library("packet-formats") {
   sources = [
     "src/arp.rs",
     "src/error.rs",
+    "src/esp.rs",
     "src/ethernet.rs",
     "src/gmp.rs",
     "src/icmp/common.rs",
@@ -146,6 +147,7 @@ rustc_test("packet-formats_test") {
   sources = [
     "src/arp.rs",
     "src/error.rs",
+    "src/esp.rs",
     "src/ethernet.rs",
     "src/gmp.rs",
     "src/icmp/common.rs",

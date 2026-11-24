@@ -1,0 +1,831 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Parsing and serialization of Encapsulating Security Payload (ESP) packets.
+//!
+//! The ESP packet format is defined in [RFC 4303]:
+//!
+//! ```text
+//! +---------------------------------------------------+
+//! |          Security Parameters Index (SPI)          |  \
+//! +---------------------------------------------------+   > header
+//! |                  Sequence Number                  |  /
+//! +---------------------------------------------------+
+//! |                   Payload Data                    |  \
+//! +---------------------------------------------------+   |  ciphertext;
+//! |                 Padding (0-255 bytes)             |   > EspPlaintext once
+//! +-------------------------+-------------------------+   |  decrypted
+//! |       Pad Length        |       Next Header       |  /
+//! +-------------------------+-------------------------+
+//! |       Integrity Check Value (ICV, variable)       |  > ICV
+//! +---------------------------------------------------+
+//! ```
+//!
+//! The cryptographic transform of a Security Association (its encryption and
+//! integrity algorithms) is described by [`EspTransform`], which gives the
+//! requirements the transform places on the layout of ESP packets, encrypts
+//! them and decrypts them. [`NullEncryption`] is the NULL encryption algorithm
+//! ([RFC 2410]) with no integrity algorithm, in which the payload data,
+//! padding and trailer appear on the wire in plaintext and there is no ICV.
+//!
+//! [`peek_spi`] gets the Security Parameters Index from the cleartext header,
+//! which identifies the Security Association, whose transform determines the
+//! length of the ICV. Given the transform, [`EspCiphertext`] parses the whole
+//! packet into the header, the ciphertext and the ICV.
+//! [`EspCiphertext::decrypt_in_place`] has the transform verify
+//! the ICV, which covers the header, and decrypt the ciphertext in place.
+//! [`EspPlaintext`] then parses the decrypted ciphertext into the payload data,
+//! padding and trailer. Parsed in sequence from one buffer, these leave the
+//! buffer's body at the payload data.
+//!
+//! [`EspSealer::seal`] serializes payload data, lays out the header before it
+//! and the padding, trailer and ICV after it, and has the transform encrypt it
+//! and compute the ICV. ESP is always the outermost layer of that
+//! serialization.
+//!
+//! [RFC 4303]: https://datatracker.ietf.org/doc/html/rfc4303
+//! [RFC 2410]: https://datatracker.ietf.org/doc/html/rfc2410
+
+// TODO(https://fxbug.dev/567135187): Support algorithms which carry an
+// Initialization Vector (IV) explicitly at the start of the Payload Data field
+// (RFC 4303 Section 2.3), by adding its length to `EspTransform`.
+
+use core::num::NonZeroU32;
+
+use packet::{
+    BufferProvider, BufferView, BufferViewMut, ContiguousBufferMut, FragmentedBuffer,
+    GrowBufferMut, ParsablePacket, ParseMetadata, SerializationContext, SerializeError, Serializer,
+};
+use zerocopy::byteorder::network_endian::U32;
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Ref, SplitByteSlice, SplitByteSliceMut, Unaligned,
+};
+
+use crate::error::{ParseError, ParseResult};
+use crate::ip::IpProtoExt;
+
+#[derive(KnownLayout, FromBytes, IntoBytes, Immutable, Unaligned)]
+#[repr(C)]
+struct Header {
+    spi: U32,
+    seq: U32,
+}
+
+impl Header {
+    /// The Security Parameters Index (SPI), which must have been validated to
+    /// be nonzero by [`parse_header`].
+    fn spi(&self) -> Spi {
+        Spi::new(self.spi.get()).expect("SPI was validated to be nonzero in parse")
+    }
+
+    fn sequence_number(&self) -> u32 {
+        self.seq.get()
+    }
+}
+
+/// Parses the ESP header from the front of `buffer`.
+fn parse_header<B: SplitByteSlice, BV: BufferView<B>>(
+    buffer: &mut BV,
+) -> ParseResult<Ref<B, Header>> {
+    let header = buffer
+        .take_obj_front::<Header>()
+        .ok_or_else(debug_err_fn!(ParseError::Format, "too few bytes for header"))?;
+
+    // Per [RFC 4303 Section 2.1], the SPI value of zero is reserved for local,
+    // implementation-specific use and must not be sent on the wire.
+    //
+    // [RFC 4303 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.1
+    if header.spi.get() == 0 {
+        return debug_err!(Err(ParseError::Format), "zero SPI");
+    }
+
+    Ok(header)
+}
+
+#[derive(KnownLayout, FromBytes, IntoBytes, Immutable, Unaligned)]
+#[repr(C)]
+struct Trailer {
+    pad_len: u8,
+    next_header: u8,
+}
+
+/// The length of the ESP header (Security Parameters Index and Sequence
+/// Number) in bytes.
+pub const HEADER_LEN: usize = size_of::<Header>();
+
+/// The length of the fixed part of the ESP trailer (Pad Length and Next
+/// Header) in bytes.
+pub const TRAILER_LEN: usize = size_of::<Trailer>();
+
+/// A Security Parameters Index (SPI).
+///
+/// Per [RFC 4303 Section 2.1], the SPI value of zero is reserved for local,
+/// implementation-specific use and must not be sent on the wire.
+///
+/// [RFC 4303 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.1
+pub type Spi = NonZeroU32;
+
+/// The alignment, in bytes, that the ciphertext (payload data, padding and
+/// trailer) of an ESP packet must be a multiple of.
+///
+/// Per [RFC 4303 Section 2.4], the ciphertext must be a multiple of the
+/// encryption algorithm's block size, and must terminate on a 4-byte boundary
+/// regardless of the encryption algorithm.
+///
+/// [RFC 4303 Section 2.4]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.4
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CiphertextAlignment {
+    /// RFC 4303's minimum 4-byte alignment, for algorithms with a block size
+    /// of at most 4 bytes, e.g. NULL (RFC 2410).
+    #[default]
+    FourBytes = 4,
+    /// 8-byte blocks, e.g. 3DES-CBC.
+    EightBytes = 8,
+    /// 16-byte blocks, e.g. AES-CBC and Camellia-CBC.
+    SixteenBytes = 16,
+}
+
+// The ciphertext must terminate on a 4-byte boundary regardless of the
+// encryption algorithm, so every alignment must be a multiple of 4.
+const _: () = assert!(CiphertextAlignment::FourBytes.get() % 4 == 0);
+const _: () = assert!(CiphertextAlignment::EightBytes.get() % 4 == 0);
+const _: () = assert!(CiphertextAlignment::SixteenBytes.get() % 4 == 0);
+
+impl CiphertextAlignment {
+    /// The alignment in bytes.
+    pub const fn get(self) -> usize {
+        self as usize
+    }
+}
+
+/// The transform of a Security Association: its encryption and integrity
+/// algorithms.
+///
+/// An `EspTransform` describes the requirements the transform places on the
+/// layout of ESP packets. It encrypts them and computes their ICV when they
+/// are sealed by [`EspSealer::seal`], and verifies their ICV and decrypts them
+/// when they are received (see [`EspCiphertext::decrypt_in_place`]).
+pub trait EspTransform {
+    /// The alignment that the ciphertext (payload data, padding and trailer)
+    /// must be a multiple of.
+    fn ciphertext_alignment(&self) -> CiphertextAlignment;
+
+    /// The length of the Integrity Check Value (ICV) in bytes, or 0 if the
+    /// Security Association has no integrity algorithm.
+    fn icv_len(&self) -> usize;
+
+    /// Encrypts `ciphertext` in place and writes the ICV into `icv`.
+    ///
+    /// `header` is the ESP header (Security Parameters Index and Sequence
+    /// Number), which the ICV covers. `ciphertext` holds the plaintext payload
+    /// data, padding and trailer to encrypt, and its length is a multiple of
+    /// [`Self::ciphertext_alignment`]. `icv` is exactly [`Self::icv_len`] bytes
+    /// long and zeroed.
+    ///
+    /// If Extended Sequence Numbers are in use, the transform must include
+    /// the high-order 32 bits of the sequence number, which aren't in
+    /// `header`, in the ICV ([RFC 4303 Section 2.2.1]).
+    ///
+    /// [RFC 4303 Section 2.2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.2.1
+    fn encrypt_in_place(&self, header: &[u8], ciphertext: &mut [u8], icv: &mut [u8]);
+
+    /// Verifies the ICV of a received packet and decrypts `ciphertext` in
+    /// place.
+    ///
+    /// `header` is the ESP header (Security Parameters Index and Sequence
+    /// Number), which the ICV covers. `ciphertext` holds the encrypted payload
+    /// data, padding and trailer, and its length is a multiple of
+    /// [`Self::ciphertext_alignment`]. `icv` is exactly [`Self::icv_len`] bytes
+    /// long.
+    ///
+    /// If Extended Sequence Numbers are in use, the transform must include
+    /// the high-order 32 bits of the sequence number, which aren't in
+    /// `header`, in the ICV ([RFC 4303 Section 2.2.1]).
+    ///
+    /// Returns [`IcvMismatch`] if the ICV is incorrect, in which case the
+    /// contents of `ciphertext` are unspecified and must not be used.
+    ///
+    /// [RFC 4303 Section 2.2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.2.1
+    fn decrypt_in_place(
+        &self,
+        header: &[u8],
+        ciphertext: &mut [u8],
+        icv: &[u8],
+    ) -> Result<(), IcvMismatch>;
+}
+
+/// The Integrity Check Value of a received ESP packet is incorrect, so the
+/// packet must be discarded ([RFC 4303 Section 3.4.4]).
+///
+/// [RFC 4303 Section 3.4.4]: https://datatracker.ietf.org/doc/html/rfc4303#section-3.4.4
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IcvMismatch;
+
+/// The NULL encryption algorithm ([RFC 2410]), with no integrity algorithm.
+///
+/// The payload data, padding and trailer are sent in plaintext, and there is
+/// no ICV.
+///
+/// [RFC 2410]: https://datatracker.ietf.org/doc/html/rfc2410
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NullEncryption;
+
+impl EspTransform for NullEncryption {
+    fn ciphertext_alignment(&self) -> CiphertextAlignment {
+        // NULL has a block size of 1 byte (RFC 2410 Section 2), so only RFC
+        // 4303's minimum alignment applies.
+        CiphertextAlignment::FourBytes
+    }
+
+    fn icv_len(&self) -> usize {
+        0
+    }
+
+    fn encrypt_in_place(&self, _header: &[u8], _ciphertext: &mut [u8], _icv: &mut [u8]) {}
+
+    fn decrypt_in_place(
+        &self,
+        _header: &[u8],
+        _ciphertext: &mut [u8],
+        _icv: &[u8],
+    ) -> Result<(), IcvMismatch> {
+        Ok(())
+    }
+}
+
+/// Peeks at the ESP header to get the Security Parameters Index (SPI).
+///
+/// An [`EspCiphertext`] can only be parsed given the transform of the packet's
+/// Security Association, which is identified by the SPI. `peek_spi` gets the
+/// SPI, so that the Security Association can be found, without advancing a
+/// buffer.
+///
+/// Note that `peek_spi` only inspects the header, and so `peek_spi` succeeding
+/// does not guarantee that a subsequent call to `parse` will also succeed.
+pub fn peek_spi(mut bytes: &[u8]) -> ParseResult<Spi> {
+    let header = parse_header(&mut &mut bytes)?;
+    Ok(header.spi())
+}
+
+/// A received ESP packet, split into its header, its (possibly encrypted)
+/// payload data, padding and trailer, and its ICV.
+///
+/// An `EspCiphertext` is parsed from a whole ESP packet given the transform of
+/// its Security Association (see [`peek_spi`] for finding it), which
+/// determines the length of the ICV and the alignment the ciphertext must
+/// have. Parsing leaves the buffer's body at the ciphertext. Once
+/// [`EspCiphertext::decrypt_in_place`] succeeds, parse an [`EspPlaintext`]
+/// from it.
+pub struct EspCiphertext<B> {
+    header: Ref<B, Header>,
+    ciphertext: B,
+    icv: B,
+}
+
+impl<'a, B: SplitByteSlice, T: EspTransform> ParsablePacket<B, &'a T> for EspCiphertext<B> {
+    type Error = ParseError;
+
+    fn parse_metadata(&self) -> ParseMetadata {
+        ParseMetadata::from_packet(HEADER_LEN, self.ciphertext.len(), self.icv.len())
+    }
+
+    fn parse<BV: BufferView<B>>(mut buffer: BV, transform: &'a T) -> ParseResult<Self> {
+        let header = parse_header(&mut buffer)?;
+
+        // The ICV is at a fixed offset from the end of the packet.
+        let icv = buffer
+            .take_back(transform.icv_len())
+            .ok_or_else(debug_err_fn!(ParseError::Format, "too few bytes for ICV"))?;
+
+        // Per [RFC 4303 Section 2.4], the ciphertext (payload data, padding
+        // and trailer) must be a multiple of the encryption algorithm's block
+        // size, and must terminate on a 4-byte boundary.
+        //
+        // [RFC 4303 Section 2.4]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.4
+        let alignment = transform.ciphertext_alignment().get();
+        if buffer.len() % alignment != 0 {
+            return debug_err!(
+                Err(ParseError::Format),
+                "ciphertext length {} is not aligned to a multiple of {}",
+                buffer.len(),
+                alignment
+            );
+        }
+
+        Ok(EspCiphertext { header, ciphertext: buffer.into_rest(), icv })
+    }
+}
+
+impl<B: SplitByteSlice> EspCiphertext<B> {
+    /// The Security Parameters Index (SPI).
+    pub fn spi(&self) -> Spi {
+        self.header.spi()
+    }
+
+    /// The Sequence Number.
+    ///
+    /// Whether Extended Sequence Numbers are in use is negotiated as part of
+    /// the Security Association ([RFC 4303 Section 2.2.1]). If they are, this
+    /// is the low-order 32 bits of the sequence number.
+    ///
+    /// [RFC 4303 Section 2.2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.2.1
+    pub fn sequence_number(&self) -> u32 {
+        self.header.sequence_number()
+    }
+
+    /// The (possibly encrypted) payload data, padding and trailer.
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+
+    /// The Integrity Check Value (ICV), which is empty if the Security
+    /// Association has no integrity algorithm.
+    pub fn icv(&self) -> &[u8] {
+        &self.icv
+    }
+}
+
+impl<B: SplitByteSliceMut> EspCiphertext<B> {
+    /// Has `transform`, which must be the transform this packet was parsed
+    /// with, verify the ICV and decrypt the ciphertext in place.
+    ///
+    /// On success, the ciphertext holds the plaintext payload data, padding
+    /// and trailer, to be parsed as an [`EspPlaintext`]. On failure, the packet
+    /// must be discarded, and the contents of the ciphertext are unspecified.
+    pub fn decrypt_in_place<T: EspTransform>(&mut self, transform: &T) -> Result<(), IcvMismatch> {
+        let Self { header, ciphertext, icv } = self;
+        transform.decrypt_in_place(Ref::bytes(header), ciphertext, icv)
+    }
+}
+
+/// The plaintext contents of an ESP packet: the payload data followed by the
+/// padding and the trailer.
+///
+/// An `EspPlaintext` is parsed from the ciphertext of an [`EspCiphertext`]
+/// once [`EspCiphertext::decrypt_in_place`] has succeeded. `I` is the IP
+/// version of the packet carrying the ESP packet, which determines the type of
+/// the Next Header field.
+pub struct EspPlaintext<B, I: IpProtoExt> {
+    payload: B,
+    padding: B,
+    next_header: I::Proto,
+}
+
+impl<B: SplitByteSlice, I: IpProtoExt> ParsablePacket<B, ()> for EspPlaintext<B, I> {
+    type Error = ParseError;
+
+    fn parse_metadata(&self) -> ParseMetadata {
+        ParseMetadata::from_packet(0, self.payload.len(), self.padding.len() + TRAILER_LEN)
+    }
+
+    fn parse<BV: BufferView<B>>(mut buffer: BV, _args: ()) -> ParseResult<Self> {
+        // The trailer is at a fixed offset from the end of the plaintext, so
+        // parse from the back.
+        let trailer = buffer
+            .take_obj_back::<Trailer>()
+            .ok_or_else(debug_err_fn!(ParseError::Format, "too few bytes for trailer"))?;
+        let Trailer { pad_len, next_header } = *trailer;
+        let padding = buffer
+            .take_back(pad_len.into())
+            .ok_or_else(debug_err_fn!(ParseError::Format, "pad length exceeds payload"))?;
+
+        // TODO(https://fxbug.dev/567135187): The default padding scheme is only
+        // used if the encryption algorithm doesn't specify the padding
+        // contents. Make this check depend on the transform once a transform
+        // specifies its own padding.
+
+        // Per [RFC 4303 Section 2.4], when the default padding scheme is used,
+        // "the receiver SHOULD inspect the Padding field". This offers limited
+        // protection against "cut and paste" attacks in the absence of other
+        // integrity measures.
+        //
+        // [RFC 4303 Section 2.4]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.4
+        if !padding.iter().copied().eq(1..=pad_len) {
+            return debug_err!(Err(ParseError::Format), "non-default padding");
+        }
+
+        Ok(EspPlaintext { payload: buffer.into_rest(), padding, next_header: next_header.into() })
+    }
+}
+
+impl<B: SplitByteSlice, I: IpProtoExt> EspPlaintext<B, I> {
+    /// The payload data.
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// Consumes this plaintext and returns the payload data.
+    ///
+    /// Note that the returned `B` has the same lifetime as the buffer from
+    /// which this plaintext was parsed. By contrast, the [`payload`] method
+    /// returns a slice with the same lifetime as the receiver.
+    ///
+    /// [`payload`]: EspPlaintext::payload
+    pub fn into_payload(self) -> B {
+        self.payload
+    }
+
+    /// The Next Header field, which identifies the type of the payload data.
+    pub fn next_header(&self) -> I::Proto {
+        self.next_header
+    }
+}
+
+/// Seals payload data into ESP packets.
+///
+/// [`EspSealer::seal`] serializes payload data, lays out the ESP header before
+/// it and the padding, trailer and ICV after it, and has the transform of the
+/// Security Association encrypt it and compute the ICV. `EspSealer`
+/// deliberately doesn't implement [`packet::PacketBuilder`], so ESP can't be
+/// nested in another packet: it must be the outermost layer of its
+/// serialization. `I` is the IP version of the packet carrying the ESP packet,
+/// which determines the type of the Next Header field.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EspSealer<I: IpProtoExt> {
+    spi: Spi,
+    seq: u32,
+    next_header: I::Proto,
+}
+
+impl<I: IpProtoExt> EspSealer<I> {
+    /// Constructs a new `EspSealer`.
+    ///
+    /// `seq` is the Sequence Number. If the Security Association uses
+    /// Extended Sequence Numbers, it is the low-order 32 bits of the sequence
+    /// number ([RFC 4303 Section 2.2.1]).
+    ///
+    /// [RFC 4303 Section 2.2.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.2.1
+    pub fn new(spi: Spi, seq: u32, next_header: I::Proto) -> Self {
+        EspSealer { spi, seq, next_header }
+    }
+
+    /// Serializes `body` and seals it into an ESP packet.
+    ///
+    /// The header is followed by `body` (the payload data), the default
+    /// padding, the trailer, and an ICV field of [`EspTransform::icv_len`]
+    /// bytes. `transform` then encrypts the payload data, padding and trailer
+    /// in place and computes the ICV.
+    ///
+    /// `body` is serialized with `provider`, which may reuse the buffer it
+    /// contains. The ESP header, padding, trailer and ICV depend on the length
+    /// of the serialized payload, which `provider` is asked to surround with
+    /// exactly enough room for them. The returned buffer's body is exactly the
+    /// ESP packet. To send it, use the returned buffer as the body of an outer
+    /// packet; because its length is exact, size limits applied by outer
+    /// packets (e.g. the MTU) are exact too.
+    ///
+    /// `body` is serialized with `context`.
+    pub fn seal<T, C, S, B, P>(
+        &self,
+        transform: &T,
+        context: &mut C,
+        body: S,
+        provider: P,
+    ) -> Result<B, (SerializeError<P::Error>, S)>
+    where
+        T: EspTransform,
+        C: SerializationContext,
+        S: Serializer<C, Buffer: FragmentedBuffer>,
+        B: GrowBufferMut + ContiguousBufferMut,
+        P: BufferProvider<S::Buffer, B>,
+    {
+        let ciphertext_alignment = transform.ciphertext_alignment().get();
+        let icv_len = transform.icv_len();
+        let provider = EspBufferProvider { provider, ciphertext_alignment, icv_len };
+        // TODO(https://fxbug.dev/567135187): Let `context` know that `body` is
+        // inside ESP, so that it doesn't offload checksums, which would be
+        // wrong since the ESP padding, trailer and ICV follow the payload and
+        // the payload is then encrypted.
+
+        // Serialize the payload unconstrained, so that `provider` is asked for
+        // exactly the payload's length, and reserves exactly the ESP header,
+        // padding, trailer and ICV around it.
+        let mut buffer = body.serialize_outer(context, provider)?;
+
+        let payload_len = buffer.len();
+        let pad_len = padding_len(payload_len, ciphertext_alignment);
+        let ciphertext_len = payload_len + pad_len + TRAILER_LEN;
+        let footer_len = pad_len + TRAILER_LEN + icv_len;
+        // The provider may have reused a buffer with more room than requested,
+        // so the header and footer go immediately around the payload.
+        buffer.grow_front(HEADER_LEN);
+        buffer.grow_back(footer_len);
+        let (header, rest) = buffer.as_mut().split_at_mut(HEADER_LEN);
+        let (ciphertext, icv) = rest.split_at_mut(ciphertext_len);
+        self.serialize_header(header);
+        let pad_len = u8::try_from(pad_len).expect("pad length must fit in u8");
+        self.serialize_trailer(pad_len, &mut ciphertext[payload_len..]);
+        // Zero the ICV so that no stale memory is exposed if the transform
+        // doesn't write all of it.
+        icv.fill(0);
+        transform.encrypt_in_place(header, ciphertext, icv);
+        Ok(buffer)
+    }
+
+    fn serialize_header(&self, mut buffer: &mut [u8]) {
+        (&mut buffer)
+            .write_obj_front(&Header { spi: U32::new(self.spi.get()), seq: U32::new(self.seq) })
+            .expect("too few bytes for ESP header");
+    }
+
+    /// Serializes `pad_len` bytes of padding followed by the trailer into
+    /// `buffer`, which must be exactly `pad_len + TRAILER_LEN` bytes long.
+    fn serialize_trailer(&self, pad_len: u8, buffer: &mut [u8]) {
+        let (padding, trailer) = buffer.split_at_mut(pad_len.into());
+        // TODO(https://fxbug.dev/567135187): The default padding scheme is only
+        // used if the encryption algorithm doesn't specify the padding
+        // contents. Use the transform's padding once a transform specifies its
+        // own padding.
+
+        // Per [RFC 4303 Section 2.4], use the default padding contents: a
+        // series of integers starting at 1.
+        //
+        // [RFC 4303 Section 2.4]: https://datatracker.ietf.org/doc/html/rfc4303#section-2.4
+        for (byte, value) in padding.iter_mut().zip(1u8..) {
+            *byte = value;
+        }
+        trailer
+            .copy_from_slice(Trailer { pad_len, next_header: self.next_header.into() }.as_bytes());
+    }
+}
+
+/// A [`BufferProvider`] which surrounds the payload of an ESP packet with room
+/// for exactly the ESP header before it and the padding, trailer and ICV after
+/// it, and defers to `P` to reuse or allocate the buffer.
+///
+/// The payload must be serialized unconstrained, so that the provider is asked
+/// for exactly the payload's length, as documented by [`Serializer::serialize`].
+struct EspBufferProvider<P> {
+    provider: P,
+    ciphertext_alignment: usize,
+    icv_len: usize,
+}
+
+impl<P> EspBufferProvider<P> {
+    /// Returns the length of the padding, trailer and ICV which follow
+    /// `payload_len` bytes of payload data.
+    fn footer_len(&self, payload_len: usize) -> usize {
+        padding_len(payload_len, self.ciphertext_alignment) + TRAILER_LEN + self.icv_len
+    }
+}
+
+impl<I: FragmentedBuffer, O, P: BufferProvider<I, O>> BufferProvider<I, O>
+    for EspBufferProvider<P>
+{
+    type Error = P::Error;
+
+    fn alloc_no_reuse(self, prefix: usize, body: usize, suffix: usize) -> Result<O, P::Error> {
+        let footer_len = self.footer_len(prefix + body + suffix);
+        self.provider.alloc_no_reuse(prefix + HEADER_LEN, body, suffix + footer_len)
+    }
+
+    fn reuse_or_realloc(self, buffer: I, prefix: usize, suffix: usize) -> Result<O, (P::Error, I)> {
+        let footer_len = self.footer_len(prefix + buffer.len() + suffix);
+        self.provider.reuse_or_realloc(buffer, prefix + HEADER_LEN, suffix + footer_len)
+    }
+}
+
+/// Returns the length of the padding required after `payload_len` bytes of
+/// payload data, so that the trailer ends on a multiple of `alignment` bytes.
+fn padding_len(payload_len: usize, alignment: usize) -> usize {
+    let unpadded_len = payload_len + TRAILER_LEN;
+    unpadded_len.next_multiple_of(alignment) - unpadded_len
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU16;
+
+    use ip_test_macro::ip_test;
+    use net_types::ip::{IpVersion, Ipv4, Ipv4Addr, Ipv6};
+    use packet::{
+        Buf, GrowBuffer as _, NestableSerializer as _, NoOpSerializationContext,
+        NoReuseBufferProvider, ParseBuffer, ParseBufferMut, new_buf_vec,
+    };
+    use test_case::test_case;
+
+    use super::*;
+    use crate::ip::{IpExt, IpPacket, IpPacketBuilder, IpProto, Ipv4Proto};
+    use crate::ipv4::{Ipv4Packet, Ipv4PacketBuilder};
+    use crate::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilder};
+    use crate::testutil::parse_ip_packet;
+
+    const SPI: Spi = Spi::new(0x4321).unwrap();
+    const SEQ: u32 = 1;
+    // The payload data bytes don't overlap with the default padding bytes
+    // (1, 2, 3, ...), so that the two can't be confused.
+    const BODY: [u8; 3] = [0xA1, 0xA2, 0xA3];
+
+    // A transform which requires more alignment than RFC 4303's minimum and
+    // has an ICV, to exercise the parts of the layout that `NullEncryption`
+    // doesn't. It doesn't encrypt, compute the ICV, decrypt or verify the ICV.
+    struct TestTransform {
+        ciphertext_alignment: CiphertextAlignment,
+        icv_len: usize,
+    }
+
+    impl EspTransform for TestTransform {
+        fn ciphertext_alignment(&self) -> CiphertextAlignment {
+            self.ciphertext_alignment
+        }
+
+        fn icv_len(&self) -> usize {
+            self.icv_len
+        }
+
+        fn encrypt_in_place(&self, _header: &[u8], _ciphertext: &mut [u8], _icv: &mut [u8]) {}
+
+        fn decrypt_in_place(
+            &self,
+            _header: &[u8],
+            _ciphertext: &mut [u8],
+            _icv: &[u8],
+        ) -> Result<(), IcvMismatch> {
+            Ok(())
+        }
+    }
+
+    // With `NullEncryption`, `body_len` bytes of payload data and the 2-byte
+    // trailer require `expected_pad_len` bytes of padding so that the trailer
+    // ends on a 4-byte boundary.
+    #[ip_test(I)]
+    #[test_case(0, 2; "2 bytes of padding")]
+    #[test_case(1, 1; "1 byte of padding")]
+    #[test_case(2, 0; "no padding")]
+    #[test_case(3, 3; "3 bytes of padding")]
+    fn test_null_round_trip<I: IpProtoExt>(body_len: usize, expected_pad_len: u8) {
+        let body = &BODY[..body_len];
+        let next_header: I::Proto = IpProto::Udp.into();
+        let mut buf = EspSealer::<I>::new(SPI, SEQ, next_header)
+            .seal(
+                &NullEncryption,
+                &mut NoOpSerializationContext,
+                Buf::new(body.to_vec(), ..),
+                NoReuseBufferProvider(new_buf_vec),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        // The body has no room, so the buffer was allocated with exactly enough
+        // room for the ESP header, padding, trailer and ICV.
+        assert_eq!((buf.prefix_len(), buf.suffix_len()), (0, 0));
+        assert_eq!(
+            buf.as_ref().len(),
+            HEADER_LEN + body_len + usize::from(expected_pad_len) + TRAILER_LEN
+        );
+
+        // Peeking at the SPI doesn't advance `buf`.
+        assert_eq!(peek_spi(buf.as_ref()), Ok(SPI));
+
+        let mut ciphertext = buf.parse_with_mut::<_, EspCiphertext<_>>(&NullEncryption).unwrap();
+        assert_eq!(ciphertext.spi(), SPI);
+        assert_eq!(ciphertext.sequence_number(), SEQ);
+        assert!(ciphertext.icv().is_empty());
+        ciphertext.decrypt_in_place(&NullEncryption).unwrap();
+
+        let plaintext = buf.parse::<EspPlaintext<_, I>>().unwrap();
+        assert_eq!(plaintext.payload(), body);
+        assert!(plaintext.padding.iter().copied().eq(1..=expected_pad_len));
+        assert_eq!(plaintext.next_header(), next_header);
+    }
+
+    #[test]
+    fn test_seal_alignment_and_icv() {
+        const ICV_LEN: usize = 12;
+        let transform = TestTransform {
+            ciphertext_alignment: CiphertextAlignment::SixteenBytes,
+            icv_len: ICV_LEN,
+        };
+
+        let mut buf = EspSealer::<Ipv4>::new(SPI, SEQ, Ipv4Proto::Icmp)
+            .seal(
+                &transform,
+                &mut NoOpSerializationContext,
+                Buf::new(BODY.to_vec(), ..),
+                NoReuseBufferProvider(new_buf_vec),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+
+        // 3 bytes of payload data and the 2-byte trailer require 11 bytes of
+        // padding so that the trailer ends on a 16-byte boundary, and the ICV
+        // follows the trailer.
+        const EXPECTED_PAD_LEN: u8 = 11;
+        let expected_ciphertext_len = BODY.len() + usize::from(EXPECTED_PAD_LEN) + TRAILER_LEN;
+        assert_eq!(expected_ciphertext_len % transform.ciphertext_alignment.get(), 0);
+        // The body has no room, so the buffer was allocated with exactly enough
+        // room for the ESP header, padding, trailer and ICV.
+        assert_eq!((buf.prefix_len(), buf.suffix_len()), (0, 0));
+        assert_eq!(buf.as_ref().len(), HEADER_LEN + expected_ciphertext_len + ICV_LEN);
+
+        let mut ciphertext = buf.parse_with_mut::<_, EspCiphertext<_>>(&transform).unwrap();
+        assert_eq!(ciphertext.ciphertext().len(), expected_ciphertext_len);
+        // `TestTransform` doesn't compute the ICV, so it's left zeroed.
+        assert_eq!(ciphertext.icv(), [0; ICV_LEN]);
+        ciphertext.decrypt_in_place(&transform).unwrap();
+
+        let plaintext = buf.parse::<EspPlaintext<_, Ipv4>>().unwrap();
+        assert_eq!(plaintext.payload(), BODY);
+        assert!(plaintext.padding.iter().copied().eq(1..=EXPECTED_PAD_LEN));
+        assert_eq!(plaintext.next_header(), Ipv4Proto::Icmp);
+
+        // Parsing in place leaves the buffer's body at the payload data, with
+        // the ESP header in the prefix and the padding, trailer and ICV in the
+        // suffix.
+        assert_eq!(buf.as_ref(), BODY);
+        assert_eq!(buf.prefix_len(), HEADER_LEN);
+        assert_eq!(buf.suffix_len(), usize::from(EXPECTED_PAD_LEN) + TRAILER_LEN + ICV_LEN);
+    }
+
+    // Tests sealing a TCP segment in an IP packet (tunnel mode) in an ESP
+    // packet carried by an outer IPv4 packet, and parsing it back.
+    //
+    // TODO(https://fxbug.dev/567135187): Also test an outer IPv6 packet once
+    // the IPv6 parser supports ESP.
+    #[ip_test(I)]
+    fn test_tcp_in_ip_in_esp<I: IpExt>() {
+        const PAYLOAD: &[u8] = b"hello";
+        let inner_addr = *I::LOOPBACK_ADDRESS;
+        let tcp_builder = TcpSegmentBuilder::new(
+            inner_addr,
+            inner_addr,
+            NonZeroU16::new(1234).unwrap(),
+            NonZeroU16::new(5678).unwrap(),
+            1,
+            None,
+            u16::MAX,
+        );
+        let ip_builder = <I::PacketBuilder<NoOpSerializationContext> as IpPacketBuilder<_, I>>::new(
+            inner_addr,
+            inner_addr,
+            64,
+            IpProto::Tcp.into(),
+        );
+        let next_header = match I::VERSION {
+            IpVersion::V4 => IpProto::Ipv4Encap,
+            IpVersion::V6 => IpProto::Ipv6Encap,
+        };
+
+        let esp = EspSealer::<Ipv4>::new(SPI, SEQ, next_header.into())
+            .seal(
+                &NullEncryption,
+                &mut NoOpSerializationContext,
+                Buf::new(PAYLOAD.to_vec(), ..).wrap_in(tcp_builder).wrap_in(ip_builder),
+                NoReuseBufferProvider(new_buf_vec),
+            )
+            .map_err(|(err, _)| err)
+            .unwrap();
+        let outer_src = Ipv4Addr::new([192, 0, 2, 1]);
+        let outer_dst = Ipv4Addr::new([192, 0, 2, 2]);
+        let outer = esp
+            .wrap_in(Ipv4PacketBuilder::new(outer_src, outer_dst, 64, IpProto::Esp.into()))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .map_err(|(err, _)| err)
+            .unwrap();
+
+        // Parse every layer in place from one buffer.
+        let mut buf = Buf::new(outer.as_ref().to_vec(), ..);
+        let outer = buf.parse::<Ipv4Packet<_>>().unwrap();
+        assert_eq!(IpPacket::<_, Ipv4>::proto(&outer), Ipv4Proto::Proto(IpProto::Esp));
+        assert_eq!(peek_spi(buf.as_ref()), Ok(SPI));
+        let mut ciphertext = buf.parse_with_mut::<_, EspCiphertext<_>>(&NullEncryption).unwrap();
+        ciphertext.decrypt_in_place(&NullEncryption).unwrap();
+        let plaintext = buf.parse::<EspPlaintext<_, Ipv4>>().unwrap();
+        assert_eq!(plaintext.next_header(), next_header.into());
+
+        let (mut tcp_bytes, src, dst, proto, _ttl) = parse_ip_packet::<I>(buf.as_ref()).unwrap();
+        assert_eq!(proto, IpProto::Tcp.into());
+        let segment =
+            tcp_bytes.parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(src, dst)).unwrap();
+        assert_eq!(segment.body(), PAYLOAD);
+    }
+
+    #[test_case(&[0, 0, 0, 1, 0, 0, 0]; "too few bytes for header")]
+    #[test_case(&[0, 0, 0, 0, 0, 0, 0, 1]; "zero SPI")]
+    fn test_peek_spi_error(bytes: &[u8]) {
+        assert_eq!(peek_spi(bytes), Err(ParseError::Format));
+    }
+
+    #[test_case(&[0, 0, 0, 1, 0, 0, 0], 0; "too few bytes for header")]
+    #[test_case(&[0, 0, 0, 0, 0, 0, 0, 1], 0; "zero SPI")]
+    #[test_case(&[0, 0, 0, 1, 0, 0, 0, 1, 0xA1, 0, 1], 4; "too few bytes for ICV")]
+    #[test_case(&[0, 0, 0, 1, 0, 0, 0, 1, 0xA1, 0, 1], 0; "ciphertext not aligned")]
+    // The payload with the ICV is aligned, but the ciphertext isn't.
+    #[test_case(&[0, 0, 0, 1, 0, 0, 0, 1, 0xA1, 0, 1, 0xFF], 1; "ciphertext not aligned after ICV")]
+    fn test_parse_ciphertext_error(bytes: &[u8], icv_len: usize) {
+        let transform =
+            TestTransform { ciphertext_alignment: CiphertextAlignment::FourBytes, icv_len };
+        assert_eq!(
+            EspCiphertext::parse(&mut &bytes[..], &transform).err(),
+            Some(ParseError::Format)
+        );
+    }
+
+    #[test_case(&[]; "too few bytes for trailer")]
+    #[test_case(&[0xA1, 0xA2, 3, 1]; "pad length exceeds payload")]
+    #[test_case(&[0xA1, 0xA2, 0xA3, 1, 3, 2, 3, 1]; "non-default padding")]
+    fn test_parse_plaintext_error(mut bytes: &[u8]) {
+        assert_eq!(bytes.parse::<EspPlaintext<_, Ipv6>>().err(), Some(ParseError::Format));
+    }
+}

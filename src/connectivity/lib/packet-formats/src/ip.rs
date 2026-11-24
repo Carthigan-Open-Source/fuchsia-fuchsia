@@ -442,7 +442,7 @@ pub trait IpPacketBuilder<C: SerializationContext, I: IpExt>:
 }
 
 /// An IPv4 or IPv6 protocol number.
-pub trait IpProtocol: From<IpProto> + From<u8> + Sealed + Send + Sync + 'static {}
+pub trait IpProtocol: From<IpProto> + From<u8> + Into<u8> + Sealed + Send + Sync + 'static {}
 
 impl Sealed for Never {}
 
