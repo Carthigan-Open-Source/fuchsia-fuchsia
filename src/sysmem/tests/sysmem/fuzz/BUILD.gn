@@ -39,23 +39,35 @@ fuchsia_fuzzer_package("sysmem-fuzz") {
   ]
 }
 
+# Unlike the production sysmem binary, the fuzzers use the std-backed
+# image-format variant so that SanitizerCoverage and ASan/UBSan fuzzer
+# instrumentation work without hermetic_source_set symbol/init restrictions.
+# The implementations define the same symbols, so only one may be linked.
+_image_format = "//zircon/system/ulib/image-format/rust-backed:rust-backed"
+_no_other_image_format = [
+  "//zircon/system/ulib/image-format:image-format",
+  "//zircon/system/ulib/image-format/rust-backed:rust-backed-no-std",
+]
+
 fuchsia_library_fuzzer("sysmem_fuzzer") {
   testonly = true
   output_name = "sysmem_fuzzer"
+  assert_no_deps = _no_other_image_format
   sources = [ "sysmem_fuzz.cc" ]
   deps = [
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//src/sysmem/server:sysmem_common_srcs",
-    "//zircon/system/ulib/image-format",
     "//zircon/system/ulib/sync:sync-cpp",
+    _image_format,
   ]
 }
 
 fuchsia_library_fuzzer("sysmem_fuzzer_multi") {
   testonly = true
   output_name = "sysmem_fuzzer_multi"
+  assert_no_deps = _no_other_image_format
   sources = [ "sysmem_fuzz_multi.cc" ]
 
   deps = [
@@ -63,7 +75,7 @@ fuchsia_library_fuzzer("sysmem_fuzzer_multi") {
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//src/sysmem/server:sysmem_common_srcs",
-    "//zircon/system/ulib/image-format",
     "//zircon/system/ulib/sync:sync-cpp",
+    _image_format,
   ]
 }
