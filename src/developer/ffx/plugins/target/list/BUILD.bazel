@@ -56,7 +56,5 @@ host_rustc_test(
         "//src/developer/ffx/lib/addr:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fuchsia",
-        "//third_party/rust_crates/vendor:serde_json",
-        "//third_party/rust_crates/vendor:tempfile",
     ],
 )

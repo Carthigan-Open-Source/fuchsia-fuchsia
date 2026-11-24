@@ -1,0 +1,21 @@
+{
+  "name": "registry",
+  "description": "Manage strict mode's target registry",
+  "examples": [],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "In strict mode (`ffx --strict`), ffx does not discover targets when it\nresolves a target name or serial number (`id:<serial>`). It looks the target up\nin the registry, `$SHARED_DATA/targets.json`, and connects to the address\nrecorded there.\n\nThe registry is authoritative: an entry stays until the registry is replaced,\nwhether or not the target is currently reachable."
+  ],
+  "commands": [],
+  "positionals": [],
+  "error_codes": []
+}

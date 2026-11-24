@@ -37,6 +37,7 @@ ffx target add
 ffx target bootloader boot
 ffx target flash
 ffx target list
+ffx target registry set
 ffx target remove
 ffx target repository register
 ffx target snapshot

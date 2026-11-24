@@ -73,6 +73,13 @@ pub fn is_discovery_enabled(ctx: &EnvironmentContext) -> bool {
     !ffx_config::is_usb_discovery_disabled(ctx) || !ffx_config::is_mdns_discovery_disabled(ctx)
 }
 
+/// Returns whether at least one non-empty `ssh.priv` path is configured.
+pub fn has_ssh_priv_key(ctx: &EnvironmentContext) -> bool {
+    let keys: std::result::Result<Vec<std::path::PathBuf>, _> =
+        ctx.get(ffx_config::keys::SSH_PRIVATE_KEY);
+    keys.is_ok_and(|paths| paths.iter().any(|p| !p.as_os_str().is_empty()))
+}
+
 #[derive(Debug, Error)]
 pub enum KnockError {
     #[error("critical error: {0}")]

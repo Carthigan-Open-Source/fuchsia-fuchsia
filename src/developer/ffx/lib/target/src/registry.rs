@@ -54,7 +54,9 @@ impl RegisteredTarget {
             return None;
         }
         let address = info.addresses.iter().cloned().min_by(TargetAddr::compare_by_priority)?;
-        Some(Self { nodename: info.nodename.clone(), id: info.serial_number.clone(), address })
+        // An empty nodename or serial number identifies nothing, so it's left out.
+        let known = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
+        Some(Self { nodename: known(&info.nodename), id: known(&info.serial_number), address })
     }
 }
 
@@ -98,9 +100,18 @@ where
 /// (such as in strict mode when neither `-c shared_data=<dir>` nor
 /// `-c target.registered_targets=<path>` is specified).
 pub fn targets_file_path(context: &EnvironmentContext) -> Result<PathBuf> {
-    context
+    let path = context
         .get::<PathBuf, _>(REGISTERED_TARGETS_CONFIG)
-        .map_err(|e| RegistryError::SharedData(e.to_string()))
+        .map_err(|e| RegistryError::SharedData(e.to_string()))?;
+    // An empty `shared_data` would put `$SHARED_DATA/targets.json` at the filesystem root.
+    let shared_data_empty =
+        context.get_shared_data_path().is_ok_and(|dir| dir.as_os_str().is_empty());
+    if shared_data_empty || path.as_os_str().is_empty() {
+        return Err(RegistryError::SharedData(format!(
+            "`shared_data` and `{REGISTERED_TARGETS_CONFIG}` must not be empty"
+        )));
+    }
+    Ok(path)
 }
 
 /// Atomically writes discovered connectable targets to `$SHARED_DATA/targets.json`
@@ -238,5 +249,32 @@ mod tests {
             targets_file_path(&context_with_custom).unwrap(),
             PathBuf::from("/tmp/custom/my_targets.json")
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_targets_file_path_rejects_empty_paths() {
+        for config in [
+            serde_json::json!({"shared_data": ""}),
+            serde_json::json!({"shared_data": "/tmp/s", "target": {"registered_targets": ""}}),
+        ] {
+            let config_map = config.as_object().unwrap().clone().into_iter().collect();
+            let context = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+            assert!(matches!(targets_file_path(&context), Err(RegistryError::SharedData(_))));
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_from_target_info_drops_empty_nodename_and_serial() {
+        let info = TargetInfo {
+            nodename: Some(String::new()),
+            serial_number: Some(String::new()),
+            addresses: vec!["127.0.0.1:8022".parse().unwrap()],
+            target_state: TargetState::Product,
+            ..Default::default()
+        };
+
+        let target = RegisteredTarget::from_target_info(&info).unwrap();
+
+        assert_eq!((target.nodename, target.id), (None, None));
     }
 }

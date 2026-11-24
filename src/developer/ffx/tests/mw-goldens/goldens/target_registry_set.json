@@ -1,0 +1,52 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "SetOutput",
+    "description": "The result of `ffx target registry set`.",
+    "type": "object",
+    "properties": {
+        "path": {
+            "description": "The registry file that was written.",
+            "type": "string"
+        },
+        "targets": {
+            "description": "Every entry now in the registry.",
+            "type": "array",
+            "items": {
+                "$ref": "#/definitions/RegistryEntry"
+            }
+        }
+    },
+    "required": [
+        "path",
+        "targets"
+    ],
+    "definitions": {
+        "RegistryEntry": {
+            "description": "One target as recorded in the registry.",
+            "type": "object",
+            "properties": {
+                "nodename": {
+                    "description": "The target's nodename, if known.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "id": {
+                    "description": "The target's serial number, if known.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "address": {
+                    "description": "The address ffx connects to for this target.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "address"
+            ]
+        }
+    }
+}
