@@ -214,14 +214,24 @@ def get_atom_visibility(target_visibility, *, is_fidl_library = False):
     """
 
     # TODO(https://fxbug.dev/431287514): Support package `default_visibility`.
-    if "//visibility:public" in target_visibility:
+    if "//visibility:public" in target_visibility or Label("//visibility:public") in target_visibility:
         return target_visibility
 
-    # All atoms must be visible to the targets defining the IDK.
-    atom_visibility = ["//sdk/fidl:__pkg__" if is_fidl_library else "//sdk:__pkg__"]
+    # All atoms must be visible to the targets defining the IDK and to `idk_atom()`
+    # targets created by symbolic macros in `//build/bazel/rules/idk/...` and
+    # `//build/bazel/rules/fidl/...` (which synthesize `*_idk` labels via
+    # `get_idk_deps()`). Strip `"//visibility:private"` (or its `Label` form),
+    # which Bazel forbids combining with other visibility specs.
+    atom_visibility = [
+        "//sdk/fidl:__pkg__" if is_fidl_library else "//sdk:__pkg__",
+        "//build/bazel/rules/idk:__subpackages__",
+    ]
+    if is_fidl_library:
+        atom_visibility.append("//build/bazel/rules/fidl:__subpackages__")
 
-    if "//visibility:private" not in target_visibility:
-        atom_visibility += target_visibility
+    for v in target_visibility:
+        if v != "//visibility:private" and v != Label("//visibility:private"):
+            atom_visibility.append(v)
 
     return atom_visibility
 

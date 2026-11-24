@@ -78,6 +78,16 @@ def _get_root_path(bindings_flavor):
     """
     return "bindings/" + bindings_flavor
 
+def _get_idk_alias_visibility(target_visibility):
+    """Allow `idk_atom()` targets created by `idk_*` symbolic macros in `//build/bazel/rules/idk/...` to depend on `<name>_*_idk` aliases."""
+    if Label("//visibility:public") in target_visibility:
+        return target_visibility
+    return [
+        v
+        for v in target_visibility
+        if v != Label("//visibility:private")
+    ] + [Label("//build/bazel/rules/idk:__subpackages__")]
+
 def fidl_cpp_family(
         *,
         name,
@@ -251,7 +261,7 @@ def fidl_cpp_family(
             native.alias(
                 name = cpp_lib_name + "_idk",
                 actual = name + "_idk",
-                visibility = visibility,
+                visibility = _get_idk_alias_visibility(visibility),
             )
 
         # The driver headers of this library, for use by the bindings of driver
@@ -317,7 +327,7 @@ def fidl_cpp_family(
             native.alias(
                 name = cpp_testing_lib_name + "_idk",
                 actual = name + "_idk",
-                visibility = visibility,
+                visibility = _get_idk_alias_visibility(visibility),
             )
 
         if enable_hlcpp:
@@ -351,7 +361,7 @@ def fidl_cpp_family(
                 native.alias(
                     name = hlcpp_conversion_lib_name + "_idk",
                     actual = name + "_idk",
-                    visibility = visibility,
+                    visibility = _get_idk_alias_visibility(visibility),
                 )
 
     if enable_hlcpp:
@@ -404,18 +414,10 @@ def fidl_cpp_family(
         )
 
         if define_idk_atom_aliases:
-            if Label("//visibility:public") in hlcpp_target_visibility:
-                idk_alias_visibility = hlcpp_target_visibility
-            else:
-                idk_alias_visibility = [v for v in hlcpp_target_visibility if v != Label("//visibility:private")] + [Label("//build/bazel/rules/idk:__subpackages__")]
-
             native.alias(
                 name = hlcpp_lib_name + "_idk",
                 actual = name + "_idk",
-                # Allow `idk_atom()` targets created by the `idk_*` symbolic macros
-                # in `//build/bazel/rules/idk/...` to depend on `<name>_hlcpp_idk`
-                # when a package in `hlcpp_target_visibility` invokes `idk_*`.
-                visibility = idk_alias_visibility,
+                visibility = _get_idk_alias_visibility(hlcpp_target_visibility),
             )
 
 def _fidl_cc_library(
