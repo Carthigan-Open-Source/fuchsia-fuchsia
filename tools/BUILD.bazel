@@ -108,6 +108,8 @@ test_suite(
         "//tools/lib/subprocess:subprocess_tests",
         "//tools/lib/syslog:syslog_tests",
         "//tools/make-fuchsia-vol:host_tests",
+        "//tools/mdlint/core:host_tests",
+        "//tools/mdlint/rules:host_tests",
         "//tools/metadata:metadata_tests",
         "//tools/mobly_test_parser:mobly_test_parser_lib_tests",
         "//tools/net/device-finder:dev_finder_tests",

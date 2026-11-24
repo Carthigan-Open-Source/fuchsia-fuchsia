@@ -104,5 +104,6 @@ test_suite(
         "//src/connectivity/network/netstack3:host_tests",
         "//src/connectivity/network/testing/conformance/expect:expect_test",
         "//src/connectivity/network/testing/conformance/expectation:expectation_test",
+        "//src/connectivity/network/testing/conformance/parseoutput:host_tests",
     ],
 )

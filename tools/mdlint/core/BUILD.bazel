@@ -2,10 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "host_tests",
+    tests = [":mdlint_core_tests"],
+    visibility = ["//tools:__pkg__"],
+)
+
+# Note: Host-only target matching platform-only deps via target_compatible_with.
 go_library(
     name = "core",
     srcs = [
@@ -16,19 +25,24 @@ go_library(
         "tokenizer.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/mdlint/core",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//tools/mdlint:__pkg__",
         "//tools/mdlint/rules:__pkg__",
     ],
 )
 
-go_test(
-    name = "core_test",
+host_go_test(
+    name = "mdlint_core_tests",
     srcs = [
         "recognizer_test.go",
         "reporter_test.go",
         "tokenizer_test.go",
     ],
     embed = [":core"],
-    deps = ["//third_party/golibs/vendor/github.com/google/go-cmp/cmp"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        # GN depends on the top-level go-cmp library target; Bazel depends on the cmp subpackage alias.
+        "//third_party/golibs:github.com/google/go-cmp/cmp",  # @bazel2gn:path_overwrite://third_party/golibs:github.com/google/go-cmp
+    ],
 )
