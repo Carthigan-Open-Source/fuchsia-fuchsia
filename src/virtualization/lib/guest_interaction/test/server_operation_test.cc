@@ -4,6 +4,13 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <algorithm>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
 #include <grpc/support/log.h>
 #include <gtest/gtest.h>
 
@@ -932,5 +939,151 @@ TEST_F(AsyncEndToEndTest, Server_ExecWrite_WriteUntilChildExits) {
   cli_rw->Finish(&grpc_status, &exec_response);
   ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
 
+  ASSERT_TRUE(grpc_status.ok()) << grpc_status.error_message();
+}
+
+namespace {
+
+// PlatformInterface fake serving queued binary read chunks per file descriptor
+// until EOF (returning 0), allowing multi-chunk ReadFd and DrainFd testing.
+class QueuedReadPlatform final : public PlatformInterface {
+ public:
+  int OpenFile(std::string file_path, FileOpenMode mode) override { return -1; }
+  int CloseFile(int fd) override { return 0; }
+  ssize_t WriteFile(int fd, const char* file_contents, size_t write_size) override { return -1; }
+
+  ssize_t ReadFile(int fd, char* file_buf, size_t read_size) override {
+    auto it = fd_chunks_.find(fd);
+    if (it == fd_chunks_.end() || it->second.empty()) {
+      return 0;
+    }
+
+    std::string& front = it->second.front();
+    const size_t bytes_to_copy = std::min(front.size(), read_size);
+    memcpy(file_buf, front.data(), bytes_to_copy);
+    if (bytes_to_copy == front.size()) {
+      it->second.pop_front();
+    } else {
+      front.erase(0, bytes_to_copy);
+    }
+    return static_cast<ssize_t>(bytes_to_copy);
+  }
+
+  bool FileExists(std::string file_path) override { return false; }
+  bool DirectoryExists(std::string dir_path) override { return false; }
+  bool CreateDirectory(std::string dir_path) override { return false; }
+  int GetStubFD(uint32_t cid, uint32_t port) override { return -1; }
+  int GetServerFD(uint32_t cid, uint32_t port) override { return -1; }
+  int Accept(uint32_t sockfd) override { return -1; }
+  int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
+               int32_t* std_err) override {
+    return -1;
+  }
+
+  int32_t WaitPid(int32_t pid, int32_t* status, int32_t flags) override {
+    if (status != nullptr) {
+      *status = waitpid_status_;
+    }
+    return waitpid_return_;
+  }
+
+  int KillPid(int32_t pid, int32_t signal) override { return 0; }
+  void SetFileNonblocking(int fd) override {}
+  std::vector<std::string> ParseCommand(std::string command) override { return {}; }
+
+  void QueueReadChunk(int fd, std::string chunk) { fd_chunks_[fd].push_back(std::move(chunk)); }
+
+  void SetWaitPidReturn(int32_t pid, int32_t status = 0) {
+    waitpid_return_ = pid;
+    waitpid_status_ = status;
+  }
+
+ private:
+  std::map<int, std::deque<std::string>> fd_chunks_;
+  int32_t waitpid_return_ = 0;
+  int32_t waitpid_status_ = 0;
+};
+
+}  // namespace
+
+TEST_F(AsyncEndToEndTest, Server_ExecWrite_PreservesEmbeddedNuls) {
+  constexpr int kChildPid = 42;
+  constexpr int kStdoutFd = 10;
+  constexpr int kStderrFd = 11;
+
+  std::shared_ptr<grpc::ServerContext> srv_ctx = std::make_shared<grpc::ServerContext>();
+  std::shared_ptr<grpc::ServerAsyncReaderWriter<ExecResponse, ExecRequest>> srv_rw =
+      std::make_shared<grpc::ServerAsyncReaderWriter<ExecResponse, ExecRequest>>(srv_ctx.get());
+
+  service_->RequestExec(srv_ctx.get(), srv_rw.get(), server_cq_.get(), server_cq_.get(),
+                        srv_ctx.get());
+
+  std::unique_ptr<grpc::ClientContext> cli_ctx = std::make_unique<grpc::ClientContext>();
+  std::unique_ptr<grpc::ClientAsyncReaderWriter<ExecRequest, ExecResponse>> cli_rw =
+      stub_->AsyncExec(cli_ctx.get(), client_cq_.get(), cli_ctx.get());
+
+  ASSERT_GRPC_CQ_NEXT(server_cq_, srv_ctx.get(), true);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, cli_ctx.get(), true);
+
+  // Constructor invokes Proceed(true) while the child is still running (WaitPid == 0),
+  // issuing an initial empty Write so the test can queue chunks before subsequent writes.
+  ExecWriteCallData<QueuedReadPlatform>* server_call_data =
+      new ExecWriteCallData<QueuedReadPlatform>(srv_ctx, srv_rw, kChildPid, kStdoutFd, kStderrFd);
+
+  ExecResponse exec_response;
+  cli_rw->Read(&exec_response, &exec_response);
+  ASSERT_GRPC_CQ_NEXT(server_cq_, server_call_data, true);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
+  ASSERT_TRUE(exec_response.std_out().empty());
+  ASSERT_TRUE(exec_response.std_err().empty());
+
+  // While running, ReadFd must read the full CHUNK_SIZE / 2 buffer and preserve leading,
+  // embedded, and trailing NUL bytes.
+  std::string running_stdout(CHUNK_SIZE / 2, 'x');
+  running_stdout[0] = '\0';
+  running_stdout[16] = '\0';
+  running_stdout[CHUNK_SIZE / 2 - 1] = '\0';
+  const std::string running_stderr("\0err\0mid\0", 9);
+
+  server_call_data->platform_interface_.QueueReadChunk(kStdoutFd, running_stdout);
+  server_call_data->platform_interface_.QueueReadChunk(kStderrFd, running_stderr);
+  server_call_data->Proceed(true);
+
+  cli_rw->Read(&exec_response, &exec_response);
+  ASSERT_GRPC_CQ_NEXT(server_cq_, server_call_data, true);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
+  EXPECT_EQ(exec_response.std_out(), running_stdout);
+  EXPECT_EQ(exec_response.std_err(), running_stderr);
+
+  // On child exit, DrainFd must keep draining after a chunk starting with NUL and
+  // concatenate all remaining binary chunks without truncation.
+  const std::string drain_stdout_1("\0leading\0mid", 12);
+  const std::string drain_stdout_2("tail\0end\0", 9);
+  const std::string drain_stderr_1("\0err1\0", 6);
+  const std::string drain_stderr_2("err2\0", 5);
+
+  server_call_data->platform_interface_.QueueReadChunk(kStdoutFd, drain_stdout_1);
+  server_call_data->platform_interface_.QueueReadChunk(kStdoutFd, drain_stdout_2);
+  server_call_data->platform_interface_.QueueReadChunk(kStderrFd, drain_stderr_1);
+  server_call_data->platform_interface_.QueueReadChunk(kStderrFd, drain_stderr_2);
+  server_call_data->platform_interface_.SetWaitPidReturn(kChildPid, /*status=*/0);
+  server_call_data->Proceed(true);
+
+  cli_rw->Read(&exec_response, &exec_response);
+  ASSERT_GRPC_CQ_NEXT(server_cq_, server_call_data, true);
+  server_call_data->Proceed(true);
+
+  ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
+  EXPECT_EQ(exec_response.std_out(), drain_stdout_1 + drain_stdout_2);
+  EXPECT_EQ(exec_response.std_err(), drain_stderr_1 + drain_stderr_2);
+  EXPECT_EQ(exec_response.status(), OperationStatus::OK);
+  EXPECT_EQ(exec_response.ret_code(), 0);
+
+  cli_rw->Read(&exec_response, &exec_response);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, false);
+
+  grpc::Status grpc_status;
+  cli_rw->Finish(&grpc_status, &exec_response);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
   ASSERT_TRUE(grpc_status.ok()) << grpc_status.error_message();
 }

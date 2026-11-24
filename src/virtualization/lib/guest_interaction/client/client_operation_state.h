@@ -308,12 +308,10 @@ class ExecWriteCallData final : public CallData {
       writer_->WritesDone(this);
       status_ = FINISH;
     } else {
-      std::string new_stdin(read_buf, read_status);
-
       ExecRequest exec_request;
       exec_request.clear_argv();
       exec_request.clear_env_vars();
-      exec_request.set_std_in(new_stdin);
+      exec_request.set_std_in(read_buf, read_status);
 
       writer_->Write(exec_request, this);
     }

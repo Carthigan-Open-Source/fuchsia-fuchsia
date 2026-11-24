@@ -658,6 +658,50 @@ TEST_F(AsyncEndToEndTest, Client_ExecWrite_Test) {
   ASSERT_LT(final_use_count, initial_use_count);
 }
 
+TEST_F(AsyncEndToEndTest, Client_ExecWrite_PreservesEmbeddedNuls) {
+  grpc::ServerContext srv_ctx;
+  std::shared_ptr<grpc::ClientContext> cli_ctx = std::make_shared<grpc::ClientContext>();
+  grpc::ServerAsyncReaderWriter<ExecResponse, ExecRequest> srv_rw(&srv_ctx);
+  std::shared_ptr<grpc::ClientAsyncReaderWriter<ExecRequest, ExecResponse>> cli_rw;
+
+  service_->RequestExec(&srv_ctx, &srv_rw, server_cq_.get(), server_cq_.get(), &srv_ctx);
+
+  std::string argv = "cat";
+  std::vector<ExecEnv> empty_env;
+  cli_rw = stub_->AsyncExec(cli_ctx.get(), client_cq_.get(), cli_ctx.get());
+  ASSERT_GRPC_CQ_NEXT(client_cq_, cli_ctx.get(), true);
+
+  auto* client_call_data =
+      new ExecWriteCallData<FakePlatform>(argv, empty_env, /*std_in=*/0, cli_ctx, cli_rw);
+
+  ExecRequest exec_request;
+  ASSERT_GRPC_CQ_NEXT(server_cq_, &srv_ctx, true);
+  srv_rw.Read(&exec_request, &exec_request);
+
+  const std::string expected_stdin("\0stdin\0mid\0", 11);
+  client_call_data->platform_interface_.SetReadFileContents(expected_stdin);
+  ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
+  client_call_data->Proceed(true);
+
+  ASSERT_GRPC_CQ_NEXT(server_cq_, &exec_request, true);
+  srv_rw.Read(&exec_request, &exec_request);
+
+  client_call_data->platform_interface_.SetReadFileContents("");
+  ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
+  client_call_data->Proceed(true);
+
+  ASSERT_GRPC_CQ_NEXT(server_cq_, &exec_request, true);
+  EXPECT_EQ(exec_request.std_in(), expected_stdin);
+
+  srv_rw.Finish(grpc::Status::OK, &exec_request);
+  ASSERT_GRPC_CQ_NEXT(server_cq_, &exec_request, true);
+
+  const long initial_use_count = cli_rw.use_count();
+  ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
+  client_call_data->Proceed(true);
+  ASSERT_LT(cli_rw.use_count(), initial_use_count);
+}
+
 TEST_F(AsyncEndToEndTest, Client_ExecRead_Test) {
   static constexpr int32_t kReturnCode = 1234;
 

@@ -408,18 +408,13 @@ class ExecWriteCallData final : public CallData {
 
  private:
   std::string ReadFd(int32_t fd) {
-    std::string out_string;
     char read_buf[CHUNK_SIZE / 2];
-    ssize_t bytes_read = platform_interface_.ReadFile(fd, read_buf, CHUNK_SIZE / 2 - 1);
+    ssize_t bytes_read = platform_interface_.ReadFile(fd, read_buf, sizeof(read_buf));
 
-    if (bytes_read < 0) {
-      read_buf[0] = '\0';
-    } else {
-      read_buf[bytes_read] = '\0';
+    if (bytes_read <= 0) {
+      return {};
     }
-
-    out_string = std::string(read_buf);
-    return out_string;
+    return std::string(read_buf, static_cast<size_t>(bytes_read));
   }
 
   std::string DrainFd(int32_t fd) {

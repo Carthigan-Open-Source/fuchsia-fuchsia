@@ -5,6 +5,8 @@
 #ifndef SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_PLATFORM_INTERFACE_PLATFORM_INTERFACE_H_
 #define SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_PLATFORM_INTERFACE_PLATFORM_INTERFACE_H_
 
+#include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -78,8 +80,9 @@ class FakePlatform final : public PlatformInterface {
       return 0;
     }
 
-    strcpy(file_buf, read_file_contents_.c_str());
-    return read_file_contents_.size();
+    const size_t bytes_to_copy = std::min(read_file_contents_.size(), read_size);
+    memcpy(file_buf, read_file_contents_.data(), bytes_to_copy);
+    return static_cast<ssize_t>(bytes_to_copy);
   }
 
   bool FileExists(std::string file_path) override { return file_exists_return_; }
