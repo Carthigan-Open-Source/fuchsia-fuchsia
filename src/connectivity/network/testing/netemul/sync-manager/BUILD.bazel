@@ -63,7 +63,10 @@ fx_package(
     name = "sync-manager",
     testonly = True,
     components = [":component"],
-    visibility = ["//src/connectivity/network:__subpackages__"],
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/connectivity/weave/tests/weave_ip_forward:__pkg__",
+    ],
 )
 
 fx_component_manifest(

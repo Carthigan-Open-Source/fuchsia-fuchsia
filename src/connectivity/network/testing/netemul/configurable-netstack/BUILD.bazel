@@ -98,7 +98,10 @@ fx_package(
     testonly = True,
     components = [":component"],
     subpackages = ["//src/connectivity/network/netstack3:package-debug"],
-    visibility = ["//src/connectivity/network:__subpackages__"],
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/connectivity/weave/tests/weave_ip_forward:__pkg__",
+    ],
 )
 
 fx_unittest_package(

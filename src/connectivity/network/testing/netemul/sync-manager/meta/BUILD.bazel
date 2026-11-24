@@ -17,5 +17,8 @@ exports_files(
 cml_shard(
     name = "client.shard",
     shard = "client.shard.cml",
-    visibility = ["//src/connectivity/network:__subpackages__"],
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/connectivity/weave/tests/weave_ip_forward:__pkg__",
+    ],
 )

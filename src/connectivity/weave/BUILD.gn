@@ -2,16 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
+
 group("weave") {
   public_deps = [ "weavestack" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  target_tests = [ "//src/connectivity/weave:target_tests" ]
 }
 
 group("tests") {
   testonly = true
   public_deps = [
+    ":bazel_tests",
     "adaptation/tests",
     "lib/core/tests",
-    "tests",
     "weavestack/tests",
   ]
 }

@@ -4,6 +4,11 @@
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "target_tests",
+    tests = ["//src/connectivity/weave/tests/weave_ip_forward:tests"],
+)
+
 exports_files(
     [
         "meta/weavestack.core_shard.cml.template",
