@@ -232,6 +232,12 @@ Nearly all Fuchsia workflow commands support either a `-h` or `--help` flag that
 you can use to discover more information about the command. This includes ffx
 subcommands at various levels of its hierarchy.
 
+### Build directory setup
+
+Most `fx` commands require a configured build directory. If `fx get-build-dir`
+fails, run `fx set minimal.x64` (or `fx set <product>.<board>` when a specific
+configuration is required).
+
 ### Building
 
 `fx build` wraps GN, Bazel, and Ninja to build Fuchsia.
