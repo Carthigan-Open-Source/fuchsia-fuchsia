@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::fuchsia::crash_report::{FsckCrashReporter, FsckIssueCollector, FsckScope};
 use crate::fuchsia::debug::create_debug_directory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::layer_pager::LayerPagerImpl;
@@ -60,10 +61,13 @@ pub async fn new_block_client(remote: ClientEnd<BlockMarker>) -> Result<RemoteBl
 
 /// Runs Fxfs as a component.
 pub struct Component {
-    state: futures::lock::Mutex<State>,
+    state: Mutex<State>,
 
     // The execution scope of the pseudo filesystem.
     scope: ExecutionScope,
+
+    // Background reporter for filing crash reports when fsck encounters issues.
+    crash_reporter: FsckCrashReporter,
 
     // The root of the pseudo filesystem for the component.
     export_dir: Arc<vfs::directory::immutable::Simple>,
@@ -142,9 +146,19 @@ impl State {
 
 impl Component {
     pub fn new() -> Arc<Self> {
+        Self::new_inner(FsckCrashReporter::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_crash_reporter(crash_reporter: FsckCrashReporter) -> Arc<Self> {
+        Self::new_inner(crash_reporter)
+    }
+
+    fn new_inner(crash_reporter: FsckCrashReporter) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::Stopped),
             scope: ExecutionScope::new(),
+            crash_reporter,
             export_dir: vfs::directory::immutable::simple(),
         })
     }
@@ -304,10 +318,26 @@ impl Component {
     ) -> Result<(), Error> {
         info!(options:?; "Received start request");
         let mut state = self.state.lock().await;
-        // TODO(https://fxbug.dev/42174810): This is not very graceful.  It would be better for the client to
-        // explicitly shut down all volumes first, and make this fail if there are remaining active
-        // connections.  Fix the bug in fs_test which requires this.
+        // TODO(https://fxbug.dev/42174810): This is not very graceful.  It would be better for the
+        // client to explicitly shut down all volumes first, and make this fail if there are
+        // remaining active connections.  Fix the bug in fs_test which requires this.
         state.stop(&self.export_dir).await;
+        let fsck_collector =
+            options.fsck_before_start.unwrap_or(false).then(FsckIssueCollector::default);
+        let res = self.start_serving(&mut state, device, options, fsck_collector.as_ref()).await;
+        if let Some(collector) = fsck_collector {
+            self.crash_reporter.report_result(FsckScope::Filesystem, &collector, &res);
+        }
+        res
+    }
+
+    async fn start_serving(
+        &self,
+        state: &mut State,
+        device: ClientEnd<BlockMarker>,
+        options: StartOptions,
+        fsck_collector: Option<&FsckIssueCollector>,
+    ) -> Result<(), Error> {
         let block_proxy = device.into_proxy();
         let (mapper_proxy, server_end) = fidl::endpoints::create_proxy::<fblock::MapperMarker>();
         let layer_pager = match block_proxy.connect_mapper(server_end).await {
@@ -340,15 +370,18 @@ impl Component {
         assert!(client.block_size() <= page_size.get() as u32);
         assert!(page_size.get() == MIN_BLOCK_SIZE.get());
 
-        let fs = FxFilesystemBuilder::new()
+        let mut builder = FxFilesystemBuilder::new()
             .fsck_after_every_transaction(options.fsck_after_every_transaction.unwrap_or(false))
-            .fsck_before_open(options.fsck_before_start.unwrap_or(false))
             .read_only(options.read_only.unwrap_or(false))
             .inline_crypto_enabled(options.inline_crypto_enabled.unwrap_or(false))
             .barriers_enabled(options.barriers_enabled.unwrap_or(false))
             .allow_type3_blobs(options.allow_type3_blobs.unwrap_or(false))
             .layer_pager(layer_pager)
-            .power_manager(FuchsiaPowerManager::new())
+            .power_manager(FuchsiaPowerManager::new());
+        if let Some(collector) = fsck_collector {
+            builder = builder.fsck_before_open_on_error(collector.on_error());
+        }
+        let fs = builder
             .open(DeviceHolder::new(
                 BlockDevice::new(client, options.read_only.unwrap_or(false)).await?,
             ))
@@ -383,6 +416,7 @@ impl Component {
             MemoryPressureConfig::default(),
         )
         .await?;
+        volumes.set_fsck_crash_reporter(self.crash_reporter.clone());
 
         self.export_dir.add_entry_may_overwrite(
             "volumes",
@@ -406,7 +440,8 @@ impl Component {
         );
 
         if let Some(profile_time) = options.startup_profiling_seconds.filter(|&t| t > 0) {
-            // Unwrap ok, shouldn't have anything else recording or replaying this early in startup.
+            // Unwrap ok, shouldn't have anything else recording or replaying this early in
+            // startup.
             volumes
                 .record_and_replay_profile(
                     None,
@@ -437,23 +472,35 @@ impl Component {
         _options: CheckOptions,
     ) -> Result<(), Error> {
         let state = self.state.lock().await;
-        let (fs_container, fs) = match *state {
-            State::Stopped => {
-                let client = new_block_client(device).await?;
-                let fs_container = FxFilesystemBuilder::new()
-                    .read_only(true)
-                    .open(DeviceHolder::new(BlockDevice::new(client, /* read_only: */ true).await?))
-                    .await?;
-                let fs = fs_container.clone();
-                (Some(fs_container), fs)
+        let collector = FsckIssueCollector::default();
+        let res = async {
+            let (fs_container, fs) = match *state {
+                State::Stopped => {
+                    let client = new_block_client(device).await?;
+                    let fs_container = FxFilesystemBuilder::new()
+                        .read_only(true)
+                        .open(DeviceHolder::new(
+                            BlockDevice::new(client, /* read_only: */ true).await?,
+                        ))
+                        .await?;
+                    let fs = fs_container.clone();
+                    (Some(fs_container), fs)
+                }
+                State::Running(RunningState { ref fs, .. }) => (None, fs.deref().deref().clone()),
+            };
+            let res = fsck::fsck_with_options(
+                fs.clone(),
+                &fsck::FsckOptions { on_error: collector.on_error(), ..Default::default() },
+            )
+            .await;
+            if let Some(fs_container) = fs_container {
+                let _ = fs_container.close().await;
             }
-            State::Running(RunningState { ref fs, .. }) => (None, fs.deref().deref().clone()),
-        };
-        let res = fsck::fsck(fs.clone()).await;
-        if let Some(fs_container) = fs_container {
-            let _ = fs_container.close().await;
+            res
         }
-        // TODO(b/311550633): Stash ok res in inspect.
+        .await;
+        self.crash_reporter.report_result(FsckScope::Filesystem, &collector, &res);
+        // TODO(https://fxbug.dev/311550633): Stash ok res in inspect.
         info!("handle_check for fs: {:?}", res?);
         Ok(())
     }
@@ -525,6 +572,7 @@ impl Component {
 
     async fn shutdown(&self) {
         self.state.lock().await.stop(&self.export_dir).await;
+        self.crash_reporter.shutdown().await;
         info!("Filesystem terminated");
     }
 

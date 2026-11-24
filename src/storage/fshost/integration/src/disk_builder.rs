@@ -20,7 +20,7 @@ use fs_management::filesystem::{
 use fs_management::format::constants::{F2FS_MAGIC, FXFS_MAGIC, MINFS_MAGIC};
 use fs_management::{BLOBFS_TYPE_GUID, DATA_TYPE_GUID, FVM_TYPE_GUID, Fvm, Fxfs};
 use fuchsia_async as fasync;
-use fuchsia_component::client::connect_to_protocol_at_dir_svc;
+use fuchsia_component::client::{connect_to_protocol_at_dir_root, connect_to_protocol_at_dir_svc};
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
 use fuchsia_hash::Hash;
 use gpt_component::gpt::GptManager;
@@ -32,6 +32,8 @@ use std::sync::Arc;
 use test_vmo_backed_block_server::{VmoBackedServer, VmoBackedServerConnector};
 use uuid::Uuid;
 use zerocopy::IntoBytes;
+
+const UNENCRYPTED_CORRUPT_MARKER: &[u8] = b"corrupt_unencrypted_layer_marker_0123456789abcdef";
 
 pub const TEST_DISK_BLOCK_SIZE: u32 = 512;
 pub const FVM_SLICE_SIZE: u64 = 32 * 1024;
@@ -309,6 +311,9 @@ pub struct DiskBuilder {
     volumes_spec: VolumesSpec,
     // Only used if `format` is Some.
     corrupt_data: bool,
+    // Corrupts a flushed layer file checksum inside fxfs's "unencrypted" volume without corrupting
+    // the filesystem container itself.
+    corrupt_fxfs_unencrypted: bool,
     gpt: bool,
     extra_volumes: Vec<&'static str>,
     extra_gpt_partitions: Vec<(&'static str, u64)>,
@@ -337,6 +342,7 @@ impl std::fmt::Debug for DiskBuilder {
             .field("data_spec", &self.data_spec)
             .field("volumes_spec", &self.volumes_spec)
             .field("corrupt_data", &self.corrupt_data)
+            .field("corrupt_fxfs_unencrypted", &self.corrupt_fxfs_unencrypted)
             .field("gpt", &self.gpt)
             .field("format_volume_manager", &self.format_volume_manager)
             .field("legacy_data_label", &self.legacy_data_label)
@@ -362,6 +368,7 @@ impl DiskBuilder {
             data_spec: DataSpec::default(),
             volumes_spec: VolumesSpec { fxfs_blob: false, create_data_partition: true },
             corrupt_data: false,
+            corrupt_fxfs_unencrypted: false,
             gpt: false,
             extra_volumes: Vec::new(),
             extra_gpt_partitions: Vec::new(),
@@ -432,6 +439,11 @@ impl DiskBuilder {
 
     pub fn corrupt_data(&mut self) -> &mut Self {
         self.corrupt_data = true;
+        self
+    }
+
+    pub fn corrupt_fxfs_unencrypted(&mut self) -> &mut Self {
+        self.corrupt_fxfs_unencrypted = true;
         self
     }
 
@@ -562,6 +574,19 @@ impl DiskBuilder {
         if let Some((gpt, partitions_dir)) = gpt {
             partitions_dir.close().await.unwrap().unwrap();
             gpt.shutdown().await;
+        }
+        if self.corrupt_fxfs_unencrypted {
+            let mut buf = vec![0u8; self.size as usize];
+            vmo.read(&mut buf, 0).unwrap();
+            let replacement = [0xffu8; UNENCRYPTED_CORRUPT_MARKER.len()];
+            let mut found = false;
+            for (i, window) in buf.windows(UNENCRYPTED_CORRUPT_MARKER.len()).enumerate() {
+                if window == UNENCRYPTED_CORRUPT_MARKER {
+                    vmo.write(&replacement, i as u64).unwrap();
+                    found = true;
+                }
+            }
+            assert!(found, "failed to locate unencrypted layer marker in disk VMO");
         }
         (vmo, self.type_guid)
     }
@@ -788,6 +813,16 @@ impl DiskBuilder {
                 fuchsia_fs::file::close(keys_file).await.unwrap();
             }
             fuchsia_fs::directory::close(keys_dir).await.unwrap();
+            if self.corrupt_fxfs_unencrypted {
+                let marker = fuchsia_fs::directory::open_file(
+                    vol.root(),
+                    std::str::from_utf8(UNENCRYPTED_CORRUPT_MARKER).unwrap(),
+                    fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .await
+                .unwrap();
+                fuchsia_fs::file::close(marker).await.unwrap();
+            }
 
             let crypt = Some(
                 crypt_realm
@@ -804,6 +839,12 @@ impl DiskBuilder {
             .expect("create_volume failed")
         };
         self.write_test_data(&vol.root()).await;
+        if self.corrupt_fxfs_unencrypted {
+            let debug =
+                connect_to_protocol_at_dir_root::<fidl_fuchsia_fxfs::DebugMarker>(fs.exposed_dir())
+                    .unwrap();
+            debug.compact().await.unwrap().unwrap();
+        }
         fs.shutdown().await.expect("shutdown failed");
     }
 

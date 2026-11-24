@@ -1071,8 +1071,8 @@ impl<'a> ScannedStore<'a> {
                     self.fsck.error(FsckError::ConflictingTypeForLink(
                         self.store_id,
                         child_id,
-                        expected.into(),
-                        object_descriptor.into(),
+                        expected,
+                        object_descriptor.clone(),
                     ))?;
                 }
             }
@@ -1168,7 +1168,7 @@ impl<'a> ScannedStore<'a> {
                                 object_id,
                                 attribute_id,
                                 attribute.size,
-                                range.into(),
+                                range.clone(),
                             ))?;
                         }
                         attribute.observed_overwrite_extents =

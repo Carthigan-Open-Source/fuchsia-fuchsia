@@ -23,8 +23,9 @@ pub enum FsckIssue {
 }
 
 impl FsckIssue {
-    /// Translates an error to a human-readable string, intended for reporting errors to the user.
-    /// For debugging, std::fmt::Debug is preferred.
+    /// Translates an error to a human-readable string, intended for reporting errors to the user
+    /// and in external crash reports. Output must not contain PII (such as filenames, symlink
+    /// targets, or extended attribute names/values). For debugging, std::fmt::Debug is preferred.
     // TODO(https://fxbug.dev/42177349): Localization
     pub fn to_string(&self) -> String {
         match self {
@@ -45,6 +46,21 @@ impl FsckIssue {
             FsckIssue::Error(e) => e.log(),
             FsckIssue::Fatal(f) => f.log(),
         }
+    }
+}
+
+const MAX_DISPLAYED_SLICE_ITEMS: usize = 16;
+
+struct BoundedSlice<'a, T>(&'a [T]);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for BoundedSlice<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cap = self.0.len().min(MAX_DISPLAYED_SLICE_ITEMS);
+        write!(f, "{:?}", &self.0[..cap])?;
+        if self.0.len() > cap {
+            write!(f, " (+{} more)", self.0.len() - cap)?;
+        }
+        Ok(())
     }
 }
 
@@ -84,14 +100,6 @@ pub struct Value(String);
 impl<K, V: std::fmt::Debug> From<ItemRef<'_, K, V>> for Value {
     fn from(item: ItemRef<'_, K, V>) -> Self {
         Self(format!("{:?}", item.value))
-    }
-}
-
-// `From<V: std::fmt::Debug> for Value` creates a recursive definition since Value is Debug, so we
-// have to go concrete here.
-impl From<ObjectDescriptor> for Value {
-    fn from(d: ObjectDescriptor) -> Self {
-        Self(format!("{:?}", d))
     }
 }
 
@@ -136,8 +144,8 @@ impl FsckWarning {
                     that object is absent"
                 )
             }
-            FsckWarning::InvalidObjectIdInStore(store_id, key, value) => {
-                format!("Store {store_id} has an invalid object ID ({key:?}, {value:?})")
+            FsckWarning::InvalidObjectIdInStore(store_id, _key, _value) => {
+                format!("Store {store_id} has an invalid object ID")
             }
             FsckWarning::LimitForNonExistentStore(store_id, limit) => {
                 format!("Bytes limit of {limit} found for nonexistent store id {store_id}")
@@ -247,11 +255,11 @@ pub enum FsckError {
     BadLastObjectId(u64, u64),
     CasefoldInconsistency(u64, u64, u64),
     ChildEncryptedWithDifferentWrappingKeyThanParent(u64, u64, u64, WrappingKeyId, WrappingKeyId),
-    ConflictingTypeForLink(u64, u64, Value, Value),
+    ConflictingTypeForLink(u64, u64, ObjectDescriptor, ObjectDescriptor),
     DuplicateKey(u64, u64, u64),
     EncryptedChildDirectoryNoWrappingKey(u64, u64),
     EncryptedDirectoryHasUnencryptedChild(u64, u64, u64),
-    ExtentExceedsLength(u64, u64, AttributeId, u64, Value),
+    ExtentExceedsLength(u64, u64, AttributeId, u64, Range<u64>),
     ExtraAllocations(Vec<Allocation>),
     IllegalKeyInRootStore(u64, u64),
     IncorrectMerkleTreeSize(u64, u64, u64, u64),
@@ -301,6 +309,7 @@ impl FsckError {
     fn to_string(&self) -> String {
         match self {
             FsckError::AllocatedBytesMismatch(observed, stored) => {
+                let (observed, stored) = (BoundedSlice(observed), BoundedSlice(stored));
                 format!(
                     "Per-owner allocated bytes was {stored:?}, but sum of allocations gave \
                      {observed:?}"
@@ -346,6 +355,7 @@ impl FsckError {
                 )
             }
             FsckError::ExtraAllocations(allocations) => {
+                let allocations = BoundedSlice(allocations);
                 format!("Unexpected allocations {allocations:?}")
             }
             FsckError::IllegalKeyInRootStore(store_id, object_id) => {
@@ -372,11 +382,8 @@ impl FsckError {
                      {store_id} is malformed"
                 )
             }
-            FsckError::MalformedObjectRecord(store_id, key, value) => {
-                format!(
-                    "Object record in store {store_id} has mismatched key {key:?} and value \
-                     {value:?}"
-                )
+            FsckError::MalformedObjectRecord(store_id, _key, _value) => {
+                format!("Object record in store {store_id} has mismatched key and value")
             }
             FsckError::MisalignedAllocation(allocations) => {
                 format!("Misaligned allocation {allocations:?}")
@@ -462,8 +469,8 @@ impl FsckError {
             FsckError::UnexpectedObjectInGraveyard(object_id) => {
                 format!("Found a non-file object {object_id} in graveyard")
             }
-            FsckError::UnexpectedRecordInObjectStore(store_id, key, value) => {
-                format!("Unexpected record ({key:?}, {value:?}) in object store {store_id}")
+            FsckError::UnexpectedRecordInObjectStore(store_id, _key, _value) => {
+                format!("Unexpected record in object store {store_id}")
             }
             FsckError::VolumeInChildStore(store_id, object_id) => {
                 format!("Volume {object_id} found in child store {store_id} instead of root store")
@@ -512,6 +519,7 @@ impl FsckError {
                 format!("Duplicate key for <{store_id}, {object_id}, {key_id}>")
             }
             FsckError::ZombieFile(store_id, object_id, parent_object_ids) => {
+                let parent_object_ids = BoundedSlice(parent_object_ids);
                 format!(
                     "File {object_id} in store {store_id} is in graveyard but still has links \
                      from {parent_object_ids:?}",
@@ -524,6 +532,7 @@ impl FsckError {
                 )
             }
             FsckError::ZombieSymlink(store_id, object_id, parent_object_ids) => {
+                let parent_object_ids = BoundedSlice(parent_object_ids);
                 format!(
                     "Symlink {object_id} in store {store_id} is in graveyard but still has \
                      links from {parent_object_ids:?}",
@@ -833,15 +842,15 @@ impl FsckFatal {
             FsckFatal::MisOrderedObjectStore(store_id) => {
                 format!("Store/allocator {store_id} contains out-of-order or duplicate records")
             }
-            FsckFatal::OverlappingKeysInLayerFile(store_id, layer_file_id, key1, key2) => {
+            FsckFatal::OverlappingKeysInLayerFile(store_id, layer_file_id, _key1, _key2) => {
                 format!(
                     "Layer file {layer_file_id} for store/allocator {store_id} contains \
-                     overlapping keys {key1:?} and {key2:?}"
+                     overlapping keys"
                 )
             }
-            FsckFatal::InvalidBloomFilter(store_id, layer_file_id, key) => {
+            FsckFatal::InvalidBloomFilter(store_id, layer_file_id, _key) => {
                 format!(
-                    "Filter for layer files is invalid: reported that key {key:?} in layer file \
+                    "Filter for layer files is invalid: reported that a key in layer file \
                      {layer_file_id} for store/allocator {store_id} does not exist"
                 )
             }
@@ -904,9 +913,6 @@ mod tests {
         let val_from_item = Value::from(alloc_item.as_item_ref());
         let val_from_ref = Value::from(&alloc_item.value);
         assert_eq!(val_from_item, val_from_ref);
-
-        let val_from_desc = Value::from(ObjectDescriptor::File);
-        assert_eq!(val_from_desc, Value::from(&ObjectDescriptor::File));
     }
 
     #[fuchsia::test]
@@ -929,8 +935,8 @@ mod tests {
 
     #[fuchsia::test]
     fn test_fsck_warnings() {
-        let k = Key::from(&1u64);
-        let v = Value::from(&2u64);
+        let k = Key::from(&"secret_child_name");
+        let v = Value::from(&"secret_symlink_value");
         let attr_id = AttributeId(3);
         let proj_id = ProjectId::new(2).unwrap();
         let warnings = vec![
@@ -954,7 +960,9 @@ mod tests {
                 .contains("object 20 in store 10")
         );
         for warning in warnings {
-            assert!(!warning.to_string().is_empty());
+            let msg = warning.to_string();
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("secret"), "PII leaked in: {msg}");
             warning.log();
         }
     }
@@ -965,8 +973,8 @@ mod tests {
             range: 0..4096,
             value: AllocatorValue::Abs { count: 1, owner_object_id: 2 },
         };
-        let k = Key::from(&1u64);
-        let v = Value::from(&2u64);
+        let k = Key::from(&"secret_child_name");
+        let v = Value::from(&"secret_symlink_value");
         let attr_id = AttributeId(3);
         let proj_id = ProjectId::new(2).unwrap();
         let wk1: WrappingKeyId = u128::to_le_bytes(1);
@@ -981,11 +989,16 @@ mod tests {
             FsckError::BadLastObjectId(10, 5),
             FsckError::CasefoldInconsistency(10, 20, 3),
             FsckError::ChildEncryptedWithDifferentWrappingKeyThanParent(10, 20, 3, wk1, wk2),
-            FsckError::ConflictingTypeForLink(10, 20, v.clone(), v.clone()),
+            FsckError::ConflictingTypeForLink(
+                10,
+                20,
+                ObjectDescriptor::File,
+                ObjectDescriptor::Directory,
+            ),
             FsckError::DuplicateKey(10, 20, 3),
             FsckError::EncryptedChildDirectoryNoWrappingKey(10, 20),
             FsckError::EncryptedDirectoryHasUnencryptedChild(10, 20, 3),
-            FsckError::ExtentExceedsLength(10, 20, attr_id, 100, v.clone()),
+            FsckError::ExtentExceedsLength(10, 20, attr_id, 100, 20..30),
             FsckError::ExtraAllocations(vec![alloc.clone()]),
             FsckError::IllegalKeyInRootStore(10, 20),
             FsckError::IncorrectMerkleTreeSize(10, 20, 100, 200),
@@ -995,7 +1008,7 @@ mod tests {
             FsckError::MalformedObjectRecord(10, k.clone(), v.clone()),
             FsckError::MisalignedAllocation(alloc.clone()),
             FsckError::MisalignedExtent(10, 20, 0..4096, 8192),
-            FsckError::MissingAllocation(alloc),
+            FsckError::MissingAllocation(alloc.clone()),
             FsckError::InvalidExtendedAttributeId(10, 20, attr_id),
             FsckError::MissingAttributeForExtendedAttribute(10, 20, attr_id),
             FsckError::MissingDataAttribute(10, 20),
@@ -1022,7 +1035,7 @@ mod tests {
             FsckError::UnencryptedDirectoryHasEncryptedChild(10, 20, 3),
             FsckError::UnexpectedJournalFileOffset(10),
             FsckError::UnexpectedObjectInGraveyard(10),
-            FsckError::UnexpectedRecordInObjectStore(10, k, v.clone()),
+            FsckError::UnexpectedRecordInObjectStore(10, k, v),
             FsckError::VerifiedFileDoesNotHaveAMerkleAttribute(10, 20),
             FsckError::VolumeInChildStore(10, 20),
             FsckError::ZombieDir(10, 20, 3),
@@ -1031,9 +1044,14 @@ mod tests {
             FsckError::InvalidInoLblk32KeyUsage(10, 20),
         ];
         assert!(
-            FsckError::ConflictingTypeForLink(10, 20, v.clone(), v)
-                .to_string()
-                .contains("Object 20 in store 10")
+            FsckError::ConflictingTypeForLink(
+                10,
+                20,
+                ObjectDescriptor::File,
+                ObjectDescriptor::Directory,
+            )
+            .to_string()
+            .contains("Object 20 in store 10")
         );
         assert!(FsckError::LinkCycle(10, 20).to_string().contains("object 20 in store 10"));
         assert!(
@@ -1065,15 +1083,19 @@ mod tests {
                 .to_string()
                 .contains("Object 20 in store 10")
         );
+        let many_allocs = FsckError::ExtraAllocations(vec![alloc; 20]).to_string();
+        assert!(many_allocs.contains("(+4 more)"), "unexpected output: {many_allocs}");
         for err in errors {
-            assert!(!err.to_string().is_empty());
+            let msg = err.to_string();
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("secret"), "PII leaked in: {msg}");
             err.log();
         }
     }
 
     #[fuchsia::test]
     fn test_fsck_fatals() {
-        let k = Key::from(&1u64);
+        let k = Key::from(&"secret_child_name");
         let fatals = vec![
             FsckFatal::MalformedGraveyard,
             FsckFatal::MalformedLayerFile(1, 2),
@@ -1084,7 +1106,9 @@ mod tests {
             FsckFatal::InvalidBloomFilter(1, 2, k),
         ];
         for fatal in fatals {
-            assert!(!fatal.to_string().is_empty());
+            let msg = fatal.to_string();
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("secret"), "PII leaked in: {msg}");
             fatal.log();
         }
     }

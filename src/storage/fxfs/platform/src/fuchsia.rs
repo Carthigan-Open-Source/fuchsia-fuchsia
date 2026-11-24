@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 pub mod component;
+mod crash_report;
 mod debug;
 mod device;
 pub mod directory;

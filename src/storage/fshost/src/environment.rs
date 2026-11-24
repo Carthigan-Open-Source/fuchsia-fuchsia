@@ -529,8 +529,9 @@ impl Environment for FshostEnvironment {
         let _ = self.blobfs.queue().ok_or_else(|| anyhow!("blobfs partition already mounted"))?;
 
         let container = self.container.as_mut().ok_or_else(|| anyhow!("Missing container!"))?;
-
-        container.maybe_check_blob_volume().await?;
+        container.maybe_check_blob_volume().await.inspect_err(|error| {
+            self.launcher.report_corruption("fxfs", error);
+        })?;
 
         let label = container.blobfs_volume_label();
         let blobfs = container
@@ -764,8 +765,9 @@ impl FilesystemLauncher {
         );
         let fs = match fs.serve_multi_volume().await {
             Ok(fs) => fs,
-            Err(error) => {
+            Err(mut error) => {
                 if check {
+                    error = error.context(FxfsFsckError);
                     self.report_corruption("fxfs", &error);
                 }
                 return Err(error);
@@ -804,13 +806,27 @@ impl FilesystemLauncher {
             device snapshot collected with `ffx target snapshot` if possible.",
         );
 
+        let is_unseal_error =
+            error.root_cause().downcast_ref::<kms_stateless::SealingKeysError>().is_some();
+
+        // NOTE: If an event is recorded multiple times, Inspect does not deduplicate them.
+        // Sampler (which converts Inspect -> Cobalt) will arbitrarily select one of the samples,
+        // rather than aggregating them.  Since we only ever expect one of these events per boot,
+        // this should not cause any issues.
+        if is_unseal_error {
+            self.keymint_unseal_failure_events.record_uint(format, 1);
+        } else {
+            self.corruption_events.record_uint(format, 1);
+        }
+
+        if !should_file_corruption_crash_report(format, error) {
+            return;
+        }
+
         // If a keymint unseal error occurred, the problem is likely key invalidation
         // as part of FDR (see shred_keys.rs). We want to be able to differentiate these
         // from filesystem or device level corruption so we report them as
         // `fuchsia-fxfs-unseal-error`.
-        let is_unseal_error =
-            error.root_cause().downcast_ref::<kms_stateless::SealingKeysError>().is_some();
-
         let crash_signature = Some(if is_unseal_error {
             format!("fuchsia-{format}-unseal-error")
         } else {
@@ -838,16 +854,6 @@ impl FilesystemLauncher {
             }
         })
         .detach();
-
-        // NOTE: If an event is recorded multiple times, Inspect does not deduplicate them.
-        // Sampler (which converts Inspect -> Cobalt) will arbitrarily select one of the samples,
-        // rather than aggregating them.  Since we only ever expect one of these events per boot,
-        // this should not cause any issues.
-        if is_unseal_error {
-            self.keymint_unseal_failure_events.record_uint(format, 1);
-        } else {
-            self.corruption_events.record_uint(format, 1);
-        }
     }
 }
 
@@ -878,4 +884,73 @@ pub async fn install_blob_image(fs: &ServingMultiVolumeFilesystem) -> Result<(),
     }
 
     Ok(())
+}
+
+/// Marker context attached to errors returned from Fxfs `fsck` checks (either during
+/// `Startup.Start` with `check_filesystems` enabled or `Volume.Check`), where Fxfs itself
+/// files a `fuchsia-fxfs-fsck-error` crash report when it handles the RPC.
+#[derive(Debug, thiserror::Error)]
+#[error("fxfs fsck failed")]
+pub(crate) struct FxfsFsckError;
+
+fn should_file_corruption_crash_report(format: &str, error: &Error) -> bool {
+    if format != "fxfs" || error.downcast_ref::<FxfsFsckError>().is_none() {
+        return true;
+    }
+    // Pitfall: fidl::Epitaph::Explicit(Err(status)) exposes `status` as Error::source(), so we
+    // must check the chain for `fidl::Error` before inspecting `root_cause()`.
+    if error.chain().any(|cause| cause.is::<fidl::Error>()) {
+        return true;
+    }
+    !matches!(
+        error.root_cause().downcast_ref::<zx::Status>(),
+        Some(&status) if status != zx::Status::PEER_CLOSED
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FxfsFsckError, should_file_corruption_crash_report};
+    use anyhow::{Error, anyhow};
+
+    #[test]
+    fn test_should_file_corruption_crash_report() {
+        // Non-fxfs formats and non-fsck fxfs errors always file crash reports.
+        let status_err = anyhow!(zx::Status::IO_DATA_INTEGRITY).context(FxfsFsckError);
+        assert!(should_file_corruption_crash_report("f2fs", &status_err));
+        assert!(should_file_corruption_crash_report("minfs", &status_err));
+        assert!(should_file_corruption_crash_report("fxfs", &anyhow!("bad keybag")));
+        let unseal_err = Error::new(kms_stateless::SealingKeysError::Fidl(fidl::Error::Invalid))
+            .context("Failed to unseal keys");
+        assert!(should_file_corruption_crash_report("fxfs", &unseal_err));
+
+        // Fxfs fsck domain zx::Status errors are already reported by Fxfs itself.
+        for status in [zx::Status::IO_DATA_INTEGRITY, zx::Status::INTERNAL, zx::Status::IO] {
+            let err = anyhow!(status).context(FxfsFsckError).context("Failed to verify data");
+            assert!(!should_file_corruption_crash_report("fxfs", &err), "status={status:?}");
+        }
+
+        // PEER_CLOSED, transport/FIDL errors (including explicit non-domain epitaphs), and pre-RPC
+        // local errors are not handled by an Fxfs fsck crash report and must still report.
+        let cases = [
+            anyhow!(zx::Status::PEER_CLOSED).context(FxfsFsckError),
+            Error::new(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::PeerClosed,
+                protocol_name: "test",
+            })
+            .context(FxfsFsckError)
+            .context("Failed to verify the blob volume"),
+            Error::new(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+                protocol_name: "test",
+            })
+            .context(FxfsFsckError),
+            Error::new(fidl::Error::ClientCall(zx::Status::PEER_CLOSED)).context(FxfsFsckError),
+            Error::new(fidl::Error::Invalid).context(FxfsFsckError),
+            anyhow!("failed to open exposed dir").context(FxfsFsckError),
+        ];
+        for err in cases {
+            assert!(should_file_corruption_crash_report("fxfs", &err), "err={err:?}");
+        }
+    }
 }

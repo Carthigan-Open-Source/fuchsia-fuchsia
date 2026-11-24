@@ -15,6 +15,7 @@ rustc_test("platform_test") {
   sources = [
     "src/fuchsia.rs",
     "src/fuchsia/component.rs",
+    "src/fuchsia/crash_report.rs",
     "src/fuchsia/debug.rs",
     "src/fuchsia/device.rs",
     "src/fuchsia/directory.rs",
@@ -44,9 +45,11 @@ rustc_test("platform_test") {
     "src/lib.rs",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
     "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
     "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
     "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
     "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_rust",
     "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
@@ -166,6 +169,7 @@ rustc_library("constants") {
 _PLATFORM_SRCS = [
   "src/fuchsia.rs",
   "src/fuchsia/component.rs",
+  "src/fuchsia/crash_report.rs",
   "src/fuchsia/debug.rs",
   "src/fuchsia/device.rs",
   "src/fuchsia/directory.rs",
@@ -200,8 +204,10 @@ _PLATFORM_SRCS = [
 not_needed([ "_PLATFORM_SRCS" ])
 
 _PLATFORM_DEPS = [
+  "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
   "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
   "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+  "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
   "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
   "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_rust",
   "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",

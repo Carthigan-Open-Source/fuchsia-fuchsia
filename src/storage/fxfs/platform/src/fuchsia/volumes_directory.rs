@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::fuchsia::component::map_to_raw_status;
+use crate::fuchsia::crash_report::{FsckCrashReporter, FsckIssueCollector, FsckScope};
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::fxblob::BlobDirectory;
@@ -81,6 +82,9 @@ pub struct VolumesDirectory {
 
     /// The cache configuration to use under different memory pressure levels.
     memory_pressure_config: MemoryPressureConfig,
+
+    /// Background reporter used to file non-fatal crash reports on volume fsck issues.
+    fsck_crash_reporter: OnceLock<FsckCrashReporter>,
 }
 
 /// Operations on VolumesDirectory that cannot be performed concurrently (i.e. most
@@ -303,7 +307,8 @@ impl MountedVolumesGuard<'_> {
             .volume(name, StoreOptions { crypt: crypt.clone() })
             .await
         {
-            fsck::fsck_volume(filesystem, store.store_object_id(), crypt).await?;
+            let store_id = store.store_object_id();
+            self.volumes_directory.run_volume_fsck(filesystem, name, store_id, crypt).await?;
             Ok(Some(store))
         } else {
             Ok(None)
@@ -495,6 +500,7 @@ impl VolumesDirectory {
             max_dirty_bytes_when_critical: AtomicU64::new(zx::system_get_physmem() / 100),
             on_volume_added: OnceLock::new(),
             memory_pressure_config,
+            fsck_crash_reporter: OnceLock::new(),
         });
         let mut iter = me.root_volume.volume_directory().iter(&mut merger).await?;
         while let Some((name, store_id, object_descriptor)) = iter.get() {
@@ -505,6 +511,27 @@ impl VolumesDirectory {
             iter.advance().await?;
         }
         Ok(me)
+    }
+
+    pub(crate) fn set_fsck_crash_reporter(&self, reporter: FsckCrashReporter) {
+        let _ = self.fsck_crash_reporter.set(reporter);
+    }
+
+    async fn run_volume_fsck(
+        &self,
+        filesystem: &FxFilesystem,
+        name: &str,
+        store_id: u64,
+        crypt: Option<Arc<dyn Crypt>>,
+    ) -> Result<fsck::FsckResult, Error> {
+        let Some(reporter) = self.fsck_crash_reporter.get() else {
+            return fsck::fsck_volume(filesystem, store_id, crypt).await;
+        };
+        let collector = FsckIssueCollector::default();
+        let options = fsck::FsckOptions { on_error: collector.on_error(), ..Default::default() };
+        let res = fsck::fsck_volume_with_options(filesystem, &options, store_id, crypt).await;
+        reporter.report_result(FsckScope::Volume { store_id, name }, &collector, &res);
+        res
     }
 
     /// Clears the directory entry cache (dirent cache) and internal object store caches for all
@@ -1013,7 +1040,7 @@ impl VolumesDirectory {
             match request {
                 VolumeRequest::Check { responder, options } => {
                     async move {
-                        responder.send(self.handle_check(store_id, options).await.map_err(
+                        responder.send(self.handle_check(name, store_id, options).await.map_err(
                             |error| {
                                 error!(error:?, store_id; "Failed to check volume");
                                 map_to_raw_status(error)
@@ -1173,6 +1200,7 @@ impl VolumesDirectory {
 
     async fn handle_check(
         self: &Arc<Self>,
+        name: &str,
         store_id: u64,
         options: CheckOptions,
     ) -> Result<(), Error> {
@@ -1182,8 +1210,8 @@ impl VolumesDirectory {
         } else {
             None
         };
-        let result = fsck::fsck_volume(fs.as_ref(), store_id, crypt).await?;
-        // TODO(b/311550633): Stash result in inspect.
+        let result = self.run_volume_fsck(fs.as_ref(), name, store_id, crypt).await?;
+        // TODO(https://fxbug.dev/311550633): Stash result in inspect.
         info!(store_id:%; "{result:?}");
         Ok(())
     }

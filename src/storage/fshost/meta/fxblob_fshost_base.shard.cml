@@ -78,6 +78,7 @@
     offer: [
         {
             protocol: [
+                "fuchsia.feedback.CrashReporter",
                 "fuchsia.memorypressure.Provider",
                 "fuchsia.power.battery.BatteryManager",
                 "fuchsia.scheduler.RoleManager",

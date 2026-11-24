@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{Container, Filesystem, FilesystemLauncher};
+use super::{Container, Filesystem, FilesystemLauncher, FxfsFsckError};
 use crate::crypt;
 use crate::device::constants::{BLOB_VOLUME_LABEL, DATA_VOLUME_LABEL, UNENCRYPTED_VOLUME_LABEL};
 use anyhow::{Context, Error};
@@ -39,6 +39,7 @@ impl Container for FxfsContainer {
         self.fs
             .check_volume(BLOB_VOLUME_LABEL, CheckOptions::default())
             .await
+            .context(FxfsFsckError)
             .context("Failed to verify the blob volume")
     }
 

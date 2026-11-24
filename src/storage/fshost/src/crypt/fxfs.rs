@@ -20,6 +20,7 @@
 //!             # [`KeyManager`]
 
 use crate::device::constants::{DATA_VOLUME_LABEL, UNENCRYPTED_VOLUME_LABEL};
+use crate::environment::FxfsFsckError;
 use anyhow::{Context, Error, anyhow};
 use crypt_policy::{
     KeyConsumer, KeySource, KeymintSealedData, delete_sealing_key, format_sources, get_policy,
@@ -290,6 +291,7 @@ pub async fn unlock_data_volume(
     if config.check_filesystems {
         fs.check_volume(UNENCRYPTED_VOLUME_LABEL, CheckOptions::default())
             .await
+            .context(FxfsFsckError)
             .context("Failed to verify unencrypted")?;
     }
     with_unencrypted_volume(
@@ -324,6 +326,7 @@ pub async fn unlock_data_volume(
                     CheckOptions { crypt: Some(crypt_service.connect()), ..Default::default() },
                 )
                 .await
+                .context(FxfsFsckError)
                 .context("Failed to verify data")?;
             }
             let crypt = Some(crypt_service.connect());

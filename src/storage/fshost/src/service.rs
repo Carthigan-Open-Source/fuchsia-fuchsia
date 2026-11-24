@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::environment::Environment;
+use crate::environment::{Environment, FxfsFsckError};
 use crate::recovery::{FilesystemCorrupt, RecoveryOps};
 use anyhow::{Context, Error, anyhow};
 use fidl::endpoints::{ClientEnd, RequestStream, ServerEnd};
@@ -60,7 +60,7 @@ async fn check_main_starnix_volume(
                 )
                 .await
                 .map_err(|err| {
-                    env.report_corruption("fxfs", &err);
+                    env.report_corruption("fxfs", &err.context(FxfsFsckError));
                     zx::Status::IO_DATA_INTEGRITY
                 })
         } else {

@@ -7,4 +7,12 @@
             protocol: [ "fuchsia.feedback.CrashReporter" ],
         },
     ],
+    offer: [
+        {
+            protocol: "fuchsia.feedback.CrashReporter",
+            from: "parent",
+            to: "#fs-collection",
+            availability: "optional",
+        },
+    ],
 }

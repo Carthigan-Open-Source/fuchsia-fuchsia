@@ -692,12 +692,14 @@ impl TestFixture {
         count: usize,
         expected_program: &'_ str,
         expected_signature: &'_ str,
-    ) {
+    ) -> Vec<ffeedback::CrashReport> {
         log::info!("Waiting for {count} crash reports");
+        let mut reports = Vec::with_capacity(count);
         for _ in 0..count {
             let report = self.crash_reports.next().await.expect("Sender closed");
             assert_eq!(report.program_name.as_deref(), Some(expected_program));
             assert_eq!(report.crash_signature.as_deref(), Some(expected_signature));
+            reports.push(report);
         }
         if count > 0 {
             let selector =
@@ -728,6 +730,7 @@ impl TestFixture {
                 });
             }
         }
+        reports
     }
 
     // Check that the system partition table contains partitions with labels found in `expected`.
