@@ -6,6 +6,7 @@
 #include <fuchsia/web/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/fidl/cpp/binding.h>
 #include <lib/sys/cpp/component_context.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <lib/syslog/cpp/macros.h>
@@ -52,10 +53,10 @@ class NavListener : public fuchsia::web::NavigationEventListener {
   void OnNavigationStateChanged(fuchsia::web::NavigationState nav_state,
                                 OnNavigationStateChangedCallback send_ack) override {
     if (nav_state.has_url()) {
-      FX_VLOGS(1) << "nav_state.url = " << nav_state.url();
+      FX_LOGS(DEBUG) << "nav_state.url = " << nav_state.url();
     }
     if (nav_state.has_page_type()) {
-      FX_VLOGS(1) << "nav_state.page_type = " << static_cast<size_t>(nav_state.page_type());
+      FX_LOGS(DEBUG) << "nav_state.page_type = " << static_cast<size_t>(nav_state.page_type());
     }
     if (nav_state.has_is_main_document_loaded()) {
       FX_LOGS(INFO) << "nav_state.is_main_document_loaded = "
@@ -149,6 +150,11 @@ class WebApp : public fuchsia::ui::app::ViewProvider {
 
   // |fuchsia::ui::app::ViewProvider|
   // Only Flatland
+  void CreateViewWithViewRef(zx::eventpair token,
+                             fuchsia::ui::views::ViewRefControl view_ref_control,
+                             fuchsia::ui::views::ViewRef view_ref) override {
+    FX_LOGS(FATAL) << "Only Flatland is supported.";
+  }
   void CreateView2(fuchsia::ui::app::CreateView2Args args) override {
     fuchsia::web::CreateView2Args args2;
     fuchsia::ui::views::ViewCreationToken token;
