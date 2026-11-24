@@ -12,6 +12,7 @@
 #include <lib/fidl/cpp/clone.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/image-format/image_format.h>
 #include <lib/media/test/codec_client.h>
 #include <lib/media/test/one_shot_event.h>
 #include <lib/stdcompat/span.h>
@@ -223,18 +224,6 @@ bool IsSliceNalUnitType(uint8_t nal_unit_type) {
   return false;
 }
 
-fuchsia::math::SizeU GetDisplayDimensions(const fuchsia::images2::ImageFormat& image_format) {
-  ZX_ASSERT(image_format.has_size());
-  if (image_format.has_display_rect()) {
-    return {.width = image_format.display_rect().width,
-            .height = image_format.display_rect().height};
-  }
-  if (image_format.has_valid_size()) {
-    return image_format.valid_size();
-  }
-  return image_format.size();
-}
-
 // Exits unless `image_format` sets `pixel_format`, `size`, and `bytes_per_row`, any `display_rect`
 // starts at the origin, the display dimensions are non-zero and fit in `size`, and `packet` holds
 // all planes implied by `size` and `bytes_per_row`. Plane overlap cannot occur because plane
@@ -259,9 +248,9 @@ void CheckFormatIntegrity(const fuchsia::images2::ImageFormat& image_format,
                                         image_format.valid_size().height > coded_height)) {
     Exit("valid_size exceeds size");
   }
-  fuchsia::math::SizeU display_size = GetDisplayDimensions(image_format);
-  size_t display_width = display_size.width;
-  size_t display_height = display_size.height;
+  auto [raw_display_width, raw_display_height] = ImageFormatDisplaySize(image_format);
+  size_t display_width = raw_display_width;
+  size_t display_height = raw_display_height;
   if (display_width == 0 || display_height == 0 || display_width > coded_width ||
       display_height > coded_height) {
     Exit("invalid display dimensions");
@@ -1219,9 +1208,7 @@ void VideoDecoderRunner::Run() {
 
       if (params_.emit_frame) {
         uint32_t coded_height = raw_image_format->size().height;
-        fuchsia::math::SizeU display_size = GetDisplayDimensions(*raw_image_format);
-        uint32_t display_width = display_size.width;
-        uint32_t display_height = display_size.height;
+        auto [display_width, display_height] = ImageFormatDisplaySize(*raw_image_format);
         uint32_t bytes_per_row = raw_image_format->bytes_per_row();
         // i420_ptr points to an I420 buffer - Y plane first, then U plane, then
         // V plane.  The U and V planes are half size in both directions.  Each

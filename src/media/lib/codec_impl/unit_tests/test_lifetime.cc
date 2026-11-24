@@ -560,6 +560,8 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     EXPECT_EQ(nv12_v1.tertiary_start_offset(), 640u * 368u + 1u);
     EXPECT_EQ(nv12_v1.primary_display_width_pixels(), 640u);
     EXPECT_EQ(nv12_v1.primary_display_height_pixels(), 360u);
+    EXPECT_EQ(nv12_v1.image_format().display_width(), 640u);
+    EXPECT_EQ(nv12_v1.image_format().display_height(), 360u);
 
     fuchsia_media::FormatDetails nv12_bridged_once = nv12_unpadded;
     CodecImpl::EnsureFormatDetailsBridgedForTesting(&nv12_unpadded);
@@ -580,6 +582,81 @@ TEST(CodecImplFormatDetailsBridge, VideoV2ToV1Nv12AndYv12) {
     EXPECT_EQ(i420_v1.secondary_line_stride_bytes(), 320u);
     EXPECT_EQ(i420_v1.secondary_start_offset(), 640u * 368u);
     EXPECT_EQ(i420_v1.tertiary_start_offset(), 640u * 368u + 320u * 184u);
+    EXPECT_EQ(i420_v1.primary_display_width_pixels(), 640u);
+    EXPECT_EQ(i420_v1.primary_display_height_pixels(), 368u);
+    EXPECT_EQ(i420_v1.image_format().display_width(), 640u);
+    EXPECT_EQ(i420_v1.image_format().display_height(), 368u);
+  }
+
+  {
+    // `display_rect` takes precedence over a distinct `valid_size` (and `size`).
+    fuchsia_media::FormatDetails display_rect_precedence;
+    display_rect_precedence.format_details_version_ordinal() = 7;
+    display_rect_precedence.mime_type() = "video/raw";
+    auto& v2 = display_rect_precedence.image_format().emplace();
+    v2.pixel_format() = fuchsia_images2::PixelFormat::kNv12;
+    v2.size() = fuchsia_math::SizeU(640, 368);
+    v2.valid_size() = fuchsia_math::SizeU(640, 360);
+    v2.display_rect() = fuchsia_math::RectU(0, 0, 624, 352);
+
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&display_rect_precedence);
+    ASSERT_TRUE(display_rect_precedence.domain().has_value());
+    const auto& v1 = display_rect_precedence.domain()->video()->uncompressed().value();
+    EXPECT_EQ(v1.primary_display_width_pixels(), 624u);
+    EXPECT_EQ(v1.primary_display_height_pixels(), 352u);
+    EXPECT_EQ(v1.image_format().display_width(), 624u);
+    EXPECT_EQ(v1.image_format().display_height(), 352u);
+  }
+
+  {
+    // Without `pixel_format` or `size`, bridging clears `domain` when display dimensions are 0,
+    // and populates `domain` when `valid_size` or `display_rect` provides non-zero dimensions.
+    fuchsia_media::FormatDetails empty_v2;
+    empty_v2.format_details_version_ordinal() = 8;
+    empty_v2.image_format().emplace();
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&empty_v2);
+    EXPECT_FALSE(empty_v2.domain().has_value());
+
+    fuchsia_media::FormatDetails valid_size_only;
+    valid_size_only.format_details_version_ordinal() = 9;
+    valid_size_only.image_format().emplace().valid_size() = fuchsia_math::SizeU(320, 240);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&valid_size_only);
+    ASSERT_TRUE(valid_size_only.domain().has_value());
+    ASSERT_EQ(valid_size_only.domain()->Which(), fuchsia_media::DomainFormat::Tag::kVideo);
+    ASSERT_EQ(valid_size_only.domain()->video()->Which(),
+              fuchsia_media::VideoFormat::Tag::kUncompressed);
+    const auto& vs_v1 = valid_size_only.domain()->video()->uncompressed().value();
+    EXPECT_EQ(vs_v1.image_format().pixel_format().type(),
+              fuchsia_sysmem::PixelFormatType::kInvalid);
+    EXPECT_EQ(vs_v1.image_format().coded_width(), 0u);
+    EXPECT_EQ(vs_v1.image_format().coded_height(), 0u);
+    EXPECT_EQ(vs_v1.image_format().display_width(), 320u);
+    EXPECT_EQ(vs_v1.image_format().display_height(), 240u);
+    EXPECT_EQ(vs_v1.primary_display_width_pixels(), 320u);
+    EXPECT_EQ(vs_v1.primary_display_height_pixels(), 240u);
+
+    // Clearing `valid_size` on an already-bridged `FormatDetails` clears the stale `domain`.
+    valid_size_only.image_format()->valid_size().reset();
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&valid_size_only);
+    EXPECT_FALSE(valid_size_only.domain().has_value());
+
+    fuchsia_media::FormatDetails display_rect_only;
+    display_rect_only.format_details_version_ordinal() = 10;
+    display_rect_only.image_format().emplace().display_rect() = fuchsia_math::RectU(0, 0, 320, 240);
+    CodecImpl::EnsureFormatDetailsBridgedForTesting(&display_rect_only);
+    ASSERT_TRUE(display_rect_only.domain().has_value());
+    ASSERT_EQ(display_rect_only.domain()->Which(), fuchsia_media::DomainFormat::Tag::kVideo);
+    ASSERT_EQ(display_rect_only.domain()->video()->Which(),
+              fuchsia_media::VideoFormat::Tag::kUncompressed);
+    const auto& dr_v1 = display_rect_only.domain()->video()->uncompressed().value();
+    EXPECT_EQ(dr_v1.image_format().pixel_format().type(),
+              fuchsia_sysmem::PixelFormatType::kInvalid);
+    EXPECT_EQ(dr_v1.image_format().coded_width(), 0u);
+    EXPECT_EQ(dr_v1.image_format().coded_height(), 0u);
+    EXPECT_EQ(dr_v1.image_format().display_width(), 320u);
+    EXPECT_EQ(dr_v1.image_format().display_height(), 240u);
+    EXPECT_EQ(dr_v1.primary_display_width_pixels(), 320u);
+    EXPECT_EQ(dr_v1.primary_display_height_pixels(), 240u);
   }
 }
 

@@ -337,7 +337,8 @@ TEST_F(H264EncoderTestFixture, SizeAndValidSizeFallbacks) {
   // Frame 1: encoded using `size` (16x20) + `valid_size` (10x10) -> display_size_ == 10x10.
   queue_frame();
 
-  // Switch to an explicit `display_rect` of 10x10 with the same `size` (16x20). Because the
+  // Switch to an explicit `display_rect` of 10x10 with the same `size` (16x20) and a distinct
+  // `valid_size` (12x12). Because `display_rect` takes precedence over `valid_size` and the
   // `valid_size` fallback above already configured `display_size_` as 10x10 (rather than 16x20),
   // `HandleInputFormatChange()` must NOT trigger an encoder reset / output constraints change.
   {
@@ -346,11 +347,18 @@ TEST_F(H264EncoderTestFixture, SizeAndValidSizeFallbacks) {
     same_display_rect_format.mime_type("video/h264");
     auto &image_format = same_display_rect_format.image_format().emplace();
     image_format.size(fuchsia_math::SizeU(16, 20));
+    image_format.valid_size(fuchsia_math::SizeU(12, 12));
     image_format.display_rect(fuchsia_math::RectU(0, 0, 10, 10));
     encoder_->CoreCodecQueueInputFormatDetails(
         std::make_shared<const fuchsia_media::FormatDetails>(same_display_rect_format));
   }
   queue_frame();
+
+  ConfigureOutputBuffers(kOutputPacketCount, kOutputPacketSize);
+
+  events_.SetBufferInitializationCompleted();
+  events_.WaitForOutputPacketCount(2u);
+  EXPECT_EQ(1u, events_.mid_stream_output_constraints_change_count());
 
   // Switch to a format with ONLY `size` (16x20) set (no `display_rect`, no `valid_size`).
   // This exercises the `size`-only fallback and changes `display_size_` from 10x10 to 16x20,
@@ -365,10 +373,6 @@ TEST_F(H264EncoderTestFixture, SizeAndValidSizeFallbacks) {
   }
   queue_frame();
 
-  ConfigureOutputBuffers(kOutputPacketCount, kOutputPacketSize);
-
-  events_.SetBufferInitializationCompleted();
-  events_.WaitForInputPacketsDone();
   events_.WaitForOutputPacketCount(kExpectedOutputPackets);
   events_.ReturnLastOutputPacket();
 

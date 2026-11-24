@@ -12,6 +12,7 @@
 #include <lib/async/cpp/task.h>
 #include <lib/closure-queue/closure_queue.h>
 #include <lib/fit/defer.h>
+#include <lib/image-format/image_format.h>
 #include <lib/media/codec_impl/codec_impl.h>
 #include <lib/media/codec_impl/codec_vmo_range.h>
 #include <lib/media/codec_impl/fourcc.h>
@@ -452,23 +453,16 @@ void PopulateVideoDomainV1FromV2Natural(fuchsia_images2::ImageFormat* v2_natural
     }
   }
 
-  uint32_t display_width = v1_img.display_width() != 0 ? v1_img.display_width()
-                                                       : (v2_natural->valid_size().has_value()
-                                                              ? v2_natural->valid_size()->width()
-                                                              : v1_img.coded_width());
-  uint32_t display_height = v1_img.display_height() != 0 ? v1_img.display_height()
-                                                         : (v2_natural->valid_size().has_value()
-                                                                ? v2_natural->valid_size()->height()
-                                                                : v1_img.coded_height());
+  auto display_size = ImageFormatDisplaySize(*v2_natural);
+  uint32_t display_width = display_size.width();
+  uint32_t display_height = display_size.height();
   if (!had_pixel_format && v1_img.coded_width() == 0 && v1_img.coded_height() == 0 &&
       display_width == 0 && display_height == 0) {
     format_details->domain().reset();
     return;
   }
-  if (v1_img.display_width() == 0 && v1_img.display_height() == 0) {
-    v1_img.display_width() = display_width;
-    v1_img.display_height() = display_height;
-  }
+  v1_img.display_width() = display_width;
+  v1_img.display_height() = display_height;
 
   video_uncompressed.primary_width_pixels() = v1_img.coded_width();
   video_uncompressed.primary_height_pixels() = v1_img.coded_height();

@@ -5,6 +5,7 @@
 #include "codec_adapter_vaapi_encoder.h"
 
 #include <fidl/fuchsia.media/cpp/fidl.h>
+#include <lib/image-format/image_format.h>
 #include <zircon/status.h>
 
 #include <va/va_drmcommon.h>
@@ -83,15 +84,9 @@ bool CodecAdapterVaApiEncoder::HandleInputFormatChange(
   }
   uint32_t coded_width = image_format.size().has_value() ? image_format.size()->width() : 0;
   uint32_t coded_height = image_format.size().has_value() ? image_format.size()->height() : 0;
-  uint32_t width = image_format.display_rect().has_value()
-                       ? image_format.display_rect()->width()
-                       : (image_format.valid_size().has_value() ? image_format.valid_size()->width()
-                                                                : coded_width);
-  uint32_t height =
-      image_format.display_rect().has_value()
-          ? image_format.display_rect()->height()
-          : (image_format.valid_size().has_value() ? image_format.valid_size()->height()
-                                                   : coded_height);
+  const fuchsia_math::SizeU format_display_size = ImageFormatDisplaySize(image_format);
+  uint32_t width = format_display_size.width();
+  uint32_t height = format_display_size.height();
   auto checked_width = safemath::CheckedNumeric(width).Cast<int>();
   auto checked_height = safemath::CheckedNumeric(height).Cast<int>();
   if (!checked_width.IsValid() || checked_width.ValueOrDie() == 0) {

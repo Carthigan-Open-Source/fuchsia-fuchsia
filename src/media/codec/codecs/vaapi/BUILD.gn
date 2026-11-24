@@ -90,6 +90,8 @@ source_set("codec_runner_vaapi") {
     "//zircon/system/ulib/trace-provider",
     "//zircon/system/ulib/zx",
   ]
+
+  deps = [ "//zircon/system/ulib/image-format" ]
 }
 
 static_library("codec_runner_vaapi_library") {

@@ -102,6 +102,7 @@ _codec_impl_internal_deps = [
   "//sdk/lib/memory_barriers",
   "//sdk/lib/syslog/cpp",
   "//src/devices/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+  "//zircon/system/ulib/image-format",
   "//zircon/system/ulib/sync:sync-cpp",
 ]
 
