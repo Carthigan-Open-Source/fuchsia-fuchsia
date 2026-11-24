@@ -499,6 +499,64 @@ class PostprocessCratesVendorTest(unittest.TestCase):
                 ),
             )
 
+    def test_process_one_rewrites_directory_license_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = pathlib.Path(tmp)
+            crate_dir = (
+                fuchsia_dir / "third_party/rust_crates/vendor/crc-catalog-2.5.0"
+            )
+            (crate_dir / "LICENSES").mkdir(parents=True)
+            (crate_dir / "LICENSES/Apache-2.0.txt").write_text("Apache-2.0")
+            (crate_dir / "LICENSES/MIT.txt").write_text("MIT")
+            build_file = crate_dir / "BUILD.bazel"
+            build_file.write_text(
+                textwrap.dedent(
+                    """\
+                    license(
+                        name = "license",
+                        license_kinds = [
+                            "@rules_license//licenses/spdx:Apache-2.0",
+                            "@rules_license//licenses/spdx:MIT",
+                        ],
+                        license_text = "LICENSES",
+                    )
+                    """
+                )
+            )
+            process_one(
+                build_file,
+                fuchsia_dir,
+                {},
+                {},
+                {
+                    "third_party/rust_crates/vendor/crc-catalog-2.5.0": "LICENSES/MIT.txt",
+                },
+            )
+            want = textwrap.dedent(
+                """\
+                license(
+                    name = "license",
+                    license_kinds = [
+                        "@rules_license//licenses/spdx:Apache-2.0",
+                        "@rules_license//licenses/spdx:MIT",
+                    ],
+                    license_text = "LICENSES/Apache-2.0.txt",
+                )
+                """
+            )
+            self.assertEqual(
+                build_file.read_text(),
+                want.replace('"LICENSES/Apache-2.0.txt"', '"LICENSES/MIT.txt"'),
+            )
+            # Without Cargo.toml override, LICENSES/ sorting picks Apache-2.0.txt.
+            build_file.write_text(
+                build_file.read_text().replace(
+                    '"LICENSES/MIT.txt"', '"LICENSES"'
+                )
+            )
+            process_one(build_file, fuchsia_dir, {}, {})
+            self.assertEqual(build_file.read_text(), want)
+
 
 if __name__ == "__main__":
     unittest.main()

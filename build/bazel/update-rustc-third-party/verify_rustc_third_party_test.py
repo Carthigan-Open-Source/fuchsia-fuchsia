@@ -338,6 +338,99 @@ class VerifyRustcThirdPartyTest(unittest.TestCase):
                 [],
             )
 
+            # Directory license_text (e.g. "LICENSES") must be flagged and then pass once rewritten.
+            crc_dir = root / "third_party/rust_crates/vendor/crc-catalog-2.5.0"
+            (crc_dir / "LICENSES").mkdir(parents=True, exist_ok=True)
+            (crc_dir / "LICENSES/Apache-2.0.txt").write_text("Apache-2.0\n")
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/crc-catalog-2.5.0/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+                    license_text = "LICENSES",
+                )
+                """,
+            )
+            dir_findings = (
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml_lic
+                )
+            )
+            self.assertEqual(len(dir_findings), 1)
+            self.assertEqual(
+                dir_findings[0].filepath,
+                "third_party/rust_crates/vendor/crc-catalog-2.5.0/BUILD.bazel",
+            )
+            self.assertIn("not a regular file", dir_findings[0].message)
+
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/crc-catalog-2.5.0/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+                    license_text = "LICENSES/Apache-2.0.txt",
+                )
+                """,
+            )
+            self.assertEqual(
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml_lic
+                ),
+                [],
+            )
+
+            # A crate with a Cargo.toml license_files override pointing to a
+            # non-standard filename must also flag missing license_text.
+            cargo_toml_override_str = (
+                cargo_toml_lic_str
+                + '\n[gn.package.custom-lic."1.0.0"]\n'
+                + 'license_files = ["COPYING"]\n'
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/Cargo.toml",
+                cargo_toml_override_str,
+            )
+            cargo_toml_override = tomllib.loads(
+                textwrap.dedent(cargo_toml_override_str)
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/custom-lic-1.0.0/COPYING",
+                "MIT\n",
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/custom-lic-1.0.0/BUILD.bazel",
+                """\
+                package(default_visibility = ["//visibility:public"])
+
+                license(
+                    name = "license",
+                    license_kinds = ["@rules_license//licenses/spdx:MIT"],
+                )
+                """,
+            )
+            override_findings = (
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml_override
+                )
+            )
+            self.assertEqual(len(override_findings), 1)
+            self.assertEqual(
+                override_findings[0].filepath,
+                "third_party/rust_crates/vendor/custom-lic-1.0.0/BUILD.bazel",
+            )
+            self.assertIn("COPYING", override_findings[0].message)
+
     def test_verify_vendor_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

@@ -131,6 +131,35 @@ def get_rust_fuchsia_license_crates(
     }
 
 
+def get_rust_license_file_overrides(
+    fuchsia_dir: pathlib.Path,
+    cargo_toml: dict[str, object] | None = None,
+) -> dict[str, str]:
+    """Maps existing crate package paths to the first `license_files` entry in `Cargo.toml`."""
+    if cargo_toml is None:
+        cargo_toml = _load_cargo_toml(fuchsia_dir)
+    path_overrides = get_rust_package_paths(fuchsia_dir, cargo_toml)
+    resolved: dict[str, str] = {}
+    for crate_name, version, cfg in _iter_gn_package_configs(cargo_toml):
+        license_files = cfg.get("license_files")
+        if not (
+            isinstance(license_files, list)
+            and license_files
+            and isinstance(license_files[0], str)
+        ):
+            continue
+        vendor_path = f"third_party/rust_crates/vendor/{crate_name}-{version.replace('+', '-')}"
+        if (fuchsia_dir / vendor_path).is_dir():
+            resolved[vendor_path] = license_files[0]
+            continue
+        override_path = path_overrides.get(crate_name) or path_overrides.get(
+            crate_name.replace("_", "-")
+        )
+        if override_path and (fuchsia_dir / override_path).is_dir():
+            resolved[override_path] = license_files[0]
+    return resolved
+
+
 def _apply_alias_visibility(full_block: str, vis_label: str) -> str:
     """Sets the visibility of an alias() block to [vis_label].
 
@@ -220,6 +249,7 @@ _RESTRICTED_DEFAULT_VISIBILITY = (
 _FUCHSIA_LICENSE_LABEL = "//:license"
 _PACKAGE_BLOCK_RE = re.compile(r"(?m)^package\([^)]*\)")
 _LICENSE_BLOCK_RE = re.compile(r"(?m)^(license\([^)]*\))")
+_LICENSE_TEXT_ATTR_RE = re.compile(r'\blicense_text\s*=\s*"([^"]*)"')
 _LICENSE_FILE_CANDIDATES = ("LICENCE", "license", "licence")
 _LICENSE_FILE_PREFIXES = ("LICENSE", "LICENCE", "license", "licence")
 
@@ -295,9 +325,16 @@ def apply_fuchsia_license(build_file: pathlib.Path) -> None:
     build_file.write_text(new_content)
 
 
-def find_fallback_license_text(crate_dir: pathlib.Path) -> str | None:
+def find_fallback_license_text(
+    crate_dir: pathlib.Path,
+    license_override: str | None = None,
+) -> str | None:
     """Returns a non-default license filename when `LICENSE` is absent."""
-    if not crate_dir.is_dir() or (crate_dir / "LICENSE").is_file():
+    if not crate_dir.is_dir():
+        return None
+    if license_override and (crate_dir / license_override).is_file():
+        return license_override
+    if (crate_dir / "LICENSE").is_file():
         return None
     for candidate in _LICENSE_FILE_CANDIDATES:
         if (crate_dir / candidate).is_file():
@@ -305,18 +342,54 @@ def find_fallback_license_text(crate_dir: pathlib.Path) -> str | None:
     for entry in sorted(crate_dir.iterdir(), key=lambda p: p.name):
         if entry.is_file() and entry.name.startswith(_LICENSE_FILE_PREFIXES):
             return entry.name
+    licenses_dir = crate_dir / "LICENSES"
+    if licenses_dir.is_dir():
+        for entry in sorted(licenses_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file():
+                return f"LICENSES/{entry.name}"
     return None
 
 
-def _ensure_license_text(content: str, crate_dir: pathlib.Path) -> str:
-    """Populates `license_text` on `license(...)` when `LICENSE` does not exist."""
-    fallback = find_fallback_license_text(crate_dir)
-    if fallback is None:
-        return content
+def _resolve_valid_license_text(
+    crate_dir: pathlib.Path,
+    license_override: str | None = None,
+) -> str | None:
+    """Returns a regular license file path for replacing an invalid `license_text`."""
+    fallback = find_fallback_license_text(crate_dir, license_override)
+    if fallback is not None:
+        return fallback
+    if (crate_dir / "LICENSE").is_file():
+        return "LICENSE"
+    return None
+
+
+def _ensure_license_text(
+    content: str,
+    crate_dir: pathlib.Path,
+    license_override: str | None = None,
+) -> str:
+    """Populates or repairs `license_text` on `license(...)` when needed."""
 
     def _add_license_text(match: re.Match[str]) -> str:
         block = match.group(1)
-        if re.search(r"\blicense_text\s*=", block):
+        existing = _LICENSE_TEXT_ATTR_RE.search(block)
+        if existing:
+            if (crate_dir / existing.group(1)).is_file():
+                return block
+            replacement = _resolve_valid_license_text(
+                crate_dir, license_override
+            )
+            if replacement is None:
+                return block
+            return (
+                block[: existing.start(1)]
+                + replacement
+                + block[existing.end(1) :]
+            )
+        if (crate_dir / "LICENSE").is_file():
+            return block
+        fallback = find_fallback_license_text(crate_dir, license_override)
+        if fallback is None:
             return block
         return re.sub(
             r"\n?\)$",
@@ -328,16 +401,32 @@ def _ensure_license_text(content: str, crate_dir: pathlib.Path) -> str:
 
 
 def license_needs_explicit_text(
-    content: str, crate_dir: pathlib.Path
+    content: str,
+    crate_dir: pathlib.Path,
+    license_override: str | None = None,
 ) -> str | None:
     """Returns the fallback license filename if `license()` omits `license_text` without `LICENSE`."""
-    fallback = find_fallback_license_text(crate_dir)
+    if (crate_dir / "LICENSE").is_file():
+        return None
+    fallback = find_fallback_license_text(crate_dir, license_override)
     if fallback is None:
         return None
     for match in _LICENSE_BLOCK_RE.finditer(content):
-        if not re.search(r"\blicense_text\s*=", match.group(1)):
+        if not _LICENSE_TEXT_ATTR_RE.search(match.group(1)):
             return fallback
     return None
+
+
+def invalid_license_text_paths(
+    content: str, crate_dir: pathlib.Path
+) -> list[str]:
+    """Returns any `license_text` paths that do not point to a regular file."""
+    invalid: list[str] = []
+    for match in _LICENSE_BLOCK_RE.finditer(content):
+        attr = _LICENSE_TEXT_ATTR_RE.search(match.group(1))
+        if attr and not (crate_dir / attr.group(1)).is_file():
+            invalid.append(attr.group(1))
+    return invalid
 
 
 def restrict_crate_package(build_file: pathlib.Path) -> None:
@@ -385,6 +474,7 @@ def process_one(
     fuchsia_dir: pathlib.Path,
     path_overrides: dict[str, str],
     visibilities: dict[tuple[str, str], str] | None = None,
+    license_file_overrides: dict[str, str] | None = None,
 ) -> None:
     """Fixes up one BUILD.bazel file generated by crates_vendor in place.
 
@@ -474,7 +564,15 @@ def process_one(
 
         return full_block
 
-    content = _ensure_license_text(content, build_file.parent)
+    license_override: str | None = None
+    if license_file_overrides:
+        try:
+            rel_pkg = build_file.parent.relative_to(fuchsia_dir).as_posix()
+        except ValueError:
+            rel_pkg = ""
+        license_override = license_file_overrides.get(rel_pkg)
+
+    content = _ensure_license_text(content, build_file.parent, license_override)
 
     if 'license_text = "license"' in content:
         content = content.replace('":license"', '":license_metadata"').replace(
@@ -526,10 +624,19 @@ def main() -> int:
     fuchsia_license_crates = get_rust_fuchsia_license_crates(
         args.fuchsia_dir, cargo_toml
     )
+    license_file_overrides = get_rust_license_file_overrides(
+        args.fuchsia_dir, cargo_toml
+    )
     check_package_groups_exist(args.fuchsia_dir, visibilities)
 
     for bf in build_files:
-        process_one(bf, args.fuchsia_dir, path_overrides, visibilities)
+        process_one(
+            bf,
+            args.fuchsia_dir,
+            path_overrides,
+            visibilities,
+            license_file_overrides,
+        )
 
     # Restricted and Fuchsia-licensed crates in [patch.crates-io] may live
     # outside --search-dir, so update them explicitly.

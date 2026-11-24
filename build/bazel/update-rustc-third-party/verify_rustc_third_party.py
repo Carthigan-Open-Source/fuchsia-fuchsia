@@ -158,6 +158,7 @@ def _check_crate_license_rules(
     build_file: pathlib.Path,
     fuchsia_dir: pathlib.Path,
     content: str,
+    license_override: str | None = None,
 ) -> list[Finding]:
     """Checks `license(...)` rules in a crate `BUILD.bazel`."""
     crate_dir = build_file.parent
@@ -175,9 +176,22 @@ def _check_crate_license_rules(
                 ),
             )
         )
+    for bad_path in postprocess_crates_vendor.invalid_license_text_paths(
+        content, crate_dir
+    ):
+        findings.append(
+            Finding(
+                filepath=rel_build,
+                message=(
+                    f"{rel_build} sets license_text = {bad_path!r}, which is "
+                    f"not a regular file in {rel_pkg}. "
+                    "Run `fx update-rustc-third-party`."
+                ),
+            )
+        )
     if (
         fallback := postprocess_crates_vendor.license_needs_explicit_text(
-            content, crate_dir
+            content, crate_dir, license_override
         )
     ) is not None:
         findings.append(
@@ -221,6 +235,11 @@ def verify_postprocess_crates_vendor(
     )
     fuchsia_license_crates = (
         postprocess_crates_vendor.get_rust_fuchsia_license_crates(
+            fuchsia_dir, cargo_toml
+        )
+    )
+    license_file_overrides = (
+        postprocess_crates_vendor.get_rust_license_file_overrides(
             fuchsia_dir, cargo_toml
         )
     )
@@ -300,7 +319,12 @@ def verify_postprocess_crates_vendor(
                     )
                 )
         findings.extend(
-            _check_crate_license_rules(build_file, fuchsia_dir, content)
+            _check_crate_license_rules(
+                build_file,
+                fuchsia_dir,
+                content,
+                license_file_overrides.get(rel_pkg),
+            )
         )
 
     for sub in ("forks", "intree"):
@@ -312,9 +336,13 @@ def verify_postprocess_crates_vendor(
             for dirpath, _, filenames in sub_dir.walk(follow_symlinks=True)
             if "BUILD.bazel" in filenames
         ):
+            rel_sub_pkg = build_file.parent.relative_to(fuchsia_dir).as_posix()
             findings.extend(
                 _check_crate_license_rules(
-                    build_file, fuchsia_dir, build_file.read_text()
+                    build_file,
+                    fuchsia_dir,
+                    build_file.read_text(),
+                    license_file_overrides.get(rel_sub_pkg),
                 )
             )
 

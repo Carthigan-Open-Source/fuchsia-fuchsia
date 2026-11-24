@@ -31,7 +31,7 @@ license(
         "@rules_license//licenses/spdx:Apache-2.0",
         "@rules_license//licenses/spdx:MIT",
     ],
-    license_text = "LICENSES",
+    license_text = "LICENSES/Apache-2.0.txt",
 )
 
 rust_library(
