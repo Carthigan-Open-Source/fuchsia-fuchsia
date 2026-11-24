@@ -33,13 +33,8 @@ driver_bind_rules("sdhci-bind") {
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
-fuchsia_component_manifest("sdhci-manifest") {
-  component_name = "sdhci"
-  manifest = "meta/sdhci.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("sdhci-config") {
-  cm_label = ":sdhci-manifest"
+  cm_label = ":sdhci-dml_manifest"
 }
 
 source_set("sdhci-driver-source") {

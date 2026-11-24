@@ -20,13 +20,8 @@ driver_bind_rules("bind") {
   ]
 }
 
-fuchsia_component_manifest("cqhci_manifest") {
-  component_name = "cqhci"
-  manifest = "meta/cqhci.cml"
-}
-
 fuchsia_structured_config_rust_lib("cqhci_config") {
-  cm_label = ":cqhci_manifest"
+  cm_label = ":cqhci-dml_manifest"
 }
 
 fuchsia_rust_driver("driver") {

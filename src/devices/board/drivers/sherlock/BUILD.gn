@@ -26,7 +26,6 @@ template("sherlock_driver") {
     if (invoker.use_factory) {
       disable_autobind = true
     } else {
-      golden_bind = "meta/sherlock.bind"
     }
   }
 

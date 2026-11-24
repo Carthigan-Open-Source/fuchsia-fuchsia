@@ -17,8 +17,6 @@ fuchsia_driver_dml("test-power-child-dml") {
 fuchsia_driver_dml("test-power-integration-board-dml") {
   dml = "meta/test-power-integration-board.dml"
   driver_name = "test-power-integration-board"
-  golden_cml = "meta/test-power-board.cml"
-  golden_bind = "meta/test-power-integration.bind"
 }
 
 fuchsia_driver_dml("test-power-parent-dml") {

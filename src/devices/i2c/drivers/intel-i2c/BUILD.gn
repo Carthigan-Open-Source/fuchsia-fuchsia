@@ -26,7 +26,6 @@ driver_bind_rules("intel_i2c_bind") {
 fuchsia_driver_dml("intel-i2c-dfv2-dml") {
   dml = "meta/intel-i2c-dfv2.dml"
   driver_name = "intel-i2c-dfv2"
-  golden_bind = "meta/intel_i2c_dfv2.bind"
 }
 
 driver_bind_rules("intel_i2c_bind_dfv2") {

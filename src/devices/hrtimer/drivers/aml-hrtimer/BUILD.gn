@@ -35,18 +35,13 @@ fuchsia_cc_driver("aml-hrtimer-driver") {
   ]
 }
 
-fuchsia_component_manifest("aml-hrtimer-manifest") {
-  component_name = "aml-hrtimer"
-  manifest = "meta/aml-hrtimer.cml"
-}
-
 fuchsia_driver_component("aml-hrtimer") {
   dml_label = ":aml-hrtimer-dml"
   deps = [ ":aml-hrtimer-driver" ]
 }
 
 fuchsia_structured_config_cpp_elf_lib("aml-hrtimer-config") {
-  cm_label = ":aml-hrtimer-manifest"
+  cm_label = ":aml-hrtimer-dml_manifest"
 }
 
 fuchsia_driver_package("package") {

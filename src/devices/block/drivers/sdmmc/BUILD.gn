@@ -112,11 +112,6 @@ fuchsia_cc_driver("sdmmc-driver") {
   deps = [ ":sdmmc-driver-source" ]
 }
 
-fuchsia_component_manifest("sdmmc-manifest") {
-  component_name = "sdmmc"
-  manifest = "meta/sdmmc.cml"
-}
-
 fuchsia_driver_component("sdmmc") {
   visibility = [
     ":*",
@@ -130,7 +125,7 @@ fuchsia_driver_component("sdmmc") {
 }
 
 fuchsia_structured_config_cpp_elf_lib("sdmmc-config") {
-  cm_label = ":sdmmc-manifest"
+  cm_label = ":sdmmc-dml_manifest"
 }
 
 power_config("sdio-power-config") {
