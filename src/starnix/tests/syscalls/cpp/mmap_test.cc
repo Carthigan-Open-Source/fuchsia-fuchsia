@@ -4019,4 +4019,17 @@ TEST(MmapTest, MapFixedNoreplaceOverVdso) {
               SyscallFailsWithErrno(EEXIST));
 }
 
+TEST(MmapTest, MprotectOverflowLengthReturnsEnomem) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  auto mapping = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, /* fd = */ -1,
+                                               /* offset = */ 0);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  EXPECT_THAT(mprotect(nullptr, SIZE_MAX, PROT_READ), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(mprotect(mapping->mapping(),
+                       SIZE_MAX - reinterpret_cast<uintptr_t>(mapping->mapping()), PROT_READ),
+              SyscallFailsWithErrno(ENOMEM));
+}
+
 }  // namespace

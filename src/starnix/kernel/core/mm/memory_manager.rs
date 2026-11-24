@@ -1018,6 +1018,7 @@ impl MemoryManagerState {
     }
 
     fn validate_addr(&self, addr: DesiredAddress, length: usize) -> Result<(), Errno> {
+        let length = round_up_to_system_page_size(length).map_err(|_| errno!(ENOMEM))?;
         if length > RESTRICTED_ASPACE_SIZE {
             return error!(ENOMEM);
         }
@@ -1840,6 +1841,7 @@ impl MemoryManagerState {
     // An operation may be forbidden if the target mapping only partially covers
     // an existing mapping with the `MappingOptions::DONT_SPLIT` flag set.
     fn check_has_unauthorized_splits(&self, addr: UserAddress, length: usize) -> bool {
+        debug_assert_eq!(length % *PAGE_SIZE as usize, 0);
         let query_range = addr..addr.saturating_add(length);
         let mut intersection = self.mappings.range(query_range.clone());
 
@@ -2021,16 +2023,14 @@ impl MemoryManagerState {
         &mut self,
         current_task: &CurrentTask,
         addr: UserAddress,
-        length: usize,
+        end: UserAddress,
         prot_flags: ProtectionFlags,
         personality: PersonalityFlags,
         probes: &ExecutableMemoryProbes,
         released_mappings: &mut ReleasedMappings,
     ) -> Result<(), Errno> {
-        let page_size = *PAGE_SIZE;
-        let end = addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?.round_up(page_size)?;
-
-        if self.check_has_unauthorized_splits(addr, length) {
+        debug_assert!(addr.is_aligned(*PAGE_SIZE) && end.is_aligned(*PAGE_SIZE));
+        if self.check_has_unauthorized_splits(addr, end - addr) {
             return error!(EINVAL);
         }
 
@@ -5520,14 +5520,14 @@ impl MemoryManager {
         length: usize,
         prot_flags: ProtectionFlags,
     ) -> Result<(), Errno> {
-        let page_size = *PAGE_SIZE;
-        if !addr.is_aligned(page_size) {
+        if !addr.is_aligned(*PAGE_SIZE) {
             return error!(EINVAL);
         }
         if length == 0 {
             return Ok(());
         }
-        let end = addr.checked_add(length).ok_or_else(|| errno!(ENOMEM))?.round_up(page_size)?;
+        let length = round_up_to_system_page_size(length).map_err(|_| errno!(ENOMEM))?;
+        let end = addr.checked_add(length).ok_or_else(|| errno!(ENOMEM))?;
         if end > self.maximum_valid_user_address {
             return error!(ENOMEM);
         }
@@ -5563,7 +5563,7 @@ impl MemoryManager {
         let result = state.protect(
             current_task,
             addr,
-            length,
+            end,
             prot_flags,
             personality,
             &probes,
@@ -7677,7 +7677,7 @@ mod tests {
                 .protect(
                     ma,
                     second_map,
-                    *PAGE_SIZE as usize,
+                    (second_map + *PAGE_SIZE).unwrap(),
                     ProtectionFlags::empty(),
                     PersonalityFlags::empty(),
                     &ExecutableMemoryProbes::default(),
@@ -7716,7 +7716,7 @@ mod tests {
                 .protect(
                     ma,
                     second_map,
-                    *PAGE_SIZE as usize,
+                    (second_map + *PAGE_SIZE).unwrap(),
                     ProtectionFlags::empty(),
                     PersonalityFlags::empty(),
                     &ExecutableMemoryProbes::default(),
@@ -10643,6 +10643,48 @@ mod tests {
                     MappingName::None,
                 ),
                 error!(ENOMEM)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_subpage_length_rounded_before_range_checks() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let dont_split_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS | MappingOptions::DONT_SPLIT,
+                    MappingName::None,
+                )
+                .expect("map DONT_SPLIT");
+
+            assert_eq!(
+                mm.protect(&current_task, dont_split_addr, page_size, ProtectionFlags::READ),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                mm.protect(
+                    &current_task,
+                    dont_split_addr,
+                    2 * page_size - 1,
+                    ProtectionFlags::READ,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::FixedOverwrite(dont_split_addr),
+                    2 * page_size - 1,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(dont_split_addr)
             );
         })
         .await;

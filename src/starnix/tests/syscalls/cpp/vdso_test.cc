@@ -154,6 +154,10 @@ TEST_F(VdsoProcTest, VdsoCanBeMprotected) {
     EXPECT_EQ(mprotect(vdso_base_, vdso_size_, PROT_READ | PROT_WRITE | PROT_EXEC), 0);
     EXPECT_EQ(mprotect(vdso_base_, vdso_size_, PROT_NONE), 0);
   });
+  helper.RunInForkedProcess([&] {
+    EXPECT_EQ(mprotect(vdso_base_, vdso_size_ - 1, PROT_READ | PROT_WRITE | PROT_EXEC), 0);
+    EXPECT_EQ(mprotect(vdso_base_, vdso_size_ - 1, PROT_NONE), 0);
+  });
 
   EXPECT_TRUE(helper.WaitForChildren());
 }
@@ -164,6 +168,11 @@ TEST_F(VdsoProcTest, VdsoCanBeMappedInto) {
   helper.RunInForkedProcess([&] {
     EXPECT_NE(
         mmap(vdso_base_, vdso_size_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+        MAP_FAILED);
+  });
+  helper.RunInForkedProcess([&] {
+    EXPECT_NE(
+        mmap(vdso_base_, vdso_size_ - 1, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
         MAP_FAILED);
   });
 
