@@ -363,6 +363,18 @@ mod test {
     }
 
     #[fuchsia::test]
+    async fn test_set_rejects_empty_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = strict_tool(dir.path(), &[], &["id:SERIAL-A", ""]);
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::InvalidQuery { query, .. } if query.is_empty());
+    }
+
+    #[fuchsia::test]
     fn test_output_formats() {
         let output = SetOutput {
             path: PathBuf::from("/tmp/session/targets.json"),

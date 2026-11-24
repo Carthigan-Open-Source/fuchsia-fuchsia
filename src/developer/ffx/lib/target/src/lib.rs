@@ -49,7 +49,9 @@ pub use error::FfxTargetCrateError;
 pub use fidl_pipe::{FidlPipe, create_overnet_socket};
 pub use info::TargetInfo;
 pub use list::list_targets;
-pub use registry::{RegisteredTarget, register_targets, targets_file_path};
+pub use registry::{
+    RegisteredTarget, register_targets, targets_file_path, upsert_registered_target,
+};
 pub use resolve::{
     DefaultTargetResolver, Resolution, TargetResolver, build_discovery,
     build_discovery_builder_common, build_discovery_from_config, discover_single_default_target,

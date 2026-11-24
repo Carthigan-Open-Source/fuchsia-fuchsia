@@ -13,7 +13,10 @@ rustc_library(
     crate_name = "ffx_target_registry_common",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx/plugins/target/registry/set:__pkg__"],
+    visibility = [
+        "//src/developer/ffx/plugins/target/registry/set:__pkg__",
+        "//src/developer/ffx/plugins/target/registry/watch:__pkg__",
+    ],
     deps = [
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/target:lib",

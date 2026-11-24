@@ -38,6 +38,7 @@ target_bootloader_boot.json
 target_flash.json
 target_list.json
 target_registry_set.json
+target_registry_watch.json
 target_remove.json
 target_repository_register.json
 target_snapshot.json

@@ -32,6 +32,16 @@ pub enum RegistryError {
     InvalidQuery { query: String, reason: String },
 
     #[user]
+    #[error(
+        "'{0}' is an address, which `watch` can't keep current. Register it with `ffx target registry set`."
+    )]
+    AddressQuery(String),
+
+    #[user]
+    #[error("Discovery stopped, so the registry is no longer being kept current.")]
+    DiscoveryEnded,
+
+    #[user]
     #[error("No target found for '{0}'. The registry was not changed.")]
     NotFound(String),
 
@@ -67,7 +77,7 @@ pub enum RegistryError {
 }
 
 /// One target as recorded in the registry.
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct RegistryEntry {
     /// The target's nodename, if known.
     pub nodename: Option<String>,

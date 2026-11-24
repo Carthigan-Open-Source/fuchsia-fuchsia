@@ -13,7 +13,7 @@
     }
   ],
   "notes": [
-    "In strict mode (`ffx --strict`), ffx does not discover targets when it\nresolves a target name or serial number (`id:<serial>`). It looks the target up\nin the registry, `$SHARED_DATA/targets.json`, and connects to the address\nrecorded there.\n\nThe registry is authoritative: an entry stays until the registry is replaced,\nwhether or not the target is currently reachable."
+    "In strict mode (`ffx --strict`), ffx does not discover targets when it\nresolves a target name or serial number (`id:<serial>`). It looks the target up\nin the registry, `$SHARED_DATA/targets.json`, and connects to the address\nrecorded there.\n\nThe registry is authoritative: an entry stays until the registry is replaced,\nwhether or not the target is currently reachable.\n\nUse `set` to replace the registry once, and `watch` to keep the addresses of\ntargets current while they change, for example across reboots."
   ],
   "commands": [],
   "positionals": [],

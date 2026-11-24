@@ -16,6 +16,7 @@ ffx_plugin(
     edition = "2024",
     plugin_deps = [
         "//src/developer/ffx/plugins/target/registry/set:ffx_target_registry_set",
+        "//src/developer/ffx/plugins/target/registry/watch:ffx_target_registry_watch",
     ],
     sdk_category = "not-yet-specified",
     version = "0.1.0",

@@ -230,6 +230,12 @@ impl DiscoveryBuilder {
         self
     }
 
+    /// Removes `source` from the sources to discover targets from.
+    pub fn without_source(mut self, source: DiscoverySources) -> Self {
+        self.sources.remove(source);
+        self
+    }
+
     #[cfg(test)]
     pub fn with_source(mut self, source: DiscoverySources) -> Self {
         self.sources.insert(source);
@@ -689,6 +695,16 @@ pub mod test {
             .build(&env.context);
         assert_eq!(discovery.sources, DiscoverySources::USB_FASTBOOT | DiscoverySources::MDNS);
         assert!(discovery.emulator_instance_root.is_none());
+    }
+
+    #[test]
+    fn test_discovery_builder_without_source() {
+        let env = ffx_config::test_env().build().expect("Test Env Init");
+        let discovery = DiscoveryBuilder::default()
+            .set_source(DiscoverySources::MANUAL | DiscoverySources::MDNS)
+            .without_source(DiscoverySources::MANUAL)
+            .build(&env.context);
+        assert_eq!(discovery.sources, DiscoverySources::MDNS);
     }
 
     #[test]

@@ -31,6 +31,7 @@ ffx/target/package/resolve.golden
 ffx/target/reboot.golden
 ffx/target/registry.golden
 ffx/target/registry/set.golden
+ffx/target/registry/watch.golden
 ffx/target/remove.golden
 ffx/target/repository.golden
 ffx/target/repository/deregister.golden

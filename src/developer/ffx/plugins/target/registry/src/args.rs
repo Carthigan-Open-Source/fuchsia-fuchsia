@@ -18,7 +18,10 @@ in the registry, `$SHARED_DATA/targets.json`, and connects to the address
 recorded there.
 
 The registry is authoritative: an entry stays until the registry is replaced,
-whether or not the target is currently reachable."
+whether or not the target is currently reachable.
+
+Use `set` to replace the registry once, and `watch` to keep the addresses of
+targets current while they change, for example across reboots."
 )]
 pub struct RegistryCommand {
     #[argh(subcommand)]

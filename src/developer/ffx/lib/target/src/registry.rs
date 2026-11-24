@@ -72,6 +72,30 @@ impl From<RegisteredTarget> for TargetInfo {
     }
 }
 
+// An entry of the registered targets file with its address kept as written. `upsert` works
+// on these so that the entries it doesn't change are never parsed: parsing a scoped
+// link-local address checks the host's current network interfaces, which may no longer
+// include that entry's interface. Comparing the written form also treats an SSH address's
+// port 22 and an unspecified port as the same.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RegistryRecord {
+    #[serde(default)]
+    nodename: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    address: String,
+}
+
+impl From<&RegisteredTarget> for RegistryRecord {
+    fn from(target: &RegisteredTarget) -> Self {
+        Self {
+            nodename: target.nodename.clone(),
+            id: target.id.clone(),
+            address: target.address.optional_port_str(),
+        }
+    }
+}
+
 // Serializes a TargetAddr value as its standard string representation.
 fn serialize_target_addr<S>(
     address: &TargetAddr,
@@ -125,18 +149,100 @@ pub fn register_targets(
     context: &EnvironmentContext,
     infos: &[TargetInfo],
 ) -> std::result::Result<PathBuf, crate::FfxTargetCrateError> {
-    let raw_path = targets_file_path(context)?;
-    let targets_file = std::path::absolute(&raw_path)
-        .map_err(|err| RegistryError::from(StoreError::CreateFile { path: raw_path, err }))?;
-    let Some(dir) = targets_file.parent() else {
-        return Err(RegistryError::from(StoreError::BadLocation { path: targets_file }).into());
-    };
-    fs::create_dir_all(dir).map_err(|err| {
-        RegistryError::from(StoreError::CreateFile { path: targets_file.clone(), err })
-    })?;
+    let targets_file = prepare_targets_file(context)?;
     let registered: Vec<RegisteredTarget> =
         infos.iter().filter_map(RegisteredTarget::from_target_info).collect();
     save_json_atomically(&registered, &targets_file).map_err(RegistryError::from)?;
+    Ok(targets_file)
+}
+
+/// Merges one target into `$SHARED_DATA/targets.json`, creating the file if needed.
+/// Entries are never removed.
+///
+/// The target matches every entry with its serial number, and the only entry with its
+/// nodename when one of the two has no serial number. A nodename does not match if an entry
+/// with the target's serial number has a different nodename, since the target was renamed.
+/// All matching entries are merged into one, which takes the target's address, keeps any
+/// nodename or serial number the target lacks, and replaces the first match. A target that
+/// matches nothing is added. This is the rule botanist's ffxutil uses.
+///
+/// Returns the entry if the file changed, or `None` if it already held this entry or the
+/// target can't be registered (it isn't in Product mode, or it has no address).
+///
+/// # Errors
+///
+/// Returns an error if the `shared_data` directory cannot be resolved, or if the existing
+/// file cannot be read or the new one cannot be written.
+pub fn upsert_registered_target(
+    context: &EnvironmentContext,
+    info: &TargetInfo,
+) -> std::result::Result<Option<RegisteredTarget>, crate::FfxTargetCrateError> {
+    let Some(target) = RegisteredTarget::from_target_info(info) else {
+        return Ok(None);
+    };
+    let targets_file = prepare_targets_file(context)?;
+    let mut records: Vec<RegistryRecord> = match load_json(&targets_file) {
+        Ok(records) => records,
+        Err(err) if err.is_not_found() => Vec::new(),
+        Err(err) => return Err(RegistryError::from(err).into()),
+    };
+    let Some(merged) = upsert(&mut records, RegistryRecord::from(&target)) else {
+        return Ok(None);
+    };
+    save_json_atomically(&records, &targets_file).map_err(RegistryError::from)?;
+    Ok(Some(RegisteredTarget { nodename: merged.nodename, id: merged.id, address: target.address }))
+}
+
+// Merges `target` into `registered` as described for `upsert_registered_target`. Returns the
+// new or updated entry, or `None` if nothing changed.
+fn upsert(registered: &mut Vec<RegistryRecord>, target: RegistryRecord) -> Option<RegistryRecord> {
+    // Several targets (such as emulators) can share a nodename, so a nodename identifies an
+    // entry only if exactly one entry has it.
+    let name_unique = target.nodename.as_ref().is_some_and(|nodename| {
+        let same_name =
+            registered.iter().filter(|entry| entry.nodename.as_ref() == Some(nodename)).count();
+        let renamed = target.id.is_some()
+            && registered.iter().any(|entry| {
+                entry.id == target.id
+                    && entry.nodename.is_some()
+                    && entry.nodename != target.nodename
+            });
+        same_name == 1 && !renamed
+    });
+    let matches = |entry: &RegistryRecord| {
+        let id_match = target.id.is_some() && entry.id == target.id;
+        let name_match = name_unique
+            && entry.nodename == target.nodename
+            && (target.id.is_none() || entry.id.is_none());
+        id_match || name_match
+    };
+    let Some(index) = registered.iter().position(matches) else {
+        registered.push(target.clone());
+        return Some(target);
+    };
+    let (matched, rest): (Vec<_>, Vec<_>) =
+        std::mem::take(registered).into_iter().partition(matches);
+    let merged = matched.iter().fold(target, |merged, entry| RegistryRecord {
+        nodename: merged.nodename.or_else(|| entry.nodename.clone()),
+        id: merged.id.or_else(|| entry.id.clone()),
+        address: merged.address,
+    });
+    let unchanged = matched == [merged.clone()];
+    *registered = rest;
+    registered.insert(index, merged.clone());
+    (!unchanged).then_some(merged)
+}
+
+// Returns the absolute path of the registered targets file, creating its directory.
+fn prepare_targets_file(context: &EnvironmentContext) -> Result<PathBuf> {
+    let raw_path = targets_file_path(context)?;
+    let targets_file = std::path::absolute(&raw_path)
+        .map_err(|err| StoreError::CreateFile { path: raw_path, err })?;
+    let Some(dir) = targets_file.parent() else {
+        return Err(StoreError::BadLocation { path: targets_file }.into());
+    };
+    fs::create_dir_all(dir)
+        .map_err(|err| StoreError::CreateFile { path: targets_file.clone(), err })?;
     Ok(targets_file)
 }
 
@@ -188,6 +294,185 @@ mod tests {
         assert_eq!(loaded[0].serial_number.as_deref(), Some("04012C12D45E"));
         assert_eq!(loaded[0].addresses, vec![TargetAddr::UsbCtx(3)]);
         assert_eq!(loaded[0].target_state, TargetState::Product);
+    }
+
+    fn entry(nodename: Option<&str>, id: Option<&str>, address: &str) -> RegisteredTarget {
+        RegisteredTarget {
+            nodename: nodename.map(str::to_string),
+            id: id.map(str::to_string),
+            address: address.parse().unwrap(),
+        }
+    }
+
+    fn record(nodename: Option<&str>, id: Option<&str>, address: &str) -> RegistryRecord {
+        RegistryRecord {
+            nodename: nodename.map(str::to_string),
+            id: id.map(str::to_string),
+            address: address.to_string(),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_matches_by_serial_and_keeps_known_fields() {
+        let mut registered = vec![
+            record(Some("a"), Some("SERIAL-A"), "127.0.0.1:8022"),
+            record(Some("b"), Some("SERIAL-B"), "127.0.0.1:8023"),
+        ];
+
+        // A sighting without a nodename keeps the registered one.
+        let changed = upsert(&mut registered, record(None, Some("SERIAL-B"), "usb:cid:3"));
+
+        assert_eq!(changed, Some(record(Some("b"), Some("SERIAL-B"), "usb:cid:3")));
+        assert_eq!(
+            registered,
+            vec![
+                record(Some("a"), Some("SERIAL-A"), "127.0.0.1:8022"),
+                record(Some("b"), Some("SERIAL-B"), "usb:cid:3"),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_same_entry_changes_nothing() {
+        let mut registered = vec![record(Some("a"), Some("SERIAL-A"), "127.0.0.1:8022")];
+
+        let changed =
+            upsert(&mut registered, record(Some("a"), Some("SERIAL-A"), "127.0.0.1:8022"));
+
+        assert_eq!(changed, None);
+        assert_eq!(registered.len(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_matches_unique_nodename_when_a_serial_is_missing() {
+        let mut registered = vec![record(Some("a"), None, "127.0.0.1:8022")];
+
+        let changed =
+            upsert(&mut registered, record(Some("a"), Some("SERIAL-A"), "127.0.0.1:9000"));
+
+        assert_eq!(changed, Some(record(Some("a"), Some("SERIAL-A"), "127.0.0.1:9000")));
+        assert_eq!(registered.len(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_adds_instead_of_merging_distinct_targets() {
+        // Same nodename, different serial numbers: two emulators.
+        let mut registered = vec![record(Some("emu"), Some("EM-1"), "127.0.0.1:8022")];
+        upsert(&mut registered, record(Some("emu"), Some("EM-2"), "127.0.0.1:8023"));
+        assert_eq!(registered.len(), 2);
+
+        // A nodename shared by two entries identifies neither.
+        upsert(&mut registered, record(Some("emu"), None, "127.0.0.1:8024"));
+        assert_eq!(registered.len(), 3);
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_merges_every_matching_record() {
+        let mut registered = vec![
+            record(Some("other"), Some("SERIAL-X"), "127.0.0.1:8021"),
+            record(None, Some("SERIAL-A"), "127.0.0.1:8022"),
+            record(Some("a"), None, "127.0.0.1:8023"),
+        ];
+
+        let changed = upsert(&mut registered, record(Some("a"), Some("SERIAL-A"), "usb:cid:3"));
+
+        assert_eq!(changed, Some(record(Some("a"), Some("SERIAL-A"), "usb:cid:3")));
+        assert_eq!(
+            registered,
+            vec![
+                record(Some("other"), Some("SERIAL-X"), "127.0.0.1:8021"),
+                record(Some("a"), Some("SERIAL-A"), "usb:cid:3"),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_upsert_ignores_nodename_of_renamed_target() {
+        let mut registered = vec![
+            record(Some("old"), Some("SERIAL-A"), "127.0.0.1:8022"),
+            record(Some("new"), None, "127.0.0.1:8023"),
+        ];
+
+        upsert(&mut registered, record(Some("new"), Some("SERIAL-A"), "127.0.0.1:9000"));
+
+        assert_eq!(
+            registered,
+            vec![
+                record(Some("new"), Some("SERIAL-A"), "127.0.0.1:9000"),
+                record(Some("new"), None, "127.0.0.1:8023"),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_upsert_registered_target_writes_file_and_never_removes() {
+        let dir = tempdir().unwrap();
+        let test_env = ffx_config::test_env()
+            .runtime_config("shared_data", dir.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        let targets_file = targets_file_path(&test_env.context).unwrap();
+        let product = |serial: &str, addr: &str| TargetInfo {
+            nodename: Some("node".to_string()),
+            serial_number: Some(serial.to_string()),
+            addresses: vec![addr.parse().unwrap()],
+            target_state: TargetState::Product,
+            ..Default::default()
+        };
+
+        // The file doesn't exist yet.
+        let first = upsert_registered_target(&test_env.context, &product("S1", "127.0.0.1:8022"));
+        let second = upsert_registered_target(&test_env.context, &product("S2", "127.0.0.1:8023"));
+        let moved = upsert_registered_target(&test_env.context, &product("S1", "127.0.0.1:9000"));
+        let fastboot =
+            TargetInfo { target_state: TargetState::Fastboot, ..product("S1", "127.0.0.1:1234") };
+        let ignored = upsert_registered_target(&test_env.context, &fastboot);
+
+        assert!(first.unwrap().is_some());
+        assert!(second.unwrap().is_some());
+        assert_eq!(moved.unwrap(), Some(entry(Some("node"), Some("S1"), "127.0.0.1:9000")));
+        assert_eq!(ignored.unwrap(), None);
+        let saved: Vec<RegisteredTarget> = load_json(&targets_file).unwrap();
+        assert_eq!(
+            saved,
+            vec![
+                entry(Some("node"), Some("S1"), "127.0.0.1:9000"),
+                entry(Some("node"), Some("S2"), "127.0.0.1:8023"),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_upsert_registered_target_keeps_written_addresses() {
+        let dir = tempdir().unwrap();
+        let test_env = ffx_config::test_env()
+            .runtime_config("shared_data", dir.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        let targets_file = targets_file_path(&test_env.context).unwrap();
+        // The first entry's interface doesn't exist on this host, so its address can't be
+        // parsed; the second is written without its SSH port.
+        let written = vec![
+            record(Some("gone"), Some("S0"), "fe80::1%no-such-interface0"),
+            record(Some("node"), Some("S1"), "192.168.1.50"),
+        ];
+        save_json_atomically(&written, &targets_file).unwrap();
+        let product = |serial: &str, addr: &str| TargetInfo {
+            nodename: Some("node".to_string()),
+            serial_number: Some(serial.to_string()),
+            addresses: vec![addr.parse().unwrap()],
+            target_state: TargetState::Product,
+            ..Default::default()
+        };
+
+        let same = upsert_registered_target(&test_env.context, &product("S1", "192.168.1.50:22"));
+        let added = upsert_registered_target(&test_env.context, &product("S2", "127.0.0.1:8022"));
+
+        assert_eq!(same.unwrap(), None);
+        assert!(added.unwrap().is_some());
+        let saved: Vec<RegistryRecord> = load_json(&targets_file).unwrap();
+        assert_eq!(saved[..2], written[..]);
+        assert_eq!(saved.len(), 3);
     }
 
     #[fuchsia::test]

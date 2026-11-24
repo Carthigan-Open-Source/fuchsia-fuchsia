@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ "set:tests" ]
+  deps = [
+    "set:tests",
+    "watch:tests",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -41,6 +44,7 @@ ffx_plugin("ffx_target_registry") {
   edition = "2024"
   plugin_deps = [
     "//src/developer/ffx/plugins/target/registry/set:ffx_target_registry_set",
+    "//src/developer/ffx/plugins/target/registry/watch:ffx_target_registry_watch",
   ]
   sdk_category = "not-yet-specified"
   version = "0.1.0"
