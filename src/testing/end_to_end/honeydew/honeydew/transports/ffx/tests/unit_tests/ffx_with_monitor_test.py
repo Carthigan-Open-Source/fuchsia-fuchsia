@@ -17,6 +17,7 @@ from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
 from honeydew.transports.ffx.types import MonitorTargetInfo
 from honeydew.typing import custom_types
 from honeydew.utils import host_shell
+from parameterized import parameterized
 
 # pylint: disable=protected-access
 _TARGET_NAME: str = "fuchsia-emulator"
@@ -118,7 +119,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -134,18 +135,18 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
     def test_get_target_name(self, mock_get_target_status: mock.Mock) -> None:
-        """Verify get_target_name returns nodename from _get_target_status."""
+        """Verify get_target_name returns nodename from _get_target_status_from_monitor."""
         self.assertEqual(self.ffx_monitor_obj.get_target_name(), _TARGET_NAME)
         mock_get_target_status.assert_called_once()
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -160,7 +161,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(addresses=[]),
         autospec=True,
     )
@@ -174,7 +175,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -186,7 +187,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(rcs_state="N"),
         autospec=True,
     )
@@ -200,7 +201,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -214,7 +215,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(rcs_state="N"),
         autospec=True,
     )
@@ -228,7 +229,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -241,7 +242,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(),
         autospec=True,
     )
@@ -258,7 +259,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         side_effect=[
             MonitorTargetInfo(**_FFX_TARGET_INFO),
             MonitorTargetInfo(**{**_FFX_TARGET_INFO, "rcs_state": "N"}),
@@ -291,7 +292,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -320,7 +321,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         side_effect=[
             MonitorTargetInfo(**_FFX_TARGET_INFO),
             MonitorTargetInfo(
@@ -351,7 +352,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(),
         autospec=True,
     )
@@ -373,7 +374,7 @@ class FfxWithMonitorTests(unittest.TestCase):
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status",
+        "_get_target_status_from_monitor",
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
@@ -404,14 +405,103 @@ class FfxWithMonitorTests(unittest.TestCase):
     def test_get_target_status_includes_shared_data(
         self, mock_host_run: mock.Mock
     ) -> None:
-        """Verify _get_target_status includes shared_data in its command."""
-        result = self.ffx_monitor_obj._get_target_status()
+        """Verify _get_target_status_from_monitor includes shared_data in its command."""
+        result = self.ffx_monitor_obj._get_target_status_from_monitor()
         self.assertEqual(result, MonitorTargetInfo())
         mock_host_run.assert_called_once()
         cmd = mock_host_run.call_args[1]["cmd"]
         self.assertIn("-c", cmd)
         config_dict = json.loads(cmd[cmd.index("-c") + 1])
         self.assertEqual(config_dict.get("shared_data"), _SHARED_DATA)
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "run",
+        return_value='{"targets": []}',
+        autospec=True,
+    )
+    def test_get_target_status_from_monitor_with_timeout(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Verify _get_target_status_from_monitor forwards timeout and disables failure triage."""
+        self.ffx_monitor_obj._get_target_status_from_monitor(timeout=10)
+        mock_run.assert_called_once_with(
+            self.ffx_monitor_obj,
+            cmd=["monitor", "status"],
+            include_target=False,
+            log_status_on_failure=False,
+            timeout=10,
+        )
+
+    @parameterized.expand(
+        [
+            (
+                "host_cmd_error",
+                errors.HostCmdError("monitor status failed"),
+                ffx_errors.FfxCommandError,
+            ),
+            (
+                "timeout_error",
+                errors.HoneydewTimeoutError("monitor status timed out"),
+                ffx_errors.FfxTimeoutError,
+            ),
+        ]
+    )
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_get_target_status_from_monitor_does_not_recurse_on_failure(
+        self,
+        _: str,
+        side_effect: Exception,
+        expected_error: type[Exception],
+        mock_host_run: mock.Mock,
+    ) -> None:
+        """Verify _get_target_status_from_monitor does not recurse via get_target_status on failure."""
+        mock_host_run.side_effect = side_effect
+        with self.assertRaises(expected_error):
+            self.ffx_monitor_obj._get_target_status_from_monitor(timeout=5)
+        mock_host_run.assert_called_once()
+
+    @parameterized.expand(
+        [
+            ("get_target_info_from_target_list",),
+            ("get_target_name",),
+            ("get_target_address",),
+            ("get_target_board",),
+            ("get_target_product",),
+        ]
+    )
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_get_target_status_from_monitor",
+        return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
+        autospec=True,
+    )
+    def test_target_getters_with_timeout(
+        self, method_name: str, mock_get_target_status: mock.Mock
+    ) -> None:
+        """Verify getters backed by `ffx monitor status` forward the timeout."""
+        getattr(self.ffx_monitor_obj, method_name)(timeout=10)
+        mock_get_target_status.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=10
+        )
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_get_target_status_from_monitor",
+        return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
+        autospec=True,
+    )
+    def test_get_target_address_with_no_timeout(
+        self, mock_get_target_status: mock.Mock
+    ) -> None:
+        """Verify get_target_address forwards timeout=None to _get_target_status_from_monitor."""
+        self.assertEqual(
+            self.ffx_monitor_obj.get_target_address(timeout=None),
+            _TARGET_IP_PORT,
+        )
+        mock_get_target_status.assert_called_once_with(
+            self.ffx_monitor_obj, timeout=None
+        )
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
@@ -440,8 +530,8 @@ class FfxWithMonitorTests(unittest.TestCase):
     def test_get_target_status_parses_addresses(
         self, mock_run: mock.Mock
     ) -> None:
-        """Verify _get_target_status parses target info and normalizes ssh_port 0 to None."""
-        status = self.ffx_monitor_obj._get_target_status()
+        """Verify _get_target_status_from_monitor parses target info and normalizes ssh_port 0 to None."""
+        status = self.ffx_monitor_obj._get_target_status_from_monitor()
         self.assertEqual(status.nodename, _TARGET_NAME)
         self.assertEqual(
             status.addresses,

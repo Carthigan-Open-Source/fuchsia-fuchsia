@@ -57,7 +57,7 @@ from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.fastboot import fastboot
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
-from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
+from honeydew.transports.ffx import ffx, ffx_impl, ffx_with_monitor
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
@@ -3137,6 +3137,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             + [self.fd_fc_obj.device_name],
             include_target=False,
             log_status_on_failure=False,
+            timeout=ffx.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS,
         )
         mock_fuchsia_device_health_check.assert_called_once()
 
@@ -3204,6 +3205,7 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             + [self.fd_fc_obj.device_name],
             include_target=False,
             log_status_on_failure=False,
+            timeout=ffx.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS,
         )
         self.assertEqual(
             self.fd_fc_obj.ffx._target_addr,

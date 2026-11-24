@@ -15,6 +15,7 @@ from unittest import mock
 from honeydew import affordances_capable, errors
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
+from honeydew.transports.ffx import ffx as ffx_interface
 from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.ffx.types import (
     DeviceData,
@@ -1011,6 +1012,7 @@ class FfxTests(unittest.TestCase):
                 "--x",
                 "2",
             ],
+            timeout=None,
             capture_output=False,
         )
 
@@ -1033,6 +1035,7 @@ class FfxTests(unittest.TestCase):
                 "ssh",
                 "killall iperf3",
             ],
+            timeout=None,
             capture_output=True,
             machine=MachineFormat.RAW,
         )
@@ -1288,6 +1291,358 @@ class FfxTests(unittest.TestCase):
 
         mock_host_shell_run.assert_called_once()
 
+    @mock.patch.object(
+        host_shell,
+        "run",
+        side_effect=errors.HoneydewTimeoutError("ffx target status timed out"),
+        autospec=True,
+    )
+    def test_get_target_status_raises_ffxtimeouterror(
+        self, mock_host_shell_run: mock.Mock
+    ) -> None:
+        """Test case for get_target_status() raising FfxTimeoutError on timeout."""
+        with self.assertRaises(ffx_errors.FfxTimeoutError) as cm:
+            self.ffx_obj_with_ip.get_target_status(timeout=5)
+
+        self.assertIsInstance(
+            cm.exception.__cause__, errors.HoneydewTimeoutError
+        )
+        self.assertIn("ffx target status timed out", str(cm.exception))
+
+        mock_host_shell_run.assert_called_once()
+        self.assertEqual(mock_host_shell_run.call_args.kwargs["timeout"], 5)
+
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
+    def test_ffx_run_test_component_with_timeout(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Test case for ffx.run_test_component() forwarding the timeout."""
+        self.ffx_obj_with_ip.run_test_component(
+            "fuchsia-pkg://fuchsia.com/testing#meta/test.cm", timeout=10
+        )
+
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            ["test", "run", "fuchsia-pkg://fuchsia.com/testing#meta/test.cm"],
+            timeout=10,
+            capture_output=True,
+        )
+
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
+    def test_ffx_run_ssh_cmd_with_timeout(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Test case for ffx.run_ssh_cmd() forwarding the timeout."""
+        self.ffx_obj_with_ip.run_ssh_cmd(cmd="killall iperf3", timeout=10)
+
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            ["target", "ssh", "killall iperf3"],
+            timeout=10,
+            capture_output=True,
+            machine=MachineFormat.RAW,
+        )
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=_MOCK_ARGS["ffx_target_show_output"],
+        autospec=True,
+    )
+    def test_get_target_info_from_target_show_with_timeout(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verify get_target_info_from_target_show() forwards the timeout."""
+        self.ffx_obj_with_ip.get_target_info_from_target_show(timeout=10)
+
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_with_ip, cmd=["target", "show"], timeout=10
+        )
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=_MOCK_ARGS["ffx_target_list_output"],
+        autospec=True,
+    )
+    def test_get_target_info_from_target_list_with_timeout(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verify get_target_info_from_target_list() forwards the timeout."""
+        self.ffx_obj_with_ip.get_target_info_from_target_list(timeout=10)
+
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            cmd=["target", "list", str(_TARGET_SSH_ADDRESS)],
+            include_target=False,
+            timeout=10,
+        )
+
+    @parameterized.expand(
+        [
+            ("get_target_name",),
+            ("get_target_board",),
+            ("get_target_product",),
+        ]
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "get_target_info_from_target_show",
+        return_value=_MOCK_ARGS["ffx_target_show_object"],
+        autospec=True,
+    )
+    def test_target_show_getters_with_timeout(
+        self,
+        method_name: str,
+        mock_ffx_get_target_info_from_target_show: mock.Mock,
+    ) -> None:
+        """Verify getters backed by `ffx target show` forward the timeout."""
+        getattr(self.ffx_obj_with_ip, method_name)(timeout=10)
+
+        mock_ffx_get_target_info_from_target_show.assert_called_once_with(
+            self.ffx_obj_with_ip, timeout=10
+        )
+
+    @parameterized.expand(
+        [
+            ("custom_timeout", 5.0),
+            ("no_timeout", None),
+        ]
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=_MOCK_ARGS["ffx_target_ssh_address_output"],
+        autospec=True,
+    )
+    def test_get_target_address_with_timeout(
+        self,
+        _: str,
+        timeout: float | None,
+        mock_ffx_run: mock.Mock,
+    ) -> None:
+        """Verify get_target_address() forwards timeout to `ffx target list`."""
+        self.assertEqual(
+            self.ffx_obj_wo_ip.get_target_address(timeout=timeout),
+            _TARGET_SSH_ADDRESS,
+        )
+        mock_ffx_run.assert_called_once_with(
+            self.ffx_obj_wo_ip,
+            cmd=["target", "list", "--no-probe", _TARGET_NAME],
+            include_target=False,
+            log_status_on_failure=False,
+            timeout=timeout,
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=ffx_errors.FfxCommandError(
+            f'{{"type":"user","message":"Device {_TARGET_NAME} not found.","code":2}}'
+        ),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_respects_custom_timeout(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify get_target_address(refresh=True, timeout=...) bounds polling and per-call timeout."""
+        mock_time.monotonic.side_effect = (0.0, 2.0, 6.0)
+        self.ffx_obj_wo_ip._target_addr = custom_types.UsbAddress(target_id=3)
+
+        with self.assertRaises(ffx_errors.FfxCommandError):
+            self.ffx_obj_wo_ip.get_target_address(refresh=True, timeout=5.0)
+
+        self.assertEqual(mock_ffx_run.call_count, 2)
+        self.assertEqual(mock_ffx_run.call_args_list[0].kwargs["timeout"], 5.0)
+        self.assertEqual(mock_ffx_run.call_args_list[1].kwargs["timeout"], 3.0)
+        mock_time.sleep.assert_called_once_with(
+            ffx_impl._RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        return_value=json.dumps([]),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_caps_sleep_to_remaining_timeout(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify retry sleep is capped to remaining timeout when shorter than poll interval."""
+        mock_time.monotonic.side_effect = (0.0, 0.2, 1.1)
+
+        with self.assertRaises(ffx_errors.FfxCommandError):
+            self.ffx_obj_wo_ip.get_target_address(refresh=True, timeout=1.0)
+
+        self.assertEqual(mock_ffx_run.call_count, 2)
+        self.assertAlmostEqual(
+            mock_ffx_run.call_args_list[1].kwargs["timeout"], 0.8
+        )
+        mock_time.sleep.assert_called_once()
+        self.assertAlmostEqual(mock_time.sleep.call_args.args[0], 0.8)
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=(
+            json.dumps([]),
+            _MOCK_ARGS["ffx_target_ssh_address_output"],
+        ),
+        autospec=True,
+    )
+    def test_get_target_address_refresh_no_timeout(
+        self,
+        mock_ffx_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify get_target_address(refresh=True, timeout=None) polls without a deadline."""
+        self.assertEqual(
+            self.ffx_obj_wo_ip.get_target_address(refresh=True, timeout=None),
+            _TARGET_SSH_ADDRESS,
+        )
+        self.assertEqual(mock_ffx_run.call_count, 2)
+        self.assertIsNone(mock_ffx_run.call_args_list[0].kwargs["timeout"])
+        self.assertIsNone(mock_ffx_run.call_args_list[1].kwargs["timeout"])
+        mock_time.monotonic.assert_not_called()
+        mock_time.sleep.assert_called_once_with(
+            ffx_impl._RESOLVE_TARGET_ADDRESS_POLL_INTERVAL_SECS
+        )
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=ffx_errors.FfxTimeoutError("timed out"),
+        autospec=True,
+    )
+    def test_get_target_address_propagates_timeout_error(
+        self, mock_ffx_run: mock.Mock
+    ) -> None:
+        """Verify get_target_address propagates FfxTimeoutError without retrying."""
+        with self.assertRaises(ffx_errors.FfxTimeoutError):
+            self.ffx_obj_wo_ip.get_target_address(refresh=True, timeout=5.0)
+        mock_ffx_run.assert_called_once()
+
+    @parameterized.expand(
+        [
+            ("custom_timeout", 5),
+            ("no_timeout", None),
+        ]
+    )
+    @mock.patch.object(
+        host_shell,
+        "run",
+        return_value=_MOCK_ARGS["ffx_target_status_output"],
+        autospec=True,
+    )
+    def test_get_target_status_with_timeout(
+        self,
+        _: str,
+        timeout: float | None,
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test case for get_target_status() forwarding the timeout."""
+        self.ffx_obj_with_ip.get_target_status(timeout=timeout)
+
+        mock_host_shell_run.assert_called_once()
+        self.assertEqual(
+            mock_host_shell_run.call_args.kwargs["timeout"], timeout
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
+    def test_notify_intentional_disconnect_with_timeout(
+        self,
+        mock_run: mock.Mock,
+        mock_check_monitor: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for ffx.notify_intentional_disconnect() forwarding remaining timeout budget."""
+        mock_time.monotonic.side_effect = (10.0, 11.0)
+        self.ffx_obj_with_ip.notify_intentional_disconnect(timeout=3.0)
+        mock_check_monitor.assert_called_once_with(
+            self.ffx_obj_with_ip, timeout=3.0
+        )
+        mock_run.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            cmd=[
+                "monitor",
+                "intentional-disconnect",
+                "--nodename",
+                _TARGET_NAME,
+            ],
+            include_target=False,
+            log_status_on_failure=False,
+            timeout=2.0,
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
+    def test_notify_intentional_disconnect_with_no_timeout(
+        self,
+        mock_run: mock.Mock,
+        mock_check_monitor: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for ffx.notify_intentional_disconnect(timeout=None)."""
+        self.ffx_obj_with_ip.notify_intentional_disconnect(timeout=None)
+        mock_time.monotonic.assert_not_called()
+        mock_check_monitor.assert_called_once_with(
+            self.ffx_obj_with_ip, timeout=None
+        )
+        mock_run.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            cmd=[
+                "monitor",
+                "intentional-disconnect",
+                "--nodename",
+                _TARGET_NAME,
+            ],
+            include_target=False,
+            log_status_on_failure=False,
+            timeout=None,
+        )
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "_check_running_monitor",
+        return_value=True,
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "run", autospec=True)
+    def test_notify_intentional_disconnect_skips_run_when_budget_exhausted(
+        self,
+        mock_run: mock.Mock,
+        mock_check_monitor: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify notify_intentional_disconnect skips run() if monitor check consumes budget."""
+        mock_time.monotonic.side_effect = (10.0, 13.0)
+        self.ffx_obj_with_ip.notify_intentional_disconnect(timeout=3.0)
+        mock_check_monitor.assert_called_once_with(
+            self.ffx_obj_with_ip, timeout=3.0
+        )
+        mock_run.assert_not_called()
+
     @mock.patch.object(ffx_impl.FfxImpl, "get_target_status")
     @mock.patch("honeydew.utils.host_shell.run")
     def test_run_with_log_status_disabled(
@@ -1358,6 +1713,23 @@ class FfxTests(unittest.TestCase):
         mock_host_run.assert_called_once()
 
     @mock.patch.object(
+        host_shell,
+        "run",
+        side_effect=errors.HoneydewTimeoutError("Config get timed out"),
+        autospec=True,
+    )
+    def test_check_running_monitor_timeout(
+        self, mock_host_run: mock.Mock
+    ) -> None:
+        """Verify _check_running_monitor forwards timeout and returns False on timeout."""
+        self.assertFalse(
+            self.ffx_obj_with_ip._check_running_monitor(timeout=5.0)
+        )
+        mock_host_run.assert_called_once()
+        self.assertEqual(mock_host_run.call_args.kwargs["timeout"], 5.0)
+
+    @mock.patch.object(ffx_impl, "time", autospec=True)
+    @mock.patch.object(
         ffx_impl.FfxImpl,
         "_check_running_monitor",
         return_value=True,
@@ -1365,11 +1737,18 @@ class FfxTests(unittest.TestCase):
     )
     @mock.patch.object(ffx_impl.FfxImpl, "run")
     def test_notify_intentional_disconnect(
-        self, mock_run: mock.Mock, mock_check_monitor: mock.Mock
+        self,
+        mock_run: mock.Mock,
+        mock_check_monitor: mock.Mock,
+        mock_time: mock.Mock,
     ) -> None:
         """Test case for ffx.notify_intentional_disconnect()"""
+        mock_time.monotonic.return_value = 100.0
         self.ffx_obj_with_ip.notify_intentional_disconnect()
-        mock_check_monitor.assert_called_once()
+        mock_check_monitor.assert_called_once_with(
+            self.ffx_obj_with_ip,
+            timeout=ffx_interface.DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
+        )
         mock_run.assert_called_once_with(
             cmd=[
                 "monitor",
@@ -1379,7 +1758,7 @@ class FfxTests(unittest.TestCase):
             ],
             include_target=False,
             log_status_on_failure=False,
-            timeout=ffx_impl._NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
+            timeout=ffx_interface.DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
         )
 
     @mock.patch.object(

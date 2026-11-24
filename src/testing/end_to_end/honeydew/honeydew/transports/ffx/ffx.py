@@ -16,6 +16,23 @@ from honeydew.transports.ffx.types import (
 from honeydew.typing import custom_types
 from honeydew.utils import properties
 
+# Default timeout for `get_target_address()`, bounding target address
+# resolution and polling when waiting for a specific address family (IP or USB)
+# to appear in `ffx target list`.
+DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS = 30.0
+
+# Default timeout for `get_target_status()` (`ffx target status`).
+# 30 seconds provides sufficient headroom for FFX discovery and SSH connection
+# attempts when the target is reachable, while preventing unbounded hangs when
+# the target is offline.
+DEFAULT_TARGET_STATUS_TIMEOUT_SECS = 30.0
+
+# Default timeout for `notify_intentional_disconnect()`
+# (`ffx monitor intentional-disconnect`). Since notifying ffx monitor is
+# best-effort (ffx monitor may not even be running), cap execution time so it
+# cannot hang the test workflow.
+DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS = 15.0
+
 
 class FFX(transport.Transport):
     """ABC with methods for Host-(Fuchsia)Target interactions via FFX."""
@@ -52,44 +69,68 @@ class FFX(transport.Transport):
         """
 
     @abc.abstractmethod
-    def get_target_info_from_target_show(self) -> TargetInfoData:
+    def get_target_info_from_target_show(
+        self, timeout: float | None = None
+    ) -> TargetInfoData:
         """Executed and returns the output of `ffx -t {target} target show`.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Output of `ffx -t {target} target show`.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 
     @abc.abstractmethod
-    def get_target_info_from_target_list(self) -> dict[str, Any]:
+    def get_target_info_from_target_list(
+        self, timeout: float | None = None
+    ) -> dict[str, Any]:
         """Executed and returns the output of
         `ffx --machine json target list <target>`.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Output of `ffx --machine json target list <target>`.
 
         Raises:
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of FFX command failure.
         """
 
     @abc.abstractmethod
-    def get_target_name(self) -> str:
+    def get_target_name(self, timeout: float | None = None) -> str:
         """Returns the target name.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Target name.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 
     @abc.abstractmethod
     def get_target_address(
-        self, refresh: bool = False
+        self,
+        refresh: bool = False,
+        timeout: float | None = DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS,
     ) -> custom_types.TargetAddr:
         """Returns the target's address, resolving and caching it if needed.
 
@@ -100,42 +141,67 @@ class FFX(transport.Transport):
                 expected address family to reappear if transiently absent. If
                 False (default), returns the cached address when available or
                 performs a one-shot initial lookup.
+            timeout: Maximum time in seconds to wait for target address
+                resolution to finish (including retries when `refresh=True`).
+                Defaults to `DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS`. If None, no
+                time limit is applied.
 
         Returns:
             The resolved TargetAddr.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: If the target address cannot be resolved or parsed.
         """
 
     @abc.abstractmethod
-    def get_target_board(self) -> str:
+    def get_target_board(self, timeout: float | None = None) -> str:
         """Returns the target's board.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Target's board.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 
     @abc.abstractmethod
-    def get_target_product(self) -> str:
+    def get_target_product(self, timeout: float | None = None) -> str:
         """Returns the target's product.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Target's product.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 
     @abc.abstractmethod
-    def get_target_status(self) -> str:
+    def get_target_status(
+        self, timeout: float | None = DEFAULT_TARGET_STATUS_TIMEOUT_SECS
+    ) -> str:
         """Returns FFX target status.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. Defaults to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`. If
+                None, no time limit is applied.
 
         Returns:
             Output of FFX command when capture_output is set to True, otherwise
@@ -143,11 +209,27 @@ class FFX(transport.Transport):
 
         Raises:
             FfxTargetStatusError: In case of HostCmdError.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
         """
 
     @abc.abstractmethod
-    def notify_intentional_disconnect(self) -> None:
-        """Best-effort notification to the FFX monitor of an upcoming intentional disconnect."""
+    def notify_intentional_disconnect(
+        self,
+        timeout: float
+        | None = DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS,
+    ) -> None:
+        """Best-effort notification to the FFX monitor of an upcoming intentional disconnect.
+
+        Timeouts and other `HoneydewError` failures are logged and suppressed
+        rather than raised.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the monitor check and
+                `ffx monitor intentional-disconnect` command to finish.
+                Defaults to `DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS`.
+                If None, no time limit is applied.
+        """
 
     @abc.abstractmethod
     def run(
@@ -210,6 +292,14 @@ class FFX(transport.Transport):
         (e.g. with `popen.terminate` method). Otherwise, use the simpler `run`
         method instead.
 
+        To bound execution with a timeout, pass `timeout` to
+        `proc.communicate()` on the returned `subprocess.Popen` object:
+
+        ```
+        proc = popen(...)
+        proc.communicate(timeout=...)
+        ```
+
         Args:
             cmd: FFX command to run.
             config_overrides: FFX configuration overrides.
@@ -229,6 +319,7 @@ class FFX(transport.Transport):
         ffx_test_args: list[str] | None = None,
         test_component_args: list[str] | None = None,
         capture_output: bool = True,
+        timeout: float | None = None,
     ) -> str:
         """Executes and returns the output of
         `ffx -t {target} test run {component_url}` with the given options.
@@ -240,6 +331,8 @@ class FFX(transport.Transport):
             capture_output: When True, the stdout/err from the command will be captured and
                 returned. When False, the output of the command will be streamed to stdout/err
                 accordingly and it won't be returned. Defaults to True.
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Output of `ffx -t {target} {cmd}` when capture_output is set to True, otherwise an
@@ -247,6 +340,8 @@ class FFX(transport.Transport):
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 
@@ -255,6 +350,7 @@ class FFX(transport.Transport):
         self,
         cmd: str,
         capture_output: bool = True,
+        timeout: float | None = None,
     ) -> str:
         """Executes and returns the output of `ffx -t target ssh <cmd>`.
 
@@ -264,6 +360,8 @@ class FFX(transport.Transport):
                 captured and returned. When False, the output of the command
                 will be streamed to stdout/err accordingly and it won't be
                 returned. Defaults to True.
+            timeout: Maximum time in seconds to wait for the FFX command to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             Output of `ffx -t target ssh <cmd>` when capture_output is set to
@@ -271,6 +369,8 @@ class FFX(transport.Transport):
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
 

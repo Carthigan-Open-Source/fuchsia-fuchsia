@@ -13,6 +13,7 @@ from honeydew import errors
 from honeydew.affordances_capable import FuchsiaDeviceAddressChange
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.ffx import errors as ffx_errors
+from honeydew.transports.ffx import ffx as ffx_interface
 from honeydew.transports.ffx import ffx_impl
 from honeydew.transports.ffx.types import (
     MonitorTargetInfo,
@@ -92,84 +93,118 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
             )
         super().check_connection(timeout=timeout)
 
-    def get_target_info_from_target_list(self) -> dict[str, Any]:
+    def get_target_info_from_target_list(
+        self, timeout: float | None = None
+    ) -> dict[str, Any]:
         """Executed and returns the target status from `ffx monitor status`.
 
         For monitor, the "targets" field of `ffx monitor status`
         response is identical with `ffx target list`, so they can share
         the same format.
 
+        Args:
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. If None (default), no time limit is applied.
+
         Returns:
             Target status dictionary from `ffx monitor status`.
 
         Raises:
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of FFX command failure.
         """
-        return asdict(self._get_target_status())
+        return asdict(self._get_target_status_from_monitor(timeout=timeout))
 
-    def get_target_name(self) -> str:
+    def get_target_name(self, timeout: float | None = None) -> str:
         """Returns the target name.
+
+        Args:
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. If None (default), no time limit is applied.
 
         Returns:
             Target name.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
-        target = self._get_target_status()
+        target = self._get_target_status_from_monitor(timeout=timeout)
         return target.nodename
 
     def get_target_address(
-        self, refresh: bool = False
+        self,
+        refresh: bool = False,
+        timeout: float
+        | None = (ffx_interface.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS),
     ) -> custom_types.TargetAddr:
         """Returns the target's address from `ffx monitor status`.
 
         Args:
             refresh: Unused in FFXWithMonitor (monitor status is queried directly).
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. Defaults to `DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS`.
+                If None, no time limit is applied.
 
         Returns:
             TargetAddr from `ffx monitor status`.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
-        monitor_target = self._get_target_status()
+        monitor_target = self._get_target_status_from_monitor(timeout=timeout)
         if not monitor_target.addresses:
             raise ffx_errors.FfxCommandError(
                 f"No addresses found for target '{self._target_name}' in monitor status"
             )
         return monitor_target.addresses[0]
 
-    def get_target_board(self) -> str:
+    def get_target_board(self, timeout: float | None = None) -> str:
         """Returns the target's board.
+
+        Args:
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. If None (default), no time limit is applied.
 
         Returns:
             Target's board.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
-        target = self._get_target_status()
+        target = self._get_target_status_from_monitor(timeout=timeout)
         if target.rcs_state != "Y":
             raise errors.DeviceNotConnectedError(
                 f"{self._target_name} is not connected to host"
             )
         return target.target_type.split(".")[1]
 
-    def get_target_product(self) -> str:
+    def get_target_product(self, timeout: float | None = None) -> str:
         """Returns the target's product.
+
+        Args:
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. If None (default), no time limit is applied.
 
         Returns:
             Target's product.
 
         Raises:
             DeviceNotConnectedError: If FFX fails to reach target.
+            FfxTimeoutError: If timeout is set and the FFX command does not
+                finish in time.
             FfxCommandError: In case of other FFX command failure.
         """
-        target = self._get_target_status()
+        target = self._get_target_status_from_monitor(timeout=timeout)
         if target.rcs_state != "Y":
             raise errors.DeviceNotConnectedError(
                 f"{self._target_name} is not connected to host"
@@ -198,7 +233,7 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
             time.monotonic() + timeout if timeout is not None else None
         )
         while True:
-            target = self._get_target_status()
+            target = self._get_target_status_from_monitor()
             if target.target_state == "Product" and target.rcs_state == "Y":
                 _LOGGER.info("%s is connected to host", self._target_name)
                 return
@@ -257,7 +292,7 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         )
         deadline: float = now + monitor_timeout
         while True:
-            target = self._get_target_status()
+            target = self._get_target_status_from_monitor()
             if not (
                 target.target_state == "Product" and target.rcs_state == "Y"
             ):
@@ -276,7 +311,9 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
                 return
             time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
 
-    def _get_target_status(self) -> MonitorTargetInfo:
+    def _get_target_status_from_monitor(
+        self, timeout: float | None = None
+    ) -> MonitorTargetInfo:
         """Gets the status information of the target node from 'ffx monitor status'.
 
         This method is valid only when 'ffx monitor start` session was running
@@ -286,15 +323,25 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         This method will only provide status information when the Ffx object
         node name is provided.
 
+        Args:
+            timeout: Maximum time in seconds to wait for `ffx monitor status`
+                to finish. If None (default), no time limit is applied.
+
         Returns:
             A MonitorTargetInfo containing the status information of the target
             node, an empty MonitorTargetInfo if the target is not found in the
             monitor output.
         """
         cmd = _FFX_MONITOR_CMDS["MONITOR_STATUS"]
+        # Skip `ffx target status` triage on failure: `FfxImpl.get_target_status()`
+        # calls `generate_ffx_cmd(include_target=True)` -> `get_target_address()`,
+        # which in `FFXWithMonitor` calls back into this method and would recurse
+        # indefinitely.
         statuses = self.run(
             cmd=cmd,
             include_target=False,
+            log_status_on_failure=False,
+            timeout=timeout,
         )
         targets = json.loads(statuses).get("targets", [])
         for target in targets:
