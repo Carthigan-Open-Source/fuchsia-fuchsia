@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ihda_codecs_realtek_bind",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        colocate: "true",
+        compat: "driver/realtek-audio-codec.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.audio.intelhda.BIND_PROTOCOL.IHDA_CODEC",
+            rules: {
+                "fuchsia.BIND_IHDA_CODEC_VID": "fuchsia.audio.intelhda.BIND_IHDA_CODEC_VID.REALTEK",
+                "fuchsia.BIND_IHDA_CODEC_DID": [
+                    "0x0235", // ALC235
+                    "0x0236", // ALC236
+                    "0x0255", // ALC255
+                    "0x0283", // ALC283
+                    "0x0285", // ALC285
+                ],
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.intel.hda.CodecService" },
+    ],
+}

@@ -5,8 +5,13 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("alc5514-dml") {
+  dml = "meta/alc5514.dml"
+  driver_name = "alc5514"
+}
+
 driver_bind_rules("alc5514_bind") {
-  rules = "meta/alc5514.bind"
+  dml_label = ":alc5514-dml"
   tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -37,7 +42,7 @@ fuchsia_cc_driver("alc5514-driver") {
 fuchsia_driver_component("alc5514") {
   component_name = "alc5514"
   deps = [ ":alc5514-driver" ]
-  manifest = "meta/alc5514.cml"
+  dml_label = ":alc5514-dml"
 }
 
 fuchsia_driver_package("package") {

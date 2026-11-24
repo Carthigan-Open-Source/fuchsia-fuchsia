@@ -1,0 +1,66 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-g12-pdm",
+    composite_name: "aml_pdm",
+    include: [
+        "//sdk/lib/driver/compat/compat.shard.cml",
+        "driver/platform-device.shard.cml",
+    ],
+    program: {
+        compat: "driver/aml-g12-pdm.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "pdev",
+            primary: true,
+            bind: {
+                protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                pid: [
+                    "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D2",
+                    "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
+                    "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D3",
+                    "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
+                    "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
+                ],
+                did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.PDM",
+            },
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+        },
+
+        // The parents below only constrain binding; the driver does not use their services
+        // through its namespace, so they produce no CML `use` entries.
+        {
+            name: "clock-gate",
+            availability: "optional",
+            bind: {
+                service: "fuchsia.hardware.clock.Service",
+                rules: { "fuchsia.NAME": "clock-gate" },
+            },
+        },
+        {
+            name: "clock-pll",
+            availability: "optional",
+            bind: {
+                service: "fuchsia.hardware.clock.Service",
+                rules: { "fuchsia.NAME": "clock-pll" },
+            },
+        },
+        {
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+}

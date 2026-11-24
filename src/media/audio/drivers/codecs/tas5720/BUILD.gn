@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("tas5720-dml") {
+  dml = "meta/tas5720.dml"
+  driver_name = "tas5720"
+}
+
 driver_bind_rules("ti_tas5720-bind") {
-  rules = "meta/tas5720.bind"
+  dml_label = ":tas5720-dml"
   bind_output = "tas5720.bindbc"
   tests = "meta/tests.json"
   deps = [
@@ -48,7 +53,7 @@ fuchsia_cc_driver("tas5720-driver") {
 fuchsia_driver_component("tas5720") {
   component_name = "tas5720"
   deps = [ ":tas5720-driver" ]
-  manifest = "meta/tas5720.cml"
+  dml_label = ":tas5720-dml"
 }
 
 fuchsia_driver_package("package") {

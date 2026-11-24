@@ -1,0 +1,53 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "tas5720",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/tas5720.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.audio.CodecService" },
+    ],
+    use: [
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "pdev",
+            bind: {
+                one_of: [
+                    {
+                        // BIND_PROTOCOL is listed under `rules` so that the VID is the condition
+                        // that selects this alternative.
+                        vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
+                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
+                        did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS5720",
+                        rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
+                    },
+                    { compat: "ti,tas5720" },
+                ],
+            },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.pin.PinStatesService" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.audio.CodecService",
+            from: "self",
+        },
+    ],
+}

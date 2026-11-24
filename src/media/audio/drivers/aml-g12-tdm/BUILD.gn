@@ -194,8 +194,17 @@ bazel_driver_package("aml-g12-composite-bazel-package") {
   ]
 }
 
+# The composite driver component is built by Bazel from
+# meta/aml-g12-composite.cml and meta/aml_composite.bind, which are checked
+# against this DML by `aml-g12-composite-dml_manifest`.
+fuchsia_driver_dml("aml-g12-composite-dml") {
+  dml = "meta/aml-g12-composite.dml"
+  golden_bind = "meta/aml_composite.bind"
+  driver_name = "aml-g12-composite"
+}
+
 driver_bind_rules("aml-g12-composite-bind") {
-  rules = "meta/aml_composite.bind"
+  dml_label = ":aml-g12-composite-dml"
   bind_output = "aml-g12-composite.bindbc"
   tests = "meta/tests-composite.json"
   deps = [
@@ -227,6 +236,7 @@ group("tests") {
   testonly = true
   deps = [
     ":aml-g12-composite-bind_test",
+    ":aml-g12-composite-dml_manifest",
     ":aml-g12-composite-test",
     ":aml-g12-tdm-bind_test",
     ":aml-g12-tdm-dai-bind_test",

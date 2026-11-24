@@ -5,8 +5,13 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("alc5663-dml") {
+  dml = "meta/alc5663.dml"
+  driver_name = "alc5663"
+}
+
 driver_bind_rules("alc5663_bind") {
-  rules = "meta/alc5663.bind"
+  dml_label = ":alc5663-dml"
   tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -48,7 +53,7 @@ fuchsia_cc_driver("alc5663-driver") {
 fuchsia_driver_component("alc5663") {
   component_name = "alc5663"
   deps = [ ":alc5663-driver" ]
-  manifest = "meta/alc5663.cml"
+  dml_label = ":alc5663-dml"
 }
 
 fuchsia_driver_package("package") {

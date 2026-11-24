@@ -5,8 +5,14 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("hdmi-dml") {
+  dml = "meta/hdmi.dml"
+  driver_name = "hdmi"
+  component_name = "hdmi-audio-codec"
+}
+
 driver_bind_rules("ihda_codecs_hdmi_bind") {
-  rules = "meta/hdmi.bind"
+  dml_label = ":hdmi-dml"
   deps = [ "//src/devices/bind/fuchsia.audio.intelhda" ]
   tests = "meta/bind_test.json"
 }
@@ -47,7 +53,7 @@ fuchsia_cc_driver("hdmi-audio-codec-driver") {
 fuchsia_driver_component("hdmi-audio-codec") {
   component_name = "hdmi-audio-codec"
   deps = [ ":hdmi-audio-codec-driver" ]
-  manifest = "meta/hdmi.cml"
+  dml_label = ":hdmi-dml"
 }
 
 fuchsia_driver_package("package") {

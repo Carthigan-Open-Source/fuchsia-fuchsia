@@ -1,0 +1,30 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "alc5514_bind",
+    composite_name: "alc5514",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/alc5514.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "acpi",
+            primary: true,
+            bind: {
+                protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                acpi: {
+                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
+                    hid: "10EC5514",
+                },
+            },
+        },
+        {
+            name: "irq000",
+            bind: { service: "fuchsia.hardware.interrupt.Service" },
+        },
+        { service: "fuchsia.hardware.i2c.Service" },
+    ],
+}

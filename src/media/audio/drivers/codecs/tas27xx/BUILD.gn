@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("tas27xx-dml") {
+  dml = "meta/tas27xx.dml"
+  driver_name = "tas27xx"
+}
+
 driver_bind_rules("ti_tas27xx-bind") {
-  rules = "meta/tas27xx.bind"
+  dml_label = ":tas27xx-dml"
   bind_output = "tas27xx.bindbc"
   tests = "meta/tests.json"
   deps = [
@@ -49,7 +54,7 @@ fuchsia_cc_driver("tas27xx-driver") {
 fuchsia_driver_component("tas27xx") {
   component_name = "tas27xx"
   deps = [ ":tas27xx-driver" ]
-  manifest = "meta/tas27xx.cml"
+  dml_label = ":tas27xx-dml"
 }
 
 fuchsia_driver_package("package") {

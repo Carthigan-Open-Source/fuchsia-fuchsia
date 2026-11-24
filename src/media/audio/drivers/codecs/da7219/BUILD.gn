@@ -24,8 +24,16 @@ group("tests") {
   deps = [ ":da7219-tests" ]
 }
 
+# DML for the DFv1 driver, which also generates the shared bind rules.
+fuchsia_driver_dml("dml-dfv1") {
+  dml = "meta/da7219-dfv1.dml"
+  driver_name = "da7219-dfv1"
+  component_name = "da7219"
+  golden_bind = "meta/da7219.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/da7219.bind"
+  dml_label = ":dml-dfv1"
   bind_output = "da7219.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -71,7 +79,7 @@ fuchsia_cc_driver("driver") {
 fuchsia_driver_component("component") {
   component_name = "da7219"
   deps = [ ":driver" ]
-  manifest = "meta/da7219-dfv1.cml"
+  dml_label = ":dml-dfv1"
 }
 
 fuchsia_driver_package("pkg") {

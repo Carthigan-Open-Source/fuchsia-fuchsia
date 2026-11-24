@@ -7,8 +7,13 @@ assert(target_cpu == "arm64", "The aml-g12-pdm driver is only valid on arm64.")
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("aml-g12-pdm-dml") {
+  dml = "meta/aml-g12-pdm.dml"
+  driver_name = "aml-g12-pdm"
+}
+
 driver_bind_rules("aml_g12_pdm_bind") {
-  rules = "meta/aml-g12-pdm.bind"
+  dml_label = ":aml-g12-pdm-dml"
   bind_output = "aml-g12-pdm.bindbc"
   tests = "meta/tests.json"
   deps = [
@@ -58,7 +63,7 @@ fuchsia_cc_driver("aml-g12-pdm-driver") {
 fuchsia_driver_component("aml-g12-pdm") {
   component_name = "aml-g12-pdm"
   deps = [ ":aml-g12-pdm-driver" ]
-  manifest = "meta/aml-g12-pdm.cml"
+  dml_label = ":aml-g12-pdm-dml"
 }
 
 fuchsia_driver_package("package") {

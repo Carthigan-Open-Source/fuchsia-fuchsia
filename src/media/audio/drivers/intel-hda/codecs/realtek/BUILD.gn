@@ -5,8 +5,14 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("realtek-dml") {
+  dml = "meta/realtek.dml"
+  driver_name = "realtek"
+  component_name = "realtek-audio-codec"
+}
+
 driver_bind_rules("ihda_codecs_realtek_bind") {
-  rules = "meta/realtek.bind"
+  dml_label = ":realtek-dml"
   deps = [ "//src/devices/bind/fuchsia.audio.intelhda" ]
   tests = "meta/bind_test.json"
 }
@@ -45,7 +51,7 @@ fuchsia_cc_driver("realtek-audio-codec-driver") {
 fuchsia_driver_component("realtek-audio-codec") {
   component_name = "realtek-audio-codec"
   deps = [ ":realtek-audio-codec-driver" ]
-  manifest = "meta/realtek.cml"
+  dml_label = ":realtek-dml"
 }
 
 fuchsia_driver_package("package") {

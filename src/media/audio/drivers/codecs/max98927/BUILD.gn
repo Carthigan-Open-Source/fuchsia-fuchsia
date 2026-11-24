@@ -5,8 +5,13 @@
 import("//build/bind/bind.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("max98927-dml") {
+  dml = "meta/max98927.dml"
+  driver_name = "max98927"
+}
+
 driver_bind_rules("max98927_bind") {
-  rules = "meta/max98927.bind"
+  dml_label = ":max98927-dml"
   tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
@@ -37,7 +42,7 @@ fuchsia_cc_driver("max98927-driver") {
 fuchsia_driver_component("max98927") {
   component_name = "max98927"
   deps = [ ":max98927-driver" ]
-  manifest = "meta/max98927.cml"
+  dml_label = ":max98927-dml"
 }
 
 fuchsia_driver_package("package") {

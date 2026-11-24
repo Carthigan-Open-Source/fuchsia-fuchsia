@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ihda_codecs_hdmi_bind",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        colocate: "true",
+        compat: "driver/hdmi-audio-codec.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.audio.intelhda.BIND_PROTOCOL.IHDA_CODEC",
+            rules: {
+                "fuchsia.BIND_IHDA_CODEC_VID": "fuchsia.audio.intelhda.BIND_IHDA_CODEC_VID.INTEL",
+                "fuchsia.BIND_IHDA_CODEC_DID": [
+                    "0x280b", // Intel Display Audio
+                    "0x2812", // Intel Tiger Lake
+                ],
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.intel.hda.CodecService" },
+    ],
+}
