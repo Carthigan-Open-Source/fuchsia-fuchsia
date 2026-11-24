@@ -1141,6 +1141,13 @@ where
         && ((options.multicast_loop() && remote_ip.addr().is_multicast())
             || next_hop.is_broadcast())
     {
+        // TODO(https://fxbug.dev/566314871): Segment GSO packets individually
+        // for multicast/broadcast loopback delivery (and clear `gso_info` on
+        // `loopback_metadata`) when UDP GSO is supported. TCP disables both
+        // `multicast_loop` and `allow_broadcast`, so GSO is unreachable here
+        // today.
+        debug_assert_eq!(packet_metadata.gso_info(), None);
+
         let body_copy = body.serialize_new_buf(
             &mut NetworkSerializationContext::default(),
             PacketConstraints::UNCONSTRAINED,
