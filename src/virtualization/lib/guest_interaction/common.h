@@ -8,7 +8,7 @@
 #include "src/virtualization/lib/guest_interaction/proto/guest_interaction.grpc.pb.h"
 
 #define GUEST_INTERACTION_PORT 9999
-#define CHUNK_SIZE 1024
+#define CHUNK_SIZE 65536
 
 class CallData {
  public:

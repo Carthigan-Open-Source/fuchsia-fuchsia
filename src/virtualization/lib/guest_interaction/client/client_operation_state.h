@@ -9,6 +9,8 @@
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <vector>
+
 #include <grpc/support/log.h>
 
 #include "src/virtualization/lib/guest_interaction/common.h"
@@ -166,8 +168,7 @@ class PutCallData final : public CallData {
       case TRANSFER: {
         PutRequest req;
         req.set_destination(destination_);
-        char read_buf[CHUNK_SIZE];
-        ssize_t data_read = platform_interface_.ReadFile(fd_, read_buf, CHUNK_SIZE);
+        ssize_t data_read = platform_interface_.ReadFile(fd_, read_buf_.data(), read_buf_.size());
         if (data_read < 0) {
           if (data_read != -EAGAIN && data_read != -EWOULDBLOCK) {
             // Read failed.
@@ -188,7 +189,7 @@ class PutCallData final : public CallData {
           writer_->WritesDone(this);
           return;
         }
-        req.set_data(read_buf, data_read);
+        req.set_data(read_buf_.data(), data_read);
         writer_->Write(req, this);
         return;
       }
@@ -227,6 +228,7 @@ class PutCallData final : public CallData {
   OperationStatus exit_status_;
   int32_t fd_;
   grpc::Status finish_status_;
+  std::vector<char> read_buf_ = std::vector<char>(CHUNK_SIZE);
 };
 
 class ListenerInterface
@@ -294,8 +296,7 @@ class ExecWriteCallData final : public CallData {
       return;
     }
 
-    char read_buf[CHUNK_SIZE];
-    ssize_t read_status = platform_interface_.ReadFile(stdin_, read_buf, CHUNK_SIZE);
+    ssize_t read_status = platform_interface_.ReadFile(stdin_, read_buf_.data(), read_buf_.size());
     if (read_status == -EAGAIN || read_status == -EWOULDBLOCK) {
       // Reading would have caused blocking, so send back an empty message.
       ExecRequest exec_request;
@@ -311,7 +312,7 @@ class ExecWriteCallData final : public CallData {
       ExecRequest exec_request;
       exec_request.clear_argv();
       exec_request.clear_env_vars();
-      exec_request.set_std_in(read_buf, read_status);
+      exec_request.set_std_in(read_buf_.data(), read_status);
 
       writer_->Write(exec_request, this);
     }
@@ -331,6 +332,7 @@ class ExecWriteCallData final : public CallData {
 
   enum CallStatus { WRITING, FINISH };
   CallStatus status_;
+  std::vector<char> read_buf_ = std::vector<char>(CHUNK_SIZE);
 };
 
 template <class T>

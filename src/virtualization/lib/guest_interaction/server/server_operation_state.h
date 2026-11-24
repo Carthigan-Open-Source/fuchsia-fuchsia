@@ -8,6 +8,7 @@
 #include <lib/syslog/cpp/macros.h>
 
 #include <filesystem>
+#include <vector>
 
 #include "src/virtualization/lib/guest_interaction/common.h"
 #include "src/virtualization/lib/guest_interaction/platform_interface/platform_interface.h"
@@ -96,8 +97,7 @@ class GetCallData final : public CallData {
  private:
   void TryRead() {
     GetResponse get_response;
-    char data_chunk[CHUNK_SIZE];
-    ssize_t data_read = platform_interface_.ReadFile(fd_, data_chunk, CHUNK_SIZE);
+    ssize_t data_read = platform_interface_.ReadFile(fd_, data_chunk_.data(), data_chunk_.size());
 
     if (data_read < 0) {
       if (-data_read == EAGAIN || -data_read == EWOULDBLOCK) {
@@ -120,7 +120,7 @@ class GetCallData final : public CallData {
       status_ = CallStatus::END_TRANSFER;
     } else {
       get_response.set_status(OperationStatus::OK);
-      get_response.set_data(data_chunk, data_read);
+      get_response.set_data(data_chunk_.data(), data_read);
       writer_.Write(get_response, this);
     }
   }
@@ -141,6 +141,7 @@ class GetCallData final : public CallData {
 
   enum class CallStatus { CREATE, INITIATE_TRANSFER, TRANSFER, END_TRANSFER, FINISH };
   CallStatus status_;
+  std::vector<char> data_chunk_ = std::vector<char>(CHUNK_SIZE);
 };
 
 template <class T>
@@ -408,13 +409,12 @@ class ExecWriteCallData final : public CallData {
 
  private:
   std::string ReadFd(int32_t fd) {
-    char read_buf[CHUNK_SIZE / 2];
-    ssize_t bytes_read = platform_interface_.ReadFile(fd, read_buf, sizeof(read_buf));
+    ssize_t bytes_read = platform_interface_.ReadFile(fd, read_buf_.data(), read_buf_.size());
 
     if (bytes_read <= 0) {
       return {};
     }
-    return std::string(read_buf, static_cast<size_t>(bytes_read));
+    return std::string(read_buf_.data(), static_cast<size_t>(bytes_read));
   }
 
   std::string DrainFd(int32_t fd) {
@@ -436,6 +436,7 @@ class ExecWriteCallData final : public CallData {
 
   enum class CallStatus { WRITE, FINISH };
   CallStatus status_;
+  std::vector<char> read_buf_ = std::vector<char>(CHUNK_SIZE / 2);
 };
 
 template <class T>
