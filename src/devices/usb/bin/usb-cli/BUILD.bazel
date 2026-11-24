@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -60,4 +61,11 @@ rustc_test(
 fx_unittest_package(
     name = "usb-cli-unit-tests",
     unit_tests = [":bin_test"],
+)
+
+resource(
+    name = "wrapper_script",
+    src = "usb-cli-wrapper.sh",
+    allow_binary_output_dir = True,
+    dest = "bin/usb-cli",
 )
