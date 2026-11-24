@@ -2587,8 +2587,8 @@ pub fn selinuxfs_load_policy(
 
 /// Used by the "selinuxfs" module to access the SELinux administration API, if enabled.
 // TODO: https://fxbug.dev/335397745 - Return a more restricted API.
-pub fn selinuxfs_get_admin_api(current_task: &CurrentTask) -> Option<Arc<SecurityServer>> {
-    current_task.kernel().security_state.state.as_ref().map(|state| state.server.clone())
+pub fn selinuxfs_get_admin_api(current_task: &CurrentTask) -> Option<&SecurityServer> {
+    Some(&current_task.kernel().security_state.state.as_ref()?.server)
 }
 
 /// Used by the "selinuxfs" module to perform checks on SELinux API file accesses.

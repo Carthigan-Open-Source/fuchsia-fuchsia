@@ -14,7 +14,7 @@ use selinux::{
 use starnix_core::device::mem::DevNull;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::security;
-use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::task::CurrentTask;
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
 use starnix_core::vfs::pseudo::simple_file::{
@@ -41,7 +41,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use strum::VariantArray as _;
 use zerocopy::{Immutable, IntoBytes};
 
@@ -107,6 +107,17 @@ impl SeLinuxStatusPublisher for StatusPublisher {
     }
 }
 
+/// Returns the active [`SecurityServer`] for `current_task`'s kernel.
+///
+/// # Panics
+///
+/// Panics if SELinux is not enabled, which cannot occur for nodes inside a mounted `selinuxfs`
+/// instance because `SeLinuxFs::new_fs` fails with `ENODEV` when SELinux is disabled.
+fn security_server(current_task: &CurrentTask) -> &SecurityServer {
+    security::selinuxfs_get_admin_api(current_task)
+        .expect("selinuxfs only exists when SELinux is enabled")
+}
+
 struct SeLinuxFs;
 impl FileSystemOps for SeLinuxFs {
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -137,52 +148,32 @@ impl SeLinuxFs {
 
         // Read-only files & directories, exposing SELinux internal state.
         dir.subdir("avc", 0o555, |dir| {
-            dir.entry(
-                "cache_stats",
-                AvcCacheStatsFile::new_node(security_server.clone()),
-                mode!(IFREG, 0o444),
-            );
-            dir.entry(
-                "hash_stats",
-                AvcHashStatsFile::new_node(security_server.clone()),
-                mode!(IFREG, 0o444),
-            );
+            dir.entry("cache_stats", AvcCacheStatsFile::new_node(), mode!(IFREG, 0o444));
+            dir.entry("hash_stats", AvcHashStatsFile::new_node(), mode!(IFREG, 0o444));
         });
         dir.subdir("ss", 0o555, |dir| {
-            dir.entry(
-                "sidtab_hash_stats",
-                SidTableHashStatsFile::new_node(security_server.clone()),
-                mode!(IFREG, 0o444),
-            );
+            dir.entry("sidtab_hash_stats", SidTableHashStatsFile::new_node(), mode!(IFREG, 0o444));
         });
-        dir.entry("checkreqprot", CheckReqProtApi::new_node(), mode!(IFREG, 0o644));
-        dir.entry("class", ClassDirectory::new(security_server.clone()), mode!(IFDIR, 0o555));
-        dir.entry(
-            "deny_unknown",
-            DenyUnknownFile::new_node(security_server.clone()),
-            mode!(IFREG, 0o444),
-        );
-        dir.entry(
-            "reject_unknown",
-            RejectUnknownFile::new_node(security_server.clone()),
-            mode!(IFREG, 0o444),
-        );
+        dir.entry("checkreqprot", SeLinuxApi::<CheckReqProtApi>::new_node(), mode!(IFREG, 0o644));
+        dir.entry("class", ClassDirectory::new(), mode!(IFDIR, 0o555));
+        dir.entry("deny_unknown", DenyUnknownFile::new_node(), mode!(IFREG, 0o444));
+        dir.entry("reject_unknown", RejectUnknownFile::new_node(), mode!(IFREG, 0o444));
         dir.subdir("initial_contexts", 0o555, |dir| {
             for initial_sid in InitialSid::all_variants() {
                 dir.entry(
                     initial_sid.name(),
-                    InitialContextFile::new_node(security_server.clone(), *initial_sid),
+                    InitialContextFile::new_node(*initial_sid),
                     mode!(IFREG, 0o444),
                 );
             }
         });
         dir.entry("mls", BytesFile::new_node(b"1".to_vec()), mode!(IFREG, 0o444));
-        dir.entry("policy", PolicyFile::new_node(security_server.clone()), mode!(IFREG, 0o600));
+        dir.entry("policy", PolicyFile::new_node(), mode!(IFREG, 0o600));
         dir.subdir("policy_capabilities", 0o555, |dir| {
             for capability in PolicyCap::VARIANTS {
                 dir.entry(
                     capability.name(),
-                    PolicyCapFile::new_node(security_server.clone(), *capability),
+                    PolicyCapFile::new_node(*capability),
                     mode!(IFREG, 0o444),
                 );
             }
@@ -210,27 +201,23 @@ impl SeLinuxFs {
         security_server.set_status_publisher(Box::new(status_holder));
 
         // Write-only files used to configure and query SELinux.
-        dir.entry(
-            "access",
-            AccessApi::new_node(security_server.clone(), current_task.kernel()),
-            mode!(IFREG, 0o666),
-        );
-        dir.entry("context", ContextApi::new_node(security_server.clone()), mode!(IFREG, 0o666));
-        dir.entry("create", CreateApi::new_node(security_server.clone()), mode!(IFREG, 0o666));
-        dir.entry("member", MemberApi::new_node(), mode!(IFREG, 0o666));
-        dir.entry("relabel", RelabelApi::new_node(), mode!(IFREG, 0o666));
-        dir.entry("user", UserApi::new_node(), mode!(IFREG, 0o666));
-        dir.entry("load", LoadApi::new_node(), mode!(IFREG, 0o600));
+        dir.entry("access", SeLinuxApi::<AccessApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("context", SeLinuxApi::<ContextApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("create", SeLinuxApi::<CreateApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("member", SeLinuxApi::<MemberApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("relabel", SeLinuxApi::<RelabelApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("user", SeLinuxApi::<UserApi>::new_node(), mode!(IFREG, 0o666));
+        dir.entry("load", SeLinuxApi::<LoadApi>::new_node(), mode!(IFREG, 0o600));
         dir.entry(
             "commit_pending_bools",
-            CommitBooleansApi::new_node(security_server.clone()),
+            SeLinuxApi::<CommitBooleansApi>::new_node(),
             mode!(IFREG, 0o200),
         );
 
         // Read/write files allowing values to be queried or changed.
-        dir.entry("booleans", BooleansDirectory::new(security_server.clone()), mode!(IFDIR, 0o555));
+        dir.entry("booleans", BooleansDirectory::new(), mode!(IFDIR, 0o555));
         // TODO(b/297313229): Get mode from the container.
-        dir.entry("enforce", EnforceApi::new_node(security_server), mode!(IFREG, 0o644));
+        dir.entry("enforce", SeLinuxApi::<EnforceApi>::new_node(), mode!(IFREG, 0o644));
 
         // "/dev/null" equivalent used for file descriptors redirected by SELinux.
         let null_ops: Box<dyn FsNodeOps> = (NullFileNode).into();
@@ -256,19 +243,14 @@ impl SeLinuxFs {
 
 /// "load" API, accepting a binary policy in a single `write()` operation, which must be at seek
 /// position zero.
+#[derive(Default)]
 struct LoadApi;
-
-impl LoadApi {
-    fn new_node() -> impl FsNodeOps {
-        SeLinuxApi::new_node(|| Ok(Self))
-    }
-}
 
 impl SeLinuxApiOps for LoadApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::LoadPolicy
     }
-    fn api_write_with_task(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         security::selinuxfs_load_policy(current_task, data).inspect_err(|error| {
             log_error!("Policy load error: {}", error);
         })
@@ -282,9 +264,9 @@ struct PolicyFile {
 }
 
 impl PolicyFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SimpleFileNode::new(move |_| {
-            Ok(Self { binary_policy: security_server.get_binary_policy() })
+    fn new_node() -> impl FsNodeOps {
+        SimpleFileNode::new(|current_task| {
+            Ok(Self { binary_policy: security_server(current_task).get_binary_policy() })
         })
     }
 }
@@ -322,82 +304,63 @@ impl FileOps for PolicyFile {
 }
 
 /// "enforce" API used to control whether SELinux is globally permissive, versus enforcing.
-struct EnforceApi {
-    security_server: Arc<SecurityServer>,
-}
-
-impl EnforceApi {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SeLinuxApi::new_node(move || Ok(Self { security_server: security_server.clone() }))
-    }
-}
+#[derive(Default)]
+struct EnforceApi;
 
 impl SeLinuxApiOps for EnforceApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::SetEnforce
     }
 
-    fn api_write(&self, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         // Callers may write any number of times to this API, so long as the `data` is valid.
         let enforce = parse_unsigned_file::<u32>(&data)? != 0;
-        self.security_server.set_enforcing(enforce);
+        security_server(current_task).set_enforcing(enforce);
         Ok(())
     }
 
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
-        Ok(self.security_server.is_enforcing().then_some(b"1").unwrap_or(b"0").into())
+    fn api_read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(security_server(current_task).is_enforcing().then_some(b"1").unwrap_or(b"0").into())
     }
 }
 
 /// "deny_unknown" file which exposes how classes & permissions not defined by the policy should
 /// be allowed or denied.
-struct DenyUnknownFile {
-    security_server: Arc<SecurityServer>,
-}
+struct DenyUnknownFile;
 
 impl DenyUnknownFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server })
+    fn new_node() -> impl FsNodeOps {
+        BytesFile::new_node(Self)
     }
 }
 
 impl BytesFileOps for DenyUnknownFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        Ok(format!("{}", self.security_server.deny_unknown() as u32).into_bytes().into())
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(security_server(current_task).deny_unknown().then_some(b"1").unwrap_or(b"0").into())
     }
 }
 
 /// "reject_unknown" file which exposes whether kernel classes & permissions not defined by the
 /// policy would have prevented the policy being loaded.
-struct RejectUnknownFile {
-    security_server: Arc<SecurityServer>,
-}
+struct RejectUnknownFile;
 
 impl RejectUnknownFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server })
+    fn new_node() -> impl FsNodeOps {
+        BytesFile::new_node(Self)
     }
 }
 
 impl BytesFileOps for RejectUnknownFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        Ok(format!("{}", self.security_server.reject_unknown() as u32).into_bytes().into())
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(security_server(current_task).reject_unknown().then_some(b"1").unwrap_or(b"0").into())
     }
 }
 
 /// "create" API used to determine the Security Context to associate with a new resource instance
 /// based on source, target, and target class.
+#[derive(Default)]
 struct CreateApi {
-    security_server: Arc<SecurityServer>,
     result: OnceLock<SecurityId>,
-}
-
-impl CreateApi {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SeLinuxApi::new_node(move || {
-            Ok(Self { security_server: security_server.clone(), result: OnceLock::new() })
-        })
-    }
 }
 
 impl SeLinuxApiOps for CreateApi {
@@ -405,12 +368,13 @@ impl SeLinuxApiOps for CreateApi {
         SecurityPermission::ComputeCreate
     }
 
-    fn api_write(&self, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         if self.result.get().is_some() {
             // The "create" API can be written-to at most once.
             return error!(EBUSY);
         }
 
+        let security_server = security_server(current_task);
         let data = str::from_utf8(&data).map_err(|_| errno!(EINVAL))?;
 
         // Requests consist of three mandatory space-separated elements.
@@ -418,17 +382,13 @@ impl SeLinuxApiOps for CreateApi {
 
         // <scontext>: describes the subject that is creating the new object.
         let scontext = parts.next().ok_or_else(|| errno!(EINVAL))?;
-        let scontext = self
-            .security_server
-            .security_context_to_sid(scontext.into())
-            .map_err(|_| errno!(EINVAL))?;
+        let scontext =
+            security_server.security_context_to_sid(scontext.into()).map_err(|_| errno!(EINVAL))?;
 
         // <tcontext>: describes the target (e.g. parent directory) of the create operation.
         let tcontext = parts.next().ok_or_else(|| errno!(EINVAL))?;
-        let tcontext = self
-            .security_server
-            .security_context_to_sid(tcontext.into())
-            .map_err(|_| errno!(EINVAL))?;
+        let tcontext =
+            security_server.security_context_to_sid(tcontext.into()).map_err(|_| errno!(EINVAL))?;
 
         // <tclass>: the policy-specific Id of the created object's class, as a decimal integer.
         // Class Ids are obtained via lookups in the SELinuxFS "class" directory.
@@ -445,8 +405,7 @@ impl SeLinuxApiOps for CreateApi {
             return error!(EINVAL);
         }
 
-        let result = self
-            .security_server
+        let result = security_server
             .compute_create_sid_raw(scontext, tcontext, tclass, tname)
             .map_err(|_| errno!(EINVAL))?;
         self.result.set(result).map_err(|_| errno!(EINVAL))?;
@@ -454,11 +413,10 @@ impl SeLinuxApiOps for CreateApi {
         Ok(())
     }
 
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
-        let maybe_context = self
-            .result
-            .get()
-            .map(|sid| self.security_server.sid_to_security_context_with_nul(*sid).unwrap());
+    fn api_read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        let maybe_context = self.result.get().map(|sid| {
+            security_server(current_task).sid_to_security_context_with_nul(*sid).unwrap()
+        });
         let context = maybe_context.unwrap_or_else(|| Vec::new());
         Ok(context.into())
     }
@@ -466,92 +424,72 @@ impl SeLinuxApiOps for CreateApi {
 
 /// "member" API used to determine the Security Context to associate with a new resource instance
 /// based on source, target, and target class and `type_member` rules.
+#[derive(Default)]
 struct MemberApi;
-
-impl MemberApi {
-    fn new_node() -> impl FsNodeOps {
-        SeLinuxApi::new_node(|| Ok(Self {}))
-    }
-}
 
 impl SeLinuxApiOps for MemberApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::ComputeMember
     }
-    fn api_write(&self, _data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, _current_task: &CurrentTask, _data: Vec<u8>) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/399069170"), "selinux member");
         error!(ENOTSUP)
     }
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         error!(ENOTSUP)
     }
 }
 
 /// "relabel" API used to determine the Security Context to associate with a new resource instance
 /// based on source, target, and target class and `type_change` rules.
+#[derive(Default)]
 struct RelabelApi;
-
-impl RelabelApi {
-    fn new_node() -> impl FsNodeOps {
-        SeLinuxApi::new_node(|| Ok(Self {}))
-    }
-}
 
 impl SeLinuxApiOps for RelabelApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::ComputeRelabel
     }
-    fn api_write(&self, _data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, _current_task: &CurrentTask, _data: Vec<u8>) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/399069766"), "selinux relabel");
         error!(ENOTSUP)
     }
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         error!(ENOTSUP)
     }
 }
 
 /// "user" API used to perform a user decision.
+#[derive(Default)]
 struct UserApi;
-
-impl UserApi {
-    fn new_node() -> impl FsNodeOps {
-        SeLinuxApi::new_node(|| Ok(Self {}))
-    }
-}
 
 impl SeLinuxApiOps for UserApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::ComputeUser
     }
-    fn api_write(&self, _data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, _current_task: &CurrentTask, _data: Vec<u8>) -> Result<(), Errno> {
         track_stub!(TODO("https://fxbug.dev/411433214"), "selinux user");
         error!(ENOTSUP)
     }
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         error!(ENOTSUP)
     }
 }
 
+#[derive(Default)]
 struct CheckReqProtApi;
-
-impl CheckReqProtApi {
-    fn new_node() -> impl FsNodeOps {
-        SeLinuxApi::new_node(|| Ok(Self {}))
-    }
-}
 
 impl SeLinuxApiOps for CheckReqProtApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::SetCheckReqProt
     }
 
-    fn api_write(&self, _data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, _current_task: &CurrentTask, _data: Vec<u8>) -> Result<(), Errno> {
         // Linux v6.4 removed support for enabling "checkreqprot", rendering writes to the node a
         // no-op.
         error!(ENOTSUP)
     }
 
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         Ok(b"0".into())
     }
 }
@@ -559,18 +497,10 @@ impl SeLinuxApiOps for CheckReqProtApi {
 /// "context" API which accepts a Security Context in a single `write()` operation, and validates
 /// it against the loaded policy. If the Context is invalid then the `write()` returns `EINVAL`,
 /// otherwise the Context may be read back from the file.
+#[derive(Default)]
 struct ContextApi {
-    security_server: Arc<SecurityServer>,
     // Holds the SID representing the Security Context that the caller wrote to the file.
     context_sid: LockDepMutex<Option<SecurityId>, SeLinuxFsContextSidLock>,
-}
-
-impl ContextApi {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SeLinuxApi::new_node(move || {
-            Ok(Self { security_server: security_server.clone(), context_sid: Default::default() })
-        })
-    }
 }
 
 impl SeLinuxApiOps for ContextApi {
@@ -578,7 +508,7 @@ impl SeLinuxApiOps for ContextApi {
         SecurityPermission::CheckContext
     }
 
-    fn api_write(&self, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         // If this instance was already written-to then fail the operation.
         let mut context_sid = self.context_sid.lock();
         if context_sid.is_some() {
@@ -588,7 +518,7 @@ impl SeLinuxApiOps for ContextApi {
         // Validate that the `data` describe valid user, role, type, etc by attempting to create
         // a SID from it.
         *context_sid = Some(
-            self.security_server
+            security_server(current_task)
                 .security_context_to_sid(data.as_slice().into())
                 .map_err(|_| errno!(EINVAL))?,
         );
@@ -596,13 +526,13 @@ impl SeLinuxApiOps for ContextApi {
         Ok(())
     }
 
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         // Read returns the Security Context the caller previously wrote to the file, normalized
         // as a consequence of the Context->SID->Context round-trip. If no valid Context had been
         // written by the caller, then this API file behaves as though empty.
         let maybe_sid = *self.context_sid.lock();
         let result = maybe_sid
-            .and_then(|sid| self.security_server.sid_to_security_context_with_nul(sid))
+            .and_then(|sid| security_server(current_task).sid_to_security_context_with_nul(sid))
             .unwrap_or_default();
         Ok(result.into())
     }
@@ -610,20 +540,19 @@ impl SeLinuxApiOps for ContextApi {
 
 /// Implements an entry within the "initial_contexts" directory.
 struct InitialContextFile {
-    security_server: Arc<SecurityServer>,
     initial_sid: InitialSid,
 }
 
 impl InitialContextFile {
-    fn new_node(security_server: Arc<SecurityServer>, initial_sid: InitialSid) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server, initial_sid })
+    fn new_node(initial_sid: InitialSid) -> impl FsNodeOps {
+        BytesFile::new_node(Self { initial_sid })
     }
 }
 
 impl BytesFileOps for InitialContextFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         let sid = self.initial_sid.into();
-        if let Some(context) = self.security_server.sid_to_security_context_with_nul(sid) {
+        if let Some(context) = security_server(current_task).sid_to_security_context_with_nul(sid) {
             Ok(context.into())
         } else {
             // Looking up an initial SID can only fail if no policy is loaded, in
@@ -638,19 +567,18 @@ impl BytesFileOps for InitialContextFile {
 /// supported by the kernel implementation, with the content indicating whether the capability is
 /// enabled or disabled by the loaded policy.
 struct PolicyCapFile {
-    security_server: Arc<SecurityServer>,
     policy_cap: PolicyCap,
 }
 
 impl PolicyCapFile {
-    fn new_node(security_server: Arc<SecurityServer>, initial_sid: PolicyCap) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server, policy_cap: initial_sid })
+    fn new_node(policy_cap: PolicyCap) -> impl FsNodeOps {
+        BytesFile::new_node(Self { policy_cap })
     }
 }
 
 impl BytesFileOps for PolicyCapFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        if self.security_server.is_policycap_enabled(self.policy_cap) {
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        if security_server(current_task).is_policycap_enabled(self.policy_cap) {
             Ok(b"1".into())
         } else {
             Ok(b"0".into())
@@ -667,25 +595,9 @@ struct AccessDecisionAndDecided {
     decided: AccessVector,
 }
 
+#[derive(Default)]
 struct AccessApi {
-    security_server: Arc<SecurityServer>,
     result: OnceLock<AccessDecisionAndDecided>,
-
-    // Required to support audit-logging of requests granted via `todo_deny` exceptions.
-    kernel: Weak<Kernel>,
-}
-
-impl AccessApi {
-    fn new_node(security_server: Arc<SecurityServer>, kernel: &Arc<Kernel>) -> impl FsNodeOps {
-        let kernel = Arc::downgrade(kernel);
-        SeLinuxApi::new_node(move || {
-            Ok(Self {
-                security_server: security_server.clone(),
-                result: OnceLock::default(),
-                kernel: kernel.clone(),
-            })
-        })
-    }
 }
 
 impl SeLinuxApiOps for AccessApi {
@@ -693,12 +605,13 @@ impl SeLinuxApiOps for AccessApi {
         SecurityPermission::ComputeAv
     }
 
-    fn api_write(&self, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         if self.result.get().is_some() {
             // The "access" API can be written-to at most once.
             return error!(EBUSY);
         }
 
+        let security_server = security_server(current_task);
         let data = str::from_utf8(&data).map_err(|_| errno!(EINVAL))?;
 
         // Requests consist of three mandatory space-separated elements, and one optional element.
@@ -706,15 +619,13 @@ impl SeLinuxApiOps for AccessApi {
 
         // <scontext>: describes the subject acting on the class.
         let scontext_str = parts.next().ok_or_else(|| errno!(EINVAL))?;
-        let scontext = self
-            .security_server
+        let scontext = security_server
             .security_context_to_sid(scontext_str.into())
             .map_err(|_| errno!(EINVAL))?;
 
         // <tcontext>: describes the target (e.g. parent directory) of the operation.
         let tcontext_str = parts.next().ok_or_else(|| errno!(EINVAL))?;
-        let tcontext = self
-            .security_server
+        let tcontext = security_server
             .security_context_to_sid(tcontext_str.into())
             .map_err(|_| errno!(EINVAL))?;
 
@@ -734,8 +645,7 @@ impl SeLinuxApiOps for AccessApi {
         // This API does not appear to treat trailing arguments as invalid.
 
         // Perform the access decision calculation.
-        let mut decision =
-            self.security_server.compute_access_decision_raw(scontext, tcontext, tclass);
+        let mut decision = security_server.compute_access_decision_raw(scontext, tcontext, tclass);
 
         // `compute_access_decision()` returns an `AccessDecision` with results calculated for all
         // permissions defined by policy, so by default the "access" API reports all permissions as
@@ -744,9 +654,6 @@ impl SeLinuxApiOps for AccessApi {
 
         // If there is a `todo_bug` associated with the decision then grant all permissions and
         // make a best-effort attempt to emit a log for missing permissions.
-        let Some(kernel) = self.kernel.upgrade() else {
-            return error!(EINVAL);
-        };
         if let Some(todo_bug) = decision.todo_bug {
             let denied = AccessVector::ALL - decision.allow;
             let audited_denied = denied & decision.auditdeny;
@@ -766,7 +673,7 @@ impl SeLinuxApiOps for AccessApi {
                 let audit_message = format!(
                     "avc: todo_deny {{ ACCESS_API }} bug={todo_bug} scontext={scontext_str} tcontext={tcontext_str} tclass={tclass_id} requested={requested:?}",
                 );
-                kernel.audit_logger().audit_log(AUDIT_AVC as u16, || audit_message);
+                current_task.kernel().audit_logger().audit_log(AUDIT_AVC as u16, || audit_message);
             } else {
                 // All requested permissions were granted. To allow "todo_deny" logs and track-stub
                 // tracking of permissions that would otherwise be denied & audited, remove those
@@ -787,7 +694,7 @@ impl SeLinuxApiOps for AccessApi {
         Ok(())
     }
 
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         let Some(AccessDecisionAndDecided { decision, decided }) = self.result.get() else {
             return Ok(Vec::new().into());
         };
@@ -824,14 +731,12 @@ impl FsNodeOps for NullFileNode {
     }
 }
 
-#[derive(Clone)]
-struct BooleansDirectory {
-    security_server: Arc<SecurityServer>,
-}
+#[derive(Clone, Copy)]
+struct BooleansDirectory;
 
 impl BooleansDirectory {
-    fn new(security_server: Arc<SecurityServer>) -> Self {
-        Self { security_server }
+    fn new() -> Self {
+        Self
     }
 }
 
@@ -844,7 +749,7 @@ impl FsNodeOps for BooleansDirectory {
         _current_task: &CurrentTask,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(*self))
     }
 
     fn lookup(
@@ -854,9 +759,9 @@ impl FsNodeOps for BooleansDirectory {
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
         let utf8_name = String::from_utf8(name.to_vec()).map_err(|_| errno!(ENOENT))?;
-        if self.security_server.get_boolean(&utf8_name).is_ok() {
+        if security_server(current_task).get_boolean(&utf8_name).is_ok() {
             Ok(entry.node.fs().create_node_and_allocate_node_id(
-                BooleanFile::new_node(self.security_server.clone(), utf8_name),
+                BooleanFile::new_node(utf8_name),
                 FsNodeInfo::new(mode!(IFREG, 0o644), current_task.current_fscred()),
             ))
         } else {
@@ -873,7 +778,7 @@ impl FileOps for BooleansDirectory {
     fn readdir(
         &self,
         file: &FileObject,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         sink: &mut dyn DirentSink,
     ) -> Result<(), Errno> {
         emit_dotdot(file, sink)?;
@@ -881,7 +786,9 @@ impl FileOps for BooleansDirectory {
         // `emit_dotdot()` provides the first two directory entries, so that the entries for
         // the conditional booleans start from offset 2.
         let iter_offset = sink.offset() - 2;
-        for name in self.security_server.conditional_booleans().iter().skip(iter_offset as usize) {
+        for name in
+            security_server(current_task).conditional_booleans().iter().skip(iter_offset as usize)
+        {
             sink.add(
                 file.fs.allocate_ino(),
                 /* next offset = */ sink.offset() + 1,
@@ -895,69 +802,59 @@ impl FileOps for BooleansDirectory {
 }
 
 struct BooleanFile {
-    security_server: Arc<SecurityServer>,
     name: String,
 }
 
 impl BooleanFile {
-    fn new_node(security_server: Arc<SecurityServer>, name: String) -> impl FsNodeOps {
-        BytesFile::new_node(BooleanFile { security_server, name })
+    fn new_node(name: String) -> impl FsNodeOps {
+        BytesFile::new_node(BooleanFile { name })
     }
 }
 
 impl BytesFileOps for BooleanFile {
-    fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         let value = parse_unsigned_file::<u32>(&data)? != 0;
-        self.security_server.set_pending_boolean(&self.name, value).map_err(|_| errno!(EIO))
+        security_server(current_task)
+            .set_pending_boolean(&self.name, value)
+            .map_err(|_| errno!(EIO))
     }
 
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         // Each boolean has a current active value, and a pending value that
         // will become active if "commit_pending_booleans" is written to.
         // e.g. "1 0" will be read if a boolean is True but will become False.
         let (active, pending) =
-            self.security_server.get_boolean(&self.name).map_err(|_| errno!(EIO))?;
+            security_server(current_task).get_boolean(&self.name).map_err(|_| errno!(EIO))?;
         Ok(format!("{} {}", active as u32, pending as u32).into_bytes().into())
     }
 }
 
-struct CommitBooleansApi {
-    security_server: Arc<SecurityServer>,
-}
-
-impl CommitBooleansApi {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        SeLinuxApi::new_node(move || {
-            Ok(CommitBooleansApi { security_server: security_server.clone() })
-        })
-    }
-}
+#[derive(Default)]
+struct CommitBooleansApi;
 
 impl SeLinuxApiOps for CommitBooleansApi {
     fn api_write_permission() -> SecurityPermission {
         SecurityPermission::SetBool
     }
 
-    fn api_write(&self, data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         // "commit_pending_booleans" expects a numeric argument, which is
         // interpreted as a boolean, with the pending booleans committed if the
         // value is true (i.e. non-zero).
         let commit = parse_unsigned_file::<u32>(&data)? != 0;
 
         if commit {
-            self.security_server.commit_pending_booleans();
+            security_server(current_task).commit_pending_booleans();
         }
         Ok(())
     }
 }
 
-struct ClassDirectory {
-    security_server: Arc<SecurityServer>,
-}
+struct ClassDirectory;
 
 impl ClassDirectory {
-    fn new(security_server: Arc<SecurityServer>) -> Self {
-        Self { security_server }
+    fn new() -> Self {
+        Self
     }
 }
 
@@ -968,11 +865,11 @@ impl FsNodeOps for ClassDirectory {
     fn create_file_ops(
         &self,
         _node: &FsNode,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         Ok(VecDirectory::new_file(
-            self.security_server
+            security_server(current_task)
                 .class_names()
                 .map_err(|_| errno!(ENOENT))?
                 .iter()
@@ -988,22 +885,19 @@ impl FsNodeOps for ClassDirectory {
     fn lookup(
         &self,
         entry: &DirEntry,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
+        let name = name.to_string();
         let id =
-            self.security_server.class_id_by_name(&name.to_string()).map_err(|_| errno!(EINVAL))?;
+            security_server(current_task).class_id_by_name(&name).map_err(|_| errno!(EINVAL))?;
 
         let fs = entry.node.fs();
         let dir = SimpleDirectory::new();
         dir.edit(&fs, |dir| {
             let index_bytes = format!("{}", id).into_bytes();
             dir.entry("index", BytesFile::new_node(index_bytes), mode!(IFREG, 0o444));
-            dir.entry(
-                "perms",
-                PermsDirectory::new(self.security_server.clone(), name.to_string()),
-                mode!(IFDIR, 0o555),
-            );
+            dir.entry("perms", PermsDirectory::new(name), mode!(IFDIR, 0o555));
         });
         Ok(dir.into_node(&fs, 0o555))
     }
@@ -1011,13 +905,12 @@ impl FsNodeOps for ClassDirectory {
 
 /// Represents the perms/ directory under each class entry of the SeLinuxClassDirectory.
 struct PermsDirectory {
-    security_server: Arc<SecurityServer>,
     class_name: String,
 }
 
 impl PermsDirectory {
-    fn new(security_server: Arc<SecurityServer>, class_name: String) -> Self {
-        Self { security_server, class_name }
+    fn new(class_name: String) -> Self {
+        Self { class_name }
     }
 }
 
@@ -1028,11 +921,11 @@ impl FsNodeOps for PermsDirectory {
     fn create_file_ops(
         &self,
         _node: &FsNode,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         Ok(VecDirectory::new_file(
-            self.security_server
+            security_server(current_task)
                 .class_permissions_by_name(&self.class_name)
                 .map_err(|_| errno!(ENOENT))?
                 .iter()
@@ -1051,8 +944,7 @@ impl FsNodeOps for PermsDirectory {
         current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let found_permission_id = self
-            .security_server
+        let found_permission_id = security_server(current_task)
             .class_permissions_by_name(&(self.class_name))
             .map_err(|_| errno!(ENOENT))?
             .iter()
@@ -1068,19 +960,17 @@ impl FsNodeOps for PermsDirectory {
 }
 
 /// Exposes AVC cache statistics from the SELinux security server to userspace.
-struct AvcCacheStatsFile {
-    security_server: Arc<SecurityServer>,
-}
+struct AvcCacheStatsFile;
 
 impl AvcCacheStatsFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server })
+    fn new_node() -> impl FsNodeOps {
+        BytesFile::new_node(Self)
     }
 }
 
 impl BytesFileOps for AvcCacheStatsFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        let stats = self.security_server.avc_cache_stats();
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        let stats = security_server(current_task).avc_cache_stats();
         Ok(format!(
             "lookups hits misses allocations reclaims frees\n{} {} {} {} {} {}\n",
             stats.lookups, stats.hits, stats.misses, stats.allocs, stats.reclaims, stats.frees
@@ -1099,36 +989,32 @@ fn format_hash_stats(stats: HashStats) -> Vec<u8> {
 }
 
 /// Exposes AVC hash distribution statistics from the SELinux security server to userspace.
-struct AvcHashStatsFile {
-    security_server: Arc<SecurityServer>,
-}
+struct AvcHashStatsFile;
 
 impl AvcHashStatsFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server })
+    fn new_node() -> impl FsNodeOps {
+        BytesFile::new_node(Self)
     }
 }
 
 impl BytesFileOps for AvcHashStatsFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        Ok(format_hash_stats(self.security_server.avc_hash_stats()).into())
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(format_hash_stats(security_server(current_task).avc_hash_stats()).into())
     }
 }
 
 /// Exposes SID table hash distribution statistics from the SELinux security server to userspace.
-struct SidTableHashStatsFile {
-    security_server: Arc<SecurityServer>,
-}
+struct SidTableHashStatsFile;
 
 impl SidTableHashStatsFile {
-    fn new_node(security_server: Arc<SecurityServer>) -> impl FsNodeOps {
-        BytesFile::new_node(Self { security_server })
+    fn new_node() -> impl FsNodeOps {
+        BytesFile::new_node(Self)
     }
 }
 
 impl BytesFileOps for SidTableHashStatsFile {
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        Ok(format_hash_stats(self.security_server.sid_table_hash_stats()).into())
+    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(format_hash_stats(security_server(current_task).sid_table_hash_stats()).into())
     }
 }
 
@@ -1162,14 +1048,11 @@ struct SeLinuxApi<T: SeLinuxApiOps + Sync + Send + 'static> {
     ops: T,
 }
 
-impl<T: SeLinuxApiOps + Sync + Send + 'static> SeLinuxApi<T> {
-    /// Returns a new `SeLinuxApi` file node that will use `create_ops` to create a new `SeLinuxApiOps`
-    /// instance every time a caller opens the file.
-    fn new_node<F>(create_ops: F) -> impl FsNodeOps
-    where
-        F: Fn() -> Result<T, Errno> + Send + Sync + 'static,
-    {
-        SimpleFileNode::new(move |_| create_ops().map(|ops| SeLinuxApi { ops }))
+impl<T: SeLinuxApiOps + Default + Sync + Send + 'static> SeLinuxApi<T> {
+    /// Returns a new `SeLinuxApi` file node that creates a default `SeLinuxApiOps` instance every
+    /// time a caller opens the file.
+    fn new_node() -> impl FsNodeOps {
+        SimpleFileNode::new(|_| Ok(SeLinuxApi { ops: T::default() }))
     }
 }
 
@@ -1184,18 +1067,13 @@ trait SeLinuxApiOps {
     }
 
     /// Processes a request written to an API file.
-    fn api_write(&self, _data: Vec<u8>) -> Result<(), Errno> {
+    fn api_write(&self, _current_task: &CurrentTask, _data: Vec<u8>) -> Result<(), Errno> {
         error!(EINVAL)
     }
 
     /// Returns the complete contents of this API file.
-    fn api_read(&self) -> Result<Cow<'_, [u8]>, Errno> {
+    fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         error!(EINVAL)
-    }
-
-    /// Variant of `api_write()` that additionally receives the `current_task`.
-    fn api_write_with_task(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        self.api_write(data)
     }
 }
 
@@ -1210,11 +1088,11 @@ impl<T: SeLinuxApiOps + Sync + Send + 'static> FileOps for SeLinuxApi<T> {
     fn read(
         &self,
         _file: &FileObject,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let response = self.ops.api_read()?;
+        let response = self.ops.api_read(current_task)?;
         data.write_tail(&response, offset)
     }
 
@@ -1231,7 +1109,7 @@ impl<T: SeLinuxApiOps + Sync + Send + 'static> FileOps for SeLinuxApi<T> {
         security::selinuxfs_check_access(current_task, T::api_write_permission())?;
         let data = data.read_all()?;
         let data_len = data.len();
-        self.ops.api_write_with_task(current_task, data)?;
+        self.ops.api_write(current_task, data)?;
         Ok(data_len)
     }
 }
