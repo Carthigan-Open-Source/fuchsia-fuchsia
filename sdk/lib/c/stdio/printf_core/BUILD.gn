@@ -25,10 +25,14 @@ llvm_libc_source_set("printf_core") {
     #"parser_test.cpp",
     #"writer_test.cpp",
   ]
+  test_deps = [ ":wrapper-tests" ]
 }
 
 libc_source_set("wrapper") {
-  visibility = [ "//sdk/lib/ld/*" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/ld/*",
+  ]
 
   public = [ "wrapper.h" ]
   non_test_vars = {
@@ -37,6 +41,11 @@ libc_source_set("wrapper") {
 
   sources = [ "wrapper.cc" ]
   libc_deps = [ ":printf_core" ]
+}
+
+libc_test("wrapper-tests") {
+  sources = [ "wrapper-tests.cc" ]
+  deps = [ ":wrapper.testonly" ]
 }
 
 config("wrapper.config") {

@@ -41,13 +41,13 @@ int PrintfImpl(int (*write)(WrapperString str, void* hook), void* hook, std::spa
     return -1;
   }
 
-  int n = overflow_write_flush_to_sink<char, WriteHookSink>(  //
-      writer.get_write_buffer(), MaybeNewline(newline), &write_hook);
-  if (n < 0) [[unlikely]] {
+  const cpp::string_view extra = MaybeNewline(newline);
+  if (overflow_write_flush_to_sink<char, WriteHookSink>(  //
+          writer.get_write_buffer(), extra, &write_hook) < 0) [[unlikely]] {
     return -1;
   }
 
-  return static_cast<int>(*wrote) + n;
+  return static_cast<int>(*wrote + extra.size());
 }
 
 }  // namespace LIBC_NAMESPACE::printf_core

@@ -6,9 +6,12 @@
 #define LIB_LD_STARTUP_DIAGNOSTICS_H_
 
 #include <lib/ld/diagnostics.h>
+#include <lib/trivial-allocator/new.h>
 
+#include <array>
 #include <cassert>
 #include <cstdarg>
+#include <span>
 #include <tuple>
 #include <utility>
 
@@ -16,6 +19,7 @@ namespace [[gnu::visibility("hidden")]] ld {
 
 // This is declared in the OS-specific header (posix.h or zircon.h).
 struct StartupData;
+class Log;  // <lib/ld/log-posix.h> or <lib/ld/log-zircon.h>
 
 // This is the version of the elfldltl::DiagnosticsFlags API always used in the
 // startup dynamic linker: allow warnings; keep going after errors.  Before
@@ -75,6 +79,37 @@ struct Diagnostics : public elfldltl::Diagnostics<DiagnosticsReport, StartupDiag
 // This is called before proceeding from loading to relocation / linking, and
 // then again when proceeding from final cleanup to transferring control.
 void CheckErrors(Diagnostics& diag);
+
+// This is only templated so that Log can be forward-declared and come from
+// whichever implementation is actually using this header.  It's used as a
+// member of StartupData.
+template <class L = Log>
+class DiagnosticsBuffer {
+ public:
+  using Buffer = std::array<char, L::kBufferSize>;
+  using BufferSpan = std::span<char, L::kBufferSize>;
+
+  // Called with a temporary stack buffer for pre-allocator uses.
+  void set_buffer(Buffer* buffer) { buffer_ = buffer; }
+
+  // Called with the scratch allocator and StartupData::log.
+  void Allocate(auto& allocator, L& log) {
+    fbl::AllocChecker ac;
+    buffer_ = new (allocator, ac) Buffer;
+    if (!ac.check()) [[unlikely]] {
+      log("out of memory allocating diagnostics buffer\n");
+      __builtin_trap();
+    }
+  }
+
+  BufferSpan get() const {
+    assert(buffer_);
+    return *buffer_;
+  }
+
+ private:
+  Buffer* buffer_ = nullptr;
+};
 
 }  // namespace ld
 

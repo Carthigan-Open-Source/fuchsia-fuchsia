@@ -5,6 +5,8 @@
 #ifndef LIB_C_STDIO_PRINTF_CORE_WRAPPER_H_
 #define LIB_C_STDIO_PRINTF_CORE_WRAPPER_H_
 
+#include <array>
+#include <concepts>
 #include <cstdarg>
 #include <span>
 #include <string_view>
@@ -17,6 +19,12 @@ namespace LIBC_NAMESPACE::printf_core {
 
 enum class PrintfNewline : bool { kNo, kYes };
 
+template <typename T>
+concept PrintfBuffer = requires(T&& buffer) { std::span<char>{std::forward<T>(buffer)}; };
+
+template <typename T>
+concept PrintfVaList = std::same_as<T, std::decay_t<va_list>>;
+
 struct WrapperString {
   const char* data;
   size_t size;
@@ -28,10 +36,10 @@ struct WrapperString {
 int PrintfImpl(int (*write)(WrapperString str, void* hook), void* hook, std::span<char> buffer,
                PrintfNewline newline, const char* format, va_list args);
 
-template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo, typename T>
-inline int Printf(T&& write, const char* format, va_list args) {
-  static_assert(std::is_invocable_r_v<int, T, std::string_view>);
-
+template <PrintfNewline AddNewline = PrintfNewline::kNo, std::invocable<std::string_view> T>
+  requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
+inline int Printf(T&& write, PrintfBuffer auto&& buffer, const char* format,
+                  PrintfVaList auto args) {
   struct Wrapper {
     using Pointable = std::remove_reference_t<T>;
     using Pointee = std::remove_pointer_t<Pointable>;
@@ -82,11 +90,34 @@ inline int Printf(T&& write, const char* format, va_list args) {
     T value;
   } wrapper{std::forward<T>(write)};
 
-  char buffer[BufferSize];
-  return PrintfImpl(Wrapper::Call, wrapper.Erase(), std::span{buffer}, AddNewline, format, args);
+  std::span<char> buffer_span{std::forward<decltype(buffer)>(buffer)};
+  return PrintfImpl(Wrapper::Call, wrapper.Erase(), buffer_span, AddNewline, format, args);
 }
 
-template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo, typename T>
+template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo,
+          std::invocable<std::string_view> T>
+  requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
+inline int Printf(T&& write, const char* format, PrintfVaList auto args) {
+  std::array<char, BufferSize> buffer;
+  return Printf<AddNewline>(std::forward<T>(write), buffer, format, args);
+}
+
+template <PrintfNewline AddNewline = PrintfNewline::kNo, std::invocable<std::string_view> T,
+          PrintfBuffer Buffer>
+  requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
+[[gnu::format(printf, 3, 4)]] inline int Printf(T&& write, Buffer&& buffer, const char* format,
+                                                ...) {
+  va_list args;
+  va_start(args, format);
+  int result =
+      Printf<AddNewline>(std::forward<T>(write), std::forward<Buffer>(buffer), format, args);
+  va_end(args);
+  return result;
+}
+
+template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo,
+          std::invocable<std::string_view> T>
+  requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
 [[gnu::format(printf, 2, 3)]] inline int Printf(T&& write, const char* format, ...) {
   va_list args;
   va_start(args, format);

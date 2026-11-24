@@ -24,6 +24,7 @@ struct StartupData {
   zx::vmo GetLibraryVmo(Diagnostics& diag, std::string_view name) const;
   void ConfigLdsvc(Diagnostics& diag, std::string_view name) const;
 
+  DiagnosticsBuffer<> diagnostics_buffer;
   Log log;
 
   zx::vmar vmar;       // VMAR for allocation and module-loading.

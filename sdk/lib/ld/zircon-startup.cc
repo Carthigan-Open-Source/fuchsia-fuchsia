@@ -5,6 +5,7 @@
 #include <lib/elfldltl/phdr.h>
 #include <lib/elfldltl/vmo.h>
 #include <lib/elfldltl/zircon.h>
+#include <lib/fit/defer.h>
 #include <lib/ld/fuchsia-debugdata.h>
 #include <lib/ld/vmar.h>
 #include <lib/llvm-profdata/llvm-profdata.h>
@@ -95,6 +96,7 @@ LoadExecutableResult LoadExecutable(Diagnostics& diag, StartupData& startup,
 
 [[maybe_unused]] void ProtectData(Diagnostics& diag, const StartupBootstrap& bootstrap,
                                   zx::vmar self) {
+  Diagnostics::gReport_ = nullptr;
   bootstrap.OnWritablePages([&diag, self = std::move(self)](uintptr_t start, size_t size) {
     zx_status_t status = self.protect(ZX_VM_PERM_READ, start, size);
     if (status != ZX_OK) [[unlikely]] {
@@ -146,9 +148,23 @@ ld::Debugdata::Deferred PublishProfdata(Diagnostics& diag, zx::unowned_vmar vmar
   return {};
 }
 
-VmarReservation CreateReservationVmar(Diagnostics& diag, zx::unowned_vmar vmar, size_t page_size) {
+// This needs to be called before the allocators are set up, so only stack can
+// be used.  It thus needs its own buffer for error formatting in the failure
+// cases.  Don't let this function be inlined, so its local stack buffer isn't
+// live for the whole call graph.
+[[gnu::noinline]] VmarReservation CreateReservationVmar(  //
+    StartupData& startup, size_t page_size) {
+  DiagnosticsBuffer<>::Buffer buffer;
+  startup.diagnostics_buffer.set_buffer(&buffer);
+  Diagnostics diag{startup};
+  auto cleanup = fit::defer([&startup, &diag] {
+    CheckErrors(diag);
+    Diagnostics::gReport_ = nullptr;
+    startup.diagnostics_buffer.set_buffer(nullptr);
+  });
+
   zx_info_vmar_t info;
-  zx_status_t status = vmar->get_info(ZX_INFO_VMAR, &info, sizeof(info), nullptr, nullptr);
+  zx_status_t status = startup.vmar.get_info(ZX_INFO_VMAR, &info, sizeof(info), nullptr, nullptr);
   if (status != ZX_OK) [[unlikely]] {
     diag.SystemError("cannot get zx_info_vmar_t for root VMAR: ", elfldltl::ZirconError{status});
     return {};
@@ -157,7 +173,7 @@ VmarReservation CreateReservationVmar(Diagnostics& diag, zx::unowned_vmar vmar, 
   zx_info_vmar_t bottom = VmarBottomHalf(info, page_size);
 
   VmarReservation reservation;
-  auto result = reservation.Init(vmar->borrow(), info, bottom, kReserveVmarFlags);
+  auto result = reservation.Init(startup.vmar.borrow(), info, bottom, kReserveVmarFlags);
   if (result.is_error()) [[unlikely]] {
     diag.SystemError("cannot reserve lower half [", bottom.base, ", ", bottom.base + bottom.len,
                      ") of root VMAR [", info.base, ", ", info.base + info.len,
@@ -194,9 +210,6 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // Read the bootstrap message.
   StartupData startup = ReadBootstrap(zx::unowned_channel{handle});
 
-  // Now that things are bootstrapped, set up the main diagnostics object.
-  Diagnostics diag{startup};
-
   // Reserve the bottom half of the root VMAR to force all allocations and
   // loaded modules into the top half of the address space. This helps
   // facilitate large allocations to be placed into the bottom half of the
@@ -206,9 +219,18 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // reservation (by destroying the child VMAR) when it goes out of scope at
   // the end of StartLd, just before returning to start the executable,
   // ensuring libc has free access to the bottom half of the address space.
-  VmarReservation reserve_vmar =
-      CreateReservationVmar(diag, startup.vmar.borrow(), bootstrap.page_size());
-  CheckErrors(diag);
+  VmarReservation reserve_vmar = CreateReservationVmar(startup, bootstrap.page_size());
+
+  // Set up the allocators.  These objects hold zx::unowned_vmar copies but do
+  // not own the VMAR handle.  The scratch allocator takes advantage of the
+  // reserve_vmar so no additional bookkeeping is required to reclaim it all
+  // when the object goes out of scope and the whole VMAR is destroyed.
+  auto scratch = MakeStartupScratchAllocator(reserve_vmar);
+  auto initial_exec = MakeStartupInitialExecAllocator(startup);
+
+  // Now that things are bootstrapped, set up the main diagnostics object.
+  startup.diagnostics_buffer.Allocate(scratch, startup.log);
+  Diagnostics diag{startup};
 
   // Start publishing profiling data in an instrumented build.  Before this,
   // the instrumentation is updating counters in the data segment.  After this,
@@ -225,13 +247,6 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // will pass this to ld::Debugdata::Forward.
   ld::Debugdata::Deferred debugdata =
       PublishProfdata(diag, startup.vmar.borrow(), bootstrap.self_module().build_id);
-
-  // Set up the allocators.  These objects hold zx::unowned_vmar copies but do
-  // not own the VMAR handle.  The scratch allocator takes advantage of the
-  // reserve_vmar so no additional bookkeeping is required to reclaim it all
-  // when the object goes out of scope and the whole VMAR is destroyed.
-  auto scratch = MakeStartupScratchAllocator(reserve_vmar);
-  auto initial_exec = MakeStartupInitialExecAllocator(startup);
 
   // Load the main executable.
   LoadExecutableResult main =
@@ -280,6 +295,10 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
 
   // Bail out before handoff if any errors have been detected.
   CheckErrors(diag);
+
+  if constexpr (!kProtectData) {
+    Diagnostics::gReport_ = nullptr;
+  }
 
   return {
       .entry = main.entry,

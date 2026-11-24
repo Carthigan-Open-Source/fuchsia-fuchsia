@@ -28,7 +28,7 @@ void DiagnosticsReport::Printf(const char* format, ...) const {
 void DiagnosticsReport::Printf(const char* format, va_list args) const {
   using LIBC_NAMESPACE::printf_core::Printf;
   using LIBC_NAMESPACE::printf_core::PrintfNewline;
-  Printf<Log::kBufferSize, PrintfNewline::kYes>(startup_.log, format, args);
+  Printf<PrintfNewline::kYes>(startup_.log, startup_.diagnostics_buffer.get(), format, args);
 }
 
 template <>

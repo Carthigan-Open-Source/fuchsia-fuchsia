@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <lib/elfldltl/posix.h>
 #include <lib/elfldltl/unique-fd.h>
+#include <lib/fit/defer.h>
 #include <lib/ld/memory.h>
 #include <lib/trivial-allocator/new.h>
 #include <lib/trivial-allocator/posix.h>
@@ -148,12 +149,27 @@ std::pair<StartupModule*, size_t> LoadExecutable(Diagnostics& diag, StartupData&
 }
 
 [[maybe_unused]] void ProtectData(Diagnostics& diag, const StartupBootstrap& bootstrap) {
+  Diagnostics::gReport_ = nullptr;
   bootstrap.OnWritablePages([&diag](uintptr_t start, size_t size) {
     void* const ptr = reinterpret_cast<void*>(start);
     if (mprotect(ptr, size, PROT_READ) != 0) [[unlikely]] {
       diag.SystemError("cannot mprotect dynamic linker data pages", elfldltl::PosixError{errno});
     }
   });
+}
+
+// This runs before the allocators are set up, so it needs its own stack buffer
+// in case bootstrap assertions report an error via direct system calls.
+[[gnu::noinline]] StartupBootstrap DoBootstrap(StartupData& startup, const void* vdso) {
+  DiagnosticsBuffer<>::Buffer buffer;
+  startup.diagnostics_buffer.set_buffer(&buffer);
+  auto clear_buffer = fit::defer([&startup] { startup.diagnostics_buffer.set_buffer(nullptr); });
+
+  auto bootstrap_diag = elfldltl::Diagnostics{
+      DiagnosticsReport(startup),
+      elfldltl::DiagnosticsPanicFlags{},
+  };
+  return StartupBootstrap{bootstrap_diag, vdso, startup.page_size};
 }
 
 }  // namespace
@@ -202,11 +218,7 @@ extern "C" uintptr_t StartLd(StartupStack& stack) {
   // vDSO.  For this, nothing should go wrong so use a diagnostics object that
   // crashes the process at the first error.  But we can still use direct
   // system calls to write error messages.
-  auto bootstrap_diag = elfldltl::Diagnostics{
-      DiagnosticsReport(startup),
-      elfldltl::DiagnosticsPanicFlags{},
-  };
-  StartupBootstrap bootstrap{bootstrap_diag, vdso, startup.page_size};
+  StartupBootstrap bootstrap = DoBootstrap(startup, vdso);
 
   // Check for the LD_DEBUG environment variable.
   for (char** ep = startup.envp; *ep; ++ep) {
@@ -217,13 +229,14 @@ extern "C" uintptr_t StartLd(StartupStack& stack) {
     }
   }
 
-  // Now that things are bootstrapped, set up the main diagnostics object.
-  Diagnostics diag{startup};
-
   // Set up the allocators.
   auto system_page_allocator = MakeStartupSystemPageAllocator(startup);
   auto scratch = MakeStartupScratchAllocator(system_page_allocator);
   auto initial_exec = MakeStartupInitialExecAllocator(system_page_allocator);
+
+  // Now that things are bootstrapped, set up the main diagnostics object.
+  startup.diagnostics_buffer.Allocate(scratch, startup.log);
+  Diagnostics diag{startup};
 
   // "Load" the main executable.  It's usually already loaded by the system
   // program loader before the dynamic linker was loaded, so this really
@@ -255,6 +268,10 @@ extern "C" uintptr_t StartLd(StartupStack& stack) {
 
   // Bail out before handoff if any errors have been detected.
   CheckErrors(diag);
+
+  if constexpr (!kProtectData) {
+    Diagnostics::gReport_ = nullptr;
+  }
 
   return entry;
 }

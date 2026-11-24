@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "startup-diagnostics.h"
 #include "startup-load.h"
 
 namespace ld {
@@ -54,6 +55,9 @@ enum class AuxvTag : uintptr_t {
 
 // This collects the data gleaned from the initial stack and the auxv on it.
 struct StartupData {
+  DiagnosticsBuffer<> diagnostics_buffer;
+  [[no_unique_address]] Log log;
+
   uintptr_t argc = 0;
   char** argv = nullptr;
   char** envp = nullptr;
@@ -61,8 +65,6 @@ struct StartupData {
   size_t page_size = 0;
 
   bool ld_debug = false;
-
-  [[no_unique_address]] Log log;
 };
 
 }  // namespace ld

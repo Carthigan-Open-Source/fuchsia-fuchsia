@@ -485,6 +485,7 @@ shared_library("ld-startup") {
     ":startup-diagnostics",
     ":startup-load",
     ":tlsdesc",
+    "//sdk/lib/fit",
   ]
   if (is_ubsan) {
     deps += [ ":startup-ubsan" ]
@@ -536,6 +537,7 @@ source_set("startup-diagnostics.headers") {
   public_deps = [
     ":headers",
     "//src/lib/elfldltl",
+    "//src/lib/trivial-allocator",
   ]
 }
 
