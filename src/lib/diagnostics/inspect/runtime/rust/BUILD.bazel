@@ -85,6 +85,7 @@ alias(
     actual = ":lib",
     visibility = [
         "//src/connectivity/policy/socket-proxy:__pkg__",
+        "//src/diagnostics/archivist:__pkg__",
         "//src/sys/component_manager:__pkg__",
     ],
 )

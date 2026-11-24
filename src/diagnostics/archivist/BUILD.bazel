@@ -3,11 +3,30 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":archivist-tests"],
+    visibility = ["//src/diagnostics:__pkg__"],
 )
 
 exports_files(
@@ -19,6 +38,7 @@ exports_files(
 fuchsia_prebuilt_package(
     name = "archivist-for-embedding",
     archive = "@gn_targets//src/diagnostics/archivist:archivist-for-embedding",
+    visibility = ["//products/terminal:__pkg__"],
 )
 
 measure_tape(
@@ -26,4 +46,299 @@ measure_tape(
     fidls = ["//sdk/fidl/fuchsia.logger"],
     target_binding = "rust",
     target_types = ["fuchsia.logger/LogMessage"],
+)
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/accessor.rs",
+        "src/archivist.rs",
+        "src/component_lifecycle.rs",
+        "src/configs.rs",
+        "src/constants.rs",
+        "src/diagnostics.rs",
+        "src/error.rs",
+        "src/events/error.rs",
+        "src/events/mod.rs",
+        "src/events/router.rs",
+        "src/events/sources/event_source.rs",
+        "src/events/sources/mod.rs",
+        "src/events/types.rs",
+        "src/formatter.rs",
+        "src/identity.rs",
+        "src/inspect/collector.rs",
+        "src/inspect/container.rs",
+        "src/inspect/mod.rs",
+        "src/inspect/repository.rs",
+        "src/inspect/servers/inspect_sink.rs",
+        "src/inspect/servers/mod.rs",
+        "src/inspect/servers/sample.rs",
+        "src/lib.rs",
+        "src/logs/container.rs",
+        "src/logs/debuglog.rs",
+        "src/logs/error.rs",
+        "src/logs/listener.rs",
+        "src/logs/listener/filter.rs",
+        "src/logs/mod.rs",
+        "src/logs/repository.rs",
+        "src/logs/serial.rs",
+        "src/logs/servers/log.rs",
+        "src/logs/servers/log_flush.rs",
+        "src/logs/servers/log_freeze.rs",
+        "src/logs/servers/log_settings.rs",
+        "src/logs/servers/log_stream.rs",
+        "src/logs/servers/mod.rs",
+        "src/logs/shared_buffer.rs",
+        "src/logs/shared_buffer/cursor.rs",
+        "src/logs/stats.rs",
+        "src/logs/stored_message.rs",
+        "src/logs/testing.rs",
+        "src/pipeline/allowlist.rs",
+        "src/pipeline/mod.rs",
+        "src/pipeline/privacy_pipeline.rs",
+        "src/severity_filter.rs",
+    ],
+    crate_name = "archivist_lib",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:derivative",
+    ],
+    visibility = [":__subpackages__"],
+    deps = [
+        ":archivist-config",
+        ":logmessage_measure_tape",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust",
+        "//sdk/fidl/fuchsia.diagnostics.system:fuchsia.diagnostics.system_rust",
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+        "//sdk/rust/zx",
+        "//sdk/rust/zx-status",
+        "//src/diagnostics/lib/ring-buffer",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/format/rust:lib",
+        # Archivist needs to use InspectSink from itself, so it does not
+        # include the normal inspect/client.shard.cml.
+        "//src/lib/diagnostics/inspect/runtime/rust:unchecked_includes",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/log/encoding/rust",
+        "//src/lib/diagnostics/log/message/rust",
+        "//src/lib/diagnostics/selectors",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl_table_validation",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/fuchsia-url",
+        "//src/lib/trace/rust:trace",
+        "//src/sys/lib/moniker",
+        "//third_party/lz4/rust:lz4",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:ciborium",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:pin-project",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_name = "archivist",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        ":archivist-config",
+        ":lib",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/rust/zx",
+        "//src/diagnostics/lib/ring-buffer",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/log/encoding/rust",
+        "//src/lib/fdio/rust:fdio_zxio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/sys/lib/moniker",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "archivist",
+)
+
+# `required_offers = {}` avoids `--must-offer-dictionary diagnostics` in GN.
+# @bazel2gn:raw_attribute:required_offers = {}
+fx_component_manifest(
+    name = "root-manifest",
+    component_name = "archivist",
+    includes = [
+        "meta/common.shard.cml",
+        "meta/config_capabilities.shard.cml",
+    ],
+    manifest = "meta/archivist.cml",
+    restricted_features = ["dynamic_dictionaries"],
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":root-manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "archivist-for-embedding-manifest",
+    component_name = "archivist-for-embedding",
+    includes = [
+        "meta/common.shard.cml",
+        "meta/embedded_config_capabilities.shard.cml",
+    ],
+    manifest = "meta/archivist-for-embedding.cml",
+    restricted_features = ["dynamic_dictionaries"],
+)
+
+fx_component(
+    name = "archivist-for-embedding-component",
+    compiled_manifest = ":archivist-for-embedding-manifest",
+    deps = [":bin_packaged"],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "archivist-config",
+    cm_label = ":root-manifest",
+)
+
+fx_package(
+    name = "package",
+    package_name = "archivist",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Sets GN `output_name` via `bazel2gn` to match `bin/archivist_lib_lib_test`
+    # in `meta/archivist-unittests.cml`.
+    crate_name = "archivist_lib_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/diagnostics/lib/validating-log-listener",
+        "//src/lib/diagnostics/log/types",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+rustc_test(
+    name = "bin_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":bin",
+    # Sets GN `output_name` via `bazel2gn` to match `bin/archivist_bin_test` in
+    # `meta/archivist-bin-unittests.cml`.
+    crate_name = "archivist_bin_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lib_test_packaged",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "archivist_lib_lib_test",
+)
+
+fx_component_manifest(
+    name = "archivist-unittests-manifest",
+    testonly = True,
+    component_name = "archivist-unittests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:next-vdso.shard.cml",
+    ],
+    manifest = "meta/archivist-unittests.cml",
+)
+
+fx_test_component(
+    name = "archivist-unittests",
+    compiled_manifest = ":archivist-unittests-manifest",
+    deps = [":lib_test_packaged"],
+)
+
+fx_packaged_binary(
+    name = "bin_test_packaged",
+    testonly = True,
+    binary = ":bin_test",
+    binary_name = "archivist_bin_test",
+)
+
+fx_component_manifest(
+    name = "archivist-bin-unittests-manifest",
+    testonly = True,
+    component_name = "archivist-bin-unittests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:next-vdso.shard.cml",
+    ],
+    manifest = "meta/archivist-bin-unittests.cml",
+)
+
+fx_test_component(
+    name = "archivist-bin-unittests",
+    compiled_manifest = ":archivist-bin-unittests-manifest",
+    deps = [":bin_test_packaged"],
+)
+
+fx_package(
+    name = "archivist-tests-package",
+    package_name = "archivist-tests",
+    test_components = [
+        ":archivist-unittests",
+        ":archivist-bin-unittests",
+    ],
+)
+
+fx_test(
+    name = "archivist-tests",
+    package = ":archivist-tests-package",
 )

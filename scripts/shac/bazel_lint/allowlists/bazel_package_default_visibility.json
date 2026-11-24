@@ -698,10 +698,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/diagnostics/archivist/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/diagnostics/validator/inspect/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },

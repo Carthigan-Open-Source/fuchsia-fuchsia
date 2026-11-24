@@ -28,6 +28,7 @@ test_suite(
 test_suite(
     name = "target_tests",
     tests = [
+        "//src/diagnostics/archivist:tests",
         "//src/diagnostics/lib/inspect-fetcher:tests",
         "//src/diagnostics/lib/log-command:tests",
         "//src/diagnostics/lib/redactor:tests",
