@@ -560,9 +560,14 @@ impl Mount {
         })
     }
 
-    /// A namespace node referring to the root of the mount.
-    pub fn root(self: &MountHandle) -> NamespaceNode {
+    /// Namespace node referring to the root of this mount.
+    fn root(self: &MountHandle) -> NamespaceNode {
         NamespaceNode::new(Arc::clone(self), Arc::clone(&self.root))
+    }
+
+    /// Filesystem mounted at this mount point.
+    pub(crate) fn fs(&self) -> &FileSystemHandle {
+        &self.fs
     }
 
     fn kernel(&self) -> Arc<Kernel> {
@@ -821,16 +826,6 @@ impl Mount {
         let mountpoint = mounts_guard.defer_drop(mountpoint);
         let parent_mount = mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount");
         parent_mount.remove_submount(mounts_guard, &mountpoint.mount_hash_key())
-    }
-
-    /// Returns the security state of the fs.
-    pub fn security_state(&self) -> &security::FileSystemState {
-        &self.fs.security_state
-    }
-
-    /// Returns the name of the fs.
-    pub fn fs_name(&self) -> &'static FsStr {
-        self.fs.name()
     }
 
     /// Reconfigures the flags and mount parameters for the `FileSystem` backing this mount point.

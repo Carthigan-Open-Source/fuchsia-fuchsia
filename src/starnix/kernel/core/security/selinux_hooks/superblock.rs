@@ -266,8 +266,8 @@ pub(in crate::security) fn sb_mount(
     let source_sid = current_task_state(current_task).current_sid;
     if flags.contains(MountFlags::REMOUNT) {
         let mount = path.mount_if_root()?;
-        let fs = mount.root().entry.node.fs();
-        let target_sid = fs_sid(&fs)?;
+        let fs = mount.fs();
+        let target_sid = fs_sid(fs)?;
         let audit_context = [current_task.into(), fs.as_ref().into()];
         check_permission(
             permission_check,
@@ -354,7 +354,7 @@ pub(in crate::security) fn sb_remount(
     mount: &Mount,
     new_mount_options: FileSystemMountOptions,
 ) -> Result<(), Errno> {
-    if mount.security_state().state.mount_options != new_mount_options {
+    if mount.fs().security_state.state.mount_options != new_mount_options {
         return error!(EACCES);
     }
     Ok(())
@@ -429,8 +429,8 @@ pub(in crate::security) fn sb_umount(
 ) -> Result<(), Errno> {
     let source_sid = current_task_state(current_task).current_sid;
     let mount = node.mount_if_root()?;
-    let fs = mount.root().entry.node.fs();
-    let target_sid = fs_sid(&fs)?;
+    let fs = mount.fs();
+    let target_sid = fs_sid(fs)?;
     let audit_context = [current_task.into(), fs.as_ref().into()];
     check_permission(
         permission_check,
