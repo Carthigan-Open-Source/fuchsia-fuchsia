@@ -224,7 +224,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/adc/drivers/adc:package",
+            "package_target": "//src/devices/adc/drivers/adc:package",
             "driver_components": ["meta/adc.cm"],
         },
         {

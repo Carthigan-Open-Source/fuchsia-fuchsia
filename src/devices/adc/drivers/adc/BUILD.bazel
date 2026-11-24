@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "target_tests",
+    tests = [":adc-test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":adc_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "adc_dml",
+    dml = "meta/adc.dml",
+    driver_name = "adc",
+)
+
+dml_parser_cc_library(
+    name = "adc_dml_parser",
+    dml = ":adc_dml",
+)
+
+driver_bind_bytecode(
+    name = "adc_bind",
+    bind_output = "adc.bindbc",
+    dml = ":adc_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_bind_bytecode_test(
+    name = "adc_bind_test",
+    bytecode = ":adc_bind",
+    test_specification = "meta/test_bind.json",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["adc.cc"],
+    hdrs = ["adc.h"],
+    implementation_deps = [":adc_dml_parser"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp",
+        "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/bind/fuchsia.adc:fuchsia.adc_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "adc_driver",
+    output_name = "adc",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "adc",
+    dml = ":adc_dml",
+    deps = [
+        ":adc_bind",
+        ":adc_driver",
+    ],
+)
+
+# Included in the `bootstrap` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "adc",
+    components = [":adc"],
+    visibility = ["//bundles/assembly:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "adc_test_bin",
+    srcs = ["adc-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/fidl-metadata",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "adc-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":adc_test_bin"],
+)

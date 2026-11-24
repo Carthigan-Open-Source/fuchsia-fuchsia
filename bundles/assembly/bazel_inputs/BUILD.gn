@@ -150,7 +150,6 @@ group("bootstrap") {
     "//bundles/assembly/bazel_inputs/src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/kernel-args-forwarder:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/devices/adc/drivers/adc:package",
     "//bundles/assembly/bazel_inputs/src/devices/clock/drivers/clock:package",
     "//bundles/assembly/bazel_inputs/src/devices/gpio/drivers/gpio:package",
     "//bundles/assembly/bazel_inputs/src/devices/i2c/drivers/i2c:package",

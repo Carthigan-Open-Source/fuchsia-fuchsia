@@ -6,14 +6,13 @@
 
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.adcimpl/cpp/driver/fidl.h>
-#include <lib/ddk/metadata.h>
+#include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 
 #include <algorithm>
 #include <cmath>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/driver/metadata/cpp/metadata_server.h>
 
 #include "src/devices/lib/fidl-metadata/adc.h"
 
