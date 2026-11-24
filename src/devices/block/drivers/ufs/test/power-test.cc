@@ -3008,22 +3008,19 @@ class UfsPdevPowerTest : public ::testing::Test {
           fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
       auto [runner_client, runner_server] =
           fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
-      auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
       fuchsia_power_broker::DependencyToken token;
       ASSERT_OK(zx::event::create(0, &token));
 
       fuchsia_driver_framework::PowerElementArgs local_args;
       local_args.control_client() = std::move(control_client);
       local_args.runner_server() = std::move(runner_server);
-      local_args.lessor_client() = std::move(lessor_client);
       local_args.token() = std::move(token);
       power_args = std::move(local_args);
 
       driver_test_.RunInEnvironmentTypeContext(
-          [control = std::move(control_server), runner = std::move(runner_client),
-           lessor = std::move(lessor_server)](UfsPdevEnvironment& env) mutable {
-            env.power_broker().AddHardwarePowerElement(std::move(control), std::move(runner),
-                                                       std::move(lessor));
+          [control = std::move(control_server),
+           runner = std::move(runner_client)](UfsPdevEnvironment& env) mutable {
+            env.power_broker().AddHardwarePowerElement(std::move(control), std::move(runner));
           });
     }
 

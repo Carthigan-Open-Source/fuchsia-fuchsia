@@ -50,23 +50,20 @@ void UfsTest::StartDriver(bool supply_power_framework) {
         fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
     auto [element_runner_client, element_runner_server] =
         fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
-    auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
     fuchsia_power_broker::DependencyToken element_token;
     ASSERT_OK(zx::event::create(0, &element_token));
 
     fuchsia_driver_framework::PowerElementArgs local_power_args;
     local_power_args.control_client() = std::move(element_control_client);
     local_power_args.runner_server() = std::move(element_runner_server);
-    local_power_args.lessor_client() = std::move(lessor_client);
     local_power_args.token() = std::move(element_token);
     power_args = std::move(local_power_args);
 
     driver_test().RunInEnvironmentTypeContext(
         [control_server = std::move(element_control_server),
-         runner_client = std::move(element_runner_client),
-         lessor_server = std::move(lessor_server)](Environment &env) mutable {
-          env.power_broker().AddHardwarePowerElement(
-              std::move(control_server), std::move(runner_client), std::move(lessor_server));
+         runner_client = std::move(element_runner_client)](Environment &env) mutable {
+          env.power_broker().AddHardwarePowerElement(std::move(control_server),
+                                                     std::move(runner_client));
         });
   }
 

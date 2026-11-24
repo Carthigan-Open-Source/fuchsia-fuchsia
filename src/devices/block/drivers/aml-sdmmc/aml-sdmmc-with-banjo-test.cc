@@ -156,37 +156,6 @@ class TestAmlSdmmcWithBanjo : public AmlSdmmcWithBanjo {
   std::optional<fdf::MmioView> view_;
 };
 
-class FakeLessor : public fidl::Server<fuchsia_power_broker::Lessor> {
- public:
-  void AddSideEffect(fit::function<void()> side_effect) { side_effect_ = std::move(side_effect); }
-
-  void Lease(LeaseRequest& req, LeaseCompleter::Sync& completer) override {
-    if (side_effect_) {
-      side_effect_();
-    }
-
-    auto [lease_control_client_end, lease_control_server_end] =
-        fidl::Endpoints<fuchsia_power_broker::LeaseControl>::Create();
-    completer.Reply(fit::success(std::move(lease_control_client_end)));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {}
-
- private:
-  fit::function<void()> side_effect_;
-};
-
-class PowerElement {
- public:
-  explicit PowerElement(
-      fidl::ServerBindingRef<fuchsia_power_broker::ElementControl> element_control,
-      fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor)
-      : element_control_(std::move(element_control)), lessor_(std::move(lessor)) {}
-  fidl::ServerBindingRef<fuchsia_power_broker::ElementControl> element_control_;
-  fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor_;
-};
-
 class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology> {
  public:
   fidl::ProtocolHandler<fuchsia_power_broker::Topology> CreateHandler() {
@@ -208,8 +177,7 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology> {
 
   void AddHardwarePowerElement(
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control_server_end,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_server_end) {
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end) {
     // Instantiate (fake) element control implementation.
     auto element_control_impl = std::make_unique<FakeElementControl>();
     hardware_power_element_control_ = element_control_impl.get();
@@ -220,30 +188,19 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology> {
             [](FakeElementControl* impl, fidl::UnbindInfo info,
                fidl::ServerEnd<fuchsia_power_broker::ElementControl> server_end) mutable {});
 
-    // Instantiate (fake) lessor implementation.
-    auto lessor_impl = std::make_unique<FakeLessor>();
-    hardware_power_lessor_ = lessor_impl.get();
-    fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor_binding =
-        fidl::BindServer<fuchsia_power_broker::Lessor>(
-            fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(lessor_server_end),
-            std::move(lessor_impl),
-            [](FakeLessor* impl, fidl::UnbindInfo info,
-               fidl::ServerEnd<fuchsia_power_broker::Lessor> server_end) mutable {});
-
     hardware_power_element_runner_client_ = fidl::Client<fuchsia_power_broker::ElementRunner>(
         std::move(element_runner_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
 
-    servers_.emplace_back(std::move(element_control_binding), std::move(lessor_binding));
+    servers_.emplace_back(std::move(element_control_binding));
   }
 
-  FakeLessor* hardware_power_lessor_ = nullptr;
   fidl::Client<fuchsia_power_broker::ElementRunner> hardware_power_element_runner_client_;
   FakeElementControl* hardware_power_element_control_ = nullptr;
 
  private:
   fidl::ServerBindingGroup<fuchsia_power_broker::Topology> bindings_;
 
-  std::vector<PowerElement> servers_;
+  std::vector<fidl::ServerBindingRef<fuchsia_power_broker::ElementControl>> servers_;
 };
 
 class AmlSdmmcTestEnvironment : public fdf_testing::Environment {
@@ -339,7 +296,6 @@ class AmlSdmmcWithBanjoTest : public zxtest::Test {
           fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
       auto [element_runner_client, element_runner_server] =
           fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
-      auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
       fuchsia_power_broker::DependencyToken element_token;
       fuchsia_power_broker::DependencyToken element_token_copy;
       EXPECT_OK(zx::event::create(0, &element_token));
@@ -348,17 +304,15 @@ class AmlSdmmcWithBanjoTest : public zxtest::Test {
       fuchsia_driver_framework::PowerElementArgs local_power_args;
       local_power_args.control_client() = std::move(element_control_client);
       local_power_args.runner_server() = std::move(element_runner_server);
-      local_power_args.lessor_client() = std::move(lessor_client);
       local_power_args.token() = std::move(element_token_copy);
 
       power_args = std::move(local_power_args);
 
       driver_test().RunInEnvironmentTypeContext(
           [control_server = std::move(element_control_server),
-           runner_client = std::move(element_runner_client),
-           lessor_server = std::move(lessor_server)](AmlSdmmcTestEnvironment& env) mutable {
-            env.power_broker().AddHardwarePowerElement(
-                std::move(control_server), std::move(runner_client), std::move(lessor_server));
+           runner_client = std::move(element_runner_client)](AmlSdmmcTestEnvironment& env) mutable {
+            env.power_broker().AddHardwarePowerElement(std::move(control_server),
+                                                       std::move(runner_client));
           });
     }
 

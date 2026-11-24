@@ -65,48 +65,14 @@ class FakeCpuElementManager
   zx::event dependency_token_;
 };
 
-class FakeLessor : public fidl::Server<fuchsia_power_broker::Lessor> {
- public:
-  void AddSideEffect(fit::function<void()> side_effect) { side_effect_ = std::move(side_effect); }
-
-  void Lease(fuchsia_power_broker::LessorLeaseRequest& req,
-             LeaseCompleter::Sync& completer) override {
-    if (side_effect_) {
-      side_effect_();
-    }
-
-    auto [lease_control_client_end, lease_control_server_end] =
-        fidl::Endpoints<fuchsia_power_broker::LeaseControl>::Create();
-    completer.Reply(fit::success(std::move(lease_control_client_end)));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {}
-
- private:
-  fit::function<void()> side_effect_;
-};
-
-class PowerElement {
- public:
-  explicit PowerElement(
-      fidl::ServerBindingRef<fuchsia_power_broker::ElementControl> element_control,
-      fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor)
-      : element_control_(std::move(element_control)), lessor_(std::move(lessor)) {}
-
-  fidl::ServerBindingRef<fuchsia_power_broker::ElementControl> element_control_;
-  fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor_;
-};
-
 // Stands in for Power Broker on the far side of the power element that driver_manager creates for
 // the node and passes to the driver through DriverStartArgs.power_element_args: it serves the
-// ElementControl/Lessor ends and keeps the ElementRunner client so tests can issue SetLevel().
+// ElementControl end and keeps the ElementRunner client so tests can issue SetLevel().
 class FakePowerBroker {
  public:
   void AddHardwarePowerElement(
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control_server_end,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_server_end) {
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end) {
     // Instantiate (fake) element control implementation.
     auto element_control_impl = std::make_unique<FakeElementControl>();
     fidl::ServerBindingRef<fuchsia_power_broker::ElementControl> element_control_binding =
@@ -115,16 +81,6 @@ class FakePowerBroker {
             std::move(element_control_server_end), std::move(element_control_impl),
             [](FakeElementControl* impl, fidl::UnbindInfo info,
                fidl::ServerEnd<fuchsia_power_broker::ElementControl> server_end) mutable {});
-
-    // Instantiate (fake) lessor implementation.
-    auto lessor_impl = std::make_unique<FakeLessor>();
-    hardware_power_lessor_ = lessor_impl.get();
-    fidl::ServerBindingRef<fuchsia_power_broker::Lessor> lessor_binding =
-        fidl::BindServer<fuchsia_power_broker::Lessor>(
-            fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(lessor_server_end),
-            std::move(lessor_impl),
-            [](FakeLessor* impl, fidl::UnbindInfo info,
-               fidl::ServerEnd<fuchsia_power_broker::Lessor> server_end) mutable {});
 
     hardware_power_element_runner_client_ = fidl::Client<fuchsia_power_broker::ElementRunner>(
         std::move(element_runner_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
@@ -140,14 +96,13 @@ class FakePowerBroker {
               }
             });
 
-    servers_.emplace_back(std::move(element_control_binding), std::move(lessor_binding));
+    servers_.emplace_back(std::move(element_control_binding));
   }
 
-  FakeLessor* hardware_power_lessor_ = nullptr;
   fidl::Client<fuchsia_power_broker::ElementRunner> hardware_power_element_runner_client_;
 
  private:
-  std::vector<PowerElement> servers_;
+  std::vector<fidl::ServerBindingRef<fuchsia_power_broker::ElementControl>> servers_;
 };
 
 class TestUfs : public UfsPci {

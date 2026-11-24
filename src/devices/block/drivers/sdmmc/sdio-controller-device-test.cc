@@ -171,14 +171,11 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
 
   void AddHardwarePowerElement(
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control_server_end,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_server_end) {
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end) {
     element_control_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                          std::move(element_control_server_end), this,
                                          fidl::kIgnoreBindingClosure);
     element_runner_client_ends_.push_back(std::move(element_runner_client_end));
-    lessor_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                std::move(lessor_server_end), this, fidl::kIgnoreBindingClosure);
   }
 
  private:
@@ -458,7 +455,6 @@ class SdioControllerDeviceTest : public ::testing::Test {
           fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
       auto [element_runner_client, element_runner_server] =
           fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
-      auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
       fuchsia_power_broker::DependencyToken element_token;
       fuchsia_power_broker::DependencyToken element_token_copy;
       EXPECT_OK(zx::event::create(0, &element_token));
@@ -467,17 +463,15 @@ class SdioControllerDeviceTest : public ::testing::Test {
       fuchsia_driver_framework::PowerElementArgs local_power_args;
       local_power_args.control_client() = std::move(element_control_client);
       local_power_args.runner_server() = std::move(element_runner_server);
-      local_power_args.lessor_client() = std::move(lessor_client);
       local_power_args.token() = std::move(element_token);
 
       power_args = std::move(local_power_args);
 
       driver_test().RunInEnvironmentTypeContext<void>(
           [control_server = std::move(element_control_server),
-           runner_client = std::move(element_runner_client),
-           lessor_server = std::move(lessor_server)](Environment& env) mutable {
-            env.fake_power_broker().AddHardwarePowerElement(
-                std::move(control_server), std::move(runner_client), std::move(lessor_server));
+           runner_client = std::move(element_runner_client)](Environment& env) mutable {
+            env.fake_power_broker().AddHardwarePowerElement(std::move(control_server),
+                                                            std::move(runner_client));
           });
     }
 
