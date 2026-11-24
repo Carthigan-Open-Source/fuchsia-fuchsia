@@ -22,8 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <fbl/auto_lock.h>
@@ -169,7 +171,7 @@ fit::result<fidl::OneWayError> SetModulesInfo(
 // Note: this implementation currently relies on `thread_local` to
 // track the allocated bytes and thresholds, which means that each
 // thread implements a different Poisson process.
-memory_sampler::PoissonSampler& GetNonDeterministicPoissonSampler() {
+memory_sampler::PoissonSampler& GetPoissonSampler() {
   thread_local memory_sampler::PoissonSampler sampler{
       []
       // Return a sampling interval fit for the current level of congestion.
@@ -188,8 +190,7 @@ memory_sampler::PoissonSampler& GetNonDeterministicPoissonSampler() {
 namespace memory_sampler {
 
 Recorder* Recorder::InitInPlace(
-    void* storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end,
-    std::function<PoissonSampler&()> get_poisson_sampler) {
+    void* storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end) {
   if (client_end.is_error() || IsChannelPeerClosed(client_end.value())) {
     return nullptr;
   }
@@ -212,15 +213,13 @@ Recorder* Recorder::InitInPlace(
     return nullptr;
   }
 
-  return new (storage)
-      Recorder(std::move(client), std::move(client_socket), std::move(get_poisson_sampler));
+  return new (storage) Recorder(std::move(client), std::move(client_socket));
 }
 
 // Upon connecting, transmits the memory layout of the current process.
 void Recorder::InitSingletonOnce() {
   alignas(Recorder) static std::byte storage[sizeof(Recorder)];
-  Recorder* recorder = InitInPlace(storage, component::Connect<fuchsia_memory_sampler::Sampler>(),
-                                   GetNonDeterministicPoissonSampler);
+  Recorder* recorder = InitInPlace(storage, component::Connect<fuchsia_memory_sampler::Sampler>());
   if (recorder != nullptr) {
     // Only set the singleton once all allocations are done, to avoid a deadlock.
     singleton.store(recorder, std::memory_order_release);
@@ -525,27 +524,29 @@ void Recorder::ApplyBackpressure() {
 }
 
 Recorder::Recorder(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, zx::socket socket,
-                   std::function<PoissonSampler&()> get_poisson_sampler, bool is_disabled)
-    : client_(std::move(client)),
-      socket_(std::move(socket)),
-      is_disabled_(is_disabled),
-      GetPoissonSampler(std::move(get_poisson_sampler)) {}
+                   bool is_disabled)
+    : client_(std::move(client)), socket_(std::move(socket)), is_disabled_(is_disabled) {}
+
+void Recorder::SetPoissonSamplerForTesting(PoissonSampler sampler) {
+  GetPoissonSampler() = std::move(sampler);
+}
 
 Recorder Recorder::CreateRecorderForTesting(
-    fidl::SyncClient<fuchsia_memory_sampler::Sampler> client,
-    std::function<PoissonSampler&()> get_poisson_sampler, bool use_socket) {
+    fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, PoissonSampler sampler,
+    [[maybe_unused]] bool use_socket) {
+  SetPoissonSamplerForTesting(std::move(sampler));
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
   if (use_socket) {
     zx::socket client_socket, server_socket;
     if (IsChannelPeerClosed(client.client_end()) ||
         zx::socket::create(ZX_SOCKET_DATAGRAM, &client_socket, &server_socket) != ZX_OK ||
         client->SetSharedSocket({{.socket = std::move(server_socket)}}).is_error()) {
-      return Recorder{{}, {}, std::move(get_poisson_sampler), /*is_disabled=*/true};
+      return Recorder{{}, {}, /*is_disabled=*/true};
     }
-    return Recorder{std::move(client), std::move(client_socket), std::move(get_poisson_sampler)};
+    return Recorder{std::move(client), std::move(client_socket)};
   }
 #endif
-  return Recorder{std::move(client), zx::socket{}, std::move(get_poisson_sampler)};
+  return Recorder{std::move(client), zx::socket{}};
 }
 }  // namespace memory_sampler
 #endif  // FUCHSIA_API_LEVEL_AT_LEAST(29)

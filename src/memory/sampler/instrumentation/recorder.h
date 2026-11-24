@@ -50,12 +50,12 @@ class Recorder {
   void MaybeForgetAllocation(void *address) __TA_EXCLUDES(&lock_);
 
   // Convenience factory method for use in tests. This eschews the
-  // singleton interface, and supports providing a custom FIDL
-  // client. It does not perform any of the initialisations handled by
-  // the singleton interface. This should not be used outside of tests.
+  // singleton interface, supports providing a custom FIDL client, and
+  // resets the calling thread's `PoissonSampler` with `sampler`. It
+  // does not perform any of the initialisations handled by the
+  // singleton interface. This should not be used outside of tests.
   static Recorder CreateRecorderForTesting(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client,
-                                           std::function<PoissonSampler &()> get_poisson_sampler,
-                                           bool use_socket = true);
+                                           PoissonSampler sampler, bool use_socket = true);
 
   // The average count of bytes allocated between two samples.
   static constexpr uint64_t kDefaultSamplingIntervalBytes = static_cast<uint64_t>(128 * 1024);
@@ -84,12 +84,12 @@ class Recorder {
   friend struct RecorderTestPeer;
 
   Recorder(fidl::SyncClient<fuchsia_memory_sampler::Sampler> client, zx::socket socket,
-           std::function<PoissonSampler &()> get_poisson_sampler, bool is_disabled = false);
+           bool is_disabled = false);
   // Initializes a Recorder in `storage` and transmits the initial module map,
   // returning nullptr if connecting or initial setup fails.
   static Recorder *InitInPlace(
-      void *storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end,
-      std::function<PoissonSampler &()> get_poisson_sampler);
+      void *storage, zx::result<fidl::ClientEnd<fuchsia_memory_sampler::Sampler>> client_end);
+  static void SetPoissonSamplerForTesting(PoissonSampler sampler);
   // Initializes the singleton into statically-allocated storage.
   static void InitSingletonOnce();
   fbl::Mutex lock_;
@@ -99,7 +99,6 @@ class Recorder {
   std::atomic<bool> peer_signaled_{false};
   std::atomic<uint64_t> current_sampling_interval_bytes_{kDefaultSamplingIntervalBytes};
   AllocationTable recorded_allocations_;
-  std::function<PoissonSampler &()> GetPoissonSampler;
 
   // Records an allocation's address and size and communicates it to
   // the profiler. Returns true if the allocation was successfully recorded.
