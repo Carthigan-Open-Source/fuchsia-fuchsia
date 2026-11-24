@@ -70,7 +70,12 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal(callback, None, TmpFs::new_fs, KernelFeatures::default())
+    spawn_kernel_and_run_internal(
+        callback,
+        TestSeLinuxConfig::Disabled,
+        TmpFs::new_fs,
+        KernelFeatures::default(),
+    )
 }
 
 /// Create and run a kernel with non-default feature settings.
@@ -82,7 +87,7 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal(callback, None, TmpFs::new_fs, features)
+    spawn_kernel_and_run_internal(callback, TestSeLinuxConfig::Disabled, TmpFs::new_fs, features)
 }
 
 /// Create a Kernel object and run the given synchronous callback in the init process for that kernel.
@@ -96,7 +101,7 @@ where
 {
     spawn_kernel_and_run_internal_sync(
         callback,
-        None,
+        TestSeLinuxConfig::Disabled,
         TmpFs::new_fs,
         KernelFeatures::default(),
         SchedulerManager::empty_for_tests(),
@@ -114,7 +119,7 @@ where
 {
     spawn_kernel_and_run_internal_sync(
         callback,
-        None,
+        TestSeLinuxConfig::Disabled,
         TmpFs::new_fs,
         KernelFeatures::default(),
         scheduler,
@@ -131,7 +136,17 @@ where
     F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    spawn_kernel_and_run_internal(callback, None, create_pkgfs, KernelFeatures::default())
+    spawn_kernel_and_run_internal(
+        callback,
+        TestSeLinuxConfig::Disabled,
+        create_pkgfs,
+        KernelFeatures::default(),
+    )
+}
+
+enum TestSeLinuxConfig {
+    Disabled,
+    Enabled { inspect_node: fuchsia_inspect::Node },
 }
 
 /// Variant of `spawn_kernel_and_run()` that configures the kernel with SELinux enabled.
@@ -144,28 +159,41 @@ where
     F: AsyncFnOnce(&mut CurrentTask, &SecurityServer) -> R + Send + Sync + 'static,
     R: Send + Sync + 'static,
 {
-    let security_server = SecurityServer::new_default();
-    let security_server_for_callback = security_server.clone();
+    spawn_kernel_with_selinux_and_inspect_node(fuchsia_inspect::Node::default(), callback).await
+}
+
+/// Variant of `spawn_kernel_with_selinux_and_run()` that attaches the test kernel's Inspect state
+/// to `inspect_node`.
+pub(crate) async fn spawn_kernel_with_selinux_and_inspect_node<F, R>(
+    inspect_node: fuchsia_inspect::Node,
+    callback: F,
+) -> R
+where
+    F: AsyncFnOnce(&mut CurrentTask, &SecurityServer) -> R + Send + Sync + 'static,
+    R: Send + Sync + 'static,
+{
     spawn_kernel_and_run_internal(
         async move |current_task| {
             let null_file =
                 Anon::new_file(current_task, Box::new(DevNull), OpenFlags::empty(), "[null]")
                     .expect("create null file for selinuxfs");
             security::selinuxfs_init_null(current_task, &null_file);
-            callback(current_task, &security_server_for_callback).await
+            let kernel = current_task.kernel().clone();
+            let security_server = security::testing::security_server(&kernel.security_state)
+                .expect("kernel was created with SELinux enabled");
+            callback(current_task, security_server).await
         },
-        Some(security_server),
+        TestSeLinuxConfig::Enabled { inspect_node },
         TmpFs::new_fs,
         KernelFeatures::default(),
     )
     .await
 }
 
-/// Create a Kernel object, with the optional caller-supplied `security_server`, and run the given
-/// callback in the init process for that kernel.
+/// Create a Kernel object and run the given callback in the init process for that kernel.
 fn spawn_kernel_and_run_internal<F, FS, R>(
     callback: F,
-    security_server: Option<Arc<SecurityServer>>,
+    selinux: TestSeLinuxConfig,
     fs_factory: FS,
     features: KernelFeatures,
 ) -> impl Future<Output = R>
@@ -176,18 +204,18 @@ where
 {
     spawn_kernel_and_run_internal_sync(
         move |current_task| LocalExecutor::default().run_singlethreaded(callback(current_task)),
-        security_server,
+        selinux,
         fs_factory,
         features,
         SchedulerManager::empty_for_tests(),
     )
 }
 
-/// Create a Kernel object, with the optional caller-supplied `security_server`, and run the given
-/// synchronous callback in the init process for that kernel.
+/// Create a Kernel object and run the given synchronous callback in the init process for that
+/// kernel.
 fn spawn_kernel_and_run_internal_sync<F, FS, R>(
     callback: F,
-    security_server: Option<Arc<SecurityServer>>,
+    selinux: TestSeLinuxConfig,
     fs_factory: FS,
     features: KernelFeatures,
     scheduler: SchedulerManager,
@@ -197,7 +225,7 @@ where
     F: FnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
     FS: FnOnce(&Kernel) -> FileSystemHandle,
 {
-    let kernel = create_test_kernel(security_server, features, scheduler);
+    let kernel = create_test_kernel(selinux, features, scheduler);
     let init_task = create_test_init_task(&kernel, fs_factory);
     fasync::unblock(move || {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -219,10 +247,16 @@ where
 }
 
 fn create_test_kernel(
-    security_server: Option<Arc<SecurityServer>>,
+    selinux: TestSeLinuxConfig,
     features: KernelFeatures,
     scheduler: SchedulerManager,
 ) -> Arc<Kernel> {
+    let (selinux_enabled, inspect_node) = match selinux {
+        TestSeLinuxConfig::Disabled => (false, fuchsia_inspect::Node::default()),
+        TestSeLinuxConfig::Enabled { inspect_node } => (true, inspect_node),
+    };
+    let security_state =
+        security::kernel_init_security(selinux_enabled, String::new(), Vec::new(), &inspect_node);
     Kernel::new(
         b"".into(),
         features,
@@ -230,8 +264,8 @@ fn create_test_kernel(
         ContainerNamespace::new(),
         scheduler,
         None,
-        fuchsia_inspect::Node::default(),
-        security::testing::kernel_state(security_server),
+        inspect_node,
+        security_state,
         /* time_adjustment_proxy=*/ None,
         /* device_tree=*/ None,
     )

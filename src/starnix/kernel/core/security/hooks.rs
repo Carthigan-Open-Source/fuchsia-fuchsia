@@ -2612,21 +2612,11 @@ pub fn creds_start_internal_operation(current_task: &CurrentTask) -> Arc<Credent
 }
 
 pub mod testing {
-    use super::{Arc, KernelState, SecurityServer, selinux_hooks};
-    use starnix_sync::LockDepMutex;
-    use std::sync::OnceLock;
+    use super::{KernelState, SecurityServer};
 
-    /// Used by Starnix' `testing.rs` to create `KernelState` wrapping a test-
-    /// supplied `SecurityServer`.
-    pub fn kernel_state(security_server: Option<Arc<SecurityServer>>) -> KernelState {
-        let state = security_server.map(|server| selinux_hooks::KernelState {
-            server,
-            pending_file_systems: LockDepMutex::default(),
-            selinuxfs_null: OnceLock::default(),
-            has_policy: false.into(),
-            _inspect_node: fuchsia_inspect::Node::default(),
-        });
-        KernelState { state }
+    /// Returns a reference to the `SecurityServer` owned by `kernel_state`, if enabled.
+    pub fn security_server(kernel_state: &KernelState) -> Option<&SecurityServer> {
+        Some(&kernel_state.state.as_ref()?.server)
     }
 }
 

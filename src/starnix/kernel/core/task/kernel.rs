@@ -1695,6 +1695,9 @@ mod test {
                     ..Default::default()
                 },
             ]);
+            let inspect_node = fuchsia_inspect::Node::default();
+            let security_state =
+                security::kernel_init_security(false, String::new(), Vec::new(), &inspect_node);
             let kernel = Kernel::new(
                 b"".into(),
                 KernelFeatures::default(),
@@ -1702,8 +1705,8 @@ mod test {
                 container_namespace,
                 SchedulerManager::empty_for_tests(),
                 None,
-                fuchsia_inspect::Node::default(),
-                security::testing::kernel_state(None),
+                inspect_node,
+                security_state,
                 /* time_adjustment_proxy = */ None,
                 /* device_tree = */ None,
             )
@@ -1820,6 +1823,13 @@ mod test {
                     ..Default::default()
                 },
             ]);
+            let real_inspect_node = fuchsia_inspect::Node::default();
+            let real_security_state = security::kernel_init_security(
+                false,
+                String::new(),
+                Vec::new(),
+                &real_inspect_node,
+            );
             let real_kernel = Kernel::new(
                 b"".into(),
                 KernelFeatures::default(),
@@ -1827,8 +1837,8 @@ mod test {
                 real_ns,
                 SchedulerManager::empty_for_tests(),
                 None,
-                fuchsia_inspect::Node::default(),
-                security::testing::kernel_state(None),
+                real_inspect_node,
+                real_security_state,
                 /* time_adjustment_proxy = */ None,
                 /* device_tree = */ None,
             )

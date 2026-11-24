@@ -399,17 +399,6 @@ fn check_self_permission(
     )
 }
 
-async fn create_inspect_values(
-    security_server: Arc<SecurityServer>,
-) -> Result<fuchsia_inspect::Inspector, anyhow::Error> {
-    let inspector = fuchsia_inspect::Inspector::default();
-
-    let policy_bytes: u64 = security_server.binary_policy_size().unwrap_or(0).try_into()?;
-    inspector.root().record_uint("policy_bytes", policy_bytes);
-
-    Ok(inspector)
-}
-
 /// Returns the security state structure for the kernel.
 pub(super) fn kernel_init_security(
     options: String,
@@ -418,17 +407,14 @@ pub(super) fn kernel_init_security(
 ) -> KernelState {
     let server = SecurityServer::new(options, exceptions);
     let inspect_node = inspect_node.create_child("selinux");
-
-    let server_for_inspect = server.clone();
-    inspect_node.record_lazy_values("server", move || {
-        Box::pin(create_inspect_values(server_for_inspect.clone()))
-    });
+    let policy_bytes = inspect_node.create_uint("policy_bytes", 0);
 
     KernelState {
         server,
         pending_file_systems: LockDepMutex::default(),
         selinuxfs_null: OnceLock::default(),
         has_policy: false.into(),
+        policy_bytes,
         _inspect_node: inspect_node,
     }
 }
@@ -446,14 +432,17 @@ pub(super) struct KernelState {
         LockDepMutex<IndexSet<WeakKey<FileSystem>>, SeLinuxPendingFileSystemsLock>,
 
     /// True when the `server` has a policy loaded.
-    pub(super) has_policy: AtomicBool,
+    has_policy: AtomicBool,
 
     /// Stashed reference to "/sys/fs/selinux/null" used for replacing inaccessible file descriptors
     /// with a null file.
-    pub(super) selinuxfs_null: OnceLock<FileHandle>,
+    selinuxfs_null: OnceLock<FileHandle>,
+
+    /// Inspect property recording the size in bytes of the currently loaded binary policy.
+    policy_bytes: fuchsia_inspect::UintProperty,
 
     /// Inspect node through which SELinux status is exposed.
-    pub(super) _inspect_node: fuchsia_inspect::Node,
+    _inspect_node: fuchsia_inspect::Node,
 }
 
 impl KernelState {
