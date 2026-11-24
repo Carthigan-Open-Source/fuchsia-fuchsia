@@ -827,11 +827,10 @@ function main {
       # binaries or tests.
       local ninja_targets=()
       if [[ -n "${has_bazel_fuchsia_platform_flag}" ]]; then
+        # Use GN's label aliases rather than internal phony/ paths: GN omits
+        # phony/ targets for empty groups, while always emitting label aliases.
         ninja_targets+=(
-          phony/zircon/public/sysroot_sdk/sysroot_for_fuchsia_platform
-          # Use GN's label alias rather than the phony/ path: GN omits the
-          # phony/ target when the group has no deps, while always emitting
-          # the label alias.
+          zircon/public/sysroot_sdk:sysroot_for_fuchsia_platform
           build/bazel/target_tests:target_tests.bazel_inputs
         )
       fi
