@@ -2043,6 +2043,9 @@ where
             resize_vec_no_zeroing(vec, len);
         }
     } else {
+        if len > vec.len() {
+            vec.reserve_exact(len - vec.len());
+        }
         vec.resize_with(len, T::Owned::new_empty);
     }
     // Safety: `vec` has `len` elements based on the above code.
@@ -4178,6 +4181,17 @@ mod test {
             )
             .expect("Decoding failed");
             assert_eq!(EpitaphBody { error: Err(zx_status::Status::UNAVAILABLE) }, out);
+        }
+    }
+
+    #[test]
+    fn decode_vector_reserves_exact_capacity() {
+        type VecOfStrings = UnboundedVector<UnboundedString>;
+        for ctx in CONTEXTS {
+            let decoded: Vec<String> =
+                encode_decode::<VecOfStrings>(ctx, &["only".to_string()][..]);
+            assert_eq!(decoded, vec!["only".to_string()]);
+            assert_eq!(decoded.capacity(), 1);
         }
     }
 }
