@@ -16,9 +16,51 @@ fuchsia_unittest_package("fuchsia-sync-tests-no-detect-cycles-pkg") {
   deps = [ ":fuchsia-sync-tests-no-detect-cycles" ]
 }
 
+if (is_host) {
+  rustc_test("fuchsia-sync-loom-tests") {
+    edition = "2024"
+    source_root = "src/oneshot.rs"
+    sources = [
+      "src/oneshot.rs",
+      "src/oneshot_emulation.rs",
+    ]
+    configs += [ "//build/config:optimize_moderate" ]
+    deps = [ "//third_party/rust_crates:loom" ]
+    rustflags = [ "--cfg=loom" ]
+  }
+
+  rustc_test("fuchsia-sync-loom-host-tests") {
+    edition = "2024"
+    source_root = "src/oneshot.rs"
+    sources = [
+      "src/oneshot.rs",
+      "src/oneshot_emulation.rs",
+    ]
+    configs += [ "//build/config:optimize_moderate" ]
+    deps = [ "//third_party/rust_crates:loom" ]
+    rustflags = [
+      "--cfg=loom",
+      "--cfg=oneshot_host_sys",
+    ]
+  }
+
+  rustc_test("fuchsia-sync-fuchsia-emulation-tests") {
+    edition = "2024"
+    source_root = "src/oneshot.rs"
+    sources = [
+      "src/oneshot.rs",
+      "src/oneshot_emulation.rs",
+    ]
+    rustflags = [ "--cfg=oneshot_fuchsia_emulation" ]
+  }
+}
+
 group("tests") {
   testonly = true
   deps = [
+    ":fuchsia-sync-fuchsia-emulation-tests($host_toolchain)",
+    ":fuchsia-sync-loom-host-tests($host_toolchain)",
+    ":fuchsia-sync-loom-tests($host_toolchain)",
     ":fuchsia-sync-tests-detect-cycles($host_toolchain)",
     ":fuchsia-sync-tests-detect-cycles-pkg",
     ":fuchsia-sync-tests-no-detect-cycles($host_toolchain)",
@@ -56,6 +98,7 @@ FUCHSIA_SYNC_SRCS = [
   "src/condvar.rs",
   "src/lib.rs",
   "src/mutex.rs",
+  "src/oneshot.rs",
   "src/rwlock.rs",
 ]
 

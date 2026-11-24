@@ -15,6 +15,7 @@ FUCHSIA_SYNC_SRCS = [
     "src/condvar.rs",
     "src/lib.rs",
     "src/mutex.rs",
+    "src/oneshot.rs",
     "src/rwlock.rs",
 ]
 

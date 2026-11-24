@@ -10,6 +10,7 @@ mod completion;
 pub use completion::*;
 mod condvar;
 pub use condvar::*;
+pub mod oneshot;
 
 #[cfg(target_os = "fuchsia")]
 mod mutex;
