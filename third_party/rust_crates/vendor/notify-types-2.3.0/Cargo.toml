@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 name = "notify-types"
-version = "2.2.0"
+version = "2.3.0"
 authors = ["Daniel Faust <hessijames@gmail.com>"]
 build = false
 autolib = false
@@ -34,6 +34,16 @@ keywords = [
 categories = ["filesystem"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/notify-rs/notify.git"
+
+[package.metadata.docs.rs]
+features = [
+    "serde",
+    "web-time",
+]
+rustdoc-args = [
+    "--cfg",
+    "docsrs",
+]
 
 [features]
 serde = [
