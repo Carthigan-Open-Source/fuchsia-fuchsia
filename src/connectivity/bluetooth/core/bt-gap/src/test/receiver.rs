@@ -7,12 +7,12 @@ use crate::services::host_watcher;
 use crate::{host_dispatcher, run_receiver_server};
 use assert_matches::assert_matches;
 use fidl::endpoints::{self, Responder};
-use fidl_fuchsia_bluetooth_gatt2::Server_Request;
+use fidl_fuchsia_bluetooth_gatt2::{PublishServiceError, Server_Request};
 use fidl_fuchsia_bluetooth_host::{
     BondingDelegateMarker, HostMarker, HostRequest, HostRequestStream, PeerWatcherMarker,
     ProtocolRequest, ReceiverMarker,
 };
-use fidl_fuchsia_bluetooth_sys::{HostInfo as FidlHostInfo, TechnologyType};
+use fidl_fuchsia_bluetooth_sys::{Error as SysError, HostInfo as FidlHostInfo, TechnologyType};
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::{Address, HostId, HostInfo};
 use futures::{StreamExt, TryStreamExt};
@@ -248,4 +248,117 @@ async fn colliding_host_registration_rejected() {
     assert_eq!(adapters.len(), 1);
     assert_eq!(adapters[0].id, registered_id);
     assert_eq!(adapters[0].addresses, vec![registered_address]);
+}
+
+#[derive(Clone, Copy)]
+enum InitFailurePoint {
+    SetLocalName,
+    PublishGasService,
+}
+
+async fn handle_failing_host_init(
+    id: HostId,
+    address: Address,
+    failure_point: InitFailurePoint,
+    mut stream: HostRequestStream,
+) {
+    let mut _bonding_delegate_server: Option<fidl::endpoints::ServerEnd<BondingDelegateMarker>> =
+        None;
+    let mut received_shutdown = false;
+    while let Some(request) = stream.try_next().await.expect("Invalid Host request") {
+        match request {
+            HostRequest::WatchState { responder } => {
+                let info = HostInfo {
+                    id,
+                    technology: TechnologyType::DualMode,
+                    active: false,
+                    local_name: None,
+                    discoverable: false,
+                    discovering: false,
+                    addresses: vec![address],
+                };
+                assert_matches!(responder.send(&FidlHostInfo::from(info)), Ok(()));
+            }
+            HostRequest::SetBondingDelegate { delegate, .. } => {
+                _bonding_delegate_server = Some(delegate);
+            }
+            HostRequest::SetLocalData { .. }
+            | HostRequest::EnablePrivacy { .. }
+            | HostRequest::EnableBackgroundScan { .. }
+            | HostRequest::SetBrEdrSecurityMode { .. }
+            | HostRequest::SetLeSecurityMode { .. } => {}
+            HostRequest::SetConnectable { responder, .. } => {
+                assert_matches!(responder.send(Ok(())), Ok(()));
+            }
+            HostRequest::SetLocalName { responder, .. } => {
+                let res = match failure_point {
+                    InitFailurePoint::SetLocalName => Err(SysError::Failed),
+                    InitFailurePoint::PublishGasService => Ok(()),
+                };
+                assert_matches!(responder.send(res), Ok(()));
+            }
+            HostRequest::RequestProtocol {
+                payload: ProtocolRequest::Gatt2Server(server), ..
+            } => {
+                assert!(
+                    matches!(failure_point, InitFailurePoint::PublishGasService),
+                    "Unexpected Gatt2Server request after SetLocalName failure"
+                );
+                let mut gatt_server = server.into_stream();
+                match gatt_server.next().await {
+                    Some(Ok(Server_Request::PublishService { responder, .. })) => {
+                        assert_matches!(
+                            responder.send(Err(PublishServiceError::UnlikelyError)),
+                            Ok(())
+                        );
+                    }
+                    x => panic!("Unexpected GATT server request: {:?}", x),
+                }
+            }
+            HostRequest::Shutdown { .. } => {
+                received_shutdown = true;
+                break;
+            }
+            x => panic!("Unexpected host server request: {:?}", x),
+        }
+    }
+    assert!(received_shutdown, "Expected HostRequest::Shutdown after init failure");
+    // Host channel should be closed with no further requests after Shutdown.
+    assert_matches!(stream.try_next().await, Ok(None));
+}
+
+async fn assert_init_failure_shuts_down_and_allows_reregistration(failure_point: InitFailurePoint) {
+    let hd = host_dispatcher::test::make_simple_test_dispatcher();
+    let id = HostId(1);
+    let address = Address::Public([1; 6]);
+
+    let (host_proxy, host_server) = endpoints::create_proxy_and_stream::<HostMarker>();
+    let (add_result, ()) = futures::future::join(
+        hd.add_host_component(host_proxy),
+        handle_failing_host_init(id, address, failure_point, host_server),
+    )
+    .await;
+
+    assert_matches!(add_result, Err(_));
+    assert!(!host_is_in_dispatcher(&id, &hd));
+    assert!(hd.get_adapters().is_empty());
+
+    // Subsequent registration with the same HostId and Address must succeed, verifying
+    // that the initializing_hosts reservation was cleaned up.
+    let (host_proxy2, host_server2) = endpoints::create_proxy_and_stream::<HostMarker>();
+    let _run_host_task = fasync::Task::spawn(handle_host_requests(id, host_server2));
+    assert_matches!(hd.add_host_component(host_proxy2).await, Ok(()));
+    assert!(host_is_in_dispatcher(&id, &hd));
+    assert_eq!(hd.active_host().await.expect("No active host").id(), id);
+}
+
+#[fuchsia::test]
+async fn host_init_failure_on_set_local_name_shuts_down_and_allows_reregistration() {
+    assert_init_failure_shuts_down_and_allows_reregistration(InitFailurePoint::SetLocalName).await;
+}
+
+#[fuchsia::test]
+async fn host_init_failure_on_gatt_publish_shuts_down_and_allows_reregistration() {
+    assert_init_failure_shuts_down_and_allows_reregistration(InitFailurePoint::PublishGasService)
+        .await;
 }

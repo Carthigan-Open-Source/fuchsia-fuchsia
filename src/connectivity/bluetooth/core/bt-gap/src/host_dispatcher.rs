@@ -1461,27 +1461,9 @@ impl HostDispatcher {
         Ok(())
     }
 
-    /// Finishes initializing a host device by setting host configs and services.
-    async fn add_host_device(&self, host_device: &HostDevice) -> Result<(), Error> {
+    async fn initialize_host_device(&self, host_device: &HostDevice) -> Result<(), Error> {
         let dbg_ids = host_device.debug_identifiers();
-        let id = host_device.id();
         let address = host_device.public_address();
-
-        self.state.write().try_reserve_host(id, address).context(format!(
-            "{:?}: rejected duplicate or colliding bt-host registration",
-            dbg_ids
-        ))?;
-
-        struct ReservationGuard<'a>(&'a RwLock<HostDispatcherState>, HostId);
-        impl Drop for ReservationGuard<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.write().initializing_hosts.remove(&self.1);
-            }
-        }
-        let _reservation_guard = ReservationGuard(&self.state, id);
-
-        // TODO(https://fxbug.dev/42145442): Make sure that the bt-host device is left in a well-known state if
-        // any of these operations fails.
 
         assign_host_data(host_device.clone(), self.clone(), &address)
             .await
@@ -1513,6 +1495,40 @@ impl HostDispatcher {
             .await
             .context(format!("{:?}: failed to spawn generic access service", dbg_ids))?;
 
+        Ok(())
+    }
+
+    /// Finishes initializing a host device by setting host configs and services.
+    async fn add_host_device(&self, host_device: &HostDevice) -> Result<(), Error> {
+        let dbg_ids = host_device.debug_identifiers();
+        let id = host_device.id();
+        let address = host_device.public_address();
+
+        self.state.write().try_reserve_host(id, address).context(format!(
+            "{:?}: rejected duplicate or colliding bt-host registration",
+            dbg_ids
+        ))?;
+
+        struct ReservationGuard<'a>(&'a RwLock<HostDispatcherState>, Option<HostId>);
+        impl Drop for ReservationGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.1.take() {
+                    let _ = self.0.write().initializing_hosts.remove(&id);
+                }
+            }
+        }
+        let mut reservation_guard = ReservationGuard(&self.state, Some(id));
+
+        if let Err(e) = self.initialize_host_device(host_device).await {
+            if let Err(shutdown_err) = host_device.shutdown() {
+                warn!(
+                    "{:?}: failed to shut down bt-host after initialization failure: {:?}",
+                    dbg_ids, shutdown_err
+                );
+            }
+            return Err(e);
+        }
+
         // Ensure the current active pairing delegate (if it exists) handles this host
         self.handle_pairing_requests(host_device.clone());
 
@@ -1520,6 +1536,9 @@ impl HostDispatcher {
             let mut state = self.state.write();
             let was_active = state.active_id.is_some();
             state.add_host(id, host_device.clone());
+            // `state.add_host` already removed `id` from `initializing_hosts`; disarm the guard
+            // before dropping the lock so it cannot remove a later reservation during async work.
+            reservation_guard.1 = None;
             !was_active && state.active_id.is_some()
         };
 
