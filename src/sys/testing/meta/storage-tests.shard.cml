@@ -22,7 +22,6 @@
         {
             directory: [
                 "boot",
-                "dev-class",
                 "volumes",
             ],
             from: "parent",
