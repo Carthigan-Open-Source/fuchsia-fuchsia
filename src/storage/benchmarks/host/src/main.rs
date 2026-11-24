@@ -7,8 +7,8 @@ use std::fs::File;
 use std::path::PathBuf;
 use storage_benchmarks::block_device::PanickingBlockDeviceFactory;
 use storage_benchmarks::directory_benchmarks::{
-    CreateFile, DirectoryTreeStructure, GitStatus, OpenDeeplyNestedFile, OpenFile, StatPath,
-    UnlinkFile, WalkDirectoryTreeWarm,
+    CloseWrittenFile, CreateFile, DirectoryTreeStructure, GitStatus, OpenDeeplyNestedFile,
+    OpenFile, StatPath, UnlinkFile, WalkDirectoryTreeWarm,
 };
 use storage_benchmarks::filesystem::MountedFilesystem;
 use storage_benchmarks::io_benchmarks::{
@@ -68,6 +68,7 @@ fn build_benchmark_set(fs: MountedFilesystem) -> BenchmarkSet {
             WriteRandomCold::new(OP_SIZE, OP_COUNT),
             StatPath::new(),
             CreateFile::new(),
+            CloseWrittenFile::new(),
             UnlinkFile::new(),
             OpenFile::new(),
             OpenDeeplyNestedFile::new(),

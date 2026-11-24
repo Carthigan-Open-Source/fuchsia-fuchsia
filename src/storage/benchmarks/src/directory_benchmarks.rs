@@ -6,6 +6,7 @@ use crate::{Benchmark, CacheClearableFilesystem, Filesystem, OperationDuration, 
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::os::fd::RawFd;
@@ -348,6 +349,43 @@ impl<T: Filesystem> Benchmark<T> for CreateFile {
 
     fn name(&self) -> String {
         "CreateFile".to_string()
+    }
+}
+
+/// A benchmark that measures how long it takes to close a file after writing to it. A distinct
+/// file is used for each iteration.
+#[derive(Clone)]
+pub struct CloseWrittenFile {
+    file_count: u64,
+}
+
+impl CloseWrittenFile {
+    pub fn new() -> Self {
+        Self { file_count: 100 }
+    }
+}
+
+#[async_trait]
+impl<T: Filesystem> Benchmark<T> for CloseWrittenFile {
+    async fn run(&self, fs: &mut T) -> Vec<OperationDuration> {
+        storage_trace::duration!("benchmark", "CloseWrittenFile");
+
+        let root = fs.benchmark_dir().to_path_buf();
+        let mut durations = Vec::with_capacity(self.file_count as usize);
+        for i in 0..self.file_count {
+            let mut file = std::fs::File::create(root.join(file_name(i))).unwrap();
+            file.write_all(b"a").unwrap();
+            // Time only the close latency, not open or write.
+            storage_trace::duration!("benchmark", "close", "file" => i);
+            let timer = OperationTimer::start();
+            drop(file);
+            durations.push(timer.stop());
+        }
+        durations
+    }
+
+    fn name(&self) -> String {
+        "CloseWrittenFile".to_string()
     }
 }
 
@@ -785,6 +823,16 @@ mod tests {
     async fn create_file_test() {
         let mut test_fs = Box::new(TestFilesystem::new());
         let benchmark = CreateFile { file_count: 5 };
+        let results = benchmark.run(test_fs.as_mut()).await;
+        assert_eq!(results.len(), 5);
+        assert_eq!(test_fs.clear_cache_count().await, 0);
+        test_fs.shutdown().await;
+    }
+
+    #[fuchsia::test]
+    async fn close_written_file_test() {
+        let mut test_fs = Box::new(TestFilesystem::new());
+        let benchmark = CloseWrittenFile { file_count: 5 };
         let results = benchmark.run(test_fs.as_mut()).await;
         assert_eq!(results.len(), 5);
         assert_eq!(test_fs.clear_cache_count().await, 0);
