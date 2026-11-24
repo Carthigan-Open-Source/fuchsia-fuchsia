@@ -5,6 +5,7 @@
 #include "src/lib/digest/merkle-tree.h"
 
 #include <stdlib.h>
+#include <string.h>
 #include <zircon/assert.h>
 #include <zircon/status.h>
 
@@ -19,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "src/lib/digest/digest.h"
+#include "src/lib/digest/hash-list.h"
 #include "src/lib/digest/node-digest.h"
 #include "src/lib/testing/predicates/status.h"
 
@@ -545,6 +547,99 @@ std::string CarryBoundaryTestParamName(
 INSTANTIATE_TEST_SUITE_P(/*no prefix*/, MerkleTreeCarryBoundaryTest,
                          Combine(ValuesIn(kCarryBoundaryCases), testing::Bool()),
                          CarryBoundaryTestParamName);
+
+TEST(MerkleTreeVerificationEdgeCasesTest, EmptySliceAndNonFinalUnalignedVerification) {
+  const size_t node_size = static_cast<size_t>(kNodeSize);
+
+  // Zero-digest lists are rejected even for the 0-byte empty blob.
+  HashListVerifier hash_list_verifier;
+  ASSERT_OK(hash_list_verifier.SetNodeSize(node_size));
+  ASSERT_OK(hash_list_verifier.SetDataLength(0));
+  uint8_t dummy_list[kSha256Length] = {};
+  EXPECT_STATUS(hash_list_verifier.SetList(dummy_list, 0), ZX_ERR_BUFFER_TOO_SMALL);
+
+  MerkleTreeVerifier empty_verifier;
+  empty_verifier.SetNodeSize(node_size);
+  ASSERT_OK(empty_verifier.SetDataLength(0));
+  uint8_t empty_root_buf[kSha256Length] = {};
+  EXPECT_STATUS(empty_verifier.SetTree(nullptr, 0, empty_root_buf, 0), ZX_ERR_BUFFER_TOO_SMALL);
+
+  Digest canonical_empty_root;
+  ASSERT_OK(canonical_empty_root.Parse(kDataLen0.digest));
+  EXPECT_OK(
+      MerkleTreeVerifier::Verify(nullptr, 0, 0, /*data_len=*/0, nullptr, 0, canonical_empty_root));
+
+  // Whole-blob verification of 0 bytes (`data_len = 0`) against any non-empty blob's root must fail
+  // with `ZX_ERR_IO_DATA_INTEGRITY`. (Note: when `SetDataLength(size)` is configured with
+  // `size > 0`, C++ treats `Verify(nullptr, 0, aligned_off)` as a trivial 0-byte subrange read,
+  // whereas Rust `MerkleVerifier` has no `SetDataLength` step and must reject empty slices on all
+  // non-empty blobs.)
+  for (const size_t size : {size_t{1}, node_size, node_size * 2, (node_size * 2) + 20}) {
+    std::unique_ptr<uint8_t[]> blob = AllocateBuffer(size, 0xab);
+    std::unique_ptr<uint8_t[]> tree;
+    size_t tree_len = 0;
+    Digest non_empty_root;
+    ASSERT_OK(MerkleTreeCreator::Create(blob.get(), size, &tree, &tree_len, &non_empty_root));
+    EXPECT_STATUS(
+        MerkleTreeVerifier::Verify(nullptr, 0, 0, /*data_len=*/0, nullptr, 0, non_empty_root),
+        ZX_ERR_IO_DATA_INTEGRITY);
+    EXPECT_STATUS(MerkleTreeVerifier::Verify(nullptr, 0, 0, /*data_len=*/0, tree.get(), tree_len,
+                                             non_empty_root),
+                  ZX_ERR_IO_DATA_INTEGRITY);
+  }
+
+  // Non-final unaligned slice lengths must be rejected with `ZX_ERR_INVALID_ARGS`, even if leaf 0
+  // and the root are forged from the short slice.
+  const size_t multi_block_len = (node_size * 2) + 20;
+  std::unique_ptr<uint8_t[]> data = AllocateBuffer(multi_block_len, 0xab);
+  for (const bool use_compact_format : {false, true}) {
+    MerkleTreeCreator creator;
+    creator.SetNodeSize(node_size);
+    creator.SetUseCompactFormat(use_compact_format);
+    ASSERT_OK(creator.SetDataLength(multi_block_len));
+    const size_t tree_len = creator.GetTreeLength();
+    ASSERT_GE(tree_len, kSha256Length);
+    std::unique_ptr<uint8_t[]> tree = AllocateBuffer(tree_len, 0x00);
+    uint8_t root[kSha256Length] = {};
+    ASSERT_OK(creator.SetTree(tree.get(), tree_len, root, sizeof(root)));
+    ASSERT_OK(creator.Append(data.get(), multi_block_len));
+
+    MerkleTreeVerifier verifier;
+    verifier.SetNodeSize(node_size);
+    verifier.SetUseCompactFormat(use_compact_format);
+    ASSERT_OK(verifier.SetDataLength(multi_block_len));
+    ASSERT_OK(verifier.SetTree(tree.get(), tree_len, root, sizeof(root)));
+    EXPECT_STATUS(verifier.Verify(data.get(), 100, 0), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(verifier.Verify(data.get(), node_size + 1, 0), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(verifier.Verify(data.get() + node_size, 100, node_size), ZX_ERR_INVALID_ARGS);
+
+    std::unique_ptr<uint8_t[]> forged_tree = AllocateBuffer(tree_len, 0x00);
+    memcpy(forged_tree.get(), tree.get(), tree_len);
+    NodeDigest short_leaf;
+    ASSERT_OK(short_leaf.SetNodeSize(node_size));
+    ASSERT_OK(short_leaf.Reset(0, 100));
+    ASSERT_EQ(short_leaf.Append(data.get(), 100), 100u);
+    short_leaf.get().CopyTo(forged_tree.get(), kSha256Length);
+
+    HashListCreator level1_creator;
+    level1_creator.SetNodeId(1);
+    ASSERT_OK(level1_creator.SetNodeSize(node_size));
+    level1_creator.SetPadDataToNodeSize(use_compact_format);
+    ASSERT_OK(level1_creator.SetDataLength(tree_len));
+    uint8_t forged_root[kSha256Length] = {};
+    ASSERT_OK(level1_creator.SetList(forged_root, sizeof(forged_root)));
+    ASSERT_OK(level1_creator.Append(forged_tree.get(), tree_len));
+
+    MerkleTreeVerifier forged_verifier;
+    forged_verifier.SetNodeSize(node_size);
+    forged_verifier.SetUseCompactFormat(use_compact_format);
+    ASSERT_OK(forged_verifier.SetDataLength(multi_block_len));
+    ASSERT_OK(
+        forged_verifier.SetTree(forged_tree.get(), tree_len, forged_root, sizeof(forged_root)));
+    EXPECT_OK(forged_verifier.Verify(data.get() + node_size, node_size, node_size));
+    EXPECT_STATUS(forged_verifier.Verify(data.get(), 100, 0), ZX_ERR_INVALID_ARGS);
+  }
+}
 
 }  // namespace
 }  // namespace digest
