@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -94,4 +98,11 @@ fx_component(
     check_includes = False,
     compiled_manifest = ":manifest",
     deps = [":console_bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "console",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

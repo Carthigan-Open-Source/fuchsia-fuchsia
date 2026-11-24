@@ -4,8 +4,10 @@
 
 import("//build/components.gni")
 
-# Kept in GN because GN test packages include it via `subpackages` and `:ptysvc`
-# transitively depends on `rustc_dylib` `//src/storage/lib/vfs/rust:vfs`.
+# Kept in GN because GN test packages include it via `subpackages` and because
+# Bazel- and GN-built libvfs dylibs don't dedupe, overflowing Astro's zircon_a
+# partition if switched before all Astro bootfs libvfs users switch together
+# (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "ptysvc"
   deps = [ ":component" ]

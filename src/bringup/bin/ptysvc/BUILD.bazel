@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -97,4 +101,11 @@ rustc_test(
 fx_unittest_package(
     name = "ptysvc-test",
     unit_tests = [":ptysvc_test"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "ptysvc",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

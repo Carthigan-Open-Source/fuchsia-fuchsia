@@ -4,8 +4,9 @@
 
 import("//build/components.gni")
 
-# Kept in GN because `:console_bin` transitively depends on `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs` via `//src/lib/fuchsia-component`.
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "console"
   deps = [ ":component" ]
