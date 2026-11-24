@@ -11,9 +11,7 @@ import("//tools/cmc/build/cmc.gni")
 # Parameters
 #
 #   options - a scope that can contain any fshost config option (see meta/config.cml).
-#             data_filesystem_format is mandatory.  The following options are also supported:
-#
-#     bootfs_only - if set, the blob and data partitions will not get mounted.
+#             data_filesystem_format is mandatory.
 #
 #   testonly - the component will only be used for testing
 template("fshost_cml") {
@@ -24,6 +22,8 @@ template("fshost_cml") {
                              "visibility",
                              "testonly",
                            ])
+
+    # LINT.IfChange(fshost_base_cml)
     sources = [
       "//src/storage/fshost/meta/base_fshost.cml",
       "//src/storage/fshost/meta/config.cml",
@@ -33,6 +33,8 @@ template("fshost_cml") {
       "//src/storage/fshost/meta/recovery_fshost.cml",
       "//src/storage/lib/fs_management/client.shard.cml",
     ]
+
+    # LINT.ThenChange(//src/storage/fshost/BUILD.bazel:fshost_base_cml)
     options = invoker.options
     not_needed([ "options" ])
 
@@ -41,49 +43,47 @@ template("fshost_cml") {
     # Because this template includes shards directly and the assembly
     # configuration includes AIBs which themselves include shards, the
     # definitions here are slightly redundant, for consistency with storage.rs.
-    if (!defined(options.bootfs_only) || !options.bootfs_only) {
-      # `fxfs_blob` defaults to true unless set
-      _fxblob = !defined(options.fxfs_blob) || options.fxfs_blob
+    # `fxfs_blob` defaults to true unless set
+    _fxblob = !defined(options.fxfs_blob) || options.fxfs_blob
+    sources += [
+      "//src/storage/fshost/meta/core_fshost.cml",
+      "//src/storage/fshost/meta/gpt_fshost.shard.cml",
+      "//src/storage/fshost/meta/provision_fxfs_fshost.shard.cml",
+    ]
+    if (_fxblob) {
       sources += [
-        "//src/storage/fshost/meta/core_fshost.cml",
-        "//src/storage/fshost/meta/gpt_fshost.shard.cml",
+        "//src/storage/fshost/meta/fxblob_fshost_base.shard.cml",
+        "//src/storage/fshost/meta/fxblob_fshost_test.cml",
         "//src/storage/fshost/meta/provision_fxfs_fshost.shard.cml",
       ]
-      if (_fxblob) {
-        sources += [
-          "//src/storage/fshost/meta/fxblob_fshost_base.shard.cml",
-          "//src/storage/fshost/meta/fxblob_fshost_test.cml",
-          "//src/storage/fshost/meta/provision_fxfs_fshost.shard.cml",
-        ]
-      } else {
-        sources += [
-          "//src/storage/fshost/meta/fvm_fshost_base.shard.cml",
-          "//src/storage/fshost/meta/fvm_fshost_test.cml",
-        ]
-      }
-
-      # These are components that must be included in the package depending on
-      # the data filesystem format and other configuration knobs.
-      deps = [
-        "//src/storage/gpt/component",
-        "//src/storage/memfs:memfs_component",
+    } else {
+      sources += [
+        "//src/storage/fshost/meta/fvm_fshost_base.shard.cml",
+        "//src/storage/fshost/meta/fvm_fshost_test.cml",
       ]
+    }
 
-      if (_fxblob) {
-        deps += [
-          "//src/storage/crypt/fxfs",
-          "//src/storage/fxfs:fxfs_component",
-        ]
-      } else {
-        deps += [
-          "//src/storage/blobfs/bin:component",
-          "//src/storage/fvm:fvm-component",
-        ]
-        if (options.data_filesystem_format == "minfs") {
-          deps += [ "//src/storage/minfs/bin:minfs-component" ]
-        } else if (options.data_filesystem_format == "f2fs") {
-          deps += [ "//src/storage/f2fs/bin:f2fs-component" ]
-        }
+    # These are components that must be included in the package depending on
+    # the data filesystem format and other configuration knobs.
+    deps = [
+      "//src/storage/gpt/component",
+      "//src/storage/memfs:memfs_component",
+    ]
+
+    if (_fxblob) {
+      deps += [
+        "//src/storage/crypt/fxfs",
+        "//src/storage/fxfs:fxfs_component",
+      ]
+    } else {
+      deps += [
+        "//src/storage/blobfs/bin:component",
+        "//src/storage/fvm:fvm-component",
+      ]
+      if (options.data_filesystem_format == "minfs") {
+        deps += [ "//src/storage/minfs/bin:minfs-component" ]
+      } else if (options.data_filesystem_format == "f2fs") {
+        deps += [ "//src/storage/f2fs/bin:f2fs-component" ]
       }
     }
   }
@@ -145,9 +145,7 @@ template("fshost_component_and_config") {
 
   # The config
   generated_fshost_config(_config_target) {
-    options = {
-      forward_variables_from(invoker.options, "*", [ "bootfs_only" ])
-    }
+    options = invoker.options
   }
 
   # The component

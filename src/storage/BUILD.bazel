@@ -22,6 +22,7 @@ test_suite(
         "//src/storage/ext4/server:tests",
         "//src/storage/f2fs_reader:tests",
         "//src/storage/f2fs_reader/migrate:tests",
+        "//src/storage/fshost:tests",
         "//src/storage/fxfs/remote_volume:fxfs-remote-volume-tests",
         "//src/storage/fxfs/test:tests",
         "//src/storage/fxfs/trace:fxfs-trace-tests-package",
