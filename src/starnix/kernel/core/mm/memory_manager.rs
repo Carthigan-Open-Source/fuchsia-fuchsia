@@ -1950,8 +1950,10 @@ impl MemoryManagerState {
             }
         }
 
+        let mut has_uffd = false;
         let mut pending_anon_range: Option<Range<UserAddress>> = None;
         for (range, mapping) in self.mappings.range(unmap_range.clone()) {
+            has_uffd |= mapping.flags().contains(MappingFlags::UFFD);
             // Deallocate any pages in the private, anonymous backing that are now unreachable,
             // coalescing contiguous private-anonymous sub-ranges (such as regions split by
             // `mprotect` or `PR_SET_VMA`) into a single VMO zero operation.
@@ -1968,6 +1970,13 @@ impl MemoryManagerState {
                     None => {
                         pending_anon_range = Some(unmapped_range);
                     }
+                }
+            }
+        }
+        if has_uffd {
+            for userfault in &self.userfaultfds {
+                if let Some(userfault) = userfault.upgrade() {
+                    userfault.remove_pages(unmap_range.clone());
                 }
             }
         }

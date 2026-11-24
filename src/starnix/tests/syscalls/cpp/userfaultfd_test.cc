@@ -907,3 +907,32 @@ TEST(UffdTest, MprotectRegisteredRange) {
 
   EXPECT_THAT(mprotect(full_range.mapping(), len, PROT_READ), SyscallSucceeds());
 }
+
+TEST(UffdTest, UnmapClearsRegisteredRangeForRemap) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  UffdWrapper uffd_b;
+  uffd_b.api(UFFD_FEATURE_SIGBUS);
+
+  auto range = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  uintptr_t start = reinterpret_cast<uintptr_t>(range.mapping());
+
+  std::optional<test_helper::ScopedMMap> remapped;
+  {
+    UffdWrapper uffd_a;
+    uffd_a.api(UFFD_FEATURE_SIGBUS);
+    uffd_a.register_range(start, page_size, UFFDIO_REGISTER_MODE_MISSING);
+    ASSERT_THAT(uffd_a.zero_one_page(start), SyscallSucceeds());
+    range.Unmap();
+
+    remapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        reinterpret_cast<void *>(start), page_size, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
+    uffd_b.register_range(start, page_size, UFFDIO_REGISTER_MODE_MISSING);
+    // Closing `uffd_a` here cleans up any stale registration still retained by `uffd_a`; if
+    // `range.Unmap()` did not clear `start` from `uffd_a`, closing `uffd_a` strips `UFFD` from
+    // `remapped` and causes `uffd_b.zero_one_page(start)` below to fail with `ENOENT`.
+  }
+  EXPECT_THAT(uffd_b.zero_one_page(start), SyscallSucceeds());
+  EXPECT_EQ(reinterpret_cast<char *>(remapped->mapping())[0], '\0');
+}
