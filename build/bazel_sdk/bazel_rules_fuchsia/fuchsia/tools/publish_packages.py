@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import typing
 from pathlib import Path
 from shutil import rmtree
 from typing import TypedDict
@@ -99,7 +100,8 @@ class FuchsiaTaskPublish(FuchsiaTask):
             help=argparse.SUPPRESS,
             required=False,
         )
-        return parser.parse_args()
+        args: argparse.Namespace = parser.parse_args()
+        return args
 
     def ensure_target_device(self, args: argparse.Namespace) -> None:
         if args.publish_only:
@@ -123,7 +125,7 @@ class FuchsiaTaskPublish(FuchsiaTask):
                 print(f"Using manually specified --repo_name: {args.repo_name}")
                 # We shouldn't ask to delete a user specified --repo_name.
                 self.prompt_repo_cleanup = False
-            return args.repo_name
+            return typing.cast(str | None, args.repo_name)
 
         # 2. ffx default repository.
         def ffx_default_repo() -> str:
@@ -203,7 +205,7 @@ class FuchsiaTaskPublish(FuchsiaTask):
 
         for repo in repo_data:
             if repo["name"] == args.repo_name:
-                return repo
+                return typing.cast(RepoServerInfo, repo)
         return None
 
     def ensure_repo(self, args: argparse.Namespace) -> None:

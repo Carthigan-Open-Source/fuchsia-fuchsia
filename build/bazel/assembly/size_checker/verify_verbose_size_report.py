@@ -13,7 +13,10 @@ from typing import Any
 
 
 def by_name(x: dict[str, Any]) -> str:
-    return x["name"]
+    name = x["name"]
+    if not isinstance(name, str):
+        raise TypeError(f"Expected string name, got {type(name).__name__}")
+    return name
 
 
 def normalize_entry(entry: dict[str, Any]) -> dict[str, Any]:

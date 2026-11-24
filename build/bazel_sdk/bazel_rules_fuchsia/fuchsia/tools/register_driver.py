@@ -48,7 +48,8 @@ class FuchsiaTaskRegisterDriver(FuchsiaTask):
             required=False,
             scope=ArgumentScope.GLOBAL,
         )
-        return parser.parse_args()
+        args: argparse.Namespace = parser.parse_args()
+        return args
 
     def run(self, parser: ScopedArgumentParser) -> None:
         args = self.parse_args(parser)

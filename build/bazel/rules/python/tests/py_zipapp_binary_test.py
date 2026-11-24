@@ -27,7 +27,7 @@ class PyZipappBinaryTest(unittest.TestCase):
         path = r.Rlocation(rlocation)
         if path is None:
             self.fail(f"Cannot find {rlocation} in runfiles")
-        return path
+        return str(path)
 
     def test_main_runs(self) -> None:
         result = subprocess.run(

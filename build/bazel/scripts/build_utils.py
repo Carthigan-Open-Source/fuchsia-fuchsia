@@ -1272,7 +1272,14 @@ class BazelQueryCache(object):
                     log(
                         f"Found cached values for query {cache_key}: {cache_key_args}"
                     )
-                return cache_value["output_lines"]
+                output_lines = cache_value["output_lines"]
+                if not isinstance(output_lines, list) or not all(
+                    isinstance(line, str) for line in output_lines
+                ):
+                    raise TypeError(
+                        f"Expected list[str] for output_lines, got {type(output_lines).__name__}"
+                    )
+                return output_lines
             except Exception as e:
                 print(
                     f"WARNING: Error when reading cached values for query {cache_key}: {cache_key_args}:\n{e}",

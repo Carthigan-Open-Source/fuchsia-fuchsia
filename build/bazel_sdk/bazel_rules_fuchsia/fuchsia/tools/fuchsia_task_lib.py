@@ -114,7 +114,7 @@ class ArgumentScope(tuple[str, ...], Enum):
         return len(self.value) < len(other.value)
 
     def __eq__(self, other: "ArgumentScope") -> bool:  # type: ignore[override]
-        return self.value == other.value
+        return bool(self.value == other.value)
 
     def __hash__(self) -> Any:
         return hash(self.value)

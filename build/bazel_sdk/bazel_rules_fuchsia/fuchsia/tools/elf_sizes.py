@@ -12,6 +12,7 @@ import mmap
 import os
 import struct
 import sys
+import typing
 from collections import namedtuple
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -78,7 +79,7 @@ class elf_note(
 
     def build_id_hex(self) -> str | None:
         if self.is_build_id():
-            return "".join(("%02x" % byte) for byte in self.desc)
+            return "".join(f"{byte:02x}" for byte in self.desc)
         return None
 
     def __repr__(self) -> str:
@@ -1013,7 +1014,7 @@ def main() -> int:
     # Create the json size entry from the elf info based on the outputs from
     # create_system (image assembly)
     def json_size(info: elf_info) -> dict[Any, Any]:
-        sizes = info.sizes._asdict()
+        sizes = typing.cast(dict[Any, Any], info.sizes._asdict())
         sizes["path"] = flatten_path(info.filename)
         sizes["build_id"] = info.build_id
         if info.filename in bootfs_file_sizes:

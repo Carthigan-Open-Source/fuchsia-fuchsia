@@ -90,7 +90,8 @@ class FuchsiaTaskTestEnumeratedComponents(FuchsiaTask):
             Useful for preventing an excessive amount of test retries for real caught regressions.""",
             action="store_true",
         )
-        return parser.parse_args()
+        args: argparse.Namespace = parser.parse_args()
+        return args
 
     def run_cmd_with_retries(
         self, retries: int, cmd: Sequence[str]

@@ -29,7 +29,7 @@ _BAZEL_CPU_ALIASES = {
 def get_bazel_compilation_mode(bazel_args: dict[str, Any]) -> str:
     build_args = bazel_args.get("build", [])
     for arg in build_args:
-        if arg.startswith("--compilation_mode="):
+        if isinstance(arg, str) and arg.startswith("--compilation_mode="):
             return arg.split("=")[1]
     print(
         "WARNING: No compilation mode found in bazel args. Defaulting to fastbuild"
@@ -80,7 +80,7 @@ def collect_labels_from_dir(args: argparse.Namespace) -> Sequence[str]:
 
 def collect_labels_from_scope(bazel_exe: str, scope: str) -> Sequence[str]:
     try:
-        return bazel_compdb_utils.run(
+        labels: list[str] = bazel_compdb_utils.run(
             bazel_exe,
             "query",
             'kind("_build_fuchsia_package(_test)? rule", {})'.format(scope),
@@ -88,6 +88,7 @@ def collect_labels_from_scope(bazel_exe: str, scope: str) -> Sequence[str]:
             "--noshow_loading_progress",
             "--noshow_progress",
         ).splitlines()
+        return labels
     except:
         fail(
             """Unable to find any labels in {}.

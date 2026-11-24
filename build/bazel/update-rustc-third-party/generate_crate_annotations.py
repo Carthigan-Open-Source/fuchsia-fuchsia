@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tomllib
+import typing
 from dataclasses import dataclass
 from typing import Any, Union
 
@@ -155,7 +156,10 @@ def parse_annotation_overwrites(
     }
     with open(path, "r") as f:
         exec(f.read(), local_env)
-    return local_env.get(_ANNOTATION_OVERWRITES_DICT_NAME, {})
+    return typing.cast(
+        dict[str, list[BazelCrateAnnotation]],
+        local_env.get(_ANNOTATION_OVERWRITES_DICT_NAME, {}),
+    )
 
 
 def is_gn_specific_env_var(key: str, value: str) -> bool:

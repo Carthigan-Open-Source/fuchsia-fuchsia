@@ -344,7 +344,10 @@ def load_crate_spec_from_json(
     Returns:
         A CrateSpec dictionary.
     """
-    return json.loads(substitute_tokens(file_path.read_text(), bazel_paths))
+    return T.cast(
+        CrateSpec,
+        json.loads(substitute_tokens(file_path.read_text(), bazel_paths)),
+    )
 
 
 def load_crate_specs_from_json_files(

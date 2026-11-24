@@ -1499,7 +1499,7 @@ class BazelrcFromGnConfigGenerator(object):
             assert isinstance(
                 l, list
             ), f"Expected list of strings, got {type(l)} instead!"
-            return " ".join(l)
+            return " ".join(str(x) for x in l)
 
         config_names = ("host", "fuchsia")
         config_values: dict[str, dict[str, str]] = {}

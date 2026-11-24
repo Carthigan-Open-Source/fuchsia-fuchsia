@@ -6,6 +6,7 @@
 import io
 import os
 import struct
+import typing
 from collections.abc import Callable, Iterator
 
 # Standard ELF constants.
@@ -124,7 +125,7 @@ class ElfInput(object):
             self._log_func(msg)
 
     def _try_read(self, size: int) -> bytes | None:
-        return self._input.read(size)
+        return typing.cast(bytes | None, self._input.read(size))
 
     def _read(self, size: int) -> bytes:
         result = self._try_read(size)

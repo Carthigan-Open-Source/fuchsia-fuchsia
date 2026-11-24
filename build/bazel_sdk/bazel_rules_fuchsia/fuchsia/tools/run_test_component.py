@@ -52,7 +52,8 @@ class FuchsiaTaskRunTestComponent(FuchsiaTask):
             required=False,
             scope=ArgumentScope.GLOBAL,
         )
-        return parser.parse_known_args()
+        args: tuple[argparse.Namespace, list[str]] = parser.parse_known_args()
+        return args
 
     def run(self, parser: ScopedArgumentParser) -> None:
         args, remainder_args = self.parse_known_args(parser)
