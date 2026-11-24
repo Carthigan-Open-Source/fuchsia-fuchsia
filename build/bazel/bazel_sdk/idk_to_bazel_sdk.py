@@ -24,7 +24,11 @@ _SCRIPT_DIR = Path(__file__).parent
 # actions try to read it.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(_SCRIPT_DIR))
-from generate_sdk_build_rules import generate_sdk_repository
+# Type checkers can't find this module: it is a symlink to a .bzl file, which
+# can't be a Python library source (see BUILD.bazel).
+from generate_sdk_build_rules import (  # type: ignore[import-not-found, unused-ignore]
+    generate_sdk_repository,
+)
 
 
 def _copy_file_to(src_path: Path, dst_path: Path) -> None:
