@@ -278,7 +278,7 @@ impl InflightVmsplicedPayloads {
         unmapped_memory: &Arc<MemoryObject>,
         unmapped_range: &Range<UserAddress>,
     ) -> Result<(), Errno> {
-        // Iterate over payloads while removing any deleted payload.
+        // Iterate over payloads while removing any deleted or fully-snapshotted payload.
         let mut payloads = self.payloads.lock();
         let mut index = 0;
         while index < payloads.len() {
@@ -286,13 +286,21 @@ impl InflightVmsplicedPayloads {
                 payloads.swap_remove(index);
                 continue;
             };
-            index += 1;
 
             let mut segments = payload.segments.lock();
+            if !segments.iter().any(|s| s.should_snapshot_on_unmap) {
+                std::mem::drop(segments);
+                payloads.swap_remove(index);
+                continue;
+            }
             let mut new_segments = SmallVec::new();
 
             for segment in segments.iter() {
                 let mut segment = segment.clone();
+                if !segment.should_snapshot_on_unmap {
+                    new_segments.push(segment);
+                    continue;
+                }
                 let segment_end = (segment.addr_offset + segment.length)?;
                 let segment_range = segment.addr_offset..segment_end;
                 let segment_unmapped_range = unmapped_range.intersect(&segment_range);
@@ -319,26 +327,25 @@ impl InflightVmsplicedPayloads {
                 let tail = segment
                     .split_off(segment.length - (segment_range.end - segment_unmapped_range.end));
 
-                // Snapshot the middle, actually unmapped, region if it should be snapshotted.
-                // For file-backed mappings, we want to keep referencing the shared VMO so that
-                // subsequent writes are visible.
+                // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
+                // as file-backed mappings, which keep referencing the shared VMO so subsequent
+                // writes remain visible) were already skipped above.
                 //
                 // NB: we can't use `zx_vmo_transfer_data` because
                 // there may be multiple vmsplice payloads mapped
                 // to the same VMO region.
-                if segment.should_snapshot_on_unmap {
-                    let memory = segment
-                        .memory
-                        .create_child(
-                            zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
-                            segment.memory_offset,
-                            segment.length as u64,
-                        )
-                        .map_err(|_| errno!(EFAULT))?;
+                let memory = segment
+                    .memory
+                    .create_child(
+                        zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
+                        segment.memory_offset,
+                        segment.length as u64,
+                    )
+                    .map_err(|_| errno!(EFAULT))?;
 
-                    segment.memory = Arc::new(memory);
-                    segment.memory_offset = 0;
-                }
+                segment.memory = Arc::new(memory);
+                segment.memory_offset = 0;
+                segment.should_snapshot_on_unmap = false;
                 new_segments.push(segment);
 
                 if let Some(tail) = tail {
@@ -347,6 +354,14 @@ impl InflightVmsplicedPayloads {
             }
 
             *segments = new_segments;
+            let has_unsnapshotted = segments.iter().any(|s| s.should_snapshot_on_unmap);
+            std::mem::drop(segments);
+
+            if has_unsnapshotted {
+                index += 1;
+            } else {
+                payloads.swap_remove(index);
+            }
         }
 
         Ok(())
@@ -450,6 +465,69 @@ mod tests {
             let mut got = VecOutputBuffer::new(6);
             cloned.copy_to_user(&mut got).unwrap();
             assert_eq!(got.data(), b"012345");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn prunes_fully_snapshotted_payloads() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let mm = current_task.mm().unwrap();
+            let memory_size = 2 * page_size;
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(memory_size).unwrap()));
+            let mut expected = vec![b'A'; memory_size as usize];
+            expected[page_size as usize..].fill(b'B');
+            memory.write(&expected, 0).unwrap();
+
+            let payload = VmsplicePayload::new(
+                Arc::downgrade(&mm),
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: memory_size as usize,
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+
+            // Unmapping only the first page snapshots the first segment, clears its
+            // `should_snapshot_on_unmap` flag, and retains the payload for the second page.
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(&memory, &(UserAddress::NULL..page_size.into()))
+                .unwrap();
+            assert_eq!(mm.inflight_vmspliced_payloads.payloads.lock().len(), 1);
+            let first_snapshot = {
+                let segments = payload.segments.lock();
+                assert_eq!(segments.len(), 2);
+                assert!(!segments[0].should_snapshot_on_unmap);
+                assert!(segments[1].should_snapshot_on_unmap);
+                Arc::clone(&segments[0].memory)
+            };
+
+            // A subsequent unmap spanning both pages skips the already-snapshotted first segment,
+            // snapshots the second segment, and prunes the live payload from the active list.
+            memory.write(&vec![b'X'; memory_size as usize], 0).unwrap();
+            let second_page_bytes = vec![b'C'; page_size as usize];
+            memory.write(&second_page_bytes, page_size).unwrap();
+            expected[page_size as usize..].copy_from_slice(&second_page_bytes);
+
+            mm.inflight_vmspliced_payloads
+                .handle_unmapping(&memory, &(UserAddress::NULL..memory_size.into()))
+                .unwrap();
+            assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
+            {
+                let segments = payload.segments.lock();
+                assert_eq!(segments.len(), 2);
+                assert!(Arc::ptr_eq(&segments[0].memory, &first_snapshot));
+                assert!(!segments[1].should_snapshot_on_unmap);
+            }
+
+            memory.write(&vec![b'Z'; memory_size as usize], 0).unwrap();
+            let mut got = VecOutputBuffer::new(memory_size as usize);
+            payload.copy_to_user(&mut got).unwrap();
+            assert_eq!(got.data(), &expected);
         })
         .await;
     }
