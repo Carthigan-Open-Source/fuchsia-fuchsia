@@ -25,6 +25,7 @@ rustc_library(
         "src/devinfo.rs",
         "src/lib.rs",
         "src/partition.rs",
+        "src/ufs.rs",
     ],
     build_flags = [
         "//build/config/rust:bootfs",
@@ -32,9 +33,13 @@ rustc_library(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
         "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust_next",
         "//sdk/rust/zx",
         "//src/firmware/paver/rust/paver-core",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
@@ -48,13 +53,18 @@ rustc_test(
     crate = ":paver-iris",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
         "//src/storage/lib/block_client/rust:fake-block-client",
+        "//third_party/rust_crates/vendor:futures",
     ],
 )
 
 fx_unittest_package(
     name = "paver-iris-tests",
+    # Error-path unit tests intentionally emit `log::error!` diagnostics.
+    max_log_severity = "ERROR",
     unit_tests = [
         ":paver-iris_test",
     ],

@@ -6,3 +6,4 @@
 
 pub mod devinfo;
 pub mod partition;
+pub mod ufs;
