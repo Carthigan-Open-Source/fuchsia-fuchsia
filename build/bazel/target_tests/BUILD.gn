@@ -14,11 +14,15 @@ bazel_action("target_tests") {
   # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:target_tests_bazel_target)
   bazel_config = "fuchsia_platform"
 
-  # The suites themselves are built as top-level Bazel targets, because they
-  # are Bazel test_suite targets: they expose no files to depend on, and are
-  # typically private to their own package.
-  extra_bazel_targets_file =
-      "$root_build_dir/bazel_target_test_suites_to_build.txt"
+  # The targets are built as top-level Bazel targets, because `test_suite()`s
+  # expose no files to depend on, and tests are typically private to their own
+  # package. `regenerator.py` writes this file (see `bazel_tests_utils.py`)
+  # rather than a GN `generated_file()`, so that it can list targets that are
+  # only known after querying Bazel.
+  # LINT.IfChange(test_targets_file)
+  extra_bazel_targets_file = "$root_build_dir/bazel_target_test_targets.txt"
+
+  # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:test_targets_files)
 
   # Test packages have no `package_outputs` to request this, but their
   # symbols are needed in `$root_build_dir/.build-id/` to symbolize test

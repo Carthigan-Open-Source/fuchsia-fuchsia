@@ -1494,8 +1494,11 @@ _bazel_test_suite_roots = [
 
 # Collect the labels of the Bazel test_suite() and host_xxx_test() targets
 # holding host tests and write them to a text file, one per line. This is
-# __NOT__ a build API module and is only used by //build/bazel/host_tests and by
-# regenerator.py to populate tests.json.
+# __NOT__ a build API module and is only used by regenerator.py to populate
+# tests.json and the list of targets that //build/bazel/host_tests builds.
+# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
+# uses `host_tests`, after moving its debug_symbol_manifests metadata to
+# another target.
 generated_file("bazel_host_test_suites") {
   testonly = true
   data_keys = [ "bazel_host_test_suite" ]
@@ -1518,6 +1521,8 @@ generated_file("bazel_host_test_suites") {
 #
 # These are tracked separately from host tests because they must be queried and
 # built in the `fuchsia_platform` Bazel configuration.
+# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
+# uses `target_tests`.
 generated_file("ungrouped_bazel_target_test_suites") {
   testonly = true
   data_keys = [ "bazel_target_test_suite" ]
@@ -1535,8 +1540,10 @@ generated_file("ungrouped_bazel_target_test_suites") {
 }
 
 # Collect all Bazel device test suite labels across the build graph, including
-# those inside `product_bundle_test_group()` targets, so that
-# `//build/bazel/target_tests` builds all of them.
+# those inside `product_bundle_test_group()` targets, so that regenerator.py
+# can tell `//build/bazel/target_tests` to build all of them.
+# TODO(https://fxbug.dev/585649932): Delete this once no bazel_test_suite()
+# uses `target_tests`.
 generated_file("bazel_target_test_suites_to_build") {
   testonly = true
   data_keys = [ "bazel_target_test_suite" ]

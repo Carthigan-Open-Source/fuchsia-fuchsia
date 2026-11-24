@@ -20,6 +20,9 @@ from build.bazel.scripts import (
     build_utils,
     workspace_utils,
 )
+from build.bazel.scripts.bazel_action_file_copy_utils import (
+    write_file_if_changed,
+)
 from build.bazel.scripts.build_utils import BazelLauncher, BazelPaths
 from build.python.modules.bazel_labels import (
     expand_shorthand_label,
@@ -31,6 +34,13 @@ _SCRIPT_DIR = Path(__file__).parent
 
 # A single tests.json entry.
 TestSpec = dict[str, T.Any]
+
+# The Bazel targets that //build/bazel/host_tests and //build/bazel/target_tests
+# build, relative to the Ninja build directory.
+# LINT.IfChange(test_targets_files)
+_HOST_TEST_TARGETS_FILE = "bazel_host_test_targets.txt"
+_TARGET_TEST_TARGETS_FILE = "bazel_target_test_targets.txt"
+# LINT.ThenChange(//build/bazel/host_tests/BUILD.gn:test_targets_file, //build/bazel/target_tests/BUILD.gn:test_targets_file)
 
 
 class TestDiscoveryError(Exception):
@@ -327,6 +337,18 @@ def _query_tests(
     }
 
 
+def _write_bazel_targets_file(path: Path, labels: Sequence[str]) -> None:
+    """Write the Bazel labels that a test `bazel_action()` builds, one per line.
+
+    These files are the `extra_bazel_targets_file`s of
+    //build/bazel/host_tests and //build/bazel/target_tests.
+    """
+    # The file is an input of the action's depfile, so rewriting it with the
+    # same contents would rerun the action on the `fx build` after every
+    # `regenerator.py` run.
+    write_file_if_changed(path, "".join(f"{label}\n" for label in labels))
+
+
 def _generate_host_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner | None = None,
@@ -372,6 +394,9 @@ def _generate_host_tests_json(
     bazel_host_tests_debug_manifest.write_text("[]\n")
 
     suites = bazel_host_test_suites_file.read_text().splitlines()
+    _write_bazel_targets_file(
+        bazel_paths.ninja_build_dir / _HOST_TEST_TARGETS_FILE, suites
+    )
     if not suites:
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
         # test suites are included in the build graph, to save time on regen.
@@ -608,6 +633,9 @@ def _generate_device_tests_json(
             for suites in [*unique_suite_tuples, all_build_suites]
             for suite in suites
         )
+    )
+    _write_bazel_targets_file(
+        bazel_paths.ninja_build_dir / _TARGET_TEST_TARGETS_FILE, all_suites
     )
 
     # LINT.IfChange(bazel_device_tests_debug_symbols_json)
@@ -1197,5 +1225,4 @@ def write_bazel_test_packages_list(
     # Only overwrite when the contents changed so that `fx gen` does not bump
     # the file's mtime and force `all_package_manifests.list` and `amber-files`
     # to rebuild on the next `fx build`.
-    if not output.exists() or output.read_text() != content:
-        output.write_text(content)
+    write_file_if_changed(output, content)

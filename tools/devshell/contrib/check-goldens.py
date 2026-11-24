@@ -160,16 +160,20 @@ def bazel_golden_tests(build_dir: str) -> list[tuple[str, str]]:
 
     A test that checks several goldens appears once per golden.
     """
-    # Only look at host test suites in the current build: `//...` includes
-    # packages that don't load in every checkout, and this matches what
-    # `fx test` can see.
-    suites_file = os.path.join(build_dir, "bazel_host_test_suites.txt")
+    # Only look at host tests in the current build: `//...` includes packages
+    # that don't load in every checkout, and this matches what `fx test` can
+    # see.
+    suites_file = os.path.join(build_dir, "bazel_host_test_targets.txt")
     if not os.path.exists(suites_file):
         return []
     with open(suites_file) as f:
         suites = f.read().split()
     if not suites:
         return []
+
+    # Quote the labels, because a `+` in one (e.g. "//foo:c++_test") would be
+    # parsed as an operator.
+    suites = [f"'{label}'" for label in suites]
 
     # The golden path is recovered from the test's arguments, which
     # golden_test() sets, so this needs no build.

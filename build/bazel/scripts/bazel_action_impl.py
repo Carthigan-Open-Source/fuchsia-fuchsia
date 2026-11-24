@@ -1258,10 +1258,10 @@ class BazelActionRunner(object):
                 source_path = source_mapper.resolve_path(path)
                 if source_path:
                     sources.append(source_prefix + source_path)
-            # Only primary action targets are initialized from genqueries above;
-            # extra targets (from extra_bazel_targets_file) and expanded
-            # test_suite() members only appear in aspect manifests and have no
-            # entry yet.
+            # Only primary action targets are initialized from genqueries before
+            # this loop; extra targets (from extra_bazel_targets_file) and
+            # expanded test_suite() members only appear in aspect manifests and
+            # have no entry yet.
             input_files.setdefault(target, []).extend(sources)
 
         time_profile.stop()

@@ -1551,6 +1551,41 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertSequenceEqual(result.grouped_tests[pb_suite_file], ())
         self.assertEqual(len(mock_runner.commands), 2)
 
+    def test_writes_test_targets_files(self) -> None:
+        for name in (
+            "ungrouped_bazel_target_test_suites.txt",
+            "bazel_target_test_suites_to_build.txt",
+        ):
+            (self.bazel_paths.ninja_build_dir / name).write_text(
+                "//fake/device_tests\n"
+            )
+        host_file = (
+            self.bazel_paths.ninja_build_dir / "bazel_host_test_targets.txt"
+        )
+        target_file = (
+            self.bazel_paths.ninja_build_dir / "bazel_target_test_targets.txt"
+        )
+
+        def generate() -> None:
+            mock_runner = MockCommandRunner()
+            mock_runner.push_result(stdout="")  # host cquery
+            mock_runner.push_result(stdout="")  # device cquery
+            bazel_tests_utils.generate_tests_json(
+                self.bazel_paths, command_runner=mock_runner
+            )
+
+        generate()
+        self.assertEqual(host_file.read_text(), "//fake/test1\n//fake/test2\n")
+        self.assertEqual(target_file.read_text(), "//fake/device_tests\n")
+
+        # Unchanged files must keep their mtimes, so that rerunning
+        # `regenerator.py` alone doesn't rerun //build/bazel/{host,target}_tests.
+        os.utime(host_file, (0, 0))
+        os.utime(target_file, (0, 0))
+        generate()
+        self.assertEqual(host_file.stat().st_mtime, 0)
+        self.assertEqual(target_file.stat().st_mtime, 0)
+
     def test_bazel_test_packages_list_written_when_no_device_tests(
         self,
     ) -> None:

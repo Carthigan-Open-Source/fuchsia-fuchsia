@@ -59,8 +59,9 @@ class TargetWithPlatform:
 def read_extra_bazel_targets(path: Path) -> list[str]:
     """Reads the Bazel labels listed in an `extra_bazel_targets_file`.
 
-    The file is written by a GN `generated_file()`, one label per line, and is
-    empty when the metadata walk that feeds it collected nothing.
+    The file is written when the build is regenerated (e.g. by
+    `bazel_tests_utils.py` under `regenerator.py`), one label per line, and is
+    empty when there is nothing extra to build.
 
     Raises:
         ValueError: if `path` does not exist on disk.
@@ -606,8 +607,9 @@ def main() -> int:
             #
             # All targets in `extra_bazel_targets_file` are built under this
             # action's platform (`--config=<platform_config>`). The generator of
-            # `extra_bazel_targets_file` (e.g. `//:bazel_host_test_suites`) is
-            # responsible for only listing targets intended for that platform.
+            # `extra_bazel_targets_file` (e.g. `bazel_tests_utils.py` for the
+            # test actions) is responsible for only listing targets intended
+            # for that platform.
             # Note that when an extra target is a `test_suite()`, Bazel expands
             # it and silently skips any member tests whose
             # `target_compatible_with` constraints do not match the platform
@@ -639,12 +641,7 @@ def main() -> int:
                     time_profile=time_profile,
                     target_infos=platform_target_infos,
                 )
-                # When Bazel completes successfully, all requested targets in the batch succeeded.
-                successful_targets = {
-                    target
-                    for group_targets in action_target_groups.values()
-                    for target in group_targets
-                }
+                successful_targets = action_result.successful_targets
             except bazel_action_impl.BazelActionError as e:
                 action_result = e.partial_action_result
                 successful_targets = e.successful_targets
@@ -844,12 +841,12 @@ def main() -> int:
                         depfile.add_input(source)
 
                 # The file listing extra command line targets is written by
-                # `gn gen`. GN won't accept a generated file in `inputs` unless
-                # the action depends on the target that generates it, and for
-                # the host test suites that dependency would be a cycle
-                # (`//:bazel_host_test_suites` walks `//:host_tests`, which
-                # depends on this action). Record the file in the depfile
-                # instead so the action still reruns when its contents change.
+                # `regenerator.py`, so it can't be one of the action's GN
+                # `inputs`: the test actions' files are written by
+                # `bazel_tests_utils.py`, which GN doesn't know about, and GN
+                # won't accept a `generated_file()` in `inputs` unless the
+                # action depends on it. Record the file in the depfile instead
+                # so the action still reruns when its contents change.
                 extra_targets_file = target_info.extra_bazel_targets_file
                 if extra_targets_file:
                     depfile.add_input(extra_targets_file)

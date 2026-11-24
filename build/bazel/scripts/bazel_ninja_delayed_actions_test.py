@@ -1584,8 +1584,6 @@ class ExtractCompletedTargetsTest(unittest.TestCase):
 
 class CreateBuildfilesGenqueriesTest(unittest.TestCase):
     def test_one_genquery_per_action(self) -> None:
-        from build.bazel.scripts import bazel_action_impl
-
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir) / "workspace"
             workspace.mkdir()
@@ -1596,13 +1594,13 @@ class CreateBuildfilesGenqueriesTest(unittest.TestCase):
             ) = bazel_action_impl._create_buildfiles_genqueries(
                 workspace,
                 {
-                    "//tools/foo:bar": ["//tools/foo:bar"],
-                    "//build/bazel/host_tests:host_tests_stamp": [
+                    "//tools/foo:bar": ("//tools/foo:bar",),
+                    "//build/bazel/host_tests:host_tests_stamp": (
                         "//build/bazel/host_tests:host_tests_stamp",
                         "//src/a:c++_test",
                         "//src/b:test_2",
                         "//src/a:c++_test",
-                    ],
+                    ),
                 },
             )
 
@@ -1629,14 +1627,12 @@ class CreateBuildfilesGenqueriesTest(unittest.TestCase):
             )
 
     def test_labels_with_quotes(self) -> None:
-        from build.bazel.scripts import bazel_action_impl
-
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir) / "workspace"
             workspace.mkdir()
 
             _, build_file = bazel_action_impl._create_buildfiles_genqueries(
-                workspace, {"//src/a:it's_test": ["//src/a:it's_test"]}
+                workspace, {"//src/a:it's_test": ("//src/a:it's_test",)}
             )
             # Bazel's query lexer has no escapes, so a label containing ' must
             # be double-quoted.
@@ -1647,7 +1643,7 @@ class CreateBuildfilesGenqueriesTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "contains both"):
                 bazel_action_impl._create_buildfiles_genqueries(
-                    workspace, {"//src/a:bad": ['//src/a:it\'s_"bad"']}
+                    workspace, {"//src/a:bad": ('//src/a:it\'s_"bad"',)}
                 )
 
 
