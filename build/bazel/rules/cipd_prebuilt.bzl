@@ -7,6 +7,13 @@
 load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 
+# Run unsandboxed alongside local-only requirements so `fetch_cipd_prebuilt.py`
+# can hardlink fetched files from `$FUCHSIA_DIR/prebuilt/` into `bazel-out/`
+# instead of hitting EXDEV across linux-sandbox mount points and copying them.
+_FETCH_EXECUTION_REQUIREMENTS = LOCAL_ONLY_ACTION_KWARGS["execution_requirements"] | {
+    "no-sandbox": "1",
+}
+
 CipdPrebuiltInfo = provider(
     doc = (
         "Marks a target materialized from a CIPD prebuilt under FUCHSIA_DIR " +
@@ -35,7 +42,7 @@ def _cipd_prebuilt_file_impl(ctx):
         mnemonic = "CipdPrebuiltFetch",
         progress_message = "Fetching CIPD prebuilt %s" % ctx.attr.path,
         use_default_shell_env = True,
-        **LOCAL_ONLY_ACTION_KWARGS
+        execution_requirements = _FETCH_EXECUTION_REQUIREMENTS,
     )
 
     return [
@@ -62,7 +69,7 @@ def _cipd_prebuilt_directory_impl(ctx):
         mnemonic = "CipdPrebuiltFetch",
         progress_message = "Fetching CIPD prebuilt %s" % ctx.attr.path,
         use_default_shell_env = True,
-        **LOCAL_ONLY_ACTION_KWARGS
+        execution_requirements = _FETCH_EXECUTION_REQUIREMENTS,
     )
 
     return [
