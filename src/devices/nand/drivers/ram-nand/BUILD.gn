@@ -62,7 +62,6 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/devfs/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",

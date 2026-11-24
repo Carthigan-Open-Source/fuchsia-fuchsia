@@ -30,7 +30,6 @@ static CONTROLLER_ALLOWLISTS: Map<&'static str, Set<&'static str>> = phf_map! {
         "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/gpt.cm",
         "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/nand-broker.cm",
         "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/sample_driver.cm",
-        "No_class_name_but_driver_url_is_owned by parent",
     },
     "Bind" => phf_set! {
         "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/test.cm",

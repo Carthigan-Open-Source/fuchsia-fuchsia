@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.nand/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
-#include <lib/driver/devfs/cpp/connector.h>
 #include <zircon/types.h>
 
 #include <unordered_map>
@@ -29,27 +28,18 @@ class RamNandCtl : public fdf::DriverBase2,
   zx::result<> Start(fdf::DriverContext context) override;
 
   // fidl::WireServer<fuchsia_hardware_nand::RamNandCtl> implementation.
-  void CreateDevice(CreateDeviceRequestView request,
-                    CreateDeviceCompleter::Sync& completer) override;
   void Create(CreateRequestView request, CreateCompleter::Sync& completer) override;
 
  protected:
   const std::shared_ptr<fdf::Namespace>& incoming() const { return incoming_; }
 
  private:
-  zx::result<std::string> CreateDeviceInternal(
-      fuchsia_hardware_nand::wire::RamNandInfo& info,
-      fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server_end);
-  void DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNandCtl> server);
-
   std::shared_ptr<fdf::Namespace> incoming_;
   std::optional<std::string> node_name_;
 
   NandDevice::Id next_device_id_ = 0;
   std::unordered_map<NandDevice::Id, std::unique_ptr<NandDevice>> devices_;
 
-  driver_devfs::Connector<fuchsia_hardware_nand::RamNandCtl> devfs_connector_{
-      fit::bind_member<&RamNandCtl::DevfsConnect>(this)};
   fdf::OwnedChildNode child_;
   fidl::ServerBindingGroup<fuchsia_hardware_nand::RamNandCtl> bindings_;
 };

@@ -72,17 +72,6 @@ type RamNandInfo = resource struct {
 
 closed protocol RamNandCtl {
     /// Creates a new ram-nand device. On success, returns the device's name (not the full
-    /// topological name, just the last component).
-    // TODO(https://fxbug.dev/505417089): Remove once out-of-tree callers migrate to
-    // `Create` / `RamNandCtlService`.
-    strict CreateDevice(resource struct {
-        info RamNandInfo;
-    }) -> (struct {
-        status zx.Result;
-        name string:NAME_LEN;
-    });
-
-    /// Creates a new ram-nand device. On success, returns the device's name (not the full
     /// topological name, just the last component) and a `RamNand` handle to the device.
     /// Callers must call `RamNand.Unlink` to remove the device; closing the channel alone
     /// does not unlink it.

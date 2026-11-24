@@ -42,7 +42,6 @@ const std::unordered_map<std::string, std::unordered_set<std::string_view>> kCon
          "No_class_name_but_driver_url_is_fuchsia-boot:///gpt#meta/gpt.cm",  // storage-verity-benchmarks
          "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/gpt.cm",  // storage-benchmarks
          "No_class_name_but_driver_url_is_fuchsia-boot:///dtr#meta/sample_driver.cm",
-         "No_class_name_but_driver_url_is_owned by parent",  // ram-nand
      }},
     {"Bind",
      {

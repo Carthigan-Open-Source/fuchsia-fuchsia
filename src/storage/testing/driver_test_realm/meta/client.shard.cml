@@ -14,13 +14,6 @@
         },
     ],
     use: [
-        // TODO(https://fxbug.dev/505417089): Remove once out-of-tree callers migrate off devfs.
-        {
-            directory: "dev-topological",
-            from: "#storage_driver_test_realm",
-            rights: [ "r*" ],
-            path: "/dev",
-        },
         {
             service: [
                 "fuchsia.hardware.block.volume.Service",

@@ -228,17 +228,6 @@ zx::result<std::string> NandDevice::Init(
                                        persisted.value().size());
   }
 
-  zx::result connector = devfs_connector_.Bind(dispatcher_);
-  if (connector.is_error()) {
-    fdf::error("Failed to bind devfs connector: {}", connector);
-    return connector.take_error();
-  }
-
-  fuchsia_driver_framework::DevfsAddArgs devfs({
-      .connector = std::move(connector.value()),
-      .connector_supports = fuchsia_device_fs::ConnectionType::kController,
-  });
-
   std::vector<fuchsia_driver_framework::Offer> offers = compat_server_.CreateOffers2();
   std::optional partition_map_offer = partition_map_metadata_server_.CreateOffer();
   if (partition_map_offer.has_value()) {
@@ -251,8 +240,8 @@ zx::result<std::string> NandDevice::Init(
       fdf::MakeProperty2(bind_fuchsia::NAND_CLASS, params_.nand_class),
   };
 
-  zx::result child = fdf::AddChild(parent, *fdf::Logger::GlobalInstance(), device_name_, devfs,
-                                   properties, offers);
+  zx::result child =
+      fdf::AddChild(parent, *fdf::Logger::GlobalInstance(), device_name_, properties, offers);
   if (child.is_error()) {
     fdf::error("Failed to create child: {}", child);
     return child.take_error();
@@ -558,10 +547,6 @@ zx_status_t NandDevice::Erase(nand_operation_t* operation) {
 
 void NandDevice::Bind(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server) {
   bindings_.AddBinding(dispatcher_, std::move(server), this, fidl::kIgnoreBindingClosure);
-}
-
-void NandDevice::DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server) {
-  Bind(std::move(server));
 }
 
 void NandDevice::OnChildNodeClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait,

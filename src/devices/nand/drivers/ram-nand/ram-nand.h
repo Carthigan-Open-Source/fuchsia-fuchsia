@@ -13,7 +13,6 @@
 #include <lib/async/cpp/wait.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
-#include <lib/driver/devfs/cpp/connector.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/sync/completion.h>
@@ -108,7 +107,6 @@ class NandDevice : public ddk::NandProtocol<NandDevice>,
 
   void OnChildNodeClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
                          const zx_packet_signal_t* signal);
-  void DevfsConnect(fidl::ServerEnd<fuchsia_hardware_nand::RamNand> server);
 
   zx::result<> AddPendingOperation(nand_operation_t* operation, nand_queue_callback completion_cb,
                                    void* cookie);
@@ -160,8 +158,6 @@ class NandDevice : public ddk::NandProtocol<NandDevice>,
 
   compat::BanjoServer banjo_server_;
   compat::SyncInitializedDeviceServer compat_server_;
-  driver_devfs::Connector<fuchsia_hardware_nand::RamNand> devfs_connector_{
-      fit::bind_member<&NandDevice::DevfsConnect>(this)};
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> child_;
   async::WaitMethod<NandDevice, &NandDevice::OnChildNodeClosed> child_node_wait_{this};
   std::optional<UnlinkCompleter::Async> unlink_completer_;

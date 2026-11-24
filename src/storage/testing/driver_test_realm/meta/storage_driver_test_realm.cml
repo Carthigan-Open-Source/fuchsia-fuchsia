@@ -13,13 +13,6 @@
         binary: "bin/storage_driver_test_realm",
     },
     capabilities: [
-        // TODO(https://fxbug.dev/505417089): Remove dev-topological once out-of-tree callers
-        // migrate to RamNandCtlService.
-        {
-            directory: "dev-topological",
-            rights: [ "r*" ],
-            path: "/realm_builder_exposed_dir/dev-topological",
-        },
         {
             directory: "dev-class",
             rights: [ "r*" ],
@@ -39,10 +32,6 @@
         },
     ],
     expose: [
-        {
-            directory: "dev-topological",
-            from: "self",
-        },
         {
             directory: "dev-class",
             from: "self",
