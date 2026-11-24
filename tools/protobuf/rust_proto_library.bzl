@@ -13,6 +13,7 @@ load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
 
 visibility([
     "//src/memory/lib/pprof/...",
+    "//src/memory/sampler/...",
     "//src/starnix/modules/perfetto_consumer/lib/perfetto/...",
     "//src/sys/pkg/lib/update-package/...",
     "//vendor/...",

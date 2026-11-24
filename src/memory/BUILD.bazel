@@ -17,6 +17,7 @@ test_suite(
         "//src/memory/legacy/metrics/tests",
         "//src/memory/lib/pprof:tests",
         "//src/memory/pressure_signaler:tests",
+        "//src/memory/sampler:tests",
         "//src/memory/stacktrack/collector:tests",
         "//src/memory/stacktrack/lib/stacktrack_snapshot:stacktrack-snapshot-tests",
         "//src/memory/stacktrack/lib/stacktrack_vmo:tests",
