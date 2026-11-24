@@ -689,12 +689,13 @@ impl Component {
 #[cfg(test)]
 mod tests {
     use super::{Component, new_block_client};
-    use fidl::endpoints::Proxy;
+    use fidl::endpoints::{ClientEnd, Proxy};
     use fidl_fuchsia_fs::AdminMarker;
     use fidl_fuchsia_fs_startup::{
-        CreateOptions, MountOptions, StartOptions, StartupMarker, VolumesMarker,
+        CheckOptions, CreateOptions, FormatOptions, MountOptions, StartOptions, StartupMarker,
+        StartupProxy, VolumeMarker, VolumesMarker, VolumesProxy,
     };
-    use fidl_fuchsia_fxfs::DebugMarker;
+    use fidl_fuchsia_fxfs::{CryptManagementMarker, CryptMarker, DebugMarker, KeyPurpose};
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_process_lifecycle::{LifecycleMarker, LifecycleProxy};
     use fuchsia_async as fasync;
@@ -1105,5 +1106,516 @@ mod tests {
             }
         }
         component_task.await;
+    }
+
+    // Runs `VmoBackedServer` on an isolated thread + executor so synchronous layer-pager faults
+    // cannot starve the block driver when pager-backed layer files are in use.
+    struct DedicatedBlockServer {
+        tx: futures::channel::mpsc::UnboundedSender<
+            futures::channel::oneshot::Sender<ClientEnd<super::BlockMarker>>,
+        >,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DedicatedBlockServer {
+        fn new(block_count: u64, block_size: u32) -> Self {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<
+                futures::channel::oneshot::Sender<ClientEnd<super::BlockMarker>>,
+            >();
+            let join = std::thread::spawn(move || {
+                fasync::SendExecutorBuilder::new().num_threads(2).build().run(async move {
+                    let server = Arc::new(
+                        VmoBackedServer::new(block_count, block_size, &[])
+                            .expect("Failed to create VmoBackedServer"),
+                    );
+                    let scope = fasync::Scope::new();
+                    while let Some(reply) = futures::StreamExt::next(&mut rx).await {
+                        let (client, stream_server) =
+                            fidl::endpoints::create_endpoints::<super::BlockMarker>();
+                        let server_clone = server.clone();
+                        scope.spawn(async move {
+                            let _ = server_clone.serve(stream_server.into_stream()).await;
+                        });
+                        let _ = reply.send(client);
+                    }
+                    scope.await;
+                });
+            });
+            Self { tx, join: Some(join) }
+        }
+
+        async fn connect(&self) -> ClientEnd<super::BlockMarker> {
+            let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+            self.tx.unbounded_send(reply_tx).expect("block server thread stopped");
+            reply_rx.await.expect("block server failed to connect")
+        }
+    }
+
+    impl Drop for DedicatedBlockServer {
+        fn drop(&mut self) {
+            self.tx.close_channel();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    struct TestComponent {
+        export_dir: fio::DirectoryProxy,
+        startup: StartupProxy,
+        volumes: Option<VolumesProxy>,
+        lifecycle: LifecycleProxy,
+        scope: fasync::Scope,
+    }
+
+    impl TestComponent {
+        fn launch() -> Self {
+            let (export_dir, export_server) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            let (lifecycle, lifecycle_server) = fidl::endpoints::create_proxy::<LifecycleMarker>();
+            let startup = connect_to_protocol_at_dir_svc::<StartupMarker>(&export_dir)
+                .expect("Unable to connect to Startup protocol");
+            let scope = fasync::Scope::new();
+            scope.spawn(async move {
+                Component::new()
+                    .run(export_server.into_channel(), Some(lifecycle_server.into_channel()))
+                    .await
+                    .expect("Failed to run component");
+            });
+            Self { export_dir, startup, volumes: None, lifecycle, scope }
+        }
+
+        async fn format_and_start(&mut self, block_server: &DedicatedBlockServer) {
+            self.startup
+                .format(block_server.connect().await, &FormatOptions::default())
+                .await
+                .expect("Format failed (FIDL)")
+                .expect("Format failed");
+            self.start(block_server).await;
+        }
+
+        async fn start(&mut self, block_server: &DedicatedBlockServer) {
+            self.startup
+                .start(block_server.connect().await, &StartOptions::default())
+                .await
+                .expect("Start failed (FIDL)")
+                .expect("Start failed");
+            self.volumes = Some(
+                connect_to_protocol_at_dir_svc::<VolumesMarker>(&self.export_dir)
+                    .expect("Unable to connect to Volumes protocol"),
+            );
+        }
+
+        fn volumes(&self) -> &VolumesProxy {
+            self.volumes.as_ref().expect("Component not started")
+        }
+
+        async fn stop(self) {
+            if let Ok(admin) = connect_to_protocol_at_dir_svc::<AdminMarker>(&self.export_dir) {
+                let _ = admin.shutdown().await;
+            }
+            drop((self.volumes, self.startup, self.export_dir, self.lifecycle));
+            self.scope.await;
+        }
+    }
+
+    struct TestCrypt {
+        service: Arc<fxfs_crypt::CryptService>,
+        scope: fasync::Scope,
+    }
+
+    impl TestCrypt {
+        async fn new() -> Self {
+            let service = Arc::new(fxfs_crypt::CryptService::new());
+            let scope = fasync::Scope::new();
+            let (mgmt_proxy, mgmt_server) =
+                fidl::endpoints::create_proxy::<CryptManagementMarker>();
+            let svc = service.clone();
+            scope.spawn(async move {
+                let _ = svc
+                    .handle_request(fxfs_crypt::Services::CryptManagement(
+                        mgmt_server.into_stream(),
+                    ))
+                    .await;
+            });
+            let data_key_id = [0u8; 16];
+            let mut metadata_key_id = [0u8; 16];
+            metadata_key_id[0] = 1;
+            mgmt_proxy
+                .add_wrapping_key(&data_key_id, &fxfs_insecure_crypto::DATA_KEY)
+                .await
+                .expect("add_wrapping_key data FIDL failed")
+                .expect("add_wrapping_key data failed");
+            mgmt_proxy
+                .add_wrapping_key(&metadata_key_id, &fxfs_insecure_crypto::METADATA_KEY)
+                .await
+                .expect("add_wrapping_key metadata FIDL failed")
+                .expect("add_wrapping_key metadata failed");
+            mgmt_proxy
+                .set_active_key(KeyPurpose::Data, &data_key_id)
+                .await
+                .expect("set_active_key data FIDL failed")
+                .expect("set_active_key data failed");
+            mgmt_proxy
+                .set_active_key(KeyPurpose::Metadata, &metadata_key_id)
+                .await
+                .expect("set_active_key metadata FIDL failed")
+                .expect("set_active_key metadata failed");
+            Self { service, scope }
+        }
+
+        fn connect(&self) -> ClientEnd<CryptMarker> {
+            let (client, server) = fidl::endpoints::create_endpoints::<CryptMarker>();
+            let svc = self.service.clone();
+            self.scope.spawn(async move {
+                let _ = svc.handle_request(fxfs_crypt::Services::Crypt(server.into_stream())).await;
+            });
+            client
+        }
+    }
+
+    async fn open_volume_root(dir_proxy: &fio::DirectoryProxy) -> fio::DirectoryProxy {
+        fuchsia_fs::directory::open_directory(
+            dir_proxy,
+            "root",
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("open root failed")
+    }
+
+    async fn create_volume_and_open_root(
+        volumes: &VolumesProxy,
+        name: &str,
+        crypt: Option<ClientEnd<CryptMarker>>,
+    ) -> (fio::DirectoryProxy, fio::DirectoryProxy) {
+        let (dir_proxy, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        volumes
+            .create(
+                name,
+                server_end,
+                CreateOptions::default(),
+                MountOptions { crypt, ..MountOptions::default() },
+            )
+            .await
+            .expect("Volumes::create failed (FIDL)")
+            .expect("Volumes::create failed");
+        let root = open_volume_root(&dir_proxy).await;
+        (dir_proxy, root)
+    }
+
+    async fn mount_volume_and_open_root(
+        volumes_dir: &fio::DirectoryProxy,
+        name: &str,
+        crypt: Option<ClientEnd<CryptMarker>>,
+    ) -> (fio::DirectoryProxy, fio::DirectoryProxy) {
+        let (vol_proxy, vol_server) = fidl::endpoints::create_proxy::<VolumeMarker>();
+        volumes_dir
+            .open(
+                name,
+                fio::Flags::PROTOCOL_SERVICE,
+                &Default::default(),
+                vol_server.into_channel(),
+            )
+            .expect("open volume service failed");
+        let (dir_proxy, dir_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        vol_proxy
+            .mount(dir_server, MountOptions { crypt, ..MountOptions::default() })
+            .await
+            .expect("Volume::mount failed (FIDL)")
+            .expect("Volume::mount failed");
+        let root = open_volume_root(&dir_proxy).await;
+        (dir_proxy, root)
+    }
+
+    async fn shutdown_volume(vol_dir: fio::DirectoryProxy) {
+        let vol_admin =
+            connect_to_protocol_at_dir_svc::<AdminMarker>(&vol_dir).expect("Admin connect failed");
+        let _ = vol_admin.shutdown().await;
+    }
+
+    async fn create_empty_files(
+        dir: &fio::DirectoryProxy,
+        prefix: &str,
+        count: usize,
+    ) -> Vec<String> {
+        let mut names = Vec::with_capacity(count);
+        for i in 0..count {
+            let name = format!("{prefix}_{i:04}_{:0<230}", 0);
+            let file = fuchsia_fs::directory::open_file(
+                dir,
+                &name,
+                fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+            )
+            .await
+            .expect("create empty file failed");
+            file.close()
+                .await
+                .expect("close FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("close empty file failed");
+            names.push(name);
+        }
+        names
+    }
+
+    async fn fill_disk_to_no_space(root_dir: &fio::DirectoryProxy) {
+        let filler = fuchsia_fs::directory::open_file(
+            root_dir,
+            "filler",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+        )
+        .await
+        .expect("create filler failed");
+        for chunk_size in [fio::MAX_BUF as usize, 4096] {
+            let chunk = vec![0xabu8; chunk_size];
+            loop {
+                match filler.write(&chunk).await.expect("write FIDL failed") {
+                    Ok(n) => assert_eq!(n, chunk.len() as u64),
+                    Err(raw) => {
+                        assert_eq!(
+                            zx::Status::err_from_raw(raw),
+                            zx::Status::NO_SPACE,
+                            "unexpected write status",
+                        );
+                        break;
+                    }
+                }
+            }
+            filler
+                .sync()
+                .await
+                .expect("sync FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("filler sync failed");
+        }
+        filler
+            .close()
+            .await
+            .expect("close FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("close filler failed");
+    }
+
+    // Performs funded public-FIDL metadata updates so `metadata_reservation` funds pending store
+    // layer growth and triggers background compactions.
+    async fn pump_metadata_reservation(dir: &fio::DirectoryProxy, pairs: usize) {
+        let xattr_name = [b'x'; 255];
+        let xattr_val = vec![b'v'; 256];
+        for _ in 0..pairs {
+            dir.set_extended_attribute(
+                &xattr_name,
+                fio::ExtendedAttributeValue::Bytes(xattr_val.clone()),
+                fio::SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("set_extended_attribute FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("set_extended_attribute failed");
+            dir.remove_extended_attribute(&xattr_name)
+                .await
+                .expect("remove_extended_attribute FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("remove_extended_attribute failed");
+        }
+    }
+
+    async fn check_filesystem(block_server: &DedicatedBlockServer) {
+        let comp = TestComponent::launch();
+        comp.startup
+            .check(block_server.connect().await, CheckOptions::default())
+            .await
+            .expect("Check failed (FIDL)")
+            .map_err(zx::Status::err_from_raw)
+            .expect("fsck after full-disk cleanup failed");
+        comp.stop().await;
+    }
+
+    // Reproduces metadata reservation exhaustion caused by `Volumes::create` only transferring
+    // initial journal cost (~2.4 KiB) while leaving un-flushed child stores out of `layer_sizes`.
+    // Once the disk is filled, unlinking existing empty files triggers compaction, flushing each
+    // new store's initial 16 KiB layer from `metadata_reservation` until compaction fails with
+    // `NoSpace`.
+    #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/590126907): Re-enable once metadata reservation handles creating many
+    // child volumes on a full disk.
+    #[ignore]
+    async fn test_new_volumes_underfund_metadata_reservation() {
+        const BLOCK_SIZE: u32 = 512;
+        const BLOCK_COUNT: u64 = 32768; // 16 MiB
+        const VOLUME_COUNT: usize = 200;
+        const CLEANUP_FILES: usize = 1250;
+
+        let block_server = DedicatedBlockServer::new(BLOCK_COUNT, BLOCK_SIZE);
+        let mut comp = TestComponent::launch();
+        comp.format_and_start(&block_server).await;
+
+        let (vol0_dir, vol0_root) =
+            create_volume_and_open_root(comp.volumes(), "vol_0", None).await;
+        let cleanup_names = create_empty_files(&vol0_root, "cleanup", CLEANUP_FILES).await;
+
+        let mut vol_dirs = Vec::with_capacity(VOLUME_COUNT);
+        vol_dirs.push(vol0_dir);
+        for i in 1..VOLUME_COUNT {
+            let (dir, root) =
+                create_volume_and_open_root(comp.volumes(), &format!("vol_{i}"), None).await;
+            drop(root);
+            vol_dirs.push(dir);
+        }
+
+        fill_disk_to_no_space(&vol0_root).await;
+
+        let mut failure = None;
+        for (i, name) in cleanup_names.iter().enumerate() {
+            if let Err(e) = vol0_root
+                .unlink(name, &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+            {
+                failure = Some(format!("unlink #{i} on full disk failed: {e}"));
+                break;
+            }
+        }
+        if failure.is_none() {
+            if let Err(e) = vol0_root
+                .sync()
+                .await
+                .expect("dir sync FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+            {
+                failure = Some(format!("dir sync on full disk failed: {e}"));
+            }
+        }
+
+        drop(vol0_root);
+        for dir in vol_dirs {
+            shutdown_volume(dir).await;
+        }
+        comp.stop().await;
+        if let Some(err) = failure {
+            panic!("{err}");
+        }
+
+        check_filesystem(&block_server).await;
+    }
+
+    // Reproduces metadata reservation exhaustion even after all child stores have been flushed and
+    // fully funded before filling the disk (`borrowed == 0` at Phase 2 remount). Unlinking all
+    // files in each encrypted volume and locking it (`Admin::shutdown`) leaves borrowed tombstones
+    // in the locked state; journal compaction then invokes `flush_locked`, allocating multi-block
+    // `encrypted_mutations` on top of retained base layers until `root_store` flush hits `NoSpace`.
+    #[fuchsia::test(threads = 10)]
+    // TODO(https://fxbug.dev/590126907): Re-enable once metadata reservation handles flushing many
+    // locked encrypted child volumes on a full disk.
+    #[ignore]
+    async fn test_flushed_encrypted_volumes_exhaust_metadata_reservation() {
+        const BLOCK_SIZE: u32 = 512;
+        const BLOCK_COUNT: u64 = 131072; // 64 MiB
+        const VOLUME_COUNT: usize = 550;
+        const VICTIM_FILES: usize = 16;
+        const BATCH_SIZE: usize = 50;
+        const XATTR_PAIRS_PER_BATCH: usize = 350;
+
+        let block_server = DedicatedBlockServer::new(BLOCK_COUNT, BLOCK_SIZE);
+        let crypt = TestCrypt::new().await;
+
+        // Phase 1: Create `VOLUME_COUNT` encrypted volumes, populate victim files, and fund+flush
+        // them in batches via xattr churn before cleanly restarting so `borrowed == 0`.
+        {
+            let mut comp = TestComponent::launch();
+            comp.format_and_start(&block_server).await;
+            let (vol0_dir, vol0_root) =
+                create_volume_and_open_root(comp.volumes(), "vol_0", None).await;
+            pump_metadata_reservation(&vol0_root, XATTR_PAIRS_PER_BATCH).await;
+
+            for batch_start in (1..=VOLUME_COUNT).step_by(BATCH_SIZE) {
+                let batch_end = std::cmp::min(batch_start + BATCH_SIZE - 1, VOLUME_COUNT);
+                for i in batch_start..=batch_end {
+                    let (dir, root) = create_volume_and_open_root(
+                        comp.volumes(),
+                        &format!("vol_{i}"),
+                        Some(crypt.connect()),
+                    )
+                    .await;
+                    let _ = create_empty_files(&root, "v", VICTIM_FILES).await;
+                    drop(root);
+                    shutdown_volume(dir).await;
+                }
+                pump_metadata_reservation(&vol0_root, XATTR_PAIRS_PER_BATCH).await;
+            }
+
+            drop(vol0_root);
+            shutdown_volume(vol0_dir).await;
+            comp.stop().await;
+        }
+
+        // Phase 2: Remount, fill the disk to `ZX_ERR_NO_SPACE`, then unlink victim files and lock
+        // each encrypted volume to trigger `flush_locked` during compaction.
+        let mut comp = TestComponent::launch();
+        comp.start(&block_server).await;
+
+        let (volumes_dir, volumes_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        comp.export_dir
+            .open("volumes", fio::PERM_READABLE, &Default::default(), volumes_server.into_channel())
+            .expect("open volumes dir failed");
+
+        let (vol0_dir, vol0_root) = mount_volume_and_open_root(&volumes_dir, "vol_0", None).await;
+        let mut volumes = Vec::with_capacity(VOLUME_COUNT);
+        for i in 1..=VOLUME_COUNT {
+            volumes.push(
+                mount_volume_and_open_root(
+                    &volumes_dir,
+                    &format!("vol_{i}"),
+                    Some(crypt.connect()),
+                )
+                .await,
+            );
+        }
+
+        fill_disk_to_no_space(&vol0_root).await;
+
+        let victim_names: Vec<String> =
+            (0..VICTIM_FILES).map(|i| format!("v_{i:04}_{:0<230}", 0)).collect();
+        let mut failure = None;
+        for (idx, (dir, root)) in volumes.into_iter().enumerate() {
+            if failure.is_none() {
+                for (j, name) in victim_names.iter().enumerate() {
+                    if let Err(e) = root
+                        .unlink(name, &fio::UnlinkOptions::default())
+                        .await
+                        .expect("unlink FIDL failed")
+                        .map_err(zx::Status::err_from_raw)
+                    {
+                        failure = Some(format!(
+                            "vol_{} unlink victim #{j} on full disk failed: {e}",
+                            idx + 1,
+                        ));
+                        break;
+                    }
+                }
+            }
+            drop(root);
+            shutdown_volume(dir).await;
+        }
+        if failure.is_none() {
+            if let Err(e) = vol0_root
+                .sync()
+                .await
+                .expect("dir sync FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+            {
+                failure = Some(format!("vol_0 sync on full disk failed: {e}"));
+            }
+        }
+
+        drop((vol0_root, volumes_dir));
+        shutdown_volume(vol0_dir).await;
+        comp.stop().await;
+        if let Some(err) = failure {
+            panic!("{err}");
+        }
+
+        check_filesystem(&block_server).await;
     }
 }
