@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "testcontroller_driver",
+    program: {
+        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+    },
+    capabilities: [
+        { service: "fuchsia.wlan.fullmac.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.wlan.fullmac.Service",
+            from: "self",
+        },
+    ],
+    include_inspect: false,
+}

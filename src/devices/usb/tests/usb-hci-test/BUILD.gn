@@ -7,8 +7,15 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("usb-hci-test-driver-dml") {
+  dml = "meta/usb-hci-test-driver.dml"
+  driver_name = "usb-hci-test-driver"
+  golden_cml = "meta/driver.cml"
+  golden_bind = "meta/usb_hci_test.bind"
+}
+
 driver_bind_rules("usb_hci_test_bind") {
-  rules = "meta/usb_hci_test.bind"
+  dml_label = ":usb-hci-test-driver-dml"
   tests = "meta/test_bind.json"
   deps = [
     "//src/devices/bind/fuchsia.google.platform.usb",
@@ -89,7 +96,7 @@ fuchsia_cc_driver("fuchsia_driver") {
 fuchsia_driver_component("driver") {
   component_name = "usb-hci-test-driver"
   deps = [ ":fuchsia_driver" ]
-  manifest = "meta/driver.cml"
+  dml_label = ":usb-hci-test-driver-dml"
 }
 
 fuchsia_driver_package("usb-hci-test-driver") {

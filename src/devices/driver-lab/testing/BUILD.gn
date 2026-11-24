@@ -6,9 +6,15 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("lab_root-dml") {
+  testonly = true
+  dml = "meta/lab_root.dml"
+  driver_name = "lab_root"
+}
+
 driver_bind_rules("bind") {
   testonly = true
-  rules = "meta/lab_root.bind"
+  dml_label = ":lab_root-dml"
   bind_output = "lab_root.bindbc"
   deps = [
     "//src/devices/bind/fuchsia.test",
@@ -46,16 +52,22 @@ fuchsia_rust_driver("driver") {
 fuchsia_driver_component("component") {
   testonly = true
   component_name = "lab_root"
-  manifest = "meta/lab_root.cml"
+  dml_label = ":lab_root-dml"
   deps = [
     ":bind",
     ":driver",
   ]
 }
 
+fuchsia_driver_dml("lab_sample_driver-dml") {
+  testonly = true
+  dml = "meta/lab_sample_driver.dml"
+  driver_name = "lab_sample_driver"
+}
+
 driver_bind_rules("sample_bind") {
   testonly = true
-  rules = "meta/lab_sample_driver.bind"
+  dml_label = ":lab_sample_driver-dml"
   bind_output = "lab_sample_driver.bindbc"
   deps = [ "//src/devices/driver-lab/bind:fuchsia.driver.lab" ]
 }
@@ -83,7 +95,7 @@ fuchsia_rust_driver("sample_driver") {
 fuchsia_driver_component("sample_component") {
   testonly = true
   component_name = "lab_sample_driver"
-  manifest = "meta/lab_sample_driver.cml"
+  dml_label = ":lab_sample_driver-dml"
   deps = [
     ":sample_bind",
     ":sample_driver",

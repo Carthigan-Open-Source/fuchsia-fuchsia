@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "test-power-integration-board-bind",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/power-integration-board.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            vid: "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
+            pid: "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+    include_inspect: false,
+}

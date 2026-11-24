@@ -4,9 +4,17 @@
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "test_parent_sys_dml",
+    disable_autobind = True,
+    dml = "meta/test-parent-sys.dml",
+    driver_name = "test-parent-sys",
+)
 
 driver_bind_bytecode(
     name = "test_parent_bind",
@@ -32,12 +40,7 @@ cc_driver(
 # tests use in `fuchsia-boot:///dtr#meta/test-parent-sys.cm`.
 driver_component(
     name = "test_parent_sys",
-    includes = [
-        "//sdk/lib/driver_component:driver.shard",
-        "//sdk/lib/inspect:client.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/test-parent-sys.cml",
+    dml = ":test_parent_sys_dml",
     # The GN targets that put the component in their packages, mostly
     # driver_test_realm tests. bazel2gn converts this list to the GN visibility.
     visibility = [

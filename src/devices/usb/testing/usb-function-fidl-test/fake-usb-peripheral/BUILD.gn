@@ -6,19 +6,19 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("fake-usb-peripheral-dml") {
+  dml = "meta/fake-usb-peripheral.dml"
+  driver_name = "fake-usb-peripheral"
+}
+
 driver_bind_rules("fake-usb-peripheral-bind") {
-  rules = "meta/fake-usb-peripheral.bind"
+  dml_label = ":fake-usb-peripheral-dml"
   bind_output = "fake-usb-peripheral.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
 
-fuchsia_component_manifest("fake-usb-peripheral-manifest") {
-  component_name = "fake-usb-peripheral"
-  manifest = "meta/fake-usb-peripheral.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("fake-usb-peripheral-config") {
-  cm_label = ":fake-usb-peripheral-manifest"
+  cm_label = ":fake-usb-peripheral-dml_manifest"
 }
 
 fuchsia_cc_driver("fake-usb-peripheral-driver") {
@@ -37,6 +37,6 @@ fuchsia_cc_driver("fake-usb-peripheral-driver") {
 
 fuchsia_driver_component("fake-usb-peripheral") {
   testonly = true
-  cm_label = ":fake-usb-peripheral-manifest"
+  dml_label = ":fake-usb-peripheral-dml"
   deps = [ ":fake-usb-peripheral-driver" ]
 }

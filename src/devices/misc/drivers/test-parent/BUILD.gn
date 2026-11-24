@@ -27,6 +27,12 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+fuchsia_driver_dml("test_parent_sys_dml") {
+  disable_autobind = true
+  dml = "meta/test-parent-sys.dml"
+  driver_name = "test-parent-sys"
+}
+
 driver_bind_rules("test_parent_bind") {
   bind_output = "test-parent-bind.bindbc"
   disable_autobind = true
@@ -46,7 +52,7 @@ fuchsia_cc_driver("test_parent_sys_driver") {
 
 fuchsia_driver_component("test_parent_sys") {
   component_name = "test-parent-sys"
-  manifest = "meta/test-parent-sys.cml"
+  dml_label = ":test_parent_sys_dml"
   visibility = [
     ":*",
     "//examples/drivers/*",

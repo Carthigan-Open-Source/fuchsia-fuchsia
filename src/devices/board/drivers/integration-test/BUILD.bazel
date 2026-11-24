@@ -8,6 +8,7 @@ load(
     "deprecated_do_not_use_legacy_dfv1_cc_driver",
     "deprecated_do_not_use_legacy_dfv1_driver_component",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -22,12 +23,19 @@ fidl_library(
     ],
 )
 
+dml_outputs(
+    name = "integration_test_dml",
+    testonly = True,
+    dml = "meta/integration-test.dml",
+    driver_name = "integration-test",
+)
+
 driver_bind_bytecode(
     name = "test_bus_bind",
     testonly = True,
-    src = "meta/integration-test.bind",
     # The name in meta/integration-test.cml.
     bind_output = "test-bus-bind.bindbc",
+    dml = ":integration_test_dml",
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.test.platform",
@@ -56,11 +64,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
 deprecated_do_not_use_legacy_dfv1_driver_component(
     name = "integration-test",
     testonly = True,
-    includes = [
-        "//sdk/lib/inspect:client.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/integration-test.cml",
+    dml = ":integration_test_dml",
     # The GN targets that put the component in their packages. bazel2gn
     # converts this list to the GN visibility.
     visibility = [

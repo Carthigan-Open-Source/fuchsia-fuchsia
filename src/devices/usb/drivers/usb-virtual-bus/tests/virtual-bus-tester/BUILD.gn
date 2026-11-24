@@ -5,9 +5,16 @@
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("virtual-bus-tester-dml") {
+  dml = "meta/virtual-bus-tester.dml"
+  driver_name = "virtual-bus-tester"
+  golden_cml = "meta/virtual-bus-tester-fidl.cml"
+  golden_bind = "meta/usb-virtual-bus-tester.bind"
+}
+
 driver_bind_rules("usb-virtual-bus-tester-bind") {
   testonly = true
-  rules = "meta/usb-virtual-bus-tester.bind"
+  dml_label = ":virtual-bus-tester-dml"
   deps = [
     "..:fuchsia.usb.test",
     "//src/devices/bind/fuchsia.usb",
@@ -28,13 +35,8 @@ source_set("virtual-bus-tester-common") {
   ]
 }
 
-fuchsia_component_manifest("virtual-bus-tester-manifest") {
-  component_name = "virtual-bus-tester"
-  manifest = "meta/virtual-bus-tester-fidl.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("virtual-bus-tester-config") {
-  cm_label = ":virtual-bus-tester-manifest"
+  cm_label = ":virtual-bus-tester-dml_manifest"
 }
 
 fuchsia_cc_driver("virtual-bus-tester-driver") {
@@ -51,6 +53,6 @@ fuchsia_cc_driver("virtual-bus-tester-driver") {
 
 fuchsia_driver_component("virtual-bus-tester") {
   testonly = true
-  cm_label = ":virtual-bus-tester-manifest"
+  dml_label = ":virtual-bus-tester-dml"
   deps = [ ":virtual-bus-tester-driver" ]
 }

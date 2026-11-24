@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb_hci_test_bind",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/usb-hci-test-driver.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            usb: {
+                vid: "fuchsia.google.platform.usb.BIND_USB_VID.GOOGLE",
+                pid: "fuchsia.google.platform.usb.BIND_USB_PID.FUNCTION_TEST",
+                class: "fuchsia.usb.BIND_USB_CLASS.VENDOR_SPECIFIC",
+                protocol: "fuchsia.google.platform.usb.BIND_USB_PROTOCOL.XHCI_COMPLIANCE_TESTER",
+            },
+        },
+    },
+}

@@ -6,8 +6,14 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("wlantap-driver-dml") {
+  dml = "meta/wlantap-driver.dml"
+  driver_name = "wlantap-driver"
+  component_name = "wlantap"
+}
+
 driver_bind_rules("wlantapctl_bind") {
-  rules = "meta/wlantap-driver.bind"
+  dml_label = ":wlantap-driver-dml"
   bind_output = "wlantap-driver.bindbc"
   tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia.test" ]
@@ -60,7 +66,6 @@ fuchsia_cc_driver("wlantap_driver-driver") {
 
 fuchsia_driver_component("wlantap_driver") {
   info = "meta/wlantap_driver-info.json"
-  component_name = "wlantap"
-  manifest = "meta/wlantap-driver.cml"
+  dml_label = ":wlantap-driver-dml"
   deps = [ ":wlantap_driver-driver" ]
 }

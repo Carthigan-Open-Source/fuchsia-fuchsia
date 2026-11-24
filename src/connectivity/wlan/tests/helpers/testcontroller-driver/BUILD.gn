@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("testcontroller_driver-dml") {
+  dml = "meta/testcontroller_driver.dml"
+  driver_name = "testcontroller_driver"
+}
+
 driver_bind_rules("driver_bind") {
-  rules = "meta/testcontroller_driver.bind"
+  dml_label = ":testcontroller_driver-dml"
   bind_output = "testcontroller_driver.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -35,10 +40,9 @@ fuchsia_driver_component("testcontroller_driver") {
     "//src/connectivity/wlan:drivers",
     "//src/connectivity/wlan/tests/drivers-only/fullmac-tests:*",
   ]
-  component_name = "testcontroller_driver"
   deps = [ ":testcontroller_driver-driver" ]
   info = "meta/testcontroller_driver-info.json"
-  manifest = "meta/testcontroller_driver.cml"
+  dml_label = ":testcontroller_driver-dml"
 }
 
 #

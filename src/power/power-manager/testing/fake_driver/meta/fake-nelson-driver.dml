@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules generated from `fake-temperature-driver.dml`.
+    name: "bind-to-platform",
+    program: {
+        binary: "driver/nelson-fake-driver.so",
+    },
+    capabilities: [
+        {
+            protocol: [ "fuchsia.hardware.temperature.Device" ],
+        },
+    ],
+    include_inspect: false,
+}

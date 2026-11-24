@@ -6,8 +6,15 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("fake_at_driver-dml") {
+  dml = "meta/fake_at_driver.dml"
+  driver_name = "fake_at_driver"
+  component_name = "at-fake-transport"
+  golden_bind = "meta/at_fake.bind"
+}
+
 driver_bind_rules("at_fake_bind") {
-  rules = "meta/at_fake.bind"
+  dml_label = ":fake_at_driver-dml"
   tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
@@ -46,9 +53,8 @@ fuchsia_cc_driver("fake_at_driver-driver") {
 
 fuchsia_driver_component("fake_at_driver") {
   testonly = true
-  component_name = "at-fake-transport"
+  dml_label = ":fake_at_driver-dml"
   deps = [ ":fake_at_driver-driver" ]
-  manifest = "meta/fake_at_driver.cml"
 }
 
 group("at-fake-transport") {

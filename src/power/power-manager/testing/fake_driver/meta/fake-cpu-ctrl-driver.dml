@@ -1,0 +1,20 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules generated from `fake-temperature2-driver.dml`.
+    name: "bind-to-temp",
+    program: {
+        binary: "driver/fake-cpu-ctrl.so",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.cpu.ctrl.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.cpu.ctrl.Service",
+            from: "self",
+        },
+    ],
+    include_inspect: false,
+}

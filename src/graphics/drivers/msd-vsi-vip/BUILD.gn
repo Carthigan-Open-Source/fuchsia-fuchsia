@@ -53,11 +53,19 @@ fuchsia_cc_driver("msd_vsi_test-driver") {
   assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
 }
 
+# Uses the bind rules generated from `msd-vsi-vip-dml`.
+fuchsia_driver_dml("msd-vsi-vip-test-dml") {
+  testonly = true
+  dml = "meta/msd_vsi_test.dml"
+  driver_name = "msd_vsi_test"
+  component_name = "libmsd_vsi_test"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("msd_vsi_test") {
   testonly = true
-  component_name = "libmsd_vsi_test"
   deps = [ ":msd_vsi_test-driver" ]
-  manifest = "meta/msd_vsi_test.cml"
+  dml_label = ":msd-vsi-vip-test-dml"
 }
 
 driver_bind_rules("msd_vsi_bind") {

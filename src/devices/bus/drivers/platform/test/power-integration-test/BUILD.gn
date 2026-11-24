@@ -14,13 +14,20 @@ fuchsia_driver_dml("test-power-child-dml") {
   driver_name = "test-power-child"
 }
 
+fuchsia_driver_dml("test-power-integration-board-dml") {
+  dml = "meta/test-power-integration-board.dml"
+  driver_name = "test-power-integration-board"
+  golden_cml = "meta/test-power-board.cml"
+  golden_bind = "meta/test-power-integration.bind"
+}
+
 fuchsia_driver_dml("test-power-parent-dml") {
   dml = "meta/test-power-parent.dml"
   driver_name = "test-power-parent"
 }
 
 driver_bind_rules("test-power-integration-board-bind") {
-  rules = "meta/test-power-integration.bind"
+  dml_label = ":test-power-integration-board-dml"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.test",
@@ -52,7 +59,7 @@ fuchsia_cc_driver("test-power-integration-board-driver") {
 
 fuchsia_driver_component("test-power-integration-board") {
   deps = [ ":test-power-integration-board-driver" ]
-  manifest = "meta/test-power-board.cml"
+  dml_label = ":test-power-integration-board-dml"
 }
 
 driver_bind_rules("test-power-parent-bind") {

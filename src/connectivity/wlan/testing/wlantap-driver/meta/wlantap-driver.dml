@@ -1,0 +1,30 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "wlantap-driver",
+    program: {
+        binary: "driver/wlantap.so",
+        colocate: "true",
+        bind: { protocol: "fuchsia.test.BIND_PROTOCOL.PARENT" },
+    },
+    capabilities: [
+        { service: "fuchsia.wlan.softmac.Service" },
+        { service: "fuchsia.wlan.phy.Service" },
+        { service: "fuchsia.wlan.tap.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.wlan.softmac.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.wlan.phy.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.wlan.tap.Service",
+            from: "self",
+        },
+    ],
+}

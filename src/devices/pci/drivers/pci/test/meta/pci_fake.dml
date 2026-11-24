@@ -1,0 +1,31 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake_pci_bus_driver_bind",
+    program: {
+        binary: "driver/fake-bus-pci.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+            pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
+            did: 0,
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.pci.Service" },
+    ],
+    use: [
+        {
+            protocol: "fuchsia.kernel.IoportResource",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.pci.Service",
+            from: "self",
+        },
+    ],
+    include_inspect: false,
+}

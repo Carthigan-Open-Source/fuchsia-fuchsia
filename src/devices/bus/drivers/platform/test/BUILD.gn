@@ -325,7 +325,7 @@ foreach(driver, simple_drivers) {
   driver_bind_rules("test-${driver}-bind") {
     bind_output = "test-${driver}.bindbc"
     testonly = true
-    rules = "meta/test-${driver}.bind"
+    dml_label = ":test-${driver}-dml"
     deps = [
       "//src/devices/bind/fuchsia.platform",
       "//src/devices/bind/fuchsia.test",
@@ -353,7 +353,7 @@ foreach(driver, simple_drivers) {
     testonly = true
     component_name = "test-$driver"
     deps = [ ":test-$driver-driver" ]
-    manifest = "meta/test-$driver.cml"
+    dml_label = ":test-${driver}-dml"
   }
 }
 

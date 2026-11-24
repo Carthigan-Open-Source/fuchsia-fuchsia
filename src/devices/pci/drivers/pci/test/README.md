@@ -63,8 +63,9 @@ The integration test uses the `TestFixture` struct to manage DriverTestRealm lif
 * **Build Target**: `//src/devices/pci/drivers/pci/test:pci_fake`
 * **Driver Binary**: `driver/fake-bus-pci.so`
 * **Component Name**: `fake-bus-pci`
-* **Manifest**: [`meta/pci_fake.cml`](meta/pci_fake.cml)
-* **Bind Rules**: [`driver/meta/fake_pci_bus_driver.bind`](driver/meta/fake_pci_bus_driver.bind)
+* **DML**: [`meta/pci_fake.dml`](meta/pci_fake.dml), which generates the component
+  manifest (golden: [`meta/pci_fake.cml`](meta/pci_fake.cml)) and the bind rules
+  (golden: [`driver/meta/fake_pci_bus_driver.bind`](driver/meta/fake_pci_bus_driver.bind))
 
 `fake-bus-pci` is a fake bus driver loaded into `DriverTestRealm`:
 

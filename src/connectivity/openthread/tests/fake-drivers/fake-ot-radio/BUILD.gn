@@ -6,8 +6,15 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("fake-ot-radio-dml") {
+  dml = "meta/fake-ot-radio-driver.dml"
+  driver_name = "fake-ot-radio-driver"
+  component_name = "fake-ot-radio"
+  golden_bind = "meta/fake-ot-radio.bind"
+}
+
 driver_bind_rules("fake_ot_radio_bind") {
-  rules = "meta/fake-ot-radio.bind"
+  dml_label = ":fake-ot-radio-dml"
   tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.test.platform" ]
 }
@@ -43,9 +50,8 @@ fuchsia_cc_driver("fake-ot-radio-driver-driver") {
 
 fuchsia_driver_component("fake-ot-radio-driver") {
   testonly = true
-  component_name = "fake-ot-radio"
+  dml_label = ":fake-ot-radio-dml"
   deps = [ ":fake-ot-radio-driver-driver" ]
-  manifest = "meta/fake-ot-radio-driver.cml"
 }
 
 group("tests") {

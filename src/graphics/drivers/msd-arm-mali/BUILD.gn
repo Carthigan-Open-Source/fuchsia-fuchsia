@@ -13,6 +13,14 @@ fuchsia_driver_dml("msd-arm-mali-dml") {
   driver_name = "msd_arm"
 }
 
+# Uses the bind rules generated from `msd-arm-mali-dml`.
+fuchsia_driver_dml("msd-arm-mali-test-dml") {
+  testonly = true
+  dml = "meta/msd_arm_test.dml"
+  driver_name = "msd_arm_test"
+  disable_autobind = true
+}
+
 driver_bind_rules("msd_arm_bind") {
   dml_label = ":msd-arm-mali-dml"
   bind_output = "msd_arm.bindbc"
@@ -43,11 +51,6 @@ entry_deps = [
   "//zircon/system/ulib/trace-vthread",
   "//zircon/system/ulib/zx",
 ]
-
-fuchsia_component_manifest("msd_arm_test_manifest") {
-  component_name = "msd_arm_mali"
-  manifest = "meta/msd_arm_test.cml"
-}
 
 source_set("msd_arm_entry") {
   sources = [ "src/driver_entry_dfv2.cc" ]
@@ -104,12 +107,11 @@ fuchsia_cc_driver("msd_arm_test-driver") {
 
 fuchsia_driver_component("msd_arm_test") {
   testonly = true
-  component_name = "msd_arm_test"
+  dml_label = ":msd-arm-mali-test-dml"
   deps = [
     ":msd_arm_bind",
     ":msd_arm_test-driver",
   ]
-  manifest = "meta/msd_arm_test.cml"
 }
 
 group("tests") {

@@ -14,9 +14,15 @@ import("//build/rust/rustc_test.gni")
 import("//build/test.gni")
 import("//src/devices/driver-lab/driver_lab.gni")
 
+fuchsia_driver_dml("lab_proxy-dml") {
+  testonly = true
+  dml = "meta/lab_proxy.dml"
+  driver_name = "lab_proxy"
+}
+
 driver_bind_rules("bind") {
   testonly = true
-  rules = "meta/lab_proxy.bind"
+  dml_label = ":lab_proxy-dml"
   bind_output = "lab_proxy.bindbc"
   deps = [ "bind:fuchsia.driver.lab" ]
 }
@@ -189,21 +195,15 @@ fuchsia_rust_driver("driver") {
   test_deps = [ "//src/lib/fuchsia" ]
 }
 
-fuchsia_component_manifest("lab_proxy_manifest") {
-  testonly = true
-  component_name = "lab_proxy"
-  manifest = "meta/lab_proxy.cml"
-}
-
 fuchsia_structured_config_rust_lib("lab_proxy_config") {
   testonly = true
-  cm_label = ":lab_proxy_manifest"
+  cm_label = ":lab_proxy-dml_manifest"
 }
 
 fuchsia_driver_component("component") {
   testonly = true
   component_name = "lab_proxy"
-  cm_label = ":lab_proxy_manifest"
+  dml_label = ":lab_proxy-dml"
   deps = [
     ":bind",
     ":driver",

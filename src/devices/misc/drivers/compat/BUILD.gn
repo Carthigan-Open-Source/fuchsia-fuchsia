@@ -97,9 +97,15 @@ fuchsia_cc_driver("v1_test") {
   ]
 }
 
+fuchsia_driver_dml("compat_v1_test-dml") {
+  dml = "meta/compat_v1_test.dml"
+  driver_name = "compat_v1_test"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("compat_v1_test") {
   deps = [ ":v1_test" ]
-  manifest = "meta/compat_v1_test.cml"
+  dml_label = ":compat_v1_test-dml"
 }
 
 fidl("fuchsia.test.echo") {
@@ -119,9 +125,15 @@ fuchsia_cc_driver("v1_create_test") {
   ]
 }
 
+fuchsia_driver_dml("compat_v1_create_test-dml") {
+  dml = "meta/compat_v1_create_test.dml"
+  driver_name = "compat_v1_create_test"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("compat_v1_create_test") {
   deps = [ ":v1_create_test" ]
-  manifest = "meta/compat_v1_create_test.cml"
+  dml_label = ":compat_v1_create_test-dml"
 }
 
 fuchsia_cc_driver("v1_missing_test") {
@@ -134,9 +146,15 @@ fuchsia_cc_driver("v1_missing_test") {
   ]
 }
 
+fuchsia_driver_dml("compat_v1_missing_test-dml") {
+  dml = "meta/compat_v1_missing_test.dml"
+  driver_name = "compat_v1_missing_test"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("compat_v1_missing_test") {
   deps = [ ":v1_missing_test" ]
-  manifest = "meta/compat_v1_missing_test.cml"
+  dml_label = ":compat_v1_missing_test-dml"
 }
 
 fuchsia_cc_driver("v1_device_add_null_test") {
@@ -152,9 +170,15 @@ fuchsia_cc_driver("v1_device_add_null_test") {
   ]
 }
 
+fuchsia_driver_dml("compat_v1_device_add_null_test-dml") {
+  dml = "meta/compat_v1_device_add_null_test.dml"
+  driver_name = "compat_v1_device_add_null_test"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("compat_v1_device_add_null_test") {
   deps = [ ":v1_device_add_null_test" ]
-  manifest = "meta/compat_v1_device_add_null_test.cml"
+  dml_label = ":compat_v1_device_add_null_test-dml"
 }
 
 resource("test-firmware-file") {

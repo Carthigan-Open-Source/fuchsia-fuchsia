@@ -37,10 +37,16 @@ fidl("fuchsia.board.test") {
   ]
 }
 
+fuchsia_driver_dml("integration_test_dml") {
+  testonly = true
+  dml = "meta/integration-test.dml"
+  driver_name = "integration-test"
+}
+
 driver_bind_rules("test_bus_bind") {
   testonly = true
-  rules = "meta/integration-test.bind"
   bind_output = "test-bus-bind.bindbc"
+  dml_label = ":integration_test_dml"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.test.platform",
@@ -67,7 +73,7 @@ fuchsia_cc_driver("integration_test_driver") {
 
 fuchsia_driver_component("integration-test") {
   testonly = true
-  manifest = "meta/integration-test.cml"
+  dml_label = ":integration_test_dml"
   visibility = [
     ":*",
     "//src/bringup/bin/device-name-provider/tests:*",

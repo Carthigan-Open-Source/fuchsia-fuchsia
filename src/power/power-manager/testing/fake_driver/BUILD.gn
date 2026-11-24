@@ -22,14 +22,44 @@ source_set("lib") {
   ]
 }
 
+fuchsia_driver_dml("fake-temperature-dml") {
+  dml = "meta/fake-temperature-driver.dml"
+  driver_name = "fake-temperature-driver"
+  component_name = "fake-temperature"
+  golden_bind = "meta/bind-to-platform.bind"
+}
+
+fuchsia_driver_dml("fake-temperature2-dml") {
+  dml = "meta/fake-temperature2-driver.dml"
+  driver_name = "fake-temperature2-driver"
+  component_name = "fake-temperature2"
+  golden_bind = "meta/bind-to-temp.bind"
+}
+
+# Uses the bind rules generated from `fake-temperature2-dml`.
+fuchsia_driver_dml("fake-cpu-ctrl-dml") {
+  dml = "meta/fake-cpu-ctrl-driver.dml"
+  driver_name = "fake-cpu-ctrl-driver"
+  component_name = "fake-cpu-ctrl"
+  disable_autobind = true
+}
+
+# Uses the bind rules generated from `fake-temperature-dml`.
+fuchsia_driver_dml("nelson-fake-driver-dml") {
+  dml = "meta/fake-nelson-driver.dml"
+  driver_name = "fake-nelson-driver"
+  component_name = "nelson-fake-driver"
+  disable_autobind = true
+}
+
 driver_bind_rules("bind-to-platform") {
-  rules = "meta/bind-to-platform.bind"
+  dml_label = ":fake-temperature-dml"
   bind_output = "bind-to-platform.bindbc"
   deps = [ "../fuchsia.powermanager.driver.bind:powermanager_bindlib" ]
 }
 
 driver_bind_rules("bind-to-temp") {
-  rules = "meta/bind-to-temp.bind"
+  dml_label = ":fake-temperature2-dml"
   bind_output = "bind-to-temp.bindbc"
   deps = [ "../fuchsia.powermanager.driver.bind:powermanager_bindlib" ]
 }
@@ -46,8 +76,7 @@ fuchsia_cc_driver("fake-temperature") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "fake-temperature"
-  manifest = "meta/fake-temperature-driver.cml"
+  dml_label = ":fake-temperature-dml"
   deps = [ ":fake-temperature" ]
   info = "meta/power-manager-fake-driver.json"
 }
@@ -65,8 +94,7 @@ fuchsia_cc_driver("fake-temperature2") {
 }
 
 fuchsia_driver_component("component2") {
-  component_name = "fake-temperature2"
-  manifest = "meta/fake-temperature2-driver.cml"
+  dml_label = ":fake-temperature2-dml"
   deps = [ ":fake-temperature2" ]
   info = "meta/power-manager-fake-driver.json"
 }
@@ -83,8 +111,7 @@ fuchsia_cc_driver("fake-cpu-ctrl") {
 }
 
 fuchsia_driver_component("fake-cpu-ctrl-component") {
-  component_name = "fake-cpu-ctrl"
-  manifest = "meta/fake-cpu-ctrl-driver.cml"
+  dml_label = ":fake-cpu-ctrl-dml"
   deps = [ ":fake-cpu-ctrl" ]
   info = "meta/power-manager-fake-driver.json"
 }
@@ -101,8 +128,7 @@ fuchsia_cc_driver("nelson-fake-driver") {
 }
 
 fuchsia_driver_component("nelson-component") {
-  component_name = "nelson-fake-driver"
-  manifest = "meta/fake-nelson-driver.cml"
+  dml_label = ":nelson-fake-driver-dml"
   deps = [ ":nelson-fake-driver" ]
   info = "meta/power-manager-fake-driver.json"
 }
