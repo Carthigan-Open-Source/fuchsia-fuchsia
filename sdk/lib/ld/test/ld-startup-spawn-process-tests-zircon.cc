@@ -45,6 +45,7 @@ class SpawnPlan {
   }
 
   void Dup2(fbl::unique_fd from, int to) {
+    ASSERT_TRUE(from);
     actions_.push_back({.action = FDIO_SPAWN_ACTION_TRANSFER_FD,
                         .fd = {.local_fd = from.release(), .target_fd = to}});
   }
@@ -70,6 +71,8 @@ class SpawnPlan {
   ~SpawnPlan() {
     for (const fdio_spawn_action_t& action : actions_) {
       switch (action.action) {
+        case FDIO_SPAWN_ACTION_SET_NAME:
+          break;
         case FDIO_SPAWN_ACTION_TRANSFER_FD:
           EXPECT_EQ(close(action.fd.local_fd), 0)
               << "close(" << action.fd.local_fd << "): " << strerror(errno);
@@ -132,13 +135,17 @@ int64_t LdStartupSpawnProcessTests::Run() {
 
   spawn.Name(process_name());
 
-  // Pass in the mock loader service channel.
-  spawn.AddLdsvc(TakeLdsvc());
+  // If a mock loader service has been set up, pass in its client end.
+  if (zx::channel ldsvc = TakeLdsvc()) {
+    spawn.AddLdsvc(std::move(ldsvc));
+  }
 
   // Put the log pipe on stderr to collect any diagnostics.
   fbl::unique_fd log_fd;
   InitLog(log_fd);
-  spawn.Dup2(std::move(log_fd), STDERR_FILENO);
+  if (log_fd) {
+    spawn.Dup2(std::move(log_fd), STDERR_FILENO);
+  }
 
   if (HasFailure()) {
     return -1;
