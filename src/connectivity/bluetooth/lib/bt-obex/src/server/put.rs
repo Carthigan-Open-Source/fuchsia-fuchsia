@@ -75,9 +75,10 @@ impl PutOperation {
         let current_len = staged_data.as_ref().map_or(0, |v| v.len());
         if has_oversized_length_header || current_len.saturating_add(new_data_len) > max_object_size
         {
-            return Ok(Err(OperationRequest::single_response(ResponsePacket::new_empty(
-                ResponseCode::RequestedEntityTooLarge,
-            ))));
+            return Ok(Err(OperationRequest::Reject {
+                code: ResponseCode::RequestedEntityTooLarge,
+                description: "PUT object exceeds the maximum size",
+            }));
         }
 
         if let Some(mut data) = body_data {
@@ -447,8 +448,10 @@ mod tests {
             HeaderSet::from_headers(vec![Header::name("foo.txt"), Header::Length(101)]).unwrap();
         let request = RequestPacket::new_put(headers);
         let response = operation.handle_peer_request(request).expect("valid request");
-        let response_packet = expect_single_packet(response);
-        assert_eq!(*response_packet.code(), ResponseCode::RequestedEntityTooLarge);
+        assert_matches!(
+            response,
+            OperationRequest::Reject { code: ResponseCode::RequestedEntityTooLarge, .. }
+        );
         assert!(operation.is_complete());
     }
 
@@ -472,8 +475,10 @@ mod tests {
         let headers2 = HeaderSet::from_header(Header::Body(body2));
         let request2 = RequestPacket::new_put(headers2);
         let response2 = operation.handle_peer_request(request2).expect("valid request");
-        let response_packet2 = expect_single_packet(response2);
-        assert_eq!(*response_packet2.code(), ResponseCode::RequestedEntityTooLarge);
+        assert_matches!(
+            response2,
+            OperationRequest::Reject { code: ResponseCode::RequestedEntityTooLarge, .. }
+        );
         assert!(operation.is_complete());
     }
 
@@ -493,8 +498,10 @@ mod tests {
         .unwrap();
         let request = RequestPacket::new_put(headers);
         let response = operation.handle_peer_request(request).expect("valid request");
-        let response_packet = expect_single_packet(response);
-        assert_eq!(*response_packet.code(), ResponseCode::RequestedEntityTooLarge);
+        assert_matches!(
+            response,
+            OperationRequest::Reject { code: ResponseCode::RequestedEntityTooLarge, .. }
+        );
         assert!(operation.is_complete());
     }
 }

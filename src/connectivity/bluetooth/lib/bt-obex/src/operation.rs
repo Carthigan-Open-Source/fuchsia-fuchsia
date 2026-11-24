@@ -326,6 +326,17 @@ impl RequestPacket {
     pub fn new_abort(headers: HeaderSet) -> Self {
         Self::new(OpCode::Abort, vec![], headers)
     }
+
+    /// Reads the opcode without parsing the rest of the packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PacketError::BufferTooSmall`] for an empty buffer, [`PacketError::Reserved`]
+    /// for a reserved opcode, or [`PacketError::OpCode`] for an invalid opcode.
+    pub fn peek_opcode(buf: &[u8]) -> Result<OpCode, PacketError> {
+        let byte = buf.first().copied().ok_or(PacketError::BufferTooSmall)?;
+        OpCode::try_from(byte)
+    }
 }
 
 impl Decodable for RequestPacket {
@@ -336,7 +347,7 @@ impl Decodable for RequestPacket {
             return Err(PacketError::BufferTooSmall);
         }
 
-        let code = OpCode::try_from(buf[0])?;
+        let code = Self::peek_opcode(buf)?;
         let packet_length =
             u16::from_be_bytes(buf[1..Self::MIN_PACKET_SIZE].try_into().expect("checked length"));
 
@@ -545,6 +556,16 @@ mod tests {
         // Opcode is reserved for future use (final bit set).
         let reserved = 0x8f;
         assert_matches!(OpCode::try_from(reserved), Err(PacketError::Reserved));
+    }
+
+    #[fuchsia::test]
+    fn peek_request_opcode() {
+        // One byte is enough, and a malformed packet length does not affect the opcode.
+        assert_eq!(RequestPacket::peek_opcode(&[0x80]).unwrap(), OpCode::Connect);
+        assert_eq!(RequestPacket::peek_opcode(&[0x82, 0xff, 0xff]).unwrap(), OpCode::PutFinal);
+        assert_matches!(RequestPacket::peek_opcode(&[]), Err(PacketError::BufferTooSmall));
+        assert_matches!(RequestPacket::peek_opcode(&[0x01]), Err(PacketError::OpCode(0x01)));
+        assert_matches!(RequestPacket::peek_opcode(&[0x08]), Err(PacketError::Reserved));
     }
 
     #[fuchsia::test]

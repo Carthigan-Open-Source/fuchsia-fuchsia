@@ -67,6 +67,26 @@ impl Error {
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(format_err!(msg.into()).into())
     }
+
+    /// Returns a description safe to send to an OBEX peer.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Packet(e) => e.description(),
+            Self::AlreadyExists(_) => "Conflicting values for the same header",
+            Self::IncompatibleHeaders(..) => "Incompatible request headers",
+            Self::Object(_) => "Invalid OBEX object",
+            Self::OperationInProgress => "Operation is already in progress",
+            Self::OperationError { .. } => "Request is invalid for the current operation",
+            Self::SrmNotSupported => "Single Response Mode is not supported",
+            Self::NotImplemented { .. } => "Operation is not implemented",
+            Self::PacketTooLarge { .. } => "Packet exceeds the maximum size",
+            Self::IOError(_)
+            | Self::PeerDisconnected
+            | Self::PeerRejected { .. }
+            | Self::PeerResponse { .. }
+            | Self::Other(_) => "Could not process the request",
+        }
+    }
 }
 
 /// Errors that occur during the encoding & decoding of OBEX packets.
@@ -100,5 +120,77 @@ impl PacketError {
 
     pub fn data(e: impl Into<String>) -> Self {
         Self::Data(e.into())
+    }
+
+    /// Returns a description safe to send to an OBEX peer.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::BufferTooSmall => "Packet buffer is too small",
+            Self::DataLength => "Invalid packet data length",
+            Self::Data(_) => "Invalid packet data",
+            Self::Identifier(_) => "Invalid header identifier",
+            Self::OpCode(_) => "Invalid operation code",
+            Self::HeaderEncoding => "Invalid header encoding",
+            Self::ResponseCode(_) => "Invalid response code",
+            Self::Reserved => "Reserved packet field",
+            Self::Other(_) => "Could not process the packet",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn protocol_error_descriptions() {
+        for (error, expected) in [
+            (Error::OperationInProgress, "Operation is already in progress"),
+            (Error::SrmNotSupported, "Single Response Mode is not supported"),
+            (Error::not_implemented(OpCode::Put), "Operation is not implemented"),
+            (Error::packet_too_large(300, 255), "Packet exceeds the maximum size"),
+        ] {
+            assert_eq!(error.description(), expected);
+        }
+    }
+
+    #[fuchsia::test]
+    fn packet_error_descriptions_are_forwarded_without_payloads() {
+        for (packet_error, expected) in [
+            (PacketError::BufferTooSmall, "Packet buffer is too small"),
+            (PacketError::DataLength, "Invalid packet data length"),
+            (PacketError::data("internal packet error detail"), "Invalid packet data"),
+            (PacketError::Identifier(0xff), "Invalid header identifier"),
+            (PacketError::OpCode(0x01), "Invalid operation code"),
+            (PacketError::HeaderEncoding, "Invalid header encoding"),
+            (PacketError::ResponseCode(0x10), "Invalid response code"),
+            (PacketError::Reserved, "Reserved packet field"),
+            (PacketError::external(format_err!("internal cause")), "Could not process the packet"),
+        ] {
+            assert_eq!(packet_error.description(), expected);
+            assert_eq!(Error::from(packet_error).description(), expected);
+        }
+    }
+
+    #[fuchsia::test]
+    fn descriptions_omit_internal_error_payloads() {
+        const INTERNAL: &str = "internal error detail";
+        assert_eq!(
+            Error::operation(OpCode::Get, INTERNAL).description(),
+            "Request is invalid for the current operation",
+        );
+        assert_eq!(
+            Error::from(ObexObjectError::invalid_data(INTERNAL)).description(),
+            "Invalid OBEX object",
+        );
+        for error in [
+            Error::from(zx::Status::IO),
+            Error::PeerDisconnected,
+            Error::peer_rejected(OpCode::Get, ResponseCode::Forbidden),
+            Error::response(OpCode::Get, INTERNAL),
+            Error::other(INTERNAL),
+        ] {
+            assert_eq!(error.description(), "Could not process the request");
+        }
     }
 }

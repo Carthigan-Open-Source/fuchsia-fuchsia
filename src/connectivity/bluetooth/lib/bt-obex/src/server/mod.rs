@@ -35,6 +35,8 @@ use put::PutOperation;
 pub enum OperationRequest {
     /// Request to send response packets to the remote peer.
     SendPackets(Vec<ResponsePacket>),
+    /// Reject the request with a library-generated reason that can be sent to the peer.
+    Reject { code: ResponseCode, description: &'static str },
     /// Request to get informational headers describing a payload from the upper layer application
     /// -- occurs in a GET operation.
     GetApplicationInfo(HeaderSet),
@@ -236,6 +238,36 @@ impl ObexServer {
         Ok(())
     }
 
+    /// Includes a description only if it fits in both the OBEX session and transport limits.
+    fn error_response(
+        &self,
+        code: ResponseCode,
+        description: &str,
+        is_connect: bool,
+    ) -> ResponsePacket {
+        let (code, headers) = new_operation_error(code, description);
+        let new_response = |headers| {
+            if is_connect {
+                ResponsePacket::new_connect(code, self.max_packet_size, headers)
+            } else {
+                ResponsePacket::new_no_data(code, headers)
+            }
+        };
+        let max_size = usize::from(self.max_packet_size).min(self.channel.max_tx_size());
+        let response = new_response(headers);
+        if response.encoded_len() <= max_size {
+            return response;
+        }
+        if is_connect {
+            let response = new_response(HeaderSet::new());
+            if response.encoded_len() <= max_size {
+                return response;
+            }
+        }
+        // Preserve the bare rejection if even the fixed CONNECT fields do not fit.
+        ResponsePacket::new_empty(code)
+    }
+
     async fn connect_request(&mut self, request: RequestPacket) -> Result<ResponsePacket, Error> {
         // Parse the additional data first - the data length is already validated during decoding.
         let data = request.data();
@@ -346,6 +378,13 @@ impl ObexServer {
 
         let application_response = match operation.handle_peer_request(request) {
             Ok(OperationRequest::SendPackets(responses)) => return Ok(responses),
+            Ok(OperationRequest::Reject { code, description }) => {
+                return Ok(vec![self.error_response(
+                    code,
+                    description,
+                    /*is_connect=*/ false,
+                )]);
+            }
             Ok(OperationRequest::GetApplicationInfo(info_headers)) => {
                 self.handler.get_info(info_headers).await.map(|x| ApplicationResponse::GetInfo(x))
             }
@@ -363,9 +402,10 @@ impl ObexServer {
             Ok(OperationRequest::None) => return Ok(vec![]),
             Err(e) => {
                 warn!("Internal error in operation: {e:?}");
-                return Ok(vec![ResponsePacket::new_no_data(
+                return Ok(vec![self.error_response(
                     ResponseCode::InternalServerError,
-                    HeaderSet::new(),
+                    e.description(),
+                    /*is_connect=*/ false,
                 )]);
             }
         };
@@ -377,15 +417,19 @@ impl ObexServer {
     /// Returns a list of `ResponsePacket`s to be sent to the peer on success, Error if the request
     /// was invalid or couldn't be handled.
     async fn receive_packet(&mut self, packet: Vec<u8>) -> Result<Vec<ResponsePacket>, Error> {
-        if packet.len() > self.max_packet_size as usize {
+        let max_packet_size = self.max_packet_size;
+        if packet.len() > usize::from(max_packet_size) {
             warn!(
-                "Received packet size ({}) exceeds negotiated max_packet_size ({})",
-                packet.len(),
-                self.max_packet_size
+                "Received packet size ({}) exceeds negotiated max_packet_size ({max_packet_size})",
+                packet.len()
             );
-            return Ok(vec![ResponsePacket::new_no_data(
+            let description = format!("Request packet exceeds the {max_packet_size}-byte limit");
+            // Read only the opcode to select the response framing, not the oversized payload.
+            let is_connect = matches!(RequestPacket::peek_opcode(&packet), Ok(OpCode::Connect));
+            return Ok(vec![self.error_response(
                 ResponseCode::BadRequest,
-                HeaderSet::new(),
+                &description,
+                is_connect,
             )]);
         }
 
@@ -445,11 +489,13 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bt_channel_test_support::{Transport, create_test_channels};
+    use bt_channel_test_support::{
+        Transport, create_test_channels, create_test_channels_with_max_tx,
+    };
     use test_case::test_case;
 
     use assert_matches::assert_matches;
-    use async_test_helpers::expect_stream_pending;
+    use async_test_helpers::{expect_stream_item, expect_stream_pending};
     use async_utils::PollExt;
     use fuchsia_async as fasync;
     use std::pin::pin;
@@ -980,32 +1026,151 @@ mod tests {
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn receive_packet_exceeds_max_packet_size_rejected(transport: Transport) {
+    fn invalid_multistep_request_has_description(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (server, _test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let mut server = pin!(server.run());
+
+        // A GET cannot interrupt an active PUT or discard its staged headers.
+        let initial_headers =
+            HeaderSet::from_headers(vec![Header::name("original"), Header::Target(vec![1])])
+                .unwrap();
+        let requests = [
+            (RequestPacket::new_put(initial_headers), ResponseCode::Continue, None),
+            (
+                RequestPacket::new_get_final(HeaderSet::new()),
+                ResponseCode::InternalServerError,
+                Some("Request is invalid for the current operation"),
+            ),
+            (
+                RequestPacket::new_put(HeaderSet::from_header(Header::name("conflicting"))),
+                ResponseCode::InternalServerError,
+                Some("Conflicting values for the same header"),
+            ),
+            (
+                RequestPacket::new_put(HeaderSet::from_header(Header::ConnectionId(
+                    ConnectionIdentifier(1),
+                ))),
+                ResponseCode::InternalServerError,
+                Some("Incompatible request headers"),
+            ),
+        ];
+        for (request, code, description) in requests {
+            let opcode = *request.code();
+            send_packet(&mut exec, &mut remote, request);
+            let _ = exec.run_until_stalled(&mut server).expect_pending("server active");
+            expect_response(
+                &mut exec,
+                &mut remote,
+                |response| {
+                    assert_eq!(*response.code(), code);
+                    let description = description.map(|text| Header::Description(text.into()));
+                    assert_eq!(
+                        response.headers().get(&HeaderIdentifier::Description),
+                        description.as_ref()
+                    );
+                },
+                opcode,
+            );
+        }
+    }
+
+    // The PUT request fits this limit, but the error description does not.
+    const SMALL_PACKET_LIMIT: u16 = 16;
+
+    #[test_case(Transport::Socket, Channel::DEFAULT_MAX_TX, None, true ; "description_fits")]
+    #[test_case(Transport::Fidl, Channel::DEFAULT_MAX_TX, Some(SMALL_PACKET_LIMIT), false ; "peer_limit")]
+    #[test_case(Transport::Fidl, SMALL_PACKET_LIMIT as usize, None, false ; "transport_limit")]
+    #[fuchsia::test]
+    fn oversized_put_rejection_respects_packet_limits(
+        transport: Transport,
+        max_tx_size: usize,
+        peer_max_packet_size: Option<u16>,
+        include_description: bool,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let (local, mut remote) = create_test_channels_with_max_tx(transport, max_tx_size);
+        let app = TestApplicationProfile::new();
+        let mut server = ObexServer::new(local, TransportType::Rfcomm, Box::new(app));
+        if let Some(peer_max_packet_size) = peer_max_packet_size {
+            server.set_max_packet_size(peer_max_packet_size);
+        }
+        let mut server = pin!(server.run());
+
+        let length = (crate::operation::MAX_OBJECT_SIZE + 1).try_into().unwrap();
+        let request = RequestPacket::new_put(HeaderSet::from_header(Header::Length(length)));
+        send_packet(&mut exec, &mut remote, request);
+        let _ = exec.run_until_stalled(&mut server).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::RequestedEntityTooLarge);
+                if include_description {
+                    assert_eq!(
+                        response.headers().get(&HeaderIdentifier::Description),
+                        Some(&Header::Description("PUT object exceeds the maximum size".into()))
+                    );
+                } else {
+                    assert!(response.headers().is_empty());
+                }
+            },
+            OpCode::Put,
+        );
+    }
+
+    const STANDARD_PACKET_LIMIT: u16 = crate::operation::MIN_MAX_PACKET_SIZE as u16;
+    const BARE_PACKET_LIMIT: u16 = ResponsePacket::MIN_PACKET_SIZE as u16;
+    // At this limit the description would fit without the four fixed CONNECT fields.
+    const CONNECT_FIELDS_ONLY_LIMIT: u16 = 88;
+
+    #[test_case(Transport::Socket, OpCode::Put, STANDARD_PACKET_LIMIT ; "socket_put")]
+    #[test_case(Transport::Fidl, OpCode::Put, STANDARD_PACKET_LIMIT ; "fidl_put")]
+    #[test_case(Transport::Fidl, OpCode::Connect, STANDARD_PACKET_LIMIT ; "connect_description_fits")]
+    #[test_case(Transport::Fidl, OpCode::Connect, CONNECT_FIELDS_ONLY_LIMIT ; "connect_fields_only")]
+    #[test_case(Transport::Fidl, OpCode::Connect, BARE_PACKET_LIMIT ; "bare_connect_rejection")]
+    #[fuchsia::test]
+    fn receive_packet_exceeds_max_packet_size_rejected(
+        transport: Transport,
+        opcode: OpCode,
+        max_packet_size: u16,
+    ) {
         let mut exec = fasync::TestExecutor::new();
         let (mut obex_server, _test_app, mut remote) =
             new_obex_server(transport, /*srm=*/ false);
         obex_server.set_connection_status(ConnectionStatus::connected_no_id());
-        // The default max_packet_size before CONNECT is clamped to
-        // MIN_MAX_PACKET_SIZE (255) minimum. Set max_packet_size explicitly to
-        // 255.
-        obex_server.set_max_packet_size(255);
-        let server_fut = obex_server.run();
-        let mut server_fut = pin!(server_fut);
-        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        obex_server.set_max_packet_size(max_packet_size);
+        let mut server = pin!(obex_server.run());
+        let _ = exec.run_until_stalled(&mut server).expect_pending("server active");
 
-        let mut oversized_buf = vec![0u8; 300];
-        oversized_buf[0] = (&OpCode::Put).into();
-        oversized_buf[1..3].copy_from_slice(&(300u16).to_be_bytes());
-
+        const OVERSIZED_PACKET_LEN: u16 = 300;
+        let mut oversized_buf = vec![0; usize::from(OVERSIZED_PACKET_LEN)];
+        oversized_buf[0] = (&opcode).into();
+        oversized_buf[1..3].copy_from_slice(&OVERSIZED_PACKET_LEN.to_be_bytes());
         let mut fut = remote.send(oversized_buf);
         exec.run_until_stalled(&mut fut).expect("write to channel success").expect("write success");
-        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        let _ = exec.run_until_stalled(&mut server).expect_pending("server active");
 
-        // The ObexServer should reject the oversized packet with BadRequest (0xC0).
-        let expectation = |response: ResponsePacket| {
-            assert_eq!(*response.code(), ResponseCode::BadRequest);
-        };
-        expect_response(&mut exec, &mut remote, expectation, OpCode::Put);
+        let raw = expect_stream_item(&mut exec, &mut remote).expect("response");
+        if max_packet_size == BARE_PACKET_LIMIT {
+            let code: u8 = (&ResponseCode::BadRequest).into();
+            assert_eq!(raw, [code, 0, BARE_PACKET_LIMIT as u8]);
+            return;
+        }
+
+        let response = ResponsePacket::decode(&raw, opcode).expect("decodable rejection");
+        assert_eq!(*response.code(), ResponseCode::BadRequest);
+        if opcode == OpCode::Connect {
+            let fixed_fields = ResponsePacket::new_connect(
+                ResponseCode::BadRequest,
+                max_packet_size,
+                HeaderSet::new(),
+            );
+            assert_eq!(response.data(), fixed_fields.data());
+        }
+        let description = (max_packet_size == STANDARD_PACKET_LIMIT)
+            .then(|| Header::Description("Request packet exceeds the 255-byte limit".into()));
+        assert_eq!(response.headers().get(&HeaderIdentifier::Description), description.as_ref());
     }
 
     #[test_case(Transport::Socket ; "socket")]
