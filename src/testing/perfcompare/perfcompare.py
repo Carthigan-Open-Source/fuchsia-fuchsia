@@ -402,10 +402,10 @@ def CheckSampleSize(expected_sample_size, results_maps):
         )
 
 
-def ComparePerf(args, out_fh):
+def ComparePerf(results_dirs, out_fh, expected_sample_size=None):
     results_maps = [
         StatsFromMultiBootDataset(MultiBootDataset(dir_path))
-        for dir_path in args.results_dir
+        for dir_path in results_dirs
     ]
 
     # Set of all test case names, including those added or removed.
@@ -433,7 +433,7 @@ def ComparePerf(args, out_fh):
         FormatTable(heading_row, rows, out_fh)
         # We apply this check after outputting the table so that the
         # results will still be visible even if the check fails.
-        CheckSampleSize(args.expected_sample_size, results_maps)
+        CheckSampleSize(expected_sample_size, results_maps)
         return
 
     counts = {
@@ -497,7 +497,7 @@ def ComparePerf(args, out_fh):
     FormatTable(heading_row, all_rows, out_fh)
     # We apply this check after outputting the table so that the
     # results will still be visible even if the check fails.
-    CheckSampleSize(args.expected_sample_size, results_maps)
+    CheckSampleSize(expected_sample_size, results_maps)
 
 
 def PrintMultibootDatasetTable(multiboot_dataset, out_fh):
@@ -666,7 +666,13 @@ def Main(argv, out_fh, run_cmd=subprocess.check_call):
         " of inconsistent device types.",
     )
     subparser.add_argument("results_dir", nargs="+")
-    subparser.set_defaults(func=lambda args: ComparePerf(args, out_fh))
+    subparser.set_defaults(
+        func=lambda args: ComparePerf(
+            args.results_dir,
+            out_fh,
+            expected_sample_size=args.expected_sample_size,
+        )
+    )
 
     subparser = subparsers.add_parser(
         "run_local",

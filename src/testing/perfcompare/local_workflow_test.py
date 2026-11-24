@@ -4,8 +4,10 @@
 
 import csv
 import io
+import itertools
 import json
 import os
+import pathlib
 import statistics
 import subprocess
 import tempfile
@@ -46,15 +48,23 @@ class LocalWorkflowTest(TempDirTestCase):
         self.state_file = os.path.join(self.MakeTempDir(), "state.json")
         state_data = {
             "2026-04-09": {
+                "rev_info": {
+                    "commit_id": "commit1",
+                    "public_commit_id": "public_commit1",
+                },
                 "launched": {
                     "builder1": {"build_id": "1001"},
-                }
+                },
             },
             "2026-04-10": {
+                "rev_info": {
+                    "commit_id": "commit2",
+                    "public_commit_id": "public_commit2",
+                },
                 "launched": {
                     "builder1": {"build_id": "1002"},
                     "builder2": {"build_id": "1003"},
-                }
+                },
             },
         }
         with open(self.state_file, "w") as f:
@@ -65,12 +75,14 @@ class LocalWorkflowTest(TempDirTestCase):
         # tools being present.
         self.enterContext(
             unittest.mock.patch(
-                "local_workflow._find_bb_tool", lambda: "bb_for_testing"
+                "local_workflow._find_bb_tool",
+                lambda: pathlib.Path("bb_for_testing"),
             )
         )
         self.enterContext(
             unittest.mock.patch(
-                "local_workflow._find_cas_tool", lambda: "cas_for_testing"
+                "local_workflow._find_cas_tool",
+                lambda: pathlib.Path("cas_for_testing"),
             )
         )
 
@@ -606,7 +618,8 @@ class LocalWorkflowTest(TempDirTestCase):
             self.assertEqual(f.read(), '{"metric": 1.0}')
 
         output = stdout.getvalue()
-        self.assertIn("1003 (SUCCESS) - Triggering download", output)
+        self.assertIn("1003 (SUCCESS)", output)
+        self.assertIn("Triggering download to", output)
 
     @unittest.mock.patch("subprocess.run")
     def test_download_baseline_fallback(self, mock_run):
@@ -648,7 +661,8 @@ class LocalWorkflowTest(TempDirTestCase):
 
         output = stdout.getvalue()
         self.assertIn("1002 (FAILURE) - Skipping", output)
-        self.assertIn("1001 (SUCCESS) - Triggering download", output)
+        self.assertIn("1001 (SUCCESS)", output)
+        self.assertIn("Triggering download to", output)
 
     @unittest.mock.patch("subprocess.run")
     def test_download_baseline_no_successful_build(self, mock_run):
@@ -769,6 +783,324 @@ class LocalWorkflowTest(TempDirTestCase):
                 ["extract_metrics", "fuchsia", data_dir], io.StringIO()
             )
         self.assertIn("Malformed JSON", str(cm.exception))
+
+    @unittest.mock.patch("local_workflow._download_metrics")
+    @unittest.mock.patch("perfcompare.ComparePerf")
+    @unittest.mock.patch("subprocess.run")
+    def test_compare_builds_success(
+        self, mock_run, mock_compare_perf, mock_download
+    ):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="", stderr=""
+        )
+        stdout = io.StringIO()
+        perfcompare.Main(["compare_builds", "1001", "1002"], stdout)
+
+        self.assertEqual(mock_download.call_count, 2)
+        self.assertEqual(mock_download.call_args_list[0].args[1], "1001")
+        self.assertEqual(mock_download.call_args_list[1].args[1], "1002")
+
+        mock_compare_perf.assert_called_once()
+        args, _ = mock_compare_perf.call_args
+        results_dirs = args[0]
+        self.assertEqual(len(results_dirs), 2)
+        self.assertTrue(results_dirs[0].endswith("build_1001"))
+        self.assertTrue(results_dirs[1].endswith("build_1002"))
+        self.assertIn("Comparing performance results:", stdout.getvalue())
+
+        # Check that the same results dirs were used for both the
+        # download and the comparison.
+        self.assertEqual(
+            mock_download.call_args_list[0].args[2], results_dirs[0]
+        )
+        self.assertEqual(
+            mock_download.call_args_list[1].args[2], results_dirs[1]
+        )
+
+    @unittest.mock.patch("local_workflow._download_metrics")
+    @unittest.mock.patch("perfcompare.ComparePerf")
+    @unittest.mock.patch("subprocess.run")
+    def test_compare_builds_with_dest(
+        self, mock_run, mock_compare_perf, mock_download
+    ):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="", stderr=""
+        )
+        dest_dir = self.MakeTempDir()
+        stdout = io.StringIO()
+        perfcompare.Main(
+            [
+                "compare_builds",
+                "1001",
+                "1002",
+                "--dest",
+                dest_dir,
+            ],
+            stdout,
+        )
+
+        self.assertEqual(mock_download.call_count, 2)
+        self.assertEqual(mock_download.call_args_list[0].args[1], "1001")
+        self.assertEqual(mock_download.call_args_list[1].args[1], "1002")
+
+        mock_compare_perf.assert_called_once()
+        args, _ = mock_compare_perf.call_args
+        results_dirs = [
+            os.path.join(dest_dir, "build_1001"),
+            os.path.join(dest_dir, "build_1002"),
+        ]
+        self.assertEqual(args[0], results_dirs)
+
+        # Check that the same results dirs were used for both the
+        # download and the comparison.
+        self.assertEqual(
+            mock_download.call_args_list[0].args[2], results_dirs[0]
+        )
+        self.assertEqual(
+            mock_download.call_args_list[1].args[2], results_dirs[1]
+        )
+
+    def test_perfcompare_cl_dry_run(self):
+        cases = [
+            (
+                "turquoise",
+                "commit2",
+                "turquoise-internal.googlesource.com",
+                "turquoise/global.try/builder2",
+            ),
+            (
+                "fuchsia",
+                "public_commit2",
+                "fuchsia.googlesource.com",
+                "fuchsia/try/builder2",
+            ),
+        ]
+        for project, revision, host, builder_target in cases:
+            with (
+                self.subTest(project=project),
+                unittest.mock.patch("subprocess.run") as mock_run,
+            ):
+                mock_run.side_effect = self._make_bb_cas_fake(
+                    {
+                        ("auth-info",): "auth ok",
+                        ("get",): json.dumps({"status": "SUCCESS"}),
+                    }
+                )
+                stdout = io.StringIO()
+                perfcompare.Main(
+                    [
+                        "perfcompare_cl",
+                        "--dry_run",
+                        "--builder",
+                        "builder2",
+                        "--project",
+                        project,
+                        "--state_file",
+                        self.state_file,
+                        "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                    ],
+                    stdout,
+                )
+
+                output = stdout.getvalue()
+                self.assertIn(
+                    f"Using sample build 1003 with revision {revision} as baseline.",
+                    output,
+                )
+                self.assertIn("bb_for_testing add -json", output)
+                self.assertIn(
+                    "-cl https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                    output,
+                )
+                self.assertIn(
+                    f"-commit https://{host}/integration/+/{revision}",
+                    output,
+                )
+                self.assertIn("-t perfcompare_with_cl:", output)
+                self.assertIn("-p runs_per_shard=5", output)
+                self.assertIn("cherry_pick_patches", output)
+                self.assertIn(builder_target, output)
+
+    def test_perfcompare_cl_success(self):
+        for dest_dir in (None, self.MakeTempDir()):
+            with (
+                self.subTest(dest_dir=dest_dir),
+                unittest.mock.patch(
+                    "local_workflow._download_metrics"
+                ) as mock_download,
+                unittest.mock.patch(
+                    "perfcompare.ComparePerf"
+                ) as mock_compare_perf,
+                unittest.mock.patch("subprocess.run") as mock_run,
+            ):
+                mock_run.side_effect = self._make_bb_cas_fake(
+                    {
+                        ("auth-info",): "auth ok",
+                        ("get",): json.dumps({"status": "SUCCESS"}),
+                        ("add",): json.dumps({"id": 5001}),
+                        ("collect",): json.dumps(
+                            {"id": 5001, "status": "SUCCESS"}
+                        ),
+                    }
+                )
+
+                cmd_args = [
+                    "perfcompare_cl",
+                    "--builder",
+                    "builder2",
+                    "--project",
+                    "turquoise",
+                    "--state_file",
+                    self.state_file,
+                ]
+                if dest_dir is not None:
+                    cmd_args.extend(["--dest", dest_dir])
+                cmd_args.append(
+                    "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345"
+                )
+
+                stdout = io.StringIO()
+                perfcompare.Main(cmd_args, stdout)
+
+                # Verify `bb add` args.
+                add_cmds = [
+                    call.args[0]
+                    for call in mock_run.call_args_list
+                    if "add" in call.args[0]
+                ]
+                self.assertEqual(len(add_cmds), 1)
+                add_cmd_recorded = add_cmds[0]
+                add_pairs = list(itertools.pairwise(add_cmd_recorded))
+                self.assertIn("-json", add_cmd_recorded)
+                self.assertIn(
+                    (
+                        "-cl",
+                        "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                    ),
+                    add_pairs,
+                )
+                self.assertIn(
+                    (
+                        "-commit",
+                        "https://turquoise-internal.googlesource.com/integration/+/commit2",
+                    ),
+                    add_pairs,
+                )
+                self.assertIn(("-t", "perfcompare_with_cl:"), add_pairs)
+                self.assertIn(("-p", "runs_per_shard=5"), add_pairs)
+                self.assertIn(
+                    (
+                        "-p",
+                        '$fuchsia/checkout={"cherry_pick_patches": true, "respect_gitiles_commit_with_gerrit_change": true}',
+                    ),
+                    add_pairs,
+                )
+                self.assertIn("turquoise/global.try/builder2", add_cmd_recorded)
+
+                # Verify `bb collect` args.
+                collect_cmds = [
+                    call.args[0]
+                    for call in mock_run.call_args_list
+                    if "collect" in call.args[0]
+                ]
+                self.assertEqual(len(collect_cmds), 1)
+                self.assertIn("5001", collect_cmds[0])
+
+                # Verify downloads for baseline and try build.
+                self.assertEqual(mock_download.call_count, 2)
+                self.assertEqual(
+                    mock_download.call_args_list[0].args[1], "1003"
+                )
+                self.assertEqual(
+                    mock_download.call_args_list[1].args[1], "5001"
+                )
+
+                output = stdout.getvalue()
+                self.assertIn(
+                    "To compare builds manually, run: "
+                    "python3 src/testing/perfcompare/perfcompare.py compare_builds 1003 5001",
+                    output,
+                )
+
+                mock_compare_perf.assert_called_once()
+                args, _ = mock_compare_perf.call_args
+                results_dirs = args[0]
+                if dest_dir is not None:
+                    self.assertEqual(
+                        results_dirs,
+                        [
+                            os.path.join(dest_dir, "without_cl"),
+                            os.path.join(dest_dir, "with_cl"),
+                        ],
+                    )
+                else:
+                    self.assertEqual(len(results_dirs), 2)
+                    self.assertTrue(results_dirs[0].endswith("without_cl"))
+                    self.assertTrue(results_dirs[1].endswith("with_cl"))
+                self.assertEqual(
+                    mock_download.call_args_list[0].args[2], results_dirs[0]
+                )
+                self.assertEqual(
+                    mock_download.call_args_list[1].args[2], results_dirs[1]
+                )
+
+    @unittest.mock.patch("subprocess.run")
+    def test_perfcompare_cl_no_successful_sample_build(self, mock_run):
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get",): json.dumps({"status": "FAILURE"}),
+            }
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "No successful sample build found for builder 'builder2' in project 'turquoise'",
+        ):
+            perfcompare.Main(
+                [
+                    "perfcompare_cl",
+                    "--builder",
+                    "builder2",
+                    "--project",
+                    "turquoise",
+                    "--state_file",
+                    self.state_file,
+                    "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                ],
+                io.StringIO(),
+            )
+
+    @unittest.mock.patch("subprocess.run")
+    def test_perfcompare_cl_missing_commit_id(self, mock_run):
+        state_file = os.path.join(self.MakeTempDir(), "state.json")
+        WriteJsonFile(
+            state_file,
+            {"2026-04-10": {"launched": {"builder1": {"build_id": "1001"}}}},
+        )
+
+        mock_run.side_effect = self._make_bb_cas_fake(
+            {
+                ("auth-info",): "auth ok",
+                ("get",): json.dumps({"status": "SUCCESS"}),
+            }
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Sample build 1001 does not have a commit ID in state file",
+        ):
+            perfcompare.Main(
+                [
+                    "perfcompare_cl",
+                    "--builder",
+                    "builder1",
+                    "--project",
+                    "turquoise",
+                    "--state_file",
+                    state_file,
+                    "https://fuchsia-review.googlesource.com/c/fuchsia/+/12345",
+                ],
+                io.StringIO(),
+            )
 
 
 if __name__ == "__main__":

@@ -9,12 +9,15 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import statistics
 import subprocess
 import tempfile
 import urllib.parse
-from collections.abc import Collection, Set
-from typing import Any, Callable, TextIO, TypeVar
+from collections.abc import Collection, Sequence, Set
+from typing import Any, Callable, TextIO, TypedDict, TypeVar
+
+import perfcompare
 
 _DEFAULT_STATE_FILE = (
     "/google/data/ro/teams/tq-performance/sample_builds_state.json"
@@ -42,6 +45,12 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 
+class _SampleBuildInfo(TypedDict):
+    build_id: str
+    rev_info: dict[str, Any]
+    date: str
+
+
 def _normalize_build_id(build_id: str) -> str:
     """Normalizes a Buildbucket build ID by stripping any leading 'b' or 'B' prefix."""
     return build_id.strip().removeprefix("b").removeprefix("B")
@@ -65,6 +74,37 @@ def download_baseline(args, out_fh: TextIO) -> None:
         args.out_dir,
         args.state_file,
         out_fh,
+    )
+
+
+def compare_builds(args, out_fh: TextIO) -> None:
+    """Downloads results from a list of builds and compares them."""
+    bb_tool = _find_bb_tool()
+    _check_bb_auth(bb_tool)
+    _compare_builds(
+        bb_tool,
+        args.build_ids,
+        out_fh,
+        dest_dir=args.dest,
+    )
+
+
+def perfcompare_cl(args, out_fh: TextIO) -> None:
+    """Runs a perfcompare try build on a CL and compares against a baseline sample build."""
+    bb_tool = _find_bb_tool()
+    _check_bb_auth(bb_tool)
+    _perfcompare_cl(
+        bb_tool,
+        args.gerrit_url,
+        args.builder,
+        args.project,
+        out_fh,
+        bucket=args.bucket,
+        runs_per_shard=args.runs_per_shard,
+        count=args.count,
+        state_file=args.state_file,
+        dest_dir=args.dest,
+        dry_run=args.dry_run,
     )
 
 
@@ -120,6 +160,76 @@ def register_subparsers(
         help="Path to the sample builds state file.",
     )
     subparser.set_defaults(func=lambda args: download_baseline(args, out_fh))
+
+    subparser = subparsers.add_parser(
+        "compare_builds",
+        help="Downloads results from a list of builds and compares them.",
+    )
+    subparser.add_argument(
+        "build_ids",
+        nargs="+",
+        help="Buildbucket build IDs to download and compare.",
+    )
+    subparser.add_argument(
+        "--dest",
+        default=None,
+        help="Optional destination directory to save downloaded datasets into (default: temporary directory).",
+    )
+    subparser.set_defaults(func=lambda args: compare_builds(args, out_fh))
+
+    subparser = subparsers.add_parser(
+        "perfcompare_cl",
+        help="Runs a perfcompare try build on a CL and compares against a baseline sample build.",
+    )
+    subparser.add_argument(
+        "gerrit_url",
+        help="Gerrit URL of the CL to test (e.g. https://fuchsia-review.googlesource.com/c/fuchsia/+/1234).",
+    )
+    subparser.add_argument(
+        "--builder",
+        required=True,
+        help="Buildbucket builder name",
+    )
+    subparser.add_argument(
+        "--project",
+        default="turquoise",
+        choices=("turquoise", "fuchsia"),
+        help="The Buildbucket project name (default: %(default)s).",
+    )
+    subparser.add_argument(
+        "--bucket",
+        default=None,
+        help="The Buildbucket bucket name (default: try for fuchsia, global.try otherwise).",
+    )
+    subparser.add_argument(
+        "--runs_per_shard",
+        type=int,
+        default=5,
+        help="Number of test runs per shard (default: %(default)s).",
+    )
+    subparser.add_argument(
+        "-n",
+        "--count",
+        type=int,
+        default=5,
+        help="Number of sample build entries to check (default: %(default)s).",
+    )
+    subparser.add_argument(
+        "--state_file",
+        default=_DEFAULT_STATE_FILE,
+        help="Path to the sample builds state file.",
+    )
+    subparser.add_argument(
+        "--dest",
+        default=None,
+        help="Optional destination directory to save downloaded datasets into (default: temporary directory).",
+    )
+    subparser.add_argument(
+        "--dry_run",
+        action="store_true",
+        help="Print the 'bb add' command but do not run it.",
+    )
+    subparser.set_defaults(func=lambda args: perfcompare_cl(args, out_fh))
 
     subparser = subparsers.add_parser(
         "extract_metrics",
@@ -187,14 +297,14 @@ def _download_metrics(
         raise RuntimeError(f"Download failed for build {build_id}") from e
 
 
-def _download_baseline(
+def _find_sample_build(
     bb_tool: pathlib.Path,
-    builder_name: str,
+    builder: str,
     count: int,
-    out_dir: str,
     state_file: str,
     out_fh: TextIO,
-) -> None:
+) -> _SampleBuildInfo | None:
+    """Finds the most recent successful sample build for a builder."""
     if not os.path.exists(state_file):
         raise FileNotFoundError(f"Error: State file not found at {state_file}")
 
@@ -211,30 +321,217 @@ def _download_baseline(
     last_n_dates = sorted_dates[:count]
 
     out_fh.write(
-        f"Finding most recent successful sample build for {builder_name} "
+        f"Finding most recent successful sample build for {builder} "
         f"(checking last {count} entries)...\n"
     )
+    out_fh.flush()
 
     for date in last_n_dates:
         launched = state[date].get("launched", {})
-        build_id = launched.get(builder_name, {}).get("build_id", "")
+        build_id = launched.get(builder, {}).get("build_id", "")
         if build_id:
             status = _get_build_status(bb_tool, build_id)
 
             if status == "SUCCESS":
-                out_fh.write(
-                    f"  {date}: {build_id} (SUCCESS) - Triggering download to {out_dir}...\n"
-                )
-
-                _download_metrics(bb_tool, build_id, out_dir, out_fh)
-                break
+                out_fh.write(f"  {date}: {build_id} (SUCCESS)\n")
+                out_fh.flush()
+                return {
+                    "build_id": build_id,
+                    "rev_info": state[date].get("rev_info", {}),
+                    "date": date,
+                }
 
             out_fh.write(f"  {date}: {build_id} ({status}) - Skipping...\n")
+            out_fh.flush()
+
+    out_fh.write(
+        f"No successful sample build IDs found for {builder} in the last "
+        f"{count} entries.\n"
+    )
+    out_fh.flush()
+    return None
+
+
+def _download_baseline(
+    bb_tool: pathlib.Path,
+    builder_name: str,
+    count: int,
+    out_dir: str,
+    state_file: str,
+    out_fh: TextIO,
+) -> None:
+    sample_build = _find_sample_build(
+        bb_tool,
+        builder_name,
+        count=count,
+        state_file=state_file,
+        out_fh=out_fh,
+    )
+    if sample_build is not None:
+        out_fh.write(f"Triggering download to {out_dir}...\n")
+        out_fh.flush()
+        _download_metrics(bb_tool, sample_build["build_id"], out_dir, out_fh)
+
+
+def _compare_builds(
+    bb_tool: pathlib.Path,
+    build_ids: Sequence[str],
+    out_fh: TextIO,
+    dest_dir: str | None = None,
+    dir_names: Sequence[str] | None = None,
+) -> None:
+    if dir_names is None:
+        dir_names = [f"build_{_normalize_build_id(b)}" for b in build_ids]
+
+    if len(dir_names) != len(build_ids):
+        raise ValueError("dir_names must have the same length as build_ids")
+
+    def _do_download_and_compare(target_dir: str) -> None:
+        results_dirs = []
+        for build_id, dir_name in zip(build_ids, dir_names):
+            build_dir = os.path.join(target_dir, dir_name)
+            out_fh.write(
+                f"Downloading results from build {build_id} into {build_dir}...\n"
+            )
+            out_fh.flush()
+            _download_metrics(bb_tool, build_id, build_dir, out_fh)
+            results_dirs.append(build_dir)
+
+        out_fh.write("Comparing performance results:\n\n")
+        out_fh.flush()
+        perfcompare.ComparePerf(results_dirs, out_fh)
+
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
+        _do_download_and_compare(dest_dir)
     else:
-        out_fh.write(
-            f"No successful sample build IDs found for {builder_name} in the last "
-            f"{count} entries.\n"
+        with tempfile.TemporaryDirectory(
+            prefix="perfcompare_builds_"
+        ) as temp_dir:
+            _do_download_and_compare(temp_dir)
+
+
+def _perfcompare_cl(
+    bb_tool: pathlib.Path,
+    gerrit_url: str,
+    builder: str,
+    project: str,
+    out_fh: TextIO,
+    bucket: str | None,
+    runs_per_shard: int,
+    count: int,
+    state_file: str,
+    dest_dir: str | None,
+    dry_run: bool,
+) -> None:
+    sample_build = _find_sample_build(
+        bb_tool,
+        builder,
+        count=count,
+        state_file=state_file,
+        out_fh=out_fh,
+    )
+    if sample_build is None:
+        raise RuntimeError(
+            f"No successful sample build found for builder '{builder}' "
+            f"in project '{project}' in the last {count} entries."
         )
+
+    commit_key = "public_commit_id" if project == "fuchsia" else "commit_id"
+    base_revision = sample_build["rev_info"].get(commit_key)
+    if not base_revision:
+        raise RuntimeError(
+            f"Sample build {sample_build['build_id']} does not have a commit ID "
+            f"in state file {state_file}."
+        )
+
+    baseline_build_id = sample_build["build_id"]
+
+    out_fh.write(
+        f"Using sample build {baseline_build_id} with revision {base_revision} as baseline.\n"
+    )
+    out_fh.flush()
+
+    if bucket is None:
+        target_bucket = "try" if project == "fuchsia" else "global.try"
+    else:
+        target_bucket = bucket
+    builder_target = f"{project}/{target_bucket}/{builder}"
+
+    host = (
+        "fuchsia.googlesource.com"
+        if project == "fuchsia"
+        else "turquoise-internal.googlesource.com"
+    )
+    commit_url = f"https://{host}/integration/+/{base_revision}"
+
+    cmd = [
+        bb_tool,
+        "add",
+        "-json",
+        "-cl",
+        gerrit_url,
+        "-commit",
+        commit_url,
+        # Tag to help identify builds triggered using this tool.
+        "-t",
+        "perfcompare_with_cl:",
+        "-p",
+        f"runs_per_shard={runs_per_shard}",
+        # Using these options is necessary for applying a CL against a
+        # past revision.  However, using cherry_pick_patches will only
+        # apply a single CL, not a stack of CLs.  We should address
+        # this in future to allow applying a stack of CLs.
+        "-p",
+        '$fuchsia/checkout={"cherry_pick_patches": true, "respect_gitiles_commit_with_gerrit_change": true}',
+        builder_target,
+    ]
+
+    if dry_run:
+        out_fh.write(f"{shlex.join(str(arg) for arg in cmd)}\n")
+        out_fh.flush()
+        return
+
+    out_fh.write(f"Triggering try build on {builder_target}...\n")
+    out_fh.flush()
+    add_stdout = subprocess.check_output(cmd, text=True)
+    new_build = json.loads(add_stdout)
+    new_build_id = str(new_build["id"])
+
+    out_fh.write(f"Triggered try build {new_build_id}\n")
+    out_fh.write(f"  Build URL: https://ci.chromium.org/b/{new_build_id}\n")
+    out_fh.write(
+        "  To compare builds manually, run: "
+        "python3 src/testing/perfcompare/perfcompare.py compare_builds "
+        f"{baseline_build_id} {new_build_id}\n"
+    )
+    out_fh.write(
+        f"Waiting for build {new_build_id} to complete (using bb collect)...\n"
+    )
+    out_fh.flush()
+
+    collect_cmd = [
+        bb_tool,
+        "collect",
+        "-interval",
+        "20s",
+        "-json",
+        new_build_id,
+    ]
+    collect_stdout = subprocess.check_output(collect_cmd, text=True)
+    final_build = json.loads(collect_stdout)
+    status = final_build["status"]
+
+    out_fh.write(f"Build {new_build_id} finished with status: {status}\n")
+    out_fh.flush()
+
+    _compare_builds(
+        bb_tool,
+        [baseline_build_id, new_build_id],
+        out_fh,
+        dest_dir=dest_dir,
+        dir_names=["without_cl", "with_cl"],
+    )
 
 
 def _extract_metrics(
