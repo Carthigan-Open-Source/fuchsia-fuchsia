@@ -376,6 +376,32 @@ when its package is Bazel-only and has no GN consumer (its
 `fx_component_manifest()` will then be skipped automatically unless used by
 another un-skipped target).
 
+#### Driver and bind rules
+
+Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
+`//build/bazel/rules/drivers:*`) sync to their GN counterparts in
+`//build/bind/bind.gni`, `//build/drivers/*.gni`, and
+`//build/drivers/dml.gni`:
+
+*   `bind_library()` maps `src` to `source`, `deps` to `public_deps`,
+    `category` to `sdk_category`, and `api_area` to `sdk_area`.
+*   `driver_bind_bytecode()` syncs to `driver_bind_rules()`, mapping `src` to
+    `rules` and `dml` to `dml_label`. `driver_bind_bytecode_test()` runs only
+    in Bazel, through `bazel_test_suite()`.
+*   `cc_driver()` and `deprecated_do_not_use_legacy_dfv1_cc_driver()` sync to
+    `fuchsia_cc_driver()`, the latter with `legacy = true`. `rust_driver()`
+    syncs to `fuchsia_rust_driver()` (and `rustc_test(crate = ":<name>_cdylib")`
+    inlines the `rust_driver()` crate attributes into GN `rustc_test()`).
+*   `driver_component()` and
+    `deprecated_do_not_use_legacy_dfv1_driver_component()` sync to
+    `fuchsia_driver_component()`, mapping `dml` to `dml_label` and omitting
+    Bazel-only `includes`. If `component_name` is unset and Bazel's default
+    (`name` with `_` replaced by `-`) differs from the GN default (the target
+    name), `bazel2gn` writes `component_name` explicitly.
+*   `dml_outputs()` syncs to `fuchsia_driver_dml()`. `dml_parser_cc_library()`
+    and `dml_parser_rust_library()` sync to `fuchsia_driver_dml_cpp_parser()`
+    and `fuchsia_driver_dml_rust_parser()`, mapping `dml` to `dml_label`.
+
 #### Package resources
 
 `resource()` (and `fuchsia_package_resource()`), `resource_group()`,

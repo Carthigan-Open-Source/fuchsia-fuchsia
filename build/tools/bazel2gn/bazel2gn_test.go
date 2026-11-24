@@ -4216,6 +4216,243 @@ expect_includes(
 }`,
 		},
 		{
+			name: "driver_bind_bytecode",
+			bazel: `load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+
+driver_bind_bytecode(
+	name = "foo_bind",
+	src = ":meta/foo.bind",
+	bind_output = "foo.bindbc",
+	deps = ["//src/devices/bind/fuchsia.test"],
+)
+
+driver_bind_bytecode_test(
+	name = "foo_bind_test",
+	bytecode = ":foo_bind",
+	test_specification = ":meta/bind_tests.json",
+)
+
+driver_bind_bytecode(
+	name = "manual_bind",
+	disable_autobind = True,
+	visibility = ["//visibility:private"],
+)`,
+			wantGN: `driver_bind_rules("foo_bind") {
+	rules = "meta/foo.bind"
+	bind_output = "foo.bindbc"
+	deps = [
+		"//src/devices/bind/fuchsia.test",
+	]
+}
+driver_bind_rules("manual_bind") {
+	disable_autobind = true
+	visibility = [
+		":*",
+	]
+}`,
+		},
+		{
+			name: "Fuchsia driver and DML rules",
+			bazel: `load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+
+dml_outputs(
+	name = "adc_dml",
+	dml = ":meta/adc.dml",
+	driver_name = "adc",
+	golden_bind = ":meta/adc.bind",
+	golden_cml = ":meta/adc.cml",
+)
+
+dml_parser_cc_library(
+	name = "adc_dml_parser",
+	dml = ":adc_dml",
+)
+
+dml_parser_rust_library(
+	name = "adc_dml_parser_rust",
+	dml = ":adc_dml",
+)
+
+driver_bind_bytecode(
+	name = "adc_bind",
+	bind_output = "adc.bindbc",
+	dml = ":adc_dml",
+	deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+	name = "adc_driver",
+	output_name = "adc",
+	srcs = ["adc.cc"],
+	build_flags = ["//build/config:all_source"],
+	deps = [
+		":adc_dml_parser",
+		"//src/devices/lib/driver:driver_runtime",
+	],
+)
+
+driver_component(
+	name = "adc",
+	dml = ":adc_dml",
+	includes = ["//sdk/lib/syslog:client.shard"],
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	],
+)
+
+rust_driver(
+	name = "rust_adc_driver",
+	output_name = "rust-adc",
+	srcs = ["src/lib.rs"],
+	crate_root = "src/lib.rs",
+	edition = "2024",
+	deps = ["//third_party/rust_crates/vendor:anyhow"],
+)
+
+# The default component name is "rust-adc".
+driver_component(
+	name = "rust_adc",
+	manifest = ":meta/rust-adc.cml",
+	includes = ["//sdk/lib/syslog:client.shard"],
+	deps = [":rust_adc_driver"],
+)
+
+driver_component(
+	name = "explicit_name",
+	component_name = "explicit_name",
+	manifest = ":meta/explicit_name.cml",
+	deps = [":rust_adc_driver"],
+)`,
+			wantGN: `fuchsia_driver_dml("adc_dml") {
+	dml = "meta/adc.dml"
+	driver_name = "adc"
+	golden_bind = "meta/adc.bind"
+	golden_cml = "meta/adc.cml"
+}
+fuchsia_driver_dml_cpp_parser("adc_dml_parser") {
+	dml_label = ":adc_dml"
+}
+fuchsia_driver_dml_rust_parser("adc_dml_parser_rust") {
+	dml_label = ":adc_dml"
+}
+driver_bind_rules("adc_bind") {
+	bind_output = "adc.bindbc"
+	dml_label = ":adc_dml"
+	deps = [
+		"//src/devices/bind/fuchsia",
+	]
+}
+fuchsia_cc_driver("adc_driver") {
+	output_name = "adc"
+	sources = [
+		"adc.cc",
+	]
+	configs += [
+		"//build/config:all_source",
+	]
+	deps = [
+		":adc_dml_parser",
+		"//src/devices/lib/driver:driver_runtime",
+	]
+}
+fuchsia_driver_component("adc") {
+	dml_label = ":adc_dml"
+	deps = [
+		":adc_bind",
+		":adc_driver",
+	]
+}
+fuchsia_rust_driver("rust_adc_driver") {
+	output_name = "rust-adc"
+	sources = [
+		"src/lib.rs",
+	]
+	source_root = "src/lib.rs"
+	edition = "2024"
+	deps = [
+		"//third_party/rust_crates:anyhow",
+	]
+}
+fuchsia_driver_component("rust_adc") {
+	component_name = "rust-adc"
+	manifest = "meta/rust-adc.cml"
+	deps = [
+		":rust_adc_driver",
+	]
+}
+fuchsia_driver_component("explicit_name") {
+	component_name = "explicit_name"
+	manifest = "meta/explicit_name.cml"
+	deps = [
+		":rust_adc_driver",
+	]
+}`,
+		},
+		{
+			name: "Quarantined legacy DFv1 driver rules",
+			bazel: `load(
+	"//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+	"deprecated_do_not_use_legacy_dfv1_cc_driver",
+	"deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+	name = "integration_test_driver",
+	testonly = True,
+	srcs = ["test.cc"],
+	build_flags = ["//build/config:all_source"],
+	output_name = "integration-test",
+	deps = [
+		"//src/devices/lib/driver",
+		"//src/lib/ddk",
+		"//src/lib/ddktl",
+	],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+	name = "integration-test",
+	testonly = True,
+	includes = ["//sdk/lib/syslog:client.shard"],
+	manifest = "meta/integration-test.cml",
+	deps = [
+		":integration_test_driver",
+		":test_bus_bind",
+	],
+)`,
+			wantGN: `fuchsia_cc_driver("integration_test_driver") {
+	testonly = true
+	sources = [
+		"test.cc",
+	]
+	configs += [
+		"//build/config:all_source",
+	]
+	output_name = "integration-test"
+	deps = [
+		"//src/devices/lib/driver",
+		"//src/lib/ddk",
+		"//src/lib/ddktl",
+	]
+	legacy = true
+}
+fuchsia_driver_component("integration-test") {
+	testonly = true
+	manifest = "meta/integration-test.cml"
+	deps = [
+		":integration_test_driver",
+		":test_bus_bind",
+	]
+}`,
+		},
+		{
 			name: "aspect_hints as only attribute mapping to deps",
 			bazel: `fx_cc_library(
 	name = "foo",

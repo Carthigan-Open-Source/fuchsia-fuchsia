@@ -585,7 +585,7 @@ func skipBazelOnlyComponentManifests(f *syntax.File) error {
 			"fx_test_component", internalFxTestComponentRule,
 			"fx_test_component_with_expectations", internalFxTestComponentWithExpectationsRule:
 			cmAttr = "compiled_manifest"
-		case "fuchsia_structured_config_rust_lib", "fuchsia_structured_config_cpp_elf_lib":
+		case "fuchsia_structured_config_rust_lib", "fuchsia_structured_config_cpp_elf_lib", "driver_component", "deprecated_do_not_use_legacy_dfv1_driver_component":
 			cmAttr = "cm_label"
 		default:
 			continue
@@ -692,7 +692,7 @@ func hoistComponentManifests(f *syntax.File) error {
 		switch {
 		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component":
 			cmAttr = "compiled_manifest"
-		case fn.Name == "fuchsia_structured_config_rust_lib" || fn.Name == "fuchsia_structured_config_cpp_elf_lib":
+		case fn.Name == "fuchsia_structured_config_rust_lib" || fn.Name == "fuchsia_structured_config_cpp_elf_lib" || fn.Name == "driver_component" || fn.Name == "deprecated_do_not_use_legacy_dfv1_driver_component":
 			cmAttr = "cm_label"
 		default:
 			continue

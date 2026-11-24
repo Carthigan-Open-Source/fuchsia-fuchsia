@@ -134,6 +134,15 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// Drivers
 	"bind_library": "bind_library",
+	"deprecated_do_not_use_legacy_dfv1_cc_driver":        "fuchsia_cc_driver",
+	"deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",
+	"cc_driver":               "fuchsia_cc_driver",
+	"dml_outputs":             "fuchsia_driver_dml",
+	"dml_parser_cc_library":   "fuchsia_driver_dml_cpp_parser",
+	"dml_parser_rust_library": "fuchsia_driver_dml_rust_parser",
+	"driver_bind_bytecode":    "driver_bind_rules",
+	"driver_component":        "fuchsia_driver_component",
+	"rust_driver":             "fuchsia_rust_driver",
 
 	// Devicetree
 	"devicetree_visitor": "devicetree_visitor",
@@ -240,6 +249,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"host_shac_test": noGNEquivalent,
 	"host_test":      noGNEquivalent,
 
+	// Bind rules tests run only in Bazel, through `bazel_test_suite()`.
+	"driver_bind_bytecode_test": noGNEquivalent,
+
 	// Runtime data for Bazel host tests, so it's only consumed by the rules
 	// above.
 	"host_test_data_files": noGNEquivalent,
@@ -315,6 +327,8 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// `includes` lists `.cml` or `.json5` inputs needed in the Bazel action
 	// sandbox. GN discovers includes via depfiles instead, and the GN templates
 	// do not accept `includes`.
+	"deprecated_do_not_use_legacy_dfv1_driver_component": {"includes": true},
+	"driver_component":                        {"includes": true},
 	"fx_component_manifest":                   {"includes": true},
 	"fx_component_manifest_with_expectations": {"includes": true},
 	"fx_compiled_manifest":                    {"includes": true},
@@ -675,6 +689,20 @@ var fuchsiaCcDsoAttrMap = mustMergeMaps(fxCcBinaryAttrMap, map[string]string{
 	"is_async": "async",
 })
 
+// Driver rules use `src` and `dml` instead of GN's `rules` and `dml_label`.
+var driverBindBytecodeAttrMap = map[string]string{
+	"src": "rules",
+	"dml": "dml_label",
+}
+
+var driverComponentAttrMap = map[string]string{
+	"dml": "dml_label",
+}
+
+var dmlParserAttrMap = map[string]string{
+	"dml": "dml_label",
+}
+
 // A mapping from Bazel rule names to attribute mappings.
 // Attribute mappings map from Bazel rule attributes that use different names in GN.
 var attrMapsByRules = map[string]map[string]string{
@@ -688,10 +716,12 @@ var attrMapsByRules = map[string]map[string]string{
 	ccLinkStubFromIfsFileRule: ccLinkStubFromIfsFileAttrMap,
 
 	// C++
-	"cc_library":           ccLibAttrMap,
-	"cc_binary":            ccBinAttrMap,
-	"cc_binary_host_tool":  ccBinAttrMap,
+	"cc_library":          ccLibAttrMap,
+	"cc_binary":           ccBinAttrMap,
+	"cc_binary_host_tool": ccBinAttrMap,
+	"deprecated_do_not_use_legacy_dfv1_cc_driver": fxCcBinaryAttrMap,
 	"fuchsia_cc_dso":       fuchsiaCcDsoAttrMap,
+	"cc_driver":            fxCcBinaryAttrMap,
 	"fx_cc_binary":         fxCcBinaryAttrMap,
 	"fx_cc_library":        fxCcLibAttrMap,
 	"fx_cc_shared_library": fxCcSharedLibAttrMap,
@@ -716,6 +746,7 @@ var attrMapsByRules = map[string]map[string]string{
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,
 	"rust_binary":         rustBinAttrMap,
+	"rust_driver":         rustCommonAttrMap,
 	"rust_library":        rustCommonAttrMap,
 	"rust_proc_macro":     rustCommonAttrMap,
 	"rust_static_library": rustCommonAttrMap,
@@ -735,9 +766,6 @@ var attrMapsByRules = map[string]map[string]string{
 	"fidl_library":        idkFIDLAttrMap,
 	"zither_fidl_library": fidlAttrMap,
 
-	// Drivers
-	"bind_library": bindLibraryAttrMap,
-
 	// IDK
 	"idk_cc_shared_library":      idkCcSharedAttrMap,
 	"idk_cc_shared_library_zx":   idkZxSharedAttrMap,
@@ -750,6 +778,8 @@ var attrMapsByRules = map[string]map[string]string{
 	"idk_rustc_binary_host_tool": idkRustBinAttrMap,
 
 	// Components
+	"deprecated_do_not_use_legacy_dfv1_driver_component": driverComponentAttrMap,
+	"driver_component":                          driverComponentAttrMap,
 	"fuchsia_structured_config_rust_lib":        structuredConfigRustLibAttrMap,
 	"fx_component":                              fxComponentAttrMap,
 	"icu_fuchsia_component":                     fxComponentAttrMap,
@@ -758,6 +788,12 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Tools
 	"ffx_plugin": ffxPluginAttrMap,
+
+	// Drivers
+	"bind_library":            bindLibraryAttrMap,
+	"driver_bind_bytecode":    driverBindBytecodeAttrMap,
+	"dml_parser_cc_library":   mustMergeMaps(fxCcLibAttrMap, dmlParserAttrMap),
+	"dml_parser_rust_library": mustMergeMaps(rustCommonAttrMap, dmlParserAttrMap),
 
 	// Others
 	"compiled_action": compiledActionAttrMap,
@@ -774,12 +810,13 @@ var attrMapsByRules = map[string]map[string]string{
 }
 
 var extraGnExpressionByRules = map[string][]string{
-	"fx_cc_shared_library_zx":  {`sdk = "shared"`},
-	"fx_cc_source_library_zx":  {`sdk = "source"`},
-	"fx_cc_static_library_zx":  {`sdk = "static"`},
-	"idk_cc_shared_library_zx": {`sdk = "shared"`},
-	"idk_cc_source_library_zx": {`sdk = "source"`},
-	"idk_cc_static_library_zx": {`sdk = "static"`},
+	"deprecated_do_not_use_legacy_dfv1_cc_driver": {`legacy = true`},
+	"fx_cc_shared_library_zx":                     {`sdk = "shared"`},
+	"fx_cc_source_library_zx":                     {`sdk = "source"`},
+	"fx_cc_static_library_zx":                     {`sdk = "static"`},
+	"idk_cc_shared_library_zx":                    {`sdk = "shared"`},
+	"idk_cc_source_library_zx":                    {`sdk = "source"`},
+	"idk_cc_static_library_zx":                    {`sdk = "static"`},
 	// GN `cc_test_executable()` doesn't force `testonly`, and like GN `test()`,
 	// keep test binaries out of tool_paths.json on host.
 	"fx_cc_test_binary": {`testonly = true`, `emit_tool_path = false`},
@@ -929,12 +966,13 @@ var rustHighmemGN = []string{
 // rustHighmemGNTemplates are the GN templates that accept the `configs` and
 // `pool` set by `rustHighmemGN`.
 var rustHighmemGNTemplates = map[string]bool{
-	"fuchsia_rust_dso": true,
-	"rustc_binary":     true,
-	"rustc_cdylib":     true,
-	"rustc_library":    true,
-	"rustc_staticlib":  true,
-	"rustc_test":       true,
+	"fuchsia_rust_driver": true,
+	"fuchsia_rust_dso":    true,
+	"rustc_binary":        true,
+	"rustc_cdylib":        true,
+	"rustc_library":       true,
+	"rustc_staticlib":     true,
+	"rustc_test":          true,
 }
 
 // goThirdPartyAggregateDeps lists known third-party GN targets that include sources of multiple Go

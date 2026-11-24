@@ -31,6 +31,7 @@ var procMacroRules = map[string]bool{
 // `link_deps` when a `rustc_test` / `host_rustc_test` tests them via `crate`.
 var rustSharedLibWithPublicDepsRules = map[string]bool{
 	"fuchsia_rust_dso": true,
+	"rust_driver":      true,
 	"rustc_cdylib":     true,
 	"rustc_dylib":      true,
 }
@@ -129,6 +130,9 @@ func inlineRustTestCrates(f *syntax.File) error {
 			}
 			targets[name+"_args"] = ffxPluginArgsCrate(call, name)
 			continue
+		}
+		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "rust_driver" {
+			targets[name+"_cdylib"] = call
 		}
 		targets[name] = call
 	}

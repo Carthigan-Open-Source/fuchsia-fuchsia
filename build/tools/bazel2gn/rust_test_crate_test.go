@@ -291,6 +291,22 @@ rustc_cdylib(
 rustc_test(
 	name = "my_cdylib_unit_test",
 	crate = ":my_cdylib",
+)
+
+rust_driver(
+	name = "my_driver",
+	output_name = "my-driver",
+	srcs = ["src/driver.rs"],
+	crate_root = "src/driver.rs",
+	edition = "2024",
+	deps = ["//sdk/rust/zx"],
+)
+
+rustc_test(
+	name = "my_driver_unit_test",
+	crate = ":my_driver_cdylib",
+	link_deps = ["//src/devices/bin/driver_runtime"],
+	deps = [":extra_test_dep"],
 )`
 	wantGN := `fuchsia_rust_dso("my_dso") {
 	sources = [
@@ -340,6 +356,32 @@ rustc_test("my_cdylib_unit_test") {
 	link_deps = [
 		":c_priv",
 		":c_pub",
+	]
+}
+fuchsia_rust_driver("my_driver") {
+	output_name = "my-driver"
+	sources = [
+		"src/driver.rs",
+	]
+	source_root = "src/driver.rs"
+	edition = "2024"
+	deps = [
+		"//sdk/rust/zx",
+	]
+}
+rustc_test("my_driver_unit_test") {
+	sources = [
+		"src/driver.rs",
+	]
+	source_root = "src/driver.rs"
+	edition = "2024"
+	deps = [
+		"//sdk/rust/zx",
+	] + [
+		":extra_test_dep",
+	]
+	link_deps = [
+		"//src/devices/bin/driver_runtime",
 	]
 }`
 	f := toSyntaxFile(t, bazel)

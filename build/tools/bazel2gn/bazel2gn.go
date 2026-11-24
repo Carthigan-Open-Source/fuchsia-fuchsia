@@ -594,6 +594,9 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 			ret = append(ret, indent([]string{fmt.Sprintf("output_name = %s", gnQuote(baseName))}, 1)...)
 		}
 	}
+	if lines := driverComponentNameToGN(bazelRule, name, remainingArgs); len(lines) > 0 {
+		ret = append(ret, indent(lines, 1)...)
+	}
 	if bazelRule == "fx_cc_shared_library" {
 		lines, err := fxCcSharedLibraryOutputNameToGN(nameExpr, sharedLibName, rawAttrs)
 		if err != nil {
@@ -740,6 +743,28 @@ func validateCmlShard(expr *syntax.CallExpr) error {
 		return fmt.Errorf("cml_shard %q must set `shard = %q` (got %q) for bazel2gn compatibility", name, wantShard, shard)
 	}
 	return nil
+}
+
+// driverComponentNameToGN returns the GN `component_name` of a driver
+// component that does not set `component_name`.
+//
+// In Bazel, the component name defaults to the target name with `_` replaced
+// by `-`, while GN `fuchsia_driver_component()` defaults to the target name.
+func driverComponentNameToGN(bazelRule, name string, args []*syntax.BinaryExpr) []string {
+	if bazelRule != "driver_component" && bazelRule != "deprecated_do_not_use_legacy_dfv1_driver_component" {
+		return nil
+	}
+	for _, arg := range args {
+		if ident, ok := arg.X.(*syntax.Ident); ok && ident.Name == "component_name" {
+			return nil
+		}
+	}
+	targetName := strings.Trim(name, `"`)
+	componentName := strings.ReplaceAll(targetName, "_", "-")
+	if componentName == targetName {
+		return nil
+	}
+	return []string{fmt.Sprintf("component_name = %s", gnQuote(componentName))}
 }
 
 // convertAttrName converts input Bazel attrName to the corresponding parameter name in GN.
@@ -1103,7 +1128,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "source_deps", "icu_deps", "icu_public_deps", "subpackages", "public_configs":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "subpackages", "public_configs":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {
@@ -1138,7 +1163,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "manifest":
-			if isFxManifestRule(bazelRule) || bazelRule == "icu_fuchsia_component" {
+			if isFxManifestRule(bazelRule) || bazelRule == "icu_fuchsia_component" || bazelRule == "driver_component" || bazelRule == "deprecated_do_not_use_legacy_dfv1_driver_component" {
 				transformers = append(transformers, bazelManifestToGN(bazelRule))
 			}
 		case "depfile":
@@ -1193,6 +1218,19 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		case "parcelables", "interfaces":
 			// AIDL rules take `.aidl` file labels in Bazel and file paths in GN.
 			if bazelRule == "aidl" || bazelRule == "aidl_cpp" || bazelRule == "aidl_ndk" || bazelRule == "aidl_rust" {
+				transformers = append(transformers, bazelFilePathsToGN)
+			}
+		case "rules":
+			// `driver_bind_bytecode()` takes a file label for `src` in Bazel, and
+			// GN `driver_bind_rules()` a file path for `rules`.
+			if bazelRule == "driver_bind_bytecode" {
+				transformers = append(transformers, bazelFilePathsToGN)
+			}
+		case "dml", "golden_cml", "golden_bind":
+			// `dml_outputs()` takes file labels for `dml`, `golden_cml`, and
+			// `golden_bind` in Bazel and file paths in GN. For the other driver
+			// rules, `dml` is a target label (GN `dml_label`).
+			if bazelRule == "dml_outputs" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "ldflags":
