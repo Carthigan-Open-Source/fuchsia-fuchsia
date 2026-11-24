@@ -64,11 +64,15 @@ To create a change in Gerrit, do the following:
 
 1. Create or edit files in the new branch.
 
-1. Format modified or newly added code.
+1. Format modified or newly added code:
 
    ```posix-terminal
    fx format-code
    ```
+
+   By default, `fx format-code` formats tracked files only. To format newly
+   created untracked files before running `git add`, pass `--include-untracked`
+   or specify the file paths explicitly.
 
    Note: On some Ubuntu 24.x systems, you may see an error like
    `initCloneNs():382 mount('/', '/', NULL, MS_REC|MS_PRIVATE, NULL): Permission denied`
@@ -161,7 +165,8 @@ After creating a change, to upload a patch to your change, do the following:
 
 1. Create or edit files in the same branch.
 
-1. Format the files that you have updated:
+1. Format the files that you have updated (pass `--include-untracked` or
+   explicit file paths to format newly created untracked files):
 
    ```posix-terminal
    fx format-code

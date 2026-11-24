@@ -16,11 +16,11 @@ set -uo pipefail
 #   2. gn_build_dependents:    `fx build <labels>` for any remaining GN dependents
 #                              if gn_build ran a full product build. Skipped when
 #                              gn_build is target-scoped or fails.
-#   3. shac_check:             `fx lint --fail-level=warning`, which builds
-#                              `//bundles/buildbot/static_checks` and runs shac
-#                              static checks on the change (failing on both errors
-#                              and warnings, including `verify_bazel2gn` for
-#                              BUILD.gn/BUILD.bazel drift, buildifier, gn_format,
+#   3. shac_check:             `fx lint --include-untracked --fail-level=warning`,
+#                              which builds `//bundles/buildbot/static_checks` and
+#                              runs shac static checks on the change (failing on
+#                              both errors and warnings, including `verify_bazel2gn`
+#                              for BUILD.gn/BUILD.bazel drift, buildifier, gn_format,
 #                              fidl_gn2bazel_migration_check, and check_licenses).
 #   4. bazel_build_fuchsia:    `fx bazel build --config=fuchsia_platform
 #                              --noexpand_test_suites //<dir>:all`
@@ -1387,8 +1387,10 @@ steps = [
     ("gn_build_dependents", None),  # Labels are computed once gn_build has regenerated the GN graph.
 ]
 # `fx lint` without file arguments finds and checks all modified files itself;
-# `--fail-level=warning` makes `shac check` fail on warnings as well as errors.
-steps.append(("shac_check", [fx, "lint", "--fail-level=warning"]))
+# `--include-untracked` ensures newly created untracked migration files (such as
+# new `BUILD.bazel` files before commit) are checked, and `--fail-level=warning`
+# makes `shac check` fail on warnings as well as errors.
+steps.append(("shac_check", [fx, "lint", "--include-untracked", "--fail-level=warning"]))
 # Filter out test_suite-only aggregator packages before running top-level `:all` builds.
 fuchsia_bazel_dirs = [
     d for d in bazel_dirs if d in test_bazel_dirs_set and has_non_suite_bazel_targets(d)
@@ -1537,7 +1539,7 @@ REMEDIATION = {
                            "or the dependents' BUILD files to make it pass.",
     "shac_check": "Fix the `fx lint` (`shac check`) findings above: if BUILD.gn is out of sync with BUILD.bazel (`verify_bazel2gn`), "
                   "run `fx bazel2gn -d <dir>` for every dual-build directory you touched (never hand-edit below the "
-                  "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code`); if "
+                  "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code --include-untracked`); if "
                   "`third_party_readme_update` failed on build-only `third_party/` edits, add "
                   "`Skip-Readme-Check: No version change, Bazel build files only.` to the contiguous commit footer "
                   "block (do not edit `README.fuchsia`); then re-run this check.",

@@ -169,6 +169,7 @@ def _build_shac_command(
     build_dir: pathlib.Path,
     *,
     all_files: bool,
+    include_untracked: bool,
     only_checks: Collection[str],
     skip_checks: Collection[str],
     extra_args: Sequence[str],
@@ -189,6 +190,8 @@ def _build_shac_command(
     ]
     if all_files:
         command.append("--all")
+    if not include_untracked:
+        command.append("--no-untracked")
     if verbose:
         command.append("--verbose")
     else:
@@ -532,6 +535,7 @@ def run_shac(
     *,
     all_files: bool = False,
     all_repos: bool = False,
+    include_untracked: bool = False,
     only_checks: Collection[str] = (),
     skip_checks: Collection[str] = (),
     explicit_files: Collection[str] | None = None,
@@ -551,6 +555,8 @@ def run_shac(
         all_repos: If True, runs in every active repository in the checkout
             instead of only the repository enclosing cwd. Has no effect when
             explicit_files is given.
+        include_untracked: If True, allows SHAC to include untracked files in
+            git repositories; otherwise passes '--no-untracked'.
         only_checks: Collection of check names to pass via '--only'.
         skip_checks: Collection of check names to pass via '--skip'.
         explicit_files: Optional collection of explicit file paths to check, or
@@ -637,6 +643,7 @@ def run_shac(
                 fuchsia_dir,
                 build_dir,
                 all_files=all_files,
+                include_untracked=include_untracked,
                 only_checks=only_checks,
                 skip_checks=skip_checks,
                 extra_args=extra_args,

@@ -64,11 +64,19 @@ EOF
 EOF
 }
 
-# Ensure that formatting an unchanged tree works and passes --quiet by default.
+# Ensure that formatting an unchanged tree works and passes --no-untracked and --quiet by default.
 TEST_fx-format-code-no-args() {
   local out="${BT_TEMP_DIR}/_fx_format_code_output"
   BT_EXPECT "${fx}" format-code --dry-run > "${out}" 2> stderr
+  BT_EXPECT grep -q -E '"shac fmt .*--no-untracked --quiet"' "${out}"
+}
+
+# Ensure that --include-untracked omits --no-untracked.
+TEST_fx-format-code-include-untracked-flag() {
+  local out="${BT_TEMP_DIR}/_fx_format_code_output"
+  BT_EXPECT "${fx}" format-code --include-untracked --dry-run > "${out}" 2> stderr
   BT_EXPECT grep -q -E '"shac fmt .*--quiet"' "${out}"
+  BT_EXPECT_FAIL grep -q -F -e '"--no-untracked"' "${out}"
 }
 
 # Ensure that the commands for common file types are sensible.

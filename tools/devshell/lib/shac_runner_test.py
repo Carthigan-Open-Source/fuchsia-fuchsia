@@ -430,6 +430,7 @@ class ShacRunnerTest(unittest.TestCase):
                 "--var=fuchsia_dir=.",
                 "--var=fuchsia_build_dir=out/default",
                 "--all",
+                "--no-untracked",
                 "--quiet",
                 "--only=clang_format,commit_msg",
                 "--skip=rustfmt",
@@ -484,6 +485,7 @@ class ShacRunnerTest(unittest.TestCase):
                 str(self.fuchsia_dir),
                 "--var=fuchsia_dir=.",
                 "--var=fuchsia_build_dir=out/default",
+                "--no-untracked",
                 "--verbose",
                 "foo.cc",
             ),
@@ -492,6 +494,52 @@ class ShacRunnerTest(unittest.TestCase):
             "build --host //bundles/buildbot/static_checks",
             mock_stdout.getvalue(),
         )
+
+    def test_run_shac_include_untracked_omits_no_untracked_flag(self) -> None:
+        repo_groups = (
+            scm.RepoGroup(
+                repo_root=self.fuchsia_dir,
+                has_shac=True,
+                files=(),
+            ),
+        )
+        self._populate_static_check_tools()
+
+        for subcommand in ("check", "fix", "fmt"):
+            for include_untracked in (False, True):
+                with self.subTest(
+                    subcommand=subcommand, include_untracked=include_untracked
+                ):
+                    with (
+                        mock.patch.object(
+                            scm,
+                            "get_repo_groups",
+                            autospec=True,
+                            return_value=repo_groups,
+                        ),
+                        mock.patch.object(
+                            subprocess,
+                            "run",
+                            autospec=True,
+                            return_value=subprocess.CompletedProcess(
+                                args=[], returncode=0
+                            ),
+                        ) as mock_run,
+                    ):
+                        shac_runner.run_shac(
+                            subcommand,
+                            self.fuchsia_dir,
+                            self.build_dir,
+                            self.fuchsia_dir,
+                            include_untracked=include_untracked,
+                        )
+
+                    self.assertEqual(mock_run.call_count, 1)
+                    shac_command = mock_run.call_args_list[0].args[0]
+                    if include_untracked:
+                        self.assertNotIn("--no-untracked", shac_command)
+                    else:
+                        self.assertIn("--no-untracked", shac_command)
 
     def test_run_shac_dry_run_skips_execution(self) -> None:
         repo_groups = (
@@ -676,6 +724,7 @@ class ShacRunnerTest(unittest.TestCase):
                 str(self.fuchsia_dir),
                 "--var=fuchsia_dir=.",
                 "--var=fuchsia_build_dir=out/default",
+                "--no-untracked",
                 "--quiet",
                 "src/main.cc",
             ),
@@ -693,6 +742,7 @@ class ShacRunnerTest(unittest.TestCase):
                 str(subrepo),
                 "--var=fuchsia_dir=../..",
                 "--var=fuchsia_build_dir=out/default",
+                "--no-untracked",
                 "--quiet",
                 "foo/bar.cc",
             ),

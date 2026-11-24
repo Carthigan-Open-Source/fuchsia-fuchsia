@@ -50,6 +50,11 @@ def _parse_args(
         ),
     )
     parser.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="Include untracked files in git repositories.",
+    )
+    parser.add_argument(
         "--only",
         action="append",
         default=[],
@@ -137,6 +142,7 @@ def _run(args: argparse.Namespace, extra_args: Sequence[str]) -> None:
         cwd,
         all_files=args.all,
         all_repos=args.all_repos,
+        include_untracked=args.include_untracked,
         only_checks=only_checks,
         skip_checks=skip_checks,
         explicit_files=explicit_files,

@@ -358,7 +358,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   as well as adding `<dir>` to `_bazel_tested_tools` in `//src/developer/ffx/tools/BUILD.gn`. When
   adding `//<dir>` to `*_visibility` in `third_party/rust_crates/BUILD.bazel`, remove `//<dir>:*`
   from `third_party/rust_crates/visibility.gni` if no GN target in `<dir>/BUILD.gn` still uses that
-  crate. Always format modified Starlark/GN files (`fx format-code`).
+  crate. Always format modified Starlark/GN files (`fx format-code --include-untracked`).
 
 ### 6. Tests
 - **Default unit test packaging**: Use `fx_unittest_package`

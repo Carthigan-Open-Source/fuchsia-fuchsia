@@ -66,7 +66,14 @@ INNER_EOF
 TEST_fx-lint-no-args() {
   local out="${BT_TEMP_DIR}/_fx_lint_output"
   BT_EXPECT "${fx}" lint --dry-run > "${out}" 2> stderr
+  BT_EXPECT grep -q -E '"shac check .*--no-untracked --quiet"' "${out}"
+}
+
+TEST_fx-lint-include-untracked-flag() {
+  local out="${BT_TEMP_DIR}/_fx_lint_output"
+  BT_EXPECT "${fx}" lint --include-untracked --dry-run > "${out}" 2> stderr
   BT_EXPECT grep -q -E '"shac check .*--quiet"' "${out}"
+  BT_EXPECT_FAIL grep -q -F -e '"--no-untracked"' "${out}"
 }
 
 TEST_fx-lint-commands() {

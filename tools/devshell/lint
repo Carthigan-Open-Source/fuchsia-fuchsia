@@ -16,6 +16,8 @@
 ##   --all              Run checks across all tracked files in the repository.
 ##   --all-repositories Run in every active repository in the checkout, not
 ##                      only the one enclosing the current directory.
+##   --include-untracked
+##                      Include untracked files in git repositories.
 ##   --only <check>     Run only the specified check(s) (comma-separated or repeated).
 ##   --skip <check>     Skip the specified check(s) (comma-separated or repeated).
 ##   --files <files>    Comma-separated list of specific files to lint.
