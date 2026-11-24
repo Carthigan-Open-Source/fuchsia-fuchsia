@@ -2,25 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-# TODO(https://fxbug.dev/570694755): Migrate `test_bt_init_manifest` and
-# `test-bt-init` to Bazel once `//src/connectivity/bluetooth/core/bt-init:bin`
-# is migrated to Bazel.
-fuchsia_component_manifest("test_bt_init_manifest") {
-  component_name = "test-bt-init"
-  manifest = "meta/test-bt-init.cml"
-}
-
-fuchsia_component("test-bt-init") {
-  cm_label = ":test_bt_init_manifest"
-  deps = [
-    "//src/connectivity/bluetooth/core/bt-gap:component",
-    "//src/connectivity/bluetooth/core/bt-init:bin",
-    "//src/connectivity/bluetooth/profiles/bt-rfcomm:component",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -46,6 +27,20 @@ fuchsia_component("test-bt-init") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+fuchsia_component_manifest("test_bt_init_manifest") {
+  component_name = "test-bt-init"
+  manifest = "meta/test-bt-init.cml"
+}
+if (is_fuchsia) {
+  fuchsia_component("test-bt-init") {
+    cm_label = ":test_bt_init_manifest"
+    deps = [
+      "//src/connectivity/bluetooth/core/bt-gap:component",
+      "//src/connectivity/bluetooth/core/bt-init:bin",
+      "//src/connectivity/bluetooth/profiles/bt-rfcomm:component",
+    ]
+  }
+}
 if (is_fuchsia) {
   rustc_library("bt-test-harness") {
     testonly = true

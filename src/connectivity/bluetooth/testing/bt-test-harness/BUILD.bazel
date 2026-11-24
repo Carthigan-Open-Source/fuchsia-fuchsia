@@ -2,9 +2,50 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "test_bt_init_packaged_bin",
+    binary = "//src/connectivity/bluetooth/core/bt-init:bin",
+    binary_name = "bt_init",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "test_bt_init_manifest",
+    component_name = "test-bt-init",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/syslog:offer.shard",
+        "//src/connectivity/bluetooth/core/bt-init:meta/bt-init.shard.cml",
+    ],
+    manifest = "meta/test-bt-init.cml",
+)
+
+fx_component(
+    name = "test-bt-init",
+    compiled_manifest = ":test_bt_init_manifest",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    deps = [
+        ":test_bt_init_packaged_bin",  # @bazel2gn:path_overwrite://src/connectivity/bluetooth/core/bt-init:bin
+        "//src/connectivity/bluetooth/core/bt-gap:component",
+        "//src/connectivity/bluetooth/profiles/bt-rfcomm:component",
+    ],
+)
 
 # Components included in `deps` because they're used by CoreRealm and/or
 # HostRealm

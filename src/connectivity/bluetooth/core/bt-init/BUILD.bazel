@@ -31,7 +31,10 @@ exports_files(
 
 exports_files(
     ["meta/bt-init.shard.cml"],
-    visibility = ["//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__"],
+    visibility = [
+        "//src/connectivity/bluetooth/testing/bt-test-harness:__pkg__",
+        "//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__",
+    ],
 )
 
 rustc_binary(
