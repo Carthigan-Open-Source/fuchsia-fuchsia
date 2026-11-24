@@ -42,6 +42,7 @@ test_suite(
         "//scripts/disable_ctf_tests:host_tests",
         "//scripts/fortunes:host_tests",
         "//scripts/fxtest/python/dataparse:host_tests",
+        "//scripts/fxtest/scripts:host_tests",
         "//scripts/shac/tests:host_tests",
         "//scripts/skill_linter:host_tests",
         "//scripts/versioning:host_tests",

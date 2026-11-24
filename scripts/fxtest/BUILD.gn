@@ -8,6 +8,5 @@ group("tests") {
   deps = [
     "list_host_test:tests",
     "python:tests",
-    "scripts:tests",
   ]
 }

@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [
+        ":dldist_test",
+        ":test_search_tests",
+    ],
+    visibility = ["//scripts:__pkg__"],
+)
+
+py_zipapp_binary(
+    name = "search_tests",
+    main = "search_tests.py",
+    deps = [
+        "//third_party/colorama",
+        "//third_party/jellyfish",
+    ],
+)
+
+# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
+host_py_test(
+    name = "test_search_tests",
+    srcs = [
+        "search_tests.py",
+        "test_search_tests.py",
+    ],
+    imports = ["."],
+    main = "test_search_tests.py",
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//third_party/colorama",
+        "//third_party/jellyfish",
+    ],
+)
+
+rustc_binary_host_tool(
+    name = "dldist",
+    srcs = ["dldist.rs"],
+    build_flags = [
+        "//build/config:optimize_speed",
+        "//build/config/rust/lints:deny_unused_results",
+    ],
+    crate_root = "dldist.rs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:strsim",
+    ],
+)
+
+host_rustc_test(
+    name = "dldist_test",
+    build_flags = [
+        "//build/config:optimize_speed",
+        "//build/config/rust/lints:deny_unused_results",
+    ],
+    crate = ":dldist",
+)
