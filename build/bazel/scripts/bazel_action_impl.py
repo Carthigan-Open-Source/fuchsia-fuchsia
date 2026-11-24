@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import typing as T
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(__file__)
@@ -113,9 +114,11 @@ class BazelActionResult(object):
         output_files:  A list of the output paths that were actually copied to (updated)
           by this action.
 
-        source_files:  A dict of lists of the Bazel build files and input source files
-            that were used by each of the built targets, as standard filesystem paths,
-            keyed by the bazel target.
+        source_files:  A dict of lists of input file paths keyed by Bazel
+            target. Primary action targets hold the `genquery`-collected build
+            files for the whole action group plus their own aspect-collected
+            sources; extra targets and expanded `test_suite()` members hold
+            only their aspect-collected sources.
 
         rust_crates: A list of CrateSpec dictionaries describing the crates of the
             the build targets and their dependencies.
@@ -203,6 +206,106 @@ class PackageExtractionError(BazelActionScriptError):
     """Failed to extract a package archive."""
 
 
+def _quote_query_label(label: str) -> str:
+    """Quote a label as a single Bazel query word.
+
+    Quoting keeps characters like '+' (e.g. c++ targets or Bzlmod canonical
+    repo names) from being tokenized as query operators. Bazel's query lexer
+    has no escape sequences, so a label can only be quoted with a quote
+    character it doesn't contain.
+    """
+    if "'" not in label:
+        return f"'{label}'"
+    if '"' not in label:
+        return f'"{label}"'
+    raise ValueError(
+        f"Cannot quote Bazel label for query, it contains both ' and \": {label}"
+    )
+
+
+def _create_buildfiles_genqueries(
+    workspace_dir: Path,
+    action_target_groups: Mapping[str, Sequence[str]],
+) -> tuple[dict[str, _InputFileGenQueryInfo], Path]:
+    """Create a BUILD.bazel file with one genquery per bazel_action.
+
+    Generate a BUILD.bazel file that defines one genquery() target per
+    bazel_action() to list all build files to include in its depfile, i.e.
+    any changes in these files should trigger a rebuild of that action.
+
+    Args:
+        workspace_dir: Path to the Bazel workspace root directory.
+        action_target_groups: Mapping from each action's primary Bazel target
+            label to the sequence of all Bazel labels built for that action
+            (including any from `extra_bazel_targets_file`).
+
+    Returns:
+        Tuple of:
+            - Dict of _InputFileGenQueryInfo objects, keyed by each action's
+              primary Bazel target label
+            - Path to the generated source file
+
+        IMPORTANT: These files should be removed after the Bazel build command
+        to ensure our consistency builders do not flake on it. Otherwise the
+        content of
+        $BAZEL_EXECROOT/bazel-out/<config_dir>/bin/buildfiles_genquery/genquery
+        after a full build will reflect the last bazel_action() command that was
+        invoked by Ninja, whose scheduling is not deterministic. In certain
+        cases Ninja may decide between two builds to schedule bazel_action()
+        commands in a different order, leaving two files with different content
+        in each build's relative file path, creating a puzzling consistency
+        error.
+    """
+    query_buildfile_lines = [
+        "# AUTO-GENERATED - DO NOT EDIT!",
+        "",
+        "",
+    ]
+
+    generated_targets = {}
+    for primary_target, group_targets in action_target_groups.items():
+        unique_targets = tuple(dict.fromkeys(group_targets))
+        input_files_target_name = filename_from_target_label(
+            primary_target, "buildfiles.txt"
+        )
+        targets_expr = " ".join(
+            _quote_query_label(target) for target in unique_targets
+        )
+        expression = f"buildfiles(deps(set({targets_expr})))"
+        query_buildfile_lines += [
+            f"# Generated query for the action: {primary_target}",
+            "genquery(",
+            f'    name = "{input_files_target_name}",',
+            f"    expression = {json.dumps(expression)},",
+            f"    scope = {json.dumps(unique_targets)},",
+            '    opts = ["--output=label"],',
+            "    strict = False,",  # See https://fxbug.dev/500609897
+            ")",
+            "",
+            "",
+        ]
+
+        label = f"@@//buildfiles_genquery:{input_files_target_name}"
+
+        generated_targets[primary_target] = _InputFileGenQueryInfo(
+            label,
+            input_files_target_name,
+        )
+
+    genquery_build_content = "\n".join(query_buildfile_lines)
+
+    if False:
+        print(
+            f"GENQUERY BUILD CONTENT:\n{genquery_build_content}\n",
+            file=sys.stderr,
+        )
+
+    genquery_build_file = workspace_dir / "buildfiles_genquery/BUILD.bazel"
+    write_file_if_changed(genquery_build_file, genquery_build_content)
+
+    return generated_targets, genquery_build_file
+
+
 class BazelActionRunner(object):
     """Used to run Bazel actions and copy all the outputs back to the Ninja outdir.
 
@@ -243,25 +346,40 @@ class BazelActionRunner(object):
         command: str,
         platform_config: str,
         platform_label: str,
-        targets: list[str],
+        action_target_groups: Mapping[str, Sequence[str]],
         outputs: BazelActionOutputs,
         time_profile: build_utils.TimeProfile,
         target_infos: list[bazel_action_utils.BazelTargetInfo] | None = None,
     ) -> BazelActionResult:
-        """Run a bazel command.
+        """Run a bazel command for a batch of actions sharing a platform.
 
         Args:
-
-            targets: The list of bazel target labels to build/test/etc.
-
-            extra_args: (temporary) list of bazel cli args to append to the command
+            command: Bazel command to run (e.g. "build").
+            platform_config: Name of the Bazel config to enable.
+            platform_label: Bazel label of the platform.
+            action_target_groups: Mapping from each action's primary Bazel
+                target label to the sequence of all Bazel labels built for that
+                action (the primary target plus any extra targets).
+            outputs: Merged outputs to copy back to the Ninja build dir.
+            time_profile: TimeProfile to record timing phases into.
+            target_infos: The actions' BazelTargetInfos, used to recompute
+                `outputs` for only the successful actions on a partial
+                batch failure.
 
         Returns:
-            (temporary) A list of debug symbol manifest paths
+            A BazelActionResult describing outputs, source files, rust-analyzer
+            crates, and debug symbols.
 
         Raises:
             BazelActionError on any failure.
         """
+        targets = tuple(
+            dict.fromkeys(
+                target
+                for group_targets in action_target_groups.values()
+                for target in group_targets
+            )
+        )
         time_profile.start(
             "construct_cmd_args",
             "Constructing the command-line arguments for Bazel",
@@ -345,7 +463,9 @@ class BazelActionRunner(object):
         (
             input_files_genqueries,
             genquery_build_file,
-        ) = self._create_buildfiles_genqueries(targets)
+        ) = _create_buildfiles_genqueries(
+            self.paths.workspace, action_target_groups
+        )
 
         # Add the genquery target to the list of targets and add those to the
         # command line for bazel. IMPORTANT: The aspects listed above will also apply to
@@ -830,79 +950,6 @@ class BazelActionRunner(object):
             for p in package.extracted_ninja_paths()
         ]
 
-    def _create_buildfiles_genqueries(
-        self, targets: list[str]
-    ) -> tuple[dict[str, _InputFileGenQueryInfo], Path]:
-        """Create a BUILD.bazel file that defines a genquery that returns all build files used.
-
-        Generate a BUILD.bazel file that defines a genquery() target for listing
-        all build files that we need to include in the depfile for this target,
-        i.e. any changes in these files should trigger a rebuild of this target.
-
-        Args:
-            targets: The list of Bazel targets to create the query for
-
-        Returns:
-            Tuple of:
-                - Dict of _InputFileGenQueryInfo objects, keyed by the Bazel target the query is for
-                - Path to the generated source file
-
-            IMPORTANT: These files should be removed after the Bazel build command below
-            to ensure our consistency builders do not flake on it. Otherwise the content
-            of $BAZEL_EXECROOT/bazel-out/<config_dir>/bin/buildfiles_genquery/genquery
-            after a full build will reflect the last bazel_action() command that was
-            invoked by Ninja, whose scheduling is not deterministic. In certain cases
-            Ninja may decide between two builds to schedule bazel_action() commands
-            in a different order, leaving two files with different content in each
-            build's relative file path, creating a puzzling consistency error.
-        """
-
-        query_buildfile_lines = [
-            "# AUTO-GENERATED - DO NOT EDIT!",
-            "",
-            "",
-        ]
-
-        generated_targets = {}
-        for target in targets:
-            input_files_target_name = filename_from_target_label(
-                target, "buildfiles.txt"
-            )
-            query_buildfile_lines += [
-                f"# Generated queries for the target: {target}",
-                f"genquery(",
-                f'    name = "{input_files_target_name}",',
-                f'    expression = "buildfiles(deps({target}))",',
-                f'    scope = ["{target}"],',
-                f'    opts = ["--output=label"],',
-                f"    strict = False,",  # See https://fxbug.dev/500609897
-                f")",
-                "",
-                "",
-            ]
-
-            label = f"@@//buildfiles_genquery:{input_files_target_name}"
-
-            generated_targets[target] = _InputFileGenQueryInfo(
-                label,
-                input_files_target_name,
-            )
-
-        genquery_build_content = "\n".join(query_buildfile_lines)
-
-        if False:
-            print(
-                f"GENQUERY BUILD CONTENT:\n{genquery_build_content}\n",
-                file=sys.stderr,
-            )
-
-        genquery_build_file = (
-            self.paths.workspace / "buildfiles_genquery/BUILD.bazel"
-        )
-        write_file_if_changed(genquery_build_file, genquery_build_content)
-
-        return generated_targets, genquery_build_file
-
     def _parse_buildfiles_genquery_results_and_source_files_manifests(
         self,
         genqueries: dict[str, _InputFileGenQueryInfo],
@@ -1005,10 +1052,10 @@ class BazelActionRunner(object):
                 source_path = source_mapper.resolve_path(path)
                 if source_path:
                     sources.append(source_prefix + source_path)
-            # A target named in an extra_bazel_targets_file may be a
-            # test_suite(), which Bazel expands into its member tests. The
-            # aspect then reports sources for those members, which were never
-            # requested by label and so have no entry yet.
+            # Only primary action targets are initialized from genqueries above;
+            # extra targets (from extra_bazel_targets_file) and expanded
+            # test_suite() members only appear in aspect manifests and have no
+            # entry yet.
             input_files.setdefault(target, []).extend(sources)
 
         time_profile.stop()
@@ -1017,7 +1064,7 @@ class BazelActionRunner(object):
 
     def _invoke_bazel_and_return_aspect_outputs(
         self,
-        targets: list[str],
+        targets: Sequence[str],
         cmd_args: list[str],
         time_profile: build_utils.TimeProfile,
     ) -> bazel_action_utils.AspectManifestOutputs:
@@ -1286,7 +1333,7 @@ def extract_completed_targets(
 
 def verify_unknown_gn_targets(
     build_files_error: list[str],
-    bazel_targets: list[str],
+    bazel_targets: Sequence[str],
 ) -> str:
     """Check for unknown @gn_targets// dependencies.
 

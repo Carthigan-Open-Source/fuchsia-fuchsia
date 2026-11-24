@@ -1298,5 +1298,74 @@ class ExtractCompletedTargetsTest(unittest.TestCase):
         self.assertNotIn("//pkg:flaky_failed", successful)
 
 
+class CreateBuildfilesGenqueriesTest(unittest.TestCase):
+    def test_one_genquery_per_action(self) -> None:
+        from build.bazel.scripts import bazel_action_impl
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir) / "workspace"
+            workspace.mkdir()
+
+            (
+                genqueries,
+                build_file,
+            ) = bazel_action_impl._create_buildfiles_genqueries(
+                workspace,
+                {
+                    "//tools/foo:bar": ["//tools/foo:bar"],
+                    "//build/bazel/host_tests:host_tests_stamp": [
+                        "//build/bazel/host_tests:host_tests_stamp",
+                        "//src/a:c++_test",
+                        "//src/b:test_2",
+                        "//src/a:c++_test",
+                    ],
+                },
+            )
+
+            self.assertEqual(
+                set(genqueries.keys()),
+                {
+                    "//tools/foo:bar",
+                    "//build/bazel/host_tests:host_tests_stamp",
+                },
+            )
+            content = build_file.read_text()
+            self.assertEqual(content.count("genquery("), 2)
+            self.assertIn(
+                "expression = \"buildfiles(deps(set('//tools/foo:bar')))\"",
+                content,
+            )
+            self.assertIn(
+                "expression = \"buildfiles(deps(set('//build/bazel/host_tests:host_tests_stamp' '//src/a:c++_test' '//src/b:test_2')))\"",
+                content,
+            )
+            self.assertIn(
+                'scope = ["//build/bazel/host_tests:host_tests_stamp", "//src/a:c++_test", "//src/b:test_2"]',
+                content,
+            )
+
+    def test_labels_with_quotes(self) -> None:
+        from build.bazel.scripts import bazel_action_impl
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace = Path(tmpdir) / "workspace"
+            workspace.mkdir()
+
+            _, build_file = bazel_action_impl._create_buildfiles_genqueries(
+                workspace, {"//src/a:it's_test": ["//src/a:it's_test"]}
+            )
+            # Bazel's query lexer has no escapes, so a label containing ' must
+            # be double-quoted.
+            self.assertIn(
+                'expression = "buildfiles(deps(set(\\"//src/a:it\'s_test\\")))"',
+                build_file.read_text(),
+            )
+
+            with self.assertRaisesRegex(ValueError, "contains both"):
+                bazel_action_impl._create_buildfiles_genqueries(
+                    workspace, {"//src/a:bad": ['//src/a:it\'s_"bad"']}
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

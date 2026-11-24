@@ -145,9 +145,10 @@ def compute_sources_by_owner(
 
     Bazel expands the `test_suite()` labels named by an
     `extra_bazel_targets_file` into their member tests, so it reports results
-    for targets that no action declared. Labels that appear verbatim in an
-    action's extra targets list (such as the `test_suite()` label itself in
-    `buildfiles_genquery`) are attributed directly to that action; expanded
+    for targets that no action declared. `buildfiles_genquery` keys all
+    build-file inputs for an action by its primary `bazel_target`; concrete
+    labels that appear verbatim in an action's extra targets list have their
+    aspect-collected source files attributed directly to that action; expanded
     member targets, for which Bazel does not report the originating command
     line suite, are attributed to every action in the batch that supplied extra
     targets so the depfile over-approximates rather than drops inputs.
@@ -434,20 +435,18 @@ def main() -> int:
             # it and silently skips any member tests whose
             # `target_compatible_with` constraints do not match the platform
             # (see https://fxbug.dev/540003943).
-            targets: list[str] = []
-            extra_targets: list[str] = []
-            for target_info in platform_target_infos:
-                targets.append(target_info.bazel_target)
-                if target_info.extra_bazel_targets_file:
-                    extra_targets += extra_targets_by_owner[
+            action_target_groups = {
+                target_info.bazel_target: (
+                    target_info.bazel_target,
+                    *extra_targets_by_owner.get(
                         TargetWithPlatform(
                             target_info.bazel_target, platform_label
-                        )
-                    ]
-
-            # Deduplicate targets, because passing the same target twice makes
-            # Bazel report it twice.
-            targets = list(dict.fromkeys(targets + extra_targets))
+                        ),
+                        (),
+                    ),
+                )
+                for target_info in platform_target_infos
+            }
 
             action_result: bazel_action_impl.BazelActionResult | None = None
             build_exception: bazel_action_impl.BazelActionError | None = None
@@ -458,13 +457,17 @@ def main() -> int:
                     command="build",
                     platform_config=platform_config,
                     platform_label=platform_label,
-                    targets=targets,
+                    action_target_groups=action_target_groups,
                     outputs=outputs,
                     time_profile=time_profile,
                     target_infos=platform_target_infos,
                 )
                 # When Bazel completes successfully, all requested targets in the batch succeeded.
-                successful_targets = set(targets)
+                successful_targets = {
+                    target
+                    for group_targets in action_target_groups.values()
+                    for target in group_targets
+                }
             except bazel_action_impl.BazelActionError as e:
                 action_result = e.partial_action_result
                 successful_targets = e.successful_targets
