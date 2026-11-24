@@ -73,10 +73,6 @@ resource(
     dest = "data/lspci/pci.ids",
 )
 
-# bazel2gn does not support `resources` on fx_unittest_package(); the GN test
-# package is defined above the sentinel in BUILD.gn.
-# TODO(https://fxbug.dev/570694755)
-# @bazel2gn:skip
 fx_unittest_package(
     name = "lspci-tests",
     resources = [":database"],

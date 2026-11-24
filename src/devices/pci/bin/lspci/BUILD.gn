@@ -2,21 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
 import("//build/dist/resource.gni")
 
 resource("database") {
   sources = [ "//third_party/pciids/pci.ids" ]
   outputs = [ "data/lspci/{{source_file_part}}" ]
-}
-
-fuchsia_unittest_package("lspci-tests") {
-  package_name = "lspci-tests-gn"
-  component_name = "lspci-tests"
-  deps = [
-    ":database",
-    ":lib_test",
-  ]
 }
 
 group("tests") {
@@ -117,5 +107,18 @@ rustc_binary("lspci") {
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:argh",
+  ]
+}
+
+fuchsia_unittest_package("lspci-tests") {
+  package_name = "lspci-tests-gn"
+  component_name = "lspci-tests"
+  deps = [
+    ":database",
+    ":lib_test",
+  ]
+  visibility = [
+    ":*",
+    "//src/devices:*",
   ]
 }
