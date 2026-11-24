@@ -39,6 +39,8 @@ def _dml_outputs_info_test_impl(ctx):
     asserts.equals(env, 1, len(groups.parser_hdrs.to_list()))
     asserts.equals(env, 1, len(groups.parser_srcs.to_list()))
     asserts.equals(env, 1, len(groups.parser_rs.to_list()))
+    validation_files = groups._validation.to_list() if hasattr(groups, "_validation") else []
+    asserts.equals(env, ctx.attr.expected_has_validation, len(validation_files) > 0)
     return _end_or_fail_build(env)
 
 dml_outputs_info_test = analysistest.make(
@@ -47,6 +49,29 @@ dml_outputs_info_test = analysistest.make(
     attrs = {
         "expected_has_bind": attr.bool(
             doc = "Whether `DriverDmlBindInfo.bind` is expected to be non-None.",
+            mandatory = True,
+        ),
+        "expected_has_validation": attr.bool(
+            doc = "Whether the `_validation` output group is expected to be non-empty.",
+            default = True,
+        ),
+    },
+)
+
+def _dml_outputs_filegroup_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    basenames = [f.basename for f in target[DefaultInfo].files.to_list()]
+    asserts.equals(env, [ctx.attr.expected_basename], basenames)
+    return _end_or_fail_build(env)
+
+dml_outputs_filegroup_test = analysistest.make(
+    _dml_outputs_filegroup_test_impl,
+    doc = "Checks that a `dml_outputs()` output-group `filegroup` exposes the expected single file.",
+    attrs = {
+        "expected_basename": attr.string(
+            doc = "Expected basename of the single file exposed by the `filegroup`.",
             mandatory = True,
         ),
     },

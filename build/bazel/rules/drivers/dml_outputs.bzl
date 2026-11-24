@@ -87,21 +87,23 @@ _dmlc_compile = rule(
 def _dml_outputs_rule_impl(ctx):
     gen = ctx.attr.gen
     groups = gen[OutputGroupInfo]
+    output_groups = {
+        "cml": groups.cml,
+        "bind": groups.bind,
+        "parser_hdrs": groups.parser_hdrs,
+        "parser_srcs": groups.parser_srcs,
+        "parser_rs": groups.parser_rs,
+    }
+    if ctx.attr.golden != None:
+        output_groups["_validation"] = ctx.attr.golden[DefaultInfo].files
     return [
         gen[DefaultInfo],
         gen[DriverDmlBindInfo],
-        OutputGroupInfo(
-            cml = groups.cml,
-            bind = groups.bind,
-            parser_hdrs = groups.parser_hdrs,
-            parser_srcs = groups.parser_srcs,
-            parser_rs = groups.parser_rs,
-            _validation = ctx.attr.golden[DefaultInfo].files,
-        ),
+        OutputGroupInfo(**output_groups),
     ]
 
 _dml_outputs_rule = rule(
-    doc = "Forwards the outputs of `_dmlc_compile` and checks them against the checked-in goldens.",
+    doc = "Forwards the outputs of `_dmlc_compile` and optionally checks them against checked-in goldens.",
     implementation = _dml_outputs_rule_impl,
     attrs = {
         "gen": attr.label(
@@ -110,8 +112,9 @@ _dml_outputs_rule = rule(
             providers = [DriverDmlBindInfo],
         ),
         "golden": attr.label(
-            doc = "The golden verification target.",
-            mandatory = True,
+            doc = "The golden verification target, or None to skip golden verification.",
+            mandatory = False,
+            default = None,
         ),
     },
     provides = [DriverDmlBindInfo],
@@ -126,6 +129,7 @@ def dml_outputs(
         disable_autobind = False,
         golden_cml = None,
         golden_bind = None,
+        verify_goldens = True,
         tags = None,
         target_compatible_with = None,
         testonly = False,
@@ -138,9 +142,17 @@ def dml_outputs(
     `driver_bind_bytecode(dml = ...)`, `dml_parser_cc_library()`, and
     `dml_parser_rust_library()`.
 
-    While the checked-in goldens exist, the generated `.cml` and `.bind` files
-    are checked against them (`meta/{driver_name}.cml` and
-    `meta/{driver_name}.bind` by default) in a validation action.
+    Helper `filegroup` targets `<name>.cml`, `<name>.bind` (when
+    `disable_autobind` is false), `<name>.parser_hdrs`, `<name>.parser_srcs`,
+    and `<name>.parser_rs` expose individual output groups for consumers that
+    expect single-file or single-group targets (such as
+    `fuchsia_component_manifest()` and `fuchsia_driver_bind_bytecode()`).
+
+    When `verify_goldens` is true (default), the generated `.cml` and `.bind`
+    files are checked against checked-in goldens (`meta/{driver_name}.cml` and
+    `meta/{driver_name}.bind` by default) in a validation action. Set
+    `verify_goldens = False` for Bazel-only drivers without checked-in `.cml`
+    and `.bind` files.
 
     This is a legacy macro because the default golden file labels must resolve
     in the calling package. It can become a symbolic macro when the goldens are
@@ -160,6 +172,10 @@ def dml_outputs(
             `meta/{driver_name}.cml`.
         golden_bind: Checked-in golden for the generated `.bind`. Defaults to
             `meta/{driver_name}.bind`.
+        verify_goldens: If true (default), verify the generated `.cml` and
+            `.bind` files against checked-in goldens. Set to false to skip
+            golden verification for Bazel-only drivers without checked-in
+            `.cml`/`.bind` files.
         tags: Standard meaning.
         target_compatible_with: Standard meaning.
         testonly: Standard meaning.
@@ -182,59 +198,67 @@ def dml_outputs(
     # TODO(https://fxbug.dev/584335219): Remove the golden checks, here and in
     # //build/drivers/dml.gni, when the Driver Framework team deletes the
     # checked-in `.cml` and `.bind` files.
-    gen_cml_name = gen_name + ".cml"
-    candidates = [":" + gen_cml_name]
-    goldens = [golden_cml if golden_cml != None else "meta/{}.cml".format(driver_name)]
-    native.filegroup(
-        name = gen_cml_name,
-        srcs = [":" + gen_name],
-        output_group = "cml",
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = ["//visibility:private"],
-    )
-    if not disable_autobind:
-        gen_bind_name = gen_name + ".bind"
+    golden_label = None
+    if verify_goldens:
+        gen_cml_name = gen_name + ".cml"
+        candidates = [":" + gen_cml_name]
+        goldens = [golden_cml if golden_cml != None else "meta/{}.cml".format(driver_name)]
         native.filegroup(
-            name = gen_bind_name,
+            name = gen_cml_name,
             srcs = [":" + gen_name],
-            output_group = "bind",
+            output_group = "cml",
             tags = inner_tags,
             target_compatible_with = target_compatible_with,
             testonly = testonly,
             visibility = ["//visibility:private"],
         )
-        candidates.append(":" + gen_bind_name)
-        goldens.append(golden_bind if golden_bind != None else "meta/{}.bind".format(driver_name))
-    elif golden_bind != None:
-        fail("{}: `golden_bind` cannot be set when `disable_autobind = True`.".format(name))
+        if not disable_autobind:
+            gen_bind_name = gen_name + ".bind"
+            native.filegroup(
+                name = gen_bind_name,
+                srcs = [":" + gen_name],
+                output_group = "bind",
+                tags = inner_tags,
+                target_compatible_with = target_compatible_with,
+                testonly = testonly,
+                visibility = ["//visibility:private"],
+            )
+            candidates.append(":" + gen_bind_name)
+            goldens.append(golden_bind if golden_bind != None else "meta/{}.bind".format(driver_name))
+        elif golden_bind != None:
+            fail("{}: `golden_bind` cannot be set when `disable_autobind = True`.".format(name))
 
-    golden_name = name + ".golden"
-    verify_golden_files(
-        name = golden_name,
-        candidate_files = candidates,
-        golden_files = goldens,
-        message = "Copy the regenerated files over the goldens, or update the `.dml` file.",
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = ["//visibility:private"],
-    )
+        golden_name = name + ".golden"
+        verify_golden_files(
+            name = golden_name,
+            candidate_files = candidates,
+            golden_files = goldens,
+            message = "Copy the regenerated files over the goldens, or update the `.dml` file.",
+            tags = inner_tags,
+            target_compatible_with = target_compatible_with,
+            testonly = testonly,
+            visibility = ["//visibility:private"],
+        )
+        golden_label = ":" + golden_name
+    elif golden_cml != None or golden_bind != None:
+        fail("{}: `golden_cml` and `golden_bind` cannot be set when `verify_goldens = False`.".format(name))
 
     _dml_outputs_rule(
         name = name,
         gen = ":" + gen_name,
-        golden = ":" + golden_name,
+        golden = golden_label,
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
         visibility = visibility if visibility != None else ["//visibility:private"],
     )
 
-    # Used by the `driver_component()`, `dml_parser_cc_library()`, and
-    # `dml_parser_rust_library()` symbolic macros, whose targets are checked
-    # for visibility as if they were in //build/bazel/rules/drivers.
+    # Helper filegroups (`<name>.cml`, `<name>.bind` when autobind is enabled,
+    # `<name>.parser_hdrs`, `<name>.parser_srcs`, and `<name>.parser_rs`) expose
+    # individual output groups for rules expecting single-group targets,
+    # including the `driver_component()`, `dml_parser_cc_library()`, and
+    # `dml_parser_rust_library()` symbolic macros (whose targets are checked
+    # for visibility as if they were in //build/bazel/rules/drivers).
     if visibility == None:
         helper_visibility = ["//build/bazel/rules/drivers:__subpackages__"]
     elif "//visibility:public" in visibility or Label("//visibility:public") in visibility:
@@ -245,7 +269,10 @@ def dml_outputs(
             for v in visibility
             if v not in ("//visibility:private", Label("//visibility:private"))
         ] + ["//build/bazel/rules/drivers:__subpackages__"]
-    for group in ["cml", "parser_hdrs", "parser_srcs", "parser_rs"]:
+    groups = ["cml", "parser_hdrs", "parser_srcs", "parser_rs"]
+    if not disable_autobind:
+        groups.append("bind")
+    for group in groups:
         native.filegroup(
             name = name + "." + group,
             srcs = [":" + name],
