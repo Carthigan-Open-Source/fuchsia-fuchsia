@@ -284,7 +284,7 @@ def _idk_cc_prebuilt_library_impl(
         hdrs = hdrs_for_bazel_library,
         deps = deps_for_bazel_library,
         implementation_deps = implementation_deps,
-        includes = [include_base],
+        includes = [] if no_headers else [include_base],
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
         testonly = testonly,
@@ -353,7 +353,7 @@ def _idk_cc_prebuilt_library_impl(
         cc_import(
             name = name,
             hdrs = hdrs_for_bazel_library,
-            includes = [import_include_path],
+            includes = [] if no_headers else [import_include_path],
             shared_library = ":%s" % exported_target_name,
             deps = [":%s" % filtered_public_deps_target_name],
             aspect_hints = kwargs.get("aspect_hints"),
