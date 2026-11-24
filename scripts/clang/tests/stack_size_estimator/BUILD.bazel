@@ -26,7 +26,6 @@ host_test_data_files(
     dest_dir = "test_data",
 )
 
-# Pre-existing Pyrefly error in stack_estimator.py (_generate_output_json arg type); skip Pyrefly.
 host_py_test(
     name = "stack_estimator_test",
     srcs = [
@@ -38,7 +37,6 @@ host_py_test(
     imports = ["../../stack_size_estimator"],
     main = "stack_estimator_test.py",
     main_callable = "main",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = [
         "--testdata-dir",

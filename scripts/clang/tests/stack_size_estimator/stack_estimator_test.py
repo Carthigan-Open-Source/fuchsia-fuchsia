@@ -278,7 +278,7 @@ class TestCallGraph(unittest.TestCase):
         file_entry = {"CallGraph": [_func(0x10, "f")]}
         self.assertIs(call_graph.single_file([file_entry]), file_entry)
         # The addresses of different files are unrelated.
-        for output in ([file_entry] * 2, [], file_entry):
+        for output in ([file_entry] * 2, list[dict[str, Any]](), file_entry):
             with self.assertRaises(ValueError):
                 call_graph.single_file(output)
 
@@ -287,9 +287,9 @@ class TestCallGraph(unittest.TestCase):
         # error that names the problem, not a traceback. A key may be absent.
         self.assertEqual(call_graph.single_file([{}]), {})
         for file_entry, problem in (
-            ([], "llvm-readelf output: expected an object"),
+            (list[Any](), "llvm-readelf output: expected an object"),
             (
-                {"CallGraph": {}},
+                {"CallGraph": dict[str, Any]()},
                 "llvm-readelf output.CallGraph: expected a list",
             ),
             (
@@ -308,7 +308,7 @@ class TestCallGraph(unittest.TestCase):
                 "expected int",
             ),
             (
-                {"StackSizes": [{"Entry": {"Size": None}}]},
+                {"StackSizes": [{"Entry": dict[str, int | None](Size=None)}]},
                 "llvm-readelf output.StackSizes[0].Entry.Size: expected int",
             ),
             (
@@ -350,8 +350,8 @@ class TestCallGraph(unittest.TestCase):
             ({"dead_unmatched_indirect_calls": True}, {0x10, 0x20}),
             ({"dead_unmatched_indirect_calls": ["g"]}, {0x20}),
             ({"dead_unmatched_indirect_calls": [{"address": 0x10}]}, {0x10}),
-            ({"dead_unmatched_indirect_calls": []}, set()),
-            ({}, set()),
+            ({"dead_unmatched_indirect_calls": list[str]()}, set()),
+            (dict[str, Any](), set()),
         ):
             _, _, _, adj_list = call_graph.build_call_graph(data, {}, config)
             for addr in (0x10, 0x20):
@@ -378,7 +378,7 @@ class TestCallGraph(unittest.TestCase):
             ({"Type": "Relocatable (0x1)"}, False),
             ({"Type": "Executable (0x2)"}, True),
             ({"Type": "SharedObject (0x3)"}, True),
-            ({}, True),
+            (dict[str, Any](), True),
         ):
             data = {"ElfHeader": header, "CallGraph": [_func(0x10, "f")]}
             if linked:
@@ -404,8 +404,8 @@ class TestCallGraph(unittest.TestCase):
                         "Version": 0,
                         "IsIndirectTarget": True,
                         "TypeID": 0x1111,
-                        "DirectCallees": [],
-                        "IndirectTypeIDs": [],
+                        "DirectCallees": list[int](),
+                        "IndirectTypeIDs": list[int](),
                     }
                 }
             ]

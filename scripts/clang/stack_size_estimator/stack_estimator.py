@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -400,7 +401,7 @@ def _generate_output_json(
     algebraic_by_scc: dict[int, str],
     addr_to_scc_id: dict[int, int],
     adj_list: dict[int, dict[str, Any]],
-    entry_functions: list[str | dict[str, Any]],
+    entry_functions: Sequence[str | dict[str, Any]],
     cyclic_scc_ids: set[int],
     display_names: dict[int, list[str]],
     unknown_type_targets: list[int],
@@ -421,9 +422,9 @@ def _generate_output_json(
             "max_cumulative_stack": cumulative_stack,
             "sccId": scc_id,
             "direct": [],
-            "indirect": [],
-            "uninstrumented": [],
-            "unmatched_indirect": [],
+            "indirect": list[Any](),
+            "uninstrumented": list[Any](),
+            "unmatched_indirect": list[Any](),
             "untyped_indirect": 0,
         }
 
@@ -553,7 +554,7 @@ def _generate_output_json(
         # With a budget for calls out of the file, those calls are counted
         # rather than left unknown, so they do not make the estimate a lower
         # bound. The functions that make them are still reported.
-        external_callers = []
+        external_callers: list[int] = []
         if external_stack_usage is not None and 0 in uninstrumented_by_addr:
             external_callers = uninstrumented_by_addr.pop(0)["callers"]
         uninstrumented_list = list(uninstrumented_by_addr.values())
