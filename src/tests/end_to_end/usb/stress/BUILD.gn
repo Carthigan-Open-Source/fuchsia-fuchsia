@@ -14,6 +14,97 @@ if (is_host) {
     }
   }
 
+  # Stratified off-time (dwell) and connected-time (settle) buckets shared by
+  # the 100-iteration nightly USB disconnect/reset stress targets so iterations
+  # sample short, medium, and long regimes evenly.
+  _stress_dwell_ranges = [
+    [
+      "500ms",
+      "2s",
+    ],
+    [
+      "2s",
+      "8s",
+    ],
+    [
+      "8s",
+      "20s",
+    ],
+  ]
+
+  _stress_settle_delay_ranges = [
+    [
+      "0s",
+      "500ms",
+    ],
+    [
+      "1s",
+      "4s",
+    ],
+    [
+      "5s",
+      "15s",
+    ],
+  ]
+
+  template("_virtual_usb_stress_test") {
+    assert(defined(invoker.test_case_prefix),
+           "test_case_prefix must be defined")
+
+    python_mobly_test(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "testonly",
+                               "visibility",
+                             ])
+      main_source = "test_usb_disconnect.py"
+      libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+      ]
+
+      # Link speed and DWC3 IRQ checks read Inspect through `ffx inspect`.
+      test_data_deps =
+          [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
+      params = {
+        num_iterations = 100
+        use_virtual_usb_hub = true
+        bus_id_lookup_attempts = 10
+        bus_id_lookup_timeout_sec = 15
+        test_case_prefix = invoker.test_case_prefix
+        if (defined(invoker.virtual_usb_hub_mode)) {
+          virtual_usb_hub_mode = invoker.virtual_usb_hub_mode
+        }
+        if (defined(invoker.disconnect_method)) {
+          disconnect_method = invoker.disconnect_method
+        }
+
+        # Assert link speed, mDNS, IRQ/dispatcher health, and bulk data traffic
+        # across virtual disconnect / reset cycles.
+        expected_usb_link_speed = "high"
+        verify_mdns = true
+        mdns_timeout_sec = 12
+        verify_no_irq_storm = true
+        verify_traffic = true
+        traffic_functions = [
+          "cdc",
+          "adb",
+        ]
+        traffic_size_mb = 5
+
+        if (defined(invoker.dwell_ranges)) {
+          dwell_ranges = invoker.dwell_ranges
+        }
+        settle_delay_ranges = _stress_settle_delay_ranges
+      }
+
+      environments = [ iris_env ]
+      timeout_secs = 5400
+      honeydew_config = _honeydew_config
+    }
+  }
+
   python_mobly_test("usb_virtual_disconnect_test") {
     main_source = "test_usb_disconnect.py"
     libraries = [
@@ -45,6 +136,11 @@ if (is_host) {
     environments = [ iris_env ]
     timeout_secs = 600
     honeydew_config = _honeydew_config
+  }
+
+  _virtual_usb_stress_test("usb_virtual_disconnect_stress_test") {
+    test_case_prefix = "test_usb_virtual_disconnect_stress"
+    dwell_ranges = _stress_dwell_ranges
   }
 
   python_mobly_test("usb_reset_test") {
@@ -81,6 +177,13 @@ if (is_host) {
     environments = [ iris_env ]
     timeout_secs = 600
     honeydew_config = _honeydew_config
+  }
+
+  # A reset has no "off" phase, so omit dwell_ranges.
+  _virtual_usb_stress_test("usb_reset_stress_test") {
+    virtual_usb_hub_mode = "reset"
+    disconnect_method = "reset"
+    test_case_prefix = "test_usb_reset_stress"
   }
 
   python_mobly_test("usb_disconnect_test") {
@@ -137,34 +240,8 @@ if (is_host) {
       # buckets so 100 iterations sample short, medium, and long regimes evenly
       # without locking into one phase of the DUT's periodic work. The seed and
       # exact per-iteration draws are logged and recorded for replay.
-      dwell_ranges = [
-        [
-          "500ms",
-          "2s",
-        ],
-        [
-          "2s",
-          "8s",
-        ],
-        [
-          "8s",
-          "20s",
-        ],
-      ]
-      settle_delay_ranges = [
-        [
-          "0s",
-          "500ms",
-        ],
-        [
-          "1s",
-          "4s",
-        ],
-        [
-          "5s",
-          "15s",
-        ],
-      ]
+      dwell_ranges = _stress_dwell_ranges
+      settle_delay_ranges = _stress_settle_delay_ranges
     }
     local_config_source = "UsbDisconnectTestbed.yaml"
     environments = [ iris_env ]
@@ -474,10 +551,12 @@ group("tests") {
     ":usb_disconnect_traffic_test($host_toolchain)",
     ":usb_fastboot_loop_test($host_toolchain)",
     ":usb_mdns_hotplug_test($host_toolchain)",
+    ":usb_reset_stress_test($host_toolchain)",
     ":usb_reset_test($host_toolchain)",
     ":usb_soak_test($host_toolchain)",
     ":usb_soak_test_1h($host_toolchain)",
     ":usb_soak_test_30m($host_toolchain)",
+    ":usb_virtual_disconnect_stress_test($host_toolchain)",
     ":usb_virtual_disconnect_test($host_toolchain)",
     "zero_function:tests($host_toolchain)",
   ]

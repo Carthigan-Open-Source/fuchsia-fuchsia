@@ -58,7 +58,9 @@ PHYSICAL_TESTS=(
 # Use the host side virtual USB hub, which needs host udev rules (see below).
 VIRTUAL_HUB_TESTS=(
   usb_virtual_disconnect_test
+  usb_virtual_disconnect_stress_test
   usb_reset_test
+  usb_reset_stress_test
 )
 
 # //src/tests/end_to_end/usb/performance/...
