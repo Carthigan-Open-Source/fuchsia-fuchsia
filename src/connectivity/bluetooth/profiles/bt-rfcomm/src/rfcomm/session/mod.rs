@@ -12,7 +12,7 @@ use fuchsia_bluetooth::types::{Channel, ConnectionBackendType, PeerId};
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::{mpsc, oneshot};
-use futures::future::{BoxFuture, Shared};
+use futures::future::{BoxFuture, Shared, pending, poll_fn};
 use futures::lock::Mutex;
 use futures::{FutureExt, SinkExt, StreamExt, select};
 use log::{error, info, trace, warn};
@@ -994,18 +994,28 @@ impl Session {
         mut data_sender: mpsc::Sender<Vec<u8>>,
     ) {
         loop {
+            // Wait for `data_sender` capacity before reading from `l2cap_channel` so that
+            // backpressure on `data_sender` pauses reads without blocking `pending_writes`.
+            let next_incoming = async {
+                if poll_fn(|cx| data_sender.poll_ready(cx)).await.is_err() {
+                    // An error from `poll_ready` indicates `data_sender` is closed (`SessionInner`
+                    // finished); stop reading so `pending_writes` drains and exits.
+                    pending::<()>().await;
+                }
+                l2cap_channel.next().await
+            };
             select! {
-                incoming_bytes = l2cap_channel.next() => {
+                incoming_bytes = next_incoming.fuse() => {
                     match incoming_bytes {
                         Some(Ok(bytes)) => {
                             trace!("Received packet from peer: {:?}", bytes);
-                            if let Err(_) = data_sender.send(bytes).await {
+                            if data_sender.start_send(bytes).is_err() {
                                 warn!("Couldn't send bytes to RFCOMM Session task");
                             }
-                        },
+                        }
                         Some(Err(e)) => {
                             error!("Error reading bytes from l2cap channel: {e:?}");
-                        },
+                        }
                         None => {
                             info!("Peer closed L2CAP connection, exiting");
                             return;
@@ -3230,6 +3240,145 @@ mod tests {
         }
         exec.run_until_stalled(&mut terminated_fut)
             .expect("session should terminate cleanly after DISC(0)");
+        let mut remote_closed_fut = pin!(remote.closed());
+        let _ = exec
+            .run_until_stalled(&mut remote_closed_fut)
+            .expect("L2CAP channel should be closed after DISC(0)");
+    }
+
+    /// Creates a `Session` over a socket transport and completes peer-initiated multiplexer
+    /// startup.
+    fn setup_started_socket_session(exec: &mut fasync::TestExecutor) -> (Session, Channel) {
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let (channel_open_fn, _inbound_channels) = create_inbound_relay();
+        let session = Session::create(PeerId(1), local, channel_open_fn);
+
+        send_peer_frame(
+            exec,
+            &mut remote,
+            Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
+        );
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let ua = expect_peer_frame(exec, &mut remote);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+        (session, remote)
+    }
+
+    fn encode_mux_test_command(test_pattern: Vec<u8>) -> Vec<u8> {
+        let frame = Frame::make_mux_command(
+            Role::Initiator,
+            MuxCommand {
+                params: MuxCommandParams::Test(TestCommandParams { test_pattern }),
+                command_response: CommandResponse::Command,
+            },
+        );
+        let mut bytes = vec![0; frame.encoded_len()];
+        frame.encode(&mut bytes[..]).expect("frame should encode");
+        bytes
+    }
+
+    /// Verifies that the session remains responsive and terminates cleanly after a burst of peer
+    /// frames that each require a response.
+    #[fuchsia::test]
+    fn session_handles_peer_frame_burst() {
+        const BURSTS: usize = 20;
+        const FRAMES_PER_BURST: usize = 5000;
+
+        let mut exec = fasync::TestExecutor::new();
+        let (session, mut remote) = setup_started_socket_session(&mut exec);
+        let mut terminated_fut = session.finished();
+        let test_command_bytes = encode_mux_test_command(vec![0x00]);
+
+        for burst in 0..BURSTS {
+            for _ in 0..FRAMES_PER_BURST {
+                let _ = remote.write(&test_command_bytes).expect("burst should fit in socket");
+            }
+            exec.run_until_stalled(&mut terminated_fut)
+                .expect_pending("session should remain active while remote is live");
+
+            while exec.run_until_stalled(&mut remote.next()).is_ready() {}
+
+            let _ = remote.write(&test_command_bytes).expect("probe frame should fit in socket");
+            exec.run_until_stalled(&mut terminated_fut)
+                .expect_pending("session should remain active while remote is live");
+            assert!(
+                exec.run_until_stalled(&mut remote.next()).is_ready(),
+                "session failed to respond to probe frame at burst {burst}"
+            );
+        }
+
+        let mut open_fut = pin!(session.open_rfcomm_channel(
+            ServerChannel::try_from(1).expect("valid server channel"),
+            Box::new(|_| Ok(())),
+        ));
+        exec.run_until_stalled(&mut open_fut).expect("open_rfcomm_channel should complete");
+
+        drop(remote);
+        exec.run_until_stalled(&mut terminated_fut)
+            .expect("session should terminate after peer drop");
+    }
+
+    /// Verifies that a burst exceeding `MAX_CONCURRENT_FRAMES` preserves FIFO ordering with no
+    /// dropped or duplicated responses.
+    #[fuchsia::test]
+    fn session_preserves_frame_order_under_burst() {
+        const FRAME_COUNT: usize = MAX_CONCURRENT_FRAMES * 2;
+
+        let mut exec = fasync::TestExecutor::new();
+        let (_session, mut remote) = setup_started_socket_session(&mut exec);
+
+        for i in 0..FRAME_COUNT {
+            let bytes = encode_mux_test_command(vec![i as u8]);
+            let _ = remote.write(&bytes).expect("frame should fit in socket");
+        }
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        for i in 0..FRAME_COUNT {
+            let response = expect_peer_frame(&mut exec, &mut remote);
+            assert_eq!(
+                response.data,
+                FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                    params: MuxCommandParams::Test(TestCommandParams {
+                        test_pattern: vec![i as u8]
+                    }),
+                    command_response: CommandResponse::Response,
+                }))
+            );
+        }
+        exec.run_until_stalled(&mut remote.next()).expect_pending("no extra responses expected");
+    }
+
+    /// Verifies that receiving `DISC(0)` during a peer frame burst still terminates the session
+    /// cleanly even if additional frames are queued behind it.
+    #[fuchsia::test]
+    fn session_closes_cleanly_on_disc_during_burst() {
+        let mut exec = fasync::TestExecutor::new();
+        let (session, mut remote) = setup_started_socket_session(&mut exec);
+        let mut terminated_fut = session.finished();
+        let test_command_bytes = encode_mux_test_command(vec![0x00]);
+
+        for _ in 0..(MAX_CONCURRENT_FRAMES * 2) {
+            let _ = remote.write(&test_command_bytes).expect("frame should fit in socket");
+        }
+        let disc = Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI);
+        let mut disc_bytes = vec![0; disc.encoded_len()];
+        disc.encode(&mut disc_bytes[..]).expect("DISC should encode");
+        let _ = remote.write(&disc_bytes).expect("DISC should fit in socket");
+        for _ in 0..MAX_CONCURRENT_FRAMES {
+            let _ = remote.write(&test_command_bytes).expect("trailing frame should fit in socket");
+        }
+
+        exec.run_until_stalled(&mut terminated_fut)
+            .expect("session should terminate cleanly on DISC(0)");
+
+        let mut last_frame = None;
+        while let Poll::Ready(Some(Ok(bytes))) = exec.run_until_stalled(&mut remote.next()) {
+            last_frame = Some(Frame::parse(Role::Responder, false, &bytes).expect("valid frame"));
+        }
+        let disc_ua = last_frame.expect("peer should receive UA(0)");
+        assert_eq!(disc_ua.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(disc_ua.data, FrameData::UnnumberedAcknowledgement);
+
         let mut remote_closed_fut = pin!(remote.closed());
         let _ = exec
             .run_until_stalled(&mut remote_closed_fut)
