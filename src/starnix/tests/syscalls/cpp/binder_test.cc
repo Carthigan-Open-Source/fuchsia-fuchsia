@@ -441,6 +441,60 @@ TEST_F(BinderTest, MprotectCannotAddWriteToBinder) {
       << "mprotect should not be able to add PROT_WRITE to a binder mapping";
 }
 
+TEST_F(BinderTest, ForkDropsBinderMapping) {
+  using namespace starnix_binder;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  fbl::unique_fd binder =
+      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  ASSERT_TRUE(binder) << strerror(errno);
+
+  auto mapping = test_helper::ScopedMMap::MMap(nullptr, kBinderMMapSize, PROT_READ, MAP_PRIVATE,
+                                               binder.get(), 0);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  // Confirm the binder VMA is present in the parent without faulting an unallocated binder page
+  // (which delivers SIGBUS on demand-paged Linux binder VMAs).
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(mapping->mapping(), page_size, PROT_NONE,
+                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                              /* fd = */ -1, /* offset = */ 0)),
+              SyscallFailsWithErrno(EEXIST));
+
+  // TestThatAccessSegfaults forks a child process and verifies that reading the address raises
+  // SIGSEGV in the child.
+  EXPECT_TRUE(
+      test_helper::TestThatAccessSegfaults(mapping->mapping(), test_helper::AccessType::Read));
+
+  // Verify the entire binder range is unmapped in a forked child and remains mapped in parent.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    EXPECT_THAT(
+        test_helper::ScopedMMap::MMap(mapping->mapping(), kBinderMMapSize, PROT_READ,
+                                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0),
+        SyscallResultIsOk());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(mapping->mapping(), page_size, PROT_NONE,
+                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                              /* fd = */ -1, /* offset = */ 0)),
+              SyscallFailsWithErrno(EEXIST));
+}
+
+TEST_F(BinderTest, MremapCannotExpandBinderMapping) {
+  using namespace starnix_binder;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  fbl::unique_fd binder =
+      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  ASSERT_TRUE(binder) << strerror(errno);
+
+  auto mapping =
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_PRIVATE, binder.get(), 0);
+  ASSERT_THAT(mapping, SyscallResultIsOk());
+
+  EXPECT_THAT(reinterpret_cast<intptr_t>(
+                  mremap(mapping->mapping(), page_size, 2 * page_size, MREMAP_MAYMOVE)),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 // In Linux Binder, binder objects are uniquely identified by the userspace pointer (ptr).
 // If userspace sends a binder object with an address that is already registered with a
 // different cookie, the driver detects a cookie mismatch and fails the transaction with
