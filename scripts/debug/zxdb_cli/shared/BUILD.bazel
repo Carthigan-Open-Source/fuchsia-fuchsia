@@ -71,9 +71,7 @@ py_library(
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//scripts/debug/zxdb_cli/cli:__pkg__",
-        "//scripts/debug/zxdb_cli/daemon:__pkg__",
-        "//scripts/debug/zxdb_cli/daemon_manager:__pkg__",
+        "//scripts/debug/zxdb_cli:__subpackages__",
     ],
     deps = [
         "//src/lib/debug/dap/python:lib",
@@ -92,10 +90,8 @@ py_library(
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
-        "//scripts/debug/zxdb_cli/cli:__pkg__",
-        "//scripts/debug/zxdb_cli/daemon:__pkg__",
-        "//scripts/debug/zxdb_cli/daemon_manager:__pkg__",
-        "//scripts/debug/zxdb_cli/tests:__pkg__",
+        "//scripts/debug/zxdb_cli:__subpackages__",
+        "//scripts/fxtest/python:__pkg__",
     ],
 )
 

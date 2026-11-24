@@ -147,9 +147,7 @@ if (is_host) {
     imports = [ ".." ]
     visibility = [
       ":*",
-      "//scripts/debug/zxdb_cli/cli:*",
-      "//scripts/debug/zxdb_cli/daemon:*",
-      "//scripts/debug/zxdb_cli/daemon_manager:*",
+      "//scripts/debug/zxdb_cli/*",
     ]
     deps = [
       "//src/lib/debug/dap/python:lib",
@@ -168,10 +166,8 @@ if (is_host) {
     imports = [ ".." ]
     visibility = [
       ":*",
-      "//scripts/debug/zxdb_cli/cli:*",
-      "//scripts/debug/zxdb_cli/daemon:*",
-      "//scripts/debug/zxdb_cli/daemon_manager:*",
-      "//scripts/debug/zxdb_cli/tests:*",
+      "//scripts/debug/zxdb_cli/*",
+      "//scripts/fxtest/python:*",
     ]
     enable_mypy = true
   }

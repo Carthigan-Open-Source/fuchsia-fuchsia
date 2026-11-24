@@ -35,6 +35,8 @@ import hashlib
 import os
 import pathlib
 import re
+import secrets
+import socket
 import stat
 from collections.abc import Iterator, Sequence
 
@@ -44,7 +46,7 @@ _DEFAULT_BUILD_DIR_KEY = "default"
 # Reserved directory name rejected as a session ID so future symlinks or
 # metadata entries can't collide with a session directory.
 _RESERVED_SESSION_NAME = "default"
-_DAEMON_SOCKET_FILENAME = "daemon.sock"
+DAEMON_SOCKET_FILENAME = "daemon.sock"
 _RUNTIME_LOCK_FILENAME = ".lock"
 
 # Bound build-hash and session-ID segment lengths so worst-case socket paths fit
@@ -55,6 +57,18 @@ _MAX_IDENTIFIER_LENGTH = 24
 _MAX_SOCKET_PATH_LENGTH = 107
 _IDENTIFIER_HASH_LENGTH = 8
 _SAFE_IDENTIFIER_RE = re.compile(r"[^A-Za-z0-9._-]")
+_NON_LIVE_SOCKET_ERRNOS = frozenset(
+    {
+        errno.ECONNREFUSED,
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.ELOOP,
+        errno.ENAMETOOLONG,
+        errno.ECONNRESET,
+        errno.ENOTSOCK,
+        errno.EPROTOTYPE,
+    }
+)
 
 
 def _first_nonempty_env(*names: str) -> str | None:
@@ -78,32 +92,9 @@ def _max_socket_path_bytes(base_dir: pathlib.Path) -> int:
         base_dir
         / ("x" * _BUILD_DIR_HASH_LENGTH)
         / ("x" * _MAX_IDENTIFIER_LENGTH)
-        / _DAEMON_SOCKET_FILENAME
+        / DAEMON_SOCKET_FILENAME
     )
     return len(os.fsencode(sample_sock))
-
-
-def _first_valid_xdg_runtime_dir() -> pathlib.Path | None:
-    """Resolves the first usable XDG runtime subdirectory within sun_path bounds.
-
-    Fuchsia's scripts/hermetic-env strips XDG_RUNTIME_DIR and forwards the
-    original value in FUCHSIA_XDG_RUNTIME_DIR_FROM_FX, so both variables are
-    checked in order. Relative paths violate the XDG Base Directory
-    specification and are ignored rather than resolved against the caller's
-    working directory.
-    """
-    for name in ("XDG_RUNTIME_DIR", "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX"):
-        if (raw := os.environ.get(name)) is None or not (
-            stripped := raw.strip()
-        ):
-            continue
-        xdg_path = pathlib.Path(stripped)
-        if not xdg_path.is_absolute():
-            continue
-        candidate = xdg_path / "zxdb-cli"
-        if _max_socket_path_bytes(candidate) <= _MAX_SOCKET_PATH_LENGTH:
-            return candidate
-    return None
 
 
 def _ensure_secure_runtime_dir(
@@ -152,25 +143,14 @@ def _sanitize_identifier(raw: str) -> str:
     return normalized
 
 
-@contextlib.contextmanager
-def _runtime_lock(build_runtime_dir: pathlib.Path) -> Iterator[None]:
-    """Acquires an exclusive advisory flock on the build runtime lock file.
-
-    Opening .lock with O_NOFOLLOW rejects symlink attacks inside the runtime
-    directory. Because locks placed with flock are associated with an open file
-    description rather than the process, independent file descriptors in threads
-    or child processes serialize cleanly against each other.
-    """
-    lock_path = build_runtime_dir / _RUNTIME_LOCK_FILENAME
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _is_normalized_session_id(name: str) -> bool:
+    """Returns True if name is already a canonical session directory ID."""
+    if name.strip() != name:
+        return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+        return normalize_session_id(name) == name
+    except (ValueError, UnicodeEncodeError):
+        return False
 
 
 def _remove_empty_session_dir(session_dir: pathlib.Path) -> None:
@@ -189,6 +169,55 @@ def _remove_empty_session_dir(session_dir: pathlib.Path) -> None:
         # or when another caller already removed it.
         if err.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
             raise
+
+
+def _lstat_entry(path: pathlib.Path) -> os.stat_result | str:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except NotADirectoryError:
+        return "invalid"
+    except OSError as err:
+        if err.errno in (errno.ENAMETOOLONG, errno.ELOOP):
+            return "invalid"
+        raise
+
+
+@contextlib.contextmanager
+def runtime_lock(build_runtime_dir: pathlib.Path) -> Iterator[None]:
+    """Acquires an exclusive advisory flock on the build runtime lock file.
+
+    Opening build_runtime_dir and .lock with O_NOFOLLOW rejects symlink attacks
+    inside the runtime directory. Because locks placed with flock are associated
+    with an open file description rather than the process, independent file
+    descriptors in threads or child processes serialize cleanly against each
+    other.
+    """
+    if ".." in build_runtime_dir.parts:
+        raise PermissionError(
+            f"Runtime directory {build_runtime_dir} must not contain '..' segments."
+        )
+    dir_fd = os.open(
+        build_runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        fd = os.open(
+            _RUNTIME_LOCK_FILENAME,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
 
 
 def normalize_session_id(raw_session: str | None) -> str | None:
@@ -251,6 +280,31 @@ def merge_session_ids(first: str | None, second: str | None) -> str | None:
     return first if first is not None else second
 
 
+def get_valid_xdg_runtime_dir() -> pathlib.Path | None:
+    """Resolves the first usable XDG_RUNTIME_DIR root within sun_path bounds.
+
+    Fuchsia's scripts/hermetic-env strips XDG_RUNTIME_DIR and forwards the
+    original value in FUCHSIA_XDG_RUNTIME_DIR_FROM_FX, so both variables are
+    checked in order. Relative paths violate the XDG Base Directory
+    specification and are ignored rather than resolved against the caller's
+    working directory.
+    """
+    for name in ("XDG_RUNTIME_DIR", "FUCHSIA_XDG_RUNTIME_DIR_FROM_FX"):
+        if (raw := os.environ.get(name)) is None or not (
+            stripped := raw.strip()
+        ):
+            continue
+        xdg_path = pathlib.Path(stripped)
+        if not xdg_path.is_absolute() or ".." in xdg_path.parts:
+            continue
+        if (
+            _max_socket_path_bytes(xdg_path / "zxdb-cli")
+            <= _MAX_SOCKET_PATH_LENGTH
+        ):
+            return xdg_path
+    return None
+
+
 def get_runtime_base_dir() -> pathlib.Path:
     """Resolves the base runtime directory for zxdb-cli sockets and state.
 
@@ -265,14 +319,18 @@ def get_runtime_base_dir() -> pathlib.Path:
         unresolved so short symlink overrides stay under sun_path limits.
 
     Raises:
-        ValueError: ZXDB_CLI_RUNTIME_DIR is set to a relative path or yields
-            socket paths exceeding 107 bytes.
+        ValueError: ZXDB_CLI_RUNTIME_DIR is set to a relative path, contains '..'
+            segments, or yields socket paths exceeding 107 bytes.
     """
     if (runtime_dir := _first_nonempty_env("ZXDB_CLI_RUNTIME_DIR")) is not None:
         candidate = pathlib.Path(runtime_dir)
         if not candidate.is_absolute():
             raise ValueError(
                 f"ZXDB_CLI_RUNTIME_DIR '{candidate}' must be an absolute path."
+            )
+        if ".." in candidate.parts:
+            raise ValueError(
+                "ZXDB_CLI_RUNTIME_DIR must not contain '..' segments"
             )
         max_bytes = _max_socket_path_bytes(candidate)
         if max_bytes > _MAX_SOCKET_PATH_LENGTH:
@@ -281,8 +339,8 @@ def get_runtime_base_dir() -> pathlib.Path:
                 f"{max_bytes} bytes (limit {_MAX_SOCKET_PATH_LENGTH})."
             )
         return candidate
-    if (xdg_candidate := _first_valid_xdg_runtime_dir()) is not None:
-        return xdg_candidate
+    if (xdg_root := get_valid_xdg_runtime_dir()) is not None:
+        return xdg_root / "zxdb-cli"
     return _tmp_runtime_base_dir()
 
 
@@ -325,14 +383,33 @@ def get_build_dir_runtime_dir(ensure_exists: bool = False) -> pathlib.Path:
 
     Raises:
         PermissionError: The resolved XDG or /tmp base directory is a symlink,
-            not owned by the current UID, or accessible to group/other users.
+            not owned by the current UID, or accessible to group/other users,
+            or the build-scoped runtime path already exists as a symlink or
+            non-directory.
     """
     base_dir = get_runtime_base_dir()
     build_runtime_dir = base_dir / get_build_dir_hash()
     _ensure_secure_runtime_dir(base_dir, ensure_exists=ensure_exists)
     if ensure_exists:
+        build_st = _lstat_entry(build_runtime_dir)
+        if not isinstance(build_st, str):
+            if stat.S_ISLNK(build_st.st_mode) or not stat.S_ISDIR(
+                build_st.st_mode
+            ):
+                raise PermissionError(
+                    f"Runtime directory {build_runtime_dir} must be a real directory, not a symlink or special file."
+                )
+        elif build_st == "invalid":
+            raise PermissionError(
+                f"Runtime directory {build_runtime_dir} is not a valid directory path."
+            )
         build_runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     return build_runtime_dir
+
+
+def allocate_session_id() -> str:
+    """Allocates a unique session identifier scoped to the current process."""
+    return f"{os.getpid()}-{secrets.token_hex(4)}"
 
 
 def get_default_session_id() -> str:
@@ -363,7 +440,10 @@ def prepare_session_socket(session_id: str) -> Iterator[pathlib.Path]:
     manager so .lock remains held until daemon.sock exists on disk. Holding
     .lock across directory creation, stale socket removal, and bind prevents a
     concurrent cleanup_session_dir call for the same session_id from removing
-    the newly created empty directory before bind completes.
+    the newly created empty directory before bind completes. If a BaseException
+    (including cancellation or KeyboardInterrupt) escapes the block, any
+    non-directory entry at daemon.sock is unlinked and session_dir is removed
+    if empty before re-raising.
 
     Args:
         session_id: Non-empty, non-reserved session identifier.
@@ -372,14 +452,28 @@ def prepare_session_socket(session_id: str) -> Iterator[pathlib.Path]:
         Path where the caller should bind daemon.sock while .lock is held.
 
     Raises:
-        PermissionError: The runtime base directory is untrusted or the target
-            session directory path is not a real directory.
+        PermissionError: The runtime base directory is untrusted, the target
+            session directory path is not a real directory, or daemon.sock is a
+            directory or invalid path.
+        FileExistsError: An active daemon is already listening on daemon.sock.
     """
     sid = _sanitize_identifier(session_id)
     build_runtime_dir = get_build_dir_runtime_dir(ensure_exists=True)
     session_dir = build_runtime_dir / sid
-    socket_path = session_dir / _DAEMON_SOCKET_FILENAME
-    with _runtime_lock(build_runtime_dir):
+    socket_path = session_dir / DAEMON_SOCKET_FILENAME
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(runtime_lock(build_runtime_dir))
+        except NotADirectoryError as err:
+            raise PermissionError(
+                f"Runtime directory {build_runtime_dir} must be a real directory."
+            ) from err
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise PermissionError(
+                    f"Runtime directory {build_runtime_dir} must not be a symlink."
+                ) from err
+            raise
         try:
             st = os.lstat(session_dir)
         except FileNotFoundError:
@@ -390,9 +484,37 @@ def prepare_session_socket(session_id: str) -> Iterator[pathlib.Path]:
                 f"Session directory {session_dir} must be a real directory."
             )
         session_dir.chmod(0o700)
-        if socket_path.exists() or os.path.islink(str(socket_path)):
-            socket_path.unlink(missing_ok=True)
-        yield socket_path
+        sock_st = _lstat_entry(socket_path)
+        if not isinstance(sock_st, str):
+            if not stat.S_ISLNK(sock_st.st_mode) and stat.S_ISDIR(
+                sock_st.st_mode
+            ):
+                raise PermissionError(
+                    f"Socket path {socket_path} must not be a directory."
+                )
+            if (
+                not stat.S_ISLNK(sock_st.st_mode)
+                and stat.S_ISSOCK(sock_st.st_mode)
+                and is_unix_socket_live(socket_path)
+            ):
+                raise FileExistsError(
+                    errno.EADDRINUSE,
+                    "Active daemon socket already bound",
+                    str(socket_path),
+                )
+            os.unlink(socket_path)
+        elif sock_st == "invalid":
+            raise PermissionError(f"Invalid socket path {socket_path}.")
+        try:
+            yield socket_path
+        except BaseException:
+            rollback_st = _lstat_entry(socket_path)
+            if not isinstance(rollback_st, str) and not stat.S_ISDIR(
+                rollback_st.st_mode
+            ):
+                socket_path.unlink(missing_ok=True)
+            _remove_empty_session_dir(session_dir)
+            raise
 
 
 def get_daemon_socket_path(session_id: str) -> pathlib.Path:
@@ -401,7 +523,87 @@ def get_daemon_socket_path(session_id: str) -> pathlib.Path:
     Args:
         session_id: Non-empty, non-reserved session identifier.
     """
-    return get_session_dir(session_id=session_id) / _DAEMON_SOCKET_FILENAME
+    return get_session_dir(session_id=session_id) / DAEMON_SOCKET_FILENAME
+
+
+def inspect_session_socket(
+    socket_path: pathlib.Path, build_runtime_dir: pathlib.Path
+) -> str:
+    """Classifies a session socket path without following symlinks.
+
+    Args:
+        socket_path: Candidate daemon socket path inside a session directory.
+        build_runtime_dir: Active build-scoped runtime root directory.
+
+    Returns:
+        "socket" when socket_path is a Unix domain socket directly inside a real
+        session directory under build_runtime_dir, "missing" when the runtime
+        directory, session directory, or socket entry does not exist, or
+        "invalid" when any component is a symlink, escapes build_runtime_dir,
+        has an unexpected file type, or (when ZXDB_CLI_RUNTIME_DIR is unset)
+        is not owned by the current UID.
+    """
+    session_dir = socket_path.parent
+    if (
+        ".." in socket_path.parts
+        or ".." in build_runtime_dir.parts
+        or session_dir.parent != build_runtime_dir
+        or session_dir.name in ("", ".", "..")
+        or socket_path.name in ("", ".", "..")
+    ):
+        return "invalid"
+    uid = (
+        os.getuid()
+        if _first_nonempty_env("ZXDB_CLI_RUNTIME_DIR") is None
+        else None
+    )
+    for directory in (build_runtime_dir, session_dir):
+        dir_stat = _lstat_entry(directory)
+        if isinstance(dir_stat, str):
+            return dir_stat
+        if (
+            stat.S_ISLNK(dir_stat.st_mode)
+            or not stat.S_ISDIR(dir_stat.st_mode)
+            or (uid is not None and dir_stat.st_uid != uid)
+        ):
+            return "invalid"
+    sock_stat = _lstat_entry(socket_path)
+    if isinstance(sock_stat, str):
+        return sock_stat
+    if (
+        stat.S_ISLNK(sock_stat.st_mode)
+        or not stat.S_ISSOCK(sock_stat.st_mode)
+        or (uid is not None and sock_stat.st_uid != uid)
+    ):
+        return "invalid"
+    return "socket"
+
+
+def is_unix_socket_live(socket_path: pathlib.Path) -> bool:
+    """Returns True if a listener appears active on socket_path."""
+    sock_st = _lstat_entry(socket_path)
+    if (
+        isinstance(sock_st, str)
+        or stat.S_ISLNK(sock_st.st_mode)
+        or not stat.S_ISSOCK(sock_st.st_mode)
+    ):
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.2)
+        try:
+            probe.connect(str(socket_path))
+        except (
+            PermissionError,
+            BlockingIOError,
+            TimeoutError,
+            InterruptedError,
+        ):
+            return True
+        except OSError as err:
+            if err.errno is None or err.errno in _NON_LIVE_SOCKET_ERRNOS:
+                return False
+            raise
+        return True
 
 
 def list_session_ids() -> Sequence[str]:
@@ -410,10 +612,15 @@ def list_session_ids() -> Sequence[str]:
     Inspects the active build runtime directory without creating missing
     directories on disk, while still enforcing ownership and mode-0700 checks
     on non-override runtime roots. Ignores hidden entries, reserved names,
-    symlinks, and directories without a daemon.sock entry.
+    unnormalized directory names, symlinks, and directories without a
+    daemon.sock entry.
     """
     build_runtime_dir = get_build_dir_runtime_dir()
-    if not os.path.isdir(str(build_runtime_dir)):
+    if (
+        ".." in build_runtime_dir.parts
+        or os.path.islink(str(build_runtime_dir))
+        or not os.path.isdir(str(build_runtime_dir))
+    ):
         return ()
     try:
         entries = tuple(build_runtime_dir.iterdir())
@@ -422,11 +629,11 @@ def list_session_ids() -> Sequence[str]:
     session_ids = (
         entry.name
         for entry in entries
-        if entry.name.casefold() != _RESERVED_SESSION_NAME
-        and not entry.name.startswith(".")
+        if _is_normalized_session_id(entry.name)
         and not os.path.islink(str(entry))
         and os.path.isdir(str(entry))
-        and os.path.lexists(str(entry / _DAEMON_SOCKET_FILENAME))
+        and not os.path.islink(str(entry / DAEMON_SOCKET_FILENAME))
+        and os.path.lexists(str(entry / DAEMON_SOCKET_FILENAME))
     )
     return tuple(sorted(session_ids))
 
@@ -434,19 +641,45 @@ def list_session_ids() -> Sequence[str]:
 def cleanup_session_dir(socket_path: pathlib.Path) -> None:
     """Removes an empty per-session runtime directory under .lock after teardown.
 
-    Ignores custom socket paths located outside the active build runtime
-    directory and leaves non-empty session directories intact when per-session
-    logs or artifacts remain.
+    Ignores symlinked socket or session paths, ignores custom socket paths
+    located outside the active build runtime directory, and leaves non-empty
+    session directories intact when per-session logs or artifacts remain.
 
     Args:
         socket_path: Daemon socket path being torn down (resolved or unresolved).
     """
     build_runtime_dir = get_build_dir_runtime_dir()
-    resolved_socket = pathlib.Path(socket_path).resolve()
-    if resolved_socket.parent.parent != build_runtime_dir.resolve():
+    if (
+        ".." in socket_path.parts
+        or ".." in build_runtime_dir.parts
+        or socket_path.name in ("", ".", "..")
+        or socket_path.parent.name in ("", ".", "..")
+    ):
         return
-    if not os.path.isdir(str(build_runtime_dir)):
-        return
-    session_dir = build_runtime_dir / resolved_socket.parent.name
-    with _runtime_lock(build_runtime_dir):
-        _remove_empty_session_dir(session_dir)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(runtime_lock(build_runtime_dir))
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENAMETOOLONG):
+                return
+            raise
+        if os.path.islink(str(build_runtime_dir)) or not os.path.isdir(
+            str(build_runtime_dir)
+        ):
+            return
+        if os.path.islink(str(socket_path)) or os.path.islink(
+            str(socket_path.parent)
+        ):
+            return
+        resolved_build_dir = build_runtime_dir.resolve()
+        if (
+            socket_path.parent.parent != build_runtime_dir
+            and socket_path.parent.parent != resolved_build_dir
+        ):
+            return
+        resolved_parent = socket_path.parent.resolve()
+        if resolved_parent.parent != resolved_build_dir:
+            return
+        _remove_empty_session_dir(build_runtime_dir / resolved_parent.name)
