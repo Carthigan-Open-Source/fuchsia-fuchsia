@@ -66,7 +66,6 @@ fuchsia_driver_component("wlan-virtio-hwsim") {
 
 fuchsia_driver_package("package") {
   package_name = "wlan-virtio-hwsim"
-  export_to_bazel = true
   driver_components = [ ":wlan-virtio-hwsim" ]
 }
 

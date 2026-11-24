@@ -152,7 +152,6 @@ fuchsia_structured_config_cpp_elf_lib("ufs-config") {
 fuchsia_driver_package("ufs-pci-package") {
   package_name = "ufs-pci"
   driver_components = [ ":ufs-pci" ]
-  export_to_bazel = true
 }
 
 fuchsia_driver_package("ufs-pdev-package") {

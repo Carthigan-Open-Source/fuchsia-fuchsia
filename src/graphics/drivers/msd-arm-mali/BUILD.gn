@@ -135,7 +135,6 @@ fuchsia_driver_package("msd-arm-mali") {
 }
 
 fuchsia_driver_package("msd-arm-mali-test") {
-  export_to_bazel = true
   testonly = true
   driver_components = [ ":msd_arm_test" ]
 }
