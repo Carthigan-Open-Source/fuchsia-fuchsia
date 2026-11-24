@@ -2,10 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#include <string>
 
 #include <linux/memfd.h>
 
@@ -14,10 +17,13 @@
 #include <sys/mman.h>
 
 #include <fbl/unique_fd.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "fault_test.h"
 #include "fault_test_suite.h"
+#include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 #if !defined(__NR_memfd_create)
@@ -88,12 +94,30 @@ class MemfdTest : public ::testing::Test {
 TEST_F(MemfdTest, SealFutureWriteThenMmap) {
   ASSERT_EQ(fcntl(fd_.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE), 0);
 
-  // Readable mapping succeeds even when created from writable FD.
+  // Readable shared mapping succeeds even when created from writable FD, omits `mw` in smaps, and
+  // rejects `mprotect(PROT_WRITE)` with `EACCES`.
   addr_ = mmap(0, kPageSize, PROT_READ, MAP_SHARED, fd_.get(), 0);
   ASSERT_NE(addr_, MAP_FAILED);
 
-  // `mprotect()` should fail since the file was sealed for write.
-  ASSERT_EQ(mprotect(addr_, kPageSize, PROT_READ | PROT_WRITE), -1);
+  auto priv_map = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, fd_.get(), 0));
+
+  std::string smaps;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+  auto shared_smaps =
+      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr_), smaps);
+  ASSERT_NE(shared_smaps, std::nullopt);
+  EXPECT_FALSE(shared_smaps->ContainsFlag("mw"));
+  EXPECT_TRUE(shared_smaps->ContainsFlag("sh"));
+  EXPECT_TRUE(shared_smaps->ContainsFlag("ms"));
+
+  auto priv_smaps =
+      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(priv_map.mapping()), smaps);
+  ASSERT_NE(priv_smaps, std::nullopt);
+  EXPECT_TRUE(priv_smaps->ContainsFlag("mw"));
+
+  EXPECT_THAT(mprotect(addr_, kPageSize, PROT_READ | PROT_WRITE), SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(mprotect(priv_map.mapping(), kPageSize, PROT_READ | PROT_WRITE), SyscallSucceeds());
 }
 
 TEST_F(MemfdTest, MmapThenSealFutureWrite) {
@@ -101,6 +125,14 @@ TEST_F(MemfdTest, MmapThenSealFutureWrite) {
   ASSERT_NE(addr_, MAP_FAILED);
 
   ASSERT_EQ(fcntl(fd_.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE), 0);
+
+  std::string smaps;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+  auto shared_smaps =
+      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr_), smaps);
+  ASSERT_NE(shared_smaps, std::nullopt);
+  EXPECT_TRUE(shared_smaps->ContainsFlag("mw"));
+  EXPECT_TRUE(shared_smaps->ContainsFlag("sh"));
 
   // `mprotect()` still succeed since the mapping was created before the seal.
   ASSERT_EQ(mprotect(addr_, kPageSize, PROT_READ | PROT_WRITE), 0);

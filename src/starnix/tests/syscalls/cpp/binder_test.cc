@@ -11,9 +11,11 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <linux/android/binderfs.h>
 #include <linux/netlink.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/binder/common.h"
 #include "src/starnix/tests/syscalls/cpp/binder/manager_provider_client_test.h"
 #include "src/starnix/tests/syscalls/cpp/binder_helper.h"
@@ -436,9 +439,36 @@ TEST_F(BinderTest, MprotectCannotAddWriteToBinder) {
                                                binder.get(), 0);
   ASSERT_TRUE(mapping.is_ok()) << mapping.error_value();
 
+  std::string smaps;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+  auto binder_smaps =
+      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapping->mapping()), smaps);
+  ASSERT_NE(binder_smaps, std::nullopt);
+  EXPECT_FALSE(binder_smaps->ContainsFlag("mw"));
+
   EXPECT_THAT(mprotect(mapping->mapping(), kBinderMMapSize, PROT_READ | PROT_WRITE),
               SyscallFailsWithErrno(EACCES))
       << "mprotect should not be able to add PROT_WRITE to a binder mapping";
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
+  void* target_addr = mapping->mapping();
+  pid_t child_pid = fork_helper.RunInForkedProcess([&] {
+    fbl::unique_fd child_binder(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+    ASSERT_TRUE(child_binder) << strerror(errno);
+    auto child_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        target_addr, kBinderMMapSize, PROT_READ, MAP_PRIVATE | MAP_FIXED, child_binder.get(), 0));
+    SAFE_SYSCALL(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr));
+    raise(SIGSTOP);
+    _exit(0);
+  });
+  ASSERT_GT(child_pid, 0);
+  int status = 0;
+  SAFE_SYSCALL(waitpid(child_pid, &status, 0));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << std::hex << status;
+  EXPECT_THAT(ptrace(PTRACE_POKEDATA, child_pid, target_addr, 0xBB), SyscallFailsWithErrno(EIO));
+  EXPECT_TRUE(fork_helper.KillChildren());
 }
 
 TEST_F(BinderTest, ForkDropsBinderMapping) {

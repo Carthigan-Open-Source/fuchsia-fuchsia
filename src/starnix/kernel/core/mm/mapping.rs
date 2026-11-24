@@ -103,7 +103,7 @@ impl Mapping {
     /// Maximum [`Access`] permissions allowed for this mapping, used by [`Mapping::write_vm_flags`] to
     /// report `mr`, `mw`, and `me` in `/proc/[pid]/smaps` (see `proc_pid_smaps(5)`).
     fn max_access(&self) -> Access {
-        match self.name() {
+        let mut access = match self.name() {
             MappingNameRef::None
             | MappingNameRef::Stack
             | MappingNameRef::Heap
@@ -126,7 +126,19 @@ impl Mapping {
                 }
                 access
             }
+        };
+        if let MappingBacking::Memory(backing) = &self.backing
+            && access.contains(Access::WRITE)
+            && !self.flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
+        {
+            // Note: `RemoteFileObject` `O_RDWR` `MAP_SHARED` `PROT_READ` mappings still fetch a
+            // read-only handle in `default_mmap`, so they also lack `zx::Rights::WRITE` until
+            // `RemoteFileObject` supports lazy writable handle upgrades on `mprotect`.
+            if !backing.memory().get_rights().contains(zx::Rights::WRITE) {
+                access -= Access::WRITE;
+            }
         }
+        access
     }
 
     pub fn get_backing_internal(&self) -> &MappingBacking {
@@ -196,6 +208,12 @@ impl Mapping {
 
     pub fn can_exec(&self) -> bool {
         self.flags.contains(MappingFlags::EXEC)
+    }
+
+    /// Returns whether this mapping is allowed to be writable, as reported by `mw` in
+    /// `/proc/[pid]/smaps`.
+    pub fn may_write(&self) -> bool {
+        self.max_access().contains(Access::WRITE)
     }
 
     /// Returns whether this mapping is allowed to be executable, as reported by `me` in
@@ -301,7 +319,21 @@ impl Mapping {
             push(b"ex ");
         }
         // sh   -   shared
-        if self.flags.contains(MappingFlags::SHARED) && max_access.contains(Access::WRITE) {
+        // Shared mappings retain `sh` whenever the underlying file was opened writable, even if a
+        // seal or driver restricts the backing handle and clears `mw`.
+        if self.flags.contains(MappingFlags::SHARED)
+            && match self.name() {
+                MappingNameRef::File(file) => file.file().can_write(),
+                MappingNameRef::Vvar => false,
+                MappingNameRef::None
+                | MappingNameRef::Stack
+                | MappingNameRef::Heap
+                | MappingNameRef::Vdso
+                | MappingNameRef::Vma(_)
+                | MappingNameRef::Ashmem(_)
+                | MappingNameRef::AioContext(_) => true,
+            }
+        {
             push(b"sh ");
         }
         // mr   -   may read

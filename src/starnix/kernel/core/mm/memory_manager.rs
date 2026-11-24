@@ -690,25 +690,18 @@ fn executable_memory_handle(memory: &MemoryObject) -> Result<MemoryObject, zx::S
 
 /// Returns an executable handle to the memory backing `mapping`, if `mapping` is a file mapping
 /// that may be executable but whose memory handle lacks `zx::Rights::EXECUTE` (see
-/// `file_lacking_executable_memory()`), for changing its protection to `prot_flags`. Callers
-/// must have checked that the change is allowed (see `security::file_mprotect()`).
+/// `file_lacking_executable_memory()`). Callers must have checked that the protection change is
+/// allowed (see `Mapping::may_write()` and `security::file_mprotect()`).
 ///
 /// Returns `EACCES` if the memory can't be made executable, e.g. because the file doesn't provide
 /// executable memory.
 fn executable_memory_for_mapping(
     mapping: &Mapping,
-    prot_flags: ProtectionFlags,
     probes: &ExecutableMemoryProbes,
 ) -> Result<Option<Arc<MemoryObject>>, Errno> {
     let Some((file, memory)) = file_lacking_executable_memory(mapping) else {
         return Ok(None);
     };
-    // The memory can't be made writable, so the mapping can't be remapped as requested.
-    if prot_flags.contains(ProtectionFlags::WRITE)
-        && !memory.get_rights().contains(zx::Rights::WRITE)
-    {
-        return error!(EACCES);
-    }
     // `MemoryManager::protect()` probes all the files before calling this.
     if probes.provides_executable_memory(file) != Some(true) {
         return error!(EACCES);
@@ -736,19 +729,18 @@ fn protect_mapping_range(
     prot_flags: ProtectionFlags,
     probes: &ExecutableMemoryProbes,
 ) -> Result<bool, Errno> {
-    // Unmodified private file mappings omit `MappingFlags::WRITE` in `vmar_flags()`, so
-    // `protect_vmar_range` below won't check whether the backing memory is writable.
-    if prot_flags.contains(ProtectionFlags::WRITE)
-        && let MappingBacking::Memory(backing) = mapping.get_backing_internal()
-        && !backing.memory().get_rights().contains(zx::Rights::WRITE)
-    {
-        return error!(EACCES);
-    }
+    debug_assert!(
+        !prot_flags.contains(ProtectionFlags::WRITE)
+            || mapping.get_backing_internal().as_memory().is_none_or(|backing| {
+                !mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE)
+                    && backing.memory().get_rights().contains(zx::Rights::WRITE)
+            })
+    );
 
     mapping.set_flags(mapping.flags().with_access_flags(prot_flags));
 
     if prot_flags.contains(ProtectionFlags::EXEC) {
-        if let Some(memory) = executable_memory_for_mapping(mapping, prot_flags, probes)? {
+        if let Some(memory) = executable_memory_for_mapping(mapping, probes)? {
             // The memory currently mapped lacks `Rights::EXECUTE`, so the existing mapping can't be
             // made executable. Replace it with a mapping of the same memory through an executable
             // handle. As for the protection change, access that the memory doesn't allow is reported
@@ -1080,6 +1072,12 @@ impl MemoryManagerState {
         let mapped_addr = selected_address.addr();
         if !mapped_addr.is_aligned(*PAGE_SIZE) || memory_offset % *PAGE_SIZE != 0 {
             return error!(EINVAL);
+        }
+        if flags.contains(MappingFlags::WRITE)
+            && !flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
+            && !memory.get_rights().contains(zx::Rights::WRITE)
+        {
+            return error!(EPERM);
         }
         let mut backing = MappingBackingMemory::new(mapped_addr, memory, memory_offset);
         if cow_modified {
@@ -2041,8 +2039,14 @@ impl MemoryManagerState {
             let intersection = range.intersect(&prot_range);
             let prot_flags = effective_prot_flags(mapping, prot_flags, personality, probes);
 
-            // Mappings that can't be executable (e.g. of files on a `noexec` mount) can't be made
-            // executable, whatever the rights of their memory.
+            // Mappings that can't be writable (e.g. shared mappings of read-only files) or
+            // executable (e.g. of files on a `noexec` mount) can't be granted those permissions.
+            if prot_flags.contains(ProtectionFlags::WRITE)
+                && !mapping.can_write()
+                && !mapping.may_write()
+            {
+                return error!(EACCES);
+            }
             if prot_flags.contains(ProtectionFlags::EXEC)
                 && !mapping.can_exec()
                 && !mapping.may_exec()
@@ -3456,36 +3460,20 @@ impl MemoryManagerState {
             return error!(EFAULT);
         }
 
-        // Don't create CoW copy of shared memory.
-        if mapping.flags().contains(MappingFlags::SHARED) && !mapping.can_write() {
+        // Forced writes may only copy-on-write private mappings that are allowed to become
+        // writable.
+        if !mapping.can_write()
+            && (mapping.flags().contains(MappingFlags::SHARED) || !mapping.may_write())
+        {
             // Linux returns EIO here instead of EFAULT.
             return error!(EIO);
         }
 
         let addr_offset = mapping.address_to_offset(addr);
 
-        // Private mappings whose memory isn't writable are moved onto a writable copy-on-write
-        // child, the same way `protect()` does, and the write goes to the child. This is always
-        // the case for `LAZY_PRIVATE_FILE` mappings, which are backed directly by the file VMO
-        // and must never be written in place.
-        let needs_private_child = mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE)
-            || match Self::mapping_vmo(context, &mapping)?.write(bytes, addr_offset) {
-                Ok(()) => false,
-                // Linux returns EIO here instead of EFAULT.
-                Err(zx::Status::ACCESS_DENIED)
-                    if mapping.flags().contains(MappingFlags::SHARED) =>
-                {
-                    return error!(EIO);
-                }
-                Err(zx::Status::ACCESS_DENIED)
-                    if matches!(mapping.get_backing_internal(), MappingBacking::Memory(_)) =>
-                {
-                    true
-                }
-                Err(status) => return Err(MemoryManager::get_errno_for_vmo_err(status)),
-            };
-
-        if needs_private_child {
+        // `LAZY_PRIVATE_FILE` mappings are backed directly by the file VMO and must be moved onto
+        // a writable copy-on-write child before writing, the same way `protect()` does.
+        if mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE) {
             mapping = self.promote_to_private_child(
                 Some(kernel),
                 context,
@@ -3493,10 +3481,10 @@ impl MemoryManagerState {
                 mapping,
                 released_mappings,
             )?;
-            Self::mapping_vmo(context, &mapping)?
-                .write(bytes, addr_offset)
-                .map_err(MemoryManager::get_errno_for_vmo_err)?;
         }
+        Self::mapping_vmo(context, &mapping)?
+            .write(bytes, addr_offset)
+            .map_err(MemoryManager::get_errno_for_vmo_err)?;
         if mapping.is_unmodified_private_file() {
             self.set_private_file_cow_modified(context, addr)?;
         }
@@ -11644,6 +11632,78 @@ mod tests {
             assert_eq!(
                 current_task.read_memory_to_array::<4>((dst_addr + page_size).unwrap()).unwrap(),
                 [0; 4]
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_vvar_max_access_skips_clock_get_rights() {
+        // Using an invalid clock handle verifies `Vvar` short-circuits before `get_rights()`
+        // (which would panic calling `basic_info()` on the invalid clock handle).
+        let vvar_clock_mapping = Mapping::with_name(
+            MappingBacking::Memory(MappingBackingMemory::new(
+                UserAddress::from(0x10000),
+                Arc::new(MemoryObject::MemoryMappedClock {
+                    koid: zx::Koid::from_raw(1),
+                    utc_clock: zx::NullableHandle::invalid().into(),
+                }),
+                0,
+            )),
+            MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::empty(),
+            ),
+            MappingName::Vvar,
+            MappingMode::Lazy,
+        );
+        assert!(!vvar_clock_mapping.may_write());
+        assert!(!vvar_clock_mapping.may_exec());
+        let mut vvar_sink = DynamicFileBuf::default();
+        vvar_clock_mapping.write_vm_flags(&mut vvar_sink);
+        let vvar_bytes: Vec<u8> = vvar_sink.into();
+        assert_eq!(std::str::from_utf8(&vvar_bytes).unwrap(), "rd mr ac ");
+    }
+
+    #[::fuchsia::test]
+    async fn test_map_memory_write_rejects_readonly_handle() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let memory = MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap());
+            let ro_memory =
+                Arc::new(memory.duplicate_handle(memory.get_rights() - zx::Rights::WRITE).unwrap());
+
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    ro_memory.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+
+            // Also reject private file mappings where `vmar_flags()` omits `WRITE` until the first
+            // CoW write, so `force_write_memory` never observes a writable non-lazy mapping backed
+            // by a read-only handle.
+            let file =
+                new_memfd(&current_task, b"test_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    ro_memory,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::empty(),
+                    MappingName::File(file.to_mapping(None).expect("to_mapping")),
+                ),
+                error!(EPERM),
             );
         })
         .await;
