@@ -14,13 +14,20 @@ load(
     "fuchsia_structured_config_cpp_elf_lib",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "dwc2-dml",
+    dml = "meta/dwc2.dml",
+    driver_name = "dwc2",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "dwc2-bind",
     output = "dwc2.bindbc",
-    rules = "meta/dwc2.bind",
+    rules = ":dwc2-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.platform",
@@ -80,7 +87,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "manifest",
-    src = "meta/dwc2.cml",
+    src = ":dwc2-dml.cml",
 )
 
 fuchsia_driver_component(

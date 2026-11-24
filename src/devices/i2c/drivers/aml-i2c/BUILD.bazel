@@ -12,13 +12,20 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-i2c-dml",
+    dml = "meta/aml-i2c.dml",
+    driver_name = "aml-i2c",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "aml-i2c-bind",
     output = "aml-i2c.bindbc",
-    rules = "meta/aml-i2c.bind",
+    rules = ":aml-i2c-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -68,7 +75,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":aml-i2c-bind",
     driver_lib = ":aml-i2c-driver",
-    manifest = "meta/aml-i2c.cml",
+    manifest = ":aml-i2c-dml.cml",
 )
 
 fuchsia_package(

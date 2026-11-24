@@ -1,0 +1,50 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "vim3-clk",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.clockimpl.Service" },
+        { service: "fuchsia.hardware.clockimpl.ClockIdsMetadata" },
+        { service: "fuchsia.hardware.clockimpl.InitMetadata" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: {
+                one_of: [
+                    {
+                        compat: "amlogic,g12b-clk",
+                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
+                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
+                    },
+                    {
+                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
+                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.G12B_CLK",
+                    },
+                ],
+            },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.clockimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.clockimpl.ClockIdsMetadata",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.clockimpl.InitMetadata",
+            from: "self",
+        },
+    ],
+}

@@ -15,13 +15,20 @@ load(
     "fuchsia_test_component",
     "fuchsia_test_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "vim3-devicetree-dml",
+    dml = "meta/vim3-devicetree.dml",
+    driver_name = "vim3-devicetree",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "vim3-devicetree-bind",
     output = "vim3-devicetree-bind.bindbc",
-    rules = "meta/vim3-devicetree.bind",
+    rules = ":vim3-devicetree-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.khadas.platform",
@@ -98,7 +105,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":vim3-devicetree-bind",
     driver_lib = ":vim3-devicetree-driver",
-    manifest = "meta/vim3-devicetree.cml",
+    manifest = ":vim3-devicetree-dml.cml",
 )
 
 fuchsia_package(

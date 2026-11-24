@@ -13,13 +13,20 @@ load(
     "fuchsia_structured_config_cpp_elf_lib",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-sdmmc-dml",
+    dml = "meta/aml-sdmmc.dml",
+    driver_name = "aml-sdmmc",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "aml-sdmmc-bind",
     output = "aml-sdmmc.bindbc",
-    rules = "meta/aml-sdmmc.bind",
+    rules = ":aml-sdmmc-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -85,7 +92,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "manifest",
-    src = "meta/aml-sdmmc.cml",
+    src = ":aml-sdmmc-dml.cml",
 )
 
 fuchsia_driver_component(

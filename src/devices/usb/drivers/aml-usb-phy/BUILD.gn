@@ -7,9 +7,15 @@ assert(target_cpu == "arm64", "The aml-usb-phy driver is only valid on arm64.")
 import("//build/bazel/bazel_fuchsia_test_package.gni")
 import("//build/bazel/drivers/bazel_driver_package.gni")
 import("//build/bind/bind.gni")
+import("//build/drivers/dml.gni")
+
+fuchsia_driver_dml("aml-usb-phy-dml") {
+  dml = "meta/aml-usb-phy.dml"
+  driver_name = "aml-usb-phy"
+}
 
 driver_bind_rules("aml_usb_phy_bind") {
-  rules = "meta/aml-usb-phy.bind"
+  dml_label = ":aml-usb-phy-dml"
   bind_output = "aml-usb-phy.bindbc"
   tests = "meta/test_bind.json"
   deps = [
@@ -50,6 +56,7 @@ bazel_fuchsia_test_package("aml-usb-phy-test") {
 group("tests") {
   testonly = true
   deps = [
+    ":aml-usb-phy-dml_manifest",
     ":aml-usb-phy-test",
     ":aml_usb_phy_bind_test",
   ]

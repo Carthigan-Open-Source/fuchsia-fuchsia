@@ -22,6 +22,7 @@ if (target_cpu == "arm64") {
       "meson_gate.h",
       "meson_pll.cc",
       "meson_pll.h",
+      "meta/vim3-clk.dml",
       "vim3_clk.cc",
       "vim3_clk.h",
     ]

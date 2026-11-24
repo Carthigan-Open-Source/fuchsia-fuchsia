@@ -14,13 +14,20 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-gpio-dml",
+    dml = "meta/aml-gpio.dml",
+    driver_name = "aml-gpio",
+)
 
 fuchsia_driver_bind_bytecode(
     name = "aml-gpio-bind",
     output = "aml-gpio.bindbc",
-    rules = "meta/aml-gpio.bind",
+    rules = ":aml-gpio-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -79,7 +86,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "manifest",
-    src = "meta/aml-gpio.cml",
+    src = ":aml-gpio-dml.cml",
 )
 
 fuchsia_driver_component(

@@ -12,13 +12,21 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "dw-i2c-dml",
+    dml = "meta/dw-i2c.dml",
+    driver_name = "dw-i2c",
+    verify_goldens = False,
+)
 
 fuchsia_driver_bind_bytecode(
     name = "dw-i2c-bind",
     output = "dw-i2c-bind.bindbc",
-    rules = "meta/dw-i2c.bind",
+    rules = ":dw-i2c-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.gpio",
@@ -69,7 +77,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":dw-i2c-bind",
     driver_lib = ":dw-i2c-driver",
-    manifest = "meta/dw-i2c.cml",
+    manifest = ":dw-i2c-dml.cml",
 )
 
 fuchsia_package(

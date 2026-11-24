@@ -57,7 +57,7 @@ fx_cc_library(
 fuchsia_driver_bind_bytecode(
     name = "adc-buttons-bind",
     output = "adc-buttons.bindbc",
-    rules = "meta/adc-buttons.bind",
+    rules = ":adc-buttons-metadata_bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.adc",
@@ -75,7 +75,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":adc-buttons-bind",
     driver_lib = ":adc-buttons-driver",
-    manifest = "meta/adc-buttons.cml",
+    manifest = ":adc-buttons-metadata_cml",
 )
 
 fuchsia_package(

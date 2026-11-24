@@ -58,8 +58,8 @@ The `iwlwifi` driver is a Driver Framework v2 (DFv2) component:
 
 ### Driver Initialization Procedure
 
-1. **Binding**: `platform/iwlwifi.bind` matches the PCIe vendor/device ID and
-   triggers driver loading by the driver manager.
+1. **Binding**: `platform/meta/iwlwifi.dml` matches the PCIe vendor/device ID
+   and triggers driver loading by the driver manager.
 2. **DFv2 Driver Start**: The driver framework instantiates `PcieIwlwifiDriver`
    (`platform/pcie-iwlwifi-driver.cc`), calling `DriverBase2::Start()`.
 3. **PCI Discovery**: `PcieIwlwifiDriver` connects to `fuchsia.hardware.pci`,
@@ -88,8 +88,8 @@ The `iwlwifi` driver is a Driver Framework v2 (DFv2) component:
   concurrency models.
 
 ### `platform/` (Fuchsia integration)
-- `iwlwifi.bind`: Composite bind rules with a PCI parent (Intel vendor ID and
-  the supported device IDs) and an optional ACPI parent.
+- `meta/iwlwifi.dml`: Driver manifest and composite bind rules with a PCI parent
+  (Intel vendor ID and the supported device IDs) and an optional ACPI parent.
 - `pcie-iwlwifi-driver.cc` / `.h`: `PcieIwlwifiDriver` implementing
   `fdf::DriverBase2`.
 - `wlanphyimpl-device.cc` / `.h`: `WlanPhyDevice` implementing the

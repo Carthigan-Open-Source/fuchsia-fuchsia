@@ -1,0 +1,75 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "dw-i2c-bind",
+    composite_name: "dw_i2c",
+    include: [ "driver_component/power_managed_dispatchers.shard.cml" ],
+    program: {
+        binary: "driver/dw-i2c.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        default_dispatcher_scheduler_role: "fuchsia.devices.i2c.drivers.i2c.bus",
+        allowed_scheduler_roles: [ "fuchsia.devices.i2c.drivers.dw-i2c.interrupt" ],
+        service_connect_validation: "true",
+    },
+    capabilities: [
+        {
+            service: [
+                "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+                "fuchsia.hardware.i2cimpl.Service",
+            ],
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "google,i2c" },
+        },
+        {
+            name: "bus",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "registers",
+            service: "fuchsia.hardware.clock.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "reset",
+            service: "fuchsia.hardware.reset.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "power-domain",
+            service: "fuchsia.hardware.powerdomain.Service",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+        {
+            name: "interrupt-controller-0",
+            availability: "optional",
+            bind: { match_name: true },
+        },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+                "fuchsia.hardware.i2cimpl.Service",
+            ],
+            from: "self",
+        },
+    ],
+}

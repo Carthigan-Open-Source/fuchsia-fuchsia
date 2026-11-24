@@ -25,7 +25,7 @@ dml_cc_library(
 fuchsia_driver_bind_bytecode(
     name = "aml-usb-phy-bind",
     output = "aml-usb-phy.bindbc",
-    rules = "meta/aml-usb-phy.bind",
+    rules = ":aml-usb-phy-metadata_bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -89,7 +89,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":aml-usb-phy-bind",
     driver_lib = ":aml-usb-phy-driver",
-    manifest = "meta/aml-usb-phy.cml",
+    manifest = ":aml-usb-phy-metadata_cml",
 )
 
 fuchsia_package(

@@ -15,15 +15,23 @@ load(
     "fuchsia_licenses_collection",
     "fuchsia_licenses_spdx",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(
     default_visibility = ["//visibility:public"],
 )
 
+dml_outputs(
+    name = "iwlwifi_dml",
+    dml = "meta/iwlwifi.dml",
+    driver_name = "iwlwifi",
+    verify_goldens = False,
+)
+
 fuchsia_driver_bind_bytecode(
     name = "iwlwifi_bind_bytecode",
     output = "iwlwifi.bindbc",
-    rules = "iwlwifi.bind",
+    rules = ":iwlwifi_dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.acpi",
@@ -188,7 +196,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "iwlwifi_manifest",
-    src = "meta/iwlwifi.cml",
+    src = ":iwlwifi_dml.cml",
 )
 
 fuchsia_driver_component(

@@ -12,13 +12,21 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "vim3-clk-dml",
+    dml = "meta/vim3-clk.dml",
+    driver_name = "vim3-clk",
+    verify_goldens = False,
+)
 
 fuchsia_driver_bind_bytecode(
     name = "vim3-clk-bind",
     output = "vim3-clk.bindbc",
-    rules = "meta/vim3-clk.bind",
+    rules = ":vim3-clk-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
         "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
@@ -66,7 +74,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":vim3-clk-bind",
     driver_lib = ":vim3-clk-driver",
-    manifest = "meta/vim3-clk.cml",
+    manifest = ":vim3-clk-dml.cml",
 )
 
 fuchsia_package(

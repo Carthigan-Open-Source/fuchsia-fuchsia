@@ -5,6 +5,7 @@
 import("//build/bazel/bazel_fuchsia_test_package.gni")
 import("//build/bazel/drivers/bazel_driver_package.gni")
 import("//build/bind/bind.gni")
+import("//build/drivers/dml.gni")
 
 bazel_driver_package("bazel_package") {
   bazel_target = "//src/devices/gpio/drivers/aml-gpio:aml-gpio"
@@ -15,12 +16,18 @@ bazel_driver_package("bazel_package") {
     "a5-blocks.h",
     "aml-gpio.cc",
     "aml-gpio.h",
+    "meta/aml-gpio.dml",
     "s905d2-blocks.h",
   ]
 }
 
+fuchsia_driver_dml("aml-gpio-dml") {
+  dml = "meta/aml-gpio.dml"
+  driver_name = "aml-gpio"
+}
+
 driver_bind_rules("aml-gpio-bind") {
-  rules = "meta/aml-gpio.bind"
+  dml_label = ":aml-gpio-dml"
   bind_output = "aml-gpio.bindbc"
   tests = "meta/bind-tests.json"
   deps = [
@@ -44,6 +51,7 @@ group("tests") {
   testonly = true
   deps = [
     ":aml-gpio-bind_test",
+    ":aml-gpio-dml_manifest",
     ":aml-gpio-test",
   ]
 }
