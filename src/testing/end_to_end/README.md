@@ -45,7 +45,7 @@ $ cd $FUCHSIA_DIR
 $ ffx target list
 ```
 
-If you do not have a physical device handy, refer to the [Fuchsia-Emulator](./honeydew/tests/functional_tests/README.md#Fuchsia-Emulator) section to start an emulator.
+If you do not have a physical device handy, refer to the [Setup](./examples/README.md#setup) section of the example tests to start an emulator.
 
 ### Test directory
 
@@ -384,7 +384,7 @@ NAME                SERIAL       TYPE             STATE      ADDRS/IP           
 fuchsia-emulator*   <unknown>    core.x64    Product    [fe80::1a1c:ebd2:2db:6104%qemu]    Y
 ```
 
-The `$FUCSHIA_NODENAME` in the above example would be `fuchsia-emulator`.
+The `$FUCHSIA_NODENAME` in the above example would be `fuchsia-emulator`.
 
 NOTE: This may be an emulator or a physical device. If there are multiple
 accessible devices, choose only the one to target in the host test.
