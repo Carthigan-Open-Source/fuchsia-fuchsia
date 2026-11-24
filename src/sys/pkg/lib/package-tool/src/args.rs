@@ -243,6 +243,10 @@ pub struct RepoPublishCommand {
     #[argh(option, default = "1")]
     pub delivery_blob_type: u32,
 
+    /// path to a JSON file specifying the delivery blob type to generate (overrides --delivery-blob-type)
+    #[argh(option)]
+    pub delivery_blob_config: Option<Utf8PathBuf>,
+
     /// republish packages on file change
     #[argh(switch)]
     pub watch: bool,

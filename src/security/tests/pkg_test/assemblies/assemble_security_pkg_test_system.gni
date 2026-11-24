@@ -16,6 +16,7 @@ import("//build/dist/resource.gni")
 import("//build/dist/zip_resource.gni")
 import("//build/info/info.gni")
 import("//build/packages/publish-archive.gni")
+import("//build/python/python_action.gni")
 import("//build/rust/rustc_binary.gni")
 
 # Construct a system assembly for use in product security tests.
@@ -125,6 +126,7 @@ template("assemble_security_pkg_test_system") {
   labels = {
     assembly = assembly_name
     assembly_image_assembler = "${assembly_name}.image_assembler"
+    assembly_product_assembler = "${assembly_name}.product_assembler"
     assembly_partitions_config = "${assembly_name}_partitions_config"
     product_config = "${assembly_name}_product_config"
     board_config = "${assembly_name}_board_config"
@@ -141,6 +143,7 @@ template("assemble_security_pkg_test_system") {
     update_packages_manifests_lists =
         "${assembly_name}.update_packages_manifests.list"
     all_package_manifests_list = "${assembly_name}_all_package_manifests_list"
+    delivery_blob_config = "${assembly_name}_delivery_blob_config"
     publish_archive = "${assembly_name}_publish_archive"
     packages_for_update = "${assembly_name}_packages_for_update"
   }
@@ -171,6 +174,9 @@ template("assemble_security_pkg_test_system") {
     # The combined set of base packages and the update package manifest(s) that
     # lists them.
     all_package_manifests_list = "${directories.all_package_manifests_list_out}/all_package_manifests.list"
+    image_assembly_manifest = "${directories.assembly_gen}/image_assembly.json"
+    delivery_blob_config =
+        "${directories.assembly_gen}/delivery_blob_config.json"
   }
 
   # Resource files with both `local` and `packaged` paths.
@@ -370,10 +376,28 @@ template("assemble_security_pkg_test_system") {
     ]
   }
 
+  python_action(labels.delivery_blob_config) {
+    testonly = true
+    binary_label = "//build/assembly/scripts:delivery_blob_config"
+    inputs = [ files.image_assembly_manifest ]
+    outputs = [ files.delivery_blob_config ]
+    deps = [ ":${labels.assembly_product_assembler}" ]
+    args = [
+      "--assembly-manifest",
+      rebase_path(files.image_assembly_manifest, root_build_dir),
+      "--output",
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+
   # Publish TUF repository that corresponds to system update.
   publish_archive(labels.publish_archive) {
     testonly = true
-    deps = [ ":${labels.all_package_manifests_list}" ]
+    delivery_blob_config = files.delivery_blob_config
+    deps = [
+      ":${labels.all_package_manifests_list}",
+      ":${labels.delivery_blob_config}",
+    ]
     inputs = [ files.all_package_manifests_list ]
   }
 

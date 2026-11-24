@@ -12,6 +12,17 @@ python_binary("packages_from_product_assembler") {
   main_source = "packages_from_product_assembler.py"
 }
 
+python_binary("delivery_blob_config") {
+  enable_mypy = true
+  main_source = "delivery_blob_config.py"
+}
+
+python_host_test("delivery_blob_config_test") {
+  enable_mypy = true
+  main_source = "delivery_blob_config_test.py"
+  sources = [ "delivery_blob_config.py" ]
+}
+
 python_host_test("convert_size_limits_test") {
   main_source = "convert_size_limits_test.py"
   sources = [ "//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/tools/convert_size_limits.py" ]
@@ -88,5 +99,8 @@ python_binary("size_report_merger") {
 
 group("tests") {
   testonly = true
-  deps = [ ":convert_size_limits_test" ]
+  deps = [
+    ":convert_size_limits_test",
+    ":delivery_blob_config_test",
+  ]
 }

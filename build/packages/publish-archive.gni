@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/compiled_action.gni")
-import("//build/images/args.gni")
 
 # Directory containing developer signing keys.
 amber_keys_dir = "//src/sys/pkg/repositories/devhost/keys"
@@ -34,6 +33,10 @@ amber_metadata_dir = "//src/sys/pkg/repositories/devhost/metadata"
 #     [list of labels] A list of exactly one input: A list of package metadata
 #     from the set of packages to be published in the TUF repository. For
 #     example, the output from a generate_package_metadata() target.
+#
+#   delivery_blob_config (optional)
+#     [path] Path to a JSON file containing `{"type": <int>}` specifying the
+#     delivery blob type to publish.
 #
 #   deps (optional)
 #   data_deps (optional)
@@ -129,10 +132,11 @@ template("publish_archive") {
       rebase_path(output, root_build_dir),
     ]
 
-    if (delivery_blob_type != false) {
+    if (defined(invoker.delivery_blob_config)) {
+      inputs += [ invoker.delivery_blob_config ]
       args += [
-        "--delivery-blob-type",
-        "${delivery_blob_type}",
+        "--delivery-blob-config",
+        rebase_path(invoker.delivery_blob_config, root_build_dir),
       ]
     }
 

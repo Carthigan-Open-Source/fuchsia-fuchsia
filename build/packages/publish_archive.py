@@ -79,8 +79,8 @@ def package_tool_publish(
         depfile,
     ]
 
-    if args.delivery_blob_type:
-        cmd_args.extend(["--delivery-blob-type", args.delivery_blob_type])
+    if args.delivery_blob_config:
+        cmd_args.extend(["--delivery-blob-config", args.delivery_blob_config])
 
     cmd_args.append(dirs["root"])
 
@@ -148,7 +148,8 @@ if __name__ == "__main__":
         required=True,
     )
     parser.add_argument(
-        "--delivery-blob-type", help="the type of delivery blob to generate"
+        "--delivery-blob-config",
+        help="path to a JSON file specifying the delivery blob type to generate",
     )
     parser.add_argument("--depfile", help="generate a depfile", required=True)
     parser.add_argument("--output", help="path output zip file", required=True)

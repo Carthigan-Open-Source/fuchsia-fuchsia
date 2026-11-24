@@ -54,6 +54,7 @@ mod tests {
             depfile: None,
             copy_mode: CopyMode::Copy,
             delivery_blob_type: 1,
+            delivery_blob_config: None,
             ignore_missing_packages: false,
             blob_manifest: None,
             blob_repo_dir: None,

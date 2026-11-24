@@ -19,6 +19,7 @@ use fuchsia_repo::util::copy_dir;
 use futures::{AsyncReadExt as _, StreamExt as _};
 use log::{error, info, warn};
 use product_bundle::get_repositories;
+use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs::{File, create_dir_all};
 use std::io::{BufReader, BufWriter};
@@ -209,18 +210,37 @@ async fn repo_package_manifest_list(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct DeliveryBlobConfig {
+    #[serde(rename = "type")]
+    blob_type: u32,
+}
+
 async fn repo_publish_oneshot(cmd: &RepoPublishCommand) -> Result<()> {
+    let mut deps = BTreeSet::new();
+    let raw_delivery_blob_type = if let Some(config_path) = &cmd.delivery_blob_config {
+        let file = File::open(config_path)
+            .with_context(|| format!("opening delivery blob config {config_path}"))?;
+        let config: DeliveryBlobConfig = serde_json::from_reader(BufReader::new(file))
+            .with_context(|| format!("parsing delivery blob config {config_path}"))?;
+        deps.insert(config_path.clone());
+        config.blob_type
+    } else {
+        cmd.delivery_blob_type
+    };
+    if raw_delivery_blob_type == 0 {
+        anyhow::bail!("delivery blob type 0 (Reserved) is not supported");
+    }
+
     let mut repo_builder = PmRepository::builder(cmd.repo_path.clone())
         .copy_mode(cmd.copy_mode)
-        .delivery_blob_type(cmd.delivery_blob_type.try_into()?);
+        .delivery_blob_type(raw_delivery_blob_type.try_into()?);
 
     if let Some(path) = &cmd.blob_repo_dir {
         repo_builder = repo_builder.blob_repo_path(path.clone());
     }
 
     let repo = repo_builder.build();
-
-    let mut deps = BTreeSet::new();
 
     // Load the signing metadata keys if from a file if specified.
     let repo_signing_keys = if let Some(path) = &cmd.signing_keys {
@@ -362,6 +382,7 @@ async fn republish_with_refresh(pb: &Utf8PathBuf) -> Result<()> {
         depfile: None,
         copy_mode: fuchsia_repo::repository::CopyMode::Copy,
         delivery_blob_type: 1,
+        delivery_blob_config: None,
         ignore_missing_packages: false,
         blob_manifest: None,
         blob_repo_dir: None,
@@ -637,6 +658,7 @@ mod tests {
             depfile: None,
             copy_mode: CopyMode::Copy,
             delivery_blob_type: 1,
+            delivery_blob_config: None,
             ignore_missing_packages: false,
             blob_manifest: None,
             blob_repo_dir: None,
@@ -1739,6 +1761,59 @@ mod tests {
                     .is_symlink(),
                 link
             );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_publish_with_delivery_blob_config() {
+        let mut env = TestEnv::new();
+        let config_path = env.root.join("delivery_blob_config.json");
+        std::fs::write(&config_path, r#"{"type": 2}"#).unwrap();
+        env.cmd.delivery_blob_config = Some(config_path.clone());
+
+        assert_matches!(cmd_repo_publish(env.cmd).await, Ok(()));
+
+        let blobs_dir = env.repo_path.join("repository/blobs");
+        for package_manifest in &env.manifests {
+            for blob in package_manifest.blobs() {
+                let merkle = blob.merkle.to_string();
+                assert!(blobs_dir.join("2").join(&merkle).is_file());
+                assert!(!blobs_dir.join("1").join(&merkle).exists());
+            }
+            let loaded = PackageManifest::from_blobs_dir(
+                blobs_dir.as_std_path(),
+                Some(2.try_into().unwrap()),
+                package_manifest.hash(),
+                env.root.as_std_path(),
+            )
+            .unwrap();
+            assert_eq!(loaded.name(), package_manifest.name());
+        }
+
+        let depfile_contents = std::fs::read_to_string(&env.depfile_path).unwrap();
+        assert!(depfile_contents.contains(&convert_to_depfile_filepath(config_path.as_str())));
+    }
+
+    #[fuchsia::test]
+    async fn test_publish_rejects_invalid_delivery_blob_config() {
+        let env = TestEnv::new();
+
+        let missing_cmd = RepoPublishCommand {
+            repo_path: env.repo_path.clone(),
+            delivery_blob_config: Some(env.root.join("missing.json")),
+            ..default_command_for_test()
+        };
+        assert_matches!(cmd_repo_publish(missing_cmd).await, Err(_));
+
+        for invalid_contents in [r#"{"type": 0}"#, r#"{"type": 99}"#, "not json"] {
+            let config_path = env.root.join("delivery_blob_config.json");
+            std::fs::write(&config_path, invalid_contents).unwrap();
+            let cmd = RepoPublishCommand {
+                repo_path: env.repo_path.clone(),
+                delivery_blob_config: Some(config_path),
+                ..default_command_for_test()
+            };
+            assert_matches!(cmd_repo_publish(cmd).await, Err(_));
         }
     }
 }

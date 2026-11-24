@@ -4,6 +4,7 @@
 
 import("//build/assembly/packages_from_product_assembler.gni")
 import("//build/images/paths.gni")
+import("//build/python/python_action.gni")
 import("//src/sys/pkg/bin/system-updater/epoch/generate_epoch.gni")
 import("//src/sys/pkg/repositories/devhost/devhost.gni")
 
@@ -99,6 +100,7 @@ assert(current_toolchain == default_toolchain,
 group("updates") {
   testonly = true
   deps = [
+    ":delivery_blob_config",
     ":package_lists",
     ":publish",
   ]
@@ -400,11 +402,45 @@ if (bazel_product_bundle_target != "") {
   }
 }
 
+# Expose the delivery blob type configured in product assembly to host-side
+# publishing, fx test, testsharder, and artifactory.
+if (bazel_product_bundle_target != "") {
+  python_action("delivery_blob_config") {
+    testonly = true
+    binary_label = "//build/assembly/scripts:delivery_blob_config"
+    inputs = [ files.image_assembly_manifest ]
+    outputs = [ "${root_build_dir}/delivery_blob_config.json" ]
+    deps = [ labels.product_assembly ]
+    args = [
+      "--assembly-manifest",
+      rebase_path(files.image_assembly_manifest, root_build_dir),
+      "--output",
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+} else {
+  # Multi-product builds have no single main product bundle, so devhost
+  # publishing uses package-tool's default delivery blob type (1). Emit
+  # delivery_blob_config.json so artifactory and testsharder locate blobs under
+  # blobs/1/.
+  generated_file("delivery_blob_config") {
+    testonly = true
+    outputs = [ "${root_build_dir}/delivery_blob_config.json" ]
+    output_conversion = "json"
+    contents = {
+      type = 1
+    }
+  }
+}
+
 # Publish all packages to the package repository.
 devhost_repository_publish("publish") {
   testonly = true
 
   output_repository_dir = "${root_build_dir}/amber-files"
+
+  delivery_blob_config = "${root_build_dir}/delivery_blob_config.json"
+  delivery_blob_config_dep = ":delivery_blob_config"
 
   deps = [ ":all_package_manifests.list" ]
   package_list_manifests = [ all_package_manifests_list ]
@@ -426,8 +462,19 @@ devhost_repository_publish("publish") {
   }
 }
 
-# Allow the incremental publisher to stage the repository keys and root metadata
-# so it can publish without needing to do a full build.
+# Stage only the repository keys and root metadata so `fx serve` can initialize
+# an empty repository without building product assembly or host tools.
+group("prepare_repository") {
+  testonly = true
+  deps = [
+    ":publish_prepare_repository_keys",
+    ":publish_prepare_repository_root_metadata",
+  ]
+}
+
+# Prepare all dependencies required for command-line package publishing (`fx
+# publish` and `fx test`), including repository metadata, `package-tool`, and
+# `delivery_blob_config.json`.
 group("prepare_publish") {
   testonly = true
   deps = [ ":publish_repo_deps" ]

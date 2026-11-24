@@ -78,6 +78,7 @@ impl ServeArchiveTools for DefaultServeArchiveTools {
             depfile: None,
             copy_mode: fuchsia_repo::repository::CopyMode::Copy,
             delivery_blob_type: 1,
+            delivery_blob_config: None,
             watch: false,
             ignore_missing_packages: false,
             blob_manifest: None,

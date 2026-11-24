@@ -141,7 +141,9 @@ impl ArtifactReader for FileArtifactReader {
 
         Ok(match self.delivery_blob_type {
             // Read-in and decompress delivery blobs
-            DeliveryBlobType::Type1 => {
+            // TODO(https://fxbug.dev/588412381): Validate that the encoded delivery blob
+            // header type matches `self.delivery_blob_type` (or remove if unused).
+            DeliveryBlobType::Type1 | DeliveryBlobType::Type2 | DeliveryBlobType::Type3 => {
                 let raw_blob_contents = fs::read(&absolute_path_string).map_err(|err| {
                     anyhow!("Artifact read failed ({}): {}", absolute_path_string, err)
                 })?;
@@ -150,7 +152,7 @@ impl ArtifactReader for FileArtifactReader {
             }
 
             // Directly open non-delivery blobs as-is
-            _ => Box::new(
+            DeliveryBlobType::Reserved => Box::new(
                 fs::File::open(absolute_path_string)
                     .context("<FileArtifactReader as ArtifactReader>::open")?,
             ),
@@ -171,10 +173,14 @@ impl ArtifactReader for FileArtifactReader {
 
         Ok(match self.delivery_blob_type {
             // Decompress delivery blobs
-            DeliveryBlobType::Type1 => delivery_blob::decompress(raw_blob_contents.as_slice())?,
+            // TODO(https://fxbug.dev/588412381): Validate that the encoded delivery blob
+            // header type matches `self.delivery_blob_type` (or remove if unused).
+            DeliveryBlobType::Type1 | DeliveryBlobType::Type2 | DeliveryBlobType::Type3 => {
+                delivery_blob::decompress(raw_blob_contents.as_slice())?
+            }
 
             // Directly return non-delivery blobs as-is
-            _ => raw_blob_contents,
+            DeliveryBlobType::Reserved => raw_blob_contents,
         })
     }
 
@@ -262,12 +268,14 @@ fn dep_from_absolute<P1: AsRef<Path>, P2: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::{ArtifactReader, FileArtifactReader};
-    use delivery_blob::DeliveryBlobType;
+    use delivery_blob::{DeliveryBlob, DeliveryBlobType};
     use maplit::hashset;
-    use std::fs::{File, create_dir};
-    use std::io::Write;
+    use std::fs::{self, File, create_dir};
+    use std::io::{Read, Write};
     use std::path::Path;
     use tempfile::tempdir;
+
+    const TEST_COMPRESSED_PAYLOAD: [u8; 4096] = [0xAB; 4096];
 
     #[test]
     fn test_basic() {
@@ -283,23 +291,29 @@ mod tests {
         assert_eq!(data, b"test_data");
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_compressed() {
         let temp = tempdir().unwrap();
         let dir = temp.path();
 
-        // Write out a delivery blob
-        let mut file = File::create(dir.join("foo")).unwrap();
-        delivery_blob::generate_to(DeliveryBlobType::Type1, b"test_data", &mut file).unwrap();
-        file.sync_all().unwrap();
+        for blob_type in [DeliveryBlobType::Type1, DeliveryBlobType::Type2, DeliveryBlobType::Type3]
+        {
+            let blob_path = dir.join("foo");
+            let mut file = File::create(&blob_path).unwrap();
+            delivery_blob::generate_to(blob_type, &TEST_COMPRESSED_PAYLOAD, &mut file).unwrap();
+            file.sync_all().unwrap();
 
-        // Load it using the matching DeliveryBlobType FileArtifactReader
-        let mut loader = FileArtifactReader::new(&dir, &dir, DeliveryBlobType::Type1);
-        let result = loader.read_bytes(&Path::new("foo"));
+            let raw_blob = fs::read(&blob_path).unwrap();
+            let (parsed, _) = DeliveryBlob::parse(&raw_blob, true).unwrap().unwrap();
+            assert!(parsed.is_compressed);
 
-        assert_eq!(result.is_ok(), true);
-        let data = result.unwrap();
-        assert_eq!(data, b"test_data");
+            let mut loader = FileArtifactReader::new(&dir, &dir, blob_type);
+            assert_eq!(loader.read_bytes(&Path::new("foo")).unwrap(), TEST_COMPRESSED_PAYLOAD);
+
+            let mut opened = Vec::new();
+            loader.open(&Path::new("foo")).unwrap().read_to_end(&mut opened).unwrap();
+            assert_eq!(opened, TEST_COMPRESSED_PAYLOAD);
+        }
     }
 
     #[test]

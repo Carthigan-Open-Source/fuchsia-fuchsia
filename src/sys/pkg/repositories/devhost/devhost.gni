@@ -108,6 +108,14 @@ template("devhost_root_metadata") {
 #
 #   output_blob_manifest_path (optional)
 #     If set, write the blob manifest of all staged blobs to the given path.
+#
+#   delivery_blob_config (optional)
+#     Path to a JSON file containing `{"type": <int>}` specifying the delivery
+#     blob type to publish. Requires `delivery_blob_config_dep`.
+#
+#   delivery_blob_config_dep (optional)
+#     GN label that generates `delivery_blob_config`. Required when
+#     `delivery_blob_config` is set.
 template("devhost_repository_publish") {
   assert(defined(invoker.output_repository_dir) &&
              invoker.output_repository_dir != "",
@@ -127,6 +135,8 @@ template("devhost_repository_publish") {
     forward_variables_from(invoker,
                            [
                              "data_deps",
+                             "delivery_blob_config",
+                             "delivery_blob_config_dep",
                              "deps",
                              "inputs",
                              "metadata",

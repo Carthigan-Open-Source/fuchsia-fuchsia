@@ -114,4 +114,16 @@ TEST_serve_with_target_overrides_device_file() {
   BT_EXPECT btf::does-mock-args-contain "${state_file}" "--target" "my-device" "repository" "server" "start"
 }
 
+# Verifies that `fx --enable=incremental serve -C` stages only repository keys
+# and root metadata (`//build/images/updates:prepare_repository`) rather than
+# full publishing dependencies.
+TEST_serve_clean_prepares_repository() {
+  BT_EXPECT ${fx} --enable=incremental serve -C --no-device
+  local build_state="${BT_TEMP_DIR}/tools/devshell/build.mock_state"
+  BT_ASSERT_FILE_EXISTS "${build_state}"
+  BT_EXPECT btf::does-mock-args-contain "${build_state}" "//build/images/updates:prepare_repository"
+  BT_EXPECT btf::does-mock-args-not-contain "${build_state}" "//build/images/updates:prepare_publish"
+  BT_EXPECT btf::does-mock-args-not-contain "${build_state}" "build/images/updates:prepare_publish"
+}
+
 BT_RUN_TESTS "$@"

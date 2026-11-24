@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import asyncio
+from collections.abc import Sequence
 import contextlib
 import gzip
 import io
@@ -813,6 +814,11 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_builds_and_exports_on_demand_bazel_device_test(self) -> None:
         """Tests building, exporting, and publishing an unexported fx_test()."""
+        with open(
+            os.path.join(self.out_dir, "delivery_blob_config.json"), "w"
+        ) as f:
+            json.dump({"type": 1}, f)
+
         os.makedirs(os.path.join(self.fuchsia_dir.name, "src/new"))
         with open(
             os.path.join(self.fuchsia_dir.name, "src/new/BUILD.bazel"), "w"
@@ -2681,6 +2687,11 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_no_build_package_lists_if_not_needed(self) -> None:
         """Test that we do not build package lists if all packages are present in the repository"""
 
+        with open(
+            os.path.join(self.out_dir, "delivery_blob_config.json"), "w"
+        ) as f:
+            json.dump({"type": 1}, f)
+
         command_mock = self._mock_run_command(0)
         subprocess_mock = self._mock_subprocess_call(0)
         self._mock_has_package_server_connected_to_device(True)
@@ -2723,6 +2734,133 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         for prefix_list in call_prefixes:
             self.assertNotIn(
                 "//build/images/updates:package_lists", prefix_list
+            )
+            self.assertNotIn(
+                "//build/images/updates:delivery_blob_config", prefix_list
+            )
+
+    async def test_builds_delivery_blob_config_when_missing(self) -> None:
+        """Test that delivery_blob_config is built when missing and build_updates is enabled."""
+
+        command_mock = self._mock_run_command(0)
+        subprocess_mock = self._mock_subprocess_call(0)
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        exit_code = await main.async_main_wrapper(
+            args.parse_args(["--simple", "--no-e2e", "--device"])
+        )
+        self.assertEqual(exit_code, 0)
+
+        call_prefixes = self._make_call_args_prefix_set(
+            command_mock.call_args_list
+        )
+        call_prefixes.update(
+            self._make_call_args_prefix_set(subprocess_mock.call_args_list)
+        )
+
+        self.assertIsSubset(
+            {
+                (
+                    "fx",
+                    "--dir",
+                    os.path.join(self.fuchsia_dir.name, "out/default"),
+                    "build",
+                    "--default",
+                    "//src/sys:foo_test_package",
+                    "--default",
+                    "//build/images/updates:delivery_blob_config",
+                ),
+                (
+                    "fx",
+                    "--dir",
+                    self.out_dir,
+                    "ffx",
+                    "repository",
+                    "publish",
+                ),
+            },
+            call_prefixes,
+        )
+
+        for prefix_list in call_prefixes:
+            self.assertNotIn(
+                "//build/images/updates:package_lists", prefix_list
+            )
+            self.assertNotIn(
+                "//build/images/updates:prepare_publish", prefix_list
+            )
+
+    @parameterized.expand(
+        (
+            (
+                "device_test_no_build_updates",
+                ("--no-e2e", "--device", "--no-build-updates"),
+                "--default",
+                "//src/sys:foo_test_package",
+            ),
+            (
+                "e2e_test_no_build_updates",
+                ("--only-e2e", "--no-build-updates"),
+                "--toolchain=//build/toolchain/host:x64",
+                "//src/tests/end_to_end:example_e2e_test",
+            ),
+        )
+    )
+    async def test_no_build_updates_skips_delivery_blob_config(
+        self,
+        _unused_name: str,
+        extra_flags: Sequence[str],
+        toolchain_flag: str,
+        test_target: str,
+    ) -> None:
+        """Test that --no-build-updates skips delivery_blob_config even when missing."""
+        command_mock = self._mock_run_command(0)
+        subprocess_mock = self._mock_subprocess_call(0)
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        exit_code = await main.async_main_wrapper(
+            args.parse_args(["--simple", *extra_flags])
+        )
+        self.assertEqual(exit_code, 0)
+
+        call_prefixes = self._make_call_args_prefix_set(
+            command_mock.call_args_list
+        )
+        call_prefixes.update(
+            self._make_call_args_prefix_set(subprocess_mock.call_args_list)
+        )
+
+        self.assertIsSubset(
+            {
+                (
+                    "fx",
+                    "--dir",
+                    os.path.join(self.fuchsia_dir.name, "out/default"),
+                    "build",
+                    toolchain_flag,
+                    test_target,
+                ),
+                (
+                    "fx",
+                    "--dir",
+                    self.out_dir,
+                    "ffx",
+                    "repository",
+                    "publish",
+                ),
+            },
+            call_prefixes,
+        )
+
+        for prefix_list in call_prefixes:
+            self.assertNotIn("//build/images/updates", prefix_list)
+            self.assertNotIn(
+                "//build/images/updates:prepare_publish", prefix_list
+            )
+            self.assertNotIn(
+                "//build/images/updates:delivery_blob_config", prefix_list
             )
 
     async def test_build_empty_selections(self) -> None:

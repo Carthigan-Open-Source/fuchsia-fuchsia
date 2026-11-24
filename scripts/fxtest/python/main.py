@@ -1694,6 +1694,15 @@ class AsyncMain:
                         "//build/images/updates:prepare_publish",
                     ]
                 )
+            elif allow_build_updates and not os.path.isfile(
+                os.path.join(exec_env.out_dir, "delivery_blob_config.json")
+            ):
+                build_command_line.extend(
+                    [
+                        "--default",
+                        "//build/images/updates:delivery_blob_config",
+                    ]
+                )
 
         # Bazel targets are built by separate `fx build` invocations below, but
         # they still count as targets being refreshed.

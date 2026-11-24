@@ -137,7 +137,7 @@ if is_feature_enabled "incremental" || is_feature_enabled "incremental_new"; the
     echo >&2 "Preparing the package repository..."
 
     # TODO(b/361326913: Would `ffx repository create` work here?
-    if ! fx-command-run build build/images/updates:prepare_publish
+    if ! fx-command-run build //build/images/updates:prepare_repository
     then
       exit $?
     fi

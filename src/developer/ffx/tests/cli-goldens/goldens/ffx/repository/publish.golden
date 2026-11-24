@@ -168,6 +168,18 @@
       "hidden": false
     },
     {
+      "kind": {
+        "Option": {
+          "arg_name": "delivery-blob-config"
+        }
+      },
+      "optionality": "optional",
+      "long": "--delivery-blob-config",
+      "short": null,
+      "description": "path to a JSON file specifying the delivery blob type to generate (overrides --delivery-blob-type)",
+      "hidden": false
+    },
+    {
       "kind": "Switch",
       "optionality": "optional",
       "long": "--watch",

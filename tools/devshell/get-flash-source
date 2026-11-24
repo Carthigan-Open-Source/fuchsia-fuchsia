@@ -64,10 +64,10 @@ function _query_manifest {
   printf %s "${paths[0]}"
 }
 
-function _build_gn_label {
+function _build_gn_labels {
   # Important: redirect stdout to stderr to avoid polluting this script's
   # output. See https://fxbug.dev/42076242
-  >&2 fx-command-run build "$1"
+  >&2 fx-command-run build "$@"
 }
 
 main_pb_label="$(_query_manifest "${ARGS_JSON}" .main_pb_label)"
@@ -87,6 +87,6 @@ else
   fi
 fi
 if $build ; then
-  _build_gn_label "${product_bundle_label}"
+  _build_gn_labels "${product_bundle_label}" "//build/images/updates:delivery_blob_config"
 fi
 echo "product-bundle:${product_bundle}"

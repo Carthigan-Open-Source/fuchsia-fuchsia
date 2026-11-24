@@ -33,12 +33,6 @@ declare_args() {
   # archives.
   add_qemu_to_build_archives = false
 
-  # Controls what type of delivery blob pkg-resolver fetches and blobfs accepts.
-  # Supported types can be found in //src/storage/blobfs/delivery_blob.h
-  # Valid values are integers, for example: 1
-  # This arg is for local developer only, products should not set this arg.
-  delivery_blob_type = 1
-
   # bazel_product_bundle_[full|root|prefix|board] together identifies the
   # bazel_product_bundle target in GN target to use in Bazel assembly. The
   # actual target used is:

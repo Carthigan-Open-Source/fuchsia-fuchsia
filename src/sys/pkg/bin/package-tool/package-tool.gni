@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/compiled_action.gni")
-import("//build/images/args.gni")
 import("//build/packages/package_metadata.gni")
 
 # Extract a package from an archive.
@@ -158,6 +157,14 @@ declare_args() {
 #   output_blob_manifest_path (optional)
 #     If set, write the blob manifest of all staged blobs to the given path.
 #
+#   delivery_blob_config (optional)
+#     Path to a JSON file containing `{"type": <int>}` specifying the delivery
+#     blob type to publish. Requires `delivery_blob_config_dep`.
+#
+#   delivery_blob_config_dep (optional)
+#     GN label that generates `delivery_blob_config`. Required when
+#     `delivery_blob_config` is set.
+#
 #   repo_deps (optional)
 #     A list of GN dependencies that the package publishing tool & repository depends on.
 #     This should not be the deps of the contents of the repository, but of the repository itself.
@@ -201,10 +208,13 @@ template("package_tool_repository_publish") {
     ]
   }
 
-  if (delivery_blob_type != false) {
+  if (defined(invoker.delivery_blob_config)) {
+    assert(
+        defined(invoker.delivery_blob_config_dep),
+        "delivery_blob_config_dep must be defined when delivery_blob_config is set")
     _publish_opts += [
-      "--delivery-blob-type",
-      "${delivery_blob_type}",
+      "--delivery-blob-config",
+      rebase_path(invoker.delivery_blob_config, root_build_dir),
     ]
   }
 
@@ -224,6 +234,9 @@ template("package_tool_repository_publish") {
                              "visibility",
                            ])
     public_deps = [ ":${publish_tool_opts_dep}" ]
+    if (defined(invoker.delivery_blob_config_dep)) {
+      public_deps += [ invoker.delivery_blob_config_dep ]
+    }
     if (defined(invoker.repo_deps)) {
       public_deps += invoker.repo_deps
     }
@@ -247,6 +260,13 @@ template("package_tool_repository_publish") {
     }
 
     deps += [ ":${target_name}_repo_deps" ]
+
+    if (defined(invoker.delivery_blob_config)) {
+      if (!defined(inputs)) {
+        inputs = []
+      }
+      inputs += [ invoker.delivery_blob_config ]
+    }
 
     # The contents of these folders is dynamic, and managed entirely by this
     # action.

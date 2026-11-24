@@ -220,7 +220,6 @@ build_api_module("api") {
     ":cipd_assembly_artifacts",
     ":ctf_fidl_method_summary",
     ":debug_symbols",
-    ":delivery_blob_config",
     ":detailed_size_checker_data",
     ":exported_files",
     ":extra_python_dirs",
@@ -912,20 +911,6 @@ build_api_module("exported_files") {
   testonly = true
   data_keys = [ "exported_files" ]
   deps = [ ":default" ]
-}
-
-# This exposes the value of delivery_blob_type to artifactory after the build.
-#
-# Type: scope
-#
-# * type
-#   - Required: Value of delivery_blob_type for this build configuration.
-#   - Type: integer
-#
-build_api_module("delivery_blob_config") {
-  contents = {
-    type = delivery_blob_type
-  }
 }
 
 # Describes the "fuzzers" in the build, in the file:
@@ -2601,10 +2586,13 @@ group("root_targets") {
     "//build/ninja_implicit_inputs:manifest",
   ]
 
-  # Required by `fx publish` at runtime. Only included when package serving
-  # processes are needed.
+  # Required by `fx publish` and `fx serve` at runtime. Only included when
+  # package serving processes are needed.
   if (has_board) {
-    deps += [ "//build/images/updates:prepare_publish" ]
+    deps += [
+      "//build/images/updates:prepare_publish",
+      "//build/images/updates:prepare_repository",
+    ]
   }
 
   deps += [ "//sdk:subbuild_config" ]
