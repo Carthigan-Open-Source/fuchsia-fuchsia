@@ -300,6 +300,10 @@ pub enum TestStatus {
     /// Represents an exonerated test.
     #[serde(rename = "EXONERATED")]
     Exonerated,
+
+    /// Represents a test that was not run because of a higher-level failure.
+    #[serde(rename = "PRECLUDED")]
+    Precluded,
 }
 
 impl TestStatus {
@@ -795,6 +799,7 @@ mod tests {
             TestStatus::Fail,
             TestStatus::InfraFail,
             TestStatus::Exonerated,
+            TestStatus::Precluded,
         ];
         let specified_statuses = [
             TestStatus::Skip,
@@ -803,6 +808,7 @@ mod tests {
             TestStatus::Fail,
             TestStatus::InfraFail,
             TestStatus::Exonerated,
+            TestStatus::Precluded,
         ];
 
         // When other is unspecified and failure_reason is none, merging leaves self unchanged.
@@ -1167,6 +1173,7 @@ mod tests {
         assert!(!TestStatus::Skip.is_failure());
         assert!(!TestStatus::Pass.is_failure());
         assert!(!TestStatus::Exonerated.is_failure());
+        assert!(!TestStatus::Precluded.is_failure());
         assert!(TestStatus::Abort.is_failure());
         assert!(TestStatus::Fail.is_failure());
         assert!(TestStatus::InfraFail.is_failure());

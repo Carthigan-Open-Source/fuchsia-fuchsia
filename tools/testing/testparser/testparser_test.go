@@ -111,6 +111,11 @@ Test exited abnormally
 Failed tests: NodeManagerTest.TruncateExceptionCase, VnodeTest.TruncateExceptionCase
 [duration - virtualization::virtualization_netdevice::remove_network]:	Still running after 60 seconds
 [TIMED_OUT]	virtualization::virtualization_netdevice::remove_network
+[RUNNING]	CrashTest.Crash
+[DID_NOT_FINISH]	CrashTest.Crash
+[RUNNING]	CancelTest.Cancelled
+[CANCELLED]	CancelTest.Cancelled
+[NOT_RUN]	LaterTest.NeverRan
 100 out of 102 tests passed...
 fuchsia-pkg://fuchsia.com/f2fs-fs-tests#meta/f2fs-unittest.cm completed with result: FAILED
 One or more test runs failed.
@@ -154,6 +159,21 @@ One or more test runs failed.
 			DisplayName: "virtualization::virtualization_netdevice::remove_network",
 			CaseName:    "virtualization::virtualization_netdevice::remove_network",
 			Status:      runtests.TestAborted,
+			Format:      "FTF",
+		}, {
+			DisplayName: "CrashTest.Crash",
+			CaseName:    "CrashTest.Crash",
+			Status:      runtests.TestFailure,
+			Format:      "FTF",
+		}, {
+			DisplayName: "CancelTest.Cancelled",
+			CaseName:    "CancelTest.Cancelled",
+			Status:      runtests.TestFailure,
+			Format:      "FTF",
+		}, {
+			DisplayName: "LaterTest.NeverRan",
+			CaseName:    "LaterTest.NeverRan",
+			Status:      runtests.TestPrecluded,
 			Format:      "FTF",
 		},
 	}

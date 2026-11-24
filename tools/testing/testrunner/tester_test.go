@@ -1817,6 +1817,65 @@ func TestProcessTestResult(t *testing.T) {
 	}
 }
 
+func TestProcessTestResultCaseStatus(t *testing.T) {
+	for _, tc := range []struct {
+		outcome    string
+		wantStatus runtests.TestStatus
+	}{
+		{outcome: ffxutil.TestDidNotFinish, wantStatus: runtests.TestFailure},
+		{outcome: ffxutil.TestNotRun, wantStatus: runtests.TestPrecluded},
+		{outcome: ffxutil.TestCancelled, wantStatus: runtests.TestFailure},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			envelope := ffxutil.TestRunResultEnvelope{
+				Data: ffxutil.TestRunResult{
+					Suites: []ffxutil.SuiteResult{
+						{
+							Outcome: ffxutil.TestFailed,
+							Name:    "fuchsia-pkg://foo#meta/bar.cm",
+							Cases:   []ffxutil.CaseResult{{Outcome: tc.outcome, Name: "case"}},
+						},
+					},
+				},
+				SchemaID: "https://fuchsia.dev/schema/ffx_test/run_summary-8d1dd964.json",
+			}
+			envelopeBytes, err := json.Marshal(envelope)
+			if err != nil {
+				t.Fatalf("failed to marshal envelope: %s", err)
+			}
+			if err := os.WriteFile(filepath.Join(tmpDir, "run_summary.json"), envelopeBytes, 0644); err != nil {
+				t.Fatalf("failed to write run_summary.json: %s", err)
+			}
+			runResult, err := ffxutil.GetRunResult(tmpDir)
+			if err != nil {
+				t.Fatalf("ffxutil.GetRunResult failed: %s", err)
+			}
+			test := testsharder.Test{Test: build.Test{PackageURL: "fuchsia-pkg://foo#meta/bar.cm"}}
+
+			testDetails, err := processTestResult(runResult, test, 5*time.Second, false)
+			if err != nil {
+				t.Fatalf("processTestResult failed: %s", err)
+			}
+
+			// The case has no stderr, so it has no failure reason.
+			type caseResult struct {
+				Name          string
+				Status        runtests.TestStatus
+				FailureReason *runtests.FailureReason
+			}
+			var got []caseResult
+			for _, c := range testDetails.Cases {
+				got = append(got, caseResult{Name: c.CaseName, Status: c.Status, FailureReason: c.FailureReason})
+			}
+			want := []caseResult{{Name: "case", Status: tc.wantStatus}}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("unexpected test cases (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 type reconnectTestTarget struct {
 	fuchsiaTarget
 	ffxInstance *targets.FFXInstance

@@ -215,7 +215,9 @@ impl<W: 'static + Write + Send + Sync> Reporter for ShellReporter<W> {
                     .iter()
                     .filter(|case| match &case.run_state {
                         EntityRunningState::Started => true,
-                        EntityRunningState::Finished(ReportedOutcome::Skipped) => false,
+                        EntityRunningState::Finished(
+                            ReportedOutcome::Skipped | ReportedOutcome::NotRun,
+                        ) => false,
                         EntityRunningState::Finished(_) => true,
                         EntityRunningState::NotRunning => false,
                     })
@@ -245,6 +247,17 @@ impl<W: 'static + Write + Send + Sync> Reporter for ShellReporter<W> {
                     .map(|case| case.name())
                     .collect();
                 not_finished.sort();
+                let mut not_run: Vec<_> = cases
+                    .iter()
+                    .filter(|case| {
+                        matches!(
+                            &case.run_state,
+                            EntityRunningState::Finished(ReportedOutcome::NotRun)
+                        )
+                    })
+                    .map(|case| case.name())
+                    .collect();
+                not_run.sort();
                 let num_passed = cases
                     .iter()
                     .filter(|case| {
@@ -282,6 +295,12 @@ impl<W: 'static + Write + Send + Sync> Reporter for ShellReporter<W> {
                 if !not_finished.is_empty() {
                     writeln!(writer, "\nThe following test(s) never completed:")?;
                     for t in not_finished {
+                        writeln!(writer, "{}", t)?;
+                    }
+                }
+                if !not_run.is_empty() {
+                    writeln!(writer, "\nThe following test(s) were not run:")?;
+                    for t in not_run {
                         writeln!(writer, "{}", t)?;
                     }
                 }
@@ -658,6 +677,35 @@ mod test {
         expected.push_str("0 out of 1 tests passed...\n");
         expected.push_str("test-suite was cancelled before completion.\n");
         assert_eq!(String::from_utf8(output.lock().clone()).unwrap(), expected,);
+    }
+
+    #[fuchsia::test]
+    async fn report_not_run_cases() {
+        let (shell_reporter, output) = ShellReporter::new_expose_writer_for_test();
+        let run_reporter = RunReporter::new(shell_reporter);
+        let suite_reporter = run_reporter.new_suite("test-suite").expect("create suite");
+        suite_reporter.started(Timestamp::Unknown).expect("suite started");
+
+        let case_reporter = suite_reporter.new_case("case-0", &CaseId(0)).expect("create case");
+        case_reporter.started(Timestamp::Unknown).expect("case started");
+        case_reporter.stopped(&ReportedOutcome::Passed, Timestamp::Unknown).expect("stop case");
+        case_reporter.finished().expect("case finished");
+        let case_reporter = suite_reporter.new_case("case-1", &CaseId(1)).expect("create case");
+        case_reporter.stopped(&ReportedOutcome::NotRun, Timestamp::Unknown).expect("stop case");
+        case_reporter.finished().expect("case finished");
+        suite_reporter.stopped(&ReportedOutcome::Timedout, Timestamp::Unknown).expect("stop suite");
+        suite_reporter.finished().expect("suite finished");
+
+        let mut expected = "Running test 'test-suite'\n".to_string();
+        expected.push_str("[RUNNING]\tcase-0\n");
+        expected.push_str("[PASSED]\tcase-0\n");
+        expected.push_str("[NOT_RUN]\tcase-1\n");
+        expected.push_str("\n");
+        expected.push_str("\nThe following test(s) were not run:\n");
+        expected.push_str("case-1\n");
+        expected.push_str("1 out of 1 tests passed...\n");
+        expected.push_str("test-suite completed with result: TIMED_OUT\n");
+        assert_eq!(String::from_utf8(output.lock().clone()).unwrap(), expected);
     }
 
     #[fuchsia::test]

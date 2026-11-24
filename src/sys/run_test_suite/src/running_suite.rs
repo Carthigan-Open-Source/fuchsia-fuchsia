@@ -368,9 +368,12 @@ pub(crate) async fn run_suite_and_collect_logs<F: Future<Output = ()> + Unpin>(
     for (_, test_case) in test_cases.into_iter() {
         let CollectedEntityState { reporter, name, lifecycle, artifact_tasks } = test_case;
         match (lifecycle, early_termination_outcome.clone()) {
-            (Lifecycle::Started | Lifecycle::Found, Some(early)) => {
-                // The suite run was either cancelled or timed out, and the case either started
-                // but did not complete or was never started.
+            (Lifecycle::Found, Some(_)) => {
+                // The suite run was either cancelled or timed out before this case started.
+                reporter.stopped(&output::ReportedOutcome::NotRun, Timestamp::Unknown)?;
+            }
+            (Lifecycle::Started, Some(early)) => {
+                // The suite run was either cancelled or timed out while this case was running.
                 reporter.stopped(&early.into(), Timestamp::Unknown)?;
             }
             (Lifecycle::Found, None) => {
@@ -1326,6 +1329,62 @@ mod test {
             assert!(suite.report.is_finished);
             assert!(suite.report.artifacts.is_empty());
             assert!(suite.report.directories.is_empty());
+        };
+
+        futures::future::join(serve_all_events_then_hang(stream, all_events), test_fut).await;
+    }
+
+    #[fuchsia::test]
+    async fn collect_events_timed_out_reports_unstarted_case_not_run() {
+        let (_stdout_write, stdout_read) = fidl::Socket::create_stream();
+        let all_events = vec![
+            suite_started_event(0),
+            case_found_event(100, 0, "running_case"),
+            case_started_event(200, 0),
+            case_stdout_event(300, 0, stdout_read),
+            case_found_event(400, 1, "unstarted_case"),
+        ];
+
+        let (proxy, stream) = create_proxy_and_stream::<ftest_manager::SuiteControllerMarker>();
+        let test_fut = async move {
+            let reporter = output::InMemoryReporter::new();
+            let run_reporter = output::RunReporter::new(reporter.clone());
+            let suite_reporter = run_reporter.new_suite("test-url").expect("create new suite");
+
+            let suite = RunningSuite::wait_for_start(WaitForStartArgs {
+                proxy,
+                max_severity_logs: None,
+                timeout: Some(std::time::Duration::from_secs(2)),
+                timeout_grace: std::time::Duration::ZERO,
+                max_pipelined: None,
+                no_cases_equals_success: None,
+            })
+            .await;
+            assert_eq!(
+                run_suite_and_collect_logs(
+                    suite,
+                    &suite_reporter,
+                    diagnostics::LogDisplayConfiguration::default(),
+                    futures::future::pending()
+                )
+                .await
+                .expect("collect results")
+                .outcome,
+                Outcome::Timedout,
+            );
+            suite_reporter.finished().expect("Reporter finished");
+
+            let reports = reporter.get_reports();
+            let outcome_of = |case_id| {
+                reports
+                    .iter()
+                    .find(|report| report.id == EntityId::Case { case: CaseId(case_id) })
+                    .unwrap()
+                    .report
+                    .outcome
+            };
+            assert_eq!(outcome_of(0), Some(output::ReportedOutcome::Timedout));
+            assert_eq!(outcome_of(1), Some(output::ReportedOutcome::NotRun));
         };
 
         futures::future::join(serve_all_events_then_hang(stream, all_events), test_fut).await;

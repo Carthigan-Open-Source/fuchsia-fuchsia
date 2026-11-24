@@ -26,6 +26,9 @@ const (
 	TestTimedOut     = "TIMEDOUT"
 	TestError        = "ERROR"
 	TestSkipped      = "SKIPPED"
+	TestNotRun       = "NOT_RUN"
+	TestCancelled    = "CANCELLED"
+	TestDidNotFinish = "DID_NOT_FINISH"
 
 	// Artifact types. This should match the list under `artifact_metadata.artifact_type`
 	// at //src/sys/run_test_suite/directory/schema/suite_summary.schema.json.

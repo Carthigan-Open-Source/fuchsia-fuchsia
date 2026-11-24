@@ -1056,6 +1056,8 @@ func processTestResult(runResult *ffxutil.TestRunResult, test testsharder.Test, 
 			status = runtests.TestAborted
 		case ffxutil.TestSkipped:
 			status = runtests.TestSkipped
+		case ffxutil.TestNotRun:
+			status = runtests.TestPrecluded
 		default:
 			status = runtests.TestFailure
 		}

@@ -14,7 +14,7 @@ import (
 
 var (
 	// ex: "[PASSED]	InlineDirTest.InlineDirPino"
-	trfTestCasePattern = regexp.MustCompile(`\[(PASSED|FAILED|INCONCLUSIVE|TIMED_OUT|ERROR|SKIPPED)\]\t(.*)$`)
+	trfTestCasePattern = regexp.MustCompile(`\[(PASSED|FAILED|INCONCLUSIVE|TIMED_OUT|ERROR|SKIPPED|DID_NOT_FINISH|CANCELLED|NOT_RUN)\]\t(.*)$`)
 	// ex: "[stderr - NodeManagerTest.TruncateExceptionCase]"
 	// Note that we don't try to parse for end of stderr, because the trf stdout always prints the real stderr msg
 	// after the matched trfTestCaseStderr pattern one line at a time.
@@ -126,6 +126,12 @@ func createTRFTestCase(caseName, result string) runtests.TestCaseResult {
 		status = runtests.TestFailure
 	case "SKIPPED":
 		status = runtests.TestSkipped
+	case "DID_NOT_FINISH", "CANCELLED":
+		// The case started but never reported a result.
+		status = runtests.TestFailure
+	case "NOT_RUN":
+		// The case never started because the suite stopped early.
+		status = runtests.TestPrecluded
 	}
 	return runtests.TestCaseResult{
 		DisplayName: caseName,

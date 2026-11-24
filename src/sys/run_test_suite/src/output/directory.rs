@@ -226,7 +226,7 @@ impl Reporter for DirectoryReporter {
         let mut entries = self.entries.lock();
         let entry =
             entries.get_mut(entity).expect("Outcome reported for an entity that does not exist");
-        entry.common.outcome = into_serializable_outcome(*outcome).into();
+        entry.common.outcome = into_serializable_outcome(entity, *outcome).into();
 
         if let (MonotonicTimer::Started { mono_start_time }, Timestamp::Given(mono_end_time)) =
             (&entry.timer, timestamp)
@@ -352,16 +352,21 @@ fn filename_for_type(artifact_type: &directory::ArtifactType) -> &'static str {
         }
     }
 }
-fn into_serializable_outcome(outcome: ReportedOutcome) -> directory::Outcome {
-    match outcome {
-        ReportedOutcome::Passed => directory::Outcome::Passed,
-        ReportedOutcome::Failed => directory::Outcome::Failed,
-        ReportedOutcome::Inconclusive => directory::Outcome::Inconclusive,
-        ReportedOutcome::Timedout => directory::Outcome::Timedout,
-        ReportedOutcome::Error => directory::Outcome::Error,
-        ReportedOutcome::Skipped => directory::Outcome::Skipped,
-        ReportedOutcome::Cancelled => directory::Outcome::Inconclusive,
-        ReportedOutcome::DidNotFinish => directory::Outcome::Inconclusive,
+fn into_serializable_outcome(entity: &EntityId, outcome: ReportedOutcome) -> directory::Outcome {
+    match (entity, outcome) {
+        (_, ReportedOutcome::Passed) => directory::Outcome::Passed,
+        (_, ReportedOutcome::Failed) => directory::Outcome::Failed,
+        (_, ReportedOutcome::Inconclusive) => directory::Outcome::Inconclusive,
+        (_, ReportedOutcome::Timedout) => directory::Outcome::Timedout,
+        (_, ReportedOutcome::Error) => directory::Outcome::Error,
+        (_, ReportedOutcome::Skipped) => directory::Outcome::Skipped,
+        (EntityId::Case { .. }, ReportedOutcome::Cancelled) => directory::Outcome::Cancelled,
+        (EntityId::Case { .. }, ReportedOutcome::DidNotFinish) => directory::Outcome::DidNotFinish,
+        (EntityId::Case { .. }, ReportedOutcome::NotRun) => directory::Outcome::NotRun,
+        (
+            EntityId::Suite | EntityId::TestRun,
+            ReportedOutcome::Cancelled | ReportedOutcome::DidNotFinish | ReportedOutcome::NotRun,
+        ) => directory::Outcome::Inconclusive,
     }
 }
 
@@ -382,6 +387,45 @@ mod test {
         for schema in SchemaVersion::all_variants() {
             test_fn(schema);
         }
+    }
+
+    #[fixture(version_variants)]
+    #[fuchsia::test]
+    fn unfinished_case_outcomes(version: SchemaVersion) {
+        let dir = tempdir().expect("create temp directory");
+        let run_reporter = RunReporter::new(
+            DirectoryReporter::new(dir.path().to_path_buf(), version).expect("create run reporter"),
+        );
+        let suite_reporter = run_reporter.new_suite("suite").expect("create suite reporter");
+        suite_reporter.started(Timestamp::Unknown).expect("start suite");
+        for (case_no, outcome) in
+            [ReportedOutcome::DidNotFinish, ReportedOutcome::Cancelled, ReportedOutcome::NotRun]
+                .iter()
+                .enumerate()
+        {
+            let case_reporter = suite_reporter
+                .new_case(&format!("case-{}", case_no), &CaseId(case_no as u32))
+                .expect("create case reporter");
+            case_reporter.stopped(outcome, Timestamp::Unknown).expect("stop case");
+        }
+        suite_reporter
+            .stopped(&ReportedOutcome::Cancelled, Timestamp::Unknown)
+            .expect("set suite outcome");
+        suite_reporter.finished().expect("record suite");
+        run_reporter
+            .stopped(&ReportedOutcome::DidNotFinish, Timestamp::Unknown)
+            .expect("set run outcome");
+        run_reporter.finished().expect("record run");
+
+        assert_run_result(
+            dir.path(),
+            &ExpectedTestRun::new(directory::Outcome::Inconclusive).with_suite(
+                ExpectedSuite::new("suite", directory::Outcome::Inconclusive)
+                    .with_case(ExpectedTestCase::new("case-0", directory::Outcome::DidNotFinish))
+                    .with_case(ExpectedTestCase::new("case-1", directory::Outcome::Cancelled))
+                    .with_case(ExpectedTestCase::new("case-2", directory::Outcome::NotRun)),
+            ),
+        );
     }
 
     #[fixture(version_variants)]

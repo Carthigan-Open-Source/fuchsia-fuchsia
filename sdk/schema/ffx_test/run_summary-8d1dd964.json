@@ -66,7 +66,10 @@
                                 "INCONCLUSIVE",
                                 "TIMEDOUT",
                                 "ERROR",
-                                "SKIPPED"
+                                "SKIPPED",
+                                "NOT_RUN",
+                                "CANCELLED",
+                                "DID_NOT_FINISH"
                             ]
                         },
                         {

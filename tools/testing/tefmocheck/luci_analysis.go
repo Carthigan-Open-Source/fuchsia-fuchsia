@@ -342,6 +342,11 @@ func applyStabilityVerdicts(dryRun bool, tests []runtests.TestDetails, failedTar
 		remainingFailedCases := 0
 		for j := range t.Cases {
 			tc := &t.Cases[j]
+			if tc.Status == runtests.TestPrecluded {
+				// Keep the suite unexonerated so that precluded cases are retried.
+				remainingFailedCases++
+				continue
+			}
 			if !runtests.IsFailure(tc.Status) || tc.Status == runtests.TestExonerated {
 				continue
 			}

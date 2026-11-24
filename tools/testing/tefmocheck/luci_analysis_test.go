@@ -181,6 +181,55 @@ func TestApplyStabilityExoneration(t *testing.T) {
 			},
 		},
 		{
+			name:   "active mode keeps suite FAIL when an unstable failing case precluded other cases",
+			dryRun: false,
+			inputTests: []runtests.TestDetails{
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/precluded.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{SuiteName: "SuiteC", CaseName: "FlakyCrash", Format: "GoogleTest", Status: runtests.TestFailure},
+							{SuiteName: "SuiteC", CaseName: "NeverRan", Format: "GoogleTest", Status: runtests.TestPrecluded},
+						},
+					},
+				},
+			},
+			respVariants: []*analysispb.TestVariantStabilityAnalysis{
+				{
+					TestId:    "fuchsia-pkg://fuchsia.com/pkg#meta/precluded.cm/SuiteC:FlakyCrash",
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true},
+				},
+				// Defensive: the precluded case is never queried, because
+				// IsFailure(TestPrecluded) is false. Marking it unstable checks
+				// that it still isn't exonerated if a verdict comes back.
+				{
+					TestId:    "fuchsia-pkg://fuchsia.com/pkg#meta/precluded.cm/SuiteC:NeverRan",
+					FlakeRate: &analysispb.TestVariantStabilityAnalysis_FlakeRate{IsMet: true},
+				},
+			},
+			wantRPCCalled: true,
+			wantTests: []runtests.TestDetails{
+				{
+					Name:   "fuchsia-pkg://fuchsia.com/pkg#meta/precluded.cm",
+					Status: runtests.TestFailure,
+					TestResult: runtests.TestResult{
+						Cases: []runtests.TestCaseResult{
+							{
+								SuiteName:              "SuiteC",
+								CaseName:               "FlakyCrash",
+								Format:                 "GoogleTest",
+								Status:                 runtests.TestExonerated,
+								ExonerationExplanation: "Exonerated by LUCI Analysis stability check (met flake_rate criteria).",
+								Tags:                   []build.TestTag{{Key: exonerationFlakeRateTagKey, Value: "true"}},
+							},
+							{SuiteName: "SuiteC", CaseName: "NeverRan", Format: "GoogleTest", Status: runtests.TestPrecluded},
+						},
+					},
+				},
+			},
+		},
+		{
 			name:   "dry-run mode preserves FAIL status and tags both exonerated (true) and non-exonerated (false) tests",
 			dryRun: true,
 			inputTests: []runtests.TestDetails{

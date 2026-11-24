@@ -39,6 +39,9 @@ enumerable_enum! {
         Timedout,
         Error,
         Skipped,
+        NotRun,
+        Cancelled,
+        DidNotFinish,
     }
 }
 

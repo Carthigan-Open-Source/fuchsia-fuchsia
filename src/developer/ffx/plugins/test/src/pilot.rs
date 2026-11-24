@@ -266,8 +266,13 @@ fn test_status_from(old_result: &str) -> TestStatus {
     match old_result {
         "SKIPPED" => TestStatus::Skip,
         "PASSED" | "FINISHED" => TestStatus::Pass,
-        "FAILED" => TestStatus::Fail,
-        "TIMED_OUT" | "DID_NOT_FINISH" | "STOPPED" => TestStatus::Abort,
+        // INCONCLUSIVE: older run_test_suite versions used it for any case that didn't complete
+        // (now CANCELLED / DID_NOT_FINISH); current versions still use it for a case that never
+        // started because the suite ended without a timeout or cancel (e.g. the suite crashed).
+        // Neither can be safely precluded, so treat it as a failure.
+        "FAILED" | "DID_NOT_FINISH" | "CANCELLED" | "INCONCLUSIVE" => TestStatus::Fail,
+        "TIMEDOUT" | "TIMED_OUT" | "STOPPED" => TestStatus::Abort,
+        "NOT_RUN" => TestStatus::Precluded,
         "ERROR" | "INTERNAL_ERROR" => TestStatus::InfraFail,
         _ => {
             eprintln!("UNRECOGNIZED LEGACY RESULT {}", old_result);
@@ -681,15 +686,24 @@ mod tests {
 
     #[test]
     fn test_status_from_legacy_result() {
-        assert_eq!(test_status_from("SKIPPED"), TestStatus::Skip);
-        assert_eq!(test_status_from("PASSED"), TestStatus::Pass);
-        assert_eq!(test_status_from("FAILED"), TestStatus::Fail);
-        assert_eq!(test_status_from("TIMED_OUT"), TestStatus::Abort);
-        assert_eq!(test_status_from("ERROR"), TestStatus::InfraFail);
-        assert_eq!(test_status_from("FINISHED"), TestStatus::Pass);
-        assert_eq!(test_status_from("DID_NOT_FINISH"), TestStatus::Abort);
-        assert_eq!(test_status_from("STOPPED"), TestStatus::Abort);
-        assert_eq!(test_status_from("INTERNAL_ERROR"), TestStatus::InfraFail);
-        assert_eq!(test_status_from("UNRECOGNIZED"), TestStatus::InfraFail);
+        let cases = [
+            ("SKIPPED", TestStatus::Skip),
+            ("PASSED", TestStatus::Pass),
+            ("FINISHED", TestStatus::Pass),
+            ("FAILED", TestStatus::Fail),
+            ("DID_NOT_FINISH", TestStatus::Fail),
+            ("CANCELLED", TestStatus::Fail),
+            ("INCONCLUSIVE", TestStatus::Fail),
+            ("TIMEDOUT", TestStatus::Abort),
+            ("TIMED_OUT", TestStatus::Abort),
+            ("STOPPED", TestStatus::Abort),
+            ("NOT_RUN", TestStatus::Precluded),
+            ("ERROR", TestStatus::InfraFail),
+            ("INTERNAL_ERROR", TestStatus::InfraFail),
+            ("UNRECOGNIZED", TestStatus::InfraFail),
+        ];
+        for (legacy_result, expected) in cases {
+            assert_eq!(test_status_from(legacy_result), expected, "legacy result {legacy_result}");
+        }
     }
 }

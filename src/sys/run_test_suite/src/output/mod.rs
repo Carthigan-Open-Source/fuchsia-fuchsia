@@ -170,6 +170,7 @@ pub enum ReportedOutcome {
     Skipped,
     Cancelled,
     DidNotFinish,
+    NotRun,
 }
 
 impl std::fmt::Display for ReportedOutcome {
@@ -183,6 +184,7 @@ impl std::fmt::Display for ReportedOutcome {
             Self::Skipped => "SKIPPED",
             Self::Cancelled => "CANCELLED",
             Self::DidNotFinish => "DID_NOT_FINISH",
+            Self::NotRun => "NOT_RUN",
         };
         write!(f, "{}", repr)
     }
