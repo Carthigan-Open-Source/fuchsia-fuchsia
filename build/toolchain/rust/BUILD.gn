@@ -95,17 +95,23 @@ rust_coverage_configs = [
 rust_instrumentation_configs =
     rust_coverage_configs + [ "//build/config/profile:profile-rust" ]
 
+# Each bootstrap stage populates a distinct `$root_gen_dir/${stage.name}`
+# sysroot directory via distribution_manifest_copy(), which records its source
+# `.rlib` paths in Ninja's depfile database (`.ninja_deps`).  If stages are
+# ever reordered or a crate moves to a later stage, any affected bootstrap
+# stage must use a new name so incremental builds do not inherit stale
+# `.ninja_deps` edges from the old layout and form a dependency cycle.
 stages = [
   {
-    name = "rust-bootstrap-empty"
+    name = "rust-bootstrap-0-empty"
 
     # This is the initial stage that never has any crates, just `target.json`.
     crates = []
   },
   {
-    name = "rust-bootstrap-builtins"
+    name = "rust-bootstrap-1-compiler-builtins"
 
-    # The two empty crates are built in this stage.  Neither needs any rlib.
+    # Built first against the empty sysroot; `#![no_core]` needs no rlibs.
     crates = [
       {
         # This is implicitly used by all compilations.
@@ -115,27 +121,17 @@ stages = [
         crate_root = "src/lib.rs"
         rust_sources = [ crate_root ]
       },
-      {
-        # This is used only when coverage / profile instrumentation is enabled.
-        name = "profiler_builtins"
-
-        # This just an empty crate, but upstream provides the stub source file.
-        # The upstream build.rs is adding in a copy of compiler-rt/lib/profile.
-        # But in custom situations //src/lib/llvm-profdata handles that instead.
-        crate_root = "$rustc_library_dir/$name/src/lib.rs"
-        rust_sources = [ crate_root ]
-      },
     ]
 
     # Disable instrumentation switches that require extra crates to exist
-    # already, like profiler_builtins itself.
+    # already, like profiler_builtins.
     remove_configs = rust_instrumentation_configs
 
     # The crate uses various special features.
     remove_configs += [ "//build/config/rust:no_features" ]
   },
   {
-    name = "rust-bootstrap-core"
+    name = "rust-bootstrap-2-core"
 
     # The core crate is built in this stage.  It may need the earlier crates.
     crates = [
@@ -151,6 +147,11 @@ stages = [
         # to use rustc parsing of `mod` et al to discover all the source files
         # used.
         rust_sources = [ "//build/rust/__SKIP_ENFORCEMENT__.rs" ]
+
+        # Avoid injecting profiler_builtins during PGO (`profile-rust`) builds,
+        # since profiler_builtins is built in the next stage after core.  LLVM
+        # IR PGO instrumentation of core itself remains enabled.
+        rustflags = [ "-Zno-profiler-runtime" ]
       },
     ]
 
@@ -161,6 +162,31 @@ stages = [
     # across all CPUs.
     remove_configs =
         rust_coverage_configs + [ "//build/config/rust:no_features" ]
+  },
+  {
+    name = "rust-bootstrap-3-profiler-builtins"
+
+    # Upstream profiler_builtins is `#![no_std]`, so it must be built after
+    # `core` and `compiler_builtins`.
+    crates = [
+      {
+        # This is used only when coverage / profile instrumentation is enabled.
+        name = "profiler_builtins"
+
+        # This is just an empty crate, and upstream provides the stub source.
+        # The upstream build.rs adds a copy of compiler-rt/lib/profile, whereas
+        # in custom situations //src/lib/llvm-profdata handles that instead.
+        crate_root = "$rustc_library_dir/$name/src/lib.rs"
+        rust_sources = [ crate_root ]
+      },
+    ]
+
+    # Disable instrumentation switches so profiler_builtins does not depend on
+    # itself.
+    remove_configs = rust_instrumentation_configs
+
+    # The crate uses various special features.
+    remove_configs += [ "//build/config/rust:no_features" ]
   },
   {
     name = "target"
@@ -289,7 +315,10 @@ foreach(stage, stages) {
       output_name = target_name
 
       rustenv = [ "RUSTC_BOOTSTRAP=$target_name" ]
-      rustflags = [ "--edition=2024" ]
+      if (!defined(rustflags)) {
+        rustflags = []
+      }
+      rustflags += [ "--edition=2024" ]
 
       # The custom target defined by the previous stage goes early in the list.
       # The default (final) custom target and a few other things come out.
