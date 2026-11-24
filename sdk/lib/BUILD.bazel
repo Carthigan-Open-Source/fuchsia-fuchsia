@@ -44,6 +44,7 @@ test_suite(
         "//sdk/lib/driver/fake-clock/rust:driver_fake_clock_tests",
         "//sdk/lib/driver/fake-mmio-reg/cpp:tests",
         "//sdk/lib/driver/fake-object/cpp:fake_object_test_package",
+        "//sdk/lib/driver/fake-pci/rust:tests",
         "//sdk/lib/driver/fake-pin/rust:fake_pin_tests",
         "//sdk/lib/driver/fake-platform-device/rust:tests",
         "//sdk/lib/driver/fake-powerdomain/rust:fake_powerdomain_tests",

@@ -9,6 +9,13 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "fuchsia",
     srcs = ["src/lib.rs"],
+    # GN sets `variant_asan` / `variant_hwasan` via `//build/config/sanitizers`.
+    # @bazel2gn:skip
+    crate_features = select({
+        "//build/bazel/config/variant_features/asan:true": ["variant_asan"],
+        "//build/bazel/config/variant_features/hwasan:true": ["variant_hwasan"],
+        "//conditions:default": [],
+    }),
     crate_name = "fuchsia",
     edition = "2024",
     proc_macro_deps = [
