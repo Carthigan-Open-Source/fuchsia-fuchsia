@@ -18,14 +18,14 @@ Components generally do not need to be concerned with which method is
 being used, client libraries abstract out the specific mechanism for
 hosting. Nearly all implementations will eventually use `Tree`.
 
-| Feature                | `fuchsia.inspect.Tree` | `VmoFile` | Description                                                                         |
-| ---------------------- | ---------------------- | --------- | ----------------------------------------------------------------------------------- |
-| Non-lazy values        | Yes                    | Yes       | Components may record values such as strings and integers.                          |
-| Lazy values            | Yes                    | No        | Components may generate values dynamically at read time.                            |
-| Mutable tree           | Yes                    | Yes       | Components may modify the values stored in their output.                            |
-| Post-mortem inspection | Yes                    | Yes       | The values recorded by a component are available after that component exits.        |
-| Low-latency snapshots  | Yes                    | Yes       | A full snapshot of the data can be obtained with low-latency.                       |
-| Consistent snapshots   | Yes\*                  | Yes       | The snapshot of the tree is guaranteed to represent its state at one point in time. |
+| Feature                | `fuchsia.inspect.Tree` | Description                                                                         |
+| ---------------------- | ---------------------- | ----------------------------------------------------------------------------------- |
+| Non-lazy values        | Yes                    | Components may record values such as strings and integers.                          |
+| Lazy values            | Yes                    | Components may generate values dynamically at read time.                            |
+| Mutable tree           | Yes                    | Components may modify the values stored in their output.                            |
+| Post-mortem inspection | Yes                    | The values recorded by a component are available after that component exits.        |
+| Low-latency snapshots  | Yes                    | A full snapshot of the data can be obtained with low-latency.                       |
+| Consistent snapshots   | Yes\*                  | The snapshot of the tree is guaranteed to represent its state at one point in time. |
 
 (\*: Each tree's snapshot is consistent, but inter-tree consistency is not guaranteed)
 
