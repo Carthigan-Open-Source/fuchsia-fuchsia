@@ -2,25 +2,56 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [],  # Include all tests in the package.
+    visibility = ["//sdk/lib:__pkg__"],
 )
 
-cc_library(
+fx_cc_library(
     name = "cpp",
     srcs = ["debug_server.cc"],
     hdrs = ["include/lib/driver/debug/cpp/debug_server.h"],
     includes = ["include"],
+    public_configs = [":includes"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
         "//sdk/fidl/fuchsia.driver.debug:fuchsia.driver.debug_cpp",
-        "@fuchsia_sdk//pkg/component_outgoing_cpp",
-        "@fuchsia_sdk//pkg/driver_outgoing_cpp",
-        "@fuchsia_sdk//pkg/fit",
-        "@fuchsia_sdk//pkg/stdcompat",
-        "@fuchsia_sdk//pkg/zx",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//zircon/system/ulib/zx",
     ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "cpp_test",
+    srcs = ["debug_server_test.cc"],
+    # Includes <src/lib/testing/...> relative to workspace root.
+    # @bazel2gn:skip
+    copts = ["-I."],
+    gn_output_name = "driver-debug-cpp-test",
+    deps = [
+        ":cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "driver-debug-cpp-test",
+    unit_tests = [":cpp_test"],
 )

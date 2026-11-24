@@ -109,13 +109,6 @@
             ]
         },
         {
-            "path": "sdk/lib/driver/debug/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "cpp"
-            ]
-        },
-        {
             "path": "sdk/lib/driver/mmio/testing/cpp/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

@@ -134,10 +134,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "sdk/lib/driver/debug/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "sdk/lib/driver/devicetree/testing/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },

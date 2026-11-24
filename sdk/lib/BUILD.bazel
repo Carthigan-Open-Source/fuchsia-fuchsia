@@ -36,6 +36,7 @@ test_suite(
         "//sdk/lib/device-watcher/rust:tests",
         "//sdk/lib/diagnostics/reader/cpp:tests",
         "//sdk/lib/diagnostics/reader/cpp/tests",
+        "//sdk/lib/driver/debug/cpp:tests",
         "//sdk/lib/driver/debug/rust:driver_debug_tests",
         "//sdk/lib/driver/devfs/cpp:tests",
         "//sdk/lib/driver/fake-bti/cpp:fake_bti_test_package",
