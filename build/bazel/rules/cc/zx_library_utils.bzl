@@ -124,15 +124,21 @@ def apply_common_zx_library_modifications(kwargs):
     # Convert any ":<library>.as-needed" targets in the private deps to the
     # library target.
     kwargs["implementation_deps"] = _get_main_targets_for_as_needed(kwargs["implementation_deps"])
-    if "fuchsia_implementation_deps" in kwargs and kwargs["fuchsia_implementation_deps"] != None:
-        fail("The zx macros do not currently support `fuchsia_implementation_deps`.")
+    fuchsia_impl_deps = []
+    if "fuchsia_implementation_deps" in kwargs:
+        kwargs["fuchsia_implementation_deps"] = _get_main_targets_for_as_needed(kwargs["fuchsia_implementation_deps"])
+        fuchsia_impl_deps = kwargs["fuchsia_implementation_deps"] or []
+
+    all_impl_deps = (kwargs["implementation_deps"] or []) + fuchsia_impl_deps
 
     # Convert any ":headers" or ":<library>.headers" targets in the public deps
     # to the library target.
     # Unlike other deps, "fuchsia_deps" is not supported by all of the macros.
     kwargs["deps"] = _get_main_targets_for_headers(kwargs["deps"], kwargs["implementation_deps"])
     if "fuchsia_deps" in kwargs:
-        kwargs["fuchsia_deps"] = _get_main_targets_for_headers(kwargs["fuchsia_deps"], kwargs["implementation_deps"])
+        kwargs["fuchsia_deps"] = _get_main_targets_for_headers(kwargs["fuchsia_deps"], all_impl_deps)
+    if "non_fuchsia_deps" in kwargs:
+        kwargs["non_fuchsia_deps"] = _get_main_targets_for_headers(kwargs["non_fuchsia_deps"], kwargs["implementation_deps"])
 
     # TODO(https://fxbug.dev/429377203): Add "//zircon/system/public" to
     # kwargs["deps"] when not Fuchsia.
@@ -148,6 +154,35 @@ def apply_common_zx_library_modifications(kwargs):
 
 # LINT.ThenChange(//build/zircon/zx_library.gni)
 
+def fold_zx_platform_deps(kwargs):
+    """Folds platform-specific zx dep attributes into `deps` and `implementation_deps` via `select()`.
+
+    Args:
+      kwargs: Macro keyword arguments dictionary, mutated to fold
+        `fuchsia_deps`, `non_fuchsia_deps`, and `fuchsia_implementation_deps`.
+
+    Returns:
+      The updated `kwargs` dictionary.
+    """
+    fuchsia_deps = kwargs.pop("fuchsia_deps", []) or []
+    non_fuchsia_deps = kwargs.pop("non_fuchsia_deps", []) or []
+    if fuchsia_deps or non_fuchsia_deps:
+        base_deps = kwargs.get("deps") or []
+        kwargs["deps"] = base_deps + select({
+            "@platforms//os:fuchsia": fuchsia_deps,
+            "//conditions:default": non_fuchsia_deps,
+        })
+
+    fuchsia_impl_deps = kwargs.pop("fuchsia_implementation_deps", []) or []
+    if fuchsia_impl_deps:
+        base_impl_deps = kwargs.get("implementation_deps") or []
+        kwargs["implementation_deps"] = base_impl_deps + select({
+            "@platforms//os:fuchsia": fuchsia_impl_deps,
+            "//conditions:default": [],
+        })
+
+    return kwargs
+
 # `apply_common_zx_library_modifications()` rewrites the labels in these
 # attributes, which requires plain lists. Inherited attributes of symbolic macros
 # are configurable, which turns even plain lists into `select()`s.
@@ -156,8 +191,23 @@ NON_CONFIGURABLE_DEPS_ATTRS = {
         doc = "Public dependencies. See `fx_cc_library()`.",
         configurable = False,
     ),
+    "fuchsia_deps": attr.label_list(
+        doc = "Public dependencies only when targeting Fuchsia. GN equivalent: `public_deps +=` inside `if (is_fuchsia) {}`.",
+        default = [],
+        configurable = False,
+    ),
+    "non_fuchsia_deps": attr.label_list(
+        doc = "Public dependencies only when not targeting Fuchsia. GN equivalent: `public_deps +=` inside `if (!is_fuchsia) {}`.",
+        default = [],
+        configurable = False,
+    ),
     "implementation_deps": attr.label_list(
         doc = "Private dependencies. See `fx_cc_library()`.",
+        configurable = False,
+    ),
+    "fuchsia_implementation_deps": attr.label_list(
+        doc = "Private dependencies only when targeting Fuchsia. GN equivalent: `deps +=` inside `if (is_fuchsia) {}`.",
+        default = [],
         configurable = False,
     ),
 }

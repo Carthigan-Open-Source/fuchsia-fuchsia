@@ -43,6 +43,19 @@ fx_cc_source_library_zx(
     deps = ["//sdk/lib/fit:headers"],
 )
 
+fx_cc_source_library_zx(
+    name = "test_source_library_platform_deps_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    fuchsia_deps = ["//sdk/lib/fit:headers"],
+    fuchsia_implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    non_fuchsia_deps = [
+        "//sdk/lib/fit:headers",
+        "//sdk/lib/stdcompat",
+    ],
+)
+
 fx_cc_static_library_zx(
     name = "test_static_library_zx",
     srcs = ["zx_lib.cc"],
@@ -71,6 +84,7 @@ filegroup(
         ":test_empty_shared_library",
         ":test_shared_library_static_libcxx_zx",
         ":test_shared_library_zx",
+        ":test_source_library_platform_deps_zx",
         ":test_source_library_zx",
         ":test_static_library_zx",
     ],

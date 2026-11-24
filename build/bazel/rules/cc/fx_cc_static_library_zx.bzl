@@ -15,6 +15,7 @@ load(
     "//build/bazel/rules/cc:zx_library_utils.bzl",
     "NON_CONFIGURABLE_DEPS_ATTRS",
     "apply_common_zx_library_modifications",
+    "fold_zx_platform_deps",
 )
 
 visibility(["//..."])
@@ -33,6 +34,7 @@ def _fx_cc_static_library_zx_impl(
     # LINT.ThenChange(//build/zircon/zx_library.gni)
 
     kwargs = apply_common_zx_library_modifications(kwargs)
+    kwargs = fold_zx_platform_deps(kwargs)
 
     # `fx_cc_static_library_zx()` creates an in-tree static library, so it
     # wraps `fx_cc_library()` (which wraps `cc_library()`), NOT

@@ -484,9 +484,26 @@ var fxCcBinaryAttrMap = mustMergeMaps(mustMergeMaps(ccBinAttrMap, buildFlagsAttr
 	"gn_output_name": "output_name",
 })
 
+// platformDepsAttrMap maps conditional platform dependency attributes used by
+// IDK rules and `fx_cc_*_zx()` macros to GN parameters.
+var platformDepsAttrMap = map[string]string{
+	// This renames the variables, but they must be made a `+=` inside a
+	// conditional block in `attrAssignmentToGN()`. The default
+	// platform-independent variable must be specified before these variables
+	// in the `BUILD.bazel` file. This may require using
+	// `# buildifier: leave-alone` above the macro.
+	"fuchsia_deps":                "public_deps",
+	"fuchsia_implementation_deps": "deps",
+	"non_fuchsia_deps":            "public_deps",
+}
+
 // fxCcLibAttrMap maps from attribute names in `fx_cc_library()` to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
 var fxCcLibAttrMap = mustMergeMaps(ccLibAttrMap, buildFlagsAttrMap)
+
+// fxCcZxAttrMap maps from attribute names in `fx_cc_*_zx()` macros to GN `zx_library()`
+// parameter names.
+var fxCcZxAttrMap = mustMergeMaps(fxCcLibAttrMap, platformDepsAttrMap)
 
 // fxCcSharedLibAttrMap maps from attribute names in `fx_cc_shared_library()`
 // to GN `shared_library()` parameter names. This map only includes attributes
@@ -577,19 +594,10 @@ var bindLibraryAttrMap = map[string]string{
 
 // idkAttrMap maps from attribute name in Bazel IDK rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
-var idkAttrMap = map[string]string{
+var idkAttrMap = mustMergeMaps(map[string]string{
 	"api_area":      "sdk_area",
 	"api_file_path": "api",
 	"idk_name":      "sdk_name",
-
-	// This renames the variables, but they must be made a `+=` inside a
-	// conditional block in `attrAssignmentToGN()`. The default
-	// platform-independent variable must be specified before these variables
-	// in the `BUILD.bazel` file. This may require using
-	// `# buildifier: leave-alone` above the macro.
-	"fuchsia_deps":                "public_deps",
-	"fuchsia_implementation_deps": "deps",
-	"non_fuchsia_deps":            "public_deps",
 
 	// These are not identical because files in `hdrs_for_internal_use` need
 	// to be added to GN's `public` as well. This takes care of populating
@@ -600,7 +608,7 @@ var idkAttrMap = map[string]string{
 	// Dependencies that are not reflected in the IDK, such as verification targets.
 	// Supported by `idk_cc_source_library()`.
 	"non_idk_implementation_deps": "non_sdk_deps",
-}
+}, platformDepsAttrMap)
 
 // Lists of attribute names that are specific to Fuchsia and non-Fuchsia builds.
 // These are used to add appropriate conditions in the GN file.
@@ -738,10 +746,10 @@ var attrMapsByRules = map[string]map[string]string{
 	"vulkan_test":           fxCcBinaryAttrMap,
 
 	// C++ Zircon
-	// These macros wrap `fx_cc_library()` and support `build_flags`.
-	"fx_cc_shared_library_zx": fxCcLibAttrMap,
-	"fx_cc_source_library_zx": fxCcLibAttrMap,
-	"fx_cc_static_library_zx": fxCcLibAttrMap,
+	// These macros wrap `fx_cc_library()` and support `build_flags` and platform dep attributes.
+	"fx_cc_shared_library_zx": fxCcZxAttrMap,
+	"fx_cc_source_library_zx": fxCcZxAttrMap,
+	"fx_cc_static_library_zx": fxCcZxAttrMap,
 
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,

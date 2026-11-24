@@ -2639,6 +2639,46 @@ fuchsia_unittest_package("foo-test-pkg") {
 }`,
 		},
 		{
+			name: "fx_cc_source_library_zx platform deps",
+			bazel: `fx_cc_source_library_zx(
+	name = "zx_lib",
+	includes = ["include"],
+	deps = ["//zircon/system/ulib/fbl"],
+	fuchsia_deps = ["//src/storage/lib/block_client/cpp:interface"],
+	non_fuchsia_deps = ["//zircon/system/ulib/fbl:headers"],
+	implementation_deps = ["//zircon/system/ulib/fit"],
+	fuchsia_implementation_deps = ["//zircon/system/ulib/zx"],
+)
+`,
+			wantGN: `zx_library("zx_lib") {
+	includes = [
+		"include",
+	]
+	public_deps = [
+		"//zircon/system/ulib/fbl",
+	]
+	if (is_fuchsia) {
+		public_deps += [
+			"//src/storage/lib/block_client/cpp:interface",
+		]
+	}
+	if (!is_fuchsia) {
+		public_deps += [
+			"//zircon/system/ulib/fbl:headers",
+		]
+	}
+	deps = [
+		"//zircon/system/ulib/fit",
+	]
+	if (is_fuchsia) {
+		deps += [
+			"//zircon/system/ulib/zx",
+		]
+	}
+	sdk = "source"
+}`,
+		},
+		{
 			name: "C++ binary includes conversion and library includes omission",
 			bazel: `cc_binary(
 	name = "cc_bin",

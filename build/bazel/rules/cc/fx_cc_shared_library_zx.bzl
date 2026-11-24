@@ -15,6 +15,7 @@ load(
     "//build/bazel/rules/cc:zx_library_utils.bzl",
     "NON_CONFIGURABLE_DEPS_ATTRS",
     "apply_common_zx_library_modifications",
+    "fold_zx_platform_deps",
 )
 
 visibility(["//..."])
@@ -33,6 +34,7 @@ def _fx_cc_shared_library_zx_impl(
     # LINT.ThenChange(//build/zircon/zx_library.gni)
 
     kwargs = apply_common_zx_library_modifications(kwargs)
+    kwargs = fold_zx_platform_deps(kwargs)
 
     # TODO(https://fxbug.dev/421888626): Use `fx_cc_shared_library()`.
     fx_cc_library(
