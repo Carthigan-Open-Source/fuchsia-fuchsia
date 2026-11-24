@@ -34,9 +34,13 @@ template("fuchsia_driver_dml") {
     _disable_autobind = invoker.disable_autobind
   }
 
-  assert(
-      !_disable_autobind || !defined(invoker.golden_bind),
-      "Cannot specify golden_bind for '${_driver_name}' when disable_autobind = true")
+  # TODO(https://fxbug.dev/584335219): Remove once callers stop passing
+  # golden_cml and golden_bind.
+  not_needed(invoker,
+             [
+               "golden_cml",
+               "golden_bind",
+             ])
 
   compiled_action(_action_target) {
     forward_variables_from(invoker,
@@ -54,7 +58,7 @@ template("fuchsia_driver_dml") {
     outputs = [
       "$target_gen_dir/${_driver_name}_parser.h",
       "$target_gen_dir/${_driver_name}_parser.cc",
-      "$target_gen_dir/${_driver_name}.cml.raw",
+      "$target_gen_dir/${_driver_name}.cml",
       "$target_gen_dir/${_driver_name}_parser.rs",
     ]
 
@@ -82,63 +86,6 @@ template("fuchsia_driver_dml") {
     }
   }
 
-  compiled_action("${_action_target}_format_cml") {
-    forward_variables_from(invoker,
-                           [
-                             "applicable_licenses",
-                             "testonly",
-                           ])
-    tool = "//tools/cmc:cmc"
-    tool_output_name = "cmc"
-    inputs = [ "$target_gen_dir/${_driver_name}.cml.raw" ]
-    outputs = [ "$target_gen_dir/${_driver_name}.cml" ]
-    args = [
-      "format",
-      "-o",
-      rebase_path(outputs[0], root_build_dir),
-      rebase_path(inputs[0], root_build_dir),
-    ]
-    public_deps = [ ":${_action_target}" ]
-  }
-
-  _golden_cml = "meta/${_driver_name}.cml"
-  if (defined(invoker.golden_cml)) {
-    _golden_cml = invoker.golden_cml
-  }
-
-  _comparisons = [
-    {
-      golden = _golden_cml
-      candidate = "$target_gen_dir/${_driver_name}.cml"
-    },
-  ]
-
-  if (!_disable_autobind) {
-    _golden_bind = "meta/${_driver_name}.bind"
-    if (defined(invoker.golden_bind)) {
-      _golden_bind = invoker.golden_bind
-    }
-    _comparisons += [
-      {
-        golden = _golden_bind
-        candidate = "$target_gen_dir/${_driver_name}.bind"
-      },
-    ]
-  }
-
-  golden_files("${_action_target}_golden") {
-    forward_variables_from(invoker, [ "testonly" ])
-    visibility = [
-      ":${_action_target}_manifest",
-      ":${_action_target}_manifest_merge",
-    ]
-    comparisons = _comparisons
-    public_deps = [
-      ":${_action_target}",
-      ":${_action_target}_format_cml",
-    ]
-  }
-
   _component_name = _driver_name
   if (defined(invoker.component_name)) {
     _component_name = invoker.component_name
@@ -154,7 +101,7 @@ template("fuchsia_driver_dml") {
                            ])
     component_name = _component_name
     manifest = "$target_gen_dir/${_driver_name}.cml"
-    deps = [ ":${_action_target}_golden" ]
+    deps = [ ":${_action_target}" ]
   }
 }
 
@@ -258,6 +205,14 @@ template("fuchsia_board_dml") {
   _action_target = target_name
   _board_name = invoker.board_name
 
+  # TODO(https://fxbug.dev/584335219): Remove once callers stop passing
+  # golden_cml and golden_bind.
+  not_needed(invoker,
+             [
+               "golden_cml",
+               "golden_bind",
+             ])
+
   compiled_action(_action_target) {
     forward_variables_from(invoker,
                            [
@@ -278,7 +233,7 @@ template("fuchsia_board_dml") {
     outputs = [
       "$target_gen_dir/board-config.fidl",
       "$target_gen_dir/${_board_name}.bind",
-      "$target_gen_dir/${_board_name}.cml.raw",
+      "$target_gen_dir/${_board_name}.cml",
     ]
 
     args = [
@@ -293,56 +248,6 @@ template("fuchsia_board_dml") {
     ]
   }
 
-  compiled_action("${_action_target}_format_cml") {
-    forward_variables_from(invoker,
-                           [
-                             "applicable_licenses",
-                             "testonly",
-                           ])
-    tool = "//tools/cmc:cmc"
-    tool_output_name = "cmc"
-    inputs = [ "$target_gen_dir/${_board_name}.cml.raw" ]
-    outputs = [ "$target_gen_dir/${_board_name}.cml" ]
-    args = [
-      "format",
-      "-o",
-      rebase_path(outputs[0], root_build_dir),
-      rebase_path(inputs[0], root_build_dir),
-    ]
-    public_deps = [ ":${_action_target}" ]
-  }
-
-  _golden_bind = "meta/${_board_name}.bind"
-  if (defined(invoker.golden_bind)) {
-    _golden_bind = invoker.golden_bind
-  }
-  _golden_cml = "meta/${_board_name}.cml"
-  if (defined(invoker.golden_cml)) {
-    _golden_cml = invoker.golden_cml
-  }
-
-  golden_files("${_action_target}_golden") {
-    forward_variables_from(invoker, [ "testonly" ])
-    visibility = [
-      ":${_action_target}_manifest",
-      ":${_action_target}_manifest_merge",
-    ]
-    comparisons = [
-      {
-        golden = _golden_bind
-        candidate = "$target_gen_dir/${_board_name}.bind"
-      },
-      {
-        golden = _golden_cml
-        candidate = "$target_gen_dir/${_board_name}.cml"
-      },
-    ]
-    public_deps = [
-      ":${_action_target}",
-      ":${_action_target}_format_cml",
-    ]
-  }
-
   # Generate manifest target
   fuchsia_component_manifest("${_action_target}_manifest") {
     forward_variables_from(invoker,
@@ -353,7 +258,7 @@ template("fuchsia_board_dml") {
                            ])
     component_name = _board_name
     manifest = "$target_gen_dir/${_board_name}.cml"
-    deps = [ ":${_action_target}_golden" ]
+    deps = [ ":${_action_target}" ]
   }
 }
 
