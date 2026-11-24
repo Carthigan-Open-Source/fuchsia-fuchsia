@@ -86,7 +86,6 @@ test_suite(
 )
 
 # LINT.IfChange(netstack3_configs)
-# @bazel2gn:skip
 build_flags(
     name = "netstack3_configs",
     # TODO(https://fxbug.dev/556328773): Remove -Znext-solver=coherence once
@@ -103,8 +102,6 @@ build_flags(
 )
 # LINT.ThenChange(BUILD.gn:netstack3_configs)
 
-# LINT.IfChange(netstack3_debug_configs)
-# @bazel2gn:skip
 build_flags(
     name = "netstack3_debug_configs",
     subflags = [
@@ -117,7 +114,6 @@ build_flags(
         "//build/config/lto:thinlto-if-compatible",
     ] if is_debug else [],
 )
-# LINT.ThenChange(BUILD.gn:netstack3_debug_configs)
 
 rustc_check_cfg_build_flags(
     name = "check_cfg_flags",
@@ -125,7 +121,6 @@ rustc_check_cfg_build_flags(
     features = ["instrumented"],
 )
 
-# @bazel2gn:transformer=deps
 _COMMON_DEPS = [
     ":config_lib",
     "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
@@ -217,12 +212,10 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:zerocopy",
 ]
 
-# @bazel2gn:transformer=deps
 _COMMON_PROC_MACRO_DEPS = [
     "//third_party/rust_crates/vendor:derivative",
 ]
 
-# @bazel2gn:transformer=deps
 _COMMON_TEST_DEPS = [
     "//src/connectivity/network/netstack3/core:netstack3-core-testutils",
     "//src/connectivity/network/testing/ebpf_test_util",
@@ -238,7 +231,6 @@ _COMMON_TEST_DEPS = [
     "//third_party/rust_crates/vendor:test-case",
 ]
 
-# @bazel2gn:transformer=deps
 _COMMON_TEST_PROC_MACRO_DEPS = [
     "//src/connectivity/lib/ip-test-macro",
     "//src/lib/testing/fixture",
@@ -313,7 +305,6 @@ _COMMON_SRCS = [
 ]
 
 # Profile the binary build when requested.
-# @bazel2gn:raw_attribute:if (netstack3_profile_rustc) { configs += [ ":compiler_profile" ] }
 rustc_binary(
     name = "bin",
     srcs = _COMMON_SRCS,
@@ -428,9 +419,6 @@ fx_component_manifest(
     manifest = "meta/netstack3_prod.cml",
 )
 
-# Preserve GN package-private visibility for the hand-written
-# fuchsia_package("netstack3") above the sentinel.
-# @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component(
     name = "component",
     compiled_manifest = ":component_manifest",
@@ -449,7 +437,6 @@ fuchsia_structured_config_rust_lib(
     crate_name = "ns3_config",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-for-tests_manifest",
     component_name = "netstack3",
@@ -461,7 +448,6 @@ fx_component_manifest(
 )
 
 # A stand-in for :component to use for tests.
-# @bazel2gn:skip
 fx_component(
     name = "component-for-tests",
     testonly = True,
@@ -483,7 +469,6 @@ fx_package(
     ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-debug_manifest",
     component_name = "netstack3-debug",
@@ -496,7 +481,6 @@ fx_component_manifest(
 
 # Component with debugging instrumentation enabled. This should be used for
 # tests but not benchmarks.
-# @bazel2gn:skip
 fx_component(
     name = "component-debug",
     testonly = True,
@@ -517,7 +501,6 @@ fx_package(
     ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-debug-less-logs_manifest",
     component_name = "netstack3-debug",
@@ -530,7 +513,6 @@ fx_component_manifest(
 
 # A stand-in for :component-debug to use for tests that need to avoid logging as
 # verbosely to avoid timing out in infra.
-# @bazel2gn:skip
 fx_component(
     name = "component-debug-less-logs",
     testonly = True,
@@ -546,7 +528,6 @@ fx_package(
     components = [":component-debug-less-logs"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-conformance_manifest",
     component_name = "netstack3-conformance",
@@ -559,7 +540,6 @@ fx_component_manifest(
 
 # Component with debugging instrumentation enabled and opaque IIDs disabled for
 # convenience in conformance testing.
-# @bazel2gn:skip
 fx_component(
     name = "component-conformance",
     testonly = True,
