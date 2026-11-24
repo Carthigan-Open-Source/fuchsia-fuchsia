@@ -7,10 +7,12 @@ use component_debug::doctor::RouteReport;
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_realm_query, connect_to_route_validator};
-use ffx_component_doctor_args::DoctorCommand;
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::DoctorCommand;
 
 #[derive(FfxTool)]
 pub struct DoctorTool {
@@ -18,8 +20,6 @@ pub struct DoctorTool {
     cmd: DoctorCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(DoctorTool);
 
 impl FfxMain for DoctorTool {
     type Writer = MachineWriter<Vec<RouteReport>>;

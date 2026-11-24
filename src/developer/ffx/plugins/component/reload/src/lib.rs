@@ -5,10 +5,12 @@
 use component_debug_fdomain::cli::reload_cmd;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_reload_args::ReloadComponentCommand;
 use ffx_writer::SimpleWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ReloadComponentCommand;
 
 #[derive(FfxTool)]
 pub struct ReloadTool {
@@ -16,8 +18,6 @@ pub struct ReloadTool {
     cmd: ReloadComponentCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(ReloadTool);
 
 impl FfxMain for ReloadTool {
     type Writer = SimpleWriter;

@@ -7,10 +7,12 @@ use component_debug::route::RouteReport;
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs;
-use ffx_component_route_args::RouteCommand;
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::RouteCommand;
 
 #[derive(FfxTool)]
 pub struct RouteTool {
@@ -18,8 +20,6 @@ pub struct RouteTool {
     cmd: RouteCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(RouteTool);
 
 impl FfxMain for RouteTool {
     type Writer = MachineWriter<Vec<RouteReport>>;

@@ -6,10 +6,12 @@ use component_debug::copy::copy_cmd;
 use component_debug_fdomain as component_debug;
 use errors::ffx_bail;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_copy_args::CopyComponentCommand;
 use ffx_writer::SimpleWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::CopyComponentCommand;
 
 #[derive(FfxTool)]
 pub struct CopyTool {
@@ -17,8 +19,6 @@ pub struct CopyTool {
     cmd: CopyComponentCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(CopyTool);
 
 impl FfxMain for CopyTool {
     type Writer = SimpleWriter;

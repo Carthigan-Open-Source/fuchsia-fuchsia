@@ -6,11 +6,13 @@ use component_debug_fdomain::cli::explore_cmd;
 use errors::ffx_error;
 use fdomain_fuchsia_dash::LauncherProxy;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_explore_args::ExploreComponentCommand;
 use ffx_writer::MachineWriter;
 use fho::{FfxMain, FfxTool};
 use socket_to_stdio::Stdout;
 use target_holders::{RemoteControlProxyHolder, moniker};
+
+mod args;
+pub use args::ExploreComponentCommand;
 
 #[derive(FfxTool)]
 pub struct ExploreTool {
@@ -20,8 +22,6 @@ pub struct ExploreTool {
     #[with(moniker("/core/debug-dash-launcher"))]
     dash_launcher: LauncherProxy,
 }
-
-fho::embedded_plugin!(ExploreTool);
 
 // TODO(b/296310353): This plugin needs E2E tests.
 impl FfxMain for ExploreTool {

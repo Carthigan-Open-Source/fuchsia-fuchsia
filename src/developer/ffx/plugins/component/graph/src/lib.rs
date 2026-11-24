@@ -6,10 +6,12 @@ use component_debug::cli::{GraphResult, graph_cmd};
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_graph_args::ComponentGraphCommand;
 use ffx_writer::MachineWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentGraphCommand;
 
 #[derive(FfxTool)]
 pub struct GraphTool {
@@ -17,8 +19,6 @@ pub struct GraphTool {
     cmd: ComponentGraphCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(GraphTool);
 
 impl FfxMain for GraphTool {
     type Writer = MachineWriter<GraphResult>;

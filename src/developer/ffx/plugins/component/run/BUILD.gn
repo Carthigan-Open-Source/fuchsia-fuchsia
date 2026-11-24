@@ -42,46 +42,19 @@ if (is_host) {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-ffx_plugin("ffx_component_run") {
-  sources = [ "src/lib.rs" ]
-  args_deps = [
-    "//src/developer/ffx/core:lib",
-    "//src/lib/fuchsia-url",
-    "//src/sys/lib/component_debug:component_debug_fdomain",
-    "//src/sys/lib/moniker",
-    "//third_party/rust_crates:argh",
-  ]
-  args_sources = [ "src/args.rs" ]
-  edition = "2024"
-  sdk_category = "not-yet-specified"
-  version = "0.1.0"
-  visibility = [
-    ":*",
-    "//src/developer/ffx/plugins/component:*",
-  ]
-  deps = [
-    "//src/developer/ffx/config:lib",
-    "//src/developer/ffx/lib/errors:lib",
-    "//src/developer/ffx/lib/fho:lib",
-    "//src/developer/ffx/lib/target/connector:lib",
-    "//src/developer/ffx/lib/target/holders:lib",
-    "//src/developer/ffx/lib/writer:lib",
-    "//src/developer/ffx/plugins/component/common:ffx_component",
-    "//src/developer/ffx/plugins/log:ffx_log",
-    "//src/developer/ffx/plugins/log:ffx_log_args",
-    "//src/diagnostics/lib/log-command:log-command_fdomain",
-    "//src/sys/lib/cm_rust",
-    "//src/sys/lib/component_debug:component_debug_fdomain",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:futures",
-  ]
-}
 if (is_host) {
-  rustc_test("ffx_component_run_test") {
-    sources = [ "src/lib.rs" ]
+  rustc_library("lib") {
+    sources = [
+      "src/args.rs",
+      "src/lib.rs",
+    ]
+    crate_name = "ffx_component_run"
     edition = "2024"
+    visibility = [
+      ":*",
+      "//src/developer/ffx/plugins/component:*",
+    ]
     deps = [
-      ":ffx_component_run_args",
       "//src/developer/ffx/config:lib",
       "//src/developer/ffx/lib/errors:lib",
       "//src/developer/ffx/lib/fho:lib",
@@ -92,9 +65,40 @@ if (is_host) {
       "//src/developer/ffx/plugins/log:ffx_log",
       "//src/developer/ffx/plugins/log:ffx_log_args",
       "//src/diagnostics/lib/log-command:log-command_fdomain",
+      "//src/lib/fuchsia-url",
       "//src/sys/lib/cm_rust",
       "//src/sys/lib/component_debug:component_debug_fdomain",
+      "//src/sys/lib/moniker",
       "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:argh",
+      "//third_party/rust_crates:futures",
+    ]
+  }
+}
+if (is_host) {
+  rustc_test("ffx_component_run_test") {
+    sources = [
+      "src/args.rs",
+      "src/lib.rs",
+    ]
+    edition = "2024"
+    deps = [
+      "//src/developer/ffx/config:lib",
+      "//src/developer/ffx/lib/errors:lib",
+      "//src/developer/ffx/lib/fho:lib",
+      "//src/developer/ffx/lib/target/connector:lib",
+      "//src/developer/ffx/lib/target/holders:lib",
+      "//src/developer/ffx/lib/writer:lib",
+      "//src/developer/ffx/plugins/component/common:ffx_component",
+      "//src/developer/ffx/plugins/log:ffx_log",
+      "//src/developer/ffx/plugins/log:ffx_log_args",
+      "//src/diagnostics/lib/log-command:log-command_fdomain",
+      "//src/lib/fuchsia-url",
+      "//src/sys/lib/cm_rust",
+      "//src/sys/lib/component_debug:component_debug_fdomain",
+      "//src/sys/lib/moniker",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:argh",
       "//third_party/rust_crates:futures",
     ]
   }

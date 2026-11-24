@@ -8,7 +8,6 @@ use component_debug::query::get_cml_moniker_from_query;
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_start_args::ComponentStartCommand;
 use ffx_config::EnvironmentContext;
 use ffx_writer::VerifiedMachineWriter;
 use ffx_zxdb::Debugger;
@@ -17,6 +16,9 @@ use moniker::Moniker;
 use schemars::JsonSchema;
 use serde::Serialize;
 use target_holders::{RemoteControlProxyHolder, moniker as moniker_helper};
+
+mod args;
+pub use args::ComponentStartCommand;
 
 #[derive(Serialize, JsonSchema)]
 pub struct StartResult {
@@ -35,8 +37,6 @@ pub struct StartTool {
 
     context: EnvironmentContext,
 }
-
-fho::embedded_plugin!(StartTool);
 
 impl FfxMain for StartTool {
     type Writer = VerifiedMachineWriter<StartResult>;

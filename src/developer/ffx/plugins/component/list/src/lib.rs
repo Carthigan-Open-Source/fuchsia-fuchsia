@@ -6,12 +6,14 @@ use component_debug_fdomain::cli::{list_cmd_print, list_cmd_serialized};
 use component_debug_fdomain::realm::Instance;
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_list_args::ComponentListCommand;
 use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
 use fho::{FfxMain, FfxTool};
 use schemars::JsonSchema;
 use serde::Serialize;
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentListCommand;
 
 #[derive(FfxTool)]
 pub struct ListTool {
@@ -19,8 +21,6 @@ pub struct ListTool {
     cmd: ComponentListCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(ListTool);
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -58,8 +58,6 @@ mod test {
 
     use anyhow::Result;
     use component_debug_fdomain::realm::ResolvedInfo;
-
-    use ffx_component_list_args::ComponentListCommand;
     use ffx_writer::{Format, TestBuffers};
     use fho::FfxMain;
 

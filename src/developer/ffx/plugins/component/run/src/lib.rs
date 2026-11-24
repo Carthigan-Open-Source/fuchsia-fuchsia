@@ -12,7 +12,6 @@ use ffx_component::rcs::{
     connect_to_lifecycle_controller, connect_to_realm_query, connect_to_route_validator,
 };
 use ffx_component::server::{DefaultPackageServerRunner, maybe_start_server};
-use ffx_component_run_args::RunComponentCommand;
 use ffx_config::EnvironmentContext;
 use ffx_log::log_impl;
 use ffx_log_args::LogCommand;
@@ -22,6 +21,9 @@ use futures::FutureExt;
 use log_command_fdomain::{LogEntry, LogFilterArgs};
 use std::io::Write;
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::RunComponentCommand;
 
 async fn cmd_impl(
     ctx: &EnvironmentContext,
@@ -112,8 +114,6 @@ pub struct RunTool {
     connector: target_connector::Connector<RemoteControlProxyHolder>,
     context: EnvironmentContext,
 }
-
-fho::embedded_plugin!(RunTool);
 
 impl FfxMain for RunTool {
     type Writer = MachineWriter<LogEntry>;

@@ -8,7 +8,6 @@ use component_debug_fdomain::query::get_cml_moniker_from_query;
 use fdomain_fuchsia_sys2 as fsys;
 use ffx_command_error::{Error, user_error};
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_destroy_args::DestroyComponentCommand;
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
 use fho::{FfxContext, FfxMain, FfxTool};
 use moniker::Moniker;
@@ -17,14 +16,15 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use target_holders::RemoteControlProxyHolder;
 
+mod args;
+pub use args::DestroyComponentCommand;
+
 #[derive(FfxTool)]
 pub struct DestroyTool {
     #[command]
     cmd: DestroyComponentCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(DestroyTool);
 
 #[derive(JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -8,7 +8,6 @@ use component_debug::realm::{Runtime, get_runtime};
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_debug_args::ComponentDebugCommand;
 use ffx_config::EnvironmentContext;
 use ffx_writer::{MachineWriter, ToolIO};
 use ffx_zxdb::Debugger;
@@ -16,6 +15,9 @@ use fho::{FfxMain, FfxTool, deferred};
 use serde::Serialize;
 use target_holders::{RemoteControlProxyHolder, moniker};
 use zx_types::zx_koid_t;
+
+mod args;
+pub use args::ComponentDebugCommand;
 
 #[derive(Serialize)]
 pub struct DebugResult {
@@ -35,8 +37,6 @@ pub struct DebugTool {
 
     context: EnvironmentContext,
 }
-
-fho::embedded_plugin!(DebugTool);
 
 async fn get_job_koid(runtime: &Runtime) -> Result<zx_koid_t> {
     match runtime {

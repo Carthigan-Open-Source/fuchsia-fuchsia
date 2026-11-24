@@ -6,18 +6,19 @@ use component_debug_fdomain::cli::show::ShowCmdInstance;
 use component_debug_fdomain::cli::{show_cmd_print, show_cmd_serialized};
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_show_args::ComponentShowCommand;
 use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentShowCommand;
+
 #[derive(FfxTool)]
 pub struct ShowTool {
     #[command]
     cmd: ComponentShowCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(ShowTool);
 
 impl FfxMain for ShowTool {
     type Writer = VerifiedMachineWriter<ShowCmdInstance>;

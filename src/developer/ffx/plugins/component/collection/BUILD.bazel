@@ -2,21 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-ffx_plugin(
-    name = "ffx_component_collection",
-    srcs = ["src/lib.rs"],
-    args_deps = [
-        "//src/developer/ffx/core:lib",
-        "//third_party/rust_crates/vendor:argh",
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/args.rs",
+        "src/lib.rs",
     ],
-    args_srcs = ["src/args.rs"],
+    crate_name = "ffx_component_collection",
     edition = "2024",
-    sdk_category = "not-yet-specified",
-    version = "0.1.0",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/developer/ffx/plugins/component:__pkg__"],
     deps = [
         "//src/developer/ffx/lib/errors:lib",
@@ -25,5 +24,6 @@ ffx_plugin(
         "//src/developer/ffx/lib/writer:lib",
         "//src/developer/ffx/plugins/component/common:ffx_component",
         "//src/sys/lib/component_debug:component_debug_fdomain",
+        "//third_party/rust_crates/vendor:argh",
     ],
 )

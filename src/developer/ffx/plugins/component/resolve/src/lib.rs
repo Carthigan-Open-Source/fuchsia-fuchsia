@@ -5,12 +5,14 @@
 use component_debug_fdomain::cli::resolve_cmd;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_resolve_args::ComponentResolveCommand;
 use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxMain, FfxTool};
 use schemars::JsonSchema;
 use serde::Serialize;
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentResolveCommand;
 
 #[derive(Serialize, JsonSchema)]
 pub struct ResolveResult {
@@ -23,8 +25,6 @@ pub struct ResolveTool {
     cmd: ComponentResolveCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(ResolveTool);
 
 impl FfxMain for ResolveTool {
     type Writer = VerifiedMachineWriter<ResolveResult>;

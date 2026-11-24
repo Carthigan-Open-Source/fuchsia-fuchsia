@@ -7,12 +7,12 @@ use errors::FfxError;
 use ffx_component::rcs::{
     connect_to_config_override, connect_to_lifecycle_controller, connect_to_realm_query,
 };
-use ffx_component_config_args::{
-    ConfigComponentCommand, ListArgs, SetArgs, SubCommandEnum, UnsetArgs,
-};
 use ffx_writer::SimpleWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::{ConfigComponentCommand, ListArgs, SetArgs, SubCommandEnum, UnsetArgs};
 
 #[derive(FfxTool)]
 pub struct ConfigTool {
@@ -20,8 +20,6 @@ pub struct ConfigTool {
     cmd: ConfigComponentCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(ConfigTool);
 
 impl FfxMain for ConfigTool {
     type Writer = SimpleWriter;

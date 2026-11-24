@@ -7,10 +7,12 @@ use component_debug::cli::{capability_cmd_print, capability_cmd_serialized};
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_capability_args::ComponentCapabilityCommand;
 use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentCapabilityCommand;
 
 #[derive(FfxTool)]
 pub struct CapabilityTool {
@@ -18,8 +20,6 @@ pub struct CapabilityTool {
     cmd: ComponentCapabilityCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(CapabilityTool);
 
 impl FfxMain for CapabilityTool {
     type Writer = VerifiedMachineWriter<Vec<RouteSegment>>;

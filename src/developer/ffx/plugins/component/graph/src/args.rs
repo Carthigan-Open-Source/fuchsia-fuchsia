@@ -5,9 +5,7 @@
 use argh::{ArgsInfo, FromArgs};
 use component_debug::cli::{GraphFilter, GraphOrientation};
 use component_debug_fdomain as component_debug;
-use ffx_core::ffx_command;
 
-#[ffx_command()]
 #[derive(ArgsInfo, FromArgs, Debug, PartialEq)]
 #[argh(
     subcommand,

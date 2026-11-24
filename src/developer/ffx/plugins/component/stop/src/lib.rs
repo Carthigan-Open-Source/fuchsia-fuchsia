@@ -5,12 +5,14 @@
 use component_debug_fdomain::cli::stop_cmd;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_stop_args::ComponentStopCommand;
 use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxMain, FfxTool};
 use schemars::JsonSchema;
 use serde::Serialize;
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::ComponentStopCommand;
 
 #[derive(Serialize, JsonSchema, Clone)]
 pub struct StopResult {
@@ -23,8 +25,6 @@ pub struct StopTool {
     cmd: ComponentStopCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(StopTool);
 
 impl FfxMain for StopTool {
     type Writer = VerifiedMachineWriter<StopResult>;

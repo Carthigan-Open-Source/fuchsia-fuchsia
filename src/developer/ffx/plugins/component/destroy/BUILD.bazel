@@ -2,8 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
-load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,17 +14,15 @@ test_suite(
     visibility = ["//src/developer/ffx:__pkg__"],
 )
 
-ffx_plugin(
-    name = "ffx_component_destroy",
-    srcs = ["src/lib.rs"],
-    args_deps = [
-        "//src/developer/ffx/core:lib",
-        "//third_party/rust_crates/vendor:argh",
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/args.rs",
+        "src/lib.rs",
     ],
-    args_srcs = ["src/args.rs"],
+    crate_name = "ffx_component_destroy",
     edition = "2024",
-    sdk_category = "not-yet-specified",
-    version = "0.1.0",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/developer/ffx/plugins/component:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust_fdomain",
@@ -36,6 +35,7 @@ ffx_plugin(
         "//src/sys/lib/component_debug:component_debug_fdomain",
         "//src/sys/lib/moniker",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:schemars",
         "//third_party/rust_crates/vendor:serde",
     ],
@@ -43,7 +43,7 @@ ffx_plugin(
 
 host_rustc_test(
     name = "ffx_component_destroy_test",
-    crate = ":ffx_component_destroy",
+    crate = ":lib",
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

@@ -6,18 +6,19 @@ use component_debug::cli::{collection_list_cmd, collection_show_cmd};
 use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_collection_args::{CollectionCommand, ShowArgs, SubCommandEnum};
 use ffx_writer::SimpleWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::{CollectionCommand, ShowArgs, SubCommandEnum};
+
 #[derive(FfxTool)]
 pub struct CollectionTool {
     #[command]
     cmd: CollectionCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(CollectionTool);
 
 impl FfxMain for CollectionTool {
     type Writer = SimpleWriter;

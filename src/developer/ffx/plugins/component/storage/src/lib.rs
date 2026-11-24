@@ -10,10 +10,12 @@ use component_debug_fdomain as component_debug;
 use errors::ffx_error;
 
 use ffx_component::rcs::connect_to_realm_query;
-use ffx_component_storage_args::{StorageCommand, SubCommandEnum};
 use ffx_writer::{ToolIO, VerifiedMachineWriter};
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::{ListArgs, StorageCommand, SubCommandEnum};
 
 #[derive(FfxTool)]
 pub struct StorageTool {
@@ -21,8 +23,6 @@ pub struct StorageTool {
     cmd: StorageCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(StorageTool);
 
 impl FfxMain for StorageTool {
     type Writer = VerifiedMachineWriter<Vec<String>>;
@@ -96,7 +96,6 @@ impl FfxMain for StorageTool {
 mod test {
     use super::*;
     use fdomain_fuchsia_developer_remotecontrol as rc;
-    use ffx_component_storage_args::ListArgs;
     use ffx_writer::TestBuffers;
 
     #[fuchsia::test]

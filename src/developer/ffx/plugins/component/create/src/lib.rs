@@ -6,10 +6,12 @@ use component_debug_fdomain::cli::create_cmd;
 use component_debug_fdomain::config::resolve_raw_config_overrides;
 use errors::ffx_error;
 use ffx_component::rcs::{connect_to_lifecycle_controller, connect_to_realm_query};
-use ffx_component_create_args::CreateComponentCommand;
 use ffx_writer::SimpleWriter;
 use fho::{FfxMain, FfxTool};
 use target_holders::RemoteControlProxyHolder;
+
+mod args;
+pub use args::CreateComponentCommand;
 
 #[derive(FfxTool)]
 pub struct CreateTool {
@@ -17,8 +19,6 @@ pub struct CreateTool {
     cmd: CreateComponentCommand,
     rcs: RemoteControlProxyHolder,
 }
-
-fho::embedded_plugin!(CreateTool);
 
 impl FfxMain for CreateTool {
     type Writer = SimpleWriter;
