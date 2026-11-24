@@ -344,6 +344,75 @@ function _maybe_is_registered_host_tool {
   return 1
 }
 
+# Looks up a tool strictly in fx_host_tools.json registries (vendor registries
+# first, then core), skipping legacy devshell scripts and build_dir/host-tools.
+#
+# Output (on exit 0, 5 newline-separated lines):
+#   vendor
+#   target
+#   script
+#   inject_prebuilt_paths (0 or 1)
+#   kind (registered_target or registered_script)
+#
+# Exit codes:
+#   0: Found in a registry.
+#   1: Not found in any registry (or locator.py unavailable).
+#   2: Registry error (e.g. malformed JSON or multi-vendor collision).
+function resolve_registered_host_tool {
+  local -r cmd_name="$1"
+  local -r req_vendor="${2:-}"
+  [[ -n "${cmd_name}" ]] || return 1
+
+  if ! _maybe_is_registered_host_tool "${cmd_name}" "${req_vendor}"; then
+    return 1
+  fi
+
+  local -a args=("resolve" "--registered-only" "${cmd_name}")
+  if [[ -n "${req_vendor}" ]]; then
+    args+=("--vendor" "${req_vendor}")
+  fi
+
+  local out_str="" rc=0
+  out_str="$(_fx_cli_locator "${args[@]}")" || rc=$?
+  if [[ ${rc} -eq 2 ]]; then
+    return 2
+  elif [[ ${rc} -ne 0 || -z "${out_str}" ]]; then
+    return 1
+  fi
+
+  local -a out_lines=()
+  mapfile -t out_lines <<< "${out_str}"
+  local kind="" vendor="" target="" script="" inject="0"
+  local line
+  for line in "${out_lines[@]}"; do
+    case "${line}" in
+      KIND=*) kind="${line#KIND=}" ;;
+      VENDOR=*) vendor="${line#VENDOR=}" ;;
+      TARGET=*) target="${line#TARGET=}" ;;
+      SCRIPT=*) script="${line#SCRIPT=}" ;;
+      INJECT_PREBUILT_PATHS=*) inject="${line#INJECT_PREBUILT_PATHS=}" ;;
+    esac
+  done
+  if [[ "${kind}" != "registered_target" && "${kind}" != "registered_script" ]]; then
+    return 1
+  fi
+  if [[ -n "${vendor}" ]]; then
+    if [[ "${kind}" == "registered_target" ]]; then
+      _fx_registry_log "lookup '${cmd_name}': found in vendor '${vendor}' registry (mode=target, target=${target})"
+    else
+      _fx_registry_log "lookup '${cmd_name}': found in vendor '${vendor}' registry (mode=script, script=${script})"
+    fi
+  else
+    if [[ "${kind}" == "registered_target" ]]; then
+      _fx_registry_log "lookup '${cmd_name}': found in core registry (mode=target, target=${target})"
+    else
+      _fx_registry_log "lookup '${cmd_name}': found in core registry (mode=script, script=${script})"
+    fi
+  fi
+  printf '%s\n%s\n%s\n%s\n%s\n' "${vendor}" "${target}" "${script}" "${inject}" "${kind}"
+  return 0
+}
+
 function resolve_fx_command_dispatch {
   local -r cmd_name="$1"
   local -r req_vendor="${2:-}"
@@ -522,6 +591,11 @@ function _fx_cli_builder {
 }
 
 function fx-ensure-registered-host-tool {
+  local no_build=false
+  if [[ "${1:-}" == "--no-build" ]]; then
+    no_build=true
+    shift
+  fi
   local -r cmd_name="$1"
   local -r vendor="${2:-}"
   local target="${3:-}"
@@ -557,6 +631,9 @@ function fx-ensure-registered-host-tool {
 
   if [[ -n "${target}" ]]; then
     local -a builder_args=(--target "${target}")
+    if $no_build; then
+      builder_args+=(--no-build)
+    fi
     if fx-build-dir-if-present && [[ -n "${FUCHSIA_BUILD_DIR:-}" ]]; then
       [[ "${FUCHSIA_BUILD_DIR:0:1}" != "/" ]] && FUCHSIA_BUILD_DIR="${FUCHSIA_DIR}/${FUCHSIA_BUILD_DIR}"
       builder_args+=(--build-dir "${FUCHSIA_BUILD_DIR}")

@@ -137,6 +137,8 @@ def resolve_command(
     cmd_name: str,
     build_dir: Path | None = None,
     vendor_name: str | None = None,
+    *,
+    registered_only: bool = False,
 ) -> ResolvedCommand:
     vendor_root = fuchsia_dir / "vendor"
 
@@ -180,49 +182,50 @@ def resolve_command(
             )
 
     # Level 2: Vendor legacy scripts / .fx metadata
-    vendor_dirs: list[Path] = []
-    if vendor_name:
-        vpath = vendor_root / vendor_name
-        if vpath.is_dir():
-            vendor_dirs.append(vpath)
-    elif vendor_root.is_dir():
-        for vd in sorted(vendor_root.iterdir(), key=lambda p: p.name):
-            if vd.is_dir():
-                vendor_dirs.append(vd)
+    if not registered_only:
+        vendor_dirs: list[Path] = []
+        if vendor_name:
+            vpath = vendor_root / vendor_name
+            if vpath.is_dir():
+                vendor_dirs.append(vpath)
+        elif vendor_root.is_dir():
+            for vd in sorted(vendor_root.iterdir(), key=lambda p: p.name):
+                if vd.is_dir():
+                    vendor_dirs.append(vd)
 
-    for vd in vendor_dirs:
-        for subdir in ("scripts/devshell", "scripts/devshell/contrib"):
-            dir_path = vd / subdir
-            if not dir_path.is_dir():
-                continue
-            cand = dir_path / cmd_name
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return ResolvedCommand(
-                    kind=CommandKind.LEGACY_SCRIPT,
-                    vendor=vd.name,
-                    script=str(cand),
-                    exec_path=str(cand),
-                    inject_prebuilt_paths=1,
-                    category=Category.OTHER,
-                    contrib=1 if "contrib" in subdir else 0,
-                    source=str(dir_path),
-                    spec=str(cand),
-                    mode=ResolutionMode.LEGACY,
-                )
-            cand_fx = dir_path / f"{cmd_name}.fx"
-            if cand_fx.is_file():
-                return ResolvedCommand(
-                    kind=CommandKind.LEGACY_FX_HOST_TOOL,
-                    vendor=vd.name,
-                    script=str(cand_fx),
-                    exec_path=str(cand_fx),
-                    inject_prebuilt_paths=1,
-                    category=Category.OTHER,
-                    contrib=1 if "contrib" in subdir else 0,
-                    source=str(cand_fx),
-                    spec=str(cand_fx),
-                    mode=ResolutionMode.LEGACY_FX,
-                )
+        for vd in vendor_dirs:
+            for subdir in ("scripts/devshell", "scripts/devshell/contrib"):
+                dir_path = vd / subdir
+                if not dir_path.is_dir():
+                    continue
+                cand = dir_path / cmd_name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return ResolvedCommand(
+                        kind=CommandKind.LEGACY_SCRIPT,
+                        vendor=vd.name,
+                        script=str(cand),
+                        exec_path=str(cand),
+                        inject_prebuilt_paths=1,
+                        category=Category.OTHER,
+                        contrib=1 if "contrib" in subdir else 0,
+                        source=str(dir_path),
+                        spec=str(cand),
+                        mode=ResolutionMode.LEGACY,
+                    )
+                cand_fx = dir_path / f"{cmd_name}.fx"
+                if cand_fx.is_file():
+                    return ResolvedCommand(
+                        kind=CommandKind.LEGACY_FX_HOST_TOOL,
+                        vendor=vd.name,
+                        script=str(cand_fx),
+                        exec_path=str(cand_fx),
+                        inject_prebuilt_paths=1,
+                        category=Category.OTHER,
+                        contrib=1 if "contrib" in subdir else 0,
+                        source=str(cand_fx),
+                        spec=str(cand_fx),
+                        mode=ResolutionMode.LEGACY_FX,
+                    )
 
     # If --vendor was specified, do not search core tools
     if vendor_name:
@@ -235,6 +238,9 @@ def resolve_command(
         return ResolvedCommand.from_registry_entry(
             fuchsia_dir, core_entries[cmd_name], vendor="", source=core_reg
         )
+
+    if registered_only:
+        return ResolvedCommand.not_found()
 
     # Level 4: Core legacy scripts / .fx metadata
     for subdir in ("tools/devshell", "tools/devshell/contrib"):
@@ -344,6 +350,7 @@ def _cmd_resolve(args: argparse.Namespace, fuchsia_dir: Path) -> int:
         args.command,
         build_dir=build_dir,
         vendor_name=args.vendor,
+        registered_only=bool(args.registered_only),
     )
     if res.kind == CommandKind.NOT_FOUND:
         print("KIND=not_found")
@@ -497,6 +504,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--saved-prebuilt-all-paths",
         default="",
         help="Colon-separated _FX_SAVED_PREBUILT_ALL_PATHS.",
+    )
+    resolve_parser.add_argument(
+        "--registered-only",
+        action="store_true",
+        help="Only search fx_host_tools.json registries, skipping legacy scripts and host-tools.",
     )
 
     help_parser = subparsers.add_parser(

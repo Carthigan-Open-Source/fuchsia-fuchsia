@@ -198,6 +198,131 @@ class LocatorTests(unittest.TestCase):
             self.assertIn("KIND=registered_script", proc_acme.stdout)
             self.assertIn("VENDOR=acme", proc_acme.stdout)
 
+    def test_resolve_registered_only(self) -> None:
+        """Verify registered_only=True / --registered-only skips legacy scripts and host-tools."""
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = Path(td)
+            build_dir = fuchsia_dir / "out" / "default"
+
+            # Legacy-only commands in core devshell and build_dir/host-tools are ignored.
+            self._write_exec(fuchsia_dir / "tools" / "devshell" / "legacy-only")
+            self._write_exec(build_dir / "host-tools" / "host-only")
+            self.assertEqual(
+                locator.resolve_command(
+                    fuchsia_dir,
+                    "legacy-only",
+                    build_dir=build_dir,
+                    registered_only=True,
+                ).kind,
+                locator.CommandKind.NOT_FOUND,
+            )
+            self.assertEqual(
+                locator.resolve_command(
+                    fuchsia_dir,
+                    "host-only",
+                    build_dir=build_dir,
+                    registered_only=True,
+                ).kind,
+                locator.CommandKind.NOT_FOUND,
+            )
+            proc_legacy = self._run_locator(
+                [
+                    "resolve",
+                    "--registered-only",
+                    "legacy-only",
+                    "--build-dir",
+                    str(build_dir),
+                ],
+                fuchsia_dir,
+            )
+            self.assertEqual(proc_legacy.returncode, 1)
+            self.assertIn("KIND=not_found", proc_legacy.stdout)
+
+            # Core registered tool is NOT shadowed by a vendor legacy script.
+            self._write_registry(
+                fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json",
+                {
+                    "foo": {
+                        "category": "Build",
+                        "summary": "core registered foo",
+                        "target": "//tools/foo:fx_foo",
+                    }
+                },
+            )
+            self._write_exec(
+                fuchsia_dir
+                / "vendor"
+                / "google"
+                / "scripts"
+                / "devshell"
+                / "foo"
+            )
+            res_core = locator.resolve_command(
+                fuchsia_dir, "foo", registered_only=True
+            )
+            self.assertEqual(
+                res_core.kind, locator.CommandKind.REGISTERED_TARGET
+            )
+            self.assertEqual(res_core.vendor, "")
+            self.assertEqual(res_core.target, "//tools/foo:fx_foo")
+
+            proc_core = self._run_locator(
+                ["resolve", "--registered-only", "foo"], fuchsia_dir
+            )
+            self.assertEqual(proc_core.returncode, 0, msg=proc_core.stderr)
+            self.assertIn("KIND=registered_target", proc_core.stdout)
+            self.assertIn("VENDOR=\n", proc_core.stdout)
+            self.assertIn("TARGET=//tools/foo:fx_foo", proc_core.stdout)
+
+            # Vendor registered tool overrides core registered tool.
+            self._write_registry(
+                fuchsia_dir
+                / "vendor"
+                / "google"
+                / "scripts"
+                / "devshell"
+                / "fx_host_tools.json",
+                {
+                    "foo": {
+                        "category": "Build",
+                        "summary": "vendor registered foo",
+                        "target": "//vendor/google/tools/foo:fx_foo",
+                    }
+                },
+            )
+            res_vendor = locator.resolve_command(
+                fuchsia_dir, "foo", registered_only=True
+            )
+            self.assertEqual(
+                res_vendor.kind, locator.CommandKind.REGISTERED_TARGET
+            )
+            self.assertEqual(res_vendor.vendor, "google")
+            self.assertEqual(
+                res_vendor.target, "//vendor/google/tools/foo:fx_foo"
+            )
+
+            # Multi-vendor collision still exits with code 2.
+            self._write_registry(
+                fuchsia_dir
+                / "vendor"
+                / "acme"
+                / "scripts"
+                / "devshell"
+                / "fx_host_tools.json",
+                {
+                    "foo": {
+                        "category": "Build",
+                        "summary": "acme registered foo",
+                        "target": "//vendor/acme/tools/foo:fx_foo",
+                    }
+                },
+            )
+            proc_collision = self._run_locator(
+                ["resolve", "--registered-only", "foo"], fuchsia_dir
+            )
+            self.assertEqual(proc_collision.returncode, 2)
+            self.assertIn("multiple vendor repositories", proc_collision.stderr)
+
     def test_help_command(self) -> None:
         """Verify help-command executes --help when present on disk and falls back to metadata otherwise."""
         with tempfile.TemporaryDirectory() as td:
