@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import functools
+import typing
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Generic, TypeVar
 
@@ -91,19 +92,24 @@ class ProtocolRegistry:
 
 
 def serialize(obj: BaseModel) -> str:
-    return obj.model_dump_json() + "\n"
+    return f"{obj.model_dump_json()}\n"
 
 
 def make_request(data: dict[str, Any]) -> BaseRequest[Any]:
     if ProtocolRegistry.request_adapter is None:
         raise RuntimeError("ProtocolRegistry not initialized")
-    return ProtocolRegistry.request_adapter.validate_python(data)
+    return typing.cast(
+        BaseRequest[Any], ProtocolRegistry.request_adapter.validate_python(data)
+    )
 
 
 def deserialize_request(line: str) -> BaseRequest[Any]:
     if ProtocolRegistry.request_adapter is None:
         raise RuntimeError("ProtocolRegistry not initialized")
-    return ProtocolRegistry.request_adapter.validate_json(line.strip())
+    return typing.cast(
+        BaseRequest[Any],
+        ProtocolRegistry.request_adapter.validate_json(line.strip()),
+    )
 
 
 @functools.lru_cache(maxsize=32)
@@ -121,7 +127,10 @@ def deserialize_response(
     line: str, req: BaseRequest[T_Resp]
 ) -> Response[T_Resp]:
     """Deserialize and validate a raw JSON response against req's response_type."""
-    return _get_response_adapter(req.response_type).validate_json(line.strip())
+    return typing.cast(
+        Response[T_Resp],
+        _get_response_adapter(req.response_type).validate_json(line.strip()),
+    )
 
 
 def get_schema() -> dict[str, Any]:

@@ -645,7 +645,10 @@ class DapClient:
             raise DapError("Missing Content-Length header")
 
         body = await reader.readexactly(content_length)
-        return json.loads(body.decode("utf-8"))
+        message = json.loads(body.decode("utf-8"))
+        if not isinstance(message, dict):
+            raise DapError("Expected JSON object in DAP message")
+        return message
 
     async def _write_message(
         self, writer: StreamWriterProtocol, value: dict[str, Any]

@@ -98,7 +98,9 @@ class EventFuture:
         self.framework = framework
         self.event_name = event_name
         self.timeout = timeout
-        self.fut = asyncio.get_running_loop().create_future()
+        self.fut: asyncio.Future[
+            Dict[str, Any]
+        ] = asyncio.get_running_loop().create_future()
         self.checks: List[Dict[str, Any]] = []
 
     def expect(self, partial_check: Dict[str, Any]) -> EventFuture:

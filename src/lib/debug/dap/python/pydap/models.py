@@ -6,7 +6,7 @@
 
 from collections.abc import Sequence
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ConfigDict, Field, SerializeAsAny, model_serializer
 
@@ -398,7 +398,7 @@ class AttachRequestArguments(DapBaseModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler: Any) -> dict[str, Any]:
         """Flattens `extra_fields` into the top-level serialized payload."""
-        data = handler(self)
+        data = cast(dict[str, Any], handler(self))
         extra_fields = data.pop("extra_fields", None)
         if extra_fields:
             data.update(extra_fields)
