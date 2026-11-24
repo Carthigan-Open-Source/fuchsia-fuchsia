@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "arc-swap",
     package_url = "https://github.com/vorner/arc-swap",
-    package_version = "1.9.4",
+    package_version = "1.9.5",
 )
 
 license(
@@ -78,5 +78,5 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "1.9.4",
+    version = "1.9.5",
 )

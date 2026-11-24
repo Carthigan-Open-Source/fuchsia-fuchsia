@@ -104,14 +104,14 @@ alias(
 )
 
 alias(
-    name = "arc-swap-1.9.4",
-    actual = "//third_party/rust_crates/vendor/arc-swap-1.9.4:arc_swap",
+    name = "arc-swap-1.9.5",
+    actual = "//third_party/rust_crates/vendor/arc-swap-1.9.5:arc_swap",
     tags = ["manual"],
 )
 
 alias(
     name = "arc-swap",
-    actual = "//third_party/rust_crates/vendor/arc-swap-1.9.4:arc_swap",
+    actual = "//third_party/rust_crates/vendor/arc-swap-1.9.5:arc_swap",
     tags = ["manual"],
 )
 
