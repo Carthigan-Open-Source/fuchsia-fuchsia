@@ -4,7 +4,7 @@
 
 use fuchsia_async as fasync;
 use fuchsia_trace as trace;
-use fuchsia_trace::TraceFutureExt;
+use fuchsia_trace::{AsTraceStrRef, TraceFutureExt};
 use fuchsia_trace_observer as trace_observer;
 use std::future::{Future, poll_fn};
 use std::sync::{Barrier, Condvar, Mutex};
@@ -48,6 +48,20 @@ pub extern "C" fn rs_test_counter_macro_str() {
 #[unsafe(no_mangle)]
 pub extern "C" fn rs_test_counter_macro_str_and_string() {
     trace::counter!("+enabled", "name".to_string(), 42, "arg" => 10);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rs_test_counter_with_timestamp(raw_ticks: i64) {
+    if let Some(context) = trace::TraceCategoryContext::acquire(c"+enabled") {
+        let arg = trace::ArgValue::of_registered(c"arg".as_trace_str_ref(&context), 10);
+        trace::counter_with_timestamp(
+            &context,
+            c"name",
+            42,
+            zx::BootTicks::from_raw(raw_ticks),
+            &[arg],
+        );
+    }
 }
 
 #[unsafe(no_mangle)]

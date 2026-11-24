@@ -20,6 +20,7 @@ rustc_staticlib("rust-cpp-test-lib") {
   deps = [
     ":trace",
     ":trace-observer",
+    "//sdk/rust/zx",
     "//src/lib/fuchsia-async",
   ]
 

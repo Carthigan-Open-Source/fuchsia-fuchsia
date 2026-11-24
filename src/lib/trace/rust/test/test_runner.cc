@@ -89,6 +89,32 @@ TEST(TEST_SUITE, test_counter_str_and_string) {
       "int32(10)})\n");
 }
 
+TEST(TEST_SUITE, test_counter_with_timestamp) {
+  BEGIN_TRACE_TEST;
+
+  fixture_initialize_and_start_tracing();
+
+  rs_test_counter_with_timestamp(12345);
+
+  fbl::Vector<trace::Record> records;
+  ASSERT_TRUE(
+      fixture_compare_n_records(
+          SIZE_MAX,
+          "String(index: 1, \"+enabled\")\n"
+          "String(index: 2, \"arg\")\n"
+          "String(index: 3, \"name\")\n"
+          "String(index: 4, \"process\")\n"
+          "KernelObject(koid: <>, type: thread, name: \"initial-thread\", {process: koid(<>)})\n"
+          "Thread(index: 1, <>)\n"
+          "Event(ts: <>, pt: <>, category: \"+enabled\", name: \"name\", Counter(id: 42), {arg: "
+          "int32(10)})\n",
+          &records, nullptr),
+      "record mismatch");
+  ASSERT_EQ(records.size(), 8);
+  ASSERT_EQ(records[7].type(), trace::RecordType::kEvent);
+  EXPECT_EQ(records[7].GetEvent().timestamp, 12345);
+}
+
 TEST(TEST_SUITE, test_instant_cstr) {
   BEGIN_TRACE_TEST;
 

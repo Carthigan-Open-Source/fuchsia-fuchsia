@@ -18,6 +18,7 @@ bool rs_test_category_enabled_str(void);
 void rs_test_counter_macro_cstr(void);
 void rs_test_counter_macro_str(void);
 void rs_test_counter_macro_str_and_string(void);
+void rs_test_counter_with_timestamp(int64_t raw_ticks);
 
 void rs_test_instant_macro_cstr(void);
 void rs_test_instant_macro_str(void);

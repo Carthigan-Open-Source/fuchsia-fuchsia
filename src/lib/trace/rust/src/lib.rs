@@ -697,11 +697,28 @@ pub fn counter<S: AsTraceStrRef>(
     counter_id: u64,
     args: &[Arg<'_>],
 ) {
-    assert!(args.len() >= 1, "trace counter args must include at least one numeric argument");
+    counter_with_timestamp(context, name, counter_id, zx::BootTicks::get(), args);
+}
+
+/// Writes a counter event with the specified id and explicit boot-timeline tick timestamp.
+///
+/// See [`counter`] for details on counter arguments and id semantics.
+///
+/// # Panics
+///
+/// Panics if `args` is empty or contains more than 15 arguments.
+pub fn counter_with_timestamp<S: AsTraceStrRef>(
+    context: &TraceCategoryContext,
+    name: S,
+    counter_id: u64,
+    timestamp: zx::BootTicks,
+    args: &[Arg<'_>],
+) {
+    assert!(!args.is_empty(), "trace counter args must include at least one numeric argument");
     assert!(args.len() <= 15, "no more than 15 trace arguments are supported");
 
     let name_ref = name.as_trace_str_ref(context);
-    context.write_counter(name_ref, counter_id, args);
+    context.write_counter(timestamp, name_ref, counter_id, args);
 }
 
 /// The scope of a duration event, returned by the `duration` function and the `duration!` macro.
@@ -2055,9 +2072,16 @@ impl TraceCategoryContext {
         self.write_instant(name_ref, scope, args)
     }
 
-    fn write_counter(&self, name_ref: sys::trace_string_ref_t, counter_id: u64, args: &[Arg<'_>]) {
-        let ticks = zx::BootTicks::get();
+    fn write_counter(
+        &self,
+        ticks: zx::BootTicks,
+        name_ref: sys::trace_string_ref_t,
+        counter_id: u64,
+        args: &[Arg<'_>],
+    ) {
         let thread_ref = self.register_current_thread();
+        // SAFETY: The trace context is live, and all pointers (including string refs and args)
+        // point to memory whose lifetimes are guaranteed to outlive this function call stack.
         unsafe {
             sys::trace_context_write_counter_event_record(
                 self.context.raw,
@@ -2074,7 +2098,7 @@ impl TraceCategoryContext {
 
     pub fn write_counter_with_inline_name(&self, name: &str, counter_id: u64, args: &[Arg<'_>]) {
         let name_ref = trace_make_inline_string_ref(name);
-        self.write_counter(name_ref, counter_id, args);
+        self.write_counter(zx::BootTicks::get(), name_ref, counter_id, args);
     }
 
     fn write_duration(
