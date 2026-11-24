@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Callable, TextIO
 
 _SCRIPT_DIR = pathlib.Path(__file__).absolute().parent
@@ -40,12 +40,26 @@ _PRE_RESOLVED_ENV_VARS = (
     "_FX_PRE_RESOLVED_EXEC",
     "_FX_PRE_RESOLVED_MODE",
 )
+_SHELL_VERSION_ENV_VARS = (
+    "_FX_BASH_VERSION",
+    "_FX_ZSH_VERSION",
+)
 
 
 def _clear_pre_resolved_env() -> None:
     """Remove any inherited pre-resolved dispatch handoff variables."""
     for key in _PRE_RESOLVED_ENV_VARS:
         os.environ.pop(key, None)
+
+
+def _pop_shell_version_env() -> Mapping[str, str]:
+    """Pop shell-version handoff variables so they do not leak to children."""
+    shell_env: dict[str, str] = {}
+    for key in _SHELL_VERSION_ENV_VARS:
+        value = os.environ.pop(key, "")
+        if value:
+            shell_env[key] = value
+    return shell_env
 
 
 _FORWARDED_SIGNALS = tuple(
@@ -827,6 +841,7 @@ def main(
     raw_argv = tuple(sys.argv[1:] if argv is None else argv)
 
     env_start = os.environ.pop("_FX_START_TIME_MICROS", "")
+    shell_version_env = _pop_shell_version_env()
     _clear_pre_resolved_env()
     try:
         start_time_micros = (
@@ -875,6 +890,13 @@ def main(
     metrics_state: metrics.MetricsConfig | None = None
     executed_subcommand = False
 
+    def _metrics_env() -> Mapping[str, str]:
+        return (
+            {**os.environ, **shell_version_env}
+            if shell_version_env
+            else os.environ
+        )
+
     def _on_before_execute() -> None:
         nonlocal executed_subcommand, metrics_state
         executed_subcommand = True
@@ -885,6 +907,7 @@ def main(
                     parsed.command_name,
                     parsed.command_args,
                     stderr=err,
+                    env=_metrics_env(),
                 )
             except (OSError, ValueError):
                 metrics_state = None
@@ -898,6 +921,7 @@ def main(
                         parsed.command_name,
                         parsed.command_args,
                         metrics_state,
+                        env=_metrics_env(),
                     )
 
     def _invoke_direct(
@@ -948,6 +972,7 @@ def main(
                     end_time_micros,
                     rc,
                     metrics_state,
+                    env=_metrics_env(),
                 )
         return rc
 

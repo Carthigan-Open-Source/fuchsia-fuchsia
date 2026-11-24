@@ -17,7 +17,7 @@ import tempfile
 import time
 import unittest
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TextIO
 from unittest import mock
 
@@ -94,6 +94,8 @@ class MainTest(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         os.environ.pop("_FX_START_TIME_MICROS", None)
+        os.environ.pop("_FX_BASH_VERSION", None)
+        os.environ.pop("_FX_ZSH_VERSION", None)
         os.environ.pop("FUCHSIA_METRICS_CALL_STACK", None)
 
         self._tmp = tempfile.TemporaryDirectory()
@@ -2674,6 +2676,310 @@ class MainTest(unittest.TestCase):
         self.assertEqual(stdout_buf2.getvalue().strip(), str(self.fuchsia_dir))
         mock_start.assert_called_once()
         mock_finish.assert_called_once()
+
+    def test_shell_version_env_stripped_from_children_and_legacy_fallback(
+        self,
+    ) -> None:
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(
+            "#!/bin/bash\n"
+            'echo "BASH=${_FX_BASH_VERSION-<unset>}"\n'
+            'echo "ZSH=${_FX_ZSH_VERSION-<unset>}"\n',
+            encoding="utf-8",
+        )
+        reg_cmd_script.chmod(0o755)
+
+        target_bin = self.fuchsia_dir / "tools" / "fake_target_bin.sh"
+        target_bin.write_text(
+            "#!/bin/bash\n"
+            'echo "TARGET_BASH=${_FX_BASH_VERSION-<unset>}"\n'
+            'echo "TARGET_ZSH=${_FX_ZSH_VERSION-<unset>}"\n',
+            encoding="utf-8",
+        )
+        target_bin.chmod(0o755)
+
+        reg_path = (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        )
+        existing_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        existing_reg["my-target-cmd"] = {
+            "category": "Build",
+            "summary": "target tool",
+            "target": "//tools/foo:bar",
+        }
+        reg_path.write_text(json.dumps(existing_reg), encoding="utf-8")
+
+        base_env = {"PATH": os.environ.get("PATH", "")}
+        shell_handoff = {
+            "_FX_BASH_VERSION": "5.2.37(1)-release",
+            "_FX_ZSH_VERSION": "",
+        }
+
+        # 1. Direct registered script sees neither handoff var.
+        out_script = io.StringIO()
+        with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
+            rc_script = fx_main.main(
+                ["my-reg-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_script,
+                stderr=io.StringIO(),
+            )
+            self.assertNotIn("_FX_BASH_VERSION", os.environ)
+            self.assertNotIn("_FX_ZSH_VERSION", os.environ)
+        self.assertEqual(rc_script, 0)
+        self.assertSequenceEqual(
+            out_script.getvalue().splitlines(),
+            ("BASH=<unset>", "ZSH=<unset>"),
+        )
+
+        # 2. Direct registered target sees neither handoff var during build or exec.
+        ensure_seen_env: dict[str, str | None] = {}
+
+        def _fake_ensure(*_args: Any, **_kwargs: Any) -> pathlib.Path:
+            ensure_seen_env["bash"] = os.environ.get("_FX_BASH_VERSION")
+            ensure_seen_env["zsh"] = os.environ.get("_FX_ZSH_VERSION")
+            return target_bin
+
+        out_target = io.StringIO()
+        with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
+            with mock.patch.object(
+                fx_main.builder,
+                "ensure_registered_host_tool",
+                autospec=True,
+                spec_set=True,
+                side_effect=_fake_ensure,
+            ):
+                rc_target = fx_main.main(
+                    ["my-target-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=out_target,
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_target, 0)
+        self.assertEqual(ensure_seen_env, {"bash": None, "zsh": None})
+        self.assertSequenceEqual(
+            out_target.getvalue().splitlines(),
+            ("TARGET_BASH=<unset>", "TARGET_ZSH=<unset>"),
+        )
+
+        # 3. Built-in handler sees neither handoff var.
+        builtin_seen_env: dict[str, bool] = {}
+        orig_get_src_dir = fx_main.fx_builtins.BUILTINS["get-src-dir"]
+
+        def _spy_builtin(
+            fuchsia_dir: pathlib.Path,
+            args: Sequence[str],
+            *,
+            build_dir_override: str | None = None,
+            stdout: TextIO | None = None,
+            stderr: TextIO | None = None,
+        ) -> int:
+            builtin_seen_env["has_bash"] = "_FX_BASH_VERSION" in os.environ
+            builtin_seen_env["has_zsh"] = "_FX_ZSH_VERSION" in os.environ
+            return orig_get_src_dir.handler(
+                fuchsia_dir,
+                args,
+                build_dir_override=build_dir_override,
+                stdout=stdout,
+                stderr=stderr,
+            )
+
+        with mock.patch.dict(
+            os.environ,
+            base_env | {"_FX_BASH_VERSION": "", "_FX_ZSH_VERSION": "5.9"},
+            clear=True,
+        ):
+            with mock.patch.dict(
+                fx_main.fx_builtins.BUILTINS,
+                {
+                    "get-src-dir": fx_main.fx_builtins.BuiltinCommand(
+                        name=orig_get_src_dir.name,
+                        handler=_spy_builtin,
+                        can_handle=orig_get_src_dir.can_handle,
+                    )
+                },
+                clear=False,
+            ):
+                rc_builtin = fx_main.main(
+                    ["get-src-dir"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_builtin, 0)
+        self.assertEqual(
+            builtin_seen_env, {"has_bash": False, "has_zsh": False}
+        )
+
+        # 4. fx-reentry child sees neither handoff var.
+        out_reentry = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            base_env | shell_handoff | {"FX_ENTRY_CMD": "parent-cmd"},
+            clear=True,
+        ):
+            rc_reentry = fx_main.main(
+                ["fx-reentry", "my-reg-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_reentry,
+                stderr=io.StringIO(),
+            )
+            self.assertNotIn("_FX_BASH_VERSION", os.environ)
+            self.assertNotIn("_FX_ZSH_VERSION", os.environ)
+        self.assertEqual(rc_reentry, 0)
+        self.assertSequenceEqual(
+            out_reentry.getvalue().splitlines(),
+            ("BASH=<unset>", "ZSH=<unset>"),
+        )
+
+        # 5. Legacy fallback (orig_env) does NOT receive handoff vars.
+        legacy_env: dict[str, str] = {}
+
+        def _capture_legacy(_fdir: pathlib.Path, _argv: object) -> int:
+            legacy_env.update(os.environ)
+            return 0
+
+        with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
+            with mock.patch.object(
+                fx_main,
+                "exec_legacy_fx",
+                autospec=True,
+                spec_set=True,
+                side_effect=_capture_legacy,
+            ):
+                rc_legacy = fx_main.main(
+                    ["unregistered-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_legacy, 0)
+        self.assertNotIn("_FX_BASH_VERSION", legacy_env)
+        self.assertNotIn("_FX_ZSH_VERSION", legacy_env)
+
+    def test_shell_version_forwarded_to_detached_metrics_without_leaking(
+        self,
+    ) -> None:
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(
+            "#!/bin/bash\n"
+            'echo "BASH=${_FX_BASH_VERSION-<unset>}"\n'
+            'echo "ZSH=${_FX_ZSH_VERSION-<unset>}"\n',
+            encoding="utf-8",
+        )
+        reg_cmd_script.chmod(0o755)
+
+        log_path = self.fuchsia_dir / "metrics_shell_version.log"
+        metrics_cfg = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        metrics_cfg.parent.mkdir(parents=True, exist_ok=True)
+        metrics_cfg.write_text(
+            'METRICS_ENABLED=1\nMETRICS_UUID="test-uuid"\n'
+            f"_METRICS_DEBUG_LOG_FILE={log_path}\n",
+            encoding="utf-8",
+        )
+
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        orig_spawn = fx_main.metrics._spawn_detached_metrics_cli
+
+        def _tracking_spawn(
+            args: Sequence[str], env_map: Mapping[str, str]
+        ) -> subprocess.Popen[bytes] | None:
+            proc = orig_spawn(args, env_map)
+            if proc is not None:
+                spawned_procs.append(proc)
+            return proc
+
+        out_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.fuchsia_dir),
+                "XDG_DATA_HOME": str(self.fuchsia_dir / "xdg"),
+                "HOSTNAME": "ext.example.com",
+                "_METRICS_DEBUG": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(log_path),
+                "_FX_BASH_VERSION": "5.2.37(1)-release",
+                "_FX_ZSH_VERSION": "",
+            },
+            clear=False,
+        ):
+            os.environ.pop("BASH_VERSION", None)
+            os.environ.pop("ZSH_VERSION", None)
+            with mock.patch.object(
+                fx_main.metrics,
+                "_spawn_detached_metrics_cli",
+                side_effect=_tracking_spawn,
+            ):
+                rc = fx_main.main(
+                    ["my-reg-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=out_buf,
+                    stderr=io.StringIO(),
+                )
+            for proc in spawned_procs:
+                self.assertEqual(proc.wait(), 0)
+
+        self.assertEqual(rc, 0)
+        self.assertSequenceEqual(
+            out_buf.getvalue().splitlines(),
+            ("BASH=<unset>", "ZSH=<unset>"),
+        )
+        self.assertEqual(len(spawned_procs), 2)
+        log_lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(log_lines), 2)
+        for line in log_lines:
+            self.assertIn('"shell":{"value":"bash"}', line)
+            self.assertIn('"shell_version":{"value":"5.2.37(1)-release"}', line)
+
+        # Also verify unconfigured internal user's send-new-user receives shell version.
+        new_user_log = self.fuchsia_dir / "metrics_new_user_shell.log"
+        metrics_cfg.unlink()
+        new_user_procs: list[subprocess.Popen[bytes]] = []
+
+        def _tracking_new_user_spawn(
+            args: Sequence[str], env_map: Mapping[str, str]
+        ) -> subprocess.Popen[bytes] | None:
+            proc = orig_spawn(args, env_map)
+            if proc is not None:
+                new_user_procs.append(proc)
+            return proc
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.fuchsia_dir),
+                "XDG_DATA_HOME": str(self.fuchsia_dir / "xdg_new_user"),
+                "HOSTNAME": "box.corp.google.com",
+                "_METRICS_TESTING_DEBUG_LOG_FILE": str(new_user_log),
+                "_FX_BASH_VERSION": "",
+                "_FX_ZSH_VERSION": "5.9",
+            },
+            clear=False,
+        ):
+            os.environ.pop("BASH_VERSION", None)
+            os.environ.pop("ZSH_VERSION", None)
+            os.environ.pop("_METRICS_DEBUG_LOG_FILE", None)
+            os.environ.pop("_METRICS_DEBUG", None)
+            with mock.patch.object(
+                fx_main.metrics,
+                "_spawn_detached_metrics_cli",
+                side_effect=_tracking_new_user_spawn,
+            ):
+                rc_new = fx_main.main(
+                    ["get-src-dir"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            for proc in new_user_procs:
+                self.assertEqual(proc.wait(), 0)
+
+        self.assertEqual(rc_new, 0)
+        self.assertEqual(len(new_user_procs), 1)
+        new_user_text = new_user_log.read_text(encoding="utf-8")
+        self.assertIn('"name":"new_user"', new_user_text)
+        self.assertIn('"shell":{"value":"zsh"}', new_user_text)
+        self.assertIn('"shell_version":{"value":"5.9"}', new_user_text)
 
 
 if __name__ == "__main__":

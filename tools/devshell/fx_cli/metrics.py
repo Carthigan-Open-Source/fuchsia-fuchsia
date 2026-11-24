@@ -1654,10 +1654,12 @@ def spawn_command_start_metrics(
     command_name: str,
     command_args: Sequence[str],
     cfg: MetricsConfig,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Spawn detached `metrics.py report-start` subprocess when enabled."""
     if not cfg.should_report:
         return None
+    env_map = os.environ if env is None else env
     return _spawn_detached_metrics_cli(
         (
             "report-start",
@@ -1668,7 +1670,7 @@ def spawn_command_start_metrics(
             "--",
             *command_args,
         ),
-        os.environ,
+        env_map,
     )
 
 
@@ -1680,10 +1682,12 @@ def spawn_command_finish_metrics(
     end_time_micros: int,
     exit_status: int,
     cfg: MetricsConfig,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[bytes] | None:
     """Spawn detached `metrics.py track-command-finished` subprocess when enabled."""
     if not cfg.should_report:
         return None
+    env_map = os.environ if env is None else env
     return _spawn_detached_metrics_cli(
         (
             "track-command-finished",
@@ -1700,7 +1704,7 @@ def spawn_command_finish_metrics(
             "--",
             *command_args,
         ),
-        os.environ,
+        env_map,
     )
 
 

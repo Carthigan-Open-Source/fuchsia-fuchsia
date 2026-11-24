@@ -1945,6 +1945,121 @@ class MetricsTest(unittest.TestCase):
         self.assertIn('"timing":50', log_text)
         self.assertIn(" RESULT=202", log_text)
 
+    def test_spawn_start_and_finish_forward_explicit_shell_version_env(
+        self,
+    ) -> None:
+        log_path = self.root_dir / "spawn_shell_ver.log"
+        self._write_fx_metrics_cfg(
+            'METRICS_ENABLED=1\nMETRICS_UUID="shell-ver-uuid"\n'
+            f"_METRICS_DEBUG_LOG_FILE={log_path}\n"
+        )
+        base_overrides = {
+            "HOME": str(self.home_dir),
+            "HOSTNAME": "ext.example.com",
+            "XDG_DATA_HOME": str(self.xdg_dir),
+            "_METRICS_DEBUG": "1",
+            "_METRICS_DEBUG_LOG_FILE": str(log_path),
+            "FUCHSIA_METRICS_CALL_STACK": "fx",
+        }
+        with mock.patch.dict(os.environ, base_overrides, clear=False):
+            for key in (
+                "BASH_VERSION",
+                "ZSH_VERSION",
+                "_FX_BASH_VERSION",
+                "_FX_ZSH_VERSION",
+            ):
+                os.environ.pop(key, None)
+
+            bash_metrics_env = {
+                **os.environ,
+                "_FX_BASH_VERSION": "5.2.37(1)-release",
+            }
+            cfg = metrics.init_command_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                stderr=io.StringIO(),
+                env=bash_metrics_env,
+            )
+            start_proc = metrics.spawn_command_start_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                cfg,
+                env=bash_metrics_env,
+            )
+            finish_proc = metrics.spawn_command_finish_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                1_000_000,
+                1_025_000,
+                0,
+                cfg,
+                env=bash_metrics_env,
+            )
+            self.assertIsNotNone(start_proc)
+            self.assertIsNotNone(finish_proc)
+            assert start_proc is not None
+            assert finish_proc is not None
+            self.assertEqual(start_proc.wait(), 0)
+            self.assertEqual(finish_proc.wait(), 0)
+
+        log_lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(log_lines), 2)
+        for line in log_lines:
+            self.assertIn('"shell":{"value":"bash"}', line)
+            self.assertIn('"shell_version":{"value":"5.2.37(1)-release"}', line)
+
+        # Also verify zsh shell version forwarding via explicit env.
+        log_path.unlink()
+        with mock.patch.dict(os.environ, base_overrides, clear=False):
+            for key in (
+                "BASH_VERSION",
+                "ZSH_VERSION",
+                "_FX_BASH_VERSION",
+                "_FX_ZSH_VERSION",
+            ):
+                os.environ.pop(key, None)
+
+            zsh_metrics_env = {**os.environ, "_FX_ZSH_VERSION": "5.9"}
+            cfg_zsh = metrics.init_command_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                stderr=io.StringIO(),
+                env=zsh_metrics_env,
+            )
+            start_zsh = metrics.spawn_command_start_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                cfg_zsh,
+                env=zsh_metrics_env,
+            )
+            finish_zsh = metrics.spawn_command_finish_metrics(
+                self.fuchsia_dir,
+                "get-src-dir",
+                (),
+                2_000_000,
+                2_010_000,
+                0,
+                cfg_zsh,
+                env=zsh_metrics_env,
+            )
+            self.assertIsNotNone(start_zsh)
+            self.assertIsNotNone(finish_zsh)
+            assert start_zsh is not None
+            assert finish_zsh is not None
+            self.assertEqual(start_zsh.wait(), 0)
+            self.assertEqual(finish_zsh.wait(), 0)
+
+        zsh_lines = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(zsh_lines), 2)
+        for line in zsh_lines:
+            self.assertIn('"shell":{"value":"zsh"}', line)
+            self.assertIn('"shell_version":{"value":"5.9"}', line)
+
     def test_disabled_read_config_skips_other_uuid_disk_io(self) -> None:
         self._write_fx_metrics_cfg('METRICS_ENABLED=0\nMETRICS_UUID=""\n')
 
