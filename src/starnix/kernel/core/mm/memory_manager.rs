@@ -1030,7 +1030,9 @@ impl MemoryManagerState {
                 if a < UserAddress::from_ptr(RESTRICTED_ASPACE_BASE) {
                     return error!(EINVAL);
                 }
-                if self.check_has_unauthorized_splits(a, length) {
+                if matches!(addr, DesiredAddress::FixedOverwrite(_))
+                    && self.check_has_unauthorized_splits(a, length)
+                {
                     return error!(ENOMEM);
                 }
             }
@@ -10602,6 +10604,46 @@ mod tests {
             .unwrap();
             assert_eq!(mm.vdso_base(), UserAddress::NULL);
             mm.unmap(target_vdso, page_size).unwrap();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_map_fixed_noreplace_over_dont_split_mapping() {
+        spawn_kernel_and_run(async |current_task| {
+            // `DesiredAddress::Fixed` (`MAP_FIXED_NOREPLACE`) partially overlapping a `DONT_SPLIT`
+            // mapping must return `EEXIST` rather than `ENOMEM`.
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+            let dont_split_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS | MappingOptions::DONT_SPLIT,
+                    MappingName::None,
+                )
+                .expect("map DONT_SPLIT");
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(dont_split_addr),
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                error!(EEXIST)
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::FixedOverwrite(dont_split_addr),
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                error!(ENOMEM)
+            );
         })
         .await;
     }

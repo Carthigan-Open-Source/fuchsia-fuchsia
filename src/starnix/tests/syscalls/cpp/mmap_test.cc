@@ -4001,4 +4001,22 @@ TEST(MmapTest, MapFixedNoreplaceOverForkedLazyMappings) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST(MmapTest, MapFixedNoreplaceOverVdso) {
+  const uintptr_t vdso_addr = static_cast<uintptr_t>(getauxval(AT_SYSINFO_EHDR));
+  if (vdso_addr == 0) {
+    GTEST_SKIP() << "AT_SYSINFO_EHDR is not present";
+  }
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  void* vdso_base = reinterpret_cast<void*>(vdso_addr);
+
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(vdso_base, page_size, PROT_READ,
+                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                              /* fd = */ -1, /* offset = */ 0)),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(reinterpret_cast<intptr_t>(mmap(vdso_base, /* length = */ 1, PROT_READ,
+                                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                                              /* fd = */ -1, /* offset = */ 0)),
+              SyscallFailsWithErrno(EEXIST));
+}
+
 }  // namespace
