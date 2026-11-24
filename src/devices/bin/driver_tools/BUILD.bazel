@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -208,4 +210,17 @@ rustc_binary(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
     ],
+)
+
+fx_packaged_binary(
+    name = "driver_tools_packaged_bin",
+    binary = ":driver_tools",
+    binary_name = "driver",
+)
+
+fx_package(
+    name = "package",
+    package_name = "driver",
+    resources = [":driver_tools_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

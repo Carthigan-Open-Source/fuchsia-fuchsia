@@ -13,6 +13,10 @@ load(
     "fuchsia_structured_config_rust_lib",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -133,4 +137,11 @@ fx_component(
         "//src/devices/tests/ddk-firmware-test:__pkg__",
     ],
     deps = [":driver_index_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "driver-index",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

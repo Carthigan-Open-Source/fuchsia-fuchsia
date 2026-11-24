@@ -20,6 +20,9 @@ group("tests") {
   ]
 }
 
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "driver"
   deps = [ ":driver_tools" ]
