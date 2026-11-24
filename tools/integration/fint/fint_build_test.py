@@ -2294,7 +2294,12 @@ class MainExecutionTest(unittest.TestCase):
                 self.assertTrue(os.path.exists(manifest_path))
 
                 with open(manifest_path, "r") as f:
-                    return json.loads(f.read())
+                    manifest = json.loads(f.read())
+                if not isinstance(manifest, dict):
+                    self.fail(
+                        f"Expected JSON object in {manifest_path}, got {type(manifest).__name__}"
+                    )
+                return manifest
             finally:
                 os.unlink(static_path)
                 os.unlink(context_path)
