@@ -5,9 +5,13 @@
 //! Tests for the Starnix power residency sysfs files, as seen from userspace.
 
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Linux `ERANGE` (`asm-generic/errno-base.h`), returned by `kstrtoul` on integer overflow.
+const ERANGE: i32 = 34;
 
 const RESIDENCY_DEVICE: &str = "powerdashboard";
 const CAP_SYSFS_DEVICE: &str = "cap_sysfs";
@@ -29,6 +33,16 @@ const DEVICES: [(&str, &[&str]); 2] = [
 
 /// The DSU's devfreq device, which is added along with its DVFS stats file.
 const DSU_DEVFREQ_DEVICE: &str = "200c0780.dsufreq";
+
+/// Cluster domain idle device added along with the DSU's DVFS stats file.
+const GS_DOMAIN_IDLE_DEVICE: &str = "gs_domain_idle";
+
+/// Expected state subdirectories under [`GS_DOMAIN_IDLE_DEVICE`], in sorted order.
+const GS_DOMAIN_IDLE_STATES: [&str; 3] = [
+    "power-domain-cluster-1-state-0",
+    "power-domain-cluster-2-state-0",
+    "power-domain-top-cluster-state-0",
+];
 
 /// How long to wait for a device to be added before failing.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,21 +75,36 @@ fn read(device: &str, file: &str) -> String {
         .unwrap_or_else(|e| panic!("failed to read {device}/{file}: {e}"))
 }
 
+fn sorted_entries(dir: &Path) -> Vec<String> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("failed to read entry").file_name().into_string().unwrap())
+        .filter(|name| name != "uevent" && name != "subsystem")
+        .collect();
+    entries.sort();
+    entries
+}
+
 #[test]
 fn devices_are_on_platform_bus() {
-    for (device, _) in DEVICES {
+    for device in DEVICES
+        .into_iter()
+        .map(|(device, _)| device)
+        .chain([DSU_DEVFREQ_DEVICE, GS_DOMAIN_IDLE_DEVICE])
+    {
         let dir = device_dir(device);
         let linked =
             std::fs::canonicalize(bus_device_link(device)).expect("failed to resolve bus link");
-        assert_eq!(linked, dir);
+        assert_eq!(linked, dir, "{device}");
         let subsystem_link = dir.join("subsystem");
         assert_eq!(
             std::fs::read_link(&subsystem_link).expect("failed to read subsystem link"),
-            Path::new("../../../bus/platform")
+            Path::new("../../../bus/platform"),
+            "{device}"
         );
         let subsystem =
             std::fs::canonicalize(&subsystem_link).expect("failed to resolve subsystem link");
-        assert_eq!(subsystem, Path::new("/sys/bus/platform"));
+        assert_eq!(subsystem, Path::new("/sys/bus/platform"), "{device}");
     }
 }
 
@@ -206,13 +235,7 @@ fn dsu_available_frequencies_are_reported() {
 #[test]
 fn only_residency_entities_are_served() {
     for (device, expected_files) in DEVICES {
-        let mut files: Vec<_> = std::fs::read_dir(device_dir(device))
-            .expect("failed to read device directory")
-            .map(|entry| entry.expect("failed to read entry").file_name().into_string().unwrap())
-            .filter(|name| name != "uevent" && name != "subsystem")
-            .collect();
-        files.sort();
-        assert_eq!(files, expected_files, "{device}");
+        assert_eq!(sorted_entries(&device_dir(device)), expected_files, "{device}");
     }
 }
 
@@ -229,5 +252,62 @@ fn residency_files_are_read_only() {
             // cannot be written.
             assert!(std::fs::write(&path, "test").is_err(), "{device}/{file} is writable");
         }
+    }
+}
+
+#[test]
+fn gs_domain_idle_min_residency_is_served() {
+    let dir = device_dir(GS_DOMAIN_IDLE_DEVICE);
+    assert_eq!(sorted_entries(&dir), GS_DOMAIN_IDLE_STATES);
+
+    for state in GS_DOMAIN_IDLE_STATES {
+        let state_dir = dir.join(state);
+        assert_eq!(sorted_entries(&state_dir), ["min-residency-us"], "{state}");
+
+        let path = state_dir.join("min-residency-us");
+        let metadata = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("failed to get metadata for {state}/min-residency-us: {e}"));
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644, "{state}/min-residency-us");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("failed to read min-residency-us"),
+            "10000\n",
+            "{state}"
+        );
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("failed to open min-residency-us for write");
+        assert_eq!(file.write(&[]).expect("0-byte write should succeed"), 0, "{state}");
+
+        for valid in [&b"10000\n"[..], b"10000", b"+10000\n", b"0x2710\n", b"023420\n", b"10000\0"]
+        {
+            std::fs::write(&path, valid)
+                .unwrap_or_else(|e| panic!("writing {valid:?} to {state} failed: {e}"));
+        }
+
+        for invalid in
+            [&b"\0"[..], b"\n", b"0\n", b"010000\n", b"500000\n", b"-10000\n", b"invalid\n"]
+        {
+            let err = std::fs::write(&path, invalid)
+                .expect_err("writing invalid min-residency-us should fail");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{state} ({invalid:?}): {err}"
+            );
+        }
+
+        for out_of_range in ["18446744073709551616\n", "0x10000000000000000\n"] {
+            let err = std::fs::write(&path, out_of_range)
+                .expect_err("writing out-of-range min-residency-us should fail");
+            assert_eq!(err.raw_os_error(), Some(ERANGE), "{state} ({out_of_range:?}): {err}");
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("failed to read min-residency-us after writes"),
+            "10000\n",
+            "{state}"
+        );
     }
 }

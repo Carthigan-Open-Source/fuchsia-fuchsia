@@ -8,7 +8,8 @@
 //! These devices are not generic Linux sysfs interfaces. They emulate the SoC-specific vendor
 //! devices that the Android PowerStats HAL reads residency from: the CPM power dashboard and the
 //! CAP (CPU Auxiliary Processor) stats device. The DSU's devfreq device is also emulated, as the
-//! HAL reads the DSU's frequencies from it to label the DSU's DVFS residency.
+//! HAL reads the DSU's frequencies from it to label the DSU's DVFS residency, along with the
+//! `gs_domain_idle` device exposing the fixed cluster idle `min-residency-us` attributes.
 
 #![recursion_limit = "256"]
 
@@ -19,6 +20,7 @@ use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_logging::log_warn;
+use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use std::borrow::Cow;
@@ -68,7 +70,7 @@ const DVFS_STATS_ENTITY_PREFIX: &str = "cap_dvfs_";
 const DVFS_STATS_FILE_PREFIX: &str = "dvfs_stats_";
 
 /// Power entity reporting the DSU's DVFS residency. When a provider reports it, the DSU's devfreq
-/// device is also served, as the frequency list for that residency.
+/// device and [`GS_DOMAIN_IDLE_DEVICE_NAME`] are also served.
 const DSU_DVFS_ENTITY: &str = "cap_dvfs_clk_dsu";
 
 /// Name of the DSU's platform device, and of its devfreq device.
@@ -103,6 +105,28 @@ const DSU_AVAILABLE_FREQUENCIES_HZ: [u64; 21] = [
     2_188_000_000,
 ];
 
+/// Name of the platform device exposing cluster idle state minimum residency attributes.
+const GS_DOMAIN_IDLE_DEVICE_NAME: &str = "gs_domain_idle";
+
+/// Cluster power-domain idle state subdirectories exposed under [`GS_DOMAIN_IDLE_DEVICE_NAME`].
+const GS_DOMAIN_IDLE_STATES: [&str; 3] = [
+    "power-domain-cluster-1-state-0",
+    "power-domain-cluster-2-state-0",
+    "power-domain-top-cluster-state-0",
+];
+
+/// Name of the minimum residency attribute file (in microseconds) under each state subdirectory of
+/// [`GS_DOMAIN_IDLE_DEVICE_NAME`].
+const MIN_RESIDENCY_US_FILE: &str = "min-residency-us";
+
+/// Fixed cluster idle minimum residency in microseconds configured in the platform PSCI idle-state
+/// table (10 ms). Zircon does not support runtime reconfiguration of PSCI domain idle thresholds,
+/// so writes of this value succeed as a no-op and writes of any other value fail with `EINVAL`.
+const CLUSTER_MIN_RESIDENCY_US: u64 = 10_000;
+
+/// Formatted contents returned when reading [`MIN_RESIDENCY_US_FILE`].
+const CLUSTER_MIN_RESIDENCY_CONTENTS: &[u8] = b"10000\n";
+
 /// Ticks per millisecond of the counter that some residency files report timestamps in.
 ///
 /// Those files report raw values of the platform timer counter, which is expected to run at
@@ -134,7 +158,8 @@ struct ResidencyFileSpec {
 /// entities for the same device from any concurrent providers are ignored. If the provider
 /// disconnects, its platform devices are removed so a restarted provider can re-create them.
 ///
-/// The DSU's devfreq device is added along with [`DSU_DVFS_ENTITY`]'s file.
+/// The DSU's devfreq device and [`GS_DOMAIN_IDLE_DEVICE_NAME`] are added along with
+/// [`DSU_DVFS_ENTITY`]'s file.
 pub fn init_power_residency_device(kernel: &Kernel) {
     PowerStatsProvider::watch(kernel, |current_task, provider, scope| {
         add_power_residency_devices(current_task.kernel(), provider, scope);
@@ -184,6 +209,9 @@ fn add_power_residency_devices(
             if let Err(err) = add_dsu_devfreq_device(kernel, scope) {
                 log_warn!("Failed to register DSU devfreq device: {:?}", err);
             }
+            if let Err(err) = add_gs_domain_idle_device(kernel, scope) {
+                log_warn!("Failed to register {GS_DOMAIN_IDLE_DEVICE_NAME} device: {:?}", err);
+            }
         }
     }
 }
@@ -221,6 +249,95 @@ fn add_dsu_devfreq_device(kernel: &Kernel, scope: &mut ServiceBindingScope) -> R
     scope.add_scoped_device(platform_device);
     scope.add_scoped_device(devfreq_device);
     Ok(())
+}
+
+/// Adds the [`GS_DOMAIN_IDLE_DEVICE_NAME`] platform device and its cluster state subdirectories,
+/// each exposing a [`MIN_RESIDENCY_US_FILE`] attribute fixed to [`CLUSTER_MIN_RESIDENCY_US`].
+fn add_gs_domain_idle_device(
+    kernel: &Kernel,
+    scope: &mut ServiceBindingScope,
+) -> Result<(), Errno> {
+    let registry = &kernel.device_registry;
+    let device = registry.add_bus_device(
+        GS_DOMAIN_IDLE_DEVICE_NAME.into(),
+        Some(registry.objects.platform_device()),
+        registry.objects.platform_bus(),
+        |device, dir| {
+            build_device_directory(device, dir);
+            for state_dir in GS_DOMAIN_IDLE_STATES {
+                dir.subdir(state_dir, 0o755, |subdir| {
+                    subdir.entry(
+                        MIN_RESIDENCY_US_FILE,
+                        BytesFile::new_node(ClusterMinResidencyFile),
+                        mode!(IFREG, 0o644),
+                    );
+                });
+            }
+        },
+    )?;
+    scope.add_scoped_device(device);
+    Ok(())
+}
+
+/// Serves the fixed [`MIN_RESIDENCY_US_FILE`] attribute for a cluster idle state.
+struct ClusterMinResidencyFile;
+
+impl BytesFileOps for ClusterMinResidencyFile {
+    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+        Ok(Cow::Borrowed(CLUSTER_MIN_RESIDENCY_CONTENTS))
+    }
+
+    fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+        // Match Linux's `sysfs_kf_write`, which returns 0 without calling `.store()` when
+        // `count == 0` (`BytesFile::write` forwards empty buffers to `BytesFileOps::write`).
+        if data.is_empty() {
+            return Ok(());
+        }
+        if parse_kstrtoul_base0(&data)? != CLUSTER_MIN_RESIDENCY_US {
+            return error!(EINVAL);
+        }
+        Ok(())
+    }
+}
+
+/// Parses an unsigned 64-bit integer from a sysfs write buffer with the same semantics as Linux's
+/// `kstrtoul(buf, 0, &val)` after `kernfs_fop_write_iter` NUL-terminates `buf`.
+fn parse_kstrtoul_base0(data: &[u8]) -> Result<u64, Errno> {
+    let nul_terminated = match data.iter().position(|&byte| byte == 0) {
+        Some(nul) => &data[..nul],
+        None => data,
+    };
+    let digits = nul_terminated.strip_prefix(b"+").unwrap_or(nul_terminated);
+    let (radix, digits) = match digits {
+        [b'0', b'x' | b'X', first_hex, ..] if first_hex.is_ascii_hexdigit() => {
+            (16u64, &digits[2..])
+        }
+        [b'0', ..] => (8u64, digits),
+        _ => (10u64, digits),
+    };
+
+    let mut value = 0u64;
+    let mut consumed = 0usize;
+    let mut overflow = false;
+    for &byte in digits {
+        let Some(digit) = (byte as char).to_digit(radix as u32) else {
+            break;
+        };
+        match value.checked_mul(radix).and_then(|v| v.checked_add(u64::from(digit))) {
+            Some(next) => value = next,
+            None => overflow = true,
+        }
+        consumed += 1;
+    }
+
+    if overflow {
+        return error!(ERANGE);
+    }
+    if consumed == 0 {
+        return error!(EINVAL);
+    }
+    let rest = &digits[consumed..];
+    if rest.is_empty() || rest == b"\n" { Ok(value) } else { error!(EINVAL) }
 }
 
 /// Returns the contents of the DSU's `available_frequencies` file: its frequencies in Hz, from
@@ -427,7 +544,6 @@ mod tests {
     use fidl::endpoints::{ServerEnd, create_sync_proxy};
     use futures::StreamExt;
     use starnix_core::testing::spawn_kernel_and_run_sync;
-    use starnix_uapi::error;
 
     fn state(id: i32, entry_count: u32, total_time_ms: u64) -> fpowerstats::StateResidency {
         fpowerstats::StateResidency {
@@ -999,5 +1115,128 @@ mod tests {
              1056000000 1132000000 1228000000 1324000000 1420000000 1516000000 1612000000 \
              1728000000 1843000000 1920000000 1996000000 2092000000 2188000000\n"
         );
+    }
+
+    #[::fuchsia::test]
+    async fn gs_domain_idle_device_is_added_with_dsu_entity() {
+        spawn_kernel_and_run_sync(|current_task| {
+            let kernel = current_task.kernel();
+            bind_provider(kernel, provider_with_entities("default", [DSU_DVFS_ENTITY]));
+
+            let device = format!("devices/platform/{GS_DOMAIN_IDLE_DEVICE_NAME}");
+            assert!(exists(kernel, &format!("bus/platform/devices/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+            assert!(exists(kernel, &format!("{device}/uevent")));
+            for state_dir in GS_DOMAIN_IDLE_STATES {
+                assert!(
+                    exists(kernel, &format!("{device}/{state_dir}/{MIN_RESIDENCY_US_FILE}")),
+                    "{state_dir}"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn no_gs_domain_idle_device_without_dsu_entity() {
+        spawn_kernel_and_run_sync(|current_task| {
+            let kernel = current_task.kernel();
+            bind_provider(kernel, provider_with_entities("default", ["cap_dvfs_clk_lit"]));
+
+            assert!(exists(kernel, &format!("devices/platform/{CAP_SYSFS_DEVICE_NAME}")));
+            assert!(!exists(kernel, &format!("devices/platform/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+
+            bind_provider(kernel, provider_with_entities("second", [DSU_DVFS_ENTITY]));
+            assert!(!exists(kernel, &format!("devices/platform/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn gs_domain_idle_device_is_added_once() {
+        spawn_kernel_and_run_sync(|current_task| {
+            let kernel = current_task.kernel();
+            bind_provider(kernel, provider_with_entities("first", [DSU_DVFS_ENTITY]));
+            bind_provider(kernel, provider_with_entities("second", [DSU_DVFS_ENTITY]));
+
+            assert!(exists(kernel, &format!("devices/platform/{GS_DOMAIN_IDLE_DEVICE_NAME}")));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cluster_min_residency_file_read_and_write() {
+        assert_eq!(
+            format!("{CLUSTER_MIN_RESIDENCY_US}\n").as_bytes(),
+            CLUSTER_MIN_RESIDENCY_CONTENTS
+        );
+        spawn_kernel_and_run_sync(|current_task| {
+            assert_eq!(
+                &*ClusterMinResidencyFile.read(current_task).expect("read min-residency-us"),
+                b"10000\n"
+            );
+
+            for valid in [
+                b"".as_slice(),
+                b"10000\n",
+                b"10000",
+                b"+10000\n",
+                b"0x2710\n",
+                b"0X2710\n",
+                b"+0x2710\n",
+                b"023420\n",
+                b"+023420\n",
+                b"10000\0",
+                b"10000\n\0trailing",
+            ] {
+                assert_eq!(
+                    ClusterMinResidencyFile.write(current_task, valid.to_vec()),
+                    Ok(()),
+                    "{valid:?}"
+                );
+            }
+
+            for invalid in [
+                b"\0".as_slice(),
+                b"\n",
+                b"0\n",
+                b"010000\n",
+                b"08\n",
+                b"0x\n",
+                b"9999\n",
+                b"500000\n",
+                b"-10000\n",
+                b"++10000\n",
+                b" 10000\n",
+                b"10000 \n",
+                b"10000abc\n",
+                b"10000\n\n",
+                b"18446744073709551615\n",
+            ] {
+                assert_eq!(
+                    ClusterMinResidencyFile.write(current_task, invalid.to_vec()),
+                    error!(EINVAL),
+                    "{invalid:?}"
+                );
+            }
+
+            for out_of_range in [
+                b"18446744073709551616\n".as_slice(),
+                b"0x10000000000000000\n",
+                b"02000000000000000000000\n",
+                b"999999999999999999999999999\n",
+            ] {
+                assert_eq!(
+                    ClusterMinResidencyFile.write(current_task, out_of_range.to_vec()),
+                    error!(ERANGE),
+                    "{out_of_range:?}"
+                );
+            }
+
+            assert_eq!(
+                &*ClusterMinResidencyFile.read(current_task).expect("read min-residency-us"),
+                b"10000\n"
+            );
+        })
+        .await;
     }
 }
