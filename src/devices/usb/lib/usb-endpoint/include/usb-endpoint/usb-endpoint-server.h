@@ -8,10 +8,15 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/io-buffer/phys-iter.h>
 #include <lib/zx/eventpair.h>
+#include <zircon/compiler.h>
+#include <zircon/types.h>
 
+#include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #include <usb/request-cpp.h>
 #include <usb/request-fidl.h>
@@ -34,7 +39,8 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
       : bti_(bti), ep_addr_(ep_addr), sg_support_(sg_support) {}
   virtual ~EndpointServer();
 
-  // Connects to the EndpointServer.
+  // Connects to the EndpointServer. Subclasses that may supersede an active binding must wrap
+  // the protected ReplaceBinding() helper instead.
   void Connect(async_dispatcher_t* dispatcher,
                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
@@ -81,9 +87,65 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   virtual void OnUnbound(fidl::UnbindInfo info,
                          fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
+  // Tags |request| with the currently active binding proxy (if untagged) so delayed
+  // RequestComplete() calls from superseded or unbound bindings are dropped, and deferred
+  // get_iter() calls after binding retirement return ZX_ERR_CANCELED instead of resolving
+  // replacement-client VMOs. Newly constructed FidlRequests inside QueueRequests() are tagged
+  // automatically via ScopedOrigin; subclasses reusing pre-allocated pooled FidlRequests must
+  // call this synchronously from QueueRequests(). Once any prior binding has been retired or
+  // replaced, untagged requests are rejected outside active QueueRequests() dispatch.
+  void TagRequest(usb::FidlRequest& request) const;
+
+  // Atomically replaces binding_ref_ with a new server binding, releases idle VMOs and stale
+  // completions from any superseded binding (preserving in-flight VMOs in
+  // unregistered_in_flight_vmos_ and per-request mappings), and closes the superseded binding with
+  // |close_epitaph| outside lock_. Superseded bindings' asynchronous teardown is filtered before
+  // virtual OnUnbound() is invoked; subclass OnUnbound() is NEVER invoked for superseded bindings,
+  // so subclasses must synchronously retire any per-binding state when calling ReplaceBinding().
+  // Preconditions:
+  // - |server_end| must be valid.
+  // - ReplaceBinding() must be serialized on the same synchronized dispatcher as any prior active
+  //   binding, all Endpoint FIDL handlers (GetInfo, GetAlignmentInfo, RegisterVmos,
+  //   UnregisterVmos, QueueRequests, CancelAll), and OnUnbound().
+  // - FidlRequests constructed or tagged via TagRequest()/get_iter() during QueueRequests() carry
+  //   the originating binding proxy's liveness token so delayed get_iter() returns ZX_ERR_CANCELED
+  //   and RequestComplete() drops stale completions after ReplaceBinding(). Once any binding has
+  //   been retired or replaced, untagged orphan requests cannot be adopted off-RPC by a
+  //   replacement binding.
+  // - ~EndpointServer() must run on the synchronized dispatcher (or after dispatcher shutdown) so
+  //   it does not race with in-flight handlers or unbound callbacks; once destroyed there,
+  //   ~EndpointServer() invalidates any remaining active proxy and unbinds binding_ref_, and
+  //   pending teardown tasks check BindingProxy liveness via shared_ptr without dereferencing
+  //   |this|.
+  void ReplaceBinding(async_dispatcher_t* dispatcher,
+                      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
+                      zx_status_t close_epitaph);
+
  private:
+  class BindingProxy;
+  class ScopedUnbinding;
+  struct RegisteredVmo;
+  struct LegacyBinding {
+    std::shared_ptr<BindingProxy> proxy;
+    fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint> binding_ref;
+  };
+  void BindServerLocked(async_dispatcher_t* dispatcher,
+                        fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end)
+      __TA_REQUIRES(lock_);
+  void RetireActiveBindingLocked() __TA_REQUIRES(lock_);
+  std::vector<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>>
+  TakeAllBindingsLocked(zx_status_t close_epitaph) __TA_REQUIRES(lock_);
+  bool IsOriginActiveLocked(const std::shared_ptr<const std::atomic<bool>>& origin_active) const
+      __TA_REQUIRES(lock_);
+  void TagRequestLocked(usb::FidlRequest& request) const __TA_REQUIRES(lock_);
+  void PruneExpiredInFlightVmosLocked() const __TA_REQUIRES(lock_);
+  std::map<fuchsia_hardware_usb_request::VmoId, std::shared_ptr<RegisteredVmo>>
+  TakeRegisteredVmosLocked() __TA_REQUIRES(lock_);
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> binding_ref_
       __TA_GUARDED(lock_);
+  std::shared_ptr<BindingProxy> active_proxy_ __TA_GUARDED(lock_);
+  std::vector<LegacyBinding> legacy_bindings_ __TA_GUARDED(lock_);
+  bool binding_replaced_ __TA_GUARDED(lock_) = false;
   const zx::bti& bti_;
   uint8_t ep_addr_;
   ScatterGatherSupport sg_support_;
