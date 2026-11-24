@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+driver_bind_bytecode(
+    name = "test_parent_bind",
+    # The name in meta/test-parent-sys.cml.
+    bind_output = "test-parent-bind.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "test_parent_sys_driver",
+    srcs = ["test-parent.cc"],
+    output_name = "test-parent-sys",
+    deps = [
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.test:fuchsia.test_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+# The component name is `test-parent-sys`, which driver_test_realm and several
+# tests use in `fuchsia-boot:///dtr#meta/test-parent-sys.cm`.
+driver_component(
+    name = "test_parent_sys",
+    includes = [
+        "//sdk/lib/driver_component:driver.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test-parent-sys.cml",
+    # The GN targets that put the component in their packages, mostly
+    # driver_test_realm tests. bazel2gn converts this list to the GN visibility.
+    visibility = [
+        "//examples/drivers:__subpackages__",
+        "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/connectivity/wlan/tests/helpers:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/diagnostics/validator/logs/ddk:__pkg__",
+        "//src/media/audio/drivers/configurator:__pkg__",
+        "//src/power/system-activity-governor/fake:__pkg__",
+        "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:__pkg__",
+        "//src/ui/input/tests/hid:__pkg__",
+        "//vendor:__subpackages__",
+    ],
+    deps = [
+        ":test_parent_bind",
+        ":test_parent_sys_driver",
+    ],
+)
+
+alias(
+    name = "test-parent",
+    actual = ":test_parent_sys",
+    visibility = [
+        "//examples/drivers:__subpackages__",
+        "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/connectivity/wlan/tests/helpers:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/diagnostics/validator/logs/ddk:__pkg__",
+        "//src/media/audio/drivers/configurator:__pkg__",
+        "//src/power/system-activity-governor/fake:__pkg__",
+        "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:__pkg__",
+        "//src/ui/input/tests/hid:__pkg__",
+        "//vendor:__subpackages__",
+    ],
+)

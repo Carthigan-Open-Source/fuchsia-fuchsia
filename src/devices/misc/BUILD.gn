@@ -8,7 +8,7 @@ group("drivers") {
     "drivers/compat",
     "drivers/packaged:component",
     "drivers/test",
-    "drivers/test-parent:test-parent-sys",
+    "drivers/test-parent:test_parent_sys",
     "drivers/virtio-pmem:component",
     "drivers/virtio-rng:virtio_rng",
     "drivers/virtio-socket:virtio_socket",
