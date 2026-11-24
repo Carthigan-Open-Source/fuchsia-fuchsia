@@ -253,6 +253,18 @@ where
             Packet::try_mut_from_bytes(initialized).expect("staged_buf contains valid ATT packet");
         Ok(packet)
     }
+
+    /// Pulls the next incoming SDU from the channel, passes it to `f`, and consumes it without
+    /// copying into a caller buffer.
+    pub async fn with_next_packet<T>(
+        &mut self,
+        f: impl FnOnce(&Packet) -> T,
+    ) -> Result<T, BearerRecvError> {
+        let packet = self.stage_next_sdu().await?;
+        let result = f(packet);
+        self.staged_buf.clear();
+        Ok(result)
+    }
 }
 
 /// Trait representing an ATT PDU receiver that can await incoming packets and adjust its MTU.

@@ -1265,19 +1265,22 @@ where
             }
         }
 
-        let mut cfm_buf = [MaybeUninit::uninit(); ATT_HANDLE_VALUE_CFM_SIZE];
-        let cfm_packet = match self.cfm_rx_handle.next_packet(&mut cfm_buf).await {
-            Ok(p) => p,
-            Err(BearerRecvError::LinkClosed) => return Err(ServerEventError::LinkClosed),
-            Err(_) => return Err(ServerEventError::InvalidConfirmation),
-        };
-
-        let header = AttHeader::new(cfm_packet.as_bytes());
-        if header.attribute_opcode().try_read() != Ok(Opcode::ATT_HANDLE_VALUE_CFM) {
-            return Err(ServerEventError::InvalidConfirmation);
-        }
-
-        Ok(())
+        self.cfm_rx_handle
+            .with_next_packet(|cfm_packet| {
+                if cfm_packet.as_bytes().len() != ATT_HANDLE_VALUE_CFM_SIZE {
+                    return Err(ServerEventError::InvalidConfirmation);
+                }
+                let header = AttHeader::new(cfm_packet.as_bytes());
+                if header.attribute_opcode().try_read() != Ok(Opcode::ATT_HANDLE_VALUE_CFM) {
+                    return Err(ServerEventError::InvalidConfirmation);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|e| match e {
+                BearerRecvError::LinkClosed => Err(ServerEventError::LinkClosed),
+                _ => Err(ServerEventError::InvalidConfirmation),
+            })
     }
 }
 
@@ -3334,5 +3337,72 @@ mod tests {
             assert!(client_handle.is_finished());
             assert!(server_handle.is_finished());
         });
+    }
+
+    /// Verifies that an oversized confirmation of `cfm_len` bytes is rejected and drained.
+    fn assert_oversized_confirmation_drained(cfm_len: usize) {
+        let (app_channel, test_tx, _test_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+        let mtu = max(DEFAULT_STARTING_MTU, u16::try_from(cfm_len).unwrap());
+        router.set_mtu(mtu);
+        let cfm_handle = router.route_to(RouteFilter::Confirmations).unwrap();
+        let mut notification_rx_handle = router.route_to(RouteFilter::ServerEvents).unwrap();
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut client_tx_bearer = BearerTx::new(test_tx);
+            client_tx_bearer.set_mtu(mtu);
+            let mut indicator = ServerIndicator::new(BearerTx::new(app_channel.sender), cfm_handle);
+
+            let client_handle = executor.spawn(async move {
+                let mut oversized_cfm_buf = [0u8; MAX_SUPPORTED_MTU];
+                oversized_cfm_buf[0] = Opcode::ATT_HANDLE_VALUE_CFM as u8;
+                let oversized_cfm =
+                    Packet::try_ref_from_bytes(&oversized_cfm_buf[..cfm_len]).unwrap();
+                client_tx_bearer.send(oversized_cfm).await.unwrap();
+
+                let notification = Packet::try_ref_from_bytes(&[
+                    Opcode::ATT_HANDLE_VALUE_NTF as u8,
+                    0x01,
+                    0x00,
+                    0xAA,
+                ])
+                .unwrap();
+                client_tx_bearer.send(notification).await.unwrap();
+
+                let valid_cfm =
+                    Packet::try_ref_from_bytes(&[Opcode::ATT_HANDLE_VALUE_CFM as u8]).unwrap();
+                client_tx_bearer.send(valid_cfm).await.unwrap();
+            });
+
+            let notification_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); MAX_SUPPORTED_MTU];
+                let packet = notification_rx_handle.next_packet(&mut rx_buf).await.unwrap();
+                assert_eq!(packet.opcode, Opcode::ATT_HANDLE_VALUE_NTF.into());
+            });
+
+            let server_handle = executor.spawn(async move {
+                let err = indicator.indicate(0x5678, &[0x11, 0x22]).await.unwrap_err();
+                assert_eq!(err, ServerEventError::InvalidConfirmation);
+
+                indicator.indicate(0x5678, &[0x33, 0x44]).await.unwrap();
+            });
+
+            executor.run_until_stalled();
+            assert!(client_handle.is_finished());
+            assert!(notification_handle.is_finished());
+            assert!(server_handle.is_finished());
+        });
+    }
+
+    /// Tests that a 2-byte confirmation is rejected and drained without blocking later packets.
+    #[test]
+    fn test_server_indicate_two_byte_confirmation_does_not_block_later_packets() {
+        assert_oversized_confirmation_drained(ATT_HANDLE_VALUE_CFM_SIZE + 1);
+    }
+
+    /// Tests that a MAX_SUPPORTED_MTU-byte confirmation is rejected and drained.
+    #[test]
+    fn test_server_indicate_max_mtu_confirmation_does_not_block_later_packets() {
+        assert_oversized_confirmation_drained(MAX_SUPPORTED_MTU);
     }
 }

@@ -7,7 +7,7 @@ use crate::att::l2cap::L2CapChannelRx;
 use crate::att::pdu::{Opcode, Packet};
 use core::fmt;
 use core::mem::MaybeUninit;
-use sapphire_async::mutex::Mutex as AsyncMutex;
+use sapphire_async::mutex::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use sapphire_async::notification::Notification;
 use sapphire_sync::mutex::Mutex;
 use sapphire_sync::mutex::raw::{RawMutex, SingleThreadMutex};
@@ -160,11 +160,7 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
         self.router.set_mtu(mtu);
     }
 
-    /// Awaits the next packet matching this handle's `RouteFilter`.
-    pub async fn next_packet<'b>(
-        &mut self,
-        buf: &'b mut [MaybeUninit<u8>],
-    ) -> Result<&'b mut Packet, BearerRecvError> {
+    async fn lock_matching_packet(&self) -> AsyncMutexGuard<'a, Mtx, BearerRx<Rx>> {
         let mut lock = self.router.bearer_rx.lock().await;
         while !self.filter.matches(lock.peek_opcode().await) {
             self.router.route_notifier.notify_all();
@@ -173,10 +169,32 @@ impl<'a, Rx: L2CapChannelRx, Mtx: RawMutex> BearerRxHandle<'a, Rx, Mtx> {
                 self.router.bearer_rx.lock().await
             };
         }
+        lock
+    }
+
+    /// Awaits the next packet matching this handle's `RouteFilter`.
+    pub async fn next_packet<'b>(
+        &mut self,
+        buf: &'b mut [MaybeUninit<u8>],
+    ) -> Result<&'b mut Packet, BearerRecvError> {
+        let mut lock = self.lock_matching_packet().await;
         let packet_res = lock.next_packet(buf).await;
         drop(lock);
         self.router.route_notifier.notify_all();
         packet_res
+    }
+
+    /// Awaits the next packet matching this handle's `RouteFilter`, passes it to `f`, and
+    /// consumes it without copying into a caller buffer.
+    pub async fn with_next_packet<T>(
+        &mut self,
+        f: impl FnOnce(&Packet) -> T,
+    ) -> Result<T, BearerRecvError> {
+        let mut lock = self.lock_matching_packet().await;
+        let res = lock.with_next_packet(f).await;
+        drop(lock);
+        self.router.route_notifier.notify_all();
+        res
     }
 }
 
