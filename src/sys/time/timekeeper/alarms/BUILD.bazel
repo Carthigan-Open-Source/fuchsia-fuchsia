@@ -59,5 +59,6 @@ rustc_test(
 
 fx_unittest_package(
     name = "alarms_test_package",
+    max_log_severity = "ERROR",
     unit_tests = [":alarms_test"],
 )

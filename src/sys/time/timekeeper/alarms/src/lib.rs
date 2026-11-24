@@ -420,10 +420,12 @@ enum Cmd {
     Alarm {
         expired_deadline: fasync::BootInstant,
         keep_alive: fidl::EventPair,
+        generation: u64,
     },
     AlarmFidlError {
         expired_deadline: fasync::BootInstant,
         error: fidl::Error,
+        generation: u64,
     },
     AlarmDriverError {
         expired_deadline: fasync::BootInstant,
@@ -433,6 +435,7 @@ enum Cmd {
         timer_config_id: u64,
         resolution_nanos: i64,
         ticks: u64,
+        generation: u64,
     },
     /// The UTC clock transformation has been updated.
     UtcUpdated {
@@ -462,7 +465,7 @@ impl std::fmt::Display for Cmd {
             Cmd::Alarm { expired_deadline, .. } => {
                 write!(f, "Alarm[deadline={}]", format_timer((*expired_deadline).into()))
             }
-            Cmd::AlarmFidlError { expired_deadline, error } => {
+            Cmd::AlarmFidlError { expired_deadline, error, .. } => {
                 write!(
                     f,
                     "FIDLError[deadline={}, err={}, NO_WAKE_LEASE!]",
@@ -1115,6 +1118,9 @@ struct TimerState {
     _task: fasync::Task<()>,
     // The deadline that the above task is waiting for.
     deadline: fasync::BootInstant,
+    // Monotonic generation identifying this scheduled timer instance so stale
+    // notifications from canceled or replaced timers can be ignored.
+    generation: u64,
 }
 
 /// Holds a system wake lease until an imminent alarm reaches its deadline so
@@ -1168,9 +1174,7 @@ async fn wake_timer_loop(
     let mut timers = timers::Heap::new(utc_transform.clone());
     let timer_config = get_timer_properties(&timer_proxy).await;
 
-    // Keeps the currently executing HrTimer closure.  This is not read from, but
-    // keeps the timer task active.
-    #[allow(clippy::collection_is_never_read)]
+    // Keeps the currently executing HrTimer task and its deadline/generation.
     let mut hrtimer_status: Option<TimerState> = None;
     let mut imminent_guard: Option<ImminentGuard> = None;
 
@@ -1236,11 +1240,12 @@ async fn wake_timer_loop(
     let loop_count = debug_node.create_int("loop_count", 0);
 
     let hrtimer_node = debug_node.create_child("hrtimer");
-    let rescheduler = Rescheduler {
+    let mut rescheduler = Rescheduler {
         scope: &scope,
         timer_proxy: &timer_proxy,
         snd: &snd,
         timer_config: &timer_config,
+        next_generation: 0,
         schedule_delay_prop: &schedule_delay_prop,
         slack_histogram_prop: &slack_histogram_prop,
         hrtimer_node: &hrtimer_node,
@@ -1256,7 +1261,6 @@ async fn wake_timer_loop(
         trace::duration!("alarms", "Cmd");
         // Use a consistent notion of "now" across commands.
         let now = fasync::BootInstant::now();
-        now_prop.set(now.into_nanos());
         trace::instant!("alarms", "wake_timer_loop", trace::Scope::Process, "now" => now.into_nanos());
         match cmd {
             Cmd::Start { conn_id, deadline, mode, alarm_id, responder } => {
@@ -1369,13 +1373,11 @@ async fn wake_timer_loop(
                         } else {
                             None
                         };
-                        let (_dummy_lease, peer) = zx::EventPair::create();
                         let lease_prototype = match &mode {
-                            Some(fta::SetMode::KeepAlive(lease)) => lease,
+                            Some(fta::SetMode::KeepAlive(lease)) => Some(lease),
                             _ => acquired_lease
                                 .as_ref()
-                                .or_else(|| imminent_guard.as_ref().map(|g| &g.keep_alive))
-                                .unwrap_or(&peer),
+                                .or_else(|| imminent_guard.as_ref().map(|g| &g.keep_alive)),
                         };
                         rescheduler
                             .stop_and_reschedule(
@@ -1416,12 +1418,10 @@ async fn wake_timer_loop(
                         }
                     }
                     if is_deadline_changed(deadline_before, deadline_after) {
-                        // Reuse the active guard wake lease when present; otherwise we do not hold
-                        // a wake lease during StopById, so any catch-up alarms that expire
-                        // immediately receive a placeholder lease.
-                        let (_dummy_lease, peer) = zx::EventPair::create();
-                        let lease_prototype =
-                            imminent_guard.as_ref().map(|g| &g.keep_alive).unwrap_or(&peer);
+                        // Reuse the active guard wake lease when present; otherwise
+                        // `stop_and_reschedule` provides a placeholder lease for immediate
+                        // catch-up alarms.
+                        let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
                         // Cancel the prior wait task and hardware timer, then reschedule if
                         // another alarm remains.
                         rescheduler
@@ -1429,7 +1429,7 @@ async fn wake_timer_loop(
                                 &mut hrtimer_status,
                                 true,
                                 &mut timers,
-                                lease_prototype,
+                                guard_lease,
                             )
                             .await;
                     }
@@ -1438,10 +1438,18 @@ async fn wake_timer_loop(
                     debug!("wake_timer_loop: STOP: removed non-imminent timer: {}", timer_id);
                 }
             }
-            Cmd::Alarm { expired_deadline, keep_alive } => {
+            Cmd::Alarm { expired_deadline, keep_alive, generation } => {
                 let _i = ScopedInc::new(&alarm_count);
 
                 trace::duration!("alarms", "Cmd::Alarm");
+                if hrtimer_status.take_if(|s| s.generation == generation).is_none() {
+                    debug!(
+                        "wake_timer_loop: ignoring stale Alarm (generation={generation}, deadline={})",
+                        format_timer(expired_deadline.into()),
+                    );
+                    // Stale notifications leave timers, guards, and inspect state unchanged.
+                    continue;
+                }
                 // Expire all eligible timers, based on "now".  This is because
                 // we may have woken up earlier than the actual deadline. This
                 // happens for example if the timer can not make the actual
@@ -1452,67 +1460,43 @@ async fn wake_timer_loop(
                     keep_alive.koid().unwrap(),
                 );
                 // Expire eligible alarms and reschedule the next proximate timer, if any.
-                hrtimer_status = reschedule_proximate_hrtimer(
-                    scope.clone(),
-                    &timer_proxy,
-                    &mut timers,
-                    snd.clone(),
-                    &timer_config,
-                    &keep_alive,
-                    true,
-                    &schedule_delay_prop,
-                    &slack_histogram_prop,
-                    &hrtimer_node,
-                )
-                .await;
+                hrtimer_status = rescheduler.reschedule(&mut timers, Some(&keep_alive), true).await;
             }
-            Cmd::AlarmFidlError { expired_deadline, error } => {
+            Cmd::AlarmFidlError { expired_deadline, error, generation } => {
                 let _i = ScopedInc::new(&alarm_fidl_count);
 
                 trace::duration!("alarms", "Cmd::AlarmFidlError");
-                // We do not have a wake lease, so the system may sleep before
-                // we get to schedule a new timer. We have no way to avoid it
-                // today.
+                let Some(active) = hrtimer_status.take_if(|s| s.generation == generation) else {
+                    debug!(
+                        "wake_timer_loop: ignoring stale AlarmFidlError (generation={generation}): {error}"
+                    );
+                    // Stale notifications leave timers, guards, and inspect state unchanged.
+                    continue;
+                };
                 let error_string = format!("{}", error);
                 if !error_cache.contains(&error_string) {
                     warn!(
-                        "wake_timer_loop: FIDL error: {}, deadline: {}, now: {}",
+                        "wake_timer_loop: FIDL error: {}, deadline: {}, scheduled_at: {}, now: {}",
                         error,
+                        format_timer(active.deadline.into()),
                         format_timer(expired_deadline.into()),
                         format_timer(now.into()),
                     );
                     error_cache.put(error_string, ());
                 }
-                // Manufacture a fake lease to make the code below work.
-                // Maybe use Option instead?
-                let (_dummy_lease, peer) = zx::EventPair::create();
-                debug!(
-                    "bogus lease: {:?} fidl error [{}:{}]",
-                    peer.koid().unwrap(),
-                    file!(),
-                    line!()
-                );
+                // Reuse the active guard wake lease if present; otherwise we do
+                // not hold a wake lease and the system may sleep before we
+                // schedule a new timer.
+                let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
                 notify_all(
                     &mut timers,
-                    &peer,
+                    guard_lease,
                     now,
                     Some(TimerOpsError::Fidl(error)),
                     &slack_histogram_prop,
                 )
                 .expect("notification succeeds");
-                hrtimer_status = reschedule_proximate_hrtimer(
-                    scope.clone(),
-                    &timer_proxy,
-                    &mut timers,
-                    snd.clone(),
-                    &timer_config,
-                    &peer,
-                    false,
-                    &schedule_delay_prop,
-                    &slack_histogram_prop,
-                    &hrtimer_node,
-                )
-                .await;
+                hrtimer_status = rescheduler.reschedule(&mut timers, guard_lease, false).await;
             }
             Cmd::AlarmDriverError {
                 expired_deadline,
@@ -1520,20 +1504,25 @@ async fn wake_timer_loop(
                 timer_config_id,
                 resolution_nanos,
                 ticks,
+                generation,
             } => {
                 let _i = ScopedInc::new(&alarm_driver_count);
 
                 trace::duration!("alarms", "Cmd::AlarmDriverError");
-                let (_dummy_lease, peer) = zx::EventPair::create();
-                debug!(
-                    "bogus lease: {:?} driver error. [{}:{}]",
-                    peer.koid().unwrap(),
-                    file!(),
-                    line!()
-                );
+                let Some(active) = hrtimer_status.take_if(|s| s.generation == generation) else {
+                    debug!(
+                        "wake_timer_loop: ignoring stale AlarmDriverError (generation={generation}): {error:?}"
+                    );
+                    // Stale notifications leave timers, guards, and inspect state unchanged.
+                    continue;
+                };
+                // Reuse the active guard wake lease if present; otherwise we do
+                // not hold a wake lease and the system may sleep before we
+                // schedule a new timer.
+                let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
                 notify_all(
                     &mut timers,
-                    &peer,
+                    guard_lease,
                     now,
                     Some(TimerOpsError::Driver(error)),
                     &slack_histogram_prop,
@@ -1541,40 +1530,31 @@ async fn wake_timer_loop(
                 .expect("notification succeeds");
                 match error {
                     fidl_fuchsia_hardware_hrtimer::DriverError::Canceled => {
-                        // Nothing to do here, cancelation is handled in Stop code.
-                        debug!(
-                            "wake_timer_loop: CANCELED timer at deadline: {}",
-                            format_timer(expired_deadline.into())
-                        );
+                        let error_key = format!("driver:{error:?}");
+                        if !error_cache.contains(&error_key) {
+                            warn!(
+                                "wake_timer_loop: unexpected CANCELED timer (deadline={}, scheduled_at={}, now={})",
+                                format_timer(active.deadline.into()),
+                                format_timer(expired_deadline.into()),
+                                format_timer(now.into()),
+                            );
+                            error_cache.put(error_key, ());
+                        }
                     }
                     _ => {
                         error!(
-                            "wake_timer_loop: DRIVER SAYS: {:?}, deadline: {}, now: {}\n\ttimer_id={}\n\tresolution={}\n\tticks={}",
+                            "wake_timer_loop: DRIVER SAYS: {:?}, deadline: {}, scheduled_at: {}, now: {}\n\ttimer_id={}\n\tresolution={}\n\tticks={}",
                             error,
+                            format_timer(active.deadline.into()),
                             format_timer(expired_deadline.into()),
                             format_timer(now.into()),
                             timer_config_id,
                             resolution_nanos,
                             ticks,
                         );
-                        // We do not have a wake lease, so the system may sleep before
-                        // we get to schedule a new timer. We have no way to avoid it
-                        // today.
-                        hrtimer_status = reschedule_proximate_hrtimer(
-                            scope.clone(),
-                            &timer_proxy,
-                            &mut timers,
-                            snd.clone(),
-                            &timer_config,
-                            &peer,
-                            false,
-                            &schedule_delay_prop,
-                            &slack_histogram_prop,
-                            &hrtimer_node,
-                        )
-                        .await;
                     }
                 }
+                hrtimer_status = rescheduler.reschedule(&mut timers, guard_lease, false).await;
             }
             Cmd::UtcUpdated { transform } => {
                 let _i = ScopedInc::new(&utc_update_count);
@@ -1589,20 +1569,9 @@ async fn wake_timer_loop(
                 // Reschedule the hardware timer with the now-current deadline if there is an
                 // active timer.
                 if hrtimer_status.is_some() {
-                    // Reuse the active guard wake lease when present; otherwise we do not hold a
-                    // wake lease during UtcUpdated, so any catch-up alarms that expire immediately
-                    // receive a placeholder lease.
-                    // Should we request a wake lock here?
-                    let (_dummy_lease, peer) = zx::EventPair::create();
-                    let lease_prototype =
-                        imminent_guard.as_ref().map(|g| &g.keep_alive).unwrap_or(&peer);
+                    let guard_lease = imminent_guard.as_ref().map(|g| &g.keep_alive);
                     rescheduler
-                        .stop_and_reschedule(
-                            &mut hrtimer_status,
-                            true,
-                            &mut timers,
-                            lease_prototype,
-                        )
+                        .stop_and_reschedule(&mut hrtimer_status, true, &mut timers, guard_lease)
                         .await;
                 }
             }
@@ -1632,15 +1601,13 @@ async fn wake_timer_loop(
                             head_expired,
                             hw_unscheduled,
                         );
-                        let (_dummy_lease, peer) = zx::EventPair::create();
-                        let lease_ref = real_lease.as_ref().unwrap_or(&peer);
                         let cancel = hrtimer_status.is_some();
                         rescheduler
                             .stop_and_reschedule(
                                 &mut hrtimer_status,
                                 cancel,
                                 &mut timers,
-                                lease_ref,
+                                real_lease.as_ref(),
                             )
                             .await;
                     }
@@ -1679,7 +1646,7 @@ async fn wake_timer_loop(
                             &mut hrtimer_status,
                             cancel,
                             &mut timers,
-                            &guard.keep_alive,
+                            Some(&guard.keep_alive),
                         )
                         .await;
                 }
@@ -1711,6 +1678,7 @@ async fn wake_timer_loop(
             // only occasionally, so these stats can remain unchanged for a long
             // time.
             trace::duration!("timekeeper", "inspect");
+            now_prop.set(now.into_nanos());
             let now_formatted = format_timer(now.into());
             debug!("wake_timer_loop: now:                             {}", now_formatted);
             now_formatted_prop.set(&now_formatted);
@@ -1754,6 +1722,7 @@ struct Rescheduler<'a> {
     timer_proxy: &'a Box<dyn TimerOps>,
     snd: &'a mpsc::Sender<Cmd>,
     timer_config: &'a TimerConfig,
+    next_generation: u64,
     schedule_delay_prop: &'a finspect::IntExponentialHistogramProperty,
     slack_histogram_prop: &'a finspect::IntExponentialHistogramProperty,
     hrtimer_node: &'a finspect::Node,
@@ -1762,12 +1731,76 @@ struct Rescheduler<'a> {
 }
 
 impl<'a> Rescheduler<'a> {
+    /// Schedules the earliest timer in `timers`, expiring any timers whose deadline
+    /// has passed either before or during hardware timer setup.
+    ///
+    /// Note: When called from contexts that do not hold a real wake lease (such as
+    /// `StopById` or `UtcUpdated` without an active `imminent_guard`),
+    /// `lease_prototype` is `None` and `notify_all` provides a closed placeholder
+    /// lease if any alarm expires immediately, matching `Start`.
+    async fn reschedule(
+        &mut self,
+        timers: &mut timers::Heap,
+        lease_prototype: Option<&zx::EventPair>,
+        stop_if_no_expired: bool,
+    ) -> Option<TimerState> {
+        let mut stop_on_zero_expired = stop_if_no_expired;
+        loop {
+            let now = fasync::BootInstant::now();
+            let expired_count =
+                notify_all(timers, lease_prototype, now, None, self.slack_histogram_prop)
+                    .expect("notification succeeds");
+            if std::mem::replace(&mut stop_on_zero_expired, false) && expired_count == 0 {
+                // Early hardware wake (e.g., resolution switch): the hardware
+                // timer is still ticking, so cancel it before re-evaluating.
+                debug!("wake_timer_loop: no expired alarms, reset hrtimer state");
+                log_long_op!(stop_hrtimer(self.timer_proxy, self.timer_config));
+                continue;
+            }
+
+            let Some(deadline) = timers.peek_deadline_as_boot() else {
+                return None;
+            };
+
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+
+            let state = schedule_hrtimer(
+                self.scope.clone(),
+                now,
+                self.timer_proxy,
+                deadline,
+                generation,
+                self.snd.clone(),
+                self.timer_config,
+                self.schedule_delay_prop,
+                self.hrtimer_node,
+            )
+            .await;
+
+            let now_after = fasync::BootInstant::now();
+            if !timers::Heap::expired(now_after, deadline) {
+                return Some(state);
+            }
+
+            debug!(
+                "Rescheduler::reschedule: deadline {} expired during scheduling (now: {}), triggering immediately",
+                format_timer(deadline.into()),
+                format_timer(now_after.into()),
+            );
+            // Drop `state` (canceling `hrtimer_task`) and stop the hardware timer
+            // before looping to notify the expired alarm(s) and schedule the next one.
+            drop(state);
+            log_long_op!(stop_hrtimer(self.timer_proxy, self.timer_config));
+        }
+    }
+
     async fn stop_and_reschedule(
-        &self,
+        &mut self,
         hrtimer_status: &mut Option<TimerState>,
         cancel: bool,
         timers: &mut timers::Heap,
-        lease_prototype: &zx::EventPair,
+        lease_prototype: Option<&zx::EventPair>,
     ) {
         if cancel {
             let _i = ScopedInc::new(self.stop_hrtimer_count);
@@ -1777,84 +1810,7 @@ impl<'a> Rescheduler<'a> {
             log_long_op!(stop_hrtimer(self.timer_proxy, self.timer_config));
         }
         let _i = ScopedInc::new(self.schedule_hrtimer_count);
-        *hrtimer_status = reschedule_proximate_hrtimer(
-            self.scope.clone(),
-            self.timer_proxy,
-            timers,
-            self.snd.clone(),
-            self.timer_config,
-            lease_prototype,
-            false,
-            self.schedule_delay_prop,
-            self.slack_histogram_prop,
-            self.hrtimer_node,
-        )
-        .await;
-    }
-}
-
-/// Schedules the earliest timer in `timers`, expiring any timers whose deadline
-/// has passed either before or during hardware timer setup.
-///
-/// Note: When called from contexts that do not hold a real wake lease (such as
-/// `StopById` or `UtcUpdated` without an active `imminent_guard`),
-/// `lease_prototype` is a placeholder lease that closes when the caller's loop
-/// iteration ends, matching immediate expiry in `Start`.
-async fn reschedule_proximate_hrtimer(
-    scope: fasync::ScopeHandle,
-    timer_proxy: &Box<dyn TimerOps>,
-    timers: &mut timers::Heap,
-    snd: mpsc::Sender<Cmd>,
-    timer_config: &TimerConfig,
-    lease_prototype: &zx::EventPair,
-    stop_if_no_expired: bool,
-    schedule_delay_prop: &finspect::IntExponentialHistogramProperty,
-    slack_histogram_prop: &finspect::IntExponentialHistogramProperty,
-    hrtimer_node: &finspect::Node,
-) -> Option<TimerState> {
-    let mut stop_on_zero_expired = stop_if_no_expired;
-    loop {
-        let now = fasync::BootInstant::now();
-        let expired_count = notify_all(timers, lease_prototype, now, None, slack_histogram_prop)
-            .expect("notification succeeds");
-        if std::mem::replace(&mut stop_on_zero_expired, false) && expired_count == 0 {
-            // This could be a resolution switch, or a straggler notification.
-            // Either way, the hardware timer is still ticking, cancel it.
-            debug!("wake_timer_loop: no expired alarms, reset hrtimer state");
-            log_long_op!(stop_hrtimer(timer_proxy, timer_config));
-            continue;
-        }
-
-        let Some(deadline) = timers.peek_deadline_as_boot() else {
-            return None;
-        };
-
-        let state = schedule_hrtimer(
-            scope.clone(),
-            now,
-            timer_proxy,
-            deadline,
-            snd.clone(),
-            timer_config,
-            schedule_delay_prop,
-            hrtimer_node,
-        )
-        .await;
-
-        let now_after = fasync::BootInstant::now();
-        if !timers::Heap::expired(now_after, deadline) {
-            return Some(state);
-        }
-
-        debug!(
-            "reschedule_proximate_hrtimer: deadline {} expired during scheduling (now: {}), triggering immediately",
-            format_timer(deadline.into()),
-            format_timer(now_after.into()),
-        );
-        // Drop `state` (canceling `hrtimer_task`) and stop the hardware timer
-        // before looping to notify the expired alarm(s) and schedule the next one.
-        drop(state);
-        log_long_op!(stop_hrtimer(timer_proxy, timer_config));
+        *hrtimer_status = self.reschedule(timers, lease_prototype, false).await;
     }
 }
 
@@ -1866,6 +1822,7 @@ async fn reschedule_proximate_hrtimer(
 /// - `now`: the time instant used as the value of current instant.
 /// - `hrtimer`: the proxy for the hrtimer device driver.
 /// - `deadline`: the time instant in the future at which the alarm should fire.
+/// - `generation`: monotonic identifier for this scheduled timer instance.
 /// - `command_send`: the sender channel to use when the timer expires.
 /// - `timer_config`: a configuration of the hardware timer showing supported resolutions and
 ///   max tick value.
@@ -1876,6 +1833,7 @@ async fn schedule_hrtimer(
     now: fasync::BootInstant,
     hrtimer: &Box<dyn TimerOps>,
     deadline: fasync::BootInstant,
+    generation: u64,
     mut command_send: mpsc::Sender<Cmd>,
     timer_config: &TimerConfig,
     _schedule_delay_histogram: &finspect::IntExponentialHistogramProperty,
@@ -1936,7 +1894,7 @@ async fn schedule_hrtimer(
                 }
                 trace::instant!("alarms", "hrtimer:response:fidl_error", trace::Scope::Process);
                 command_send
-                    .start_send(Cmd::AlarmFidlError { expired_deadline: now, error: e })
+                    .start_send(Cmd::AlarmFidlError { expired_deadline: now, error: e, generation })
                     .unwrap();
                 // BAD: no way to keep alive.
             }
@@ -1958,6 +1916,7 @@ async fn schedule_hrtimer(
                         timer_config_id,
                         resolution_nanos,
                         ticks: useful_ticks,
+                        generation,
                     })
                     .unwrap();
                 // BAD: no way to keep alive.
@@ -1967,7 +1926,7 @@ async fn schedule_hrtimer(
                 debug!("hrtimer: got alarm response: {:?}", keep_alive);
                 // May trigger sooner than the deadline.
                 command_send
-                    .start_send(Cmd::Alarm { expired_deadline: deadline, keep_alive })
+                    .start_send(Cmd::Alarm { expired_deadline: deadline, keep_alive, generation })
                     .unwrap();
             }
         }
@@ -1995,7 +1954,7 @@ async fn schedule_hrtimer(
     // TODO: b/444236931: re-enable.
     //schedule_delay_histogram.insert(duration_until_scheduled.into_nanos());
     debug!("schedule_hrtimer: hrtimer wake alarm has been scheduled.");
-    TimerState { _task: hrtimer_task, deadline }
+    TimerState { _task: hrtimer_task, deadline, generation }
 }
 
 /// Notify all `timers` that `reference_instant` has been reached.
@@ -2004,13 +1963,14 @@ async fn schedule_hrtimer(
 ///
 /// Args:
 /// - `timers`: the collection of currently available timers.
-/// - `lease_prototype`: an EventPair used as a wake lease.
+/// - `lease_prototype`: an optional EventPair used as a wake lease. If `None`,
+///   a closed placeholder EventPair is created lazily for each notified alarm.
 /// - `reference_instant`: the time instant used as a reference for alarm notification.
 /// - `timer_ops_error`: if set, this is the error that happened while attempting to
 ///   schedule or trigger a timer in hardware.
 fn notify_all(
     timers: &mut timers::Heap,
-    lease_prototype: &zx::EventPair,
+    lease_prototype: Option<&zx::EventPair>,
     reference_instant: fasync::BootInstant,
     timer_ops_error: Option<TimerOpsError>,
     _unusual_slack_histogram: &finspect::IntExponentialHistogramProperty,
@@ -2061,7 +2021,16 @@ fn notify_all(
             format_timer(now.into()),
             format_duration(slack),
         );
-        let lease = lease_prototype.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible");
+        let lease = match lease_prototype {
+            Some(prototype) => {
+                prototype.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("infallible")
+            }
+            None => {
+                let (_placeholder_lease, peer) = zx::EventPair::create();
+                debug!("bogus lease: {:?} [{}:{}]", peer.koid().unwrap(), file!(), line!());
+                peer
+            }
+        };
         trace::instant!("alarms", "notify", trace::Scope::Process, "alarm_id" => &alarm_id[..], "conn_id" => conn_id);
         if let Some(Err(e)) = timer_node.get_responder().send(alarm, Ok(lease)) {
             error!("could not signal responder: {:?}", e);
@@ -2413,6 +2382,13 @@ mod tests {
             delay: zx::BootDuration,
             done: zx::Event,
         },
+        FailActiveDriver {
+            error: ffhh::DriverError,
+            done: zx::Event,
+        },
+        CloseChannel {
+            done: zx::Event,
+        },
     }
 
     use std::cell::RefCell;
@@ -2426,18 +2402,22 @@ mod tests {
     fn fake_hrtimer_connection(
         scope: fasync::ScopeHandle,
         rcv: mpsc::Receiver<FakeCmd>,
-    ) -> (ffhh::DeviceProxy, Rc<RefCell<Vec<(i64, u64)>>>) {
+    ) -> (ffhh::DeviceProxy, Rc<RefCell<Vec<(i64, u64)>>>, Rc<RefCell<usize>>) {
         debug!("fake_hrtimer_connection: entry.");
         let (hrtimer, mut stream) =
             fidl::endpoints::create_proxy_and_stream::<ffhh::DeviceMarker>();
         let start_and_wait_calls = Rc::new(RefCell::new(Vec::new()));
         let recorded_calls = start_and_wait_calls.clone();
+        let stop_calls = Rc::new(RefCell::new(0));
+        let recorded_stops = stop_calls.clone();
         scope.clone().spawn_local(async move {
             let mut rcv = rcv.fuse();
             let timer_properties = Rc::new(RefCell::new(None));
             let wake_lease = Rc::new(RefCell::new(None));
             let schedule_delay = Rc::new(RefCell::new(zx::BootDuration::ZERO));
-            let running_task: Rc<RefCell<Option<fasync::Task<()>>>> = Rc::new(RefCell::new(None));
+            let running_task: Rc<
+                RefCell<Option<(fasync::Task<()>, Rc<RefCell<Option<ffhh::DriverError>>>)>>,
+            > = Rc::new(RefCell::new(None));
 
             // Set to true when the hardware timer is supposed to be running.
             // Hardware timer may not be reprogrammed without canceling it first,
@@ -2475,6 +2455,27 @@ mod tests {
                                 *schedule_delay.borrow_mut() = delay;
                                 signal(&done);
                             }
+                            Some(FakeCmd::FailActiveDriver { error, done }) => {
+                                *timer_running.borrow_mut() = false;
+                                if let Some((task, task_drop_error)) =
+                                    running_task.borrow_mut().take()
+                                {
+                                    *task_drop_error.borrow_mut() = Some(error);
+                                    drop(task);
+                                }
+                                signal(&done);
+                            }
+                            Some(FakeCmd::CloseChannel { done }) => {
+                                *timer_running.borrow_mut() = false;
+                                if let Some((task, task_drop_error)) =
+                                    running_task.borrow_mut().take()
+                                {
+                                    *task_drop_error.borrow_mut() = None;
+                                    drop(task);
+                                }
+                                signal(&done);
+                                break;
+                            }
                             e => {
                                 panic!("unrecognized command: {:?}", e);
                             }
@@ -2491,6 +2492,7 @@ mod tests {
                                     responder.send(Ok(())).expect("");
                                 }
                                 ffhh::DeviceRequest::Stop { responder, .. } => {
+                                    *recorded_stops.borrow_mut() += 1;
                                     *timer_running.borrow_mut() = false;
                                     let _ = running_task.borrow_mut().take();
                                     responder.send(Ok(())).expect("");
@@ -2518,15 +2520,23 @@ mod tests {
                                         zx::BootDuration::from_nanos(ticks * resolution_nanos);
                                     let delay = *schedule_delay.borrow();
                                     let timer_running_clone = timer_running.clone();
-                                    struct ResponderGuard(Option<ffhh::DeviceStartAndWaitResponder>);
+                                    let task_drop_error =
+                                        Rc::new(RefCell::new(Some(ffhh::DriverError::Canceled)));
+                                    struct ResponderGuard(
+                                        Option<ffhh::DeviceStartAndWaitResponder>,
+                                        Rc<RefCell<Option<ffhh::DriverError>>>,
+                                    );
                                     impl Drop for ResponderGuard {
                                         fn drop(&mut self) {
                                             if let Some(r) = self.0.take() {
-                                                let _ = r.send(Err(ffhh::DriverError::Canceled));
+                                                if let Some(err) = *self.1.borrow() {
+                                                    let _ = r.send(Err(err));
+                                                }
                                             }
                                         }
                                     }
-                                    let mut responder_guard = ResponderGuard(Some(responder));
+                                    let mut responder_guard =
+                                        ResponderGuard(Some(responder), task_drop_error.clone());
                                     let task = fasync::Task::local(async move {
                                         if delay > zx::BootDuration::ZERO {
                                             fasync::Timer::new(delay).await;
@@ -2552,7 +2562,7 @@ mod tests {
                                             .unwrap();
                                         debug!("StartAndWait: hrtimer expired");
                                     });
-                                    *running_task.borrow_mut() = Some(task);
+                                    *running_task.borrow_mut() = Some((task, task_drop_error));
                                 }
                                 ffhh::DeviceRequest::StartAndWait2 { responder, .. } => {
                                     assert!(!*timer_running.borrow(), "invariant broken: timer may not be running here");
@@ -2583,7 +2593,7 @@ mod tests {
                 }
             }
         });
-        (hrtimer, start_and_wait_calls)
+        (hrtimer, start_and_wait_calls, stop_calls)
     }
 
     fn clone_utc_clock(orig: &fxr::UtcClock) -> fxr::UtcClock {
@@ -2594,6 +2604,7 @@ mod tests {
         wake_proxy: fta::WakeAlarmsProxy,
         alarms: Rc<Loop>,
         scheduled_calls: Rc<RefCell<Vec<(i64, u64)>>>,
+        stop_calls: Rc<RefCell<usize>>,
         wake_lease_server_tokens: Rc<RefCell<Vec<zx::EventPair>>>,
         _scope: fasync::Scope,
         _cmd_tx: mpsc::Sender<FakeCmd>,
@@ -2648,9 +2659,9 @@ mod tests {
             } else {
                 None
             };
-            let (mut cmd_tx, wake_proxy, alarms, scheduled_calls) = {
+            let (mut cmd_tx, wake_proxy, alarms, scheduled_calls, stop_calls) = {
                 let (tx, rx) = mpsc::channel::<FakeCmd>(0);
-                let (hrtimer_proxy, scheduled_calls) =
+                let (hrtimer_proxy, scheduled_calls, stop_calls) =
                     fake_hrtimer_connection(scope.to_handle(), rx);
 
                 let inspector = finspect::component::inspector();
@@ -2668,7 +2679,7 @@ mod tests {
                 scope.spawn_local(async move {
                     serve(alarms_for_serve, stream).await;
                 });
-                (tx, proxy, alarms, scheduled_calls)
+                (tx, proxy, alarms, scheduled_calls, stop_calls)
             };
 
             let (_wake_lease, peer) = zx::EventPair::create();
@@ -2689,6 +2700,7 @@ mod tests {
                 wake_proxy,
                 alarms,
                 scheduled_calls,
+                stop_calls,
                 wake_lease_server_tokens,
                 _scope: scope,
                 _cmd_tx: cmd_tx,
@@ -3776,5 +3788,299 @@ mod tests {
         assert!(!ctx.is_wake_lease_closed(0));
         drop(client_lease);
         assert!(ctx.is_wake_lease_closed(0));
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_stale_generation_guards_ignore_raced_notifications() {
+        let ctx = TestContext::new().await;
+        let mut cmd_tx = ctx.alarms.get_sender();
+
+        // Generation 0 is armed for `alarm_later`, then replaced by generation 1 for
+        // `alarm_earlier`.
+        let mut alarm_later = ctx.schedule_boot_alarm(200, "alarm_later").await;
+        let mut alarm_earlier = ctx.schedule_boot_alarm(100, "alarm_earlier").await;
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        // Inject raced stale notifications for generation 0 while generation 1 is active.
+        let stale_deadline = fasync::BootInstant::from_nanos(200);
+        cmd_tx
+            .send(Cmd::Alarm {
+                expired_deadline: stale_deadline,
+                keep_alive: fake_wake_lease(),
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(Cmd::AlarmFidlError {
+                expired_deadline: stale_deadline,
+                error: fidl::Error::InvalidHeader,
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(Cmd::AlarmDriverError {
+                expired_deadline: stale_deadline,
+                error: ffhh::DriverError::InternalError,
+                timer_config_id: 0,
+                resolution_nanos: 1,
+                ticks: 200,
+                generation: 0,
+            })
+            .await
+            .unwrap();
+
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_earlier).await, Poll::Pending);
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_later).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        // Cancel `alarm_earlier` (generation 1) while `alarm_later` stays pending (generation 2),
+        // then cancel `alarm_later` so `hrtimer_status` becomes `None`.
+        ctx.wake_proxy.cancel("alarm_earlier").unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_earlier).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        // Wait for `Cmd::StopById` to finish stopping generation 1 and arming generation 2.
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_later).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 3);
+
+        ctx.wake_proxy.cancel("alarm_later").unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_later).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Dropped)))
+        );
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+
+        // Inject stale notifications when no hardware timer is active (`hrtimer_status == None`).
+        let stops_before = *ctx.stop_calls.borrow();
+        cmd_tx
+            .send(Cmd::Alarm {
+                expired_deadline: stale_deadline,
+                keep_alive: fake_wake_lease(),
+                generation: 2,
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(Cmd::AlarmFidlError {
+                expired_deadline: stale_deadline,
+                error: fidl::Error::InvalidHeader,
+                generation: 2,
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(Cmd::AlarmDriverError {
+                expired_deadline: stale_deadline,
+                error: ffhh::DriverError::Canceled,
+                timer_config_id: 0,
+                resolution_nanos: 1,
+                ticks: 200,
+                generation: 2,
+            })
+            .await
+            .unwrap();
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut std::future::pending::<()>()).await,
+            Poll::Pending
+        );
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 3);
+        assert_eq!(*ctx.stop_calls.borrow(), stops_before);
+
+        let mut alarm_final = ctx.schedule_boot_alarm(300, "alarm_final").await;
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 4);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(300)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_final).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_active_generation_driver_canceled_reschedules() {
+        let mut ctx = TestContext::new().await;
+
+        let mut alarm = ctx.schedule_boot_alarm(100, "alarm_100").await;
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 1);
+
+        // Simulate the hrtimer driver canceling the active generation unexpectedly.
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::FailActiveDriver {
+                error: ffhh::DriverError::Canceled,
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        // Active-generation `DriverError::Canceled` must clear `hrtimer_status` and reschedule
+        // the pending alarm so it still fires on time.
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(100)).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm).await, Poll::Ready(Ok(Ok(_))));
+    }
+
+    // When `imminent_guard` is active and active-generation `DriverError::Canceled`
+    // triggers a reschedule during which the imminent alarm expires, the client must
+    // receive a live duplicate of the guard wake lease rather than a closed placeholder.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_active_generation_driver_canceled_preserves_imminent_guard_lease() {
+        let mut ctx = TestContext::new_with_config(
+            vec![zx::BootDuration::from_millis(50)],
+            1000,
+            "driver_canceled_guard",
+            true,
+        )
+        .await;
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        let mut alarm_2 = ctx.schedule_boot_alarm(15_000_000_000, "alarm_2").await;
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(500_000_000)).await;
+        ctx.alarms.before_suspend().await;
+        assert!(!ctx.is_wake_lease_closed(0));
+
+        // Delay hardware timer setup so `alarm_1` (1.2s) expires while rescheduling
+        // after an unexpected driver cancel at t = 1.1s.
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::SetScheduleDelay {
+                delay: zx::BootDuration::from_millis(200),
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_100_000_000)).await;
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::FailActiveDriver {
+                error: ffhh::DriverError::Canceled,
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_1).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::SetScheduleDelay {
+                delay: zx::BootDuration::ZERO,
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_300_000_000)).await;
+        let client_lease = match TestExecutor::poll_until_stalled(&mut alarm_1).await {
+            Poll::Ready(Ok(Ok(lease))) => lease,
+            other => panic!("expected alarm_1 to expire with guard lease, got {other:?}"),
+        };
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_matches!(
+            client_lease
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(_)
+        );
+        assert!(!ctx.is_wake_lease_closed(0));
+        drop(client_lease);
+        assert!(ctx.is_wake_lease_closed(0));
+    }
+
+    // When an active-generation `DriverError::Canceled` arrives while the head alarm
+    // is already overdue in software, `Cmd::AlarmDriverError`'s `notify_all` call must
+    // expire it as a normal alarm (not an error) and reschedule the next alarm.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_active_generation_driver_canceled_overdue_reschedules() {
+        let mut ctx = TestContext::new_coarse_with_governor("driver_canceled_overdue").await;
+
+        // 1 Hz hrtimer rounds 1.2s up to 2.0s, leaving a sub-tick window where
+        // `alarm_1` is overdue in software before hardware fires.
+        let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        let mut alarm_2 = ctx.schedule_boot_alarm(15_000_000_000, "alarm_2").await;
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_500_000_000)).await;
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::FailActiveDriver {
+                error: ffhh::DriverError::Canceled,
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_1).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(15_500_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_2).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_active_generation_driver_error_fails_overdue_and_reschedules() {
+        let mut ctx = TestContext::new_coarse_with_governor("driver_error_overdue").await;
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+        let mut alarm_2 = ctx.schedule_boot_alarm(15_000_000_000, "alarm_2").await;
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_500_000_000)).await;
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::FailActiveDriver {
+                error: ffhh::DriverError::InternalError,
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_1).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::Driver)))
+        );
+        assert_matches!(TestExecutor::poll_until_stalled(&mut alarm_2).await, Poll::Pending);
+        assert_eq!(ctx.scheduled_calls.borrow().len(), 2);
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(15_500_000_000)).await;
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_2).await,
+            Poll::Ready(Ok(Ok(_)))
+        );
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_active_generation_fidl_error_fails_overdue_alarm() {
+        let mut ctx = TestContext::new_coarse_with_governor("fidl_error_overdue").await;
+
+        let mut alarm_1 = ctx.schedule_boot_alarm(1_200_000_000, "alarm_1").await;
+
+        TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_500_000_000)).await;
+        let done = zx::Event::create();
+        ctx._cmd_tx
+            .start_send(FakeCmd::CloseChannel {
+                done: done.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            })
+            .unwrap();
+        assert_matches!(fasync::OnSignals::new(done, zx::Signals::EVENT_SIGNALED).await, Ok(_));
+
+        assert_matches!(
+            TestExecutor::poll_until_stalled(&mut alarm_1).await,
+            Poll::Ready(Ok(Err(fta::WakeAlarmsError::DriverConnection)))
+        );
     }
 }

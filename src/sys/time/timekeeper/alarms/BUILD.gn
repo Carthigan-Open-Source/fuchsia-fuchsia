@@ -114,4 +114,9 @@ fuchsia_unittest_package("alarms_test_package") {
   package_name = "alarms_test_package-gn"
   component_name = "alarms_test_package"
   deps = [ ":alarms_test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
