@@ -511,7 +511,10 @@ pub struct JournaledTransaction {
     /// Whether this transaction borrowed metadata space.
     pub borrowed_metadata: BorrowedMetadata,
 
-    /// Per-object journal usage (in bytes) for mutations in this transaction.
+    /// Journal usage (in bytes) for `root_store` mutations in this transaction.
+    pub root_journal_usage: u64,
+
+    /// Per-object journal usage (in bytes) for non-root mutations in this transaction.
     pub object_journal_usage: SmallVec<[(u64, u64); 2]>,
 }
 
@@ -949,7 +952,14 @@ impl Journal {
             journal_offsets.get(&super_block.root_store_object_id).copied().unwrap_or(0);
 
         // Now replay the root store mutations.
-        for JournaledTransaction { checkpoint, root_mutations, .. } in &mut transactions {
+        for JournaledTransaction {
+            checkpoint,
+            root_mutations,
+            root_journal_usage,
+            borrowed_metadata,
+            ..
+        } in &mut transactions
+        {
             if checkpoint.file_offset < root_store_offset {
                 continue;
             }
@@ -964,6 +974,13 @@ impl Journal {
                         AssocObj::None,
                     )
                     .context("Failed to replay root store mutations")?;
+            }
+            if *root_journal_usage > 0 {
+                self.objects.record_replayed_journal_usage(
+                    super_block.root_store_object_id,
+                    *root_journal_usage,
+                    *borrowed_metadata,
+                );
             }
         }
 
@@ -1206,6 +1223,9 @@ impl Journal {
                             if object_id == root_parent_store_object_id {
                                 current_transaction.root_parent_mutations.push(mutation);
                             } else if object_id == root_store_object_id {
+                                if mutation.counts_towards_object_journal_usage() {
+                                    current_transaction.root_journal_usage += record_len;
+                                }
                                 current_transaction.root_mutations.push(mutation);
                             } else {
                                 if mutation.counts_towards_object_journal_usage() {
@@ -4529,6 +4549,7 @@ mod tests {
             .flush_with_reason(FlushReason::Journal(ForceMajor::True))
             .await
             .expect("major flush failed");
+        populate_store_with_base_layer(&fs.root_store()).await;
         fs.journal().force_compact().await.expect("force_compact failed");
         fs.journal().stop_compactions().await;
         assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 1);
@@ -4689,45 +4710,109 @@ mod tests {
             layer_borrowed_after_grow.saturating_sub(res_before_shrink - res_after_shrink)
         );
 
-        // 4) Exercise system bucket (`root_store`) forced major compaction when
-        // `b_sys >= sys_headroom / 2`: reset `store_a` borrowed to 0 while keeping 2 layers on
-        // `store_a`, commit a mutation on `root_store` so `root_store` can compact, simulate
-        // system borrowing by giving back reservation space, and verify a journal flush forces
-        // `root_store` to compact without compacting `store_a`.
+        // 4) Exercise `root_store` minor-layer borrowing, `replay_root_mutations` across a
+        // snapshot remount, and forced major compaction when `B_root > headroom_root / 2`,
+        // verifying that a global reservation shortfall (`M_total < R_total`) or `root_store`
+        // borrowing does not force major compactions on `store_a` (and `M_total < R_total` alone
+        // does not force major compaction on `root_store`).
         fs.object_manager().set_store_borrowed(store_a_id, 0);
+        let root_store = fs.root_store();
+        let root_id = root_store.store_object_id();
+        let root_dir_id = root_store.root_directory_object_id();
+        let commit_borrowed_root_xattr = |name: &'static [u8], value: ObjectValue| {
+            let root_store = root_store.clone();
+            async move {
+                let mut transaction = root_store
+                    .new_transaction(
+                        lock_keys![LockKey::object(root_id, root_dir_id)],
+                        Options {
+                            skip_journal_checks: true,
+                            reservation: ReservationOptions::Borrowed,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                transaction.add(
+                    root_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(root_dir_id, name.to_vec()),
+                        value,
+                    ),
+                );
+                transaction.commit().await.expect("commit failed");
+            }
+        };
+        root_store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::True))
+            .await
+            .expect("root major flush failed");
+        fs.journal().write_super_block().await.expect("write_super_block failed");
+        assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 1);
+        commit_borrowed_root_xattr(
+            b"root_minor_1",
+            ObjectValue::inline_extended_attribute(vec![0xaa; 1024]),
+        )
+        .await;
+        root_store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::False))
+            .await
+            .expect("root minor flush failed");
+        assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 2);
+        let (b_root_minor, req_root) = fs.object_manager().store_borrowed(root_id).unwrap();
+        assert!(b_root_minor > 0 && b_root_minor <= req_root / 2);
+        commit_borrowed_root_xattr(b"root_minor_2", ObjectValue::None).await;
+        let (b_root_with_unflushed, _) = fs.object_manager().store_borrowed(root_id).unwrap();
+        assert!(b_root_with_unflushed > b_root_minor);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
         {
-            let root_store = fs.root_store();
-            let root_id = root_store.store_object_id();
-            let graveyard_id = root_store.graveyard_directory_object_id();
-            let mut transaction = root_store
-                .new_transaction(
-                    lock_keys![LockKey::object(root_id, graveyard_id)],
-                    Options::default(),
-                )
-                .await
-                .expect("new_transaction failed");
-            transaction.add(
-                root_id,
-                Mutation::replace_or_insert_object(
-                    ObjectKey::extended_attribute(graveyard_id, b"sys_test".to_vec()),
-                    ObjectValue::None,
-                ),
+            let expected_reserved = fs.object_manager().reserved_metadata_space();
+            let snapshot = fs.device().snapshot().expect("snapshot failed");
+            let fs_replay = FxFilesystem::open(snapshot).await.expect("open failed");
+            assert_eq!(fs_replay.object_manager().reserved_metadata_space(), expected_reserved);
+            assert_eq!(
+                fs_replay.object_manager().store_borrowed(root_id).unwrap().0,
+                b_root_with_unflushed
             );
-            transaction.commit().await.expect("commit failed");
+            fs_replay.close().await.expect("close failed");
         }
-        let current_res = fs.object_manager().metadata_reservation().amount();
-        fs.object_manager().metadata_reservation().give_back(current_res / 2);
+        root_store
+            .flush_with_reason(FlushReason::Journal(ForceMajor::False))
+            .await
+            .expect("root minor flush failed");
+        assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 2);
+
+        // Even with a global shortfall (`M_total < R_total`), a journal flush must leave both
+        // `root_store` and `store_a` at 2 layers while `B_root <= headroom_root / 2`.
+        let shortfall = fs.object_manager().metadata_reservation().amount() / 2;
+        fs.object_manager().metadata_reservation().give_back(shortfall);
         fs.object_manager()
             .flush(FlushReason::Journal(ForceMajor::False))
             .await
             .expect("flush failed");
+        assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 2);
+        assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 2);
+        let restored = fs.allocator().reserve(None, shortfall).unwrap();
+        restored.move_to(fs.object_manager().metadata_reservation(), shortfall);
+
+        // Conversely, even when `M_total >= R_total`, once `B_root > headroom_root / 2` a journal
+        // flush must force `root_store` to major-compact down to 1 layer (resetting `B_root == 0`)
+        // without forcing `store_a`.
+        let (_, req_root) = fs.object_manager().store_borrowed(root_id).unwrap();
+        fs.object_manager().set_store_borrowed(root_id, req_root);
+        fs.object_manager()
+            .flush(FlushReason::Journal(ForceMajor::False))
+            .await
+            .expect("flush failed");
+        assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 1);
+        assert_eq!(fs.object_manager().store_borrowed(root_id).unwrap().0, 0);
         assert_eq!(
             store_a.load_store_info().await.unwrap().layers.len(),
             2,
-            "System borrowing must not force major compaction on child store_a when B_A == 0"
+            "root_store borrowing must not force major compaction on store_a"
         );
-        let restored = fs.allocator().reserve(None, current_res / 2).unwrap();
-        restored.move_to(fs.object_manager().metadata_reservation(), current_res / 2);
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }

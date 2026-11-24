@@ -46,16 +46,16 @@
 //!    they had no tombstones to reclaim, while `S_locked` (the store actually holding the debt) was
 //!    locked and skipped (or worse, exhausted `M_total` altogether).
 //!
-//! Assigning each child store `S` its own borrowing budget `req_S` and borrowed counter `B_S`
-//! prevents both failure modes:
+//! Assigning each tree `S` its own borrowing headroom `h_S` and borrowed counter `B_S` prevents
+//! both failure modes:
 //! - While `S_locked` is unlocked, it is forced to major-compact as soon as its own borrowing
-//!   reaches `B_S >= req_S / 2` (resetting `B_S = 0` and freeing its tombstone layers), regardless
+//!   reaches `B_S > h_S / 2` (resetting `B_S = 0` and freeing its tombstone layers), regardless
 //!   of how large other stores are. When `S_locked` is locked, the uncompacted debt it can hold is
-//!   strictly bounded by its own `req_S` share (which `S_locked` itself funded when its layers were
-//!   created) and can never dip into `req_other` or `req_sys`.
-//! - While `S_locked` is locked, each unlocked store `S_active` is evaluated solely against its own
-//!   `B_{S_active} >= req_{S_active} / 2`, `root_store` subtracts `sum(B_S)` when computing system
-//!   borrowed space, and `S_locked` is ignored by compactions until unlocked.
+//!   strictly bounded by its own `h_S` (which `S_locked` itself funded when its layers were
+//!   created) and can never dip into other trees' headroom or `req_sys`.
+//! - While `S_locked` is locked, each unlocked tree `S_active` (including `root_store` and the
+//!   allocator) is evaluated solely against its own `B_{S_active} > h_{S_active} / 2`, and
+//!   `S_locked` is ignored by compactions until unlocked.
 //!
 //! ## Reservation Model
 //!
@@ -69,52 +69,45 @@
 //!   (e.g. unmerged minor layers of deletion tombstones, or `encrypted_mutations` in a locked
 //!   volume) before a major compaction is required to reclaim it.
 //!
-//! To isolate borrowing between volumes while sharing compaction scratch space, `ObjectManager`
+//! To isolate borrowing between trees while sharing compaction scratch space, `ObjectManager`
 //! computes required reservations as:
 //!
 //! 1. **System Requirement (`req_sys`)**: Covers shared compaction scratch space across all trees
-//!    (`max(L)`), the allocator and root store headroom (`0.5 * (L_alloc + L_root)`), a scaling
-//!    share of child stores (`1/8 * sum(L_child)` for `root_parent_store`, `root_store`, and
-//!    `allocator` records of the child stores' layer files themselves; if extreme layer file
-//!    fragmentation ever exceeded this share, `R_total` is unaffected and `root_store` would simply
-//!    major-compact slightly earlier), unflushed system journal usage (`4 * J_sys`), and
-//!    `journal::reserved_space`.
-//! 2. **Per-Child-Store Requirement (`req_S`)**: For each child volume `S`, covers that volume's
-//!    borrowing headroom (`3/8 * L_S`) and its unflushed journal mutations (`4 * J_S`).
-//! 3. **Total Required Reservation (`R_total`)**: `req_sys + sum(req_S)`.
+//!    (`max(L)`), unflushed journal usage (`4 * J_total`), and `journal::reserved_space`.
+//! 2. **Per-Tree Headroom (`0.5 * L_S`)**: For `root_store`, the allocator, and each child volume
+//!    `S`. Every tree sets aside `1/8 * L_S` of it for the `root_store` and allocator records of its
+//!    own layer files. The rest is the tree's borrowing headroom `h_S = 3/8 * L_S`.
+//! 3. **Total Required Reservation (`R_total`)**: `req_sys + sum(0.5 * L_S)`.
 //!
 //! Rather than partitioning the physical reservation `M_total` (`metadata_reservation.amount()`)
 //! into per-store balances (which would require scaling per-store balances down whenever `M_total`
 //! has a shortfall and could cause repeated major compactions on subsequent transactions),
 //! `ObjectManager` tracks:
 //! - **`M_total`**: The total physical bytes currently held in `metadata_reservation`.
-//! - **`store_borrowed[S]`**: The metadata space borrowed by each child store `S`'s flushed
-//!   non-base layers (or `encrypted_mutations`), while `journal_checkpoints[S]` tracks unflushed
-//!   journal borrowing before (`Old`) and after (`Current`) `BeginFlush`. Store `S`'s total
-//!   borrowed space is `B_S = store_borrowed[S] + 4 * journal_checkpoints[S].borrowed_usage()`.
+//! - **`store_borrowed[S]`**: The metadata space borrowed by each persistent-layer tree `S`'s
+//!   flushed non-base layers (or `encrypted_mutations`), while `journal_checkpoints[S]` tracks
+//!   unflushed journal borrowing before (`Old`) and after (`Current`) `BeginFlush`. Tree `S`'s
+//!   total borrowed space is `B_S = store_borrowed[S] + 4 * journal_checkpoints[S].borrowed_usage()`.
 //!
 //! ## Accounting Lifecycle
 //!
 //! - **Transaction Commit**: Non-borrowing transactions (`New` / `Hold`) transfer `4 * txn_size`
 //!   into `M_total` and record `usage` in `journal_checkpoints[S]`. Borrowing transactions
 //!   (`Borrowed`) transfer nothing into `M_total` and record both `usage` and
-//!   `borrowed_usage` in `journal_checkpoints[S]` for each mutated child store `S`.
-//! - **Tree Compaction (`BeginFlush` & `EndFlush`)**: When `BeginFlush` is applied to child store
+//!   `borrowed_usage` in `journal_checkpoints[S]` for each mutated tree `S`.
+//! - **Tree Compaction (`BeginFlush` & `EndFlush`)**: When `BeginFlush` is applied to tree
 //!   `S`, `journal_checkpoints[S]` moves `Current` into `Old` so any concurrent transactions
 //!   between `BeginFlush` and `EndFlush` accumulate into a fresh `Current` span. At
 //!   `EndFlush(borrowed)`, `Old` is removed (leaving only any post-`BeginFlush` borrowing in
 //!   `Current`) and `store_borrowed[S]` is set to `borrowed` (`0` for a full compaction, or the
 //!   updated flushed layer borrowing computed by `store_borrowed_for_flush` for a minor or locked
 //!   flush).
-//! - **Major Compaction**: Each child store `S` independently forces a major compaction when its
-//!   borrowed space exceeds half of its layer headroom (`B_S > h_S / 2`, where `h_S = 3/8 * L_S`)
-//!   and the store can be compacted (`needs_flush(S)` or `layers.len() > 1`). `root_store` forces
-//!   a major compaction when system borrowed space (`(R_total - M_total).saturating_sub(sum(B_S))`)
-//!   exceeds half of the system's non-scratch layer and journal headroom
-//!   (`0.5 * (L_alloc + L_root) + 1/8 * sum(L_child) + journal::reserved_space(reclaim_size)`).
-//!   Because a full compaction of `S` unconditionally resets `store_borrowed[S] = 0` and drops
-//!   `Checkpoints::Old` even when `M_total < R_total`, a single subsequent transaction on `S` will
-//!   not trigger another major compaction.
+//! - **Major Compaction**: Each persistent-layer tree `S` (`root_store`, the allocator, and each
+//!   child store) independently forces a major compaction when its borrowed space exceeds half of
+//!   its layer borrowing headroom (`B_S > h_S / 2`) and the tree can be compacted (`needs_flush(S)`
+//!   or `layers.len() > 1`). Because a full compaction of `S` unconditionally resets
+//!   `store_borrowed[S] = 0` and drops `Checkpoints::Old` even when `M_total < R_total`, a single
+//!   subsequent transaction on `S` will not trigger another major compaction.
 //!
 //! ## Journal Replay and Software Upgrades
 //!
@@ -126,8 +119,8 @@
 //! was actually set aside before the unmount or crash, which could fail with `NoSpace` on a nearly
 //! full filesystem.
 //!
-//! Instead, `SuperBlockHeader::reserved_metadata_space` records `M_total` at key `0` and each child
-//! store's flushed layer borrowing `store_borrowed[S]` at key `store_id` as of
+//! Instead, `SuperBlockHeader::reserved_metadata_space` records `M_total` at key `0` and each tree's
+//! flushed layer borrowing `store_borrowed[S]` at key `S` as of
 //! `super_block_journal_file_offset`, and the journal distinguishes non-borrowing (`Commit`) from
 //! borrowing (`CommitBorrowed(u64)`) transactions:
 //!
@@ -157,7 +150,7 @@
 //!    - **Legacy (< V61) migration**: Pre-V61 super-blocks only recorded global borrowed space `B`
 //!      computed against the legacy required reservation (`legacy_required = max(1.5 * L_i) + 4 *
 //!      J_total + reserved_space`), so `M_total = min(legacy_required - B, R_total)` is reserved
-//!      and any non-journal deficit is distributed proportionally across child stores' layer
+//!      and any non-journal deficit is distributed proportionally across each tree's layer
 //!      headroom to seed `store_borrowed[S]`.
 
 use crate::errors::FxfsError;
@@ -329,8 +322,9 @@ struct Inner {
     // estimate).
     layer_sizes: HashMap<u64, u64>,
 
-    // Mappings from child store object-id to the metadata space borrowed by that store's flushed
-    // non-base layers (or `encrypted_mutations`).
+    // Mappings from persistent-layer object-id (all stores except `root_parent_store`, plus the
+    // allocator) to the metadata space borrowed by that object's flushed non-base layers (or
+    // `encrypted_mutations`).
     store_borrowed: HashMap<u64, u64>,
 
     // The last journal end offset for a transaction that has been applied.  This is not necessarily
@@ -348,52 +342,32 @@ struct Inner {
 }
 
 impl Inner {
-    // Returns the overhead headroom above `layer_size` for a system tree (`root_store`,
-    // `root_parent_store`, or `allocator`), reserved to cover metadata growth between major
-    // compactions.
-    fn system_tree_headroom(layer_size: u64) -> u64 {
-        layer_size / 2
-    }
-
     // Returns the temporary scratch space needed to write out a new compacted layer file before
     // the old layers can be freed.
     fn tree_scratch(layer_size: u64) -> u64 {
         layer_size
     }
 
-    // Returns the headroom attributed to the system bucket for a child store to cover allocator
-    // and `root_store` metadata mutations incurred when compacting the child store.
-    fn child_headroom_system_share(layer_size: u64) -> u64 {
-        layer_size / 8
+    // Returns the headroom above `layer_size` reserved for a tree to cover metadata growth between
+    // major compactions.
+    fn tree_headroom(layer_size: u64) -> u64 {
+        layer_size / 2
     }
 
-    // Returns the headroom attributed to a child store's own borrowing budget to cover growth of
-    // its own layer files between major compactions.
-    fn child_headroom_store_share(layer_size: u64) -> u64 {
+    // Returns the part of a tree's headroom that it can borrow against between major compactions.
+    // The rest (`layer_size / 8`) is set aside for the `root_store` and allocator records of the
+    // tree's own layer files.
+    fn borrowing_headroom(layer_size: u64) -> u64 {
         (layer_size / 8) * 3
     }
 
-    // Returns the total headroom for `object_id` given its `layer_size`.
-    fn tree_headroom(&self, object_id: u64, layer_size: u64) -> u64 {
-        if self.is_child_store(object_id) {
-            Self::child_headroom_system_share(layer_size)
-                .saturating_add(Self::child_headroom_store_share(layer_size))
-        } else {
-            Self::system_tree_headroom(layer_size)
-        }
-    }
-
-    // Returns the total reservation for `object_id` given its `layer_size`.
-    fn tree_reservation(&self, object_id: u64, layer_size: u64) -> u64 {
-        Self::tree_scratch(layer_size).saturating_add(self.tree_headroom(object_id, layer_size))
+    // Returns the total reservation for a tree with `layer_size`.
+    fn tree_reservation(layer_size: u64) -> u64 {
+        Self::tree_scratch(layer_size).saturating_add(Self::tree_headroom(layer_size))
     }
 
     fn is_system_store(&self, store_id: u64) -> bool {
         store_id == self.root_store_object_id || store_id == self.root_parent_store_object_id
-    }
-
-    fn is_child_store(&self, object_id: u64) -> bool {
-        !self.is_system_store(object_id) && object_id != self.allocator_object_id
     }
 
     fn earliest_journal_offset(&self) -> Option<u64> {
@@ -406,39 +380,26 @@ impl Inner {
         self.layer_sizes.values().copied().map(Self::tree_scratch).max().unwrap_or(0)
     }
 
-    // Returns the system bucket's non-scratch borrowing headroom.
-    fn system_headroom(&self) -> u64 {
-        let mut headroom = journal::reserved_space(self.journal_reclaim_size);
-        for (&object_id, &layer_size) in &self.layer_sizes {
-            if self.is_child_store(object_id) {
-                headroom = headroom.saturating_add(Self::child_headroom_system_share(layer_size));
-            } else {
-                headroom = headroom.saturating_add(Self::system_tree_headroom(layer_size));
-            }
-        }
-        headroom
-    }
-
     // Returns the byte span of the journal that still contains unflushed mutations for any object.
     fn total_journal_usage(&self) -> u64 {
         self.earliest_journal_offset().map_or(0, |o| self.last_end_offset.saturating_sub(o))
     }
 
-    // Returns the required reservation for child store `store_id`.
+    // Returns the required reservation for `store_id`.
     #[cfg(test)]
     fn required_store_reservation(&self, store_id: u64) -> u64 {
         let layer_size = self.layer_sizes.get(&store_id).copied().unwrap_or(0);
         let journal_usage = self.journal_checkpoints.get(&store_id).map_or(0, |c| c.usage());
-        Self::child_headroom_store_share(layer_size)
+        Self::borrowing_headroom(layer_size)
             .saturating_add(reserved_space_from_journal_usage(journal_usage))
     }
 
-    // Returns the total metadata space (`B_S`) currently borrowed by child store `store_id` across
-    // its flushed non-base layers (`store_borrowed`, clamped to the store's layer headroom) and its
-    // unflushed journal checkpoints.
+    // Returns the total metadata space (`B_S`) currently borrowed by `store_id` across its flushed
+    // non-base layers (`store_borrowed`, clamped to its borrowing headroom) and its unflushed
+    // journal checkpoints.
     fn total_store_borrowed(&self, store_id: u64) -> u64 {
-        let max_layer_borrowed =
-            Self::child_headroom_store_share(self.layer_sizes.get(&store_id).copied().unwrap_or(0));
+        let layer_size = self.layer_sizes.get(&store_id).copied().unwrap_or(0);
+        let max_layer_borrowed = Self::borrowing_headroom(layer_size);
         let layer_borrowed = std::cmp::min(
             self.store_borrowed.get(&store_id).copied().unwrap_or(0),
             max_layer_borrowed,
@@ -449,29 +410,26 @@ impl Inner {
         layer_borrowed.saturating_add(journal_borrowed)
     }
 
-    // Removes `store_borrowed` entries for stores that are no longer child stores in `self.stores`.
+    // Removes `store_borrowed` entries for trees that no longer exist.
     fn prune_stores_borrowed(&mut self) {
         self.store_borrowed.retain(|&id, _| {
-            self.stores.contains_key(&id)
-                && id != self.root_store_object_id
-                && id != self.root_parent_store_object_id
-                && id != self.allocator_object_id
+            id != self.root_parent_store_object_id
+                && (self.stores.contains_key(&id) || id == self.allocator_object_id)
         });
     }
 
     // Returns the total required size of the metadata reservation assuming that no space has been
     // borrowed.
     fn required_reservation(&self) -> u64 {
-        let mut child_headroom: u64 = 0;
-        for (&object_id, &layer_size) in &self.layer_sizes {
-            if self.is_child_store(object_id) {
-                child_headroom =
-                    child_headroom.saturating_add(Self::child_headroom_store_share(layer_size));
-            }
-        }
+        let tree_headroom = self
+            .layer_sizes
+            .values()
+            .copied()
+            .map(Self::tree_headroom)
+            .fold(0, u64::saturating_add);
         self.max_tree_scratch()
-            .saturating_add(self.system_headroom())
-            .saturating_add(child_headroom)
+            .saturating_add(journal::reserved_space(self.journal_reclaim_size))
+            .saturating_add(tree_headroom)
             .saturating_add(reserved_space_from_journal_usage(self.total_journal_usage()))
     }
 
@@ -492,9 +450,7 @@ impl Inner {
     // Updates per-store journal checkpoint usage.
     fn record_journal_usage(&mut self, object_usages: &[(u64, u64)], is_borrowed: bool) {
         for &(object_id, bytes) in object_usages {
-            if self.is_child_store(object_id)
-                && let Some(checkpoint) = self.journal_checkpoints.get_mut(&object_id)
-            {
+            if let Some(checkpoint) = self.journal_checkpoints.get_mut(&object_id) {
                 checkpoint.add_usage(bytes, is_borrowed);
             }
         }
@@ -512,31 +468,13 @@ impl Inner {
 
     // Determines whether `object_id` should be forced to perform a major compaction during a
     // journal flush.
-    fn should_force_major_compaction(&self, object_id: u64, total_reserved: u64) -> ForceMajor {
-        let over_threshold = if self.is_child_store(object_id) {
-            // Force a major compaction of child store `S` when its borrowed space `B_S` exceeds
-            // half of its layer headroom. Excluding journal usage ensures that unflushed journal
-            // writes do not inflate the threshold and allow `B_S` to exceed the store's layer
-            // headroom.
-            let b_s = self.total_store_borrowed(object_id);
-            let store_headroom = Self::child_headroom_store_share(
-                self.layer_sizes.get(&object_id).copied().unwrap_or(0),
-            );
-            b_s > store_headroom / 2
-        } else if object_id == self.root_store_object_id {
-            // Derive the system bucket's borrowed space and compare it against half of the system
-            // bucket's non-scratch borrowing headroom.
-            let total_borrowed = self.required_reservation().saturating_sub(total_reserved);
-            let store_borrowed_sum = self
-                .store_borrowed
-                .keys()
-                .fold(0u64, |acc, &id| acc.saturating_add(self.total_store_borrowed(id)));
-            let b_sys = total_borrowed.saturating_sub(store_borrowed_sum);
-            b_sys > self.system_headroom() / 2
-        } else {
-            false
-        };
-        if over_threshold && self.can_compact(object_id) {
+    fn should_force_major_compaction(&self, object_id: u64) -> ForceMajor {
+        // Force a major compaction of `object_id` when its borrowed space `B_S` exceeds half of its
+        // borrowing headroom. Excluding journal usage ensures that unflushed journal writes do not
+        // inflate the threshold and allow `B_S` to exceed the tree's borrowing headroom.
+        let layer_size = self.layer_sizes.get(&object_id).copied().unwrap_or(0);
+        let headroom = Self::borrowing_headroom(layer_size);
+        if self.total_store_borrowed(object_id) > headroom / 2 && self.can_compact(object_id) {
             ForceMajor::True
         } else {
             ForceMajor::False
@@ -601,9 +539,7 @@ impl Inner {
                 // `super_block_journal_file_offset` (stored in `self.last_end_offset`), so any
                 // `EndFlush` prior to `self.last_end_offset` is already reflected in
                 // `store_borrowed`.
-                if self.is_child_store(object_id)
-                    && context.checkpoint.file_offset >= self.last_end_offset
-                {
+                if context.checkpoint.file_offset >= self.last_end_offset {
                     self.store_borrowed.insert(object_id, *borrowed);
                 }
             }
@@ -668,9 +604,9 @@ impl ObjectManager {
         self.inner.read().required_reservation()
     }
 
-    /// Returns the total reservation for `object_id` given its `layer_size`.
-    pub fn tree_reservation(&self, object_id: u64, layer_size: u64) -> u64 {
-        self.inner.read().tree_reservation(object_id, layer_size)
+    /// Returns the total reservation for a tree with `layer_size`.
+    pub fn tree_reservation(layer_size: u64) -> u64 {
+        Inner::tree_reservation(layer_size)
     }
 
     pub fn root_parent_store_object_id(&self) -> u64 {
@@ -709,6 +645,7 @@ impl ObjectManager {
         let store_id = store.store_object_id();
         inner.stores.insert(store_id, store);
         inner.root_store_object_id = store_id;
+        inner.store_borrowed.entry(store_id).or_default();
     }
 
     /// Returns true if `store_id` is a system store (`root_store` or `root_parent_store`).
@@ -782,7 +719,7 @@ impl ObjectManager {
             // known, which was computed against `legacy_required_reservation()`. Recover
             // `M_total = min(legacy_required - legacy_borrowed, required)`, subtract any unflushed
             // journal borrowing already tracked in `journal_checkpoints`, and distribute the
-            // remaining non-journal deficit proportionally across child stores' layer headroom
+            // remaining non-journal deficit proportionally across each tree's layer headroom
             // using u128 arithmetic to avoid overflow.
             ReplayMetadataReservation::Borrowed(legacy_borrowed) => {
                 let legacy_required = legacy_required.unwrap();
@@ -802,29 +739,30 @@ impl ObjectManager {
                     .fold(0u64, u64::saturating_add);
                 let flushed_borrowed = borrowed.saturating_sub(total_unflushed_borrowed);
                 inner.store_borrowed.clear();
-                let store_ids: Vec<u64> = inner.stores.keys().copied().collect();
+                let mut store_ids: Vec<u64> = inner.stores.keys().copied().collect();
+                store_ids.push(inner.allocator_object_id);
                 for id in store_ids {
-                    if inner.is_child_store(id) {
-                        let layer_size = inner.layer_sizes.get(&id).copied().unwrap_or(0);
-                        let h_s = Inner::child_headroom_store_share(layer_size);
-                        let layer_borrowed = if flushed_headroom > 0 {
-                            std::cmp::min(
-                                h_s,
-                                ((h_s as u128 * flushed_borrowed as u128)
-                                    / flushed_headroom as u128)
-                                    as u64,
-                            )
-                        } else {
-                            0
-                        };
-                        inner.store_borrowed.insert(id, layer_borrowed);
-                    }
+                    let layer_size = inner.layer_sizes.get(&id).copied().unwrap_or(0);
+                    let h_s = Inner::borrowing_headroom(layer_size);
+                    let layer_borrowed = if flushed_headroom > 0 {
+                        std::cmp::min(
+                            h_s,
+                            ((h_s as u128 * flushed_borrowed as u128) / flushed_headroom as u128)
+                                as u64,
+                        )
+                    } else {
+                        0
+                    };
+                    inner.store_borrowed.insert(id, layer_borrowed);
                 }
                 inner.prune_stores_borrowed();
                 inner.replay_metadata_reservation = ReplayMetadataReservation::Reserved(amount);
             }
 
             ReplayMetadataReservation::Reserved(_) => {
+                for id in [inner.root_store_object_id, inner.allocator_object_id] {
+                    inner.store_borrowed.entry(id).or_default();
+                }
                 inner.prune_stores_borrowed();
             }
         }
@@ -866,6 +804,7 @@ impl ObjectManager {
         let mut inner = self.inner.write();
         assert!(!inner.stores.contains_key(&allocator.object_id()));
         inner.allocator_object_id = allocator.object_id();
+        inner.store_borrowed.entry(allocator.object_id()).or_default();
         inner.allocator = Some(allocator);
     }
 
@@ -891,6 +830,17 @@ impl ObjectManager {
             inner.journaling_object(object_id).unwrap()
         };
         object.apply_mutation(mutation, context, associated_object)
+    }
+
+    /// Records the journal usage of replayed mutations for `object_id` in a single transaction.
+    pub fn record_replayed_journal_usage(
+        &self,
+        object_id: u64,
+        journal_usage: u64,
+        borrowed_metadata: BorrowedMetadata,
+    ) {
+        let is_borrowed = !matches!(borrowed_metadata, BorrowedMetadata::None);
+        self.inner.write().record_journal_usage(&[(object_id, journal_usage)], is_borrowed);
     }
 
     /// Replays `mutations` for a single transaction.  `journal_offsets` contains the per-object
@@ -1135,7 +1085,6 @@ impl ObjectManager {
     pub async fn flush(&self, reason: FlushReason) -> Result<Version, Error> {
         let objects = {
             let inner = self.inner.read();
-            let total_reserved = self.metadata_reservation.get().map_or(0, |r| r.amount());
             let mut objects = Vec::new();
             let candidate_ids = inner
                 .stores
@@ -1147,8 +1096,7 @@ impl ObjectManager {
                 let has_checkpoint = inner.journal_checkpoints.contains_key(&object_id);
                 let object_reason = match reason {
                     FlushReason::Journal(ForceMajor::False) => {
-                        let force_major =
-                            inner.should_force_major_compaction(object_id, total_reserved);
+                        let force_major = inner.should_force_major_compaction(object_id);
                         if !has_checkpoint && force_major == ForceMajor::False {
                             continue;
                         }
@@ -1174,9 +1122,12 @@ impl ObjectManager {
                 ));
             }
 
-            // Process objects in reverse sorted order because that will mean we compact the root
-            // object store last which will ensure we include the metadata from the compactions of
-            // other objects.
+            // Process objects in reverse sorted order so that, when `root_store` and the allocator
+            // are also being flushed, they are compacted last and include the metadata from the
+            // compactions of other objects. The objects are chosen up front, so `root_store` and the
+            // allocator are skipped if they had nothing to flush at the start. Choosing per object
+            // instead would make idle compactions keep flushing both, since flushing each writes to
+            // the other.
             objects.sort_unstable_by_key(|(oid, _, _)| Reverse(*oid));
             objects
         };
@@ -1299,7 +1250,7 @@ impl ObjectManager {
 
     /// Reconciles the metadata reservation at `checkpoint_offset` (returning any excess over
     /// `required_reservation()` to the allocator) and returns the map to persist in the
-    /// super-block (key 0 for `M_total`, and child store IDs for each child store's flushed
+    /// super-block (key 0 for `M_total`, and non-zero keys for each tree's flushed
     /// `store_borrowed`).
     pub fn reconcile_metadata_reservation(&self, checkpoint_offset: u64) -> HashMap<u64, u64> {
         let reservation = self.metadata_reservation();
@@ -1336,9 +1287,6 @@ impl ObjectManager {
         total_layer_size: u64,
     ) -> u64 {
         let inner = self.inner.read();
-        if !inner.is_child_store(object_id) {
-            return 0;
-        }
         let current = inner.store_borrowed.get(&object_id).copied().unwrap_or(0);
         let updated = if new_size >= old_size {
             let borrowed_usage = match inner.journal_checkpoints.get(&object_id) {
@@ -1347,32 +1295,28 @@ impl ObjectManager {
             };
             let added = std::cmp::min(
                 reserved_space_from_journal_usage(borrowed_usage),
-                inner.tree_reservation(object_id, new_size - old_size),
+                Inner::tree_reservation(new_size - old_size),
             );
             current.saturating_add(added)
         } else {
-            let released = inner.tree_reservation(object_id, old_size - new_size);
+            let released = Inner::tree_reservation(old_size - new_size);
             current.saturating_sub(released)
         };
-        std::cmp::min(updated, Inner::child_headroom_store_share(total_layer_size))
+        std::cmp::min(updated, Inner::borrowing_headroom(total_layer_size))
     }
 
     pub fn reservation(&self, object_id: u64) -> Option<u64> {
-        let inner = self.inner.read();
-        inner
-            .layer_sizes
-            .get(&object_id)
-            .copied()
-            .map(|layer_size| inner.tree_reservation(object_id, layer_size))
+        self.inner.read().layer_sizes.get(&object_id).copied().map(Inner::tree_reservation)
     }
 
     /// Returns the maximum layer reservation held by any object.
     pub fn max_store_reservation(&self) -> u64 {
-        let inner = self.inner.read();
-        inner
+        self.inner
+            .read()
             .layer_sizes
-            .iter()
-            .map(|(&id, &layer_size)| inner.tree_reservation(id, layer_size))
+            .values()
+            .copied()
+            .map(Inner::tree_reservation)
             .max()
             .unwrap_or(0)
     }
@@ -1394,7 +1338,7 @@ impl ObjectManager {
         self.inner.read().borrowed_metadata_space(self.metadata_reservation.get())
     }
 
-    /// Returns the total borrowed metadata space for each child store.
+    /// Returns the total borrowed metadata space for each persistent-layer tree.
     pub fn stores_borrowed(&self) -> HashMap<u64, u64> {
         let inner = self.inner.read();
         inner.store_borrowed.keys().map(|&id| (id, inner.total_store_borrowed(id))).collect()
@@ -1403,7 +1347,7 @@ impl ObjectManager {
     /// Initializes the replay metadata reservation state from the super-block header before
     /// replaying the journal. For `< V61` super-blocks, key `0` holds the legacy `borrowed`
     /// scalar; for `>= V61` super-blocks, key `0` holds `M_total` and non-zero keys hold each
-    /// child store's borrowed space `B_S`.
+    /// tree's flushed `store_borrowed`.
     pub fn init_replay_metadata_reservation(&self, version: Version, reserved: &HashMap<u64, u64>) {
         let mut inner = self.inner.write();
         inner.store_borrowed.clear();
@@ -2592,21 +2536,21 @@ mod tests {
         fs.close().await.expect("close failed");
     }
 
+    // Contrived: no real filesystem has `u64::MAX`-sized layers or reclaim size. This only checks
+    // that the reservation math saturates instead of overflowing.
     #[fuchsia::test]
     async fn test_reservation_saturation() {
         assert_eq!(super::reserved_space_from_journal_usage(u64::MAX), u64::MAX);
-        assert_eq!(super::Inner::child_headroom_store_share(u64::MAX), (u64::MAX / 8) * 3,);
+        assert_eq!(super::Inner::borrowing_headroom(u64::MAX), (u64::MAX / 8) * 3,);
 
         let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
-        let child_id = {
-            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
-            let child = root_vol
-                .new_volume("child", NewChildStoreOptions::default())
-                .await
-                .expect("new_volume failed");
-            child.store_object_id()
-        };
+        root_volume(fs.clone())
+            .await
+            .expect("root_volume failed")
+            .new_volume("child", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
         fs.journal().force_compact().await.expect("force_compact failed");
         fs.close().await.expect("close failed");
 
@@ -2617,12 +2561,75 @@ mod tests {
             .open(device)
             .await
             .expect("open with saturated reclaim_size failed");
-        let om = fs.object_manager();
-        let root_id = om.root_store_object_id();
-        assert_eq!(om.required_reservation(), u64::MAX);
-        assert_eq!(om.tree_reservation(root_id, u64::MAX), u64::MAX);
-        assert_eq!(om.tree_reservation(child_id, u64::MAX), u64::MAX);
+        assert_eq!(fs.object_manager().required_reservation(), u64::MAX);
+        assert_eq!(ObjectManager::tree_reservation(u64::MAX), u64::MAX);
         fs.journal().force_compact().await.expect("force_compact failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_root_store_and_allocator_borrowed_before_first_flush() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        fs.journal().stop_compactions().await;
+        let om = fs.object_manager();
+        let root_store = fs.root_store();
+        let root_id = root_store.store_object_id();
+        let root_dir_id = root_store.root_directory_object_id();
+        let allocator = fs.allocator();
+        let allocator_id = allocator.object_id();
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let range = allocator
+            .allocate(&mut transaction, root_id, fs.block_size().get())
+            .await
+            .expect("allocate failed");
+        transaction.commit().await.expect("commit failed");
+
+        // Neither `root_store` nor the allocator has been flushed yet, but both are tracked.
+        let (root_before, _) = om.store_borrowed(root_id).expect("root_store not tracked");
+        let (allocator_before, _) = om.store_borrowed(allocator_id).expect("allocator not tracked");
+
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_id, root_dir_id)],
+                Options {
+                    skip_journal_checks: true,
+                    reservation: ReservationOptions::Borrowed,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_transaction failed");
+        allocator.deallocate(&mut transaction, root_id, range).await.expect("deallocate failed");
+        transaction.add(
+            root_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(root_dir_id, b"attr".to_vec()),
+                ObjectValue::None,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        let (root_borrowed, _) = om.store_borrowed(root_id).unwrap();
+        let (allocator_borrowed, _) = om.store_borrowed(allocator_id).unwrap();
+        assert!(root_borrowed > root_before);
+        assert!(allocator_borrowed > allocator_before);
+
+        // The unflushed borrowing is also recovered by journal replay.
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+        let fs_replay =
+            FxFilesystem::open(fs.device().snapshot().expect("snapshot failed")).await.unwrap();
+        assert_eq!(fs_replay.object_manager().store_borrowed(root_id).unwrap().0, root_borrowed);
+        assert_eq!(
+            fs_replay.object_manager().store_borrowed(allocator_id).unwrap().0,
+            allocator_borrowed
+        );
+        fs_replay.close().await.expect("close failed");
         fs.close().await.expect("close failed");
     }
 }

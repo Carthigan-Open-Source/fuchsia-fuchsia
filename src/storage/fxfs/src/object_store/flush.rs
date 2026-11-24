@@ -549,6 +549,7 @@ mod tests {
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::extent_record::ExtentValue;
     use crate::object_store::journal::JournalOptions;
+    use crate::object_store::object_manager::ObjectManager;
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
@@ -635,7 +636,7 @@ mod tests {
         );
         assert_eq!(
             fs.object_manager().reservation(store.store_object_id()),
-            Some(fs.object_manager().tree_reservation(store.store_object_id(), total_layer_size))
+            Some(ObjectManager::tree_reservation(total_layer_size))
         );
 
         // Unlocking the store should replay that encrypted mutations file.

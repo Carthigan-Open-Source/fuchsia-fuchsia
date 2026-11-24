@@ -252,8 +252,8 @@ pub enum MutationV63 {
     BeginFlush,
 
     /// Indicates the end of a flush. This would typically involve replacing the immutable layers
-    /// with compacted ones. The `u64` records the child store's new flushed layer borrowing
-    /// (`store_borrowed`, or `0` for full compactions and system objects).
+    /// with compacted ones. The `u64` records the tree's new flushed layer borrowing
+    /// (`store_borrowed`, or `0` for full compactions).
     EndFlush(u64),
 
     /// Volume has been deleted. Requires we remove it from the set of managed ObjectStore.

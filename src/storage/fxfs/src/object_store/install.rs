@@ -221,10 +221,7 @@ impl ObjectStore {
             ..old_store_info
         };
 
-        let store_reservation_amount = fs
-            .ensure_local()
-            .object_manager()
-            .tree_reservation(self.store_object_id(), total_layer_size);
+        let store_reservation_amount = ObjectManager::tree_reservation(total_layer_size);
         let reservation = fs
             .ensure_local()
             .allocator()
