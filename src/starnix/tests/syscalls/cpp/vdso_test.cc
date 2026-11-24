@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -13,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 // VdsoModificationsDontAffectOtherPrograms invokes the test suite
@@ -174,8 +176,21 @@ TEST_F(VdsoProcTest, VdsoCanBeRemapped) {
   helper.RunInForkedProcess([&] {
     void* new_addr = mmap(nullptr, vdso_size_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_NE(new_addr, MAP_FAILED);
-    EXPECT_NE(mremap(vdso_base_, vdso_size_, vdso_size_, MREMAP_FIXED | MREMAP_MAYMOVE, new_addr),
-              MAP_FAILED);
+    auto cleanup =
+        fit::defer([&] { EXPECT_THAT(munmap(new_addr, vdso_size_), SyscallSucceeds()); });
+    void* remapped =
+        mremap(vdso_base_, vdso_size_, vdso_size_, MREMAP_FIXED | MREMAP_MAYMOVE, new_addr);
+    ASSERT_EQ(remapped, new_addr);
+
+    // Verify signal delivery and sigreturn continue to work using the remapped vDSO trampoline.
+    static volatile sig_atomic_t signal_received = 0;
+    signal_received = 0;
+    struct sigaction sa = {};
+    sa.sa_handler = [](int) { signal_received = 1; };
+    sigemptyset(&sa.sa_mask);
+    ASSERT_THAT(sigaction(SIGUSR1, &sa, nullptr), SyscallSucceeds());
+    ASSERT_THAT(raise(SIGUSR1), SyscallSucceeds());
+    EXPECT_EQ(signal_received, 1);
   });
 
   EXPECT_TRUE(helper.WaitForChildren());

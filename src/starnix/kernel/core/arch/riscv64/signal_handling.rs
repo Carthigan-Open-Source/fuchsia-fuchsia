@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::signals::{SignalInfo, SignalState};
+use crate::signals::{SignalInfo, SignalState, compute_vdso_sigreturn_address};
 use crate::task::{ArchExtendedPstateStorage, CurrentTask, Task};
 use extended_pstate::ExtendedPstateState;
 use extended_pstate::riscv64::{NUM_V_REGISTERS, RiscvVectorCsrs, VLEN};
@@ -133,7 +133,7 @@ impl SignalStackFrame {
 
 pub fn sigreturn_address(task: &Task, _arch_width: ArchWidth) -> Result<u64, Errno> {
     let vdso_sigreturn_offset = task.kernel().vdso.sigreturn_offset;
-    Ok(task.mm()?.vdso_base().ptr() as u64 + vdso_sigreturn_offset)
+    Ok(compute_vdso_sigreturn_address(task.mm()?.vdso_base(), vdso_sigreturn_offset))
 }
 
 pub fn set_sigreturn_register(
@@ -282,6 +282,18 @@ mod tests {
 
             let expected = vdso_base.ptr() as u64 + current_task.kernel().vdso.sigreturn_offset;
             assert_eq!(current_task.thread_state.registers.ra, expected);
+
+            // Unmapping the vDSO (`vdso_base == NULL`) yields a `0` sigreturn address rather
+            // than `0 + sigreturn_offset`.
+            mm.set_vdso_base(UserAddress::NULL);
+            let null_sigreturn_addr = sigreturn_address(&current_task.task, ArchWidth::Arch64)
+                .expect("sigreturn_address with null vdso_base should succeed");
+            set_sigreturn_register(
+                ArchWidth::Arch64,
+                &mut current_task.thread_state.registers,
+                null_sigreturn_addr,
+            );
+            assert_eq!(current_task.thread_state.registers.ra, 0);
         })
         .await;
     }

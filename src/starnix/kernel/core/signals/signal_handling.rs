@@ -713,6 +713,13 @@ pub fn prepare_to_restart_syscall(
     }
 }
 
+/// Returns the vDSO `sigreturn` trampoline address for `vdso_base`, or `0` when the vDSO has
+/// been unmapped (`vdso_base.is_null()`).
+#[cfg(any(not(target_arch = "x86_64"), test))]
+pub(crate) fn compute_vdso_sigreturn_address(vdso_base: UserAddress, sigreturn_offset: u64) -> u64 {
+    if vdso_base.is_null() { 0 } else { vdso_base.ptr() as u64 + sigreturn_offset }
+}
+
 pub fn sys_restart_syscall(current_task: &mut CurrentTask) -> Result<SyscallResult, Errno> {
     match current_task.thread_state.syscall_restart_func.take() {
         Some(f) => f(current_task),

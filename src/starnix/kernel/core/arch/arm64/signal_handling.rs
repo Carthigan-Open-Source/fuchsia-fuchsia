@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::signals::{SignalDetail, SignalInfo, SignalState};
+use crate::signals::{SignalDetail, SignalInfo, SignalState, compute_vdso_sigreturn_address};
 use crate::task::{ArchExtendedPstateStorage, CurrentTask, Task};
 use starnix_logging::{log_debug, track_stub};
 use starnix_registers::{RegisterState, RegisterStorageEnum};
@@ -145,7 +145,7 @@ pub fn sigreturn_address(task: &Task, arch_width: ArchWidth) -> Result<u64, Errn
     } else {
         task.kernel().vdso.sigreturn_offset
     };
-    Ok(task.mm()?.vdso_base().ptr() as u64 + vdso_sigreturn_offset)
+    Ok(compute_vdso_sigreturn_address(task.mm()?.vdso_base(), vdso_sigreturn_offset))
 }
 
 pub fn set_sigreturn_register(
@@ -1315,6 +1315,33 @@ mod tests {
 
             let expected = vdso_base.ptr() as u64 + current_task.kernel().vdso.sigreturn_offset;
             assert_eq!(current_task.thread_state.registers.r[30], expected);
+
+            if let Some(sigreturn_offset32) =
+                current_task.kernel().vdso_arch32.as_ref().map(|vdso| vdso.sigreturn_offset)
+            {
+                let sigreturn_addr32 = sigreturn_address(&current_task.task, ArchWidth::Arch32)
+                    .expect("sigreturn_address arch32 should succeed");
+                set_sigreturn_register(
+                    ArchWidth::Arch32,
+                    &mut current_task.thread_state.registers,
+                    sigreturn_addr32,
+                );
+                let expected32 = vdso_base.ptr() as u64 + sigreturn_offset32;
+                assert_eq!(current_task.thread_state.registers.r[30], expected32);
+                assert_eq!(current_task.thread_state.registers.r[14], expected32);
+            }
+
+            // Unmapping the vDSO (`vdso_base == NULL`) yields a `0` sigreturn address rather
+            // than `0 + sigreturn_offset`.
+            mm.set_vdso_base(UserAddress::NULL);
+            let null_sigreturn_addr = sigreturn_address(&current_task.task, ArchWidth::Arch64)
+                .expect("sigreturn_address with null vdso_base should succeed");
+            set_sigreturn_register(
+                ArchWidth::Arch64,
+                &mut current_task.thread_state.registers,
+                null_sigreturn_addr,
+            );
+            assert_eq!(current_task.thread_state.registers.r[30], 0);
         })
         .await;
     }

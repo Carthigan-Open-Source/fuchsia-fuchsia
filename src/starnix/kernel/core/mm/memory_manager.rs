@@ -1103,7 +1103,11 @@ impl MemoryManagerState {
 
         if let DesiredAddress::FixedOverwrite(addr) = addr {
             assert_eq!(addr, mapped_addr);
-            self.update_after_unmap(mm, addr, end - addr, released_mappings);
+            // Replacing `[vdso]` in place keeps its base address; preserve `vdso_base` so
+            // lock-free signal delivery never observes a transient null address.
+            let preserve_vdso_base =
+                matches!(mapping.name(), MappingNameRef::Vdso) && mm.vdso_base() == mapped_addr;
+            self.update_after_unmap(mm, addr, end - addr, preserve_vdso_base, released_mappings);
         }
 
         released_mappings.extend(self.mappings.insert(mapped_addr..end, mapping));
@@ -1141,7 +1145,7 @@ impl MemoryManagerState {
         let end = (mapped_addr + length)?.round_up(*PAGE_SIZE)?;
         if let DesiredAddress::FixedOverwrite(addr) = addr {
             assert_eq!(addr, mapped_addr);
-            self.update_after_unmap(mm, addr, end - addr, released_mappings);
+            self.update_after_unmap(mm, addr, end - addr, false, released_mappings);
         }
 
         let mapping = Mapping::new_private_anonymous(flags, name, MappingMode::Eager);
@@ -1815,6 +1819,15 @@ impl MemoryManagerState {
                     src_mapping.mapping_mode(),
                     released_mappings,
                 )?;
+                // Update `vdso_base` before unmapping the source so concurrent signal delivery
+                // always observes a mapped address and `unmap` does not clear it.
+                if src_length != 0
+                    && !keep_source
+                    && mm.vdso_base() == src_addr
+                    && matches!(src_mapping.name(), MappingNameRef::Vdso)
+                {
+                    mm.set_vdso_base(new_address);
+                }
 
                 if src_length != 0 && !keep_source {
                     // Only unmap the source range if this is not a copy and if there was not a specific
@@ -1890,7 +1903,7 @@ impl MemoryManagerState {
             }
         };
 
-        self.update_after_unmap(mm, addr, length, released_mappings);
+        self.update_after_unmap(mm, addr, length, false, released_mappings);
 
         Ok(())
     }
@@ -1926,6 +1939,7 @@ impl MemoryManagerState {
         mm: &MemoryManager,
         addr: UserAddress,
         length: usize,
+        preserve_vdso_base: bool,
         released_mappings: &mut ReleasedMappings,
     ) {
         let end_addr = addr.checked_add(length).expect("address overflow during unmap");
@@ -1933,6 +1947,13 @@ impl MemoryManagerState {
 
         // Remove any shadow mappings for mlock()'d pages that are now unmapped.
         released_mappings.extend_pins(self.shadow_mappings_for_mlock.remove(unmap_range.clone()));
+
+        if !preserve_vdso_base {
+            let vdso_base = mm.vdso_base();
+            if !vdso_base.is_null() && unmap_range.contains(&vdso_base) {
+                mm.set_vdso_base(UserAddress::NULL);
+            }
+        }
 
         let mut pending_anon_range: Option<Range<UserAddress>> = None;
         for (range, mapping) in self.mappings.range(unmap_range.clone()) {
@@ -4702,10 +4723,10 @@ pub struct MemoryManager {
 
     /// The address at which the vDSO is mapped.
     ///
-    /// This is set when the executable is loaded and copied by `fork()`. It is kept out of
-    /// `MemoryManagerState` because every signal delivery reads it (to set the `sigreturn`
-    /// trampoline on arm64 and riscv64), and those reads must not wait for the state lock while
-    /// other threads map or unmap memory.
+    /// Set when the executable is loaded, copied by `fork()`, and updated if `[vdso]` is moved or
+    /// unmapped. Kept out of `MemoryManagerState` because every signal delivery reads it (to set
+    /// the `sigreturn` trampoline on arm64 and riscv64), and those reads must not wait for the
+    /// state lock while other threads map or unmap memory.
     vdso_base: AtomicCell<UserAddress>,
 
     /// Maximum valid user address for this vmar.
@@ -5316,7 +5337,7 @@ impl MemoryManager {
         self.vdso_base.load()
     }
 
-    /// Records the address at which the vDSO is mapped. Called when the executable is loaded.
+    /// Records the address at which the vDSO is mapped.
     pub fn set_vdso_base(&self, vdso_base: UserAddress) {
         self.vdso_base.store(vdso_base);
     }
@@ -7398,6 +7419,7 @@ mod tests {
     use super::*;
     use crate::mm::memory_accessor::{MemoryAccessor, MemoryAccessorExt};
     use crate::mm::syscalls::do_mmap;
+    use crate::signals::compute_vdso_sigreturn_address;
     use crate::task::KernelFeatures;
     use crate::task::syscalls::sys_prctl;
     use crate::testing::*;
@@ -11705,6 +11727,158 @@ mod tests {
                 ),
                 error!(EPERM),
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_vdso_base_updated_on_mremap_and_unmap() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let sigreturn_offset = 0x180u64;
+
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create(3 * *PAGE_SIZE)
+                    .unwrap()
+                    .replace_as_executable(&VMEX_RESOURCE)
+                    .unwrap(),
+            ));
+            let mem_region = mm.state.read().find_next_unused_range(4 * page_size).unwrap();
+            let mem_vdso = mm
+                .map_memory(
+                    DesiredAddress::Fixed(mem_region),
+                    vmo.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    MappingOptions::empty(),
+                    MappingName::Vdso,
+                )
+                .unwrap();
+            let mem_blocker = mm
+                .map_anonymous(
+                    DesiredAddress::Fixed((mem_region + 2 * page_size).unwrap()),
+                    page_size,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+            mm.set_vdso_base(mem_vdso);
+
+            // In-place growth (`1 -> 2` pages) preserves `vdso_base`.
+            let grown_in_place = mm
+                .remap(
+                    current_task,
+                    mem_vdso,
+                    page_size,
+                    2 * page_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::default(),
+                )
+                .unwrap();
+            assert_eq!(grown_in_place, mem_vdso);
+            assert_eq!(mm.vdso_base(), mem_vdso);
+
+            // Non-fixed `MREMAP_MAYMOVE` growth (`2 -> 3` pages, blocked by `mem_blocker`)
+            // relocates `vdso_base`.
+            let nonfixed_mem = mm
+                .remap(
+                    current_task,
+                    mem_vdso,
+                    2 * page_size,
+                    3 * page_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::default(),
+                )
+                .unwrap();
+            assert_ne!(nonfixed_mem, mem_vdso);
+            assert_eq!(mm.vdso_base(), nonfixed_mem);
+            mm.unmap(mem_blocker, page_size).unwrap();
+
+            // Fixed `MREMAP_MAYMOVE` updates `vdso_base`.
+            let mem_dst = mm.state.read().find_next_unused_range(3 * page_size).unwrap();
+            let moved_mem = mm
+                .remap(
+                    current_task,
+                    nonfixed_mem,
+                    3 * page_size,
+                    3 * page_size,
+                    MremapFlags::FIXED | MremapFlags::MAYMOVE,
+                    mem_dst,
+                )
+                .unwrap();
+            assert_eq!(moved_mem, mem_dst);
+            assert_eq!(mm.vdso_base(), mem_dst);
+            assert_eq!(
+                compute_vdso_sigreturn_address(mm.vdso_base(), sigreturn_offset),
+                mem_dst.ptr() as u64 + sigreturn_offset
+            );
+
+            // Overwriting `[vdso]` via `FixedOverwrite` (`MAP_FIXED`) clears `vdso_base`.
+            mm.map_anonymous(
+                DesiredAddress::FixedOverwrite(mem_dst),
+                3 * page_size,
+                ProtectionFlags::empty(),
+                MappingOptions::ANONYMOUS,
+                MappingName::None,
+            )
+            .unwrap();
+            assert_eq!(mm.vdso_base(), UserAddress::NULL);
+            assert_eq!(compute_vdso_sigreturn_address(mm.vdso_base(), sigreturn_offset), 0);
+            mm.unmap(mem_dst, 3 * page_size).unwrap();
+
+            // Unmapping `[vdso]` directly via `munmap` clears `vdso_base`.
+            let unmapped_vdso = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    vmo.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    MappingOptions::DONT_SPLIT,
+                    MappingName::Vdso,
+                )
+                .unwrap();
+            mm.set_vdso_base(unmapped_vdso);
+            mm.unmap(unmapped_vdso, page_size).unwrap();
+            assert_eq!(mm.vdso_base(), UserAddress::NULL);
+            assert_eq!(compute_vdso_sigreturn_address(mm.vdso_base(), sigreturn_offset), 0);
+
+            // Overwriting `[vdso]` via `mremap(..., MREMAP_FIXED, vdso)` also clears `vdso_base`.
+            let target_vdso = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    vmo,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    MappingOptions::DONT_SPLIT,
+                    MappingName::Vdso,
+                )
+                .unwrap();
+            mm.set_vdso_base(target_vdso);
+            let other = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .unwrap();
+            mm.remap(
+                current_task,
+                other,
+                page_size,
+                page_size,
+                MremapFlags::FIXED | MremapFlags::MAYMOVE,
+                target_vdso,
+            )
+            .unwrap();
+            assert_eq!(mm.vdso_base(), UserAddress::NULL);
+            mm.unmap(target_vdso, page_size).unwrap();
         })
         .await;
     }
