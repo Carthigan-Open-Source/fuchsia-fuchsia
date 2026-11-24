@@ -21,7 +21,6 @@ constexpr std::array kDriverAllowlist{
     "libc.so",
     "libdriver_runtime.so",
     "libfdio.so",
-    "libssl.so",
     "libsyslog.so",
     "libtrace-engine.so",
     "libbackend_fuchsia_globals.so",

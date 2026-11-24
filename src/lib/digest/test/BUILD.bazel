@@ -41,7 +41,7 @@ fx_cc_test_binary(
         "//src/lib/digest",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
-        "//third_party/boringssl",
+        "//third_party/boringssl:crypto",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ],

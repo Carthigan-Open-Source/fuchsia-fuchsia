@@ -6,7 +6,6 @@ libc.so
 libdriver.so
 libdriver_runtime.so
 libfdio.so
-libssl.so
 libsvc.so
 libtee-client-api.so
 libtrace-engine.so

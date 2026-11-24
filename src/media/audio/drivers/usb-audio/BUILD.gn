@@ -73,7 +73,6 @@ source_set("shared") {
     "//src/lib/digest",
     "//src/media/audio/drivers/lib/audio-driver-proto",
     "//src/media/audio/drivers/lib/audio-proto-utils",
-    "//third_party/boringssl",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/pretty",

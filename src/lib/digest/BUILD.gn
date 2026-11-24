@@ -46,7 +46,7 @@ static_library("digest") {
     "node-digest.h",
   ]
   deps = [
-    "//third_party/boringssl",
+    "//third_party/boringssl:crypto",
     "//zircon/third_party/ulib/safemath",
   ]
   visibility = [

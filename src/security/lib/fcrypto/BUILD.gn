@@ -31,7 +31,7 @@ source_set("fcrypto") {
   ]
 
   deps = [
-    "//third_party/boringssl",
+    "//third_party/boringssl:crypto",
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/zircon-internal",
   ]

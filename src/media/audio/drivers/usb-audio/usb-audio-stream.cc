@@ -164,8 +164,8 @@ zx_status_t UsbAudioStream::Bind(fidl::UnownedClientEnd<fuchsia_driver_framework
   // TODO(johngro) : See https://fxbug.dev/42105800.  Eliminate this as soon as we have a more
   // official way of meeting real-time latency requirements.
   constexpr char role_name[] = "fuchsia.devices.usb.audio";
-  status = fuchsia_scheduler::SetRoleForThread(
-      zx::unowned_thread(thrd_get_zx_handle(tmp_thrd)), role_name);
+  status = fuchsia_scheduler::SetRoleForThread(zx::unowned_thread(thrd_get_zx_handle(tmp_thrd)),
+                                               role_name);
   if (status != ZX_OK) {
     zxlogf(WARNING,
            "Failed to apply role \"%s\" to the USB audio callback thread.  Service will be best "
@@ -1198,7 +1198,8 @@ size_t UsbAudioStream::CompleteRequestLocked(fuchsia_hardware_usb_endpoint::Comp
   auto req_length = request.length();
 
   // If we are an input stream, copy the payload into the ring buffer.
-  uint32_t todo = std::min<uint32_t>(*completion.transfer_size(), ring_buffer_size_);
+  uint32_t todo = static_cast<uint32_t>(
+      std::min<uint64_t>(completion.transfer_size().value_or(0), ring_buffer_size_));
   if (is_input()) {
     // TODO(https://fxbug.dev/42106932): for async inputs, measure and report the device's
     // observed sampling rate to the client.  If the device is falling

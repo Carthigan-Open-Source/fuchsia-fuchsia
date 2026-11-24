@@ -69,7 +69,7 @@ cc_test_executable("digest") {
     "//src/lib/digest",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
-    "//third_party/boringssl",
+    "//third_party/boringssl:crypto",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
   ]

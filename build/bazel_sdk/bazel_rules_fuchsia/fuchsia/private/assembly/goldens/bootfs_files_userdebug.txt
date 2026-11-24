@@ -52,7 +52,6 @@ lib/libcrypto.so
 lib/libfdio.so
 lib/libinspector.so
 ?lib/librust-trace-provider.so
-lib/libssl.so
 lib/libstd-*
 lib/libtrace-engine.so
 lib/libunwind.so.1

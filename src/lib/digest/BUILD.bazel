@@ -21,7 +21,7 @@ fx_cc_library(
         "node-digest.h",
     ],
     implementation_deps = [
-        "//third_party/boringssl",
+        "//third_party/boringssl:crypto",
         "//zircon/third_party/ulib/safemath",
     ],
     visibility = [
