@@ -12,7 +12,7 @@ use crate::vfs::{
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
-use bstr::ByteSlice;
+use flyweights::FlyByteStr;
 use fuchsia_rcu::{RcuArc, RcuReadScope};
 use fuchsia_sync::ResetDependencies;
 use fxfs_unicode::{CasefoldStr, utf8_bytes};
@@ -1458,14 +1458,16 @@ fn canonicalize_name(name: impl AsRef<[u8]>) -> SmallVec<[u8; NAME_MAX as usize]
 /// Stores pre-casefolded, NFD-normalized UTF-8 bytes (for casefolded directories) or raw bytes
 /// (for case-sensitive directories and non-UTF-8 filenames).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct DirEntryChildKey(FsString);
+pub(crate) struct DirEntryChildKey(FlyByteStr);
+
+const _: () = assert!(std::mem::size_of::<DirEntryChildKey>() == std::mem::size_of::<usize>());
 
 impl DirEntryChildKey {
     pub fn new(name: &FsStr, casefold: bool) -> Self {
         if casefold {
-            Self(canonicalize_name(name).into_vec().into())
+            Self(FlyByteStr::from(canonicalize_name(name).as_slice()))
         } else {
-            Self(name.to_owned())
+            Self(FlyByteStr::from(name))
         }
     }
 }
