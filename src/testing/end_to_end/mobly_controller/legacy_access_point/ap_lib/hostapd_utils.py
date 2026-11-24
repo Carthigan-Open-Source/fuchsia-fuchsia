@@ -20,12 +20,13 @@ def generate_random_password(
         length: Length of password to generate. Defaults to 8, unless
             security_mode is WEP, then 13
     """
-    if length:
-        return utils.rand_ascii_str(length)
-    if security_mode is SecurityMode.WEP:
-        return utils.rand_ascii_str(hostapd_constants.WEP_DEFAULT_STR_LENGTH)
-    else:
-        return utils.rand_ascii_str(hostapd_constants.MIN_WPA_PSK_LENGTH)
+    if not length:
+        length = (
+            hostapd_constants.WEP_DEFAULT_STR_LENGTH
+            if security_mode is SecurityMode.WEP
+            else hostapd_constants.MIN_WPA_PSK_LENGTH
+        )
+    return str(utils.rand_ascii_str(length))
 
 
 def verify_interface(interface: str, valid_interfaces: list[str]) -> None:

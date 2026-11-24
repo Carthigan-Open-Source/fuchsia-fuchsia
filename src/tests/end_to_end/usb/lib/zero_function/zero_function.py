@@ -16,6 +16,7 @@ import logging
 import os
 import struct
 import time
+import typing
 from typing import Any
 
 import fuchsia_base_test
@@ -190,8 +191,11 @@ class LoopbackDevice:
             timeout=timeout,
             data=ctypes.addressof(buf) if buf is not None else 0,
         )
-        res = _get_libc().ioctl(
-            self._backend._fd, USBDEVFS_CONTROL, ctypes.byref(ctrl)
+        res = typing.cast(
+            int,
+            _get_libc().ioctl(
+                self._backend._fd, USBDEVFS_CONTROL, ctypes.byref(ctrl)
+            ),
         )
         if res < 0:
             err = ctypes.get_errno()

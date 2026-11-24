@@ -21,6 +21,7 @@ import logging
 import os
 import select
 import time
+import typing
 
 from .backend import USBTestBackend
 from .models import (
@@ -640,7 +641,9 @@ class USBTestIoctlBackend(USBTestBackend):
 
         try:
             # USBDEVFS_GET_SPEED returns an integer speed code directly
-            res = _get_libc().ioctl(self._fd, USBDEVFS_GET_SPEED, 0)
+            res = typing.cast(
+                int, _get_libc().ioctl(self._fd, USBDEVFS_GET_SPEED, 0)
+            )
             if 0 <= res < len(_USB_SPEED_NAMES):
                 return _USB_SPEED_NAMES[res]
         except OSError as err:

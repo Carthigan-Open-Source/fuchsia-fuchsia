@@ -8,6 +8,7 @@ import enum
 import logging
 import os
 import pathlib
+import typing
 from typing import Any, Dict, ParamSpec, TypeVar
 
 import fuchsia_async_extension
@@ -496,7 +497,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             controller_configs,
         ) in self.controller_configs.items():
             if controller_name == controller_type:
-                return controller_configs
+                return typing.cast(list[dict[str, object]], controller_configs)
         return []
 
     def _get_device_config(

@@ -107,7 +107,7 @@ class AdbTests(unittest.TestCase):
 
         def mock_open_file(
             path: str, mode: str = "r", *args: Any, **kwargs: Any
-        ) -> mock.MagicMock:
+        ) -> Any:
             if path in mock_files:
                 return mock.mock_open(read_data=mock_files[path])()
             raise OSError(f"File not found: {path}")
@@ -139,7 +139,7 @@ class AdbTests(unittest.TestCase):
 
         def mock_open_file(
             path: str, mode: str = "r", *args: Any, **kwargs: Any
-        ) -> mock.MagicMock:
+        ) -> Any:
             if path in mock_files:
                 return mock.mock_open(read_data=mock_files[path])()
             raise OSError(f"File not found: {path}")

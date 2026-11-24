@@ -12,6 +12,7 @@ These helpers find health errors and stuck DWC3 endpoints in that output.
 import logging
 import re
 import time
+import typing
 from typing import Any
 
 from honeydew import errors as honeydew_errors
@@ -198,12 +199,15 @@ def run_usb_cli_diag(
     if over_ssh:
         try:
             # SSH is faster, and kernel logs don't get mixed in.
-            return dut.ffx.run(
-                ["target", "ssh", "usb-cli diag"],
-                timeout=timeout_sec,
-                log_output=False,
-                machine=MachineFormat.RAW,
-                disable_controlmaster=True,
+            return typing.cast(
+                str,
+                dut.ffx.run(
+                    ["target", "ssh", "usb-cli diag"],
+                    timeout=timeout_sec,
+                    log_output=False,
+                    machine=MachineFormat.RAW,
+                    disable_controlmaster=True,
+                ),
             )
         except honeydew_errors.HoneydewError as e:
             _LOGGER.warning(
@@ -219,11 +223,14 @@ def run_usb_cli_diag(
             raise ssh_error from e
         raise
     try:
-        return serial.send_and_recv(
-            cmd="usb-cli diag",
-            stop_tokens=USB_CLI_END_TOKENS,
-            timeout_sec=timeout_sec,
-            log_output=False,
+        return typing.cast(
+            str,
+            serial.send_and_recv(
+                cmd="usb-cli diag",
+                stop_tokens=USB_CLI_END_TOKENS,
+                timeout_sec=timeout_sec,
+                log_output=False,
+            ),
         )
     except honeydew_errors.HoneydewError as e:
         if ssh_error is not None:

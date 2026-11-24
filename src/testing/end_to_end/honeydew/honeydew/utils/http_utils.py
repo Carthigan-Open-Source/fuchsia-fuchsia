@@ -7,6 +7,7 @@ import json
 import logging
 import ssl
 import time
+import typing
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
@@ -129,7 +130,7 @@ def send_http_request(
                 "HTTP response received from url=%s is '%s'", url, response_body
             )
             if parse_json:
-                return json.loads(response_body)
+                return typing.cast(dict[str, Any], json.loads(response_body))
             return response_body
         except (
             ConnectionError,

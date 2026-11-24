@@ -17,6 +17,7 @@ import re
 import shutil
 import time
 import types
+import typing
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -1207,7 +1208,10 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             self.__dict__[
                 "ui_navigation"
             ] = ui_navigation_affordance.UiNavigation(self.adb, self)
-        return self.__dict__["ui_navigation"]
+        return typing.cast(
+            ui_navigation_affordance.UiNavigation,
+            self.__dict__["ui_navigation"],
+        )
 
     @properties.Affordance
     def gestures(self) -> input_affordance.Gestures:

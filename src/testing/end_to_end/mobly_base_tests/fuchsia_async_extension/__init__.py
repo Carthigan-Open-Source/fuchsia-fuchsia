@@ -337,10 +337,15 @@ class AsyncBaseTestClass(_AsyncBaseTestClassMeta):
 
             def sync_get_info(*args: Any, **kwargs: Any) -> list[Any]:
                 if inspect.iscoroutinefunction(original_get_info):
-                    return get_loop().run_until_complete(
-                        original_get_info(*args, **kwargs)
+                    return typing.cast(
+                        list[Any],
+                        get_loop().run_until_complete(
+                            original_get_info(*args, **kwargs)
+                        ),
                     )
-                return original_get_info(*args, **kwargs)
+                return typing.cast(
+                    list[Any], original_get_info(*args, **kwargs)
+                )
 
             setattr(module, "get_info", sync_get_info)
 

@@ -473,7 +473,7 @@ def _fake_async_bulk_ioctl(
             if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                 desc_type = (ctrl.wValue >> 8) & 0xFF
                 if desc_type == 0x02:
-                    to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                    to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                     buf = ctypes.cast(
                         ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                     )
@@ -572,7 +572,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                        to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -590,7 +590,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                     in_buf_ptr.contents.raw = bytes(
                         (j + 0) % 256 for j in range(bulk.len)
                     )
-                return bulk.len
+                return int(bulk.len)
             return 0
 
         mock_cdll.ioctl.side_effect = ioctl_side_effect
@@ -906,7 +906,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                        to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -921,7 +921,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                         bulk.data, ctypes.POINTER(ctypes.c_char * bulk.len)
                     )
                     in_buf_ptr.contents.raw = b"\x00" * bulk.len
-                return bulk.len
+                return int(bulk.len)
             return 0
 
         mock_cdll.ioctl.side_effect = ioctl_side_effect
@@ -949,7 +949,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                        to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -966,7 +966,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                         in_buf_ptr.contents.raw = bytes(
                             (j + 0) % 256 for j in range(bulk.len)
                         )
-                return bulk.len
+                return int(bulk.len)
             return 0
 
         mock_cdll.ioctl.side_effect = ioctl_side_effect
@@ -1008,7 +1008,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(custom_desc))
+                        to_copy = min(int(ctrl.wLength), len(custom_desc))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -1189,7 +1189,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                        to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -1201,7 +1201,7 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                 if bulk.ep & 0x80:
                     # Return short read: 256 instead of requested 512
                     return 256
-                return bulk.len
+                return int(bulk.len)
             return 0
 
         mock_cdll.ioctl.side_effect = ioctl_side_effect
@@ -1253,9 +1253,9 @@ class TestIoctlBackendLoopback(unittest.TestCase):
                         ctypes.POINTER(ctypes.c_char * ctrl.wLength),
                     )
                     loopback_buf = buf.contents.raw
-                    return ctrl.wLength
+                    return int(ctrl.wLength)
                 if ctrl.bRequest == ioctl._USB_ZERO_REQ_CTRL_LOOPBACK_IN:
-                    to_copy = min(ctrl.wLength, len(loopback_buf))
+                    to_copy = min(int(ctrl.wLength), len(loopback_buf))
                     buf = ctypes.cast(
                         ctrl.data,
                         ctypes.POINTER(ctypes.c_char * to_copy),
@@ -1295,14 +1295,14 @@ class TestIoctlBackendLoopback(unittest.TestCase):
             if request == ioctl.USBDEVFS_CONTROL:
                 ctrl = arg_ptr._obj
                 if ctrl.bRequest == ioctl._USB_ZERO_REQ_CTRL_LOOPBACK_OUT:
-                    return ctrl.wLength
+                    return int(ctrl.wLength)
                 if ctrl.bRequest == ioctl._USB_ZERO_REQ_CTRL_LOOPBACK_IN:
                     buf = ctypes.cast(
                         ctrl.data,
                         ctypes.POINTER(ctypes.c_char * ctrl.wLength),
                     )
                     buf.contents.raw = b"\xff" * ctrl.wLength
-                    return ctrl.wLength
+                    return int(ctrl.wLength)
                 if ctrl.bRequest == 0x06 and ctrl.wValue == 0x0100:
                     buf18 = (ctypes.c_char * 18).from_address(ctrl.data)
                     buf18[17] = b"\x02"
@@ -1623,7 +1623,7 @@ class TestMaxPacketExtraction(unittest.TestCase):
                 if ctrl.bRequestType & 0x80 and ctrl.bRequest == 0x06:
                     desc_type = (ctrl.wValue >> 8) & 0xFF
                     if desc_type == 0x02:
-                        to_copy = min(ctrl.wLength, len(MOCK_CONFIG2_DESC))
+                        to_copy = min(int(ctrl.wLength), len(MOCK_CONFIG2_DESC))
                         buf = ctypes.cast(
                             ctrl.data, ctypes.POINTER(ctypes.c_char * to_copy)
                         )
@@ -1698,7 +1698,7 @@ class TestMaxPacketExtraction(unittest.TestCase):
                     in_buf_ptr.contents.raw = bytes(
                         (j + 0) % 256 for j in range(bulk.len)
                     )
-                return bulk.len
+                return int(bulk.len)
             return 0
 
         mock_cdll.ioctl.side_effect = ioctl_side_effect

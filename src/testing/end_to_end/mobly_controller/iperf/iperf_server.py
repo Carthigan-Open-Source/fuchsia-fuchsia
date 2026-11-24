@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import threading
 import time
+import typing
 from typing import IO, Any
 
 from libs import ip_utils
@@ -105,6 +106,7 @@ class IPerfResult(object):
         """
         # if result_path isn't a path, treat it as JSON
         self.reporting_speed_units = reporting_speed_units
+        self.result: dict[str, Any]
         if not os.path.exists(result_path):
             self.result = json.loads(result_path)
         else:
@@ -169,7 +171,7 @@ class IPerfResult(object):
 
     @property
     def error(self) -> str | None:
-        return self.result.get("error", None)
+        return typing.cast(str | None, self.result.get("error", None))
 
     @property
     def avg_rate(self) -> float | None:

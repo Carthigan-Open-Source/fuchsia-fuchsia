@@ -6,6 +6,7 @@
 import abc
 import contextlib
 import logging
+import typing
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -363,7 +364,9 @@ class SystemPowerStateControllerCommon(
             sag_inspect_root_data: dict[str, Any] = sag_inspect_data.payload[
                 "root"
             ]
-            return sag_inspect_root_data["suspend_stats"]
+            return typing.cast(
+                dict[str, int], sag_inspect_root_data["suspend_stats"]
+            )
         except errors.InspectError as err:
             raise system_power_state_controller_interface.SystemPowerStateControllerError(
                 f"Failed to read SAG inspect data from {self._device_name}"
