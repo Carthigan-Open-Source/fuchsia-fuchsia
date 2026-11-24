@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":acpi-tests"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "acpi-unittest",
+    srcs = ["client-test.cc"],
+    # Propagate `libdriver.so` runtime shared library runfiles to
+    # `fx_unittest_package` (`//src/devices/lib/driver` is a
+    # `system_provided = True` stub for DFv1 drivers).
+    # @bazel2gn:skip
+    data = ["//src/devices/lib/driver:driver_shlib"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "acpi-tests",
+    unit_tests = [":acpi-unittest"],
+)
