@@ -104,6 +104,11 @@ impl OutstandingFrames {
         Ok(false)
     }
 
+    /// Returns true if there is an outstanding command frame for the provided `dlci`.
+    fn has_command(&self, dlci: &DLCI) -> bool {
+        self.commands.contains_key(dlci)
+    }
+
     /// Attempts to find and remove the outstanding command frame associated with
     /// the provided `dlci`. Returns None if no such frame exists.
     fn remove_frame(&mut self, dlci: &DLCI) -> Option<Frame> {
@@ -395,6 +400,13 @@ impl SessionInner {
         // and the opposite of our role. See RFCOMM 5.4.
         let dlci = server_channel.to_dlci(self.role().opposite_role())?;
 
+        // If a command (e.g. DISC) is still outstanding for this DLCI, reject the request so we
+        // don't send another P=1 frame before the peer acknowledges it (GSM 07.10 Section 5.4.4.1).
+        if self.outstanding_frames.has_command(&dlci) {
+            let _ = channel_request_fn(Err(ErrorCode::Failed));
+            return Err(Error::Other(format_err!("Command frame outstanding for {dlci:?}").into()));
+        }
+
         // If the DLC parameters have not been negotiated yet, save the open channel
         // request and attempt to negotiate the parameters. Per RFCOMM 5.5.3, PN should occur
         // at least once before creation of the first DLC. This implementation chooses to do
@@ -471,7 +483,10 @@ impl SessionInner {
                     // Remote device has requested to start up the multiplexer, respond positively
                     // and assume the Responder role.
                     match self.multiplexer().start(Role::Responder) {
-                        Ok(_) => self.send_ua_response(dlci).await,
+                        Ok(_) => {
+                            self.send_ua_response(dlci).await;
+                            let _ = self.process_channels_pending_startup().await;
+                        }
                         Err(e) => {
                             warn!("Mux startup failed: {e:?}");
                             self.send_dm_response(dlci).await;
@@ -663,11 +678,18 @@ impl SessionInner {
                     // After successfully opening the RFCOMM channel, report our
                     // current Modem signals to indicate readiness.
                     self.send_modem_status_command(dlci).await;
+                } else {
+                    // The peer has already accepted the SABM with UA. However, local establishment
+                    // failed, send a DISC to close the DLC on the peer.
+                    self.send_disc_command(dlci).await;
                 }
             }
             Some(FrameData::Disconnect) if dlci.is_mux_control() => {
                 info!("Received UA response to Disconnect of RFCOMM Session. Shutting down...");
                 return true;
+            }
+            Some(FrameData::Disconnect) => {
+                trace!(dlci:%; "Received UA response to Disconnect of user DLCI");
             }
             // It's possible that we have received a UA response to an individual SessionChannel's
             // Disconnect request. In this case, there is no further action needed as the individual
@@ -702,6 +724,9 @@ impl SessionInner {
                 // the RFCOMM session.
                 info!("Received DM response to Disconnect of RFCOMM Session. Shutting down...");
                 return true;
+            }
+            Some(FrameData::Disconnect) => {
+                trace!(dlci:%; "Received DM response to Disconnect of user DLCI");
             }
             Some(frame_data) => warn!("Unexpected DM for {:?}", frame_data),
             None => {
@@ -2689,6 +2714,162 @@ mod tests {
         drop(handle_fut);
 
         assert!(session.multiplexer().started());
+    }
+
+    #[fuchsia::test]
+    fn role_collision_retry_processes_pending_outbound_channels() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
+
+        // Local client requests an outbound channel, triggering SABM(0).
+        let server_channel = ServerChannel::try_from(5).unwrap();
+        {
+            let mut open_fut =
+                Box::pin(session.open_remote_channel(server_channel, Box::new(|_| Ok(()))));
+            exec.run_until_stalled(&mut open_fut).expect_pending("waiting for SABM(0)");
+            expect_frame(
+                &mut exec,
+                &mut outgoing_frames,
+                FrameData::SetAsynchronousBalancedMode,
+                Some(DLCI::MUX_CONTROL_DLCI),
+            );
+            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
+        }
+        assert_eq!(session.role(), Role::Negotiating);
+
+        // Role collision: peer also sends SABM(0), so we reply DM(0).
+        handle_and_expect_frame(
+            &mut exec,
+            &mut session,
+            &mut outgoing_frames,
+            Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
+            FrameData::DisconnectedMode,
+        );
+
+        // Peer replies DM(0) to our SABM(0), resetting our role to Unassigned.
+        {
+            let mut dm_fut =
+                Box::pin(session.handle_frame(Frame::make_dm_response(
+                    Role::Unassigned,
+                    DLCI::MUX_CONTROL_DLCI,
+                )));
+            assert_matches!(exec.run_until_stalled(&mut dm_fut), Poll::Ready(Ok(false)));
+        }
+        assert_eq!(session.role(), Role::Unassigned);
+
+        // Peer retries SABM(0). We accept as Responder (UA(0)) and must process the pending
+        // outbound channel request by sending PN for it.
+        {
+            let mut sabm_fut =
+                Box::pin(session.handle_frame(Frame::make_sabm_command(
+                    Role::Unassigned,
+                    DLCI::MUX_CONTROL_DLCI,
+                )));
+            exec.run_until_stalled(&mut sabm_fut).expect_pending("waiting for UA(0)");
+            expect_frame(
+                &mut exec,
+                &mut outgoing_frames,
+                FrameData::UnnumberedAcknowledgement,
+                Some(DLCI::MUX_CONTROL_DLCI),
+            );
+            exec.run_until_stalled(&mut sabm_fut).expect_pending("waiting for pending channel PN");
+            let pn_frame = exec
+                .run_until_stalled(&mut outgoing_frames.next())
+                .expect("PN frame ready")
+                .expect("PN frame");
+            let expected_dlci = server_channel.to_dlci(Role::Initiator).unwrap();
+            assert_matches!(
+                pn_frame.data,
+                FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                    params: MuxCommandParams::ParameterNegotiation(pn),
+                    command_response: CommandResponse::Command,
+                })) if pn.dlci == expected_dlci
+            );
+            assert_matches!(exec.run_until_stalled(&mut sabm_fut), Poll::Ready(Ok(false)));
+        }
+        assert_eq!(session.role(), Role::Responder);
+    }
+
+    #[test_case(Frame::make_ua_response; "ua")]
+    #[test_case(Frame::make_dm_response; "dm")]
+    #[fuchsia::test]
+    fn cancelled_outbound_open_sends_disc_on_ua(make_disc_response: fn(Role, DLCI) -> Frame) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut session, mut outgoing_frames, _channel_receiver) = setup_session();
+        assert!(session.multiplexer().start(Role::Initiator).is_ok());
+
+        let server_channel = ServerChannel::try_from(5).unwrap();
+        let dlci = server_channel.to_dlci(Role::Responder).unwrap();
+
+        // Pre-negotiate channel parameters so open_remote_channel sends SABM directly.
+        let _ = session
+            .handle_parameter_negotiation(&ParameterNegotiationParams::default_command(dlci, 100));
+
+        // Simulate a client whose receiver was dropped/cancelled while SABM is in flight.
+        {
+            let mut open_fut = Box::pin(session.open_remote_channel(
+                server_channel,
+                Box::new(|_| Err(format_err!("client cancelled"))),
+            ));
+            exec.run_until_stalled(&mut open_fut).expect_pending("waiting for SABM");
+            expect_frame(
+                &mut exec,
+                &mut outgoing_frames,
+                FrameData::SetAsynchronousBalancedMode,
+                Some(dlci),
+            );
+            assert_matches!(exec.run_until_stalled(&mut open_fut), Poll::Ready(Ok(())));
+        }
+
+        // Peer responds with UA(dlci). Since delivering the channel to the cancelled client
+        // fails, we must send DISC(dlci) so the DLC is not leaked on the peer.
+        handle_and_expect_frame(
+            &mut exec,
+            &mut session,
+            &mut outgoing_frames,
+            Frame::make_ua_response(Role::Responder, dlci),
+            FrameData::Disconnect,
+        );
+        assert!(!session.multiplexer().dlci_established(&dlci));
+
+        // Reopening the same ServerChannel while DISC(dlci) is still outstanding must be rejected
+        // immediately without sending PN/SABM or stranding pending_channels (GSM 07.10 5.4.4.1).
+        {
+            let (result_tx, mut result_rx) = oneshot::channel();
+            let mut reopen_fut = Box::pin(session.open_remote_channel(
+                server_channel,
+                Box::new(move |res| {
+                    let _ = result_tx.send(res);
+                    Ok(())
+                }),
+            ));
+            assert_matches!(exec.run_until_stalled(&mut reopen_fut), Poll::Ready(Err(_)));
+            assert_matches!(
+                exec.run_until_stalled(&mut result_rx),
+                Poll::Ready(Ok(Err(ErrorCode::Failed)))
+            );
+        }
+        exec.run_until_stalled(&mut outgoing_frames.next())
+            .expect_pending("must not send PN/SABM while DISC is outstanding");
+
+        // Once the peer acknowledges DISC(dlci) with UA(dlci) or DM(dlci), reopening the same
+        // ServerChannel succeeds and initiates fresh PN negotiation.
+        {
+            let mut resp_fut =
+                Box::pin(session.handle_frame(make_disc_response(Role::Responder, dlci)));
+            assert_matches!(exec.run_until_stalled(&mut resp_fut), Poll::Ready(Ok(false)));
+        }
+        {
+            let mut reopen_fut =
+                Box::pin(session.open_remote_channel(server_channel, Box::new(|_| Ok(()))));
+            exec.run_until_stalled(&mut reopen_fut).expect_pending("waiting for PN");
+            expect_mux_command(
+                &mut exec,
+                &mut outgoing_frames,
+                MuxCommandMarker::ParameterNegotiation,
+            );
+            assert_matches!(exec.run_until_stalled(&mut reopen_fut), Poll::Ready(Ok(())));
+        }
     }
 
     #[fuchsia::test]
