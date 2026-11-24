@@ -7,8 +7,11 @@
 #include <lib/async/dispatcher.h>
 #include <lib/zx/time.h>
 
+#include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -23,10 +26,14 @@
 namespace forensics::crash_reports {
 namespace {
 
-using testing::HasSubstr;
+using ::testing::HasSubstr;
+using ::testing::TestParamInfo;
+using ::testing::ValuesIn;
+using ::testing::WithParamInterface;
 
 constexpr char kJsonName[] = "product_quotas.json";
 constexpr uint64_t kDefaultQuota = 5;
+constexpr zx::duration kDay = zx::hour(24);
 constexpr zx::duration kNegativeResetOffset = zx::min(-10);
 constexpr zx::duration kPositiveResetOffset = zx::min(10);
 
@@ -593,6 +600,98 @@ TEST_F(ProductQuotasTest, LazilyResetIfPastUtcDeadline) {
 
   EXPECT_TRUE(product_quotas_->HasQuotaRemaining(product));
 }
+
+struct MultiDayResetParam {
+  std::string test_name;
+  zx::duration reset_offset;
+  timekeeper::time_utc crash_time;
+  timekeeper::time_utc expected_next_reset_utc;
+};
+
+class ProductQuotasMultiDayResetTest : public ProductQuotasTest,
+                                       public WithParamInterface<MultiDayResetParam> {};
+
+TEST_P(ProductQuotasMultiDayResetTest, LazilyResetsOnceAfterMultipleDays) {
+  const MultiDayResetParam& params = GetParam();
+  const Product product{
+      .name = "some name",
+      .version = ErrorOrString("some version"),
+      .channel = ErrorOrString("some channel"),
+  };
+
+  timekeeper::TestClock clock;
+  clock.SetBoot(zx::time_boot(0));
+  clock.SetMonotonic(zx::time_monotonic(0));
+  clock.SetUtc(timekeeper::time_utc(kUtcOffsetFromMonotonic.get()));
+
+  stubs::UtcClockReadyWatcher utc_clock_ready_watcher;
+  ProductQuotas product_quotas(&clock, /*quota=*/1, QuotasJsonPath(), &utc_clock_ready_watcher,
+                               params.reset_offset);
+
+  utc_clock_ready_watcher.StartClock();
+
+  EXPECT_TRUE(product_quotas.HasQuotaRemaining(product));
+  product_quotas.DecrementRemainingQuota(product);
+  EXPECT_FALSE(product_quotas.HasQuotaRemaining(product));
+
+  // Advance several days without any crash reports so |next_reset_utc_time_| falls multiple days
+  // behind the current UTC time.
+  clock.SetUtc(params.crash_time);
+
+  EXPECT_TRUE(product_quotas.HasQuotaRemaining(product));
+  EXPECT_EQ(ReadQuotasJson(), std::format(R"({{
+    "next_reset_time_utc_nanos": {},
+    "quotas": {{
+        "some name-some version": 1
+    }}
+}})",
+                                          params.expected_next_reset_utc.get()));
+
+  // Exhaust quota and verify subsequent reports do not trigger additional resets.
+  product_quotas.DecrementRemainingQuota(product);
+  EXPECT_FALSE(product_quotas.HasQuotaRemaining(product));
+
+  // Verify the next scheduled reset does not trigger early and triggers on time.
+  clock.SetUtc(params.expected_next_reset_utc + params.reset_offset - zx::nsec(1));
+  EXPECT_FALSE(product_quotas.HasQuotaRemaining(product));
+
+  clock.SetUtc(params.expected_next_reset_utc + params.reset_offset);
+  EXPECT_TRUE(product_quotas.HasQuotaRemaining(product));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WithVariousOffsetsAndTimes, ProductQuotasMultiDayResetTest,
+    ValuesIn<MultiDayResetParam>({
+        {
+            .test_name = "ZeroOffsetMidday",
+            .reset_offset = zx::min(0),
+            // January 08 1970 12:00:00 -> next reset January 09 1970 00:00:00.
+            .crash_time = timekeeper::time_utc((7 * kDay + zx::hour(12)).get()),
+            .expected_next_reset_utc = timekeeper::time_utc((8 * kDay).get()),
+        },
+        {
+            .test_name = "NegativeOffsetAfterWindowBeforeMidnight",
+            .reset_offset = kNegativeResetOffset,
+            // January 08 1970 23:55:00 -> next reset January 10 1970 00:00:00 (actual 23:50 Jan 9).
+            .crash_time = timekeeper::time_utc((7 * kDay + zx::hour(23) + zx::min(55)).get()),
+            .expected_next_reset_utc = timekeeper::time_utc((9 * kDay).get()),
+        },
+        {
+            .test_name = "PositiveOffsetBeforeWindowAfterMidnight",
+            .reset_offset = kPositiveResetOffset,
+            // January 08 1970 00:05:00 -> next reset January 08 1970 00:00:00 (actual 00:10 Jan 8).
+            .crash_time = timekeeper::time_utc((7 * kDay + zx::min(5)).get()),
+            .expected_next_reset_utc = timekeeper::time_utc((7 * kDay).get()),
+        },
+        {
+            .test_name = "PositiveOffsetAfterWindow",
+            .reset_offset = kPositiveResetOffset,
+            // January 08 1970 00:15:00 -> next reset January 09 1970 00:00:00 (actual 00:10 Jan 9).
+            .crash_time = timekeeper::time_utc((7 * kDay + zx::min(15)).get()),
+            .expected_next_reset_utc = timekeeper::time_utc((8 * kDay).get()),
+        },
+    }),
+    [](const TestParamInfo<MultiDayResetParam>& info) { return info.param.test_name; });
 
 }  // namespace
 }  // namespace forensics::crash_reports

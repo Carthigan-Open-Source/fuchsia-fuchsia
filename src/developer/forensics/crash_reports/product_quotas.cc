@@ -138,13 +138,10 @@ void ProductQuotas::Reset() {
   files::DeletePath(quota_filepath_, /*recursive=*/true);
 
   if (utc_clock_ready_watcher_->IsUtcClockReady()) {
-    // Resets may not execute exactly at UTC midnight because the system's UTC clock drifts and is
-    // subject to correction. The start of the next UTC day needs to be calculated from the
-    // previously saved value in case Reset executes before midnight of the current day and the
-    // "next" midnight is in a short period of time. For example, if quotas were to be reset at
-    // 00:00 of February 2nd and Reset ran at 23:59 of February 1st, the next midnight would be
-    // 00:00 February 2nd.
-    next_reset_utc_time_ = StartOfDay(*next_reset_utc_time_ + zx::hour(24));
+    // Compute the next UTC midnight whose actual reset time (midnight + |reset_time_offset_|) is
+    // strictly after the current time.
+    const timekeeper::time_utc current_time = CurrentUtcTimeRaw(clock_);
+    next_reset_utc_time_ = StartOfDay(current_time - reset_time_offset_ + zx::hour(24));
     UpdateJson(*next_reset_utc_time_);
   } else {
     next_reset_boot_time_ = clock_->BootNow() + kResetPeriod;
@@ -184,16 +181,6 @@ void ProductQuotas::OnClockStart() {
     return;
   }
 
-  // A reset needs to occur now.
-  //
-  // Update |next_reset_utc_time_| so Reset() calculates the next midnight correctly.
-  //
-  // It should be midnight of the current day if we're past |next_reset_utc_time_| (a previous
-  // midnight), otherwise it should be midnight of the next day because we're after
-  // |actual_reset_time| and before |next_reset_utc_time_| (the next midnight).
-  next_reset_utc_time_ = current_time >= next_reset_utc_time_
-                             ? StartOfDay(current_time)
-                             : StartOfDay(current_time + zx::hour(24));
   Reset();
 }
 
