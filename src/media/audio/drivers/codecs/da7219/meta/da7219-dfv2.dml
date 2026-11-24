@@ -1,0 +1,41 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "da7219",
+    program: {
+        binary: "driver/da7219-dfv2.so",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.audio.CodecService" },
+    ],
+    use: [
+        // The bind rules must stay identical to da7219-dfv1.dml: both drivers
+        // ship them as meta/bind/da7219.bindbc.
+        {
+            name: "acpi",
+            primary: true,
+            bind: {
+                protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                acpi: {
+                    bus_type: "fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C",
+                    hid: "DLGS7219",
+                },
+            },
+        },
+        {
+            name: "irq000",
+            bind: { service: "fuchsia.hardware.interrupt.Service" },
+        },
+        { service: "fuchsia.hardware.acpi.Service" },
+        { service: "fuchsia.hardware.i2c.Service" },
+        { service: "fuchsia.driver.compat.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.audio.CodecService",
+            from: "self",
+        },
+    ],
+    include_inspect: false,
+}

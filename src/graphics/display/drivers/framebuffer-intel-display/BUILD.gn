@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("framebuffer-intel-display-dml") {
+  dml = "meta/framebuffer-intel-display.dml"
+  driver_name = "framebuffer-intel-display"
+}
+
 driver_bind_rules("framebuffer-intel-display-bind") {
-  rules = "meta/framebuffer-intel-display.bind"
+  dml_label = ":framebuffer-intel-display-dml"
   tests = "meta/framebuffer-intel-display-bind-tests.json"
 
   deps = [
@@ -31,12 +36,11 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("framebuffer-intel-display") {
-  component_name = "framebuffer-intel-display"
   deps = [
     ":driver",
     "//src/graphics/display/lib/framebuffer-display:framebuffer-pci-boot-display-driver-shard",
   ]
-  manifest = "meta/framebuffer-intel-display.cml"
+  dml_label = ":framebuffer-intel-display-dml"
 }
 
 fuchsia_driver_package("package") {

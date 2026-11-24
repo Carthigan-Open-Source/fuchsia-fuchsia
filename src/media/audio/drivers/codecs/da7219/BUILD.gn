@@ -147,10 +147,16 @@ fuchsia_cc_driver("driver-dfv2") {
   deps = [ ":common-dfv2" ]
 }
 
+fuchsia_driver_dml("dml-dfv2") {
+  dml = "meta/da7219-dfv2.dml"
+  driver_name = "da7219-dfv2"
+  golden_cml = "meta/da7219.cml"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("component-dfv2") {
-  component_name = "da7219-dfv2"
   deps = [ ":driver-dfv2" ]
-  manifest = "meta/da7219.cml"
+  dml_label = ":dml-dfv2"
 }
 
 fuchsia_driver_package("pkg-dfv2") {

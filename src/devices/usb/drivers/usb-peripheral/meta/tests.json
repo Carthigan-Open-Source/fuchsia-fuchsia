@@ -30,5 +30,52 @@
         "device": {
             "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DCI"
         }
+    },
+    {
+        "name": "usb peripheral test virtual device parent",
+        "expected": "match",
+        "device": {
+            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
+            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.USB",
+            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.VIRTUAL_DEVICE",
+            "fuchsia.Service": "\"fuchsia.hardware.usb.dci.UsbDciService\""
+        }
+    },
+    {
+        "name": "Test vendor with wrong PID",
+        "expected": "abort",
+        "device": {
+            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
+            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.PBUS_TEST",
+            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.VIRTUAL_DEVICE",
+            "fuchsia.Service": "\"fuchsia.hardware.usb.dci.UsbDciService\""
+        }
+    },
+    {
+        "name": "Test vendor with wrong DID",
+        "expected": "abort",
+        "device": {
+            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.test.platform.BIND_PLATFORM_DEV_VID.TEST",
+            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.USB",
+            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.designware.platform.BIND_PLATFORM_DEV_DID.DWC3",
+            "fuchsia.Service": "\"fuchsia.hardware.usb.dci.UsbDciService\""
+        }
+    },
+    {
+        "name": "Designware vendor with test DID",
+        "expected": "abort",
+        "device": {
+            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.designware.platform.BIND_PLATFORM_DEV_VID.DESIGNWARE",
+            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.test.platform.BIND_PLATFORM_DEV_PID.USB",
+            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.test.platform.BIND_PLATFORM_DEV_DID.VIRTUAL_DEVICE",
+            "fuchsia.Service": "\"fuchsia.hardware.usb.dci.UsbDciService\""
+        }
+    },
+    {
+        "name": "DCI service without a vendor",
+        "expected": "abort",
+        "device": {
+            "fuchsia.Service": "\"fuchsia.hardware.usb.dci.UsbDciService\""
+        }
     }
 ]

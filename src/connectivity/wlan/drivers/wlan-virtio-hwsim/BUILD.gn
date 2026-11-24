@@ -8,8 +8,14 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/info/info.gni")
 
+fuchsia_driver_dml("wlan_virtio_hwsim_dml") {
+  dml = "meta/wlan_virtio_hwsim.dml"
+  driver_name = "wlan_virtio_hwsim"
+  component_name = "wlan-virtio-hwsim"
+}
+
 driver_bind_rules("wlan_virtio_hwsim_bind") {
-  rules = "meta/wlan_virtio_hwsim.bind"
+  dml_label = ":wlan_virtio_hwsim_dml"
   bind_output = "wlan_virtio_hwsim.bindbc"
   tests = "meta/bind_tests.json"
   deps = [
@@ -51,12 +57,11 @@ fuchsia_unittest_package("wlan-virtio-hwsim-driver-tests") {
 }
 
 fuchsia_driver_component("wlan-virtio-hwsim") {
-  component_name = "wlan-virtio-hwsim"
   deps = [
     ":wlan-virtio-hwsim-driver",
     ":wlan_virtio_hwsim_bind",
   ]
-  manifest = "meta/wlan_virtio_hwsim.cml"
+  dml_label = ":wlan_virtio_hwsim_dml"
 }
 
 fuchsia_driver_package("package") {

@@ -18,9 +18,14 @@ fuchsia_cc_driver("lib") {
   ]
 }
 
+fuchsia_driver_dml("dml") {
+  dml = "meta/packaged_driver.dml"
+  driver_name = "packaged_driver"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("component") {
-  component_name = "packaged_driver"
-  manifest = "meta/packaged_driver.cml"
+  dml_label = ":dml"
   deps = [ ":lib" ]
 }
 

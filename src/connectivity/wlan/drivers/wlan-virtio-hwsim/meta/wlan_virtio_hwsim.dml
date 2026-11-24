@@ -1,0 +1,45 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "wlan_virtio_hwsim",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/wlan-virtio-hwsim.so",
+    },
+    capabilities: [
+        { service: "fuchsia.wlan.phy.Service" },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "fuchsia.pci.BIND_PCI_VID.VIRTIO",
+
+                    // Modern device ID for VIRTIO_ID_MAC80211_HWSIM (29): 0x1040 + 29 = 0x105d.
+                    //
+                    // Legacy device ID (0x1000 + 29 = 0x101d) is explicitly unsupported because
+                    // the environments this driver runs in (crosvm in Cuttlefish and modern-only
+                    // QEMU) only expose the modern device ID. Moreover, wlan-virtio-hwsim does
+                    // not support legacy virtio devices.
+                    did: [ "0x105d" ],
+                },
+            },
+        },
+        {
+            name: "acpi",
+            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.wlan.phy.Service",
+            from: "self",
+        },
+    ],
+    include_inspect: false,
+}

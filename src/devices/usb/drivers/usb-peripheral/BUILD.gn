@@ -7,8 +7,13 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+fuchsia_driver_dml("usb-peripheral-dml") {
+  dml = "meta/usb-peripheral.dml"
+  driver_name = "usb-peripheral"
+}
+
 driver_bind_rules("usb_peripheral_bind") {
-  rules = "meta/usb-peripheral.bind"
+  dml_label = ":usb-peripheral-dml"
   bind_output = "usb-peripheral.bindbc"
   tests = "meta/tests.json"
   deps = [
@@ -70,17 +75,12 @@ fuchsia_cc_driver("usb-peripheral-driver") {
   ]
 }
 
-fuchsia_component_manifest("manifest") {
-  component_name = "usb-peripheral"
-  manifest = "meta/usb-peripheral.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("usb-peripheral-config") {
-  cm_label = ":manifest"
+  cm_label = ":usb-peripheral-dml_manifest"
 }
 
 fuchsia_driver_component("driver") {
-  cm_label = ":manifest"
+  dml_label = ":usb-peripheral-dml"
   deps = [ ":usb-peripheral-driver" ]
 }
 
