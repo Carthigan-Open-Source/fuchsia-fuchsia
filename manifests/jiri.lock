@@ -531,18 +531,18 @@
     },
     {
         "package": "fuchsia/third_party/ninja/linux-amd64",
-        "version": "git_revision:09ff64ccc45a41a54bb42b41d9fdae92dcea4933",
+        "version": "git_revision:b7dace205a5b6e6e01a5ebcff47dd0eb8bcc4e7a",
         "instance_id": "vwzn3OjbRd8OuU00gDYXPVoSvzD3rI4780k0vUExaZMC"
     },
     {
         "package": "fuchsia/third_party/ninja/linux-arm64",
-        "version": "git_revision:09ff64ccc45a41a54bb42b41d9fdae92dcea4933",
+        "version": "git_revision:b7dace205a5b6e6e01a5ebcff47dd0eb8bcc4e7a",
         "instance_id": "84jxIEI-6jsb4Qempu3nQbUCAWrVoXPXUMTtn4SKWkAC"
     },
     {
         "package": "fuchsia/third_party/ninja/windows-amd64",
-        "version": "git_revision:09ff64ccc45a41a54bb42b41d9fdae92dcea4933",
-        "instance_id": "v8Eqm-4KV5nmYTNmsoBrD43DT7mTWs3T_0s3NIy55Y4C"
+        "version": "git_revision:b7dace205a5b6e6e01a5ebcff47dd0eb8bcc4e7a",
+        "instance_id": "cqYD1wp5KYiMb8FcEwXf7LBHpZAjznjdJSWE4jRSgAcC"
     },
     {
         "package": "fuchsia/third_party/openssh-portable/linux-amd64",

@@ -154,7 +154,7 @@
     <!-- Ninja from https://ninja-build.org/ -->
     <!-- TODO(phosek): link to bot/recipe/autoroller(?) -->
     <package name="fuchsia/third_party/ninja/${platform}"
-      version="git_revision:09ff64ccc45a41a54bb42b41d9fdae92dcea4933"
+      version="git_revision:b7dace205a5b6e6e01a5ebcff47dd0eb8bcc4e7a"
              platforms="linux-amd64,linux-arm64,windows-amd64"
              path="prebuilt/third_party/ninja/{{.OS}}-{{.Arch}}"/>
 
