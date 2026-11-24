@@ -59,13 +59,14 @@ const std::map<uint8_t, uint16_t> kPidLookup = {
     {kCdcMask | kFastbootMask | kVsockBridgeMask, GOOGLE_USB_CDC_AND_FASTBOOT_AND_VSOCK_BRIDGE_PID},
 };
 // LINT.ThenChange(
-//   //src/devices/usb/bin/usb-cli/src/config.rs,
+//   //src/devices/usb/lib/usb-peripheral-descriptors/src/lib.rs,
 //   //src/devices/usb/lib/usb/include/usb/peripheral.h,
 //   //src/tests/end_to_end/usb/lib/fuchsia_usb_pids.json,
 // )
 
 constexpr std::string_view kDefaultSerialNumber = "0123456789ABCDEF";
 constexpr std::string_view kManufacturer = "Zircon";
+// LINT.IfChange(usb_product_names)
 constexpr std::string_view kCompositeDeviceConnector = " & ";
 constexpr std::string_view kCDCProductDescription = "CDC Ethernet";
 constexpr std::string_view kUMSProductDescription = "USB Mass Storage";
@@ -74,7 +75,9 @@ constexpr std::string_view kTestProductDescription = "USB Function Test";
 constexpr std::string_view kADBProductDescription = "ADB";
 constexpr std::string_view kVsockBridgeProductDescription = "VSOCK Bridge";
 constexpr std::string_view kFastbootProductDescription = "Fastboot";
+// LINT.ThenChange(//src/devices/usb/lib/usb-peripheral-descriptors/src/lib.rs:usb_product_names)
 
+// LINT.IfChange(usb_function_descriptors)
 constexpr peripheral::wire::FunctionDescriptor kCDCFunctionDescriptor = {
     .interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
     .interface_subclass = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
@@ -114,8 +117,9 @@ constexpr peripheral::wire::FunctionDescriptor kFastbootFunctionDescriptor = {
 constexpr peripheral::wire::FunctionDescriptor kTestFunctionDescriptor = {
     .interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
     .interface_subclass = 0,
-    .interface_protocol = 0,
+    .interface_protocol = 1,
 };
+// LINT.ThenChange(//src/devices/usb/lib/usb-peripheral-descriptors/src/lib.rs:usb_function_descriptors)
 
 struct FunctionDefinition {
   uint8_t tag_mask;

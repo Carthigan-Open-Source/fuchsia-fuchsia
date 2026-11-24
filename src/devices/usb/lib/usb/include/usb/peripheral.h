@@ -59,8 +59,8 @@
 // USB Product ID for Fastboot function
 #define GOOGLE_USB_FASTBOOT_PID 0x4ee0
 // LINT.ThenChange(
-//   //src/devices/usb/bin/usb-cli/src/config.rs,
 //   //src/devices/usb/drivers/usb-peripheral/config-parser.h,
+//   //src/devices/usb/lib/usb-peripheral-descriptors/src/lib.rs,
 //   //src/tests/end_to_end/usb/lib/fuchsia_usb_pids.json,
 // )
 

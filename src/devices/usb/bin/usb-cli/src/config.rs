@@ -6,69 +6,19 @@ use anyhow::{Context, Error, anyhow, bail};
 use fidl_fuchsia_hardware_usb_peripheral as peripheral;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use usb_peripheral_descriptors::{
+    ADB_FUNCTION_DESCRIPTOR, CDC_FUNCTION_DESCRIPTOR, FASTBOOT_FUNCTION_DESCRIPTOR, GOOGLE_USB_VID,
+    LOOPBACK_FUNCTION_DESCRIPTOR, RNDIS_FUNCTION_DESCRIPTOR, SOURCESINK_FUNCTION_DESCRIPTOR,
+    UMS_FUNCTION_DESCRIPTOR, USB_CDC_PROTOCOL_NONE, USB_CDC_SUBCLASS_ETHERNET, USB_CLASS_COMM,
+    USB_CLASS_MISC, USB_CLASS_MSC, USB_CLASS_VENDOR, USB_PROTOCOL_ADB, USB_PROTOCOL_FASTBOOT,
+    USB_PROTOCOL_LOOPBACK, USB_PROTOCOL_MSC_BULK_ONLY, USB_PROTOCOL_RNDIS_ETHERNET,
+    USB_PROTOCOL_SOURCESINK, USB_PROTOCOL_VSOCK, USB_SUBCLASS_ADB, USB_SUBCLASS_MISC_RNDIS,
+    USB_SUBCLASS_MSC_SCSI, USB_SUBCLASS_TEST, USB_SUBCLASS_VSOCK, VSOCK_BRIDGE_FUNCTION_DESCRIPTOR,
+};
 
 pub const MAX_CONFIGURATIONS: usize = peripheral::MAX_CONFIG_DESCRIPTORS as usize;
 pub const MAX_FUNCTIONS: usize = 8;
 pub const MAX_FUNCTION_NAME_LEN: usize = 32;
-
-// Communication Class (CDC / RNDIS)
-pub const USB_CLASS_COMM: u8 = 0x02;
-pub const USB_CDC_SUBCLASS_ACM: u8 = 0x02;
-pub const USB_CDC_SUBCLASS_ETHERNET: u8 = 0x06;
-pub const USB_CDC_PROTOCOL_NONE: u8 = 0x00;
-pub const USB_PROTOCOL_RNDIS: u8 = 0xff;
-
-// Mass Storage Class (UMS)
-pub const USB_CLASS_MSC: u8 = 0x08;
-pub const USB_SUBCLASS_MSC_SCSI: u8 = 0x06;
-pub const USB_PROTOCOL_MSC_BULK_ONLY: u8 = 0x50;
-
-// Vendor Specific Class (Test, ADB, Fastboot, VSOCK)
-pub const USB_CLASS_VENDOR: u8 = 0xff;
-pub const USB_SUBCLASS_TEST: u8 = 0x00;
-pub const USB_SUBCLASS_ADB: u8 = 0x42;
-pub const USB_PROTOCOL_ADB: u8 = 0x01;
-pub const USB_PROTOCOL_FASTBOOT: u8 = 0x03;
-pub const USB_SUBCLASS_VSOCK: u8 = 0x43;
-pub const USB_PROTOCOL_VSOCK: u8 = 0x00;
-
-// LINT.IfChange
-// Standard Google USB Vendor and Product IDs (matching peripheral.h)
-pub const GOOGLE_USB_VID: u16 = 0x18d1;
-pub const GOOGLE_USB_CDC_PID: u16 = 0xa020;
-pub const GOOGLE_USB_UMS_PID: u16 = 0xa021;
-pub const GOOGLE_USB_FUNCTION_TEST_PID: u16 = 0xa022;
-pub const GOOGLE_USB_CDC_AND_FUNCTION_TEST_PID: u16 = 0xa023;
-pub const GOOGLE_USB_RNDIS_PID: u16 = 0xa024;
-pub const GOOGLE_USB_ADB_PID: u16 = 0xa025;
-pub const GOOGLE_USB_CDC_AND_ADB_PID: u16 = 0xa026;
-pub const GOOGLE_USB_CDC_AND_FASTBOOT_PID: u16 = 0xa027;
-pub const GOOGLE_USB_VSOCK_BRIDGE_PID: u16 = 0xa028;
-pub const GOOGLE_USB_CDC_AND_VSOCK_BRIDGE_PID: u16 = 0xa029;
-pub const GOOGLE_USB_ADB_AND_VSOCK_BRIDGE_PID: u16 = 0xa02a;
-pub const GOOGLE_USB_CDC_AND_ADB_AND_VSOCK_BRIDGE_PID: u16 = 0xa02b;
-pub const GOOGLE_USB_CDC_AND_ADB_AND_FASTBOOT_PID: u16 = 0xa02c;
-pub const GOOGLE_USB_FASTBOOT_AND_VSOCK_BRIDGE_PID: u16 = 0xa02d;
-pub const GOOGLE_USB_CDC_AND_FASTBOOT_AND_VSOCK_BRIDGE_PID: u16 = 0xa02e;
-pub const GOOGLE_USB_FASTBOOT_PID: u16 = 0x4ee0;
-// LINT.ThenChange(
-//   //src/devices/usb/drivers/usb-peripheral/config-parser.h,
-//   //src/devices/usb/lib/usb/include/usb/peripheral.h,
-//   //src/tests/end_to_end/usb/lib/fuchsia_usb_pids.json,
-// )
-
-bitflags::bitflags! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct FunctionTag: u8 {
-        const CDC = 1 << 0;
-        const UMS = 1 << 1;
-        const RNDIS = 1 << 2;
-        const ADB = 1 << 3;
-        const FASTBOOT = 1 << 4;
-        const TEST = 1 << 5;
-        const VSOCK = 1 << 6;
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,52 +38,17 @@ impl UsbConfigJson {
     }
 }
 
-pub const USB_PROTOCOL_SOURCESINK: u8 = 0x01;
-pub const USB_PROTOCOL_LOOPBACK: u8 = 0x02;
-
 pub fn function_name_to_descriptor(name: &str) -> Result<peripheral::FunctionDescriptor, Error> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "cdc" | "cdc_eth" | "cdc-eth" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_COMM,
-            interface_subclass: USB_CDC_SUBCLASS_ETHERNET,
-            interface_protocol: USB_CDC_PROTOCOL_NONE,
-        }),
-        "rndis" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_COMM,
-            interface_subclass: USB_CDC_SUBCLASS_ACM,
-            interface_protocol: USB_PROTOCOL_RNDIS,
-        }),
-        "ums" | "mass_storage" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_MSC,
-            interface_subclass: USB_SUBCLASS_MSC_SCSI,
-            interface_protocol: USB_PROTOCOL_MSC_BULK_ONLY,
-        }),
-        "sourcesink" | "source_sink" | "source-sink" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_VENDOR,
-            interface_subclass: USB_SUBCLASS_TEST,
-            interface_protocol: USB_PROTOCOL_SOURCESINK,
-        }),
-        "loopback" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_VENDOR,
-            interface_subclass: USB_SUBCLASS_TEST,
-            interface_protocol: USB_PROTOCOL_LOOPBACK,
-        }),
-        "adb" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_VENDOR,
-            interface_subclass: USB_SUBCLASS_ADB,
-            interface_protocol: USB_PROTOCOL_ADB,
-        }),
-        "fastboot" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_VENDOR,
-            interface_subclass: USB_SUBCLASS_ADB,
-            interface_protocol: USB_PROTOCOL_FASTBOOT,
-        }),
-        "vsock" | "ffx" => Ok(peripheral::FunctionDescriptor {
-            interface_class: USB_CLASS_VENDOR,
-            interface_subclass: USB_SUBCLASS_VSOCK,
-            interface_protocol: USB_PROTOCOL_VSOCK,
-        }),
+        "cdc" | "cdc_eth" | "cdc-eth" => Ok(CDC_FUNCTION_DESCRIPTOR),
+        "rndis" => Ok(RNDIS_FUNCTION_DESCRIPTOR),
+        "ums" | "mass_storage" => Ok(UMS_FUNCTION_DESCRIPTOR),
+        "sourcesink" | "source_sink" | "source-sink" => Ok(SOURCESINK_FUNCTION_DESCRIPTOR),
+        "loopback" => Ok(LOOPBACK_FUNCTION_DESCRIPTOR),
+        "adb" => Ok(ADB_FUNCTION_DESCRIPTOR),
+        "fastboot" => Ok(FASTBOOT_FUNCTION_DESCRIPTOR),
+        "vsock" | "ffx" => Ok(VSOCK_BRIDGE_FUNCTION_DESCRIPTOR),
         _ => {
             if let Some(spec) = lower.strip_prefix("custom_") {
                 let mut parts = spec.split('_');
@@ -164,11 +79,12 @@ pub fn function_name_to_descriptor(name: &str) -> Result<peripheral::FunctionDes
 pub fn descriptor_to_function_name(desc: &peripheral::FunctionDescriptor) -> String {
     match (desc.interface_class, desc.interface_subclass, desc.interface_protocol) {
         (USB_CLASS_COMM, USB_CDC_SUBCLASS_ETHERNET, USB_CDC_PROTOCOL_NONE) => "cdc".to_string(),
-        (USB_CLASS_COMM, USB_CDC_SUBCLASS_ACM, USB_PROTOCOL_RNDIS) => "rndis".to_string(),
+        (USB_CLASS_MISC, USB_SUBCLASS_MISC_RNDIS, USB_PROTOCOL_RNDIS_ETHERNET) => {
+            "rndis".to_string()
+        }
         (USB_CLASS_MSC, USB_SUBCLASS_MSC_SCSI, USB_PROTOCOL_MSC_BULK_ONLY) => "ums".to_string(),
         (USB_CLASS_VENDOR, USB_SUBCLASS_TEST, USB_PROTOCOL_SOURCESINK) => "sourcesink".to_string(),
         (USB_CLASS_VENDOR, USB_SUBCLASS_TEST, USB_PROTOCOL_LOOPBACK) => "loopback".to_string(),
-        (USB_CLASS_VENDOR, USB_SUBCLASS_TEST, _) => "sourcesink".to_string(),
         (USB_CLASS_VENDOR, USB_SUBCLASS_ADB, USB_PROTOCOL_ADB) => "adb".to_string(),
         (USB_CLASS_VENDOR, USB_SUBCLASS_ADB, USB_PROTOCOL_FASTBOOT) => "fastboot".to_string(),
         (USB_CLASS_VENDOR, USB_SUBCLASS_VSOCK, USB_PROTOCOL_VSOCK) => "vsock".to_string(),
@@ -276,103 +192,9 @@ fn is_test_function(f: &str) -> bool {
         || f.eq_ignore_ascii_case("loopback")
 }
 
-fn function_tag(func: &str) -> Option<FunctionTag> {
-    let lower = func.to_ascii_lowercase();
-    match lower.as_str() {
-        "cdc" | "cdc_eth" | "cdc-eth" => Some(FunctionTag::CDC),
-        "ums" | "mass_storage" => Some(FunctionTag::UMS),
-        "rndis" => Some(FunctionTag::RNDIS),
-        "adb" => Some(FunctionTag::ADB),
-        "fastboot" => Some(FunctionTag::FASTBOOT),
-        "vsock" | "ffx" => Some(FunctionTag::VSOCK),
-        _ if is_test_function(func) => Some(FunctionTag::TEST),
-        _ => None,
-    }
-}
-
 pub fn derive_pid_and_product(config: &UsbConfigJson) -> Option<(u16, String)> {
-    // Only Gadget Zero allows multi-configuration; all other composite PIDs require a single configuration.
-    let is_gadget_zero = match config.configurations.as_slice() {
-        [c1] => matches!(c1.as_slice(), [f] if is_test_function(f)),
-        [c1, c2] => {
-            matches!(c1.as_slice(), [f] if is_test_function(f))
-                && matches!(c2.as_slice(), [f] if is_test_function(f))
-        }
-        _ => false,
-    };
-
-    if config.configurations.len() > 1 && !is_gadget_zero {
-        return None;
-    }
-
-    let mut tag = FunctionTag::empty();
-    for func in config.configurations.iter().flatten() {
-        if let Some(t) = function_tag(func) {
-            tag |= t;
-        } else {
-            return None; // Unknown or custom function: do not assign standard Google PID
-        }
-    }
-
-    let total_functions: usize = config.configurations.iter().map(Vec::len).sum();
-    // Prevent duplicate functions (e.g. cdc,cdc or cdc,cdc,adb) from matching standard 1:1 composite PIDs.
-    if !is_gadget_zero && tag.bits().count_ones() as usize != total_functions {
-        return None;
-    }
-
-    let pid = match tag {
-        FunctionTag::CDC => GOOGLE_USB_CDC_PID,
-        FunctionTag::UMS => GOOGLE_USB_UMS_PID,
-        FunctionTag::RNDIS => GOOGLE_USB_RNDIS_PID,
-        FunctionTag::ADB => GOOGLE_USB_ADB_PID,
-        FunctionTag::FASTBOOT => GOOGLE_USB_FASTBOOT_PID,
-        FunctionTag::TEST => GOOGLE_USB_FUNCTION_TEST_PID,
-        FunctionTag::VSOCK => GOOGLE_USB_VSOCK_BRIDGE_PID,
-        t if t == (FunctionTag::CDC | FunctionTag::TEST) => GOOGLE_USB_CDC_AND_FUNCTION_TEST_PID,
-        t if t == (FunctionTag::CDC | FunctionTag::ADB) => GOOGLE_USB_CDC_AND_ADB_PID,
-        t if t == (FunctionTag::ADB | FunctionTag::VSOCK) => GOOGLE_USB_ADB_AND_VSOCK_BRIDGE_PID,
-        t if t == (FunctionTag::CDC | FunctionTag::VSOCK) => GOOGLE_USB_CDC_AND_VSOCK_BRIDGE_PID,
-        t if t == (FunctionTag::CDC | FunctionTag::FASTBOOT) => GOOGLE_USB_CDC_AND_FASTBOOT_PID,
-        t if t == (FunctionTag::FASTBOOT | FunctionTag::VSOCK) => {
-            GOOGLE_USB_FASTBOOT_AND_VSOCK_BRIDGE_PID
-        }
-        t if t == (FunctionTag::CDC | FunctionTag::ADB | FunctionTag::VSOCK) => {
-            GOOGLE_USB_CDC_AND_ADB_AND_VSOCK_BRIDGE_PID
-        }
-        t if t == (FunctionTag::CDC | FunctionTag::ADB | FunctionTag::FASTBOOT) => {
-            GOOGLE_USB_CDC_AND_ADB_AND_FASTBOOT_PID
-        }
-        t if t == (FunctionTag::CDC | FunctionTag::FASTBOOT | FunctionTag::VSOCK) => {
-            GOOGLE_USB_CDC_AND_FASTBOOT_AND_VSOCK_BRIDGE_PID
-        }
-        _ => return None,
-    };
-
-    // Construct canonical product description in PID order (deterministic regardless of input order)
-    let mut parts = Vec::new();
-    if tag.contains(FunctionTag::FASTBOOT) {
-        parts.push("Fastboot");
-    }
-    if tag.contains(FunctionTag::CDC) {
-        parts.push("CDC Ethernet");
-    }
-    if tag.contains(FunctionTag::UMS) {
-        parts.push("USB Mass Storage");
-    }
-    if tag.contains(FunctionTag::TEST) {
-        parts.push("USB Function Test");
-    }
-    if tag.contains(FunctionTag::RNDIS) {
-        parts.push("RNDIS Ethernet");
-    }
-    if tag.contains(FunctionTag::ADB) {
-        parts.push("ADB");
-    }
-    if tag.contains(FunctionTag::VSOCK) {
-        parts.push("VSOCK Bridge");
-    }
-
-    Some((pid, parts.join(" & ")))
+    let descriptors = resolve_config_descriptors(config).ok()?;
+    usb_peripheral_descriptors::derive_pid_and_product(&descriptors)
 }
 
 /// Updates `device_desc` with configuration settings and descriptor counts.
@@ -446,6 +268,11 @@ pub fn load_config_descriptors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use usb_peripheral_descriptors::{
+        GOOGLE_USB_CDC_AND_FASTBOOT_AND_VSOCK_BRIDGE_PID, GOOGLE_USB_CDC_AND_FUNCTION_TEST_PID,
+        GOOGLE_USB_CDC_AND_VSOCK_BRIDGE_PID, GOOGLE_USB_FASTBOOT_AND_VSOCK_BRIDGE_PID,
+        GOOGLE_USB_FASTBOOT_PID, GOOGLE_USB_FUNCTION_TEST_PID,
+    };
 
     #[test]
     fn test_load_config_json_string() -> Result<(), Error> {
@@ -496,7 +323,7 @@ mod tests {
             ("cdc", USB_CLASS_COMM, USB_CDC_SUBCLASS_ETHERNET, USB_CDC_PROTOCOL_NONE),
             ("cdc_eth", USB_CLASS_COMM, USB_CDC_SUBCLASS_ETHERNET, USB_CDC_PROTOCOL_NONE),
             ("cdc-eth", USB_CLASS_COMM, USB_CDC_SUBCLASS_ETHERNET, USB_CDC_PROTOCOL_NONE),
-            ("rndis", USB_CLASS_COMM, USB_CDC_SUBCLASS_ACM, USB_PROTOCOL_RNDIS),
+            ("rndis", USB_CLASS_MISC, USB_SUBCLASS_MISC_RNDIS, USB_PROTOCOL_RNDIS_ETHERNET),
             ("ums", USB_CLASS_MSC, USB_SUBCLASS_MSC_SCSI, USB_PROTOCOL_MSC_BULK_ONLY),
             ("mass_storage", USB_CLASS_MSC, USB_SUBCLASS_MSC_SCSI, USB_PROTOCOL_MSC_BULK_ONLY),
             ("sourcesink", USB_CLASS_VENDOR, USB_SUBCLASS_TEST, USB_PROTOCOL_SOURCESINK),
@@ -892,6 +719,15 @@ mod tests {
     fn test_derive_pid_and_product_custom_descriptor_returns_none() -> Result<(), Error> {
         let custom = load_config_input("cdc,custom_0x12_0x34_0x56")?;
         assert_eq!(derive_pid_and_product(&custom), None);
+
+        let unknown_test_proto = load_config_input("custom_0xff_0x00_0x03")?;
+        assert_eq!(derive_pid_and_product(&unknown_test_proto), None);
+
+        let custom_adb = load_config_input("custom_0xff_0x42_0x01")?;
+        assert_eq!(
+            derive_pid_and_product(&custom_adb),
+            Some((usb_peripheral_descriptors::GOOGLE_USB_ADB_PID, "ADB".to_string()))
+        );
         Ok(())
     }
 

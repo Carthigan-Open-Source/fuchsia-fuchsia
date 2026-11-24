@@ -61,6 +61,7 @@ test_suite(
         "//src/devices/usb/bin/lsusb:tests",
         "//src/devices/usb/bin/usb-cli:tests",
         "//src/devices/usb/lib/typec:tests",
+        "//src/devices/usb/lib/usb-peripheral-descriptors:tests",
         "//src/devices/usb/usb-policy:tests",
     ],
 )

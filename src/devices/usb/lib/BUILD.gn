@@ -10,5 +10,6 @@ group("tests") {
     "usb-endpoint:tests",
     "usb-inspect:tests",
     "usb-monitor-util:tests",
+    "usb-peripheral-descriptors:tests",
   ]
 }
