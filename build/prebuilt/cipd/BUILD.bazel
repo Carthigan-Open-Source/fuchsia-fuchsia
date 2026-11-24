@@ -14,6 +14,18 @@ package(default_applicable_licenses = ["//:license"])
 
 # Centralized Bazel targets for CIPD-managed host prebuilts under //prebuilt/.
 
+# Python formatter, used by fidlgen_python to format generated FIDL bindings.
+cipd_prebuilt_file(
+    name = "black",
+    path = "//prebuilt/third_party/black/%s/black" % build_config.host_tag,
+    # The CIPD package is only available for linux-amd64.
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
 cipd_prebuilt_directory(
     name = "clang",
     path = "//prebuilt/third_party/clang/%s" % build_config.host_tag,
