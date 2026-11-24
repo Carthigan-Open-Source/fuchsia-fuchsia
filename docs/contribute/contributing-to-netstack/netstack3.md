@@ -4,8 +4,8 @@ Netstack3 is a networking stack being developed from scratch in Rust. It is
 under active development, and we encourage everyone to contribute! Most of
 Netstack3 - roughly 90% by lines of code - is platform-agnostic, meaning you can
 build and test on your development machine without needing to build all of
-Fuchsia or run it in a virtual machine. You can just use your normal `cargo`
-development workflow (`cargo check`, `cargo test`, etc).
+Fuchsia or run it in a virtual machine. You can build and run host tests
+directly on your development machine.
 
 <!-- TODO(https://fxbug.dev/42149513): Make shortlinks for these Monorail search
 URLs -->
@@ -26,57 +26,19 @@ developers, don't hesitate to reach out! We hang out on the
 
 * [Get the source code](/docs/get-started/get_fuchsia_source.md)
 * [Configure and build Fuchsia](/docs/get-started/build_fuchsia.md)
-  * Your `fx set` command will need to enable Netstack3 development using Cargo
-    by including the flags `--with //src/connectivity/network/netstack3:bin
-    --cargo-toml-gen`. Assuming you're developing on an x86 machine, use `fx set
-    core.x64 --with //src/connectivity/network/netstack3:bin --cargo-toml-gen`.
+  * Assuming you're developing on an x86 machine, configure your build with
+    `fx set core.x64`.
 * The source code for Netstack3's platform-agnostic core lives in
   `src/connectivity/network/netstack3/core`.
-* Build the Netstack3 core by running `fx build
-  src/connectivity/network/netstack3/core:netstack3-core`.
-* Generate a `Cargo.toml` file to enable development with `cargo` by running `fx
-  build build/rust:cargo_toml_gen` followed by `fx gen-cargo
-  //src/connectivity/network/netstack3/core:netstack3-core`.
-* Add the following lines to your `~/.cargo/config.toml` file, replacing the
-  absolute path to your Fuchsia directory and replacing the target if your local
-  development target is different than `x86_64-unknown-linux-gnu`:
-
-  ```toml
-  [target.x86_64-unknown-linux-gnu]
-  rustflags = ["-L", "absolute_path_to_fuchsia_directory/out/default/host_x64/obj/third_party/boringssl"]
-  ```
-
-  If you don't have a config file, you can create one with just these contents.
-  If you're not sure what your development target is, run `rustup show`. These
-  config lines instruct `cargo` where to find the build artifacts for BoringSSL,
-  which we use for some cryptographic operations.
-* Configure `rustup` to use the Fuchsia Rust toolchain by running:
-
-  ```shell
-  rustup toolchain link fuchsia $($FUCHSIA_DIR/scripts/youcompleteme/paths.py VSCODE_RUST_TOOLCHAIN)
-  rustup default fuchsia
-  ```
-
-* Run a `cargo` command like `cargo check` or `cargo test` to see it in action!
-
-From now on, you will mostly be able to just use `cargo` for development.
-Sometimes, major changes to Netstack3's dependencies may cause your build setup
-to break. See the [Troubleshooting](#troubleshooting) section for advice on
-fixing your build if this happens.
-
-### Troubleshooting {:#troubleshooting}
-
-* If you can't run `cargo` correctly after pulling the latest changes with `jiri
-  update`, try the following:
-  * Remove the `Cargo.lock` file, run `cargo clean`, and try again
-  * If `cargo` still doesn't work correctly, try a full clean build:
-    * `fx clean` - this cleans out the build output, and prepares you to do a
-      full clean build
-    * Run the same `fx set` command you ran in the beginning (probably `fx set
-      core.x64 --with //src/connectivity/network/netstack3:bin
-      --cargo-toml-gen`).
-    * `fx build src/connectivity/network/netstack3/core:netstack3-core`
-    * `fx build build/rust:cargo_toml_gen`
+* Build the Netstack3 core:
+  * For host:
+    `fx build --host @//src/connectivity/network/netstack3/core:netstack3-core`
+  * For Fuchsia:
+    `fx build --fuchsia_platform @//src/connectivity/network/netstack3/core:netstack3-core`
+* Run tests:
+  * Host tests: `fx test --host //src/connectivity/network/netstack3`
+  * Fuchsia target tests (requires an emulator or device):
+    `fx test //src/connectivity/network/netstack3`
 
 ## Contributing changes
 
