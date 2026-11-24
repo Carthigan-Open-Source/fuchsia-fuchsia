@@ -22,11 +22,6 @@
     ],
     use: [
         {
-            directory: "sys",
-            rights: [ "rw*" ],
-            path: "/dev/sys",
-        },
-        {
             config: "fuchsia.fshost.FxfsBlob",
             key: "fxfs_blob",
             type: "bool",

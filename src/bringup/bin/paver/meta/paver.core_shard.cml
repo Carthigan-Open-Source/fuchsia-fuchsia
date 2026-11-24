@@ -28,11 +28,6 @@
             to: "#paver",
         },
         {
-            directory: "dev-topological",
-            from: "parent",
-            to: "#paver",
-        },
-        {
             protocol: [
                 "fuchsia.fshost.Admin",
                 "fuchsia.sysinfo.SysInfo",

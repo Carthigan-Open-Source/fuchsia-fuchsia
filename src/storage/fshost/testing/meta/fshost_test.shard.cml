@@ -55,9 +55,11 @@
             availability: "optional",
         },
         {
-            directory: "dev-topological",
+            directory: "dev-class",
             from: "#storage_driver_test_realm",
+            as: "dev-tee",
             to: "#fshost",
+            subdir: "tee",
         },
     ],
 }

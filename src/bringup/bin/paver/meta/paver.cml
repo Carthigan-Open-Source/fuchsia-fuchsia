@@ -20,13 +20,6 @@
             path: "/boot/config",
         },
 
-        // For block and skip-block device access.
-        {
-            directory: "dev-topological",
-            rights: [ "r*" ],
-            path: "/dev",
-        },
-
         // Routed from fshost to expose unmanaged block devices.
         {
             directory: "block",

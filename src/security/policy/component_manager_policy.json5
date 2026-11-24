@@ -469,8 +469,6 @@
                 target_monikers: [
                     "/bootstrap/devfs",
                     "/bootstrap/devfs-with-pkg",
-                    "/bootstrap/fshost",
-                    "/bootstrap/fshost/blobfs",
                 ],
             },
             {
@@ -484,7 +482,6 @@
                     "/bootstrap/cpu_manager",
                     "/bootstrap/devfs-with-pkg",
                     "/bootstrap/flashmap",
-                    "/bootstrap/paver",
                     "/bootstrap/power_manager",
                     "/bootstrap/sysinfo",
                     "/bootstrap/vboot-fwparam",
@@ -496,7 +493,6 @@
                     "/core/factory_reset",
                     "/core/ffx-laboratory:**",
                     "/core/oemcrypto",
-                    "/core/paver",
                     "/core/playready-cdm",
                     "/core/pre-migration-service",
                     "/core/reverse-migration",

@@ -27,11 +27,6 @@
             to: "#paver",
         },
         {
-            directory: "dev-topological",
-            from: "#devfs-with-pkg",
-            to: "#paver",
-        },
-        {
             protocol: [ "fuchsia.system.state.SystemStateTransition" ],
             from: "#shutdown_shim",
             to: "#paver",

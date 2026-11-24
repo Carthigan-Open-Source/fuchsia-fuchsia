@@ -78,12 +78,6 @@
             subdir: "kernel",
         },
         {
-            directory: "sys",
-            from: "parent",
-            to: "#test_fxfs",
-            rights: [ "rw*" ],
-        },
-        {
             directory: "data",
             from: "#test_fxfs",
             to: [

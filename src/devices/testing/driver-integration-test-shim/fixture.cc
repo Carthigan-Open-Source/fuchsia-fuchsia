@@ -255,7 +255,15 @@ zx_status_t IsolatedDevmgr::Create(Args* args, IsolatedDevmgr* out) {
   });
 
   realm_builder.AddRoute(Route{
-      .capabilities = {Directory{.name = "dev-topological", .rights = fuchsia::io::R_STAR_DIR}},
+      .capabilities =
+          {
+              Directory{
+                  .name = "dev-class",
+                  .as = "dev-tee",
+                  .subdir = "tee",
+                  .rights = fuchsia::io::R_STAR_DIR,
+              },
+          },
       .source = {ChildRef{"driver_test_realm"}},
       .targets = {ChildRef{"fshost"}},
   });

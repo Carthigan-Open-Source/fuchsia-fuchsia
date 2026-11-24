@@ -23,11 +23,6 @@
     ],
     offer: [
         {
-            directory: "dev-topological",
-            from: "#storage_driver_test_realm",
-            to: "#test_realm_factory",
-        },
-        {
             service: "fuchsia.hardware.ramdisk.Service",
             from: "#storage_driver_test_realm",
             to: "#test_realm_factory",

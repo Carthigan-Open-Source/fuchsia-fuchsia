@@ -42,9 +42,9 @@
         // Needed for kms_stateless (/dev/class/tee) and so component_manager stops #fshost before
         // #devfs (which triggers boot driver shutdown).
         {
-            directory: "dev-topological",
+            directory: "dev-tee",
             rights: [ "r*" ],
-            path: "/dev",
+            path: "/dev/class/tee",
         },
         {
             directory: "boot",

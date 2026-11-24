@@ -23,8 +23,6 @@
             directory: [
                 "boot",
                 "dev-class",
-                "dev-topological",
-                "sys",
                 "volumes",
             ],
             from: "parent",

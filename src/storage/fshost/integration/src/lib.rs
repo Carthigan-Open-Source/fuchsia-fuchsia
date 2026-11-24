@@ -322,7 +322,12 @@ impl TestFixtureBuilder {
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::directory("dev-topological").rights(fio::R_STAR_DIR))
+                    .capability(
+                        Capability::directory("dev-class")
+                            .as_("dev-tee")
+                            .subdir("tee")
+                            .rights(fio::R_STAR_DIR),
+                    )
                     .capability(Capability::service::<fvolume::ServiceMarker>())
                     .from(Ref::child(fuchsia_driver_test::COMPONENT_NAME))
                     .to(&fshost),

@@ -595,15 +595,6 @@
                     "/bootstrap/test_manager",
                 ],
             },
-            {
-                source_moniker: "/bootstrap/devfs-with-pkg",
-                source: "component",
-                source_name: "dev-topological",
-                capability: "directory",
-                target_monikers: [
-                    "/core/testing/storage-tests:**",
-                ],
-            },
 
             // TODO(https://fxbug.dev/534733256): Remove when capability is routed
             // via a dictionary.
