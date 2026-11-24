@@ -116,14 +116,6 @@ pub fn collect_log_files(root_dir: PathBuf) -> Result<Vec<PathBuf>> {
                 None
             }
         })
-        .filter_map(|p| {
-            if p.is_dir() {
-                log::debug!("Skipping dir {:?}", p);
-                None
-            } else {
-                Some(p)
-            }
-        })
         .filter(|p| {
             let ext = p.extension().unwrap_or_default();
             if ext == "log" || ext == "serial" {
@@ -133,8 +125,12 @@ pub fn collect_log_files(root_dir: PathBuf) -> Result<Vec<PathBuf>> {
                 false
             }
         })
-        .filter_map(|p| match fs::metadata(p.clone()) {
-            Ok(mdata) => Some((p, mdata)),
+        .filter_map(|p| match fs::symlink_metadata(&p) {
+            Ok(mdata) if mdata.is_file() => Some((p, mdata)),
+            Ok(mdata) => {
+                log::debug!("Skipping non-regular file {:?} ({:?})", p, mdata.file_type());
+                None
+            }
             Err(e) => {
                 log::error!("could not read metadata for {:?}: {e}", p);
                 None
@@ -169,6 +165,8 @@ pub fn collect_log_files(root_dir: PathBuf) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use std::fs::File;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
     #[fuchsia::test]
@@ -189,6 +187,48 @@ mod tests {
         assert!(collected.contains(&log_file));
         assert!(collected.contains(&serial_file));
         assert!(!collected.contains(&other_file));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[fuchsia::test]
+    async fn test_collect_log_files_skips_symlinks() -> Result<()> {
+        let temp_dir = tempdir()?;
+        let log_dir = temp_dir.path().join("logs");
+        fs::create_dir(&log_dir)?;
+
+        let regular_log = log_dir.join("ffx.log");
+        let regular_serial = log_dir.join("emulator.log.serial");
+        File::create(&regular_log)?;
+        File::create(&regular_serial)?;
+
+        let sensitive_target = temp_dir.path().join("sensitive.txt");
+        fs::write(&sensitive_target, "secret")?;
+        let target_dir = temp_dir.path().join("target_dir");
+        fs::create_dir(&target_dir)?;
+        let plain_dir_log = log_dir.join("plain_dir.log");
+        fs::create_dir(&plain_dir_log)?;
+
+        let symlink_log = log_dir.join("symlink.log");
+        let symlink_serial = log_dir.join("symlink.serial");
+        let broken_symlink_log = log_dir.join("broken.log");
+        let symlink_dir_log = log_dir.join("dir_link.log");
+
+        symlink(&sensitive_target, &symlink_log)?;
+        symlink(&sensitive_target, &symlink_serial)?;
+        symlink(temp_dir.path().join("nonexistent.txt"), &broken_symlink_log)?;
+        symlink(&target_dir, &symlink_dir_log)?;
+
+        let collected = collect_log_files(log_dir)?;
+        assert_eq!(collected.len(), 2);
+        assert!(collected.contains(&regular_log));
+        assert!(collected.contains(&regular_serial));
+        assert!(!collected.contains(&symlink_log));
+        assert!(!collected.contains(&symlink_serial));
+        assert!(!collected.contains(&broken_symlink_log));
+        assert!(!collected.contains(&symlink_dir_log));
+        assert!(!collected.contains(&plain_dir_log));
 
         Ok(())
     }
