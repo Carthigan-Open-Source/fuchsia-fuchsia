@@ -244,7 +244,6 @@ class CreateTestArtifactsMappingTest(unittest.TestCase):
             "label": DEVICE_TEST_LABEL,
             "log_settings": {"max_severity": "WARN"},
             "name": "fuchsia-boot:///bootstrap_power_system_integration_example_test_pkg#meta/bootstrap_power_system_integration_example_test.cm",
-            "new_path": "bootstrap_power_system_integration_example_test_pkg_bootstrap_power_system_integration_example_test.cm_test.sh",
             "os": "fuchsia",
             "package_label": DEVICE_TEST_LABEL,
             "package_manifest_deps": DEVICE_TEST_PACKAGE_MANIFEST_DEPS_PATH,
@@ -252,6 +251,7 @@ class CreateTestArtifactsMappingTest(unittest.TestCase):
                 "obj/src/power/testing/system-integration/example/bootstrap_pkg/package_manifest.json"
             ],
             "package_url": "fuchsia-boot:///bootstrap_power_system_integration_example_test_pkg#meta/bootstrap_power_system_integration_example_test.cm",
+            "path": "bootstrap_power_system_integration_example_test_pkg_bootstrap_power_system_integration_example_test.cm_test.sh",
             "runtime_deps": DEVICE_TEST_RUNTIME_DEPS_PATH,
         },
     }

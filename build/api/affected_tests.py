@@ -104,12 +104,9 @@ class TestTargetInfo:
     # The OS the test must run on. "linux" or "fuchsia".
     os_name: str
 
-    # Used by host tests to point to the main test executable / script.
+    # Used by host tests and device tests run via test-pilot to point to the
+    # main test executable / script.
     path: str = ""
-
-    # Used by device end-to-end tests to point to the host test runner executable.
-    # See https://fxbug.dev/458823250.
-    new_path: str = ""
 
     # A list of paths to package manifest files. Those are generated at build time,
     # so cannot be read directly, but they should be part of the affected artifacts when the
@@ -179,10 +176,6 @@ def parse_tests_json(build_dir: Path) -> list[TestTargetInfo]:
         if path:
             assert isinstance(path, str)
 
-        new_path = test.get("new_path", "")
-        if new_path:
-            assert isinstance(new_path, str)
-
         package_manifests = test.get("package_manifests", [])
         if package_manifests:
             assert isinstance(package_manifests, list)
@@ -200,7 +193,6 @@ def parse_tests_json(build_dir: Path) -> list[TestTargetInfo]:
                 label=test_label,
                 os_name=test_os,
                 path=path,
-                new_path=new_path,
                 package_manifests=package_manifests,
                 package_manifest_deps=package_manifest_deps_path,
                 runtime_deps=runtime_deps_path,
@@ -281,9 +273,6 @@ def _create_gn_test_artifacts_mapping(
 
         if test.path:
             artifacts.add(test.path)
-
-        if test.new_path:
-            artifacts.add(test.new_path)
 
         # test.package_manifests are generated at build time, while they cannot be read directly,
         # they should be part of the affected artifacts when the corresponding source file changes.

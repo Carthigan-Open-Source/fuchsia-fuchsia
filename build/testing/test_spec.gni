@@ -403,7 +403,6 @@ template("test_spec") {
                                "name",
                                "os",
                                "path",
-                               "new_path",
                                "package_url",
                                "package_label",
                                "package_resolution_timeout_secs",
@@ -436,9 +435,6 @@ template("test_spec") {
           # Trim leading //.
           path = rebase_path(path, root_build_dir)
         }
-      } else if (defined(new_path)) {
-        # Trim leading //.
-        new_path = rebase_path(new_path, root_build_dir)
       }
 
       source_label = get_label_info(label, "label_no_toolchain")

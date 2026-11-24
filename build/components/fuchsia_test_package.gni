@@ -9,16 +9,6 @@ import("fuchsia_package.gni")
 import("fuchsia_test_component.gni")
 import("fuchsia_test_component_manifest.gni")
 
-declare_args() {
-  # When enabled, changes tests.json entries for fuchsia_test_package tests so
-  # that botanist will use test-pilot to execute them. The tests.json changes
-  # include adding a "path" entry for the test and setting "os" to "linux". This
-  # is true by default, because we want to use test-pilot for
-  # fuchsia_test_package in all cases.
-  # TODO(https://fxbug.dev/555387345): remove this gn arg once it is no longer referenced.
-  use_test_pilot = true
-}
-
 _log_severity_allowed_val = [
   "FATAL",
   "ERROR",
@@ -387,13 +377,6 @@ template("fuchsia_test_package") {
           }
         }
 
-        # Get the test script file, which is used below inside an `if` statement
-        # with the same condition as this block.
-        assert(
-            len(test_script_generator_target_outputs) == 2,
-            "Expected 2 outputs but got `${test_script_generator_target_outputs}`.")
-        test_script = test_script_generator_target_outputs[0]
-
         # To avoid a "This overwrites a previously-defined nonempty list..."
         # error during the next iteration of the loop, clear the list here.
         test_script_generator_target_outputs = []
@@ -412,33 +395,16 @@ template("fuchsia_test_package") {
         package_url = test_url
 
         if (!defined(invoker.is_bootfs) || !invoker.is_bootfs) {
-          # Use `new_path` for the transition period. `botanist` ignores this,
-          # and `fx test` will use it if `--use-test_pilot` is passed.
-          # `new_path` is rebased in `test_specs.gni`. `new_path` is not used
-          # for bootfs tests.
-          #
-          # Like `path`, `new_path` points to an executable (a shell script, in
-          # the case of `new_path`) that executes the test. It was added to
-          # allow experimental use of `test-pilot` in fx test for tests using
-          # this template. `botanist` and, by default, `fx test` currently
-          # create and execute an `ffx test run` command line to run
-          # fuchsia_test_package tests.
-          #
-          # TODO(https://fxbug.dev/555387345): Remove new_path once the transition
-          # to `test-pilot` is complete.
-          new_path = test_script
-
           if (!defined(data_deps)) {
             data_deps = []
           }
           data_deps += [ ":${runtime_deps_group_target_name}" ]
-          if (use_test_pilot) {
-            # To test `botanist` with `test-pilot`, we set `path` to point to
-            # the same script as `new_path`. `os` is set to `linux`, because
-            # `botanist` treats the test like a host test.
-            path = rebase_path(new_path, root_build_dir)
-            os = "linux"
-          }
+
+          # Set `path` to point to the generated test-pilot wrapper script.
+          # `os` is set to `linux`, because `botanist` treats the test like a
+          # host test.
+          path = script_output_path_rebased
+          os = "linux"
         }
       }
 

@@ -1249,7 +1249,7 @@ default $:default
                 {
                     "test": {
                         "label": "//packages:foo(//toolchain:device)",
-                        "new_path": "../../tools/test_runner.sh",
+                        "path": "../../tools/test_runner.sh",
                         "runtime_deps": "obj/packages/foo.runtime_deps.json",
                         "package_manifests": [
                             "obj/packages/foo/package_manifest.json",
@@ -1262,7 +1262,7 @@ default $:default
                 {
                     "test": {
                         "label": "//packages:bar(//toolchain:device)",
-                        "new_path": "../../tools/test_runner.sh",
+                        "path": "../../tools/test_runner.sh",
                         "package_manifests": [
                             "obj/packages/bar/package_manifest.json",
                         ],
