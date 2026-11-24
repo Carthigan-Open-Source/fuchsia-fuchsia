@@ -45,12 +45,17 @@ fx_cc_library(
 
 fx_cc_test_binary(
     name = "metrics_buffer_unittests",
-    srcs = ["metrics_buffer_unittests.cc"],
+    srcs = [
+        "metrics_buffer_unittests.cc",
+        "metrics_impl_unittest.cc",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":metrics_buffer",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/outgoing/cpp",
         "//src/lib/fxl/test:gtest_main",
         "@com_google_googletest//:gtest",

@@ -61,11 +61,16 @@ if (is_fuchsia) {
 }
 if (is_fuchsia) {
   cc_test_executable("metrics_buffer_unittests") {
-    sources = [ "metrics_buffer_unittests.cc" ]
+    sources = [
+      "metrics_buffer_unittests.cc",
+      "metrics_impl_unittest.cc",
+    ]
     deps = [
       ":metrics_buffer",
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/component/outgoing/cpp",
       "//src/lib/fxl/test:gtest_main",
       "//third_party/googletest:gtest",
