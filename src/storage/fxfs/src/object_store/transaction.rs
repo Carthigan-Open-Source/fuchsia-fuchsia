@@ -253,7 +253,7 @@ pub enum MutationV63 {
 
     /// Indicates the end of a flush. This would typically involve replacing the immutable layers
     /// with compacted ones. The `u64` records the tree's new flushed layer borrowing
-    /// (`store_borrowed`, or `0` for full compactions).
+    /// (`tree_borrowed`, or `0` for full compactions).
     EndFlush(u64),
 
     /// Volume has been deleted. Requires we remove it from the set of managed ObjectStore.
@@ -390,9 +390,9 @@ impl Mutation {
     /// Lifecycle control records (`BeginFlush`, `EndFlush`, and `DeleteVolume`) are not written
     /// into an object store's layer files, and `BeginFlush`/`EndFlush` are committed in
     /// `Borrowed` transactions where `apply_mutation` transitions
-    /// `journal_checkpoints` and `store_borrowed` before post-transaction usage accounting runs.
+    /// `journal_checkpoints` and `tree_borrowed` before post-transaction usage accounting runs.
     /// Accounting their bytes in `J_sys` ensures they do not re-dirty `journal_checkpoints` or add
-    /// post-flush borrowed debt to `store_borrowed`.
+    /// post-flush borrowed debt to `tree_borrowed`.
     pub fn counts_towards_object_journal_usage(&self) -> bool {
         !matches!(self, Mutation::BeginFlush | Mutation::EndFlush(_) | Mutation::DeleteVolume)
     }

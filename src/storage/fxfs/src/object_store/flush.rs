@@ -323,7 +323,7 @@ impl ObjectStore {
         // Even when initiated as a minor compaction, `tree::flush` merges all layers into a single
         // base layer (`layers_to_keep.is_empty()`) if the existing layer is smaller than
         // `tree::MINOR_COMPACTION_MERGE_THRESHOLD`, which purges all tombstones and resets
-        // `store_borrowed` to 0.
+        // `tree_borrowed` to 0.
         reservation_update = ReservationUpdate::new(total_layer_size);
         let new_borrowed = if layers_to_keep.is_empty() {
             0
@@ -332,7 +332,7 @@ impl ObjectStore {
                 .iter()
                 .map(|l| l.handle().map(ReadObjectHandle::get_size).unwrap_or(0))
                 .sum();
-            filesystem.ensure_local().object_manager().store_borrowed_for_flush(
+            filesystem.ensure_local().object_manager().tree_borrowed_for_flush(
                 self.store_object_id(),
                 old_merged_size,
                 layer_file_sizes[0],
@@ -508,7 +508,7 @@ impl ObjectStore {
         // tree layers, increasing the store's layer size from `old_encrypted_size` to
         // `new_encrypted_size`.
         reservation_update = ReservationUpdate::new(total_layer_size);
-        let new_borrowed = filesystem.ensure_local().object_manager().store_borrowed_for_flush(
+        let new_borrowed = filesystem.ensure_local().object_manager().tree_borrowed_for_flush(
             self.store_object_id(),
             old_encrypted_size,
             new_encrypted_size,

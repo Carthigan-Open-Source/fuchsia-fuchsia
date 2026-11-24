@@ -1077,7 +1077,7 @@ impl Journal {
             discarded_to,
             metadata_reservation:% =
                 format_args!("{}({} - {})", required - borrowed, required, borrowed),
-            store_borrowed:? = self.objects.stores_borrowed();
+            tree_borrowed:? = self.objects.trees_borrowed();
             "replay complete"
         );
         Ok(())
@@ -3559,11 +3559,11 @@ mod tests {
         fs.journal().stop_compactions().await;
 
         let (store_borrowed_after_compact, store_req_after_compact) =
-            fs.object_manager().store_borrowed(store_id).unwrap();
+            fs.object_manager().tree_borrowed(store_id).unwrap();
         assert_eq!(store_borrowed_after_compact, 0);
         assert!(store_req_after_compact > 0);
         let (other_borrowed_after_compact, other_req_after_compact) =
-            fs.object_manager().store_borrowed(other_store_id).unwrap();
+            fs.object_manager().tree_borrowed(other_store_id).unwrap();
         assert_eq!(other_borrowed_after_compact, 0);
         assert!(other_req_after_compact > 0);
 
@@ -3613,10 +3613,10 @@ mod tests {
         assert!(expected_borrowed > 0);
 
         let (expected_store_borrowed, expected_store_req) =
-            fs.object_manager().store_borrowed(store_id).unwrap();
+            fs.object_manager().tree_borrowed(store_id).unwrap();
         assert!(expected_store_borrowed > 0 && expected_store_borrowed < expected_store_req);
         let (expected_other_borrowed, expected_other_req) =
-            fs.object_manager().store_borrowed(other_store_id).unwrap();
+            fs.object_manager().tree_borrowed(other_store_id).unwrap();
         assert_eq!(expected_other_borrowed, 0);
 
         let snapshot1 = fs.device().snapshot().expect("snapshot failed");
@@ -3632,11 +3632,11 @@ mod tests {
             assert_eq!(fs2.object_manager().borrowed_metadata_space(), expected_borrowed);
             assert_eq!(fs2.object_manager().reserved_metadata_space(), expected_reserved_map);
             assert_eq!(
-                fs2.object_manager().store_borrowed(store_id),
+                fs2.object_manager().tree_borrowed(store_id),
                 Some((expected_store_borrowed, expected_store_req))
             );
             assert_eq!(
-                fs2.object_manager().store_borrowed(other_store_id),
+                fs2.object_manager().tree_borrowed(other_store_id),
                 Some((expected_other_borrowed, expected_other_req))
             );
             fsck(fs2.clone()).await.expect("fsck failed");
@@ -3755,7 +3755,7 @@ mod tests {
                 .expect("tombstone_object failed");
         }
 
-        let (pre_borrowed, _) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (pre_borrowed, _) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert!(pre_borrowed > 0);
 
         // 2. Hold the lock on `store_a`'s StoreInfo object in `root_store` so `store_a.flush()`
@@ -3815,7 +3815,7 @@ mod tests {
             transaction.commit().await.expect("commit failed");
         }
 
-        let (total_borrowed_mid, _) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (total_borrowed_mid, _) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         let post_borrowed = total_borrowed_mid - pre_borrowed;
         assert!(post_borrowed > 0);
 
@@ -3825,9 +3825,9 @@ mod tests {
 
         // Pre-`BeginFlush` borrowed space must be cleared by the full compaction, while
         // post-`BeginFlush` borrowed space must remain borrowed.
-        let (b_a_after, req_a_after) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (b_a_after, req_a_after) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert_eq!(b_a_after, post_borrowed);
-        let (b_b_after, req_b_after) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (b_b_after, req_b_after) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
         assert_eq!(b_b_after, 0);
 
         // 4. Snapshot before a new super-block is written (so `EndFlush` is replayed after the
@@ -3862,8 +3862,8 @@ mod tests {
             .await
             .expect("sync failed");
         let expected_map_after_sb = fs.object_manager().reserved_metadata_space();
-        let expected_store_a_after_sb = fs.object_manager().store_borrowed(store_a_id);
-        let expected_store_b_after_sb = fs.object_manager().store_borrowed(store_b_id);
+        let expected_store_a_after_sb = fs.object_manager().tree_borrowed(store_a_id);
+        let expected_store_b_after_sb = fs.object_manager().tree_borrowed(store_b_id);
         let snapshot_after_sb = fs.device().snapshot().expect("snapshot failed");
         fs.close().await.expect("close failed");
 
@@ -3871,11 +3871,11 @@ mod tests {
             let fs2 = FxFilesystem::open(snapshot_before_sb).await.expect("open failed");
             assert_eq!(fs2.object_manager().reserved_metadata_space(), expected_map_before_sb);
             assert_eq!(
-                fs2.object_manager().store_borrowed(store_a_id),
+                fs2.object_manager().tree_borrowed(store_a_id),
                 Some((b_a_after, req_a_after))
             );
             assert_eq!(
-                fs2.object_manager().store_borrowed(store_b_id),
+                fs2.object_manager().tree_borrowed(store_b_id),
                 Some((b_b_after, req_b_after))
             );
             fsck(fs2.clone()).await.expect("fsck failed");
@@ -3885,8 +3885,8 @@ mod tests {
         {
             let fs3 = FxFilesystem::open(snapshot_after_sb).await.expect("open failed");
             assert_eq!(fs3.object_manager().reserved_metadata_space(), expected_map_after_sb);
-            assert_eq!(fs3.object_manager().store_borrowed(store_a_id), expected_store_a_after_sb);
-            assert_eq!(fs3.object_manager().store_borrowed(store_b_id), expected_store_b_after_sb);
+            assert_eq!(fs3.object_manager().tree_borrowed(store_a_id), expected_store_a_after_sb);
+            assert_eq!(fs3.object_manager().tree_borrowed(store_b_id), expected_store_b_after_sb);
             fsck(fs3.clone()).await.expect("fsck failed");
             fs3.close().await.expect("close failed");
         }
@@ -3975,7 +3975,7 @@ mod tests {
                 .expect("minor flush failed");
         }
         assert_eq!(store_b.load_store_info().await.unwrap().layers.len(), 2);
-        let (b_b_before, req_b_before) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (b_b_before, req_b_before) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
         assert_eq!(b_b_before, 0);
 
         // Delete extended attributes in `store_a` using `Borrowed` until `B_A >= R_A / 2`.
@@ -4005,17 +4005,16 @@ mod tests {
                 );
             }
             transaction.commit().await.expect("commit failed");
-            let (b_a, req_a) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+            let (b_a, req_a) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
             if b_a >= req_a - req_a / 2 {
                 break;
             }
         }
-        let (b_a_depleted, req_a_depleted) =
-            fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (b_a_depleted, req_a_depleted) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert!(b_a_depleted >= req_a_depleted - req_a_depleted / 2);
 
         // `store_b`'s borrowed space must remain completely isolated from `store_a`'s borrowing.
-        assert_eq!(fs.object_manager().store_borrowed(store_b_id), Some((0, req_b_before)));
+        assert_eq!(fs.object_manager().tree_borrowed(store_b_id), Some((0, req_b_before)));
 
         // Flushing with `ForceMajor::False` must force a major compaction on `store_a` (resetting
         // `B_A == 0` and merging its layers into 1) while leaving `store_b` untouched (still 2
@@ -4025,7 +4024,7 @@ mod tests {
             .await
             .expect("flush failed");
         assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 1);
-        let (b_a_restored, _) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (b_a_restored, _) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert_eq!(b_a_restored, 0);
         assert_eq!(store_b.load_store_info().await.unwrap().layers.len(), 2);
 
@@ -4073,21 +4072,21 @@ mod tests {
                 .expect("minor flush failed");
         }
         assert_eq!(store_b.load_store_info().await.unwrap().layers.len(), 2);
-        let (_, req_b_before) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (_, req_b_before) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
 
         // Simulate a shortfall in `M_total` alongside `B_B >= R_B / 2` on `store_b` (which has 2
         // layers of live data and no tombstones, so compacting yields no space).
         let current_total = fs.object_manager().metadata_reservation().amount();
         let reduction = current_total / 2;
         fs.object_manager().metadata_reservation().give_back(reduction);
-        fs.object_manager().set_store_borrowed(store_b_id, req_b_before);
+        fs.object_manager().set_tree_borrowed(store_b_id, req_b_before);
 
         // 1) Flushing with `ForceMajor::False` must major-compact `store_b` down to 1 layer and
         // reset `B_B == 0` even though `M_total` is short and compacting yielded no space.
         fs.journal().force_compact().await.expect("force_compact failed");
         let info_b_after_major = store_b.load_store_info().await.unwrap();
         assert_eq!(info_b_after_major.layers.len(), 1);
-        let (b_b_restored, _) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (b_b_restored, _) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
         assert_eq!(b_b_restored, 0);
 
         // 2) Commit a single transaction on `store_b` while `M_total` is still short and flush
@@ -4149,15 +4148,15 @@ mod tests {
         // mutations, `flush(FlushReason::Journal(ForceMajor::False))` must not re-compact
         // `store_a`.
         let layer_oid_a_before = store_a.load_store_info().await.unwrap().layers[0];
-        let (_, req_a) = fs.object_manager().store_borrowed(store_a_id).unwrap();
-        fs.object_manager().set_store_borrowed(store_a_id, req_a);
+        let (_, req_a) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
+        fs.object_manager().set_tree_borrowed(store_a_id, req_a);
         fs.object_manager()
             .flush(FlushReason::Journal(ForceMajor::False))
             .await
             .expect("flush failed");
         assert_eq!(store_a.load_store_info().await.unwrap().layers, vec![layer_oid_a_before]);
 
-        fs.object_manager().set_store_borrowed(store_a_id, 0);
+        fs.object_manager().set_tree_borrowed(store_a_id, 0);
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
@@ -4182,7 +4181,7 @@ mod tests {
         // Commit a small borrowing transaction on `store_b` (which has 1 base layer > 512 KiB),
         // perform a minor flush (`layers.len() > 1`, which creates a new minor layer and preserves
         // `B_B > 0`), and create + delete a volume `store_c`. Verify that `DeleteVolume` does not
-        // leave `store_c` in `store_borrowed` and that replaying the journal across the minor
+        // leave `store_c` in `tree_borrowed` and that replaying the journal across the minor
         // `EndFlush` preserves `store_b`'s borrowed space.
         {
             let mut transaction = store_b
@@ -4205,14 +4204,14 @@ mod tests {
             );
             transaction.commit().await.expect("commit failed");
         }
-        let (b_b_minor, _) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (b_b_minor, _) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
         assert!(b_b_minor > 0);
         store_b
             .flush_with_reason(FlushReason::Journal(ForceMajor::False))
             .await
             .expect("minor flush failed");
         assert!(store_b.load_store_info().await.unwrap().layers.len() > 1);
-        assert_eq!(fs.object_manager().store_borrowed(store_b_id).unwrap().0, b_b_minor);
+        assert_eq!(fs.object_manager().tree_borrowed(store_b_id).unwrap().0, b_b_minor);
 
         let store_c = root_volume
             .new_volume("store_c", NewChildStoreOptions::default())
@@ -4228,7 +4227,7 @@ mod tests {
             .delete_volume("store_c", delete_txn, || {})
             .await
             .expect("delete_volume failed");
-        assert!(fs.object_manager().store_borrowed(store_c_id).is_none());
+        assert!(fs.object_manager().tree_borrowed(store_c_id).is_none());
 
         fs.sync(SyncOptions { flush_device: true, ..Default::default() })
             .await
@@ -4381,8 +4380,8 @@ mod tests {
         }
         let offset_after_legacy_borrowed = fs.object_manager().last_end_offset();
 
-        let (_, req_a) = fs.object_manager().store_borrowed(store_a_id).unwrap();
-        let (_, req_b) = fs.object_manager().store_borrowed(store_b_id).unwrap();
+        let (_, req_a) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
+        let (_, req_b) = fs.object_manager().tree_borrowed(store_b_id).unwrap();
         assert!(req_a > req_b);
 
         // Compute `legacy_required` (`max_i(1.5 * L_i) + 4 * J_total + 1_048_576`), where locked
@@ -4479,8 +4478,8 @@ mod tests {
             fs_ro.object_manager().borrowed_metadata_space(),
             new_required - expected_reservation
         );
-        let (ro_b_a, ro_r_a) = fs_ro.object_manager().store_borrowed(store_a_id).unwrap();
-        let (ro_b_b, ro_r_b) = fs_ro.object_manager().store_borrowed(store_b_id).unwrap();
+        let (ro_b_a, ro_r_a) = fs_ro.object_manager().tree_borrowed(store_a_id).unwrap();
+        let (ro_b_b, ro_r_b) = fs_ro.object_manager().tree_borrowed(store_b_id).unwrap();
         assert!(ro_b_a > 0 && ro_b_a < ro_r_a);
         assert!(ro_b_b > 0 && ro_b_b < ro_r_b);
         fs_ro.close().await.expect("close failed");
@@ -4500,8 +4499,8 @@ mod tests {
             fs2.object_manager().borrowed_metadata_space(),
             new_required - expected_reservation
         );
-        let (b_a, r_a) = fs2.object_manager().store_borrowed(store_a_id).unwrap();
-        let (b_b, r_b) = fs2.object_manager().store_borrowed(store_b_id).unwrap();
+        let (b_a, r_a) = fs2.object_manager().tree_borrowed(store_a_id).unwrap();
+        let (b_b, r_b) = fs2.object_manager().tree_borrowed(store_b_id).unwrap();
         assert!(b_a > 0 && b_a < r_a);
         assert!(b_b > 0 && b_b < r_b);
         fsck(fs2.clone()).await.expect("fsck failed");
@@ -4628,13 +4627,12 @@ mod tests {
             .await
             .expect("minor flush failed");
         assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 2);
-        let (layer_borrowed_after_grow, _) =
-            fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (layer_borrowed_after_grow, _) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert!(layer_borrowed_after_grow > 0);
 
-        // 2) Exercise pre-super-block partitioning of `B_A` into `store_borrowed` (flushed layer)
+        // 2) Exercise pre-super-block partitioning of `B_A` into `tree_borrowed` (flushed layer)
         // and `journal_checkpoints` (unflushed journal): commit an unflushed borrowing transaction,
-        // write a super-block without flushing `store_a`, remount, and verify `store_borrowed`
+        // write a super-block without flushing `store_a`, remount, and verify `tree_borrowed`
         // matches before and after a minor flush.
         {
             let mut transaction = store_a
@@ -4657,21 +4655,21 @@ mod tests {
             );
             transaction.commit().await.expect("commit failed");
         }
-        let (total_b_with_unflushed, _) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (total_b_with_unflushed, _) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert!(total_b_with_unflushed > layer_borrowed_after_grow);
         fs.journal().write_super_block().await.expect("write_super_block failed");
         {
             let snapshot = fs.device().snapshot().expect("snapshot failed");
             let fs_replay = FxFilesystem::open(snapshot).await.expect("open failed");
             assert_eq!(
-                fs_replay.object_manager().store_borrowed(store_a_id).unwrap().0,
+                fs_replay.object_manager().tree_borrowed(store_a_id).unwrap().0,
                 total_b_with_unflushed
             );
             fs_replay.close().await.expect("close failed");
         }
 
         // 3) Exercise minor compaction shrinking a store's layer size (`new_size < old_size` in
-        // `store_borrowed_for_flush`): replace the 40 large (1024-byte) attributes in Layer 1 with
+        // `tree_borrowed_for_flush`): replace the 40 large (1024-byte) attributes in Layer 1 with
         // `ObjectValue::None` in a funded transaction and minor-flush `store_a`.
         {
             let mut transaction = store_a
@@ -4704,7 +4702,7 @@ mod tests {
         let res_after_shrink = fs.object_manager().reservation(store_a_id).unwrap();
         assert!(res_after_shrink < res_before_shrink);
         let (layer_borrowed_after_shrink, _) =
-            fs.object_manager().store_borrowed(store_a_id).unwrap();
+            fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert_eq!(
             layer_borrowed_after_shrink,
             layer_borrowed_after_grow.saturating_sub(res_before_shrink - res_after_shrink)
@@ -4715,7 +4713,7 @@ mod tests {
         // verifying that a global reservation shortfall (`M_total < R_total`) or `root_store`
         // borrowing does not force major compactions on `store_a` (and `M_total < R_total` alone
         // does not force major compaction on `root_store`).
-        fs.object_manager().set_store_borrowed(store_a_id, 0);
+        fs.object_manager().set_tree_borrowed(store_a_id, 0);
         let root_store = fs.root_store();
         let root_id = root_store.store_object_id();
         let root_dir_id = root_store.root_directory_object_id();
@@ -4759,10 +4757,10 @@ mod tests {
             .await
             .expect("root minor flush failed");
         assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 2);
-        let (b_root_minor, req_root) = fs.object_manager().store_borrowed(root_id).unwrap();
+        let (b_root_minor, req_root) = fs.object_manager().tree_borrowed(root_id).unwrap();
         assert!(b_root_minor > 0 && b_root_minor <= req_root / 2);
         commit_borrowed_root_xattr(b"root_minor_2", ObjectValue::None).await;
-        let (b_root_with_unflushed, _) = fs.object_manager().store_borrowed(root_id).unwrap();
+        let (b_root_with_unflushed, _) = fs.object_manager().tree_borrowed(root_id).unwrap();
         assert!(b_root_with_unflushed > b_root_minor);
         fs.sync(SyncOptions { flush_device: true, ..Default::default() })
             .await
@@ -4773,7 +4771,7 @@ mod tests {
             let fs_replay = FxFilesystem::open(snapshot).await.expect("open failed");
             assert_eq!(fs_replay.object_manager().reserved_metadata_space(), expected_reserved);
             assert_eq!(
-                fs_replay.object_manager().store_borrowed(root_id).unwrap().0,
+                fs_replay.object_manager().tree_borrowed(root_id).unwrap().0,
                 b_root_with_unflushed
             );
             fs_replay.close().await.expect("close failed");
@@ -4800,14 +4798,14 @@ mod tests {
         // Conversely, even when `M_total >= R_total`, once `B_root > headroom_root / 2` a journal
         // flush must force `root_store` to major-compact down to 1 layer (resetting `B_root == 0`)
         // without forcing `store_a`.
-        let (_, req_root) = fs.object_manager().store_borrowed(root_id).unwrap();
-        fs.object_manager().set_store_borrowed(root_id, req_root);
+        let (_, req_root) = fs.object_manager().tree_borrowed(root_id).unwrap();
+        fs.object_manager().set_tree_borrowed(root_id, req_root);
         fs.object_manager()
             .flush(FlushReason::Journal(ForceMajor::False))
             .await
             .expect("flush failed");
         assert_eq!(root_store.load_store_info().await.unwrap().layers.len(), 1);
-        assert_eq!(fs.object_manager().store_borrowed(root_id).unwrap().0, 0);
+        assert_eq!(fs.object_manager().tree_borrowed(root_id).unwrap().0, 0);
         assert_eq!(
             store_a.load_store_info().await.unwrap().layers.len(),
             2,
@@ -5091,7 +5089,7 @@ mod tests {
             .expect("major flush failed");
         fs.journal().force_compact().await.expect("force_compact failed");
         assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 1);
-        assert_eq!(fs.object_manager().store_borrowed(store_a_id).unwrap().0, 0);
+        assert_eq!(fs.object_manager().tree_borrowed(store_a_id).unwrap().0, 0);
         assert_eq!(
             fs.object_manager().borrowed_metadata_space(),
             0,
@@ -5162,10 +5160,10 @@ mod tests {
         store_a.lock().await.expect("lock failed");
         fs.journal().force_compact().await.expect("force_compact failed");
 
-        let (b_a_locked, req_a_locked) = fs.object_manager().store_borrowed(store_a_id).unwrap();
+        let (b_a_locked, req_a_locked) = fs.object_manager().tree_borrowed(store_a_id).unwrap();
         assert!(b_a_locked > 0);
         // Simulate `store_a` having borrowed up to its full `req_A` budget before being locked.
-        fs.object_manager().set_store_borrowed(store_a_id, req_a_locked);
+        fs.object_manager().set_tree_borrowed(store_a_id, req_a_locked);
 
         // While `store_a` is locked with maximal borrowed space, `store_b` (which has 2 layers)
         // must remain completely isolated and not be forced into a major compaction.
@@ -5178,7 +5176,7 @@ mod tests {
             2,
             "Locked store_a must not force major compactions on unlocked store_b"
         );
-        assert_eq!(fs.object_manager().store_borrowed(store_b_id).unwrap().0, 0);
+        assert_eq!(fs.object_manager().tree_borrowed(store_b_id).unwrap().0, 0);
 
         // Unlock `store_a`: because `B_A >= req_A / 2`, a journal flush must now force a major
         // compaction on `store_a`, purging its transient attributes and resetting `B_A` to 0
@@ -5189,7 +5187,7 @@ mod tests {
             .await
             .expect("flush failed");
         assert_eq!(store_a.load_store_info().await.unwrap().layers.len(), 1);
-        assert_eq!(fs.object_manager().store_borrowed(store_a_id).unwrap().0, 0);
+        assert_eq!(fs.object_manager().tree_borrowed(store_a_id).unwrap().0, 0);
         assert_eq!(store_b.load_store_info().await.unwrap().layers.len(), 2);
 
         // Compact the journal and verify that all metadata reservation space borrowed by `store_a`
