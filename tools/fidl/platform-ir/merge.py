@@ -64,7 +64,7 @@ def get_available_attribute(
     declaration: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
     for attr in declaration.get("maybe_attributes", []):
-        if attr["name"] == "available":
+        if isinstance(attr, dict) and attr["name"] == "available":
             return attr
     return None
 
