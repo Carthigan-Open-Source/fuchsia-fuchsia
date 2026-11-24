@@ -142,6 +142,7 @@ use crate::power::{PowerControl, PowerGuard, PowerHooks, PowerStep};
 use crate::power_worker::{PowerWorker, PowerWorkerParams};
 use crate::query::{Attribute, Flag};
 use crate::quirks::HostQuirks;
+use crate::registers::HostControllerIdentificationReg;
 use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
@@ -166,9 +167,9 @@ use fuchsia_inspect::Inspector;
 use futures::future::{FusedFuture, join_all};
 use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{debug, error, info, warn};
-use mmio::Mmio;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
+use mmio::{Mmio, ReadableRegister};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
@@ -604,7 +605,7 @@ impl UfsDriver {
     ///
     /// Disables the controller again if step 3 or 4 fails.
     async fn init_controller_and_link<M: Mmio + Send + Sync + 'static>(
-        device_manager: &DeviceManager,
+        device_manager: &mut DeviceManager,
         mmio: M,
         phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
         scope: &fasync::Scope,
@@ -621,6 +622,12 @@ impl UfsDriver {
             Self::disable_controller_or_log(&controller).await;
             return Err(err);
         }
+        let manufacturer_id = u16::try_from(
+            controller
+                .with_mmio(|mmio| HostControllerIdentificationReg::read(mmio).manufacturer_id()),
+        )
+        .expect("16-bit HCMID manufacturer_id");
+        device_manager.quirks = device_manager.quirks.with_host_manufacturer_id(manufacturer_id);
         Ok(controller)
     }
 
@@ -1043,16 +1050,20 @@ impl UfsDriver {
         let scope = fasync::Scope::new();
 
         let mut device_manager = DeviceManager::new(quirks);
-        let controller =
-            match Self::init_controller_and_link(&device_manager, mmio, phy_proxy.as_ref(), &scope)
-                .await
-            {
-                Ok(controller) => controller,
-                Err(err) => {
-                    scope.cancel().await;
-                    return Err(err);
-                }
-            };
+        let controller = match Self::init_controller_and_link(
+            &mut device_manager,
+            mmio,
+            phy_proxy.as_ref(),
+            &scope,
+        )
+        .await
+        {
+            Ok(controller) => controller,
+            Err(err) => {
+                scope.cancel().await;
+                return Err(err);
+            }
+        };
         let processor = match TransferRequestProcessor::new(&bti, Arc::clone(&controller)) {
             Ok(processor) => Arc::new(processor),
             Err(status) => {
@@ -1198,6 +1209,10 @@ impl UfsDriver {
             check_step("fPowerOnWPEn", power.read_flag(processor, Flag::PowerOnWpEn).await)?;
         power.flags.set(fufs::FlagType::PowerOnWpEn, wp_en);
         power.init_reference_clock(processor).await;
+        // Read Device and Geometry Descriptors before `init_unipro_attributes` so vendor-specific
+        // UniPro timing quirks (`wManufacturerID`) are applied prior to the HS gear switch and
+        // auto-hibernate.
+        check_step("Descriptor read", power.read_descriptors(processor).await)?;
         if !quirks.qemu {
             check_step("UniPro attributes", power.init_unipro_attributes(processor).await)?;
             // Stay usable in PWM if the HS switch fails.
@@ -1210,7 +1225,6 @@ impl UfsDriver {
             Ok(boot_lun) => info!(boot_lun; "bBootLunEn read"),
             Err(e) => warn!(err:% = e; "Failed to read bBootLunEn"),
         }
-        check_step("Descriptor read", power.read_descriptors(processor).await)?;
 
         let units = power.discover_unit_descriptors(processor).await;
         power.configure_features(processor, &units).await;
@@ -2103,11 +2117,15 @@ mod tests {
         let mmio = crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, PAGE_SIZE as usize)
             .with_power_domain(Arc::clone(&phy_powered));
         let scope = fasync::Scope::new();
-        let device_manager = DeviceManager::new(HostQuirks::default());
-        let controller =
-            UfsDriver::init_controller_and_link(&device_manager, mmio, Some(&phy_proxy), &scope)
-                .await
-                .expect("init_controller_and_link must wake PHY before touching HCE or Init");
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        let controller = UfsDriver::init_controller_and_link(
+            &mut device_manager,
+            mmio,
+            Some(&phy_proxy),
+            &scope,
+        )
+        .await
+        .expect("init_controller_and_link must wake PHY before touching HCE or Init");
         assert_eq!(controller.with_mmio(|m| m.unpowered_accesses()), 0);
         assert_eq!(&*phy_events.lock(), &["set_active", "init"]);
 

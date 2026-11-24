@@ -26,12 +26,12 @@ use crate::constants::{
     INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LINK_STARTUP_ATTEMPTS,
     LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8,
     MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HSSERIES, PA_INITIAL_ADAPT,
-    PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2,
-    PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR,
-    PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION,
-    POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON, URGENT_BKOP_THRESHOLD,
-    WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES,
+    PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1,
+    PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5,
+    PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE,
+    PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON,
+    URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::UfsController;
 use crate::descriptors::{
@@ -40,9 +40,24 @@ use crate::descriptors::{
 use crate::inspect::{DeviceFlags, DeviceInspect, LinkState};
 use crate::power::PowerStep;
 use crate::query::{Attribute, Flag, QueryUpiu, RefClkFreq};
-use crate::quirks::HostQuirks;
+use crate::quirks::{DeviceQuirks, HostQuirks};
 use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
+
+/// Converts a link `PA_Granularity` code (`1..=6`, MIPI UniPro v2.0 section 5.8.3) to
+/// microseconds, or `None` if out of range.
+fn pa_granularity_to_us(granularity: u32) -> Option<u64> {
+    match granularity {
+        1 => Some(1),
+        2 => Some(4),
+        3 => Some(8),
+        4 => Some(16),
+        5 => Some(32),
+        6 => Some(100),
+        _ => None,
+    }
+}
+
 /// UFS device power mode (`bCurrentPowerMode`, UFS 3.1/4.0 sections 13.4 and 14.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -189,6 +204,15 @@ impl DeviceManager {
     pub fn set_descriptors(&mut self, device: DeviceDescriptor, geometry: GeometryDescriptor) {
         self.device_descriptor = device;
         self.geometry_descriptor = geometry;
+    }
+
+    fn device_quirks(&self) -> DeviceQuirks {
+        DeviceQuirks::from_manufacturer_id(self.device_descriptor.manufacturer_id.get())
+    }
+
+    /// Returns whether the host or attached device requires link hibernate timing overrides.
+    pub fn needs_unipro_timing_quirks(&self) -> bool {
+        self.quirks.intel || self.quirks.increment_host_pa_tactivate || self.device_quirks().any()
     }
 
     /// Returns `bNumberLU` from the cached Device Descriptor.
@@ -416,31 +440,162 @@ impl DeviceManager {
         Ok(())
     }
 
-    /// Records the UniPro version, `PA_TActivate` and `PA_Granularity` of both link ends in
-    /// Inspect. The only side effect is on Intel hosts, where the device's `PA_TActivate` is first
-    /// set to the host's value plus [`INTEL_PEER_T_ACTIVATE_INCREMENT`] granularity units.
+    fn warn_if_dme_err<T>(name: &str, res: Result<T, UfsError>) -> Option<T> {
+        match res {
+            Ok(val) => Some(val),
+            Err(err) => {
+                warn!(err:%; "Failed to read {name}; continuing");
+                None
+            }
+        }
+    }
+
+    /// Reads UniPro link version attributes for Inspect at boot and applies timing quirks.
     pub async fn init_unipro_attributes<M: Mmio>(
-        &self,
+        &mut self,
         processor: &TransferRequestProcessor<M>,
     ) -> Result<(), UfsError> {
         let controller = processor.controller();
         let remote_version = controller.dme_get(PA_REMOTEVERINFO, 0).await?;
         let local_version = controller.dme_get(PA_LOCALVERINFO, 0).await?;
-        let host_t_activate = controller.dme_get(PA_TACTIVATE, 0).await?;
-        if self.quirks.intel {
-            let t_activate = host_t_activate.saturating_add(INTEL_PEER_T_ACTIVATE_INCREMENT);
-            controller.dme_peer_set(PA_TACTIVATE, 0, t_activate).await?;
-        }
-        let device_t_activate = controller.dme_peer_get(PA_TACTIVATE, 0).await?;
-        let host_granularity = controller.dme_get(PA_GRANULARITY, 0).await?;
-        let device_granularity = controller.dme_peer_get(PA_GRANULARITY, 0).await?;
         self.inspect.remote_version.set(u64::from(remote_version));
         self.inspect.local_version.set(u64::from(local_version));
-        self.inspect.host_t_activate.set(u64::from(host_t_activate));
-        self.inspect.device_t_activate.set(u64::from(device_t_activate));
-        self.inspect.host_granularity.set(u64::from(host_granularity));
-        self.inspect.device_granularity.set(u64::from(device_granularity));
+        self.apply_unipro_timing_quirks_with_mode(processor, false).await;
         Ok(())
+    }
+
+    /// Reads UniPro timing attributes and applies host and device hibernate timing quirks for
+    /// `PowerDown` resume.
+    ///
+    /// Reads fresh attributes on every call instead of caching baselines, because every caller
+    /// runs after `reset_and_enable` (`HCE = 1` triggers `DME_RESET`, UFSHCI 4.0 section 7.1.1).
+    /// Reads peer `PA_TActivate` and granularities only when peer tuning needs them, and treats
+    /// quirk reads and writes as best-effort (warn and continue) so tuning never aborts
+    /// `PowerDown` resume.
+    ///
+    /// 1. Apply any host `PA_TActivate` increment first, because peer wake-margin checks compare
+    ///    against the updated host value.
+    /// 2. Raise device `PA_TActivate` when required so the device PHY receiver wakes before the
+    ///    host finishes transmitting a hibernate-exit burst.
+    /// 3. Increment host `PA_Hibern8Time` when required by the device and publish Inspect state.
+    pub async fn apply_unipro_timing_quirks<M: Mmio>(
+        &mut self,
+        processor: &TransferRequestProcessor<M>,
+    ) {
+        self.apply_unipro_timing_quirks_with_mode(processor, true).await;
+    }
+
+    async fn apply_unipro_timing_quirks_with_mode<M: Mmio>(
+        &mut self,
+        processor: &TransferRequestProcessor<M>,
+        on_resume: bool,
+    ) {
+        let controller = processor.controller();
+        let device_quirks = self.device_quirks();
+        let need_host_t_activate = !on_resume
+            || self.quirks.increment_host_pa_tactivate
+            || self.quirks.intel
+            || device_quirks.raise_peer_pa_tactivate;
+        let mut host_t_activate = if need_host_t_activate {
+            Self::warn_if_dme_err("host PA_TActivate", controller.dme_get(PA_TACTIVATE, 0).await)
+        } else {
+            None
+        };
+        // Certain UFSHCI host controllers need +1 PA_Granularity unit on local PA_TActivate so the
+        // M-PHY RX has enough wake margin on Hibern8 exit. Apply this before peer PA_TActivate
+        // comparisons so peer margins are computed against the updated local value.
+        if self.quirks.increment_host_pa_tactivate
+            && let Some(t_activate) = host_t_activate
+        {
+            let new_host_t_activate = t_activate.saturating_add(1);
+            match controller.dme_set(PA_TACTIVATE, 0, new_host_t_activate).await {
+                Ok(()) => host_t_activate = Some(new_host_t_activate),
+                Err(err) => warn!(err:%; "Failed to increment host PA_TActivate; continuing"),
+            }
+        }
+        if self.quirks.intel
+            && let Some(t_activate) = host_t_activate
+        {
+            let t_activate = t_activate.saturating_add(INTEL_PEER_T_ACTIVATE_INCREMENT);
+            if let Err(err) = controller.dme_peer_set(PA_TACTIVATE, 0, t_activate).await {
+                warn!(err:%; "Failed to apply Intel peer PA_TActivate quirk; continuing");
+            }
+        }
+        let (mut device_t_activate, host_granularity, device_granularity) =
+            if !on_resume || (device_quirks.raise_peer_pa_tactivate && host_t_activate.is_some()) {
+                (
+                    Self::warn_if_dme_err(
+                        "peer PA_TActivate",
+                        controller.dme_peer_get(PA_TACTIVATE, 0).await,
+                    ),
+                    Self::warn_if_dme_err(
+                        "host PA_Granularity",
+                        controller.dme_get(PA_GRANULARITY, 0).await,
+                    ),
+                    Self::warn_if_dme_err(
+                        "peer PA_Granularity",
+                        controller.dme_peer_get(PA_GRANULARITY, 0).await,
+                    ),
+                )
+            } else {
+                (None, None, None)
+            };
+        if device_quirks.raise_peer_pa_tactivate
+            && let (Some(host_t), Some(device_t), Some(host_gran), Some(device_gran)) =
+                (host_t_activate, device_t_activate, host_granularity, device_granularity)
+        {
+            match (pa_granularity_to_us(host_gran), pa_granularity_to_us(device_gran)) {
+                (Some(host_gran_us), Some(peer_gran_us)) => {
+                    let host_t_activate_us = u64::from(host_t) * host_gran_us;
+                    let peer_t_activate_us = u64::from(device_t) * peer_gran_us;
+                    if host_t_activate_us >= peer_t_activate_us {
+                        let new_peer = (host_t_activate_us / peer_gran_us) + 1;
+                        let new_peer_t_activate = u32::try_from(new_peer).unwrap_or(u32::MAX);
+                        match controller.dme_peer_set(PA_TACTIVATE, 0, new_peer_t_activate).await {
+                            Ok(()) => device_t_activate = Some(new_peer_t_activate),
+                            Err(err) => {
+                                warn!(err:%; "Failed to raise peer PA_TActivate; continuing");
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    warn!(
+                        host_granularity = host_gran,
+                        device_granularity = device_gran;
+                        "Invalid link timing granularity; skipping peer activate-time quirk"
+                    );
+                }
+            }
+        }
+        if device_quirks.bump_host_hibern8_time
+            && let Some(base_hibern8_time) = Self::warn_if_dme_err(
+                "host PA_Hibern8Time",
+                controller.dme_get(PA_HIBERN8TIME, 0).await,
+            )
+        {
+            let new_hibern8_time = base_hibern8_time.saturating_add(1);
+            match controller.dme_set(PA_HIBERN8TIME, 0, new_hibern8_time).await {
+                Ok(()) => {
+                    self.inspect.host_hibern8_time.set(u64::from(new_hibern8_time));
+                }
+                Err(err) => {
+                    warn!(err:%; "Failed to increment host PA_Hibern8Time; continuing");
+                }
+            }
+        }
+        if let Some(v) = host_t_activate {
+            self.inspect.host_t_activate.set(u64::from(v));
+        }
+        if let Some(v) = device_t_activate {
+            self.inspect.device_t_activate.set(u64::from(v));
+        }
+        if let Some(v) = host_granularity {
+            self.inspect.host_granularity.set(u64::from(v));
+        }
+        if let Some(v) = device_granularity {
+            self.inspect.device_granularity.set(u64::from(v));
+        }
     }
 
     /// Queries available TX/RX lane counts and maximum RX high-speed gears from host and device.
@@ -809,17 +964,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{mem, thread};
 
+    use diagnostics_assertions::assert_data_tree;
     use fuchsia_inspect as inspect;
+    use mmio::{ReadableRegister, Register};
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::big_endian::{U16, U32, U64};
 
     use super::*;
     use crate::UfsError;
-    use crate::constants::{PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE};
+    use crate::constants::{
+        GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR,
+        PA_PWRMODE, SAMSUNG_MANUFACTURER_ID,
+    };
     use crate::descriptors::DescriptorType;
     use crate::query::{QueryOpcode, QueryUpiu};
-    use crate::registers::PowerModeStatus;
-    use crate::testing::fake_ufs::hcs_power_mode_status;
+    use crate::registers::{
+        HostControllerIdentificationReg, PowerModeStatus, UicCommandArgument1Reg,
+        UicCommandArgument3Reg,
+    };
+    use crate::testing::fake_ufs::{
+        complete_uic_command, hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
+    };
     use crate::testing::{
         ADMIN_SLOT, OCS_SUCCESS, POWER_MODE_CHANGE_UIC_COMMANDS_G4, UicRecord, answer_queries,
         create_test_processor, fake_uic_device, fake_utp, link_capabilities,
@@ -854,6 +1019,8 @@ mod tests {
     const POWER_MODE_CHANGE_UIC_COMMANDS_G3: usize = 21;
     /// UIC commands issued by `init_unipro_attributes`: 4 `DME_GET`s and 2 `DME_PEER_GET`s.
     const UNIPRO_ATTRIBUTE_UIC_COMMANDS: usize = 6;
+    /// Base UIC commands issued by `apply_unipro_timing_quirks` (skips boot-only version reads).
+    const UNIPRO_TIMING_QUIRK_UIC_COMMANDS: usize = 4;
 
     /// Returns the value written by the `opcode` command of `attribute` in `records`.
     fn uic_written(records: &[UicRecord], opcode: UicCommandOpcode, attribute: u16) -> Option<u32> {
@@ -1172,7 +1339,7 @@ mod tests {
         let answer = |_, attribute| if attribute == PA_TACTIVATE { 5 } else { 0 };
         let (mmio_vmo, processor) = create_test_processor();
         let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS, answer);
-        let device_manager = DeviceManager::new(HostQuirks::default());
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
         assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
         let commands: Vec<_> =
             hardware.join().unwrap().iter().map(|r| (r.opcode, r.attribute)).collect();
@@ -1192,11 +1359,340 @@ mod tests {
         // before it is read back.
         let (mmio_vmo, processor) = create_test_processor();
         let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS + 1, answer);
-        let device_manager = DeviceManager::new(HostQuirks { intel: true, ..Default::default() });
+        let mut device_manager =
+            DeviceManager::new(HostQuirks { intel: true, ..Default::default() });
         assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
         let records = hardware.join().unwrap();
         assert_eq!(records[3], UicRecord { opcode: PEER_SET, attribute: PA_TACTIVATE, arg3: 7 });
         assert_eq!((records[4].opcode, records[4].attribute), (PEER_GET, PA_TACTIVATE));
+    }
+
+    #[fuchsia::test]
+    async fn test_init_unipro_attributes_host_and_device_timing_quirks() {
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const SET: u32 = UicCommandOpcode::DmeSet as u32;
+        const PEER_SET: u32 = UicCommandOpcode::DmePeerSet as u32;
+
+        // 1. Host PA_TActivate increment (detected from HCMID == 0x0926) + per-device Hibern8
+        //    timing quirks (0x01CE) ordering:
+        //    Initial host PA_TActivate = 1 (gran 6 = 100 us -> 100 us) and peer PA_TActivate = 2
+        //    (gran 6 = 100 us -> 200 us). Incrementing host PA_TActivate first brings host to 2
+        //    (200 us), so peer PA_TActivate tuning sees 200 us >= 200 us and raises peer
+        //    PA_TActivate to 3 (300 us), then increments local PA_Hibern8Time from 1 to 2.
+        let (mmio_vmo, processor) = create_test_processor();
+        fake_utp(&mmio_vmo, &processor).regs.store32(
+            crate::registers::HostControllerIdentificationReg::OFFSET,
+            u32::from(GOOGLE_UFSHCI_MANUFACTURER_ID),
+        );
+        // 6 base reads + 1 DME_SET(PA_TACTIVATE) + 1 DME_PEER_SET(PA_TACTIVATE) +
+        // 1 DME_GET(PA_HIBERN8TIME) + 1 DME_SET(PA_HIBERN8TIME) = 10 UIC commands.
+        let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS + 4, |op, a| {
+            match (op, a) {
+                (GET, PA_TACTIVATE) => 1,
+                (_, PA_TACTIVATE) => 2,
+                (_, PA_GRANULARITY) => 6, // 100 us
+                (GET, PA_HIBERN8TIME) => 1,
+                _ => 0,
+            }
+        });
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let hcmid = u16::try_from(
+            processor
+                .controller()
+                .with_mmio(|mmio| HostControllerIdentificationReg::read(mmio).manufacturer_id()),
+        )
+        .unwrap();
+        let quirks = HostQuirks::for_pdev().with_host_manufacturer_id(hcmid);
+        let mut device_manager = DeviceManager::new(quirks);
+        device_manager.init_inspect(&ufs_node);
+        device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+        assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
+        let records = hardware.join().unwrap();
+        assert_eq!(records[3], UicRecord { opcode: SET, attribute: PA_TACTIVATE, arg3: 2 });
+        assert_eq!(records[7], UicRecord { opcode: PEER_SET, attribute: PA_TACTIVATE, arg3: 3 });
+        assert_eq!(records[8].opcode, GET);
+        assert_eq!(records[8].attribute, PA_HIBERN8TIME);
+        assert_eq!(records[9], UicRecord { opcode: SET, attribute: PA_HIBERN8TIME, arg3: 2 });
+        inspector.root().record(ufs_node);
+        assert_data_tree!(inspector, root: contains {
+            ufs: contains {
+                controller: contains {
+                    unipro: contains {
+                        host_t_activate: 2u64,
+                        device_t_activate: 3u64,
+                        host_granularity: 6u64,
+                        device_granularity: 6u64,
+                        host_hibern8_time: 2u64,
+                    },
+                },
+            },
+        });
+
+        // 2. Mixed granularities: host gran 5 (32 us) * 4 = 128 us, peer gran 6 (100 us) *
+        //    1 = 100 us -> new peer PA_TActivate = (128 / 100) + 1 = 2 (200 us).
+        let (mmio_vmo, processor) = create_test_processor();
+        let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS + 3, |op, a| {
+            match (op, a) {
+                (GET, PA_TACTIVATE) => 4,
+                (_, PA_TACTIVATE) => 1,
+                (GET, PA_GRANULARITY) => 5, // 32 us
+                (_, PA_GRANULARITY) => 6,   // 100 us
+                (GET, PA_HIBERN8TIME) => 3,
+                _ => 0,
+            }
+        });
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+        assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
+        let records = hardware.join().unwrap();
+        assert_eq!(records[6], UicRecord { opcode: PEER_SET, attribute: PA_TACTIVATE, arg3: 2 });
+        assert_eq!(records[8], UicRecord { opcode: SET, attribute: PA_HIBERN8TIME, arg3: 4 });
+
+        // 3. When peer PA_TActivate already strictly exceeds host PA_TActivate: skips
+        //    DME_PEER_SET(PA_TACTIVATE) and only increments PA_Hibern8Time.
+        let (mmio_vmo, processor) = create_test_processor();
+        let hardware = fake_uic_device(&mmio_vmo, 0, UNIPRO_ATTRIBUTE_UIC_COMMANDS + 2, |op, a| {
+            match (op, a) {
+                (GET, PA_TACTIVATE) => 1,
+                (_, PA_TACTIVATE) => 4,
+                (_, PA_GRANULARITY) => 6,
+                (GET, PA_HIBERN8TIME) => 2,
+                _ => 0,
+            }
+        });
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+        assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
+        let records = hardware.join().unwrap();
+        assert!(records.iter().all(|r| r.opcode != PEER_SET));
+        assert_eq!(records[7], UicRecord { opcode: SET, attribute: PA_HIBERN8TIME, arg3: 3 });
+
+        // 4. Invalid PA_Granularity (0 or 7) skips peer PA_TActivate tuning while still bumping
+        //    local PA_Hibern8Time.
+        for (host_gran, peer_gran) in [(0, 6), (6, 7)] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let hardware = fake_uic_device(
+                &mmio_vmo,
+                0,
+                UNIPRO_ATTRIBUTE_UIC_COMMANDS + 2,
+                move |op, a| match (op, a) {
+                    (GET, PA_TACTIVATE) => 3,
+                    (_, PA_TACTIVATE) => 1,
+                    (GET, PA_GRANULARITY) => host_gran,
+                    (_, PA_GRANULARITY) => peer_gran,
+                    (GET, PA_HIBERN8TIME) => 1,
+                    _ => 0,
+                },
+            );
+            let mut device_manager = DeviceManager::new(HostQuirks::default());
+            device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+            assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
+            let records = hardware.join().unwrap();
+            assert!(records.iter().all(|r| r.opcode != PEER_SET));
+            assert_eq!(records[7], UicRecord { opcode: SET, attribute: PA_HIBERN8TIME, arg3: 2 });
+        }
+
+        // 5. Failed timing-quirk writes warn and continue without aborting setup or updating the
+        //    failed attribute in Inspect.
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut regs = uic_hardware(&mmio_vmo, 0);
+        let hardware = thread::spawn(move || {
+            for step in 0..10 {
+                assert!(wait_until(|| uic_opcode(&regs) != 0));
+                let result_code = if matches!(step, 3 | 7 | 9) { 1 } else { 0 };
+                let value = match step {
+                    5 | 6 => 6, // 100 us granularity so host (100 us) >= peer (100 us)
+                    _ => 1,
+                };
+                complete_uic_command(&mut regs, result_code, value, |_| {});
+            }
+        });
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut device_manager = DeviceManager::new(
+            HostQuirks::for_pdev().with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID),
+        );
+        device_manager.init_inspect(&ufs_node);
+        device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+        assert_eq!(device_manager.init_unipro_attributes(&processor).await, Ok(()));
+        hardware.join().unwrap();
+        inspector.root().record(ufs_node);
+        assert_data_tree!(inspector, root: contains {
+            ufs: contains {
+                controller: contains {
+                    unipro: contains {
+                        host_t_activate: 1u64,
+                        device_t_activate: 1u64,
+                        host_granularity: 6u64,
+                        device_granularity: 6u64,
+                        host_hibern8_time: 0u64,
+                    },
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_restore_config_reapplies_unipro_quirks_on_resume() {
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+
+        // 1. Host + device quirks together (boot-only PA_RemoteVerInfo / PA_LocalVerInfo skipped).
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        // bRefClkFreq read + write, bActiveICCLevel write.
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 3, |_| {});
+        // 8 timing quirk commands (4 base gets + host PA_TActivate + peer PA_TActivate +
+        // PA_Hibern8Time get/set) + 22 HS-G4 power mode commands.
+        let hardware = fake_uic_device(
+            &mmio_vmo,
+            hcs,
+            UNIPRO_TIMING_QUIRK_UIC_COMMANDS + 4 + POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+            |op, attr| match (op, attr) {
+                (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                (_, PA_MAXRXHSGEAR) => 4,
+                (GET, PA_TACTIVATE) => 1,
+                (_, PA_TACTIVATE) => 2,
+                (_, PA_GRANULARITY) => 6,
+                (GET, PA_HIBERN8TIME) => 1,
+                _ => 0,
+            },
+        );
+        let quirks =
+            HostQuirks::for_pdev().with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID);
+        let mut device_manager = DeviceManager::new(quirks);
+        device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+        let power =
+            crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+        assert_eq!(guard.restore_config().await, Ok(()));
+        let records = hardware.join().unwrap();
+        queries.join().unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|r| r.attribute != PA_REMOTEVERINFO && r.attribute != PA_LOCALVERINFO)
+        );
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TACTIVATE), Some(2));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmePeerSet, PA_TACTIVATE), Some(3));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_HIBERN8TIME), Some(2));
+
+        // 2. Host-only quirk (non-Samsung device): needs_unipro_timing_quirks() is still true and
+        //    restore_config re-applies local PA_TActivate (+1) without reading peer PA_TActivate,
+        //    granularities, or boot-only version attributes.
+        let (mmio_vmo, processor) = create_test_processor();
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 3, |_| {});
+        let hardware = fake_uic_device(
+            &mmio_vmo,
+            hcs,
+            2 + POWER_MODE_CHANGE_UIC_COMMANDS_G4,
+            |op, attr| match (op, attr) {
+                (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                (_, PA_MAXRXHSGEAR) => 4,
+                (GET, PA_TACTIVATE) => 2,
+                (_, PA_TACTIVATE) => 3,
+                _ => 0,
+            },
+        );
+        let host_only_manager = DeviceManager::new(quirks);
+        let power =
+            crate::power::PowerControl::new(host_only_manager, Arc::clone(&processor), None, ());
+        let mut guard = power.lock().await;
+        assert!(guard.needs_unipro_timing_quirks());
+        assert_eq!(guard.restore_config().await, Ok(()));
+        let records = hardware.join().unwrap();
+        queries.join().unwrap();
+        assert!(records.iter().all(|r| {
+            r.attribute != PA_REMOTEVERINFO
+                && r.attribute != PA_LOCALVERINFO
+                && r.attribute != PA_GRANULARITY
+        }));
+        assert!(records.iter().all(|r| {
+            !(r.opcode == UicCommandOpcode::DmePeerGet as u32 && r.attribute == PA_TACTIVATE)
+        }));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TACTIVATE), Some(3));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmePeerSet, PA_TACTIVATE), None);
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_HIBERN8TIME), None);
+    }
+
+    #[fuchsia::test]
+    async fn test_restore_config_warns_and_continues_when_timing_reads_fail() {
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const SET: u32 = UicCommandOpcode::DmeSet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+        const PEER_SET: u32 = UicCommandOpcode::DmePeerSet as u32;
+
+        async fn run_restore(
+            uic_count: usize,
+            respond: impl Fn(u32, u16) -> (u32, u32) + Send + 'static,
+        ) -> Vec<UicRecord> {
+            let (mmio_vmo, processor) = create_test_processor();
+            let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
+            let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 3, |_| {});
+            let hardware = thread::spawn(move || {
+                let mut records = Vec::new();
+                for _ in 0..uic_count {
+                    assert!(wait_until(|| uic_opcode(&regs) != 0), "UIC command not issued");
+                    let opcode = uic_opcode(&regs);
+                    let attr = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                    let arg3 = UicCommandArgument3Reg::read(&regs).0;
+                    records.push(UicRecord { opcode, attribute: attr, arg3 });
+                    let (result_code, value) = match (opcode, attr) {
+                        (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => (0, 2),
+                        (_, PA_MAXRXHSGEAR) => (0, 4),
+                        _ => respond(opcode, attr),
+                    };
+                    complete_uic_command(&mut regs, result_code, value, |is| {
+                        if opcode == SET && attr == PA_PWRMODE {
+                            is.set_uic_power_mode_status(true);
+                        }
+                    });
+                }
+                records
+            });
+            let quirks =
+                HostQuirks::for_pdev().with_host_manufacturer_id(GOOGLE_UFSHCI_MANUFACTURER_ID);
+            let mut device_manager = DeviceManager::new(quirks);
+            device_manager.device_descriptor.manufacturer_id = U16::new(SAMSUNG_MANUFACTURER_ID);
+            let power =
+                crate::power::PowerControl::new(device_manager, Arc::clone(&processor), None, ());
+            let mut guard = power.lock().await;
+            assert_eq!(guard.restore_config().await, Ok(()));
+            queries.join().unwrap();
+            hardware.join().unwrap()
+        }
+
+        // 1. Failed host PA_TActivate read skips TActivate quirks without aborting restore_config
+        //    and still applies PA_Hibern8Time and HS power-mode setup.
+        let records = run_restore(3 + POWER_MODE_CHANGE_UIC_COMMANDS_G4, |opcode, attr| {
+            match (opcode, attr) {
+                (GET, PA_TACTIVATE) => (1, 0),
+                (GET, PA_HIBERN8TIME) => (0, 2),
+                _ => (0, 0),
+            }
+        })
+        .await;
+        assert!(records.iter().all(|r| r.opcode != SET || r.attribute != PA_TACTIVATE));
+        assert!(records.iter().all(|r| r.opcode != PEER_SET));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_HIBERN8TIME), Some(3));
+
+        // 2. Failed PA_Granularity read skips peer PA_TActivate raise while still applying host
+        //    PA_TActivate, PA_Hibern8Time, and HS power-mode setup.
+        let records = run_restore(7 + POWER_MODE_CHANGE_UIC_COMMANDS_G4, |opcode, attr| {
+            match (opcode, attr) {
+                (GET, PA_TACTIVATE) => (0, 1),
+                (PEER_GET, PA_TACTIVATE) => (0, 1),
+                (GET, PA_GRANULARITY) => (1, 0),
+                (PEER_GET, PA_GRANULARITY) => (0, 6),
+                (GET, PA_HIBERN8TIME) => (0, 2),
+                _ => (0, 0),
+            }
+        })
+        .await;
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_TACTIVATE), Some(2));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmePeerSet, PA_TACTIVATE), None);
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_HIBERN8TIME), Some(3));
     }
 
     #[fuchsia::test]

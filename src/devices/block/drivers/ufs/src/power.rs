@@ -628,8 +628,8 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     ///
     /// 1. Restore `fPowerOnWPEn` if enabled before reset and currently cleared.
     /// 2. Set the reference clock (`bRefClkFreq`) before switching link gears.
-    /// 3. Re-apply Intel link timing quirks, try to switch the link to high-speed mode (continuing
-    ///    in PWM on failure), and restore the active current limit (`bActiveICCLevel`).
+    /// 3. Re-apply link timing quirks, try to switch the link to high-speed mode (continuing in
+    ///    PWM on failure), and restore the active current limit (`bActiveICCLevel`).
     /// 4. Re-enable WriteBooster and hibernate flush if previously active (disabling WriteBooster
     ///    if restoring either flag fails).
     pub async fn restore_config(&mut self) -> Result<(), UfsError> {
@@ -644,10 +644,10 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
             mgr.set_flag(processor, Flag::PowerOnWpEn).await?;
         }
         mgr.init_reference_clock(processor).await;
-        // The UniPro attribute reads are diagnostic only; on resume, only Intel hosts need the
-        // peer PA_TActivate rewrite.
-        if mgr.quirks.intel {
-            mgr.init_unipro_attributes(processor).await?;
+        // Re-apply volatile PA_TActivate / PA_Hibern8Time overrides lost across PowerDown reset
+        // and link startup; boot-only Inspect version reads are not repeated here.
+        if mgr.needs_unipro_timing_quirks() {
+            mgr.apply_unipro_timing_quirks(processor).await;
         }
         // Stay usable in PWM if the HS switch fails, as bring-up does. The steps below still
         // fail the reset if the link is down.

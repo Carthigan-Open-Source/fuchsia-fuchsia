@@ -193,6 +193,9 @@ pub const PA_MAXRXHSGEAR: u16 = 0x1587;
 /// `PA_RemoteVerInfo`: UniPro version of the peer (MIPI UniPro v2.0 section 5.8.3, PHY Adapter
 /// common attributes).
 pub const PA_REMOTEVERINFO: u16 = 0x15A0;
+/// `PA_Hibern8Time`: minimum time the link stays in `HIBERN8` before exiting, in 100 us units
+/// (MIPI UniPro v2.0 section 5.8.3).
+pub const PA_HIBERN8TIME: u16 = 0x15A7;
 /// `PA_TActivate`: time the peer needs to leave the low-power state, in `PA_Granularity` units
 /// (MIPI UniPro v2.0 section 5.8.3).
 pub const PA_TACTIVATE: u16 = 0x15A8;
@@ -299,8 +302,16 @@ pub const PROVISIONING_TYPE_THIN_READ_ZERO: u8 = 0x03;
 /// Unit Descriptor `bLUWriteProtect`: permanently write protected (UFS 3.1/4.0 section 14.1.4.5).
 pub const LU_WRITE_PROTECT_PERMANENT: u8 = 0x02;
 /// PCI vendor ID of Intel host controllers, which need the 19.2 MHz reference clock and the
-/// link-timing workarounds in `HostQuirks`.
+/// link-timing workarounds in [`crate::quirks::HostQuirks`].
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
+/// Host controller manufacturer ID (`HCMID`, `0x0926`, UFSHCI 4.0 section 5.2.6) of Google
+/// UFSHCI host controllers, whose default reset `PA_TActivate` leaves insufficient M-PHY wake
+/// margin on Hibern8 exit and requires `+1` granularity unit on local `PA_TActivate`.
+pub const GOOGLE_UFSHCI_MANUFACTURER_ID: u16 = 0x0926;
+/// Device `wManufacturerID` (`0x01CE`, UFS 4.0 section 14.1.4.2, Table 14.5) of Samsung UFS
+/// devices, which can fail Hibern8 exit if peer `PA_TActivate` does not exceed host
+/// `PA_TActivate` or if local `PA_Hibern8Time` lacks residency margin.
+pub const SAMSUNG_MANUFACTURER_ID: u16 = 0x01CE;
 /// PCI vendor ID used by QEMU's emulated UFS controller.
 pub const REDHAT_VENDOR_ID: u16 = 0x1B36;
 /// PCI device ID of QEMU's emulated UFS controller, which skips UniPro and power management.

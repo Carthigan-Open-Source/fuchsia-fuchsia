@@ -51,6 +51,13 @@ register! {
         pub version_suffix, _: 3, 0;
     }
 
+    #[register(offset = 0x14, mode = RO)]
+    /// UFSHCI 4.0 section 5.2.6: HCMID - Host Controller Identification Descriptor -
+    /// Manufacturer ID.
+    pub struct HostControllerIdentificationReg(u32) {
+        pub manufacturer_id, _: 15, 0;
+    }
+
     #[register(offset = 0x18, mode = RW)]
     /// UFSHCI 3.0 section 5.2.5 / 4.0 section 5.2.7: AHIT - Auto-Hibernate Idle Timer.
     pub struct AutoHibernateIdleTimerReg(u32) {

@@ -21,7 +21,7 @@ see the module comment in `src/lib.rs`.
 * [Source layout](#source-layout)
 * [Bring-up sequence](#bring-up-sequence)
 * [Threading and data path](#threading-and-data-path)
-* [Host quirks](#host-quirks)
+* [Host and device quirks](#host-and-device-quirks)
 
 ### Component topology {:#component-topology}
 
@@ -85,6 +85,7 @@ deadlock without extra dispatcher threads.
 | `src/device_manager.rs` | `fDeviceInit`, gear switch, descriptors, features. |
 | `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
 | `src/power_worker.rs` | Serialized `PowerWorker` for runtime idle and suspend/resume. |
+| `src/quirks.rs` | Host controller and device UniPro timing quirks. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |
 | `src/transfer_request_processor.rs` | 32-slot UTP engine, BTI pin, and ISR. |
 | `src/request_list.rs` | UTRD ring (`RequestList`), UCD slots, `SlotState`. |
@@ -112,14 +113,16 @@ deadlock without extra dispatcher threads.
 3. Program and start the 32-slot UTRL (`UTRLRSR`), enable interrupts (`IE`),
    and start the `ufs-irq-0` thread and `run_io_timeout_task`.
 4. Publish Inspect, verify transport with `NOP OUT` / `NOP IN`, set
-   `fDeviceInit` and poll until cleared, and write `bRefClkFreq`.
-5. Read UniPro capabilities (`PA_TActivate`, `PA_Granularity`,
-   `PA_MaxRxHSGear`), run `UfsPhy.PrePowerModeChange`, switch to high-speed
-   `Fast_Mode` via `PA_PWRMode` (continuing in PWM mode on failure), verify
-   `bCurrentPowerMode` is `Active`, and set `bActiveICCLevel`.
-6. Read `bBootLunEn`, Device, Geometry (`bMaxNumberLU`), and Unit descriptors,
-   enable `fBackgroundOpsEn` and WriteBooster (`fWriteBoosterEn`,
-   `fWBBufferFlushDuringHibernate`), and configure auto-hibernate (`AHIT`).
+   `fDeviceInit` and poll until cleared, write `bRefClkFreq`, and read Device
+   and Geometry (`bMaxNumberLU`) descriptors.
+5. Read UniPro capabilities and apply timing quirks (`PA_TActivate`,
+   `PA_Hibern8Time`, `PA_Granularity`, `PA_MaxRxHSGear`), run
+   `UfsPhy.PrePowerModeChange`, switch to high-speed `Fast_Mode` via
+   `PA_PWRMode` (continuing in PWM mode on failure), verify `bCurrentPowerMode`
+   is `Active`, and set `bActiveICCLevel`.
+6. Read `bBootLunEn` and Unit descriptors, enable `fBackgroundOpsEn` and
+   WriteBooster (`fWriteBoosterEn`, `fWBBufferFlushDuringHibernate`), and
+   configure auto-hibernate (`AHIT`).
 7. Send `TEST UNIT READY` to each enabled LUN, add `scsi-block-device-0-<lun>`,
    `block`, and `ufs.rpmb` child nodes, and serve
    `fuchsia.hardware.ufs.Service`.
@@ -152,13 +155,17 @@ handles are never unpinned on drop, and are unpinned only after hardware clears
 the slot, submission fails before ringing `UTRLDBR`, or `HCE` clears to stop
 DMA (otherwise leaving pages in Zircon's BTI quarantine).
 
-### Host quirks {:#host-quirks}
+### Host and device quirks {:#host-and-device-quirks}
 
 * **Intel PCI**: Uses a 19.2 MHz `bRefClkFreq` and applies extra `PA_TActivate`
   margin and a post-switch `PA_Granularity` settle probe around `Fast_Mode`.
 * **QEMU PCI**: Skips UniPro attribute setup, the high-speed gear switch, UFS
-  power-mode setup, and auto-hibernate because the emulated controller does not
-  implement them.
+  power-mode setup, auto-hibernate, and power management because the emulated
+  controller does not implement them.
+* **Hibernate wake timing**: Google UFSHCI hosts increment local `PA_TActivate`
+  by one unit, and Samsung devices raise peer `PA_TActivate` above host
+  `PA_TActivate` and add 100 us to local `PA_Hibern8Time` to prevent
+  hibernate-exit errors.
 
 ## Power states {:#power-states}
 
