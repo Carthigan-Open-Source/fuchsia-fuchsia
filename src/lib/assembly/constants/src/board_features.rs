@@ -11,6 +11,8 @@
 pub enum BoardFeature {
     /// Always-on counter used for timekeeping instead of a persistent RTC.
     AlwaysOnCounter,
+    /// Display backlight control via `fuchsia.hardware.backlight.Service`.
+    Backlight,
     /// High-Resolution Timer support.
     Hrtimer,
     /// Bluetooth transport support over UART.
@@ -136,6 +138,7 @@ impl AsRef<str> for BoardFeature {
     fn as_ref(&self) -> &str {
         match self {
             Self::AlwaysOnCounter => "fuchsia::always_on_counter",
+            Self::Backlight => "fuchsia::backlight",
             Self::Hrtimer => "fuchsia::hrtimer",
             Self::BtTransportUart => "fuchsia::bt_transport_uart",
             Self::BusPci => "fuchsia::bus_pci",

@@ -328,7 +328,10 @@
             to: "#session-manager",
         },
         {
-            config: "fuchsia.power.cpu.BoostEnabled",
+            config: [
+                "fuchsia.power.cpu.BoostEnabled",
+                "fuchsia.ui.BacklightEnabled",
+            ],
             from: "parent",
             to: "#session-manager",
             availability: "same_as_target",

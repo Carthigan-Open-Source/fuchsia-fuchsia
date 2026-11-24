@@ -79,6 +79,10 @@ impl DefineSubsystemConfiguration<PlatformUiConfig> for UiSubsystem {
             "fuchsia.ui.Prefetch",
             Config::new(ConfigValueType::Bool, ui_config.prefetch.into()),
         )?;
+        builder.set_config_capability(
+            "fuchsia.ui.BacklightEnabled",
+            Config::new_bool(context.board_config.provides_feature(BoardFeature::Backlight)),
+        )?;
 
         if !ui_config.enabled {
             return Ok(());
@@ -350,6 +354,7 @@ impl DefineSubsystemConfiguration<PlatformUiConfig> for UiSubsystem {
 mod tests {
     use super::*;
     use crate::common::ConfigurationBuilderImpl;
+    use assembly_config_schema::BoardConfig;
     use std::num::NonZeroU32;
 
     fn run_ui_subsystem(
@@ -463,5 +468,43 @@ mod tests {
             zero_config.configuration_capabilities["fuchsia.scenic.ImageImportWorkers"].value(),
             serde_json::json!(0)
         );
+    }
+
+    #[test]
+    fn backlight_enabled_reflects_board_feature() {
+        for ui_enabled in [false, true] {
+            let default_context = ConfigurationContext {
+                feature_set_level: &FeatureSetLevel::Standard,
+                build_type: &BuildType::Eng,
+                ..ConfigurationContext::default_for_tests()
+            };
+            let ui_config = PlatformUiConfig { enabled: ui_enabled, ..Default::default() };
+            let mut builder = ConfigurationBuilderImpl::default();
+            UiSubsystem::define_configuration(&default_context, &ui_config, &mut builder).unwrap();
+            let completed = builder.build();
+            assert_eq!(
+                completed.configuration_capabilities["fuchsia.ui.BacklightEnabled"].value(),
+                serde_json::json!(false)
+            );
+
+            let board_config = BoardConfig {
+                provided_features: vec![BoardFeature::Backlight.as_ref().to_string()],
+                ..Default::default()
+            };
+            let backlight_context = ConfigurationContext {
+                feature_set_level: &FeatureSetLevel::Standard,
+                build_type: &BuildType::Eng,
+                board_config: &board_config,
+                ..ConfigurationContext::default_for_tests()
+            };
+            let mut builder = ConfigurationBuilderImpl::default();
+            UiSubsystem::define_configuration(&backlight_context, &ui_config, &mut builder)
+                .unwrap();
+            let completed = builder.build();
+            assert_eq!(
+                completed.configuration_capabilities["fuchsia.ui.BacklightEnabled"].value(),
+                serde_json::json!(true)
+            );
+        }
     }
 }

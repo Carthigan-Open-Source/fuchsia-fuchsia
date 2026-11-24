@@ -613,7 +613,10 @@
             availability: "same_as_target",
         },
         {
-            config: "fuchsia.power.cpu.BoostEnabled",
+            config: [
+                "fuchsia.power.cpu.BoostEnabled",
+                "fuchsia.ui.BacklightEnabled",
+            ],
             from: "parent",
             to: "#session",
             availability: "same_as_target",
