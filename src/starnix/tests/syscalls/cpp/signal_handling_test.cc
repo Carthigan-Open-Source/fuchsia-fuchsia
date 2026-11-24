@@ -2835,4 +2835,133 @@ TEST(SignalHandling, StoppedSiblingDoesNotDequeuePendingSignal) {
   ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
   ExpectChildExits(child_pid, &helper);
 }
+
+#if (!__has_feature(address_sanitizer))
+// Verifies that when delivering a signal onto an unmapped/inaccessible main stack fails and
+// escalates to a forced SIGSEGV delivered on an alternate signal stack (SA_ONSTACK), the saved
+// register context (including SP and the link register x30/ra on arm64/riscv64) preserves the
+// interrupted user registers rather than a partially-updated sigreturn address.
+TEST(SignalHandling, StackFaultEscalationToAltStackPreservesRegisters) {
+  static uintptr_t g_expected_bad_sp = 0;
+  static constexpr uintptr_t kSentinelReg = static_cast<uintptr_t>(0x123456789abcdef0ULL);
+
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    constexpr size_t kAltStackSize = 0x20000;
+    setup_sigaltstack(kAltStackSize);
+
+    auto bad_stack = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, kAltStackSize * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    // Point SP at the middle of `bad_stack` so `bad_sp - frame_size` stays inside the
+    // `PROT_NONE` region and cannot coincide with an adjacent `altstack` boundary.
+    g_expected_bad_sp = reinterpret_cast<uintptr_t>(bad_stack.mapping()) + kAltStackSize;
+
+    struct sigaction usr1_sa = {};
+    usr1_sa.sa_handler = [](int) { _exit(11); };
+    usr1_sa.sa_flags = 0;  // Intentionally omit SA_ONSTACK so SIGUSR1 faults on `bad_stack`.
+    sigemptyset(&usr1_sa.sa_mask);
+    ASSERT_THAT(sigaction(SIGUSR1, &usr1_sa, nullptr), SyscallSucceeds());
+
+    struct sigaction segv_sa = {};
+    segv_sa.sa_sigaction = [](int sig, siginfo_t *, void *ctx) {
+      if (sig != SIGSEGV || ctx == nullptr) {
+        _exit(13);
+      }
+      auto *uctx = static_cast<ucontext_t *>(ctx);
+#if defined(__x86_64__)
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.gregs[REG_RSP]) != g_expected_bad_sp) {
+        _exit(14);
+      }
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.gregs[REG_R12]) != kSentinelReg) {
+        _exit(15);
+      }
+#elif defined(__aarch64__)
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.sp) != g_expected_bad_sp) {
+        _exit(14);
+      }
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.regs[30]) != kSentinelReg) {
+        _exit(15);
+      }
+#elif defined(__arm__)
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.arm_sp) != g_expected_bad_sp) {
+        _exit(14);
+      }
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.arm_lr) != kSentinelReg) {
+        _exit(15);
+      }
+#elif defined(__riscv)
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.__gregs[REG_SP]) != g_expected_bad_sp) {
+        _exit(14);
+      }
+      if (static_cast<uintptr_t>(uctx->uc_mcontext.__gregs[REG_RA]) != kSentinelReg) {
+        _exit(15);
+      }
+#else
+#error "Unsupported architecture"
+#endif
+      _exit(0);
+    };
+    segv_sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    sigemptyset(&segv_sa.sa_mask);
+    ASSERT_THAT(sigaction(SIGSEGV, &segv_sa, nullptr), SyscallSucceeds());
+
+    const pid_t pid = getpid();
+    uintptr_t bad_sp = g_expected_bad_sp;
+#if defined(__x86_64__)
+    register uintptr_t r12_reg asm("r12") = kSentinelReg;
+    register long rax_reg asm("rax") = SYS_kill;
+    register long rdi_reg asm("rdi") = pid;
+    register long rsi_reg asm("rsi") = SIGUSR1;
+    asm volatile(
+        "mov %[bad_sp], %%rsp\n\t"
+        "syscall\n\t"
+        "ud2\n\t"
+        : "+r"(rax_reg)
+        : [bad_sp] "r"(bad_sp), "r"(r12_reg), "r"(rdi_reg), "r"(rsi_reg)
+        : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register uintptr_t x30_reg asm("x30") = kSentinelReg;
+    register long x8_reg asm("x8") = SYS_kill;
+    register long x0_reg asm("x0") = pid;
+    register long x1_reg asm("x1") = SIGUSR1;
+    asm volatile(
+        "mov sp, %[bad_sp]\n\t"
+        "svc #0\n\t"
+        "brk #0\n\t"
+        : "+r"(x0_reg)
+        : [bad_sp] "r"(bad_sp), "r"(x30_reg), "r"(x8_reg), "r"(x1_reg)
+        : "memory");
+#elif defined(__arm__)
+    register uintptr_t lr_reg asm("lr") = kSentinelReg;
+    register long r7_reg asm("r7") = SYS_kill;
+    register long r0_reg asm("r0") = pid;
+    register long r1_reg asm("r1") = SIGUSR1;
+    asm volatile(
+        "mov sp, %[bad_sp]\n\t"
+        "svc #0\n\t"
+        "bkpt\n\t"
+        : "+r"(r0_reg)
+        : [bad_sp] "r"(bad_sp), "r"(lr_reg), "r"(r7_reg), "r"(r1_reg)
+        : "memory");
+#elif defined(__riscv)
+    register uintptr_t ra_reg asm("ra") = kSentinelReg;
+    register long a7_reg asm("a7") = SYS_kill;
+    register long a0_reg asm("a0") = pid;
+    register long a1_reg asm("a1") = SIGUSR1;
+    asm volatile(
+        "mv sp, %[bad_sp]\n\t"
+        "ecall\n\t"
+        "ebreak\n\t"
+        : "+r"(a0_reg)
+        : [bad_sp] "r"(bad_sp), "r"(ra_reg), "r"(a7_reg), "r"(a1_reg)
+        : "memory");
+#else
+#error "Unsupported architecture"
+#endif
+    _exit(19);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif
 }  // namespace
