@@ -1381,9 +1381,11 @@ impl BlobPagerAndVerifier {
             .open_child_session(
                 driver_session_server,
                 mapping_vmo,
-                parent_key,
-                Some(child_port_for_driver),
-                None,
+                fblock::ChildSessionOptions {
+                    parent_key: Some(parent_key),
+                    port: Some(child_port_for_driver),
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|_| zx::Status::PEER_CLOSED)?
@@ -3008,16 +3010,14 @@ mod tests {
                 responder.send(Ok(())).expect("send failed");
                 let mut session_stream = session.into_stream();
                 if let Some(fblock::MapperSessionRequest::OpenChildSession {
-                    parent_key,
-                    port,
-                    delivery_queue,
+                    options,
                     responder,
                     ..
                 }) = session_stream.try_next().await.expect("try_next failed")
                 {
-                    assert!(port.is_some());
-                    assert!(delivery_queue.is_none());
-                    child_key_tx.send(parent_key).expect("send failed");
+                    assert!(options.port.is_some());
+                    assert!(options.delivery_queue.is_none());
+                    child_key_tx.send(options.parent_key.unwrap()).expect("send failed");
                     responder.send(Ok(())).expect("send failed");
                 }
             }
@@ -3282,12 +3282,12 @@ mod tests {
                 responder.send(Ok(())).expect("send failed");
                 let mut session_stream = session.into_stream();
                 if let Some(fblock::MapperSessionRequest::OpenChildSession {
-                    parent_key,
+                    options,
                     responder,
                     ..
                 }) = session_stream.try_next().await.expect("try_next failed")
                 {
-                    child_key_tx.send(parent_key).expect("send failed");
+                    child_key_tx.send(options.parent_key.unwrap()).expect("send failed");
                     responder.send(Ok(())).expect("send failed");
                 }
             }
@@ -3481,14 +3481,16 @@ mod tests {
                 while let Some(request) = session_stream.try_next().await.expect("try_next failed")
                 {
                     if let fblock::MapperSessionRequest::OpenChildSession {
-                        parent_key,
-                        port,
+                        options,
                         responder,
                         ..
                     } = request
                     {
                         session_keys_tx
-                            .unbounded_send((parent_key, port.expect("missing child port")))
+                            .unbounded_send((
+                                options.parent_key.unwrap(),
+                                options.port.expect("missing child port"),
+                            ))
                             .expect("unbounded_send failed");
                         responder.send(Ok(())).expect("send failed");
                     }

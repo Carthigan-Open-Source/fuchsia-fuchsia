@@ -4714,9 +4714,14 @@ mod tests {
                 .open_child_session(
                     child_session_server,
                     child_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                    partition_key,
-                    Some(port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
-                    Some(delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                    fblock::ChildSessionOptions {
+                        parent_key: Some(partition_key),
+                        port: Some(port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                        delivery_queue: Some(
+                            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                        ),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
@@ -4805,9 +4810,10 @@ mod tests {
                 .open_child_session(
                     child_session_server,
                     child_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
-                    partition_key,
-                    None,
-                    None,
+                    fblock::ChildSessionOptions {
+                        parent_key: Some(partition_key),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();

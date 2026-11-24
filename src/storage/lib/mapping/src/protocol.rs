@@ -28,6 +28,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub const MAPPINGS_COMMAND: u32 = 1;
 pub const CLOSE_BLOB_COMMAND: u32 = 2;
+pub const CHILD_MAPPINGS_COMMAND: u32 = 3;
 
 /// Flag indicating that the mapping payload contains an encryption key.
 pub const MAPPINGS_FLAG_ENCRYPTED: u32 = 1 << 16;
@@ -58,6 +59,8 @@ pub struct RawMappingCommand {
     pub offset: u32,
     pub key: u64,
     pub stored_size: u64,
+    /// For `MAPPINGS_COMMAND`, the base physical byte offset on the underlying storage device.
+    /// For `CHILD_MAPPINGS_COMMAND`, reused to store `parent_key`.
     pub device_offset: u64,
     pub metadata_count: u32,
     pub extent_count: u32,
@@ -97,6 +100,21 @@ pub enum MappingCommand {
         /// the extent descriptors.
         encrypted: bool,
     },
+    /// Informs the driver of the extent mappings for a child file mapped over `parent_key`.
+    /// The VMO payload contains `extent_count` data extent mappings encoded relative to offset 0 in
+    /// `parent_key`.
+    ChildMappings {
+        /// Session-unique identifier for the child file.
+        key: u64,
+        /// Key of the backing parent file in the parent session.
+        parent_key: u64,
+        /// Byte offset within the shared VMO where the extent descriptors begin.
+        offset: u32,
+        /// Logical byte size of the child file.
+        stored_size: u64,
+        /// Number of child file data extent mappings.
+        extent_count: u32,
+    },
     /// Informs the driver that the file session is closed and mappings can be discarded.
     CloseBlob {
         /// Session-unique identifier for the file.
@@ -122,6 +140,21 @@ impl From<MappingCommand> for RawMappingCommand {
                 stored_size,
                 device_offset,
                 metadata_count,
+                extent_count,
+            },
+            MappingCommand::ChildMappings {
+                key,
+                parent_key,
+                offset,
+                stored_size,
+                extent_count,
+            } => RawMappingCommand {
+                opcode: CHILD_MAPPINGS_COMMAND,
+                offset,
+                key,
+                stored_size,
+                device_offset: parent_key,
+                metadata_count: 0,
                 extent_count,
             },
             MappingCommand::CloseBlob { key } => RawMappingCommand {
@@ -157,6 +190,21 @@ impl TryFrom<RawMappingCommand> for MappingCommand {
                 extent_count: cmd.extent_count,
                 encrypted,
             }),
+            CHILD_MAPPINGS_COMMAND => {
+                if encrypted {
+                    return Err(anyhow!("Encrypted flag not allowed for ChildMappings"));
+                }
+                if cmd.metadata_count != 0 {
+                    return Err(anyhow!("ChildMappings cannot have metadata extents"));
+                }
+                Ok(MappingCommand::ChildMappings {
+                    key: cmd.key,
+                    parent_key: cmd.device_offset,
+                    offset: cmd.offset,
+                    stored_size: cmd.stored_size,
+                    extent_count: cmd.extent_count,
+                })
+            }
             CLOSE_BLOB_COMMAND => {
                 if encrypted {
                     return Err(anyhow!("Encrypted flag not allowed for CloseBlob"));
@@ -438,6 +486,46 @@ mod tests {
         assert_eq!(raw.opcode(), MAPPINGS_COMMAND);
         assert!(raw.is_encrypted());
         assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+    }
+
+    #[test]
+    fn test_child_mappings_command_round_trip() {
+        let cmd = MappingCommand::ChildMappings {
+            key: 77,
+            parent_key: 88,
+            offset: 256,
+            stored_size: 4096,
+            extent_count: 2,
+        };
+        let raw = RawMappingCommand::from(cmd);
+        assert_eq!(raw.opcode(), CHILD_MAPPINGS_COMMAND);
+        assert!(!raw.is_encrypted());
+        assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+    }
+
+    #[test]
+    fn test_child_mappings_invalid_flags_and_metadata_rejected() {
+        let encrypted = RawMappingCommand {
+            opcode: CHILD_MAPPINGS_COMMAND | MAPPINGS_FLAG_ENCRYPTED,
+            offset: 256,
+            key: 77,
+            stored_size: 4096,
+            device_offset: 88,
+            metadata_count: 0,
+            extent_count: 2,
+        };
+        assert!(MappingCommand::try_from(encrypted).is_err());
+
+        let with_metadata = RawMappingCommand {
+            opcode: CHILD_MAPPINGS_COMMAND,
+            offset: 256,
+            key: 77,
+            stored_size: 4096,
+            device_offset: 88,
+            metadata_count: 1,
+            extent_count: 2,
+        };
+        assert!(MappingCommand::try_from(with_metadata).is_err());
     }
 
     #[test]

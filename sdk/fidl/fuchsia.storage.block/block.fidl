@@ -575,6 +575,21 @@ type CreateVmoOptions = strict bits : uint32 {
     SUPPLY_ZEROES_ON_ERROR = 0x00000001;
 };
 
+/// Options for `MapperSession.OpenChildSession`.
+type ChildSessionOptions = resource table {
+    /// Key in the parent session identifying a single parent mapping to route all reads through.
+    ///
+    /// If omitted, the parent session must be verifier-backed, `port` must be provided,
+    /// `delivery_queue` must be omitted (sharing the parent's delivery queue), and each
+    /// `ChildMappings` command in `mapping_vmo` specifies its own `parent_key`.
+    1: parent_key uint64;
+    /// Page requests will be delivered on the port.
+    2: port zx.Handle:PORT;
+    /// Completed requests are delivered on this queue when opening a verifier-backed child session
+    /// with `parent_key` set. Must be omitted when `parent_key` is omitted.
+    3: delivery_queue zx.Handle:VMO;
+};
+
 /// Represents an active driver mapping session.
 open protocol MapperSession {
     compose fuchsia.unknown.Closeable;
@@ -594,18 +609,13 @@ open protocol MapperSession {
         key uint64;
     });
 
-    /// Opens a child mapper session whose reads map through `parent_key` in the parent session.
+    /// Opens a child mapper session backed by mappings in this parent session.
     /// When a parent session is closed, all child sessions opened from it are closed as well.
     flexible OpenChildSession(resource struct {
         session server_end:MapperSession;
         /// VMO that contains the mappings.
         mapping_vmo zx.Handle:VMO;
-        /// Key in the parent session identifying the parent mapping to route through.
-        parent_key uint64;
-        /// Page requests will be delivered on the port.
-        port zx.Handle:<PORT, optional>;
-        /// Completed requests are delivered on this queue.
-        delivery_queue zx.Handle:<VMO, optional>;
+        options ChildSessionOptions;
     }) -> () error zx.Status;
 
     /// Starts recording an access profile for this mapper session.

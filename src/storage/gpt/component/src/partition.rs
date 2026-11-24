@@ -124,7 +124,16 @@ impl Interface for PartitionBackend {
             }
             let session_proxy = gpt.mapper_session_proxy().await;
             session_proxy
-                .open_child_session(session, mapping_vmo, key, port, delivery_queue)
+                .open_child_session(
+                    session,
+                    mapping_vmo,
+                    fblock::ChildSessionOptions {
+                        parent_key: Some(key),
+                        port,
+                        delivery_queue,
+                        ..Default::default()
+                    },
+                )
                 .await
                 .context("FIDL error calling OpenChildSession on mapper session")?
                 .map_err(|status| {

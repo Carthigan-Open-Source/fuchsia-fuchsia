@@ -12,17 +12,17 @@ pub mod testing;
 pub use extents::{DeviceExtent, Extent, Extents, ExtentsIterator};
 pub use file::{
     BlobRegistration, DEFAULT_VERIFICATION_ALIGNMENT, DecodedBlobMetadata, DeliveryHandler, File,
-    Files, NoopDeliveryHandler, PagerThread, TARGET_READ_AHEAD_SIZE, Transform,
-    process_mapping_command, read_blob_metadata,
+    Files, NoopDeliveryHandler, TARGET_READ_AHEAD_SIZE, Transform, process_mapping_command,
+    read_blob_metadata,
 };
 pub use fxfs_crypto::Cipher;
 pub use page_request::{NullPageRequest, PagePrecommit, PageRequest};
 pub use protocol::{
-    CLOSE_BLOB_COMMAND, DELIVERY_CHILD_DATA_COMMAND, DELIVERY_CHILD_INLINE_TAIL_COMMAND,
-    DELIVERY_DATA_COMMAND, DELIVERY_REGISTER_BLOB_COMMAND, DELIVERY_VMO_SIZE, DeliveryCommand,
-    ENCRYPTION_KEY_SIZE, MAPPING_VMO_SIZE, MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED,
-    MappingCommand, PENDING_COMMANDS_CAPACITY, PENDING_DELIVERY_COMMANDS_CAPACITY,
-    RawDeliveryCommand, RawMappingCommand,
+    CHILD_MAPPINGS_COMMAND, CLOSE_BLOB_COMMAND, DELIVERY_CHILD_DATA_COMMAND,
+    DELIVERY_CHILD_INLINE_TAIL_COMMAND, DELIVERY_DATA_COMMAND, DELIVERY_REGISTER_BLOB_COMMAND,
+    DELIVERY_VMO_SIZE, DeliveryCommand, ENCRYPTION_KEY_SIZE, MAPPING_VMO_SIZE, MAPPINGS_COMMAND,
+    MAPPINGS_FLAG_ENCRYPTED, MappingCommand, PENDING_COMMANDS_CAPACITY,
+    PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, RawMappingCommand,
 };
 pub use reader::{ChildBlockService, read_buffer_from_extents};
 
