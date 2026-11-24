@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::Storage;
+use super::{Storage, StorageMut};
 
 impl Storage for zx::Vmo {
     type Error = zx::Status;
@@ -30,6 +30,19 @@ impl Storage for zx::Vmo {
     }
 }
 
+impl StorageMut for zx::Vmo {
+    fn write_exact(&mut self, offset: u32, buf: &[u8]) -> Result<(), Self::Error> {
+        self.write(buf, offset.into())
+    }
+
+    fn ensure_capacity(&mut self, capacity: u32) -> Result<(), Self::Error> {
+        if self.capacity()? < capacity {
+            self.set_size(capacity.into())?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Storage for zx::Unowned<'a, zx::Vmo> {
     type Error = zx::Status;
 
@@ -49,5 +62,18 @@ impl<'a> Storage for zx::Unowned<'a, zx::Vmo> {
 
     fn payload(&self, offset: u32, length: u32) -> Result<Self::Payload<'_>, Self::Error> {
         (**self).payload(offset, length)
+    }
+}
+
+impl<'a> StorageMut for zx::Unowned<'a, zx::Vmo> {
+    fn write_exact(&mut self, offset: u32, buf: &[u8]) -> Result<(), Self::Error> {
+        self.write(buf, offset.into())
+    }
+
+    fn ensure_capacity(&mut self, capacity: u32) -> Result<(), Self::Error> {
+        if self.capacity()? < capacity {
+            self.set_size(capacity.into())?;
+        }
+        Ok(())
     }
 }

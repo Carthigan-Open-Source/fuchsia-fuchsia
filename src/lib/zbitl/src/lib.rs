@@ -2,16 +2,39 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#![cfg_attr(not(any(test, feature = "std")), no_std)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(all(test, not(feature = "std")))]
+compile_error!("tests require the `std` feature");
+
+mod decompress;
 mod storage;
 
+pub use decompress::*;
 pub use storage::*;
 
+use core::alloc::Layout;
 use core::iter::FusedIterator;
+use core::mem::MaybeUninit;
+use core::ops::DerefMut;
 use core::{error, fmt};
 
 const HEADER_SIZE: u32 = size_of::<zbi::Header>() as u32;
+
+/// Flag indicating that a ZBI storage item is compressed.
+///
+/// This is `ZBI_FLAGS_STORAGE_COMPRESSED` from <lib/zbi-format/internal/storage.h>;
+/// it is deliberately not part of the public `zbi::Flags`, as it is only
+/// meaningful for storage items.
+const STORAGE_COMPRESSED_FLAG: zbi::Flags = zbi::Flags::from_bits_retain(1);
+
+/// Returns whether `ty` is a `STORAGE_*` type, which share a protocol for
+/// compression and the meaning of `extra`.
+///
+/// `STORAGE_BOOTFS_FACTORY` is misnamed and is not a storage type.
+const fn is_storage_type(ty: zbi::Type) -> bool {
+    matches!(ty, zbi::Type::STORAGE_RAMDISK | zbi::Type::STORAGE_BOOTFS | zbi::Type::STORAGE_KERNEL)
+}
 
 /// An ephemeral representation of a ZBI item yielded during iteration,
 /// borrowing from the storage for `'storage`.
@@ -32,6 +55,79 @@ impl<'storage, S: Storage> Item<'storage, S> {
     /// Returns the offset of the item payload within the storage.
     pub const fn payload_offset(&self) -> u32 {
         self.item_offset + HEADER_SIZE
+    }
+
+    /// Returns whether the item is a compressed storage item.
+    pub const fn is_compressed(&self) -> bool {
+        is_storage_type(self.header.r#type) && self.header.flags.contains(STORAGE_COMPRESSED_FLAG)
+    }
+
+    /// Returns the uncompressed payload length in bytes.
+    ///
+    /// If the item is compressed, this is stored in `self.header.extra`. Otherwise,
+    /// it is equal to `self.header.length`.
+    pub const fn uncompressed_len(&self) -> u32 {
+        if self.is_compressed() { self.header.extra } else { self.header.length }
+    }
+}
+
+/// Errors encountered while copying or decompressing an item from one storage to another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyError<ReadError, WriteError> {
+    /// Underlying source storage read failure at `offset` within the source.
+    Read { offset: u32, error: ReadError },
+
+    /// Underlying destination storage write or expansion failure at `offset`
+    /// within the destination.
+    Write { offset: u32, error: WriteError },
+
+    /// Decompression failure of the item whose header is at `offset` within
+    /// the source.
+    Decompress { offset: u32, error: DecompressError },
+
+    /// Destination storage capacity is insufficient.
+    InsufficientCapacity { required: u32, actual: u32 },
+
+    /// Offset arithmetic overflowed.
+    OffsetOverflow,
+}
+
+impl<ReadError, WriteError> fmt::Display for CopyError<ReadError, WriteError> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { offset, .. } => {
+                write!(f, "source read error at offset {offset}")
+            }
+            Self::Write { offset, .. } => {
+                write!(f, "destination write error at offset {offset}")
+            }
+            Self::Decompress { offset, .. } => {
+                write!(f, "decompression error for item at offset {offset}")
+            }
+            Self::InsufficientCapacity { required, actual } => {
+                write!(
+                    f,
+                    "insufficient destination capacity: required {required} bytes, \
+                     available {actual} bytes"
+                )
+            }
+            Self::OffsetOverflow => {
+                write!(f, "arithmetic overflow computing copy offset")
+            }
+        }
+    }
+}
+
+impl<ReadError: error::Error + 'static, WriteError: error::Error + 'static> error::Error
+    for CopyError<ReadError, WriteError>
+{
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Read { error, .. } => Some(error),
+            Self::Write { error, .. } => Some(error),
+            Self::Decompress { error, .. } => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -263,6 +359,131 @@ impl<S: Storage> View<S> {
         }
         Ok(header)
     }
+
+    /// Copies the raw item payload bytes into `dest` at `dest_offset`,
+    /// without decompression.
+    ///
+    /// This works between any pair of storages, copying through an
+    /// intermediate buffer.
+    pub fn copy_raw_item<Dest: StorageMut>(
+        &self,
+        item: &Item<'_, S>,
+        dest: &mut Dest,
+        dest_offset: u32,
+    ) -> Result<(), CopyError<S::Error, Dest::Error>> {
+        self.copy_range(dest, item.payload_offset(), item.header.length, dest_offset)
+    }
+
+    /// Copies the item header and raw payload bytes into `dest` at `dest_offset`.
+    ///
+    /// This works between any pair of storages, copying through an
+    /// intermediate buffer.
+    pub fn copy_raw_item_with_header<Dest: StorageMut>(
+        &self,
+        item: &Item<'_, S>,
+        dest: &mut Dest,
+        dest_offset: u32,
+    ) -> Result<(), CopyError<S::Error, Dest::Error>> {
+        let total_length =
+            HEADER_SIZE.checked_add(item.header.length).ok_or(CopyError::OffsetOverflow)?;
+        self.copy_range(dest, item.item_offset(), total_length, dest_offset)
+    }
+
+    /// Copies `length` bytes at `offset` into `dest` at `dest_offset`.
+    fn copy_range<Dest: StorageMut>(
+        &self,
+        dest: &mut Dest,
+        offset: u32,
+        length: u32,
+        dest_offset: u32,
+    ) -> Result<(), CopyError<S::Error, Dest::Error>> {
+        ensure_dest_capacity(dest, dest_offset, length)?;
+
+        let mut buf = [0u8; COPY_CHUNK_SIZE];
+        let mut copied = 0;
+        while copied < length {
+            let chunk = (length - copied).min(COPY_CHUNK_SIZE as u32);
+            let buf = &mut buf[..chunk as usize];
+            let src_offset = offset + copied;
+            let dst_offset = dest_offset + copied;
+            self.storage
+                .read_exact(src_offset, buf)
+                .map_err(|error| CopyError::Read { offset: src_offset, error })?;
+            dest.write_exact(dst_offset, buf)
+                .map_err(|error| CopyError::Write { offset: dst_offset, error })?;
+            copied += chunk;
+        }
+        Ok(())
+    }
+}
+
+impl<S: StorageBytes> View<S> {
+    /// Copies an item payload into `dest` at `dest_offset`, decompressing it
+    /// if it is a compressed storage item.
+    ///
+    /// Decompression is performed in one shot and so requires both the source
+    /// and destination to be addressable in memory. `allocate_scratch` is
+    /// invoked, only for compressed items, to obtain working memory of the
+    /// given layout for the decompressor; the buffer it returns is released
+    /// once decompression completes. Where a heap is available,
+    /// [`HeapScratch::new`] serves.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `allocate_scratch` returns a buffer that does not satisfy the
+    /// requested layout (in size or alignment).
+    pub fn copy_item<Dest, Buf, Alloc>(
+        &self,
+        item: &Item<'_, S>,
+        dest: &mut Dest,
+        dest_offset: u32,
+        allocate_scratch: Alloc,
+    ) -> Result<(), CopyError<S::Error, Dest::Error>>
+    where
+        Dest: StorageBytesMut,
+        Buf: DerefMut<Target = [MaybeUninit<u8>]>,
+        Alloc: FnOnce(Layout) -> Option<Buf>,
+    {
+        let length = item.uncompressed_len();
+        ensure_dest_capacity(dest, dest_offset, length)?;
+
+        let src_offset = item.payload_offset();
+        let src = self
+            .storage
+            .bytes(src_offset, item.header.length)
+            .map_err(|error| CopyError::Read { offset: src_offset, error })?;
+        let mut dst = dest
+            .bytes_mut(dest_offset, length)
+            .map_err(|error| CopyError::Write { offset: dest_offset, error })?;
+        if item.is_compressed() {
+            decompress::decompress_into(&mut dst, &src, allocate_scratch)
+                .map_err(|error| CopyError::Decompress { offset: item.item_offset(), error })
+        } else {
+            dst.copy_from_slice(&src);
+            Ok(())
+        }
+    }
+}
+
+/// Size of the intermediate buffer used by buffered copies.
+const COPY_CHUNK_SIZE: usize = 512;
+
+/// Ensures `dest` can hold `length` bytes at `dest_offset`, growing it if it
+/// is able to.
+fn ensure_dest_capacity<Dest: StorageMut, R>(
+    dest: &mut Dest,
+    dest_offset: u32,
+    length: u32,
+) -> Result<(), CopyError<R, Dest::Error>> {
+    let required = dest_offset.checked_add(length).ok_or(CopyError::OffsetOverflow)?;
+    dest.ensure_capacity(required)
+        .map_err(|error| CopyError::Write { offset: dest_offset, error })?;
+    let actual =
+        dest.capacity().map_err(|error| CopyError::Write { offset: dest_offset, error })?;
+    if actual < required {
+        return Err(CopyError::InsufficientCapacity { required, actual });
+    }
+    Ok(())
 }
 
 impl<'storage, S: Storage> IntoIterator for &'storage View<S> {
@@ -295,11 +516,9 @@ pub struct Iter<'storage, S> {
 
 impl<S> Clone for Iter<'_, S> {
     fn clone(&self) -> Self {
-        *self
+        Self { storage: self.storage, state: self.state }
     }
 }
-
-impl<S> Copy for Iter<'_, S> {}
 
 impl<'storage, S: Storage> Iter<'storage, S> {
     const fn new(storage: &'storage S) -> Self {
@@ -429,6 +648,11 @@ mod tests {
     const COMPRESSED_ITEM_ZBI: &[u8] = include_bytes!("../tests/data/compressed-item.zbi");
     const BOOTFS_ZBI: &[u8] = include_bytes!("../tests/data/bootfs.zbi");
 
+    /// A scratch allocator that always fails.
+    fn no_scratch(_layout: Layout) -> Option<HeapScratch> {
+        None
+    }
+
     trait StorageContext {
         type Storage<'a>: Storage
         where
@@ -445,9 +669,58 @@ mod tests {
             payload: <Self::Storage<'a> as Storage>::Payload<'s>,
             length: u32,
         ) -> Vec<u8>;
+
+        /// Reads back the full contents of the storage.
+        fn contents(storage: &Self::Storage<'_>) -> Vec<u8>;
     }
 
-    macro_rules! generate_tests {
+    struct SliceContext(Vec<u8>);
+
+    impl StorageContext for SliceContext {
+        type Storage<'a> = &'a [u8];
+
+        fn new(bytes: &[u8]) -> Self {
+            SliceContext(bytes.to_vec())
+        }
+
+        fn storage(&mut self) -> Self::Storage<'_> {
+            self.0.as_slice()
+        }
+
+        fn payload_bytes(_storage: &&[u8], payload: &[u8], length: u32) -> Vec<u8> {
+            assert_eq!(payload.len(), length as usize);
+            payload.to_vec()
+        }
+
+        fn contents(storage: &&[u8]) -> Vec<u8> {
+            storage.to_vec()
+        }
+    }
+
+    struct MutSliceContext(Vec<u8>);
+
+    impl StorageContext for MutSliceContext {
+        type Storage<'a> = &'a mut [u8];
+
+        fn new(bytes: &[u8]) -> Self {
+            MutSliceContext(bytes.to_vec())
+        }
+
+        fn storage(&mut self) -> Self::Storage<'_> {
+            self.0.as_mut_slice()
+        }
+
+        fn payload_bytes(_storage: &&mut [u8], payload: &[u8], length: u32) -> Vec<u8> {
+            assert_eq!(payload.len(), length as usize);
+            payload.to_vec()
+        }
+
+        fn contents(storage: &&mut [u8]) -> Vec<u8> {
+            storage.to_vec()
+        }
+    }
+
+    macro_rules! generate_basic_tests {
         ($context_type:ident) => {
             #[test]
             fn empty_buffer_fails() {
@@ -595,6 +868,8 @@ mod tests {
                     .expect("iteration succeeded");
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].header.r#type, zbi::Type::STORAGE_RAMDISK);
+                assert!(items[0].is_compressed());
+                assert_eq!(items[0].uncompressed_len(), 26);
             }
 
             #[test]
@@ -729,29 +1004,200 @@ mod tests {
         };
     }
 
+    /// Tests exercising `copy_raw_item*` from `$src` into `$dst`.
+    macro_rules! generate_raw_copy_tests {
+        ($src:ident, $dst:ident) => {
+            #[test]
+            fn raw_copy() {
+                let mut src = $src::new(ONE_ITEM_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+
+                // At a nonzero destination offset.
+                let mut dst = $dst::new(&[0u8; 16]);
+                let mut dest = dst.storage();
+                view.copy_raw_item(&item, &mut dest, 5).expect("copy_raw_item succeeded");
+                let out = $dst::contents(&dest);
+                assert_eq!(&out[5..], b"hello world");
+                assert_eq!(&out[..5], &[0; 5]);
+            }
+
+            #[test]
+            fn raw_copy_with_header() {
+                let mut src = $src::new(ONE_ITEM_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+
+                let mut dst = $dst::new(&[0u8; HEADER_SIZE as usize + 11]);
+                let mut dest = dst.storage();
+                view.copy_raw_item_with_header(&item, &mut dest, 0)
+                    .expect("copy_raw_item_with_header succeeded");
+                let out = $dst::contents(&dest);
+                // Header plus payload, excluding the trailing alignment padding.
+                assert_eq!(&out[..], &ONE_ITEM_ZBI[HEADER_SIZE as usize..][..out.len()]);
+            }
+
+            #[test]
+            fn raw_copy_multiple_chunks() {
+                // A payload larger than the intermediate buffer.
+                let mut src = $src::new(PAGE_BOUNDARY_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert!(item.header.length as usize > COPY_CHUNK_SIZE);
+
+                let mut dst = $dst::new(&vec![0u8; item.header.length as usize]);
+                let mut dest = dst.storage();
+                view.copy_raw_item(&item, &mut dest, 0).expect("copy_raw_item succeeded");
+                assert_eq!($dst::contents(&dest), vec![b'X'; item.header.length as usize]);
+            }
+        };
+    }
+
+    /// Tests exercising `copy_item` from `$src` (`StorageBytes`) into `$dst`
+    /// (`StorageBytesMut`).
+    macro_rules! generate_copy_item_tests {
+        ($src:ident, $dst:ident) => {
+            #[test]
+            fn copy_uncompressed() {
+                let mut src = $src::new(ONE_ITEM_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert!(!item.is_compressed());
+
+                let mut dst = $dst::new(&[0u8; 11]);
+                let mut dest = dst.storage();
+                view.copy_item(&item, &mut dest, 0, HeapScratch::new).expect("copy_item succeeded");
+                assert_eq!($dst::contents(&dest), b"hello world");
+            }
+
+            #[test]
+            fn decompress_copy() {
+                let mut src = $src::new(COMPRESSED_ITEM_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert!(item.is_compressed());
+
+                let mut dst = $dst::new(&[0u8; 26]);
+                let mut dest = dst.storage();
+                view.copy_item(&item, &mut dest, 0, HeapScratch::new).expect("copy_item succeeded");
+                assert_eq!($dst::contents(&dest), b"abcdefghijklmnopqrstuvwxyz");
+
+                // `copy_raw_item` copies the compressed bytes verbatim.
+                let mut dst = $dst::new(&vec![0u8; item.header.length as usize]);
+                let mut dest = dst.storage();
+                view.copy_raw_item(&item, &mut dest, 0).expect("copy_raw_item succeeded");
+                assert_eq!(
+                    $dst::contents(&dest),
+                    $src::payload_bytes(&storage, item.payload, item.header.length)
+                );
+            }
+
+            #[test]
+            fn decompress_scratch_failure() {
+                let mut src = $src::new(COMPRESSED_ITEM_ZBI);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+
+                let mut dst = $dst::new(&[0u8; 26]);
+                let mut dest = dst.storage();
+                assert_eq!(
+                    view.copy_item(&item, &mut dest, 0, no_scratch),
+                    Err(CopyError::Decompress {
+                        offset: item.item_offset(),
+                        error: DecompressError::AllocationFailure { layout: scratch_layout() },
+                    })
+                );
+            }
+
+            #[test]
+            fn decompress_corrupt_payload() {
+                // Clobber the start of the zstd frame.
+                let mut bytes = COMPRESSED_ITEM_ZBI.to_vec();
+                let payload_offset = 2 * HEADER_SIZE as usize;
+                bytes[payload_offset..payload_offset + 4].fill(0);
+
+                let mut src = $src::new(&bytes);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert!(item.is_compressed());
+
+                let mut dst = $dst::new(&[0u8; 26]);
+                let mut dest = dst.storage();
+                let error = view.copy_item(&item, &mut dest, 0, HeapScratch::new).unwrap_err();
+                let CopyError::Decompress { offset, error: error @ DecompressError::Zstd(_) } =
+                    error
+                else {
+                    panic!("unexpected error: {error:?}");
+                };
+                assert_eq!(offset, item.item_offset());
+                assert!(format!("{error}").starts_with("ZSTD error: "), "{error}");
+            }
+
+            #[test]
+            fn decompress_size_mismatch() {
+                // Claim an uncompressed size one larger than the frame yields.
+                let mut bytes = COMPRESSED_ITEM_ZBI.to_vec();
+                let extra_offset = HEADER_SIZE as usize + 8;
+                bytes[extra_offset..extra_offset + 4].copy_from_slice(&27u32.to_le_bytes());
+
+                let mut src = $src::new(&bytes);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert_eq!(item.uncompressed_len(), 27);
+
+                let mut dst = $dst::new(&[0u8; 27]);
+                let mut dest = dst.storage();
+                assert_eq!(
+                    view.copy_item(&item, &mut dest, 0, HeapScratch::new),
+                    Err(CopyError::Decompress {
+                        offset: item.item_offset(),
+                        error: DecompressError::SizeMismatch { expected: 27, actual: 26 },
+                    })
+                );
+            }
+
+            #[test]
+            fn compressed_flag_only_applies_to_storage_types() {
+                // Set the STORAGE_COMPRESSED bit on an IMAGE_ARGS item: it must
+                // not be treated as compressed, and `extra` must not be read as
+                // a size.
+                let mut bytes = *ONE_ITEM_ZBI;
+                let flags_offset = (HEADER_SIZE + 12) as usize;
+                let flags =
+                    u32::from_le_bytes(bytes[flags_offset..flags_offset + 4].try_into().unwrap());
+                bytes[flags_offset..flags_offset + 4].copy_from_slice(&(flags | 1).to_le_bytes());
+
+                let mut src = $src::new(&bytes);
+                let storage = src.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().unwrap();
+                assert_eq!(item.header.r#type, zbi::Type::IMAGE_ARGS);
+                assert!(!item.is_compressed());
+                assert_eq!(item.uncompressed_len(), 11);
+
+                let mut dst = $dst::new(&[0u8; 11]);
+                let mut dest = dst.storage();
+                view.copy_item(&item, &mut dest, 0, no_scratch)
+                    .expect("copy_item without scratch succeeded");
+                assert_eq!($dst::contents(&dest), b"hello world");
+            }
+        };
+    }
+
     mod slice {
         use super::*;
 
-        struct SliceContext(Vec<u8>);
-
-        impl StorageContext for SliceContext {
-            type Storage<'a> = &'a [u8];
-
-            fn new(bytes: &[u8]) -> Self {
-                SliceContext(bytes.to_vec())
-            }
-
-            fn storage(&mut self) -> Self::Storage<'_> {
-                self.0.as_slice()
-            }
-
-            fn payload_bytes(_storage: &&[u8], payload: &[u8], length: u32) -> Vec<u8> {
-                assert_eq!(payload.len(), length as usize);
-                payload.to_vec()
-            }
-        }
-
-        generate_tests!(SliceContext);
+        generate_basic_tests!(SliceContext);
+        generate_raw_copy_tests!(SliceContext, MutSliceContext);
+        generate_copy_item_tests!(SliceContext, MutSliceContext);
 
         #[test]
         fn items_outlive_iterator() {
@@ -764,31 +1210,38 @@ mod tests {
             };
             assert_eq!(item.payload, b"hello world");
         }
+
+        #[test]
+        fn raw_copy_insufficient_capacity() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let mut out = [0u8; 10];
+            assert_eq!(
+                view.copy_raw_item(&item, &mut out.as_mut_slice(), 4),
+                Err(CopyError::InsufficientCapacity { required: 15, actual: 10 })
+            );
+        }
+
+        #[test]
+        fn copy_insufficient_capacity() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let mut out = [0u8; 10];
+            assert_eq!(
+                view.copy_item(&item, &mut out.as_mut_slice(), 0, HeapScratch::new),
+                Err(CopyError::InsufficientCapacity { required: 11, actual: 10 })
+            );
+        }
     }
 
     mod mut_slice {
         use super::*;
 
-        struct MutSliceContext(Vec<u8>);
-
-        impl StorageContext for MutSliceContext {
-            type Storage<'a> = &'a mut [u8];
-
-            fn new(bytes: &[u8]) -> Self {
-                MutSliceContext(bytes.to_vec())
-            }
-
-            fn storage(&mut self) -> Self::Storage<'_> {
-                self.0.as_mut_slice()
-            }
-
-            fn payload_bytes(_storage: &&mut [u8], payload: &[u8], length: u32) -> Vec<u8> {
-                assert_eq!(payload.len(), length as usize);
-                payload.to_vec()
-            }
-        }
-
-        generate_tests!(MutSliceContext);
+        generate_basic_tests!(MutSliceContext);
+        generate_raw_copy_tests!(MutSliceContext, MutSliceContext);
+        generate_copy_item_tests!(MutSliceContext, MutSliceContext);
     }
 
     mod vec {
@@ -811,9 +1264,39 @@ mod tests {
                 assert_eq!(payload.len(), length as usize);
                 payload.to_vec()
             }
+
+            fn contents(storage: &Vec<u8>) -> Vec<u8> {
+                storage.clone()
+            }
         }
 
-        generate_tests!(VecContext);
+        generate_basic_tests!(VecContext);
+
+        #[test]
+        fn copy_grows_vec() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let mut dest = Vec::new();
+            view.copy_raw_item(&item, &mut dest, 5).expect("copy_raw_item succeeded");
+            assert_eq!(dest.len(), 16);
+            assert_eq!(&dest[5..], b"hello world");
+            assert_eq!(&dest[..5], &[0; 5]);
+        }
+
+        mod from_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(SliceContext, VecContext);
+            generate_copy_item_tests!(SliceContext, VecContext);
+        }
+
+        mod to_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(VecContext, MutSliceContext);
+            generate_copy_item_tests!(VecContext, MutSliceContext);
+        }
     }
 
     #[cfg(feature = "vmo")]
@@ -834,7 +1317,7 @@ mod tests {
             }
 
             fn storage(&mut self) -> Self::Storage<'_> {
-                let size = self.0.get_size().unwrap();
+                let size = self.0.get_stream_size().unwrap();
                 self.0
                     .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, size)
                     .unwrap()
@@ -845,9 +1328,49 @@ mod tests {
                 storage.read(&mut buf, payload).unwrap();
                 buf
             }
+
+            fn contents(storage: &zx::Vmo) -> Vec<u8> {
+                storage.read_to_vec(0, storage.capacity().unwrap().into()).unwrap()
+            }
         }
 
-        generate_tests!(VmoContext);
+        generate_basic_tests!(VmoContext);
+
+        #[test]
+        fn copy_grows_resizable_vmo() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let mut dest = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, 0).unwrap();
+            assert_eq!(dest.capacity().unwrap(), 0);
+            view.copy_raw_item(&item, &mut dest, 5).expect("copy_raw_item succeeded");
+            assert_eq!(dest.capacity().unwrap(), 16);
+            assert_eq!(dest.read_to_vec::<u8>(5, 11).unwrap(), b"hello world");
+        }
+
+        #[test]
+        fn copy_into_non_resizable_vmo_fails() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let mut dest = zx::Vmo::create(0).unwrap();
+            assert!(matches!(
+                view.copy_raw_item(&item, &mut dest, 0),
+                Err(CopyError::Write { offset: 0, error: zx::Status::UNAVAILABLE })
+            ));
+        }
+
+        mod from_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(SliceContext, VmoContext);
+        }
+
+        mod to_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(VmoContext, MutSliceContext);
+        }
 
         #[test]
         fn capacity_prefers_stream_size() {
@@ -915,8 +1438,36 @@ mod tests {
                 storage.read(&mut buf, payload).unwrap();
                 buf
             }
+
+            fn contents(storage: &zx::Unowned<'_, zx::Vmo>) -> Vec<u8> {
+                storage.read_to_vec(0, storage.capacity().unwrap().into()).unwrap()
+            }
         }
 
-        generate_tests!(UnownedVmoContext);
+        generate_basic_tests!(UnownedVmoContext);
+
+        #[test]
+        fn copy_grows_resizable_vmo() {
+            let view = View::new(ONE_ITEM_ZBI.as_slice());
+            let item = view.iter().next().unwrap().unwrap();
+
+            let vmo = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, 0).unwrap();
+            let mut dest = vmo.unowned();
+            view.copy_raw_item(&item, &mut dest, 5).expect("copy_raw_item succeeded");
+            assert_eq!(vmo.capacity().unwrap(), 16);
+            assert_eq!(vmo.read_to_vec::<u8>(5, 11).unwrap(), b"hello world");
+        }
+
+        mod from_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(SliceContext, UnownedVmoContext);
+        }
+
+        mod to_slice {
+            use super::*;
+
+            generate_raw_copy_tests!(UnownedVmoContext, MutSliceContext);
+        }
     }
 }

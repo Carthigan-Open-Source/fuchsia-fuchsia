@@ -108,6 +108,8 @@ rustc_library("zbitl-rs") {
   edition = "2024"
 
   sources = [
+    "src/decompress/heap.rs",
+    "src/decompress/mod.rs",
     "src/lib.rs",
     "src/storage/mod.rs",
     "src/storage/slice.rs",
@@ -119,6 +121,7 @@ rustc_library("zbitl-rs") {
     "//sdk/rust/zbi",
     "//third_party/rust_crates:zerocopy",
   ]
+  non_rust_deps = [ "//third_party/zstd:zstd-decompress-standalone" ]
 
   features = []
   if (_has_std) {
