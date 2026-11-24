@@ -18,11 +18,11 @@ use fuchsia_async as fasync;
 use fuchsia_audio_codec::StreamProcessor;
 use fuchsia_trace as trace;
 use futures::channel::mpsc;
-use futures::future::MapOk;
+use futures::future::Map;
 use futures::io::{AsyncWrite, AsyncWriteExt};
 use futures::stream::FuturesUnordered;
 use futures::task::{Context, Poll};
-use futures::{Future, FutureExt, StreamExt, TryFutureExt, ready};
+use futures::{Future, FutureExt, StreamExt, ready};
 use log::{info, warn};
 use std::collections::HashSet;
 use std::io;
@@ -35,6 +35,9 @@ use crate::latm::AudioMuxElement;
 const NUM_BUFFERS: usize = 16;
 // For both SBC and AAC, buffers are less than a page
 const DEFAULT_BUFFER_LEN: usize = 4096;
+const DEFAULT_CHANNELS: usize = 2;
+
+type SendPacketResult = (usize, Result<(), fidl::Error>);
 
 struct AudioConsumerSink {
     buffers: Vec<zx::Vmo>,
@@ -44,15 +47,21 @@ struct AudioConsumerSink {
     flags_receiver: mpsc::Receiver<u32>,
     stream_sink: StreamSinkProxy,
     audio_consumer: AudioConsumerProxy,
+    closed: bool,
     /// A set of futures that finish when packets are no longer in use by the sink.
-    send_futures:
-        FuturesUnordered<MapOk<QueryResponseFut<()>, Box<dyn FnOnce(()) -> usize + Send>>>,
+    send_futures: FuturesUnordered<
+        Map<
+            QueryResponseFut<()>,
+            Box<dyn FnOnce(Result<(), fidl::Error>) -> SendPacketResult + Send>,
+        >,
+    >,
 }
 
 impl AudioConsumerSink {
     fn build(
         audio_consumer: &mut AudioConsumerProxy,
         frames_per_second: u32,
+        channels: u32,
         compression: Option<Compression>,
         flags_receiver: mpsc::Receiver<u32>,
     ) -> Result<AudioConsumerSink, Error> {
@@ -60,7 +69,7 @@ impl AudioConsumerSink {
 
         let audio_stream_type = AudioStreamType {
             sample_format: AudioSampleFormat::Signed16,
-            channels: 2, // Stereo
+            channels,
             frames_per_second,
         };
 
@@ -95,23 +104,31 @@ impl AudioConsumerSink {
             flags_receiver,
             stream_sink,
             audio_consumer: audio_consumer.clone(),
+            closed: false,
             send_futures: FuturesUnordered::new(),
         })
     }
 
-    fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        while let Poll::Ready(Some(result)) = self.send_futures.poll_next_unpin(cx) {
-            match result {
-                Ok(index) => {
-                    if !self.buffers_free.insert(index) {
-                        warn!("Freed a playback buffer twice: {}", index);
-                    }
+    fn poll_writable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Poll::Ready(Some((index, result))) = self.send_futures.poll_next_unpin(cx) {
+            if !self.buffers_free.insert(index) {
+                warn!("Freed a playback buffer twice: {}", index);
+            }
+            if let Err(e) = result {
+                warn!("Failed to send packet: {}", e);
+                if e.is_closed() {
+                    self.closed = true;
                 }
-                Err(e) => warn!("Failed to send packet: {}", e),
-            };
+            }
+        }
+        if self.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "StreamSink channel closed",
+            )));
         }
         if !self.buffers_free.is_empty() {
-            Poll::Ready(())
+            Poll::Ready(Ok(()))
         } else {
             // The waker in cx will have been set to wake by the send_futures above,
             // so the writer will be woken up when any buffer becomes free.
@@ -159,11 +176,16 @@ impl AudioConsumerSink {
         if self.first_packet_sent.is_none() {
             let now = fasync::MonotonicInstant::now();
             self.first_packet_sent = Some(now);
-            self.audio_consumer.start(AudioConsumerStartFlags::SUPPLY_DRIVEN, 0, NO_TIMESTAMP)?;
+            if let Err(e) =
+                self.audio_consumer.start(AudioConsumerStartFlags::SUPPLY_DRIVEN, 0, NO_TIMESTAMP)
+            {
+                let _ = self.buffers_free.insert(buffer_index);
+                return Err(e.into());
+            }
         }
 
         let send_fut = self.stream_sink.send_packet(&packet);
-        self.send_futures.push(send_fut.map_ok(Box::new(move |_| buffer_index)));
+        self.send_futures.push(send_fut.map(Box::new(move |result| (buffer_index, result))));
         Ok(())
     }
 }
@@ -174,7 +196,7 @@ impl AsyncWrite for AudioConsumerSink {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self.poll_writable(cx));
+        ready!(self.poll_writable(cx))?;
         let mut flags = 0;
         loop {
             match self.flags_receiver.try_recv() {
@@ -333,6 +355,7 @@ impl Player {
         let mut audio_sink: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(AudioConsumerSink::build(
             &mut audio_consumer,
             codec_config.sampling_frequency().unwrap_or(DEFAULT_SAMPLE_RATE),
+            codec_config.channel_count().unwrap_or(DEFAULT_CHANNELS) as u32,
             compression,
             receiver,
         )?);
@@ -902,8 +925,9 @@ pub(crate) mod tests {
             create_proxy_and_stream::<AudioConsumerMarker>();
         let (_sender, receiver) = mpsc::channel(1);
 
-        let mut sink = AudioConsumerSink::build(&mut audio_consumer_proxy, 48000, None, receiver)
-            .expect("builds correctly");
+        let mut sink =
+            AudioConsumerSink::build(&mut audio_consumer_proxy, 48000, 2, None, receiver)
+                .expect("builds correctly");
 
         let (mut sink_request_stream, _buffers) =
             expect_audio_consumer_sink_setup(&mut exec, &mut audio_consumer_request_stream, false);
@@ -953,5 +977,54 @@ pub(crate) mod tests {
             }
             x => panic!("Expected SendPacket request, got {:?}", x),
         };
+    }
+
+    #[test]
+    fn test_sink_buffer_reclaimed_and_fails_on_closed_channel() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (mut audio_consumer_proxy, mut audio_consumer_request_stream) =
+            create_proxy_and_stream::<AudioConsumerMarker>();
+        let (_sender, receiver) = mpsc::channel(1);
+
+        let mut sink =
+            AudioConsumerSink::build(&mut audio_consumer_proxy, 48000, 1, None, receiver)
+                .expect("builds correctly");
+
+        let complete =
+            exec.run_until_stalled(&mut audio_consumer_request_stream.select_next_some());
+        let sink_request_stream = match complete {
+            Poll::Ready(Ok(AudioConsumerRequest::CreateStreamSink {
+                stream_sink_request,
+                stream_type,
+                ..
+            })) => {
+                assert_eq!(stream_type.channels, 1);
+                stream_sink_request.into_stream()
+            }
+            x => panic!("expected CreateStreamSink request, got {:?}", x),
+        };
+
+        let payload = &[0x01, 0x02, 0x03, 0x04];
+        for _ in 0..NUM_BUFFERS {
+            assert!(sink.send_frame(payload, 0).is_ok());
+        }
+        assert_eq!(sink.buffers_free.len(), 0);
+
+        // Drop the server stream while all buffers are in-flight.
+        drop(sink_request_stream);
+
+        let mut write_fut = sink.write_all(payload);
+        let (waker, _) = new_count_waker();
+        let mut context = Context::from_waker(&waker);
+
+        let poll_result = write_fut.poll_unpin(&mut context);
+        assert_matches!(
+            poll_result,
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe
+        );
+        drop(write_fut);
+        // All buffers should have been returned to buffers_free instead of leaked.
+        assert_eq!(sink.buffers_free.len(), NUM_BUFFERS);
     }
 }
