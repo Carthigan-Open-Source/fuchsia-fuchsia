@@ -1098,6 +1098,7 @@ def check_testonly_dropped_from_gn(
             "fuchsia_unittest_package",
             "fuchsia_test_package",
             "fx_bootfs_files_package",
+            "fuchsia_prebuilt_package",
             "host_shac_test",
             "icu_assembly_input_bundle",
             "platform_artifacts",
@@ -1151,6 +1152,7 @@ def check_testonly_dropped_from_gn(
 NON_TESTONLY_EXEMPT_BAZEL_RULES = (
     "assembly_input_bundle",
     "cc_test_executable",
+    "fuchsia_prebuilt_package",
     "fuchsia_test_component",
     "fuchsia_unittest_component",
     "fuchsia_unittest_package",
@@ -1318,13 +1320,20 @@ def check_testonly_breaks_non_testonly_bazel_rdeps(
 # $PLANTER_CHANGE_BASE is preserved on the generated GN target (via `crate_name` on
 # `rustc_test` or `binary_name` on `rustc_binary` in BUILD.bazel).
 def check_custom_output_or_crate_name_dropped(
-    pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top
+    pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top, bt_name=None
 ):
     if not cur or cur_top is None:
         return None
     rust_bin_tmpls = ("rustc_test", "rustc_binary")
-    rust_lib_tmpls = ("rustc_library", "rustc_macro", "rustc_dylib", "rustc_staticlib")
+    rust_lib_tmpls = (
+        "rustc_library",
+        "rustc_macro",
+        "rustc_dylib",
+        "rustc_staticlib",
+        "fuchsia_driver_dml_rust_parser",
+    )
     cc_bin_tmpls = ("executable", "test", "cc_test_executable")
+    driver_bin_tmpls = ("fuchsia_cc_driver", "fuchsia_rust_driver")
     if tmpl in rust_bin_tmpls:
         base_vals = gn_top.get("output_name") or gn_top.get("name") or gn_top.get("crate_name")
         if not base_vals:
@@ -1412,6 +1421,33 @@ def check_custom_output_or_crate_name_dropped(
                 f"'{bazel_rel}' (and `binary_name = \"{expected}\"` on `fx_packaged_binary` "
                 f"when packaged; never `# @bazel2gn:raw_attribute:output_name`) and re-run "
                 f"`fx bazel2gn -d {pkg}`."
+            ),
+        }
+    if tmpl in driver_bin_tmpls and "output_name" in gn_top:
+        base_vals = gn_top.get("output_name", [])
+        if not base_vals or base_vals[0] == name:
+            return None
+        expected = base_vals[0]
+        if expected in cur_top.get("output_name", []):
+            return None
+        if not cur_top.get("output_name") and bt_name and (
+            bt_name == expected
+            or (tmpl == "fuchsia_rust_driver" and bt_name.replace("-", "_") == expected.replace("-", "_"))
+        ):
+            return None
+        return {
+            "source": "gn_attr_parity",
+            "category": "gn_custom_output_name_dropped",
+            "severity": "error",
+            "file": bazel_rel,
+            "line": bt_line,
+            "message": (
+                f'`{tmpl}("{name}")` in //{pkg} set `output_name = "{expected}"` in BUILD.gn '
+                f"at the change base, but the migrated target in '{gn_rel}' dropped it."
+            ),
+            "remediation": (
+                f'Set `output_name = "{expected}"` on `{bt_rule}(name = "{name}")` in '
+                f"'{bazel_rel}' and re-run `fx bazel2gn -d {pkg}`."
             ),
         }
     return None
@@ -1683,6 +1719,9 @@ CC_RULES = {
     "cc_binary",
     "fx_cc_test_binary",
     "cc_test",
+    "cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "devicetree_visitor",
 }
 CC_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".inl", ".inc", ".S")
 QUOTED_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
@@ -2024,6 +2063,7 @@ BAZEL_TEST_RULES = (
     "host_py_test",
     "host_go_test",
     "host_test",
+    "driver_bind_bytecode_test",
     "go_test",
     "golden_test",
 )
@@ -2031,8 +2071,18 @@ BAZEL_TEST_RULES = (
 
 # Match a GN target to its BUILD.bazel target by name, GN output_name, or identical source list.
 def match_bazel_target_for_gn(name, gn_top, before_targets, bazel_targets, top_vars=None):
+    gn_tmpl = before_targets.get(name, ("",))[0]
     bt = bazel_targets.get(name)
-    if bt:
+    if bt and not (
+        gn_tmpl in ("fuchsia_cc_driver", "fuchsia_rust_driver")
+        and bt[0]
+        in (
+            "driver_component",
+            "deprecated_do_not_use_legacy_dfv1_driver_component",
+            "fx_component",
+            "fx_test_component",
+        )
+    ):
         return name, bt
     for out_n in gn_top.get("output_name", []):
         if out_n in bazel_targets:
@@ -2330,7 +2380,13 @@ def parse_bazel_package_targets(bazel_path, bazel_rel):
             rule = call.func.id if isinstance(call.func, ast.Name) else None
             if not rule:
                 continue
-            if rule in ("rustc_test", "rust_test", "fx_test", "fx_unittest_package"):
+            if rule in (
+                "rustc_test",
+                "rust_test",
+                "fx_test",
+                "fx_unittest_package",
+                "driver_bind_bytecode_test",
+            ):
                 has_bazel_test_rule = True
             kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
             tname_node = kws.get("name")
@@ -2820,7 +2876,14 @@ for pkg in sorted(d for d in dirs if d):
                 if not bt:
                     continue
                 bt_rule, bt_line, bt_end_line, bt_kws = bt
-                cur = new_targets.get(name) or new_targets.get(bt_name)
+                cur_by_name = new_targets.get(name)
+                cur_by_bt = new_targets.get(bt_name)
+                if cur_by_bt and (
+                    not cur_by_name or (cur_by_name[0] != tmpl and cur_by_bt[0] == tmpl)
+                ):
+                    cur = cur_by_bt
+                else:
+                    cur = cur_by_name or cur_by_bt
                 cur_top = parse_gn_top_attrs(cur[2], after_top_lists) if cur else None
                 dropped_name = check_custom_output_or_crate_name_dropped(
                     pkg,
@@ -2833,6 +2896,7 @@ for pkg in sorted(d for d in dirs if d):
                     gn_top,
                     cur,
                     cur_top,
+                    bt_name=bt_name,
                 )
                 if dropped_name:
                     findings.append(dropped_name)

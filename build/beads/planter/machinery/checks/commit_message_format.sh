@@ -432,7 +432,7 @@ def check_unindexed_working_tree_test_packages(has_committed_head=False):
     )
     bz_test_rule_re = re.compile(
         r'\b(?:fx_unittest_package|fx_test|fx_unittest_component|fx_test_component|'
-        r'fx_cc_test_binary|fx_cc_test|cc_test|rustc_test)\s*\([^)]*?\bname\s*=\s*"([^"]+)"',
+        r'fx_cc_test_binary|fx_cc_test|cc_test|rustc_test|driver_bind_bytecode_test)\s*\([^)]*?\bname\s*=\s*"([^"]+)"',
         re.S,
     )
     for d in dirs:
@@ -447,7 +447,7 @@ def check_unindexed_working_tree_test_packages(has_committed_head=False):
             continue
         bz_names = [
             n for n in re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M)
-            if n not in ("tests", "host_tests")
+            if n not in ("tests", "target_tests", "host_tests")
         ]
         if not bz_names:
             continue

@@ -25,6 +25,7 @@ EXCLUDED_GLOBAL_DIRS = {
 
 BAZEL_TEST_RULES = {
     "cc_test",
+    "driver_bind_bytecode_test",
     "fx_cc_test_binary",
     "fx_test",
     "fx_test_component",

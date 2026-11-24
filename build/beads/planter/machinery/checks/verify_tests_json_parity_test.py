@@ -1895,6 +1895,70 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         self.assertEqual(h2, [])
         self.assertEqual(d2, [])
 
+    def test_18_case2_driver_bind_bytecode_test_exempt_from_gn_dual_copy(
+        self,
+    ) -> None:
+        before_gn = (
+            'driver_bind_rules("foo_bind") { tests = "tests.json" }\n'
+            'rustc_test("other_host_test") {}\n'
+        )
+        after_gn = (
+            'group("tests") { testonly = true }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'driver_bind_rules("foo_bind") {}\n'
+        )
+        after_bz = (
+            'driver_bind_bytecode_test(\n    name = "foo_bind_test",\n    bytecode = ":foo_bind",\n    test_specification = "tests.json",\n)\n'
+            'host_rustc_test(\n    name = "other_host_test",\n    srcs = ["lib.rs"],\n)\n'
+        )
+        states = {
+            "src/devices/foo": vtp.PackageState(
+                pkg_dir="src/devices/foo",
+                before_gn=before_gn,
+                after_gn=after_gn,
+                after_bazel=after_bz,
+            )
+        }
+        before_bind = [
+            _host_entry(
+                "host_x64/foo_bind_test",
+                "//src/devices/foo:foo_bind_test(//build/toolchain:host_x64)",
+                "//src/devices/foo:foo_bind_test",
+            )
+        ]
+        after_bind = [
+            _host_entry(
+                "@@//src/devices/foo:foo_bind_test",
+                "@@//src/devices/foo:foo_bind_test",
+                "//src/devices/foo:foo_bind_test",
+            )
+        ]
+        self.assertEqual(
+            vtp.verify_parity(before_bind, after_bind, states),
+            [],
+        )
+
+        # A regular host_rustc_test dropping its GN copy in Case 2 still fails.
+        before_rust = [
+            _host_entry(
+                "host_x64/other_host_test",
+                "//src/devices/foo:other_host_test(//build/toolchain:host_x64)",
+                "//src/devices/foo:other_host_test",
+            )
+        ]
+        after_rust = [
+            _host_entry(
+                "@@//src/devices/foo:other_host_test",
+                "@@//src/devices/foo:other_host_test",
+                "//src/devices/foo:other_host_test",
+            )
+        ]
+        rust_findings = vtp.verify_parity(before_rust, after_rust, states)
+        self.assertEqual(len(rust_findings), 1, rust_findings)
+        self.assertEqual(
+            rust_findings[0]["category"], "dual_build_gn_variant_dropped"
+        )
+
 
 def main() -> None:
     global _CHECKS_DIR

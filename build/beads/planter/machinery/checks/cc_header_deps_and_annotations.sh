@@ -392,7 +392,9 @@ def check_header_deps(d, rel, text):
 
 
 NON_TEST_CC_RULE_RE = re.compile(
-    r"^(fx_cc_library|fx_cc_binary|cc_library|cc_binary|fuchsia_cc_driver|"
+    r"^(fx_cc_library|fx_cc_binary|cc_library|cc_binary|cc_driver|"
+    r"deprecated_do_not_use_legacy_dfv1_cc_driver|devicetree_visitor|"
+    r"dml_parser_cc_library|fuchsia_cc_driver|"
     r"idk_cc_source_library\w*|idk_cc_shared_library\w*|idk_cc_static_library\w*|"
     r"idk_cc_binary_host_tool|cc_binary_host_tool)\(\s*$",
     re.M,
@@ -686,7 +688,8 @@ def _build_upstream_header_remediation(inc_pkg, up_bz_rel, rel_hdr, missing_in_g
 # Check #included headers omitted from hdrs (or skipped from GN public) in upstream packages.
 def check_undeclared_upstream_cc_headers(d, rel, text):
     cc_call_re = re.compile(
-        r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*)\(\s*$", re.M
+        r"^((?:fx_cc_|cc_|idk_cc_)[a-z0-9_]*|deprecated_do_not_use_legacy_dfv1_cc_driver|devicetree_visitor)\(\s*$",
+        re.M,
     )
     inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
     target_set = set(target_dirs)
@@ -1072,27 +1075,120 @@ def check_upstream_zx_host_public_deps(d, rel, text):
                 gn_src = gf.read()
         except OSError:
             gn_src = ""
-    has_host_surface = (
-        any(
-            tok in text
-            for tok in (
-                "host_rustc_test",
-                "host_cc_test",
-                "host_test",
-                "HOST_OS_CONSTRAINTS",
-            )
-        )
-        or "$host_toolchain" in gn_src
-        or "is_host" in gn_src
-    )
-    if not has_host_surface:
-        return
+
+    host_bazel_rules = {
+        "host_rustc_test",
+        "host_cc_test",
+        "host_test",
+        "host_go_test",
+        "host_py_test",
+        "wrap_host_rust_test",
+        "cc_binary_host_tool",
+        "rustc_binary_host_tool",
+        "go_binary_host_tool",
+        "py_binary_host_tool",
+        "idk_cc_binary_host_tool",
+        "idk_rustc_binary_host_tool",
+        "idk_go_binary_host_tool",
+        "ffx_plugin",
+        "ffx_tool",
+        "idk_ffx_tool",
+    }
+    gn_has_host = "$host_toolchain" in gn_src or "is_host" in gn_src
 
     dep_pkgs = set()
-    for lbl in re.findall(r'"//([A-Za-z0-9_./-]+)(?::[^"]*)?"', text):
-        pkg = lbl.strip("/")
-        if pkg and pkg not in target_dirs:
-            dep_pkgs.add(pkg)
+    parsed_ast = None
+    try:
+        parsed_ast = ast.parse(text, filename=rel)
+    except SyntaxError:
+        parsed_ast = None
+
+    if parsed_ast is not None:
+        local_edges = {}
+        ext_pkgs_by_target = {}
+        host_seed_targets = set()
+        untargeted_ext_pkgs = set()
+        for stmt in parsed_ast.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            rname = call.func.id if isinstance(call.func, ast.Name) else ""
+            if rname in ("load", "package", "exports_files", "licenses", "test_suite"):
+                continue
+            tname = None
+            is_host_target = rname in host_bazel_rules
+            local_refs = set()
+            ext_refs = set()
+            for kw in call.keywords:
+                if (
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    tname = kw.value.value
+                    continue
+                if kw.arg == "visibility":
+                    continue
+                if kw.arg == "target_compatible_with":
+                    tcw_seg = ast.get_source_segment(text, kw.value) or ""
+                    if "HOST_OS_CONSTRAINTS" in tcw_seg or "HOST_CONSTRAINTS" in tcw_seg:
+                        is_host_target = True
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        sval = sub.value.strip()
+                        if sval.startswith(":") and "(" not in sval:
+                            local_refs.add(sval[1:])
+                        elif d and sval.startswith(f"//{d}:") and "(" not in sval:
+                            local_refs.add(sval.split(":", 1)[1])
+                        elif sval.startswith("//"):
+                            pkg = sval[2:].split(":", 1)[0].strip("/")
+                            if pkg and pkg not in target_dirs:
+                                ext_refs.add(pkg)
+            if tname:
+                local_edges[tname] = local_refs
+                ext_pkgs_by_target[tname] = ext_refs
+                if is_host_target:
+                    host_seed_targets.add(tname)
+            elif is_host_target:
+                untargeted_ext_pkgs.update(ext_refs)
+
+        if not host_seed_targets and not untargeted_ext_pkgs and not gn_has_host:
+            return
+        if host_seed_targets or untargeted_ext_pkgs:
+            dep_pkgs.update(untargeted_ext_pkgs)
+            seen_local = set()
+            stack = list(host_seed_targets)
+            while stack:
+                cur_t = stack.pop()
+                if cur_t in seen_local:
+                    continue
+                seen_local.add(cur_t)
+                dep_pkgs.update(ext_pkgs_by_target.get(cur_t, ()))
+                for nxt in local_edges.get(cur_t, ()):
+                    if nxt not in seen_local:
+                        stack.append(nxt)
+        if gn_has_host:
+            for ext_set in ext_pkgs_by_target.values():
+                dep_pkgs.update(ext_set)
+    else:
+        has_host_surface = (
+            bool(
+                re.search(
+                    r"\b(?:host_rustc_test|host_cc_test|host_test)\s*\(|HOST_OS_CONSTRAINTS",
+                    text,
+                )
+            )
+            or gn_has_host
+        )
+        if not has_host_surface:
+            return
+        for lbl in re.findall(r'"//([A-Za-z0-9_./-]+)(?::[^"]*)?"', text):
+            pkg = lbl.strip("/")
+            if pkg and pkg not in target_dirs:
+                dep_pkgs.add(pkg)
+
+    if not dep_pkgs:
+        return
 
     zx_inc_re = re.compile(r'^\s*#\s*include\s*[<"](zircon/[^>"]+)[>"]', re.M)
     for dep_pkg in sorted(dep_pkgs):

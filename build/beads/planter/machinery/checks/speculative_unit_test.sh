@@ -57,6 +57,8 @@ RUST_CRATE_RULES = {
     "rust_library",
     "rust_binary",
     "rust_proc_macro",
+    "rust_driver",
+    "dml_parser_rust_library",
     "ffx_plugin",
     "ffx_tool",
     "idk_ffx_tool",

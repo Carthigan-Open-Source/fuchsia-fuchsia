@@ -172,6 +172,7 @@ GN_BAZEL_INPUT_TEMPLATES = {
 GN_PACKAGE_TEMPLATES = {
     "fuchsia_package",
     "fuchsia_package_with_single_component",
+    "fuchsia_driver_package",
 }
 GN_CONVERTIBLE_SYMMETRY_TEMPLATES = {
     "static_library",
@@ -185,6 +186,15 @@ GN_CONVERTIBLE_SYMMETRY_TEMPLATES = {
     "fidl",
     "fostr_fidl",
     "bind_library",
+    "driver_bind_rules",
+    "fuchsia_cc_driver",
+    "fuchsia_rust_driver",
+    "fuchsia_driver_component",
+    "fuchsia_driver_dml",
+    "fuchsia_driver_dml_cpp_parser",
+    "fuchsia_driver_dml_rust_parser",
+    "devicetree_visitor",
+    "dtb",
     "ffx_plugin",
     "ffx_tool",
     "sdk_source_set",
@@ -293,6 +303,8 @@ def find_folded_forwarding_groups(gn_text, old_map, new_map, bazel_names, pkg):
         if inner in new_map or inner in bazel_names:
             continue
         if outer not in new_map and outer not in bazel_names:
+            continue
+        if outer in new_map and new_map[outer][0] == {"group"}:
             continue
         if has_external_target_refs(pkg, inner):
             continue
@@ -1015,6 +1027,7 @@ for pkg in sorted(candidate_dirs):
     bazel_text = new_text(bazel_rel)
     old_bazel_text = old_text(bazel_rel)
     bazel_names = set(BAZEL_NAME.findall(blank_comments(bazel_text))) if bazel_text else set()
+    bazel_norm_names = {bn.replace("-", "_") for bn in bazel_names}
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
     old_cc_libs = bazel_cc_libraries(old_bazel_text) if old_bazel_text else {}
     has_bazel_host_tool = any(
@@ -1114,14 +1127,18 @@ for pkg in sorted(candidate_dirs):
                 and new_types == {"group"}
                 and old_types <= GN_BAZEL_INPUT_TEMPLATES | {"group"}
             )
-            # Check whether a GN fuchsia_package or fuchsia_package_with_single_component
-            # was migrated to fx_package in BUILD.bazel while retaining a thin
-            # bazel_fuchsia_package wrapper (or forwarding group) in BUILD.gn.
+            # Check whether a GN fuchsia_package, fuchsia_package_with_single_component,
+            # or fuchsia_driver_package was migrated to fx_package in BUILD.bazel while
+            # retaining a thin bazel_fuchsia_package / bazel_driver_package wrapper (or
+            # forwarding group) in BUILD.gn.
             is_fuchsia_package_conversion = (
                 bool(bazel_text)
-                and new_types <= {"bazel_fuchsia_package", "group"}
+                and new_types <= {"bazel_fuchsia_package", "bazel_driver_package", "group"}
                 and old_types <= GN_PACKAGE_TEMPLATES | {"group"}
-                and any("bazel_fuchsia_package" in t for t, _ in new.values())
+                and any(
+                    t & {"bazel_fuchsia_package", "bazel_driver_package"}
+                    for t, _ in new.values()
+                )
             )
             # Check whether a rustc_library_with_features template expanded into explicit
             # rustc_library targets for the base target and all feature_sets variants.
@@ -1347,6 +1364,17 @@ for pkg in sorted(candidate_dirs):
         elif (
             bazel_text
             and name not in bazel_names
+            and not (
+                name.replace("-", "_") in bazel_norm_names
+                and (
+                    after is None
+                    or any(
+                        k.replace("-", "_") == name.replace("-", "_") and new[k][0] == old_types
+                        for k in new
+                    )
+                )
+                and not has_external_target_refs(pkg, orig_name)
+            )
             and (old_types <= GN_CONVERTIBLE_SYMMETRY_TEMPLATES)
             and not is_testonly_target(before, name)
         ):

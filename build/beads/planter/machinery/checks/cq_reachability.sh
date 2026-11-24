@@ -77,6 +77,7 @@ TEST_RULES = {
     "fx_cc_test_binary",
     "go_test",
     "golden_test",
+    "driver_bind_bytecode_test",
     "host_go_test",
     "host_rustc_test",
     "python_host_test",
@@ -147,6 +148,7 @@ HOST_TEST_RULES = {
     "host_cc_test",
     "host_test",
     "wrap_host_rust_test",
+    "driver_bind_bytecode_test",
     "golden_test",
 }
 # The GN copy bazel2gn generates for a test runs the GN build of the test, so it never stands
@@ -813,7 +815,10 @@ def is_cross_pkg_bazel_suite(pkg, suite_name):
 
 # Check whether an aggregation BUILD.bazel test_suite already aggregates tests from td's
 # child subtree under anc_pkg (or td is a direct child of anc_pkg).
-def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
+def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td, _seen_suites=frozenset()):
+    if (anc_pkg, anc_suite) in _seen_suites:
+        return False
+    _next_seen = _seen_suites | {(anc_pkg, anc_suite)}
     in_scope_pkgs = set(target_dirs) | {td}
     base_suites = base_bazel_suites_of(anc_pkg)
     suite_is_new_at_base = anc_suite not in base_suites
@@ -858,7 +863,7 @@ def ancestor_suite_covers_subtree(anc_pkg, anc_suite, td):
         return True
     if suite_is_new_at_base or not member_pkgs:
         if any(
-            ancestor_suite_covers_subtree(anc_pkg, other_s, td)
+            ancestor_suite_covers_subtree(anc_pkg, other_s, td, _next_seen)
             for other_s in base_suites
             if other_s != anc_suite
         ):
@@ -1075,7 +1080,7 @@ def external_package_suite_refs(td):
         for s_name, members in bazel_suites_of(agg_pkg).items():
             for lbl in members or []:
                 sp = split_label(lbl, agg_pkg)
-                if sp == (td, "tests"):
+                if sp and sp[0] == td and sp[1] in ("tests", "target_tests"):
                     target_refs.append((agg_pkg, s_name))
                 elif sp == (td, "host_tests"):
                     host_refs.append((agg_pkg, s_name))
@@ -1092,7 +1097,10 @@ def preferred_ancestor_area_suite(td, param, has_both_kinds=False):
         return None
     if not has_both_kinds:
         td_suites = bazel_suites_of(td)
-        has_both_kinds = "tests" in td_suites and "host_tests" in td_suites
+        has_both_kinds = (
+            ("tests" in td_suites or "target_tests" in td_suites)
+            and "host_tests" in td_suites
+        )
     other_param = "host_tests" if param == "target_tests" else "target_tests"
     other_anc = nearest_ancestor_test_suite(td, other_param) if has_both_kinds else None
     # Prefer an ancestor directory that already directly references td first so both
@@ -6695,9 +6703,11 @@ for td in effective_target_dirs:
         # Check if this test target (or test attribute) has `# @bazel2gn:skip` in BUILD.bazel
         # (so bazel2gn does not generate a GN copy; migration_sanity.sh validates the skip).
         no_gn_equivalents = {
+            "driver_bind_bytecode_test",
             "fx_test_component",
             "fx_test_component_with_expectations",
             "fx_unittest_component",
+            "golden_test",
             "host_cc_test",
             "host_py_test",
             "host_shac_test",
@@ -7454,7 +7464,7 @@ for td in effective_target_dirs:
                         (f_name == t_name and t_name not in suites)
                         or (
                             f_name in suites
-                            and f_name not in ("tests", "host_tests")
+                            and f_name not in ("tests", "target_tests", "host_tests")
                             and t_name in members(f_name, set())
                         )
                     )
@@ -7676,9 +7686,14 @@ for td in effective_target_dirs:
                 ),
             })
 
-    # Verify that when a package defines both "tests" and "host_tests", both are
-    # referenced in the same aggregation package (same BUILD.bazel file).
-    if "tests" in suites and "host_tests" in suites:
+    # Verify that when a package defines both a device suite ("tests" or "target_tests")
+    # and "host_tests", both are referenced in the same aggregation package (same BUILD.bazel file).
+    pkg_target_suite = (
+        "tests"
+        if "tests" in suites
+        else ("target_tests" if "target_tests" in suites else None)
+    )
+    if pkg_target_suite and "host_tests" in suites:
         ext_t_refs, ext_h_refs = external_package_suite_refs(td)
         ext_t_pkgs = {p for p, _ in ext_t_refs}
         ext_h_pkgs = {p for p, _ in ext_h_refs}
@@ -7687,7 +7702,7 @@ for td in effective_target_dirs:
                 p
                 for p, s in ext_t_refs
                 if any(
-                    split_label(lbl, p) == (td, "tests")
+                    split_label(lbl, p) in ((td, "tests"), (td, "target_tests"))
                     for lbl in (base_bazel_suite_members(p).get(s) or [])
                 )
             }
@@ -7722,7 +7737,7 @@ for td in effective_target_dirs:
                         other_suite = next(
                             s for p, s in ext_t_refs if p == best_t
                         )
-                        moved_suite = "tests"
+                        moved_suite = pkg_target_suite
                         canon_suite_default = _matching_area_suite_name(
                             canon_pkg, "target_tests"
                         )
@@ -7741,7 +7756,7 @@ for td in effective_target_dirs:
                         existing_wired_gn_suite_name(canon_pkg) or "bazel_tests"
                     )
                     rem_text = (
-                        f"Reference both `\"//{td}:tests\"` and `\"//{td}:host_tests\"` in the "
+                        f"Reference both `\"//{td}:{pkg_target_suite}\"` and `\"//{td}:host_tests\"` in the "
                         f"same aggregation package '{canon_bz}': remove "
                         f"`\"//{td}:{moved_suite}\"` from `test_suite(name = \"{other_suite}\")` "
                         f"in '{other_bz}', create or update "
@@ -7755,7 +7770,7 @@ for td in effective_target_dirs:
                     )
                 else:
                     rem_text = (
-                        f"Reference both `\"//{td}:tests\"` and `\"//{td}:host_tests\"` in the "
+                        f"Reference both `\"//{td}:{pkg_target_suite}\"` and `\"//{td}:host_tests\"` in the "
                         f"same aggregation package (either '{t_bz_rel}' or '{h_bz_rel}'): "
                         "consolidate both into one aggregation `BUILD.bazel` file (creating "
                         "or updating the companion aggregation `test_suite()` there and in "
@@ -7769,11 +7784,11 @@ for td in effective_target_dirs:
                     "severity": "error",
                     "file": bazel_rel,
                     "line": min(
-                        suite_lines.get("tests", 1),
+                        suite_lines.get(pkg_target_suite, 1),
                         suite_lines.get("host_tests", 1),
                     ),
                     "message": (
-                        f"Package '//{td}' exposes both '//{td}:tests' (referenced in "
+                        f"Package '//{td}' exposes both '//{td}:{pkg_target_suite}' (referenced in "
                         f"'{t_bz_rel}', {t_pkg_label}) and '//{td}:host_tests' (referenced in "
                         f"'{h_bz_rel}', {h_pkg_label}), splitting its test suites across "
                         "different aggregation packages."

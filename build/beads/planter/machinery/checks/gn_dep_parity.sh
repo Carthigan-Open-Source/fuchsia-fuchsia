@@ -84,6 +84,7 @@ GN_DEP_ATTRS = (
     "data_deps",
     "non_test_deps",
     "source_deps",
+    "driver_components",
 )
 LINK_ATTRS = ("public_configs", "all_dependent_configs", "libs", "complete_static_lib")
 FORWARDING_ONLY_ATTRS = {"public_deps", "deps", "visibility", "testonly"}
@@ -910,6 +911,8 @@ def resolve(label, now=False):
             "shared_library",
             "sdk_shared_library",
             "loadable_module",
+            "fuchsia_cc_driver",
+            "fuchsia_rust_driver",
             "rustc_dylib",
             "rustc_cdylib",
         ) or (
@@ -2117,6 +2120,19 @@ for pkg in sorted(candidate_dirs):
             )
             if is_migrated_test_or_group_dep(info, in_gn_now):
                 continue
+            # A GN `driver_bind_rules(tests = ...)` host test removed from `group("tests")`
+            # when migrated to `driver_bind_bytecode_test` in BUILD.bazel runs via Bazel
+            # `host_tests` (`driver_bind_bytecode_test` has no GN equivalent).
+            if tmpl == "group" and info is None and not in_gn_now and exists_now:
+                dep_bz = gn_code(new_text(f"{dep_pkg}/BUILD.bazel") or "")
+                dep_tname = split(label)[1]
+                if re.search(
+                    r"\bdriver_bind_bytecode_test\s*\([^)]*?\bname\s*=\s*\"%s\""
+                    % re.escape(dep_tname),
+                    dep_bz,
+                    re.S,
+                ):
+                    continue
             # A file-staging `resource` / `resource_group` / `host_test_data` dependency moved
             # from a compiled binary/test target to its companion component/package target in
             # the same package (because Bazel binary rules reject resource groups) is preserved.
@@ -2269,10 +2285,13 @@ for pkg in sorted(candidate_dirs):
         "rustc_dylib",
         "rustc_cdylib",
         "rustc_staticlib",
+        "fuchsia_rust_driver",
+        "fuchsia_driver_dml_rust_parser",
     }
     implicit_rust_deps = {
         "//src/lib/fuchsia:fuchsia",
         "//src/lib/dso/rust:rust",
+        "//src/devices/bin/driver_runtime:driver_runtime",
         "//sdk/rust/zx:zx",
         "//build/config/rust:proc_macro_test",
     }

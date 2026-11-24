@@ -97,7 +97,11 @@ emit findings to re-litigate rules owned by passing checks:
      `fx_cc_binary`, `fx_cc_test_binary`, `cc_binary`, `rustc_library`, `rustc_binary`,
      `rustc_proc_macro`, `go_library`, `go_binary`, `py_library`, `py_zipapp_binary`, `py_binary`,
      `fidl_library`, `zither_fidl_library`, `fuchsia_structured_config_rust_lib`,
-     `fx_component_manifest`, `fx_compiled_manifest`, `fx_component`, `ffx_plugin`, `idk_cc_*`),
+     `fx_component_manifest`, `fx_compiled_manifest`, `fx_component`, `cc_driver`, `rust_driver`,
+     `deprecated_do_not_use_legacy_dfv1_cc_driver`,
+     `deprecated_do_not_use_legacy_dfv1_driver_component`, `driver_component`,
+     `driver_bind_bytecode`, `dml_outputs`, `dml_parser_cc_library`, `dml_parser_rust_library`,
+     `devicetree_visitor`, `dtb`, `ffx_plugin`, `idk_cc_*`),
      test binary, or test package left hand-written above `## BAZEL2GN SENTINEL` in `BUILD.gn` or
      annotated with `# @bazel2gn:skip` in `BUILD.bazel` (including partial migrations that leave
      targets or tests above the sentinel due to unmigrated external dependencies; when out-of-scope
@@ -130,7 +134,7 @@ emit findings to re-litigate rules owned by passing checks:
        the sentinel via `fx bazel2gn`).
 2. **Case 1 (Full Removal) vs. Case 2 (Dual-Build Sentinel)**:
    - **Case 1**: When all non-test targets have no remaining GN consumers and all tests are exposed
-     via a package `test_suite(name = "tests" | "host_tests")` wired into an area's aggregation
+     via a package `test_suite(name = "tests" | "target_tests" | "host_tests")` wired into an area's aggregation
      `test_suite()` (with `"tests"` and `"host_tests"` from the same package referenced in the
      same aggregation package / `BUILD.bazel` file), `BUILD.gn` is deleted (`git rm`) and callers updated.
    - **Case 2 (`## BAZEL2GN SENTINEL`)**: When `BUILD.gn` is kept for GN consumers or GN-only
@@ -271,7 +275,11 @@ emit findings to re-litigate rules owned by passing checks:
      which case retaining `fuchsia_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` with its
      `//bundles/assembly/bazel_inputs/<pkg>` bridge intact and omitting the non-test `fx_package`
      (and any unreferenced `fx_packaged_binary`) from `BUILD.bazel` while migrating binaries,
-     manifests, components, and tests in `BUILD.bazel` synced via `bazel2gn` is valid and must pass.
+     manifests, components, and tests in `BUILD.bazel` synced via `bazel2gn` is valid and must pass
+     (likewise, for drivers consumed by `boards/*` or `vendor/*` `board_input_bundle`s, retaining
+     `fuchsia_driver_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` and `# @bazel2gn:skip`
+     `fuchsia_prebuilt_package` in `BUILD.bazel` while syncing driver/DML/bind/component/tests via
+     `bazel2gn` is valid and must pass).
      When cutting over an assembly package to a non-testonly `assembly_input_bundle` in
      `//bundles/assembly/BUILD.bazel`, dropping `testonly = True` on the `fx_package`, its packaged
      components/manifests/binaries, any `bazel_fuchsia_package` bridge, and its transitive in-tree
@@ -308,9 +316,14 @@ emit findings to re-litigate rules owned by passing checks:
         attributes), paired with a hand-written `<pkg>-gn` package above the sentinel wrapping the
         unskipped generated test binary.
      3. A host test sets runtime `data`, `test_data`, or `test_label`.
-     4. The rule is an unsupported test binary rule (`cc_test`, `host_cc_test`, `host_py_test`,
-        `host_shac_test`, `host_test`) or a `rustc_test` with cross-package `srcs`/`crate` or
-        conflicting `rustc_env`, or the skip was pre-existing at `$PLANTER_CHANGE_BASE`.
+     4. The rule is an unsupported test binary rule (`cc_test`, `driver_bind_bytecode_test`,
+        `host_cc_test`, `host_py_test`, `host_shac_test`, `host_test`; note `bazel2gn` skips
+        `driver_bind_bytecode_test` automatically without `# @bazel2gn:skip` and omits `tests`
+        from generated `driver_bind_rules`, so removing `:..._bind_test` from `group("tests")`
+        when exported via `host_tests` is required, and `rust_driver` unit tests attach via
+        `rustc_test(crate = ":<name>_cdylib", link_deps = ["//src/devices/bin/driver_runtime"])`)
+        or a `rustc_test` with cross-package `srcs`/`crate` or conflicting `rustc_env`, or the
+        skip was pre-existing at `$PLANTER_CHANGE_BASE`.
      5. The comment directly above `# @bazel2gn:skip` starts with
         `# Needs reviewer attention (bazel2gn skip):` (dual-testing cost or infra-incompatibility
         exception, e.g. `testsharder` `duplicatedShardNames` under `use_test_pilot`, surfaced for

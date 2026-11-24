@@ -117,7 +117,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `bazel2gn`; move any GN `sources` into a companion `fx_cc_library(..., alwayslink = True)` in
   `deps`; never use `# @bazel2gn:skip` `fx_cc_library` or `linkshared = True`, which is only for
   standalone `dlopen()` test `.so` fixtures), system libraries to `fx_cc_shared_library_zx`, and
-  drivers to `fuchsia_cc_driver`.
+  drivers to `cc_driver` (or `deprecated_do_not_use_legacy_dfv1_cc_driver` for allowlisted
+  `legacy = true` DFv1 drivers; see §5).
 - **Platform constraints**: Only `if (is_fuchsia)`/`assert(is_fuchsia)` targets, packaged device
   `rustc_test`s, or unguarded Zircon/FIDL headers (comment why) set
   `target_compatible_with = ["@platforms//os:fuchsia"]` (never unguarded dual-built libs/binaries).
@@ -232,11 +233,42 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `//build/bazel/rules/components:fx_component.bzl` (use `fx_component_manifest` for packaged
   `fx_component`s; update `//tools/cmc/build/restricted_features` for `restricted_features`).
 
-### 5. Fuchsia Packages (`fx_package`), `ffx_plugin` & `ffx_tool`
+### 5. Fuchsia Packages (`fx_package`), Drivers, `ffx_plugin` & `ffx_tool`
 - Rules: `fx_package`, `fx_packaged_binary`, `resource`, `resource_group`, `resource_tree`,
   `fuchsia_package_resource_collection` (`//build/bazel/rules/packages:*`; keep GN `sources` +
   `outputs = [".../{{source_file_part}}"]` on `resource()`), `fx_component`, `fx_component_manifest`
   (`//build/bazel/rules/components:fx_component.bzl`).
+- **Drivers, DML, bind bytecode & devicetree**:
+  - Rules (all `bazel2gn`-convertible except `driver_bind_bytecode_test`): `cc_driver`
+    (`//build/bazel/rules/drivers:cc_driver.bzl`), `rust_driver`
+    (`//build/bazel/rules/drivers:rust_driver.bzl`; unit tests use
+    `rustc_test(crate = ":<name>_cdylib", link_deps = ["//src/devices/bin/driver_runtime"])`),
+    `driver_component` (`//build/bazel/rules/drivers:driver_component.bzl`, passing `:<driver>` and
+    `:<bind>` directly in `deps` without `fx_packaged_binary`, plus `manifest` + `includes` or
+    `dml`), `dml_outputs` (`//build/bazel/rules/drivers:dml_outputs.bzl`),
+    `dml_parser_{cc,rust}_library` (`//build/bazel/rules/drivers:dml_parser_{cc,rust}_library.bzl`;
+    GN `dml_label` -> `dml`), `driver_bind_bytecode`
+    (`//build/bazel/rules/bind:driver_bind_bytecode.bzl`; GN `rules` -> `src`, `dml_label` -> `dml`,
+    `bind_output`, `disable_autobind`), `driver_bind_bytecode_test`
+    (`//build/bazel/rules/bind:driver_bind_bytecode_test.bzl`; `bytecode`, `test_specification`, no
+    `# @bazel2gn:skip`, wired to `host_tests`), `devicetree_visitor`, and `dtb`
+    (`//build/bazel/rules/devicetree:*`). For `legacy = true` DFv1 drivers, use
+    `deprecated_do_not_use_legacy_dfv1_{cc_driver,driver_component}`
+    (`//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl`) ONLY when `"//<dir>"` is in
+    `DEPRECATED_LEGACY_DFV1_PACKAGES` in `//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl`; if
+    not allowlisted, never edit `legacy_dfv1_allowlist.bzl`—abort with `modified_files: []`,
+    `macro_change_needed: true`.
+  - **Driver packaging (Case 1 AIB vs. Case 2 BIB)**: Drivers consumed only by `//bundles/assembly`
+    AIBs migrate Case 1 (`fx_package(components = [":<comp>"], package_repository_name =
+    "fuchsia.com")`, wire `//bundles/assembly/BUILD.bazel`, delete `bazel_inputs` and `BUILD.gn` via
+    two-phase cutover, and wire `target_tests`/`tests` and `host_tests` to area aggregation such as
+    `//src/devices:{target_tests,host_tests}`). Drivers whose package is consumed by `boards/*` or
+    `vendor/*` `board_input_bundle`s (often having `fuchsia_prebuilt_package` in `BUILD.bazel`)
+    migrate Case 2 (`bazel2gn` dual-build of driver/DML/bind/component/tests, keeping
+    `fuchsia_driver_package` above `## BAZEL2GN SENTINEL`, keeping `# @bazel2gn:skip`
+    `fuchsia_prebuilt_package` in `BUILD.bazel`, and removing `:..._bind_test` from `group("tests")`
+    since `driver_bind_bytecode_test` runs in Bazel via `host_tests`). Drivers consumed at
+    component/bind granularity by GN packages also migrate Case 2 via `fx bazel2gn`.
 - **Manifests & packaged binaries**: Set `component_name` on `fx_component_manifest` (or
   `fx_unittest_component`; never on `fx_component` or `fx_test_component`) matching GN (`<n>` for
   `fuchsia_component`, `package_name` for `fuchsia_package_with_single_component`) and list shards in
@@ -263,8 +295,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   its packaged targets/bridge, and in-scope `testonly` deps (keep `bazel_inputs` only if
   out-of-scope `testonly` deps block it and no reviewer asked to drop `testonly`). Omit
   `## BAZEL2GN SENTINEL` when only GN-only targets remain.
-- **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_test_package`,
-  `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and adding a Bazel package
+- **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_driver_package`,
+  `fuchsia_test_package`, `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and
+  adding a Bazel package
   with the same package name, replacing such a GN package with a `bazel_fuchsia_package` bridge
   of the same label, unrolling a GN `template()` that defines packages into Bazel packages, or
   replacing a `//bundles/assembly/bazel_inputs/...` label in `//bundles/assembly/BUILD.bazel`, is

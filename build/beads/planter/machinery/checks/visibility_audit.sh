@@ -1575,7 +1575,7 @@ for rel_path in sorted(candidate_files):
                             suite_has_cross_pkg_member = True
                             break
         is_exposable_test_suite = is_test_suite_rule and (
-            target_name in ("tests", "host_tests")
+            target_name in ("tests", "target_tests", "host_tests")
             or suite_has_cross_pkg_member
         )
         is_individual_test_rule = (

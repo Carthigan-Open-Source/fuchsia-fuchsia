@@ -2,8 +2,9 @@
 
 Use when the package retains `BUILD.gn`.
 - **Sentinel & `fx bazel2gn`**: `BUILD.bazel` is the source of truth for all `bazel2gn`-convertible
-  targets (libraries, binaries, FIDL, structured configs, `fx_component`, `fx_component_manifest`,
-  `fx_compiled_manifest`, `ffx_plugin`, and tests). Delete their manual definitions above
+  targets (libraries, binaries, drivers, DML, bind bytecode, devicetree, FIDL, structured configs,
+  `fx_component`, `fx_component_manifest`, `fx_compiled_manifest`, `driver_component`, `ffx_plugin`,
+  and tests). Delete their manual definitions above
   `## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##` in `BUILD.gn`, never hand-edit below the
   sentinel, and run `fx bazel2gn -d <dir>` after every `BUILD.bazel` edit.
 - **GN-only attributes**: Preserve `exclude_toolchain_tags`, `concurrent_jobs`, toolchain-qualified
@@ -24,7 +25,7 @@ Use when the package retains `BUILD.gn`.
   may be proposed directly for Gerrit review with `Skipped-Dual-Tests: //<dir>:<target>` and a
   numeric `Bug: <id>` footer for human `Test-Drop-Verified +1` sign-off, including when dual-running
   device test copies triggers `testsharder` `duplicatedShardNames` under `use_test_pilot`).
-- **Wiring tests**: Define `test_suite(name = "tests" | "host_tests",
+- **Wiring tests**: Define `test_suite(name = "tests" | "target_tests" | "host_tests",
   tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
   explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`, and keeping
   individual test targets private; if modifying an existing `test_suite()` that had an empty `tests`

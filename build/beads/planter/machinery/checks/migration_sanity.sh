@@ -296,10 +296,32 @@ for _opt_dso_rule in ("rustc_cdylib", "fuchsia_cc_dso", "fuchsia_rust_dso", "bin
     if _opt_dso_rule in KNOWN_BAZEL2GN_RULES:
         CONVERTIBLE_BAZEL_RULES.add(_opt_dso_rule)
         CONVERTIBLE_GN_TEMPLATES.add(_opt_dso_rule)
+_OPT_DRIVER_AND_DEVICETREE_RULES = {
+    "cc_driver": "fuchsia_cc_driver",
+    "rust_driver": "fuchsia_rust_driver",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver": "fuchsia_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",
+    "driver_component": "fuchsia_driver_component",
+    "driver_bind_bytecode": "driver_bind_rules",
+    "dml_outputs": "fuchsia_driver_dml",
+    "dml_parser_cc_library": "fuchsia_driver_dml_cpp_parser",
+    "dml_parser_rust_library": "fuchsia_driver_dml_rust_parser",
+    "devicetree_visitor": "devicetree_visitor",
+    "dtb": "dtb",
+}
+for _opt_bzl_rule, _opt_gn_tmpl in _OPT_DRIVER_AND_DEVICETREE_RULES.items():
+    if not KNOWN_BAZEL2GN_RULES or _opt_bzl_rule in KNOWN_BAZEL2GN_RULES:
+        CONVERTIBLE_BAZEL_RULES.add(_opt_bzl_rule)
+        CONVERTIBLE_GN_TEMPLATES.add(_opt_gn_tmpl)
 # Bazel manifest rules bazel2gn converts, and their GN templates.
 FX_MANIFEST_RULE_TO_GN = {
     "fx_component_manifest": "fuchsia_component_manifest",
     "fx_compiled_manifest": "cm",
+}
+FX_COMPONENT_RULE_TO_GN = {
+    "fx_component": "fuchsia_component",
+    "driver_component": "fuchsia_driver_component",
+    "deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",
 }
 
 # A hand-written GN test above the sentinel either duplicates the GN copy bazel2gn generates
@@ -319,6 +341,7 @@ BAZEL_TEST_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "driver_bind_bytecode_test",
     "golden_test",
 }
 UNSUPPORTED_TEST_BINARY_RULES = {
@@ -328,6 +351,7 @@ UNSUPPORTED_TEST_BINARY_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "driver_bind_bytecode_test",
     "golden_test",
 }
 COMMENT_REASON_RE = re.compile(r"^#(?!\s*@bazel2gn\b)\s*\S")
@@ -343,7 +367,7 @@ SDK_DUAL_TESTED_BAZEL_RULES = {
     "idk_cc_static_library_zx",
 }
 # Attributes whose labels name the code a test exercises.
-TUT_REF_ATTRS = {"deps", "crate", "unit_tests", "binary", "binary_name", "embed", "implementation_deps", "test_deps"}
+TUT_REF_ATTRS = {"deps", "crate", "unit_tests", "binary", "binary_name", "bytecode", "embed", "implementation_deps", "test_deps"}
 NEEDS_ATTENTION_RE = re.compile(r"^#\s*Needs reviewer attention \(bazel2gn skip\):", re.IGNORECASE)
 
 EXCLUDED_GLOBAL_DIRS = (
@@ -1682,6 +1706,7 @@ def is_bazel_only_private_test_dep(
                     "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "bazel_fuchsia_package",
+                    "bazel_driver_package",
                 )
                 and ref_pat.search(pbody)
             ):
@@ -3783,6 +3808,16 @@ for pkg_dir in sorted(candidate_dirs):
     for t in bazel_targets:
         if t["rule"] == "fx_unittest_package":
             packaged_binaries.update(t.get("unit_tests_refs", []))
+        elif (
+            t["rule"] in ("driver_component", "deprecated_do_not_use_legacy_dfv1_driver_component")
+            and t["skip_line"] is not None
+        ):
+            for r in t.get("dep_refs", ()):
+                if not any(
+                    other["skip_line"] is None and r in other.get("gn_dep_refs", ())
+                    for other in bazel_targets
+                ):
+                    packaged_binaries.add(r)
     # Treat host binaries wrapped by a pre-sentinel bazel_host_tool() or
     # bazel_ffx_tool() target as Bazel-only packaged binaries so `# @bazel2gn:skip`
     # on the underlying host binary in BUILD.bazel is allowed even when the GN
@@ -3798,10 +3833,16 @@ for pkg_dir in sorted(candidate_dirs):
                         packaged_binaries.add(bt_lbl[1:])
                     elif bt_lbl.startswith(f"//{pkg_dir}:"):
                         packaged_binaries.add(bt_lbl[len(f"//{pkg_dir}:") :])
+    _manifest_owner_rules = (
+        "fx_component",
+        "fuchsia_structured_config_rust_lib",
+        "driver_component",
+        "deprecated_do_not_use_legacy_dfv1_driver_component",
+    )
     converted_manifest_refs = {
         r
         for t in bazel_targets
-        if t["rule"] in ("fx_component", "fuchsia_structured_config_rust_lib")
+        if t["rule"] in _manifest_owner_rules
         and t["skip_line"] is None
         for r in t.get("gn_dep_refs", ())
     }
@@ -3809,7 +3850,7 @@ for pkg_dir in sorted(candidate_dirs):
         r
         for t in bazel_targets
         if t["rule"] == "fx_test_component"
-        or (t["rule"] in ("fx_component", "fuchsia_structured_config_rust_lib") and t["skip_line"] is not None)
+        or (t["rule"] in _manifest_owner_rules and t["skip_line"] is not None)
         for r in t.get("dep_refs", ())
     }
     auto_skipped_manifests = {
@@ -4005,6 +4046,7 @@ for pkg_dir in sorted(candidate_dirs):
                 "bazel_py_host_tool",
                 "bazel_ffx_tool",
                 "bazel_fuchsia_package",
+                "bazel_driver_package",
             }
         ):
             return
@@ -4050,7 +4092,30 @@ for pkg_dir in sorted(candidate_dirs):
             "//build/rust/rustc_macro.gni": ("rustc_macro",),
             "//build/rust/rustc_dylib.gni": ("rustc_dylib",),
             "//build/rust/rustc_bindgen.gni": ("rustc_bindgen", "rustc_bindgen_golden"),
-            "//build/bind/bind.gni": ("bind_library",),
+            "//build/bind/bind.gni": ("bind_library", "driver_bind_rules"),
+            "//build/devicetree/devicetree.gni": ("dtb",),
+            "//build/devicetree/devicetree_visitor.gni": ("devicetree_visitor",),
+            "//build/drivers/dml.gni": (
+                "fuchsia_driver_dml",
+                "fuchsia_driver_dml_cpp_parser",
+                "fuchsia_driver_dml_rust_parser",
+            ),
+            "//build/drivers/fuchsia_driver.gni": (
+                "fuchsia_cc_driver",
+                "fuchsia_rust_driver",
+            ),
+            "//build/drivers/fuchsia_driver_component.gni": ("fuchsia_driver_component",),
+            "//build/drivers.gni": (
+                "bind_library",
+                "driver_bind_rules",
+                "fuchsia_driver_dml",
+                "fuchsia_driver_dml_cpp_parser",
+                "fuchsia_driver_dml_rust_parser",
+                "fuchsia_cc_driver",
+                "fuchsia_rust_driver",
+                "fuchsia_driver_component",
+                "fuchsia_driver_package",
+            ),
             "//build/fidl/fidl.gni": ("fidl",),
             "//build/go/go_library.gni": ("go_library",),
             "//build/go/go_binary.gni": ("go_binary",),
@@ -4700,6 +4765,7 @@ for pkg_dir in sorted(candidate_dirs):
                     "bazel_py_host_tool",
                     "bazel_ffx_tool",
                     "bazel_fuchsia_package",
+                    "bazel_driver_package",
                 )
                 and bool(
                     re.search(
@@ -4727,7 +4793,13 @@ for pkg_dir in sorted(candidate_dirs):
                     CONVERTIBLE_GN_TEMPLATES
                     | GN_TEST_TEMPLATES
                     | set(GN_TEST_PACKAGE_TEMPLATES)
-                    | {"fuchsia_package", "fuchsia_package_with_single_component", "fuchsia_component"}
+                    | {
+                        "fuchsia_package",
+                        "fuchsia_package_with_single_component",
+                        "fuchsia_driver_package",
+                        "fuchsia_component",
+                        "fuchsia_driver_component",
+                    }
                 )
                 or GN_ONLY_ATTR_RE.search(gn_info["pre_targets"][tname][2])
                 or is_internal_category_gn_sdk_target(
@@ -4748,7 +4820,7 @@ for pkg_dir in sorted(candidate_dirs):
             ):
                 continue  # bazel2gn cannot emit its GN template or GN-only attributes (see gn_attr_parity / gn_target_type_parity).
             if (
-                (rule in FX_MANIFEST_RULE_TO_GN or rule == "fx_component")
+                (rule in FX_MANIFEST_RULE_TO_GN or rule in FX_COMPONENT_RULE_TO_GN)
                 and not in_pre_gn
                 and not ref_in_pre_gn
                 and tname not in gn_info.get("post_targets", {})
@@ -4759,7 +4831,12 @@ for pkg_dir in sorted(candidate_dirs):
                     other["name"] != tname
                     and other["skip_line"] is None
                     and (
-                        other["rule"] in ("fx_component", "fuchsia_structured_config_rust_lib")
+                        other["rule"] in (
+                            "fx_component",
+                            "driver_component",
+                            "deprecated_do_not_use_legacy_dfv1_driver_component",
+                            "fuchsia_structured_config_rust_lib",
+                        )
                         or (rule == "fx_compiled_manifest" and other["rule"] in CONVERTIBLE_BAZEL_RULES)
                     )
                     and tname in other.get("gn_dep_refs", ())
@@ -4789,8 +4866,10 @@ for pkg_dir in sorted(candidate_dirs):
                         f"above `## BAZEL2GN SENTINEL` in '{gn_rel}', and re-run "
                         f"`fx bazel2gn -d {pkg_dir}`."
                     )
-                elif rule in FX_MANIFEST_RULE_TO_GN or rule == "fx_component":
-                    gn_comp_tmpl = FX_MANIFEST_RULE_TO_GN.get(rule, "fuchsia_component")
+                elif rule in FX_MANIFEST_RULE_TO_GN or rule in FX_COMPONENT_RULE_TO_GN:
+                    gn_comp_tmpl = FX_MANIFEST_RULE_TO_GN.get(
+                        rule, FX_COMPONENT_RULE_TO_GN.get(rule, "fuchsia_component")
+                    )
                     skip_msg = (
                         f"Target '{tname}' ({rule}) in '{bazel_rel}' is annotated with "
                         "`# @bazel2gn:skip`"
@@ -4846,6 +4925,8 @@ for pkg_dir in sorted(candidate_dirs):
                 "fx_compiled_manifest",
                 "fx_packaged_binary",
                 "fx_component",
+                "driver_component",
+                "deprecated_do_not_use_legacy_dfv1_driver_component",
                 "fx_test_component",
                 "fx_unittest_component",
             )
@@ -4855,7 +4936,7 @@ for pkg_dir in sorted(candidate_dirs):
                 bname = bt["name"]
                 if bname not in pre_map or bname in owner_kept_skips:
                     continue
-                if (bt["rule"] in FX_MANIFEST_RULE_TO_GN or bt["rule"] == "fx_component") and not is_gn_component_target_blocked(
+                if (bt["rule"] in FX_MANIFEST_RULE_TO_GN or bt["rule"] in FX_COMPONENT_RULE_TO_GN) and not is_gn_component_target_blocked(
                     bname, pre_map[bname][0], pre_map[bname][2], pre_map, btargets, pdir
                 ):
                     continue
@@ -5252,6 +5333,7 @@ for pkg_dir in sorted(candidate_dirs):
                                 "group",
                                 "fuchsia_package",
                                 "fuchsia_package_with_single_component",
+                                "fuchsia_driver_package",
                                 "fuchsia_test_component",
                                 "fuchsia_unittest_component",
                             )
@@ -5262,26 +5344,42 @@ for pkg_dir in sorted(candidate_dirs):
             return False
 
         for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
-            # Record authoritative INFO when a fuchsia_package stays hand-written above the
-            # sentinel in a dual-build BUILD.gn without fx_package in BUILD.bazel (bazel2gn does
-            # not translate non-test fx_package, so GN subpackages/deps callers still need the GN
+            # Record authoritative INFO when a fuchsia_package / fuchsia_driver_package stays
+            # hand-written above the sentinel in a dual-build BUILD.gn without fx_package in
+            # BUILD.bazel (bazel2gn does not translate non-test fx_package, so GN subpackages/deps
+            # callers and `fuchsia_prebuilt_package` board_input_bundle bridges still need the GN
             # package, and switching an assembled package with dual-built rustc_dylib deps to
             # Bazel fx_package duplicates the dylib in BlobFS across GN and Bazel packages).
-            if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and not fx_pkgs:
+            if (
+                gtmpl
+                in (
+                    "fuchsia_package",
+                    "fuchsia_package_with_single_component",
+                    "fuchsia_driver_package",
+                )
+                and not fx_pkgs
+            ):
+                comp_tmpl_desc = (
+                    "fuchsia_driver_component"
+                    if gtmpl == "fuchsia_driver_package"
+                    else "fuchsia_component"
+                )
                 pkg_rem = (
                     f"Keep `{gtmpl}(\"{gname}\")` above `## BAZEL2GN SENTINEL` in '{gn_rel}' "
-                    "(wrapping the `bazel2gn`-generated `fuchsia_component` below the "
-                    f"sentinel) and do not add `fx_package(name = \"{gname}\")` or GN-only "
-                    f"caller visibility in '{bazel_rel}'."
+                    f"(wrapping the `bazel2gn`-generated `{comp_tmpl_desc}` below the "
+                    f"sentinel, along with any `# @bazel2gn:skip` `fuchsia_prebuilt_package` "
+                    f"in '{bazel_rel}' for `board_input_bundle` consumers) and do not add "
+                    f"`fx_package(name = \"{gname}\")` or GN-only caller visibility in "
+                    f"'{bazel_rel}'."
                 )
                 pkg_msg = (
                     f'GN target "{gname}" ({gtmpl} at {gn_rel}:{gline}) remains hand-written '
                     "in BUILD.gn (above the bazel2gn sentinel) and is not migrated to "
-                    "BUILD.bazel: `bazel2gn` does not translate non-test `fx_package`, so "
+                    "`fx_package`: `bazel2gn` does not translate non-test `fx_package`, so "
                     f"`{gtmpl}(\"{gname}\")` stays above the sentinel for GN `subpackages`/"
-                    "`deps` callers and avoids duplicating dual-built `rustc_dylib` blobs in "
-                    "BlobFS across GN and Bazel packages (intra-Bazel `fx_package` runfiles "
-                    "deduplication does not deduplicate against GN-built packages)."
+                    "`deps` callers or `fuchsia_prebuilt_package` board input bundles and "
+                    "avoids duplicating dual-built `rustc_dylib` blobs in BlobFS across GN "
+                    "and Bazel packages."
                 )
                 _emit(findings, "gn_package_kept_above_sentinel", "INFO", gn_rel, gline, pkg_msg, pkg_rem)
                 continue
@@ -5811,9 +5909,9 @@ for pkg_dir in sorted(candidate_dirs):
                         f"dependencies: migrate `{gname}` to '{bazel_rel}' and sync it below "
                         f"`## BAZEL2GN SENTINEL` with `fx bazel2gn -d {pkg_dir}` even when "
                         "other non-convertible or blocked GN targets (such as "
-                        "`driver_bind_rules`, `fuchsia_cc_driver`, `fuchsia_driver_component`, "
-                        "`fuchsia_component` with `check_includes = false`, or "
-                        "`fuchsia_test_package` with `subpackages`) remain hand-written above "
+                        "`fuchsia_driver_package`, `fuchsia_component` with "
+                        "`check_includes = false`, or `fuchsia_test_package` with `subpackages`) "
+                        "remain hand-written above "
                         f"the sentinel in '{gn_rel}'. Do NOT leave `modified_files: []` when "
                         f"`{gname}` is unblocked (which fails `empty_migration_diff` while "
                         f"`{gname}` remains above the pre-existing sentinel)."
@@ -7116,14 +7214,32 @@ for pkg_dir in sorted(candidate_dirs):
         bz_comp_names = {
             t["name"]
             for t in btargets
-            if t["rule"] in ("fx_component", "resource", "fuchsia_package_resource_group")
+            if t["rule"]
+            in (
+                "fx_component",
+                "driver_component",
+                "deprecated_do_not_use_legacy_dfv1_driver_component",
+                "resource",
+                "fuchsia_package_resource_group",
+            )
         }
         bz_bin_names = {
             t["name"]
             for t in btargets
             if t["rule"]
-            in ("rustc_binary", "rust_binary", "fx_cc_binary", "cc_binary", "go_binary", "fx_packaged_binary")
+            in (
+                "rustc_binary",
+                "rust_binary",
+                "fx_cc_binary",
+                "cc_binary",
+                "cc_driver",
+                "rust_driver",
+                "deprecated_do_not_use_legacy_dfv1_cc_driver",
+                "go_binary",
+                "fx_packaged_binary",
+            )
         }
+        has_prebuilt_pkg = any(t["rule"] == "fuchsia_prebuilt_package" for t in btargets)
         bz_pkg_dep_names = bz_comp_names | bz_bin_names
         bridge_gn_abs = os.path.join(
             workdir, "bundles", "assembly", "bazel_inputs", pdir, "BUILD.gn"
@@ -7137,7 +7253,13 @@ for pkg_dir in sorted(candidate_dirs):
             except OSError:
                 bridge_txt = ""
         for gname, (gtmpl, gline, gbody) in sorted(g_info["pre_targets"].items()):
-            if gtmpl not in ("fuchsia_package", "fuchsia_package_with_single_component"):
+            if gtmpl not in (
+                "fuchsia_package",
+                "fuchsia_package_with_single_component",
+                "fuchsia_driver_package",
+            ):
+                continue
+            if has_prebuilt_pkg and gtmpl == "fuchsia_driver_package":
                 continue
             cleaned = re.sub(r"#[^\n]*", "", gbody)
             is_testonly_pkg = bool(re.search(r"\btestonly\s*=\s*true\b", cleaned))
@@ -7172,7 +7294,7 @@ for pkg_dir in sorted(candidate_dirs):
             ):
                 continue
             dep_lbls = []
-            for dm in re.finditer(r"\bdeps\s*\+?=\s*\[([^\]]*)\]", cleaned):
+            for dm in re.finditer(r"\b(?:deps|driver_components)\s*\+?=\s*\[([^\]]*)\]", cleaned):
                 dep_lbls.extend(re.findall(r'"([^"]+)"', dm.group(1)))
             if not dep_lbls:
                 continue
@@ -7291,7 +7413,16 @@ for pkg_dir in sorted(candidate_dirs):
             )
             testonly_attr = "testonly = True, " if is_testonly_pkg else ""
             bz_rule_by_name = {t["name"]: t["rule"] for t in btargets}
-            comp_deps = [d for d in dep_locals if bz_rule_by_name.get(d) == "fx_component"]
+            comp_deps = [
+                d
+                for d in dep_locals
+                if bz_rule_by_name.get(d)
+                in (
+                    "fx_component",
+                    "driver_component",
+                    "deprecated_do_not_use_legacy_dfv1_driver_component",
+                )
+            ]
             res_deps = [
                 d
                 for d in dep_locals
@@ -7784,7 +7915,13 @@ for pkg_dir in sorted(candidate_dirs):
                             return True
                 return False
 
-            gn_pkg_TMPLS = ("fuchsia_package", "fuchsia_package_with_single_component", "fuchsia_component")
+            gn_pkg_TMPLS = (
+                "fuchsia_package",
+                "fuchsia_package_with_single_component",
+                "fuchsia_driver_package",
+                "fuchsia_component",
+                "fuchsia_driver_component",
+            )
             cand_dup_gn_pkg_names = set()
             for gname, (gtmpl, gline, gbody) in gn_info["pre_targets"].items():
                 if gtmpl not in gn_pkg_TMPLS:
@@ -7837,6 +7974,7 @@ for pkg_dir in sorted(candidate_dirs):
                         and pre_t
                         not in (
                             "bazel_fuchsia_package",
+                            "bazel_driver_package",
                             "bazel_host_tool",
                             "bazel_py_host_tool",
                             "bazel_ffx_tool",
@@ -8151,6 +8289,7 @@ for pkg_dir in sorted(candidate_dirs):
             pt
             in (
                 "bazel_fuchsia_package",
+                "bazel_driver_package",
                 "bazel_host_tool",
                 "bazel_py_host_tool",
                 "bazel_ffx_tool",
@@ -8197,6 +8336,7 @@ for pkg_dir in sorted(candidate_dirs):
                         "bazel_py_host_tool",
                         "bazel_ffx_tool",
                         "bazel_fuchsia_package",
+                        "bazel_driver_package",
                     )
                 )
                 for t in b_targets
@@ -8247,6 +8387,61 @@ for pkg_dir in sorted(candidate_dirs):
                     )
 
     check_unsynced_bazel2gn_directory(pkg_dir, bazel_rel, gn_rel, gn_info, bazel_targets)
+
+    # Reject legacy DFv1 Bazel driver rules when `//<pkg_dir>` is not allowlisted in
+    # `build/bazel/rules/drivers/legacy_dfv1_allowlist.bzl`.
+    def check_legacy_dfv1_allowlist(p_dir, b_rel, b_targets):
+        dfv1_targets = [
+            t
+            for t in b_targets
+            if t["rule"]
+            in (
+                "deprecated_do_not_use_legacy_dfv1_cc_driver",
+                "deprecated_do_not_use_legacy_dfv1_driver_component",
+            )
+        ]
+        if not dfv1_targets:
+            return
+        allowlist_rel = "build/bazel/rules/drivers/legacy_dfv1_allowlist.bzl"
+        allowlist_abs = os.path.join(workdir, allowlist_rel)
+        if not os.path.isfile(allowlist_abs):
+            return
+        try:
+            allow_txt = open(allowlist_abs, encoding="utf-8").read()
+        except OSError:
+            return
+        pkg_lbl = f'"//{p_dir}"'
+        if pkg_lbl in allow_txt and allowlist_rel not in changed:
+            return
+        first_t = dfv1_targets[0]
+        if allowlist_rel in changed:
+            msg = (
+                f"'{allowlist_rel}' was modified to allow `{first_t['rule']}` in "
+                f"'{b_rel}'. Migrations must never expand `DEPRECATED_LEGACY_DFV1_PACKAGES`."
+            )
+        else:
+            msg = (
+                f"Target `{first_t['rule']}(name = \"{first_t['name']}\")` in '{b_rel}' "
+                f"is load-restricted to `DEPRECATED_LEGACY_DFV1_PACKAGES` in "
+                f"'{allowlist_rel}', which does not include `//{p_dir}`."
+            )
+        rem = (
+            f"Do not modify '{allowlist_rel}'; revert `{b_rel}` and any collateral edits "
+            f"(`modified_files: []`) and abort with `macro_change_needed: true` explaining "
+            f"that `//{p_dir}` uses `legacy = true` DFv1 driver targets not in "
+            f"`{allowlist_rel}`."
+        )
+        _emit(
+            findings,
+            "unallowlisted_legacy_dfv1_driver",
+            "error",
+            allowlist_rel if allowlist_rel in changed else b_rel,
+            1 if allowlist_rel in changed else first_t["line"],
+            msg,
+            rem,
+        )
+
+    check_legacy_dfv1_allowlist(pkg_dir, bazel_rel, bazel_targets)
 
 ALLOWED_DEFS_BZL_LABELS = {
     "//build/bazel/rules/host:defs.bzl",
@@ -12266,10 +12461,12 @@ def _check_filegroup_and_test_suite_hygiene(bz_rel, pkg, tree):
         "host_test",
         "fx_unittest_package",
         "fx_test",
+        "driver_bind_bytecode_test",
         "golden_test",
         "test_suite",
     }
     host_only_test_rules = {
+        "driver_bind_bytecode_test",
         "golden_test",
         "host_go_test",
         "host_rustc_test",

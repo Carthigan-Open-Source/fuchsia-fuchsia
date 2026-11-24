@@ -117,6 +117,15 @@ CONVERTIBLE_GN_TEMPLATES = {
     "resource_group",
     "config",
     "bind_library",
+    "driver_bind_rules",
+    "fuchsia_cc_driver",
+    "fuchsia_rust_driver",
+    "fuchsia_driver_component",
+    "fuchsia_driver_dml",
+    "fuchsia_driver_dml_cpp_parser",
+    "fuchsia_driver_dml_rust_parser",
+    "devicetree_visitor",
+    "dtb",
     "cml_shard",
     "expect_includes",
 }
@@ -126,6 +135,7 @@ SHARD_RULES = frozenset({"cml_shard", "expect_includes"})
 GN_PACKAGE_TEMPLATES = {
     "fuchsia_package",
     "fuchsia_package_with_single_component",
+    "fuchsia_driver_package",
 }
 BAZEL_GN_SYNCED_TEST_RULES = {
     "rustc_test",
@@ -137,6 +147,7 @@ BAZEL_GN_SYNCED_TEST_RULES = {
 BAZEL_NON_GN_SYNCED_RULES = {
     "cc_test",
     "cml_shard",
+    "driver_bind_bytecode_test",
     "fx_cc_test_binary",
     "fx_packaged_binary",
     "fx_test_component",
@@ -617,7 +628,9 @@ _GN_NON_LIBRARY_VIS_RULES = frozenset(
         "fuchsia_unittest_component",
         "fuchsia_test_component",
         "fuchsia_package",
+        "fuchsia_driver_package",
         "fuchsia_component",
+        "fuchsia_driver_component",
         "fuchsia_component_manifest",
         "fuchsia_package_with_single_component",
         "resource",

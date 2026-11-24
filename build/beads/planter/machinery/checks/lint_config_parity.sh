@@ -651,6 +651,8 @@ GN_RUST_TEMPLATES = {
     "rustc_library",
     "rustc_staticlib",
     "rustc_binary",
+    "fuchsia_rust_driver",
+    "fuchsia_driver_dml_rust_parser",
 }
 
 BAZEL_RUST_RULES = {
@@ -667,6 +669,8 @@ BAZEL_RUST_RULES = {
     "rust_test",
     "rust_proc_macro",
     "rust_static_library",
+    "rust_driver",
+    "dml_parser_rust_library",
     "fuchsia_rust_dso",
     "ffx_plugin",
     "ffx_tool",

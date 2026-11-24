@@ -1739,6 +1739,7 @@ def verify_parity(
 
     pkg_modes: dict[str, str] = {}
     kept_gn_by_pkg: dict[str, set[str]] = {}
+    bazel_only_host_by_pkg: dict[str, set[str]] = {}
     for pkg_key, pstate in pkg_states.items():
         norm_pkg = (
             pkg_key if pkg_key.startswith("//") else f"//{pkg_key.strip('/')}"
@@ -1753,6 +1754,15 @@ def verify_parity(
         kept_gn_by_pkg[norm_pkg] = _kept_gn_test_names_above_sentinel(
             pstate.after_gn, pstate.after_bazel
         )
+        if pstate.after_bazel:
+            bazel_only_host_by_pkg[norm_pkg] = {
+                m.group(1)
+                for m in re.finditer(
+                    r"\bdriver_bind_bytecode_test\s*\([^)]*?\bname\s*=\s*\"([^\"]+)\"",
+                    _blank_gn_comments(pstate.after_bazel),
+                    re.S,
+                )
+            }
 
     # Validate explicit `Renamed-Tests: <old> -> <new>` mappings (strict 1:1).
     explicit_rename_map: dict[int, list[dict[str, Any]]] = {}
@@ -2156,9 +2166,24 @@ def verify_parity(
                             file=bfile,
                         )
                     )
+                bz_host_rec = a_by_var.get("bazel")
+                bz_host_lbl = (
+                    (bz_host_rec["source_label"] or bz_host_rec["label"])
+                    if bz_host_rec
+                    else ""
+                )
+                bz_host_tname = (
+                    bz_host_lbl.split(":", 1)[1].split("(", 1)[0]
+                    if ":" in bz_host_lbl
+                    else ""
+                )
+                is_bazel_only_bind_test = (
+                    bz_host_tname in bazel_only_host_by_pkg.get(pkg, set())
+                )
                 if (
                     "gn" in b_by_var
                     and "gn" not in a_by_var
+                    and not is_bazel_only_bind_test
                     and not any(
                         _is_skipped_dual_test(r, footers.skipped_dual_tests)
                         for r in (b_grp + a_matches)

@@ -866,5 +866,669 @@ fx_cc_test_binary(
             self.assertEqual(len(caller_manual), 1, findings)
 
 
+def _run_check_script(
+    script_name: str,
+    repo: str,
+    base_sha: str,
+    target_dir: str,
+    changed_files: list[str],
+) -> list[dict]:
+    checks_dir = os.path.dirname(os.path.abspath(__file__))
+    script_path = os.path.join(checks_dir, script_name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")}
+    env.update(
+        {
+            "PLANTER_WORKDIR": repo,
+            "PLANTER_TARGET_DIR": target_dir,
+            "PLANTER_TARGET_DIRS": target_dir,
+            "PLANTER_CHANGE_BASE": base_sha,
+            "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+            "PLANTER_CHANGED_FILES": "\n".join(changed_files),
+            "PLANTER_SKIP_BUILD": "1",
+        }
+    )
+    out = subprocess.run(
+        ["bash", script_path],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if not out.stdout.strip():
+        raise AssertionError(
+            f"{script_name} exited {out.returncode} with empty stdout; stderr:\n{out.stderr}"
+        )
+    return json.loads(out.stdout)
+
+
+class DriverDmlBindAndDevicetreeRulesTest(unittest.TestCase):
+    def test_convertible_driver_dml_bind_devicetree_rules_enforced(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            constants_go = (
+                "package bazel2gn\n"
+                "var bazelRuleToGNTemplate = map[string]string{\n"
+                '\t"cc_driver": "fuchsia_cc_driver",\n'
+                '\t"rust_driver": "fuchsia_rust_driver",\n'
+                '\t"deprecated_do_not_use_legacy_dfv1_cc_driver": "fuchsia_cc_driver",\n'
+                '\t"deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",\n'
+                '\t"driver_component": "fuchsia_driver_component",\n'
+                '\t"driver_bind_bytecode": "driver_bind_rules",\n'
+                '\t"driver_bind_bytecode_test": noGNEquivalent,\n'
+                '\t"dml_outputs": "fuchsia_driver_dml",\n'
+                '\t"dml_parser_cc_library": "fuchsia_driver_dml_cpp_parser",\n'
+                '\t"dml_parser_rust_library": "fuchsia_driver_dml_rust_parser",\n'
+                '\t"devicetree_visitor": "devicetree_visitor",\n'
+                '\t"dtb": "dtb",\n'
+                "}\n"
+            )
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/tools/bazel2gn/constants.go": constants_go,
+                    "src/devices/drv/BUILD.gn": (
+                        HEADER
+                        + 'import("//build/drivers.gni")\n\n'
+                        + 'driver_bind_rules("drv_bind") {\n'
+                        + '  rules = "drv.bind"\n'
+                        + "}\n"
+                        + 'fuchsia_cc_driver("drv-driver") {\n'
+                        + '  sources = [ "drv.cc" ]\n'
+                        + "}\n"
+                        + 'fuchsia_driver_component("drv") {\n'
+                        + '  manifest = "meta/drv.cml"\n'
+                        + '  deps = [ ":drv-driver", ":drv_bind" ]\n'
+                        + "}\n"
+                    ),
+                    "src/caller/BUILD.gn": (
+                        HEADER
+                        + 'group("caller") { deps = [ "//src/devices/drv:drv" ] }\n'
+                    ),
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/drv/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n'
+                + 'load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")\n'
+                + 'load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")\n'
+                + 'load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")\n\n'
+                + "# @bazel2gn:skip\n"
+                + 'driver_bind_bytecode(\n    name = "drv_bind",\n    src = "drv.bind",\n)\n\n'
+                + "# @bazel2gn:skip\n"
+                + 'driver_bind_bytecode_test(\n    name = "drv_bind_test",\n    bytecode = ":drv_bind",\n    test_specification = "tests.json",\n)\n\n'
+                + "# @bazel2gn:skip\n"
+                + 'cc_driver(\n    name = "drv-driver",\n    srcs = ["drv.cc"],\n)\n\n'
+                + 'driver_component(\n    name = "drv",\n    manifest = "meta/drv.cml",\n    deps = [":drv-driver", ":drv_bind"],\n    visibility = ["//src/caller:__pkg__"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/drv/BUILD.gn",
+                HEADER
+                + 'import("//build/bind/bind.gni")\n'
+                + 'import("//build/drivers.gni")\n\n'
+                + 'fuchsia_cc_driver("drv-driver") {\n'
+                + '  sources = [ "drv.cc" ]\n'
+                + "}\n\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                + 'fuchsia_driver_component("drv") {\n'
+                + '  manifest = "meta/drv.cml"\n'
+                + '  deps = [ ":drv-driver", ":drv_bind" ]\n'
+                + '  visibility = [ "//src/caller:*" ]\n'
+                + "}\n",
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/devices/drv",
+                ["src/devices/drv/BUILD.bazel", "src/devices/drv/BUILD.gn"],
+            )
+            cats = {f["category"] for f in findings}
+            self.assertIn("duplicate_target_above_sentinel", cats, findings)
+            self.assertIn("skipped_convertible_target", cats, findings)
+            self.assertIn("redundant_bazel2gn_skip", cats, findings)
+            self.assertIn("unused_gn_import", cats, findings)
+
+    def test_case2_bib_driver_and_target_tests_pass_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            constants_go = (
+                "package bazel2gn\n"
+                "var bazelRuleToGNTemplate = map[string]string{\n"
+                '\t"rust_driver": "fuchsia_rust_driver",\n'
+                '\t"driver_component": "fuchsia_driver_component",\n'
+                '\t"driver_bind_bytecode": "driver_bind_rules",\n'
+                '\t"driver_bind_bytecode_test": noGNEquivalent,\n'
+                '\t"dml_outputs": "fuchsia_driver_dml",\n'
+                '\t"dml_parser_rust_library": "fuchsia_driver_dml_rust_parser",\n'
+                '\t"rustc_test": "rustc_test",\n'
+                '\t"fx_unittest_package": "fuchsia_unittest_package",\n'
+                '\t"test_suite": noGNEquivalent,\n'
+                "}\n"
+            )
+            base_bz = (
+                HEADER
+                + 'load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")\n\n'
+                + "fuchsia_prebuilt_package(\n"
+                + '    name = "saradc",\n'
+                + '    archive = "@gn_targets//src/devices/adc/saradc:saradc",\n'
+                + '    visibility = ["//boards:__subpackages__"],\n'
+                + ")\n"
+            )
+            base_gn = (
+                HEADER
+                + 'import("//build/bind/bind.gni")\n'
+                + 'import("//build/components.gni")\n'
+                + 'import("//build/drivers.gni")\n\n'
+                + 'group("tests") {\n'
+                + "  testonly = true\n"
+                + "  deps = [\n"
+                + '    ":saradc-test",\n'
+                + '    ":saradc_bind_test",\n'
+                + "  ]\n"
+                + "}\n\n"
+                + 'driver_bind_rules("saradc_bind") {\n'
+                + '  rules = "meta/saradc.bind"\n'
+                + '  bind_output = "saradc.bindbc"\n'
+                + '  tests = "meta/bind_tests.json"\n'
+                + "}\n\n"
+                + 'fuchsia_driver_dml("saradc_dml") {\n'
+                + '  dml = "meta/saradc.dml"\n'
+                + "}\n\n"
+                + 'fuchsia_driver_dml_rust_parser("saradc_dml_cfg") {\n'
+                + '  dml_label = ":saradc_dml"\n'
+                + "}\n\n"
+                + 'fuchsia_rust_driver("saradc-driver") {\n'
+                + '  output_name = "saradc"\n'
+                + '  edition = "2024"\n'
+                + "  with_unit_tests = true\n"
+                + '  sources = [ "src/lib.rs" ]\n'
+                + '  deps = [ ":saradc_dml_cfg" ]\n'
+                + "}\n\n"
+                + 'fuchsia_driver_component("saradc-component") {\n'
+                + '  component_name = "saradc"\n'
+                + '  dml_label = ":saradc_dml"\n'
+                + '  deps = [ ":saradc-driver", ":saradc_bind" ]\n'
+                + "}\n\n"
+                + 'fuchsia_driver_package("saradc") {\n'
+                + '  package_name = "saradc"\n'
+                + '  driver_components = [ ":saradc-component" ]\n'
+                + "}\n\n"
+                + 'fuchsia_unittest_package("saradc-test") {\n'
+                + '  deps = [ ":saradc-driver_test" ]\n'
+                + "}\n"
+            )
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/tools/bazel2gn/constants.go": constants_go,
+                    "build/bazel/rules/bind/BUILD.bazel": HEADER,
+                    "build/bazel/rules/bind/driver_bind_bytecode.bzl": "# stub\n",
+                    "build/bazel/rules/bind/driver_bind_bytecode_test.bzl": "# stub\n",
+                    "build/bazel/rules/drivers/BUILD.bazel": HEADER,
+                    "build/bazel/rules/drivers/dml_outputs.bzl": "# stub\n",
+                    "build/bazel/rules/drivers/dml_parser_rust_library.bzl": "# stub\n",
+                    "build/bazel/rules/drivers/driver_component.bzl": "# stub\n",
+                    "build/bazel/rules/drivers/rust_driver.bzl": "# stub\n",
+                    "build/bazel/rules/rust/BUILD.bazel": HEADER,
+                    "build/bazel/rules/rust/rustc_test.bzl": "# stub\n",
+                    "build/bazel/rules/testing/BUILD.bazel": HEADER,
+                    "build/bazel/rules/testing/fx_test.bzl": "# stub\n",
+                    "build/bazel/rules/testing/fx_unittest_package.bzl": "# stub\n",
+                    "src/devices/bin/driver_runtime/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_visibility = ["//visibility:public"])\n'
+                    ),
+                    "src/devices/adc/saradc/src/lib.rs": (
+                        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {}\n}\n"
+                    ),
+                    "src/devices/adc/saradc/meta/saradc.bind": "\n",
+                    "src/devices/adc/saradc/meta/saradc.dml": "{}\n",
+                    "src/devices/adc/saradc/meta/bind_tests.json": "[]\n",
+                    "src/devices/adc/saradc/BUILD.bazel": base_bz,
+                    "src/devices/adc/saradc/BUILD.gn": base_gn,
+                    "boards/vim3/BUILD.bazel": (
+                        HEADER
+                        + 'fuchsia_board_input_bundle(\n    name = "main",\n    drivers = ["//src/devices/adc/saradc"],\n)\n'
+                    ),
+                    "src/devices/BUILD.bazel": (
+                        HEADER
+                        + 'test_suite(\n    name = "target_tests",\n    tests = [],\n)\n\n'
+                        + 'test_suite(\n    name = "host_tests",\n    tests = [],\n)\n'
+                    ),
+                    "src/devices/BUILD.gn": (
+                        HEADER
+                        + 'import("//build/bazel/bazel_test_suite.gni")\n\n'
+                        + 'bazel_test_suite("bazel_tests") {\n'
+                        + '  target_tests = [ "//src/devices:target_tests" ]\n'
+                        + '  host_tests = [ "//src/devices:host_tests" ]\n'
+                        + "}\n\n"
+                        + 'group("tests") {\n'
+                        + "  testonly = true\n"
+                        + '  deps = [ ":bazel_tests", "adc/saradc:tests" ]\n'
+                        + "}\n"
+                    ),
+                    "src/BUILD.gn": HEADER
+                    + 'group("tests") { testonly = true deps = [ "devices:tests" ] }\n',
+                    "BUILD.gn": HEADER
+                    + 'group("tests") { testonly = true deps = [ "//src:tests" ] }\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/BUILD.bazel",
+                HEADER
+                + 'test_suite(\n    name = "target_tests",\n    tests = ["//src/devices/adc/saradc:target_tests"],\n)\n\n'
+                + 'test_suite(\n    name = "host_tests",\n    tests = ["//src/devices/adc/saradc:host_tests"],\n)\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/adc/saradc/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")\n'
+                + 'load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")\n'
+                + 'load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")\n'
+                + 'load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")\n'
+                + 'load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")\n'
+                + 'load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")\n'
+                + 'load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")\n'
+                + 'load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")\n'
+                + 'load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")\n\n'
+                + "test_suite(\n"
+                + '    name = "target_tests",\n'
+                + '    tests = [":saradc-test"],\n'
+                + '    visibility = ["//src/devices:__pkg__"],\n'
+                + ")\n\n"
+                + "test_suite(\n"
+                + '    name = "host_tests",\n'
+                + '    tests = [":saradc_bind_test"],\n'
+                + '    visibility = ["//src/devices:__pkg__"],\n'
+                + ")\n\n"
+                + "driver_bind_bytecode(\n"
+                + '    name = "saradc_bind",\n'
+                + '    bind_output = "saradc.bindbc",\n'
+                + '    src = "meta/saradc.bind",\n'
+                + ")\n\n"
+                + "driver_bind_bytecode_test(\n"
+                + '    name = "saradc_bind_test",\n'
+                + '    bytecode = ":saradc_bind",\n'
+                + '    test_specification = "meta/bind_tests.json",\n'
+                + ")\n\n"
+                + "dml_outputs(\n"
+                + '    name = "saradc_dml",\n'
+                + '    dml = "meta/saradc.dml",\n'
+                + ")\n\n"
+                + "dml_parser_rust_library(\n"
+                + '    name = "saradc_dml_cfg",\n'
+                + '    dml = ":saradc_dml",\n'
+                + ")\n\n"
+                + "rust_driver(\n"
+                + '    name = "saradc-driver",\n'
+                + '    srcs = ["src/lib.rs"],\n'
+                + '    edition = "2024",\n'
+                + '    output_name = "saradc",\n'
+                + '    deps = [":saradc_dml_cfg"],\n'
+                + ")\n\n"
+                + "driver_component(\n"
+                + '    name = "saradc-component",\n'
+                + '    component_name = "saradc",\n'
+                + '    dml = ":saradc_dml",\n'
+                + '    deps = [":saradc-driver", ":saradc_bind"],\n'
+                + ")\n\n"
+                + "# @bazel2gn:skip\n"
+                + "fuchsia_prebuilt_package(\n"
+                + '    name = "saradc",\n'
+                + '    archive = "@gn_targets//src/devices/adc/saradc:saradc",\n'
+                + '    visibility = ["//boards/vim3:__pkg__"],\n'
+                + ")\n\n"
+                + "rustc_test(\n"
+                + '    name = "saradc_bin_test",\n'
+                + '    crate = ":saradc-driver_cdylib",\n'
+                + '    link_deps = ["//src/devices/bin/driver_runtime"],\n'
+                + '    tags = ["manual"],\n'
+                + '    target_compatible_with = ["@platforms//os:fuchsia"],\n'
+                + ")\n\n"
+                + "fx_unittest_package(\n"
+                + '    name = "saradc-test",\n'
+                + '    unit_tests = [":saradc_bin_test"],\n'
+                + ")\n",
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/adc/saradc/BUILD.gn",
+                HEADER
+                + 'import("//build/drivers.gni")\n\n'
+                + 'group("tests") {\n'
+                + "  testonly = true\n"
+                + '  deps = [ ":saradc-test" ]\n'
+                + "}\n\n"
+                + 'fuchsia_driver_package("saradc") {\n'
+                + '  package_name = "saradc"\n'
+                + '  driver_components = [ ":saradc-component" ]\n'
+                + "}\n\n"
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'import("//build/tools/bazel2gn/bazel_migration.gni")\n\n'
+                + 'driver_bind_rules("saradc_bind") {\n'
+                + '  rules = "meta/saradc.bind"\n'
+                + '  bind_output = "saradc.bindbc"\n'
+                + "}\n\n"
+                + 'fuchsia_driver_dml("saradc_dml") {\n'
+                + '  dml = "meta/saradc.dml"\n'
+                + "}\n\n"
+                + 'fuchsia_driver_dml_rust_parser("saradc_dml_cfg") {\n'
+                + '  dml_label = ":saradc_dml"\n'
+                + "}\n\n"
+                + 'fuchsia_rust_driver("saradc-driver") {\n'
+                + '  output_name = "saradc"\n'
+                + '  edition = "2024"\n'
+                + '  sources = [ "src/lib.rs" ]\n'
+                + '  deps = [ ":saradc_dml_cfg" ]\n'
+                + "}\n\n"
+                + 'fuchsia_driver_component("saradc-component") {\n'
+                + '  component_name = "saradc"\n'
+                + '  dml_label = ":saradc_dml"\n'
+                + '  deps = [ ":saradc-driver", ":saradc_bind" ]\n'
+                + "}\n\n"
+                + 'rustc_test("saradc_bin_test") {\n'
+                + '  edition = "2024"\n'
+                + '  sources = [ "src/lib.rs" ]\n'
+                + '  deps = [ ":saradc_dml_cfg" ]\n'
+                + '  link_deps = [ "//src/devices/bin/driver_runtime:driver_runtime" ]\n'
+                + "}\n\n"
+                + 'fuchsia_unittest_package("saradc-test") {\n'
+                + '  package_name = "saradc-test-gn"\n'
+                + '  deps = [ ":saradc_bin_test" ]\n'
+                + "}\n",
+            )
+            changed = [
+                "src/devices/adc/saradc/BUILD.bazel",
+                "src/devices/adc/saradc/BUILD.gn",
+                "src/devices/BUILD.bazel",
+            ]
+            for check_script in (
+                "migration_sanity.sh",
+                "gn_target_type_parity.sh",
+                "gn_attr_parity.sh",
+                "gn_dep_parity.sh",
+                "test_suite_layout.sh",
+                "bazel_minimality.sh",
+                "cq_reachability.sh",
+            ):
+                res = _run_check_script(
+                    check_script,
+                    tmpdir,
+                    base,
+                    "src/devices/adc/saradc",
+                    changed,
+                )
+                blocking = [
+                    f
+                    for f in res
+                    if str(f.get("severity", "")).lower()
+                    in ("error", "warning")
+                    # test_suite_layout emits expanded_empty_test_suite when expanding a
+                    # base empty `tests = []` suite for human confirmation; exclude that
+                    # and buildifier_format (when prebuilt buildifier is absent/differs).
+                    and f.get("category")
+                    not in ("expanded_empty_test_suite", "buildifier_format")
+                ]
+                self.assertEqual(blocking, [], f"{check_script}: {res}")
+
+    def test_legacy_dfv1_allowlist_enforced(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            allowlist = (
+                HEADER
+                + "DEPRECATED_LEGACY_DFV1_PACKAGES = [\n"
+                + '    "//src/devices/allowed",\n'
+                + "]\n"
+            )
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/bazel/rules/drivers/legacy_dfv1_allowlist.bzl": allowlist,
+                    "src/devices/allowed/BUILD.gn": HEADER
+                    + 'group("tests") {}\n',
+                    "src/devices/blocked/BUILD.gn": HEADER
+                    + 'group("tests") {}\n',
+                },
+            )
+            bz_body = (
+                HEADER
+                + 'load("//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl", "deprecated_do_not_use_legacy_dfv1_cc_driver")\n\n'
+                + "deprecated_do_not_use_legacy_dfv1_cc_driver(\n"
+                + '    name = "drv",\n'
+                + '    srcs = ["drv.cc"],\n'
+                + '    visibility = ["//bundles/assembly:__subpackages__"],\n'
+                + ")\n"
+            )
+            _write_file(tmpdir, "src/devices/allowed/BUILD.bazel", bz_body)
+            ok_findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/devices/allowed",
+                ["src/devices/allowed/BUILD.bazel"],
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in ok_findings
+                    if f["category"] == "unallowlisted_legacy_dfv1_driver"
+                ],
+                [],
+                ok_findings,
+            )
+
+            _write_file(tmpdir, "src/devices/blocked/BUILD.bazel", bz_body)
+            bad_findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/devices/blocked",
+                ["src/devices/blocked/BUILD.bazel"],
+            )
+            self.assertEqual(
+                len(
+                    [
+                        f
+                        for f in bad_findings
+                        if f["category"] == "unallowlisted_legacy_dfv1_driver"
+                    ]
+                ),
+                1,
+                bad_findings,
+            )
+
+    def test_cc_header_deps_host_zx_ignores_host_tests_suite_and_bind_test(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "zircon/system/public/zircon/types.h": "typedef int zx_status_t;\n",
+                    "zircon/system/ulib/zx/include/lib/zx/result.h": "#include <zircon/types.h>\n",
+                    "zircon/system/ulib/zx/BUILD.bazel": (
+                        HEADER
+                        + "idk_cc_source_library_zx(\n"
+                        + '    name = "zx",\n'
+                        + '    hdrs = ["include/lib/zx/result.h"],\n'
+                        + ")\n"
+                    ),
+                    "src/devices/adc/BUILD.gn": HEADER + 'group("tests") {}\n',
+                },
+            )
+            _write_file(
+                tmpdir, "src/devices/adc/adc.cc", "#include <lib/zx/result.h>\n"
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/adc/BUILD.bazel",
+                HEADER
+                + "test_suite(\n"
+                + '    name = "host_tests",\n'
+                + '    tests = [":adc_bind_test"],\n'
+                + ")\n\n"
+                + "driver_bind_bytecode_test(\n"
+                + '    name = "adc_bind_test",\n'
+                + '    bytecode = ":adc_bind",\n'
+                + '    test_specification = "tests.json",\n'
+                + ")\n\n"
+                + "cc_driver(\n"
+                + '    name = "adc-driver",\n'
+                + '    srcs = ["adc.cc"],\n'
+                + '    deps = ["//zircon/system/ulib/zx"],\n'
+                + ")\n",
+            )
+            res_ok = _run_check_script(
+                "cc_header_deps_and_annotations.sh",
+                tmpdir,
+                base,
+                "src/devices/adc",
+                ["src/devices/adc/BUILD.bazel"],
+            )
+            zx_hits = [
+                f
+                for f in res_ok
+                if f["category"] == "missing_upstream_zx_host_public_dep"
+            ]
+            self.assertEqual(zx_hits, [], res_ok)
+
+            # Adding an actual host_cc_test reaching //zircon/system/ulib/zx IS caught.
+            _write_file(
+                tmpdir,
+                "src/devices/adc/BUILD.bazel",
+                HEADER
+                + "host_cc_test(\n"
+                + '    name = "adc_host_test",\n'
+                + '    srcs = ["adc.cc"],\n'
+                + '    deps = ["//zircon/system/ulib/zx"],\n'
+                + ")\n",
+            )
+            res_host = _run_check_script(
+                "cc_header_deps_and_annotations.sh",
+                tmpdir,
+                base,
+                "src/devices/adc",
+                ["src/devices/adc/BUILD.bazel"],
+            )
+            zx_host_hits = [
+                f
+                for f in res_host
+                if f["category"] == "missing_upstream_zx_host_public_dep"
+            ]
+            self.assertEqual(len(zx_host_hits), 1, res_host)
+
+    def test_driver_underscore_rename_and_swapped_driver_name_parity(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/devices/misc/tp/BUILD.gn": (
+                        HEADER
+                        + 'driver_bind_rules("tp-bind") {\n'
+                        + '  rules = "tp.bind"\n'
+                        + "}\n\n"
+                        + 'fuchsia_cc_driver("tp-driver") {\n'
+                        + '  output_name = "tp"\n'
+                        + '  sources = [ "tp.cc" ]\n'
+                        + "}\n\n"
+                        + 'fuchsia_driver_component("tp-sys") {\n'
+                        + '  component_name = "tp"\n'
+                        + '  deps = [ ":tp-driver", ":tp-bind" ]\n'
+                        + "}\n\n"
+                        + 'group("tp") {\n'
+                        + '  deps = [ ":tp-sys" ]\n'
+                        + "}\n"
+                    ),
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/misc/tp/BUILD.bazel",
+                HEADER
+                + 'driver_bind_bytecode(name = "tp_bind", src = "tp.bind")\n'
+                + 'cc_driver(name = "tp", srcs = ["tp.cc"])\n'
+                + 'driver_component(name = "tp-driver", component_name = "tp", deps = [":tp", ":tp_bind"])\n'
+                + 'alias(name = "tp_sys", actual = ":tp-driver")\n',
+            )
+            # Verify swapped `tp-driver` (driver -> component) + renamed `tp` (`output_name = "tp"`):
+            _write_file(
+                tmpdir,
+                "src/devices/misc/tp/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'driver_bind_rules("tp_bind") {\n'
+                + '  rules = "tp.bind"\n'
+                + "}\n"
+                + 'fuchsia_cc_driver("tp") {\n'
+                + '  sources = [ "tp.cc" ]\n'
+                + "}\n"
+                + 'fuchsia_driver_component("tp-driver") {\n'
+                + '  component_name = "tp"\n'
+                + '  deps = [ ":tp", ":tp_bind" ]\n'
+                + "}\n",
+            )
+            attr_res = _run_check_script(
+                "gn_attr_parity.sh",
+                tmpdir,
+                base,
+                "src/devices/misc/tp",
+                [
+                    "src/devices/misc/tp/BUILD.bazel",
+                    "src/devices/misc/tp/BUILD.gn",
+                ],
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in attr_res
+                    if f["category"] == "gn_custom_output_name_dropped"
+                ],
+                [],
+                attr_res,
+            )
+
+            # Verify Case 2 forwarding group `group("tp")` + hyphen-to-underscore private targets:
+            _write_file(
+                tmpdir,
+                "src/devices/misc/tp/BUILD.bazel",
+                HEADER
+                + 'driver_bind_bytecode(name = "tp_bind", src = "tp.bind")\n'
+                + 'cc_driver(name = "tp_driver", output_name = "tp", srcs = ["tp.cc"])\n'
+                + 'driver_component(name = "tp_sys", component_name = "tp", deps = [":tp_driver", ":tp_bind"])\n'
+                + 'alias(name = "tp", actual = ":tp_sys")\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/devices/misc/tp/BUILD.gn",
+                HEADER
+                + "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                + 'driver_bind_rules("tp_bind") {\n'
+                + '  rules = "tp.bind"\n'
+                + "}\n"
+                + 'fuchsia_cc_driver("tp_driver") {\n'
+                + '  output_name = "tp"\n'
+                + '  sources = [ "tp.cc" ]\n'
+                + "}\n"
+                + 'fuchsia_driver_component("tp_sys") {\n'
+                + '  component_name = "tp"\n'
+                + '  deps = [ ":tp_driver", ":tp_bind" ]\n'
+                + "}\n"
+                + 'group("tp") {\n'
+                + '  public_deps = [ ":tp_sys" ]\n'
+                + "}\n",
+            )
+            type_res = _run_check_script(
+                "gn_target_type_parity.sh",
+                tmpdir,
+                base,
+                "src/devices/misc/tp",
+                [
+                    "src/devices/misc/tp/BUILD.bazel",
+                    "src/devices/misc/tp/BUILD.gn",
+                ],
+            )
+            self.assertEqual(type_res, [], type_res)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,7 @@ HOST_TEST_RULES = {
     "host_cc_test",
     "host_py_test",
     "host_shac_test",
+    "driver_bind_bytecode_test",
     "golden_test",
     "py_test",
     "sh_test",
@@ -228,6 +229,12 @@ FUCHSIA_ONLY_RULES = {
     "fx_packaged_binary",
     "fx_test_component_with_expectations",
     "fx_component_manifest_with_expectations",
+    "cc_driver",
+    "rust_driver",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+    "driver_component",
+    "devicetree_visitor",
 }
 PACKAGING_HELPER_RULES = {
     "fx_unittest_package",
@@ -242,6 +249,8 @@ PACKAGING_HELPER_RULES = {
     "fuchsia_component",
     "fx_unittest_component",
     "fx_packaged_binary",
+    "driver_component",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
     "wrap_host_rust_test",
     "host_test",
 }
@@ -846,7 +855,7 @@ def check_nested_test_suite_in_bazel(bz_rel):
                 )
                 m_is_private_sub_suite = (
                     m_name in m_suites
-                    and m_name not in ("tests", "host_tests")
+                    and m_name not in ("tests", "target_tests", "host_tests")
                     and (
                         m_vis is None
                         or m_vis == ["//visibility:private"]

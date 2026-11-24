@@ -12,7 +12,7 @@ Use when nothing GN-only has to stay in the package (e.g. a pure `fuchsia_packag
 - Tests never force Case 2: every test (C++ or Rust, device or host) migrates to Bazel per
   "Tests" in the coder prompt, using `fx_unittest_package` / `fx_unittest_component`
   (for unit tests without custom manifests) or explicit `meta/<component>.cml` and
-  `fx_test`. Expose them via a package `test_suite(name = "tests" | "host_tests",
+  `fx_test`. Expose them via a package `test_suite(name = "tests" | "target_tests" | "host_tests",
   tests = [":<test_target>", ...], visibility = ["//<aggregation_dir>:__pkg__"])` always listing
   explicit test targets in `tests = [...]` (never `tests = []` or omitting `tests`; if modifying an
   existing `test_suite()` that had an empty `tests` attribute, add all existing package test targets

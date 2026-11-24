@@ -3992,6 +3992,8 @@ for rel_path, full_path in bazel_files:
                 "rustc_proc_macro",
                 "rustc_cdylib",
                 "fuchsia_rust_dso",
+                "rust_driver",
+                "dml_parser_rust_library",
                 "rustc_binary",
                 "rustc_binary_host_tool",
                 "idk_rustc_binary_host_tool",
@@ -4008,11 +4010,15 @@ for rel_path, full_path in bazel_files:
                 if l_name:
                     norm_crate = (l_crate or l_name).replace("-", "_")
                     pkg_rust_crate_names[l_name] = norm_crate
-                    if fn_id in (
+                    if fn_id == "rust_driver":
+                        pkg_rust_crate_names[f"{l_name}_cdylib"] = norm_crate
+                        pkg_rustc_libs[f"{l_name}_cdylib"] = norm_crate
+                    elif fn_id in (
                         "rustc_library",
                         "rustc_proc_macro",
                         "rustc_cdylib",
                         "fuchsia_rust_dso",
+                        "dml_parser_rust_library",
                     ):
                         pkg_rustc_libs[l_name] = norm_crate
 
@@ -4058,7 +4064,12 @@ for rel_path, full_path in bazel_files:
         if r_name not in ("rustc_test", "host_rustc_test") or not t_name:
             return
         kw_names = {kw.arg for kw in call_node.keywords if kw.arg}
-        lib_stem = t_name[:-len("_test")] if t_name.endswith("_test") else ""
+        raw_stem = t_name[:-len("_test")] if t_name.endswith("_test") else ""
+        lib_stem = (
+            f"{raw_stem}_cdylib"
+            if raw_stem and f"{raw_stem}_cdylib" in pkg_rustc_libs
+            else raw_stem
+        )
         has_matching_lib = bool(lib_stem and lib_stem in pkg_rustc_libs)
         gn_path = os.path.join(workdir, pkg_dir, "BUILD.gn")
         if (
@@ -5086,6 +5097,8 @@ for rel_path, full_path in bazel_files:
             "rustc_dylib",
             "rustc_proc_macro",
             "rustc_staticlib",
+            "rust_driver",
+            "dml_parser_rust_library",
             "rustc_test",
             "host_rustc_test",
             "fx_cc_library",
@@ -5093,6 +5106,10 @@ for rel_path, full_path in bazel_files:
             "fx_cc_test_binary",
             "cc_library",
             "cc_binary",
+            "cc_driver",
+            "deprecated_do_not_use_legacy_dfv1_cc_driver",
+            "dml_parser_cc_library",
+            "devicetree_visitor",
             "go_library",
             "go_binary",
             "py_library",
