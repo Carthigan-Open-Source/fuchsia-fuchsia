@@ -184,30 +184,6 @@ class TestElementControl final
   std::unordered_set<zx_koid_t> dependency_koids_;
 };
 
-class TestLessor final : public fidl::testing::TestBase<fuchsia_power_broker::Lessor> {
- public:
-  explicit TestLessor(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-
-  void Bind(fidl::ServerEnd<fuchsia_power_broker::Lessor> request) {
-    bindings_.AddBinding(dispatcher_, std::move(request), this, fidl::kIgnoreBindingClosure);
-  }
-
-  void Lease(LeaseRequest& request, LeaseCompleter::Sync& completer) override {
-    auto endpoints = fidl::Endpoints<fuchsia_power_broker::LeaseControl>::Create();
-    // Intentionally dropping the server end, the test doesn't need to keep it alive.
-    completer.Reply(zx::ok(fuchsia_power_broker::LessorLeaseResponse(std::move(endpoints.client))));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> metadata,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {}
-
-  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {}
-
- private:
-  async_dispatcher_t* dispatcher_;
-  fidl::ServerBindingGroup<fuchsia_power_broker::Lessor> bindings_;
-};
-
 class TestCpuElementManager final
     : public fidl::testing::TestBase<fuchsia_power_system::CpuElementManager> {
  public:
@@ -247,18 +223,16 @@ class TestCpuElementManager final
 class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::Topology> {
  public:
   explicit TestTopology(async_dispatcher_t* dispatcher)
-      : dispatcher_(dispatcher), element_control_(dispatcher), lessor_(dispatcher) {}
+      : dispatcher_(dispatcher), element_control_(dispatcher) {}
 
   void Bind(fidl::ServerEnd<fuchsia_power_broker::Topology> request) {
     bindings_.AddBinding(dispatcher_, std::move(request), this, fidl::kIgnoreBindingClosure);
   }
 
   void AddElement(AddElementRequest& request, AddElementCompleter::Sync& completer) override {
+    EXPECT_FALSE(request.lessor_channel().has_value());
     if (request.element_control().has_value()) {
       element_control_.Bind(std::move(request.element_control().value()));
-    }
-    if (request.lessor_channel().has_value()) {
-      lessor_.Bind(std::move(request.lessor_channel().value()));
     }
     if (request.element_name() == "AllDrivers" && request.element_runner().has_value()) {
       all_drivers_runner_.Bind(std::move(*request.element_runner()), dispatcher_);
@@ -292,7 +266,6 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
   async_dispatcher_t* dispatcher_;
   fidl::ServerBindingGroup<fuchsia_power_broker::Topology> bindings_;
   TestElementControl element_control_;
-  TestLessor lessor_;
   fidl::WireClient<fuchsia_power_broker::ElementRunner> all_drivers_runner_;
   std::vector<LeaseRequest> lease_requests_;
 };

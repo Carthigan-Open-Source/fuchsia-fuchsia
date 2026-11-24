@@ -282,7 +282,6 @@ class FakeNodeManager : public TestNodeManagerBase {
       std::vector<fuchsia_power_broker::DependencyToken> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
       fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor,
       driver_manager::Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
@@ -294,7 +293,6 @@ class FakeNodeManager : public TestNodeManagerBase {
     last_cpu_token_override_ = std::move(cpu_token_override);
     element_controls_.AddBinding(dispatcher_, std::move(control), &fake_element_control_,
                                  fidl::kIgnoreBindingClosure);
-    lessors_.push_back(std::move(lessor));
     runners_.push_back(std::move(runner));
     if (defer_power_element_creation_) {
       power_element_callbacks_.push_back(std::move(cb));
@@ -366,7 +364,6 @@ class FakeNodeManager : public TestNodeManagerBase {
   int create_power_element_calls_ = 0;
   FakeElementControl fake_element_control_;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> element_controls_;
-  std::vector<fidl::ServerEnd<fuchsia_power_broker::Lessor>> lessors_;
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> runners_;
   std::unordered_map<std::string, driver_manager::DriverHost*> hosts_;
   bool defer_power_element_creation_ = false;

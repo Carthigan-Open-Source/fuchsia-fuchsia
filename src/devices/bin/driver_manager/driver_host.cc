@@ -232,7 +232,6 @@ void DriverHostComponent::Start(
     args.power_element_args(
         power_builder.control_client(std::move(power_element_args.element_control))
             .runner_server(std::move(power_element_args.element_runner))
-            .lessor_client(std::move(power_element_args.lessor))
             .token(std::move(power_element_args.power_element_token))
             .Build());
   }

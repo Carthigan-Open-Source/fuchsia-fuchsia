@@ -19,7 +19,6 @@ namespace driver_manager {
 struct PowerElementStartArgs {
   fidl::ClientEnd<fuchsia_power_broker::ElementControl> element_control;
   fidl::ServerEnd<fuchsia_power_broker::ElementRunner> element_runner;
-  fidl::ClientEnd<fuchsia_power_broker::Lessor> lessor;
   fuchsia_power_broker::DependencyToken power_element_token;
 };
 class DriverHost {

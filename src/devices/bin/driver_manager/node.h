@@ -81,7 +81,6 @@ using OnBindWaitCompleter =
 struct PowerElementHandles {
   fidl::Client<fuchsia_power_broker::ElementControl> element_control;
   fidl::ServerEnd<fuchsia_power_broker::ElementRunner> element_runner;
-  fidl::Client<fuchsia_power_broker::Lessor> lessor;
 };
 
 class NodeManager {
@@ -166,8 +165,7 @@ class NodeManager {
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
       std::vector<fuchsia_power_broker::DependencyToken> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor, Collection for_collection,
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
       fit::callback<void(zx::result<bool>)> cb) {

@@ -98,8 +98,7 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
       std::vector<fuchsia_power_broker::DependencyToken> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor, Collection for_collection,
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
       fit::callback<void(zx::result<bool>)> cb);
@@ -140,7 +139,6 @@ class PowerManager : public fidl::WireServer<fuchsia_power_broker::ElementRunner
 
   std::variant<CallbackSet, PowerDependencyToken> storage_callbacks_or_token_ = CallbackSet();
   fidl::Client<fuchsia_power_broker::ElementControl> storage_control_;
-  fidl::ClientEnd<fuchsia_power_broker::Lessor> storage_lessor_;
 
   bool wait_for_storage_token_from_driver_;
   // Set once CreateStoragePowerElement() has been called. AllDrivers creation then waits for the

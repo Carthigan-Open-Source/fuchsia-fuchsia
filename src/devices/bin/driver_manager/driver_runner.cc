@@ -1014,17 +1014,15 @@ void DriverRunner::CreatePowerElement(
     std::string_view name, fuchsia_power_broker::DependencyToken element_token,
     std::vector<fuchsia_power_broker::DependencyToken> deps,
     fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-    fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor, Collection for_collection,
+    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
     std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
     fit::callback<void(zx::result<bool>)> cb) {
   if (power_manager_) {
     power_manager_->CreatePowerElement(
         std::move(topology_client), name, std::move(element_token), std::move(deps),
-        std::move(control), std::move(runner), std::move(lessor), for_collection,
-        std::move(cpu_token_override), std::move(initial_lease_token), is_hermetic_power_test,
-        std::move(cb));
+        std::move(control), std::move(runner), for_collection, std::move(cpu_token_override),
+        std::move(initial_lease_token), is_hermetic_power_test, std::move(cb));
   } else {
     cb(zx::ok(false));
   }

@@ -34,7 +34,6 @@ class TestNodeManagerBase : public driver_manager::NodeManager {
       std::vector<fuchsia_power_broker::DependencyToken> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
       fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-      fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor,
       driver_manager::Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,

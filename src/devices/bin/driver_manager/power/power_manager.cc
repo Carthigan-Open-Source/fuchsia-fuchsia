@@ -17,7 +17,6 @@ namespace {
 fuchsia_power_broker::ElementSchema CreateElementSchema(
     std::string_view name, fuchsia_power_broker::PowerLevel initial_level,
     std::vector<fuchsia_power_broker::PowerLevel> valid_levels,
-    fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor_channel,
     fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control,
     fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner,
     std::vector<fuchsia_power_broker::LevelDependency> dependencies = {},
@@ -27,7 +26,6 @@ fuchsia_power_broker::ElementSchema CreateElementSchema(
       .initial_current_level = initial_level,
       .valid_levels = std::move(valid_levels),
       .dependencies = std::move(dependencies),
-      .lessor_channel = std::move(lessor_channel),
       .element_control = std::move(element_control),
       .element_runner = std::move(element_runner),
       .initial_lease_token = std::move(initial_lease_token),
@@ -105,15 +103,14 @@ void PowerManager::CreateStoragePowerElement(fuchsia_power_broker::DependencyTok
 
   // Create the element schema. In a future change the schema will have a dependency on a power
   // element supplied to us by the storage driver.
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
   auto [element_control_client, element_control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   auto [element_runner_client, element_runner_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
 
-  fuchsia_power_broker::ElementSchema schema = CreateElementSchema(
-      "DF-Storage", /* initial_current_level */ 1, {0, 1}, std::move(lessor_server),
-      std::move(element_control_server), std::move(element_runner_client));
+  fuchsia_power_broker::ElementSchema schema =
+      CreateElementSchema("DF-Storage", /* initial_current_level */ 1, {0, 1},
+                          std::move(element_control_server), std::move(element_runner_client));
 
   fidl::Client<fuchsia_power_broker::ElementControl> storage_control =
       fidl::Client<fuchsia_power_broker::ElementControl>(std::move(element_control_client),
@@ -155,8 +152,7 @@ void PowerManager::CreateStoragePowerElement(fuchsia_power_broker::DependencyTok
 
   power_topology_->AddElement(std::move(schema))
       .Then([this, element_control_client = std::move(storage_control),
-             runner_server = std::move(element_runner_server),
-             lessor_client = std::move(lessor_client)](
+             runner_server = std::move(element_runner_server)](
                 fidl::Result<fuchsia_power_broker::Topology::AddElement> add_result) mutable {
         if (add_result.is_error() && add_result.error_value().is_framework_error()) {
           fdf_log::error("Could not create storage power element, FIDL error: {}",
@@ -168,7 +164,6 @@ void PowerManager::CreateStoragePowerElement(fuchsia_power_broker::DependencyTok
           storage_control_ = std::move(element_control_client);
           storage_element_runner_.AddBinding(this->dispatcher_, std::move(runner_server), this,
                                              fidl::kIgnoreBindingClosure);
-          storage_lessor_ = std::move(lessor_client);
         }
 
         // If we're a power-enabled platform, it is an error for creation of the storage element to
@@ -432,7 +427,6 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
     return;
   }
 
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
   auto [element_control_client, element_control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   auto [element_runner_client, element_runner_server] =
@@ -450,9 +444,8 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
   }
 
   fuchsia_power_broker::ElementSchema schema = CreateElementSchema(
-      "AllDrivers", /* initial_current_level */ 1, {0, 1}, std::move(lessor_server),
-      std::move(element_control_server), std::move(element_runner_client), std::move(level_deps),
-      std::move(bootup_lease_peer));
+      "AllDrivers", /* initial_current_level */ 1, {0, 1}, std::move(element_control_server),
+      std::move(element_runner_client), std::move(level_deps), std::move(bootup_lease_peer));
 
   fidl::Client<fuchsia_power_broker::ElementControl> element_control =
       fidl::Client<fuchsia_power_broker::ElementControl>(std::move(element_control_client),
@@ -494,8 +487,7 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
 
   power_topology_->AddElement(std::move(schema))
       .Then([this, element_control = std::move(element_control),
-             runner_server = std::move(element_runner_server),
-             lessor_client = std::move(lessor_client)](
+             runner_server = std::move(element_runner_server)](
                 fidl::Result<fuchsia_power_broker::Topology::AddElement> add_result) mutable {
         if (add_result.is_error() && add_result.error_value().is_framework_error()) {
           fdf_log::error("Could not create AllDrivers power element, FIDL error: {}",
@@ -509,8 +501,6 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
           PowerElementHandles pe_handles{
               .element_control = std::move(element_control),
               .element_runner = std::move(runner_server),
-              .lessor =
-                  fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher_),
           };
           // Give the power element's ownership to the |all_drivers_| server.
           all_drivers_->AttachElement(std::move(pe_handles));
@@ -523,8 +513,7 @@ void PowerManager::CreatePowerElement(
     std::string_view name, fuchsia_power_broker::DependencyToken element_token,
     std::vector<fuchsia_power_broker::DependencyToken> deps,
     fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
-    fidl::ServerEnd<fuchsia_power_broker::Lessor> lessor, Collection for_collection,
+    fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
     std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
     fit::callback<void(zx::result<bool>)> cb) {
@@ -545,15 +534,14 @@ void PowerManager::CreatePowerElement(
     if (!cpu_token.has_value()) {
       GetCpuToken([this, topology_client = std::move(topology_client), name = std::string(name),
                    element_token = std::move(element_token), deps = std::move(deps),
-                   control = std::move(control), runner = std::move(runner),
-                   lessor = std::move(lessor), for_collection,
+                   control = std::move(control), runner = std::move(runner), for_collection,
                    cpu_token_override = std::move(cpu_token_override),
                    initial_lease_token = std::move(initial_lease_token), is_hermetic_power_test,
                    cb = std::move(cb)]() mutable {
         CreatePowerElement(std::move(topology_client), name, std::move(element_token),
-                           std::move(deps), std::move(control), std::move(runner),
-                           std::move(lessor), for_collection, std::move(cpu_token_override),
-                           std::move(initial_lease_token), is_hermetic_power_test, std::move(cb));
+                           std::move(deps), std::move(control), std::move(runner), for_collection,
+                           std::move(cpu_token_override), std::move(initial_lease_token),
+                           is_hermetic_power_test, std::move(cb));
       });
       return;
     }
@@ -566,15 +554,14 @@ void PowerManager::CreatePowerElement(
     if (!storage_token.has_value()) {
       GetStorageToken([this, topology_client = std::move(topology_client), name = std::string(name),
                        element_token = std::move(element_token), deps = std::move(deps),
-                       control = std::move(control), runner = std::move(runner),
-                       lessor = std::move(lessor), for_collection,
+                       control = std::move(control), runner = std::move(runner), for_collection,
                        cpu_token_override = std::move(cpu_token_override),
                        initial_lease_token = std::move(initial_lease_token), is_hermetic_power_test,
                        cb = std::move(cb)]() mutable {
         CreatePowerElement(std::move(topology_client), name, std::move(element_token),
-                           std::move(deps), std::move(control), std::move(runner),
-                           std::move(lessor), for_collection, std::move(cpu_token_override),
-                           std::move(initial_lease_token), is_hermetic_power_test, std::move(cb));
+                           std::move(deps), std::move(control), std::move(runner), for_collection,
+                           std::move(cpu_token_override), std::move(initial_lease_token),
+                           is_hermetic_power_test, std::move(cb));
       });
       return;
     }
@@ -601,9 +588,9 @@ void PowerManager::CreatePowerElement(
     level_deps.push_back(CreateLevelDependency(1, std::move(final_storage_token.value()), {1}));
   }
 
-  fuchsia_power_broker::ElementSchema schema = CreateElementSchema(
-      name, /* initial_current_level */ 1, {0, 1}, std::move(lessor), std::move(control),
-      std::move(runner), std::move(level_deps), std::move(initial_lease_token));
+  fuchsia_power_broker::ElementSchema schema =
+      CreateElementSchema(name, /* initial_current_level */ 1, {0, 1}, std::move(control),
+                          std::move(runner), std::move(level_deps), std::move(initial_lease_token));
 
   fidl::Client<fuchsia_power_broker::Topology>* topology_to_use = &power_topology_;
   std::shared_ptr<fidl::Client<fuchsia_power_broker::Topology>> driver_specific_topology;

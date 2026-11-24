@@ -284,7 +284,6 @@ TEST_F(AllDriversElementTest, TestSetLevel) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
@@ -295,7 +294,6 @@ TEST_F(AllDriversElementTest, TestSetLevel) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
 
   element.AttachElement(std::move(handles));
@@ -515,7 +513,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundLeaf) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
@@ -526,7 +523,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundLeaf) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
   SetTransitionComplete(element, true);
@@ -564,7 +560,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundNonLeaf) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
@@ -575,7 +570,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundNonLeaf) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
   SetTransitionComplete(element, true);
@@ -607,7 +601,6 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionAddsDependencies) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
@@ -618,7 +611,6 @@ TEST_F(AllDriversElementTest, TestCompleteStartupTransitionAddsDependencies) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
   SetCurrentLevel(element, 1);
@@ -645,7 +637,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundAfterRestartAddsDependencyAgain) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
@@ -656,7 +647,6 @@ TEST_F(AllDriversElementTest, TestOnNodeBoundAfterRestartAddsDependencyAgain) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
   SetTransitionComplete(element, true);
@@ -744,7 +734,6 @@ TEST_F(AllDriversElementTest, TestStartupLeaseHeldUntilAddDependencyCompletes) {
       fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
   auto [control_client, control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
 
   FakeElementControl fake_control;
   fake_control.auto_reply_add_dependency_ = false;
@@ -757,7 +746,6 @@ TEST_F(AllDriversElementTest, TestStartupLeaseHeldUntilAddDependencyCompletes) {
       .element_control = fidl::Client<fuchsia_power_broker::ElementControl>(
           std::move(control_client), dispatcher()),
       .element_runner = std::move(runner_server),
-      .lessor = fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher()),
   };
   element.AttachElement(std::move(handles));
   SetTransitionComplete(element, true);
@@ -1041,8 +1029,10 @@ class PowerManagerBootupTest : public AllDriversElementTest {
   void TakeAllDriversHandles(zx::eventpair* bootup_lease_peer,
                              fidl::WireClient<fuchsia_power_broker::ElementRunner>* runner) {
     ASSERT_EQ(fake_topology_.added_elements_.size(), 2u);
+    EXPECT_FALSE(fake_topology_.added_elements_[0].lessor_channel().has_value());
     auto& schema = fake_topology_.added_elements_.back();
     EXPECT_EQ(schema.element_name(), "AllDrivers");
+    EXPECT_FALSE(schema.lessor_channel().has_value());
     EXPECT_EQ(schema.initial_current_level(), 1u);
     ASSERT_TRUE(schema.dependencies().has_value());
     EXPECT_EQ(schema.dependencies()->size(), 2u);

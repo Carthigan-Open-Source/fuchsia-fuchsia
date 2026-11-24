@@ -2326,10 +2326,6 @@ void Node::StartDriver(
                         "Failed unbinding element control channel for transfer");
           pe_args.element_control = std::move(*element_control_channel);
 
-          auto lessor_channel = self->pe_handles_->lessor.UnbindMaybeGetEndpoint();
-          ZX_ASSERT_MSG(lessor_channel.is_ok(), "Failed unbinding lessor channel for transfer");
-          pe_args.lessor = std::move(*lessor_channel);
-
           zx::event token_copy = self->DuplicatePowerToken();
           ZX_ASSERT_MSG(token_copy.is_valid(),
                         "Power element token invalid on suspend-enabled platform.");
@@ -2531,7 +2527,6 @@ void Node::StartDriver(
   ZX_ASSERT_MSG(power_element_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &clone) == ZX_OK,
                 "Event duplication failed while collecting power element dependencies");
 
-  auto [lessor_client, lessor_server] = fidl::Endpoints<fuchsia_power_broker::Lessor>::Create();
   auto [element_control_client, element_control_server] =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   auto [element_runner_client, element_runner_server] =
@@ -2540,11 +2535,10 @@ void Node::StartDriver(
   // Create a shared pointer because we want to create a callbacks below that have access to these
   // handles and then after these callbacks are created we use one of the handles to make a FIDL
   // call.
-  std::shared_ptr<PowerElementHandles> handles_ptr = std::make_shared<PowerElementHandles>(
-      fidl::Client<fuchsia_power_broker::ElementControl>(std::move(element_control_client),
-                                                         dispatcher_),
-      std::move(element_runner_server),
-      fidl::Client<fuchsia_power_broker::Lessor>(std::move(lessor_client), dispatcher_));
+  std::shared_ptr<PowerElementHandles> handles_ptr =
+      std::make_shared<PowerElementHandles>(fidl::Client<fuchsia_power_broker::ElementControl>(
+                                                std::move(element_control_client), dispatcher_),
+                                            std::move(element_runner_server));
 
   std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override;
   if (cpu_token_override_.has_value()) {
@@ -2588,7 +2582,6 @@ void Node::StartDriver(
                          url = url_str, clone = std::move(clone), deps = std::move(deps),
                          element_control_server = std::move(element_control_server),
                          element_runner_client = std::move(element_runner_client),
-                         lessor_server = std::move(lessor_server),
                          cpu_token_override = std::move(cpu_token_override)](
                             zx::result<
                                 std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>>
@@ -2620,8 +2613,8 @@ void Node::StartDriver(
             ->CreatePowerElement(
                 std::move(topology_channel), self->name_, std::move(clone), std::move(deps),
                 std::move(element_control_server), std::move(element_runner_client),
-                std::move(lessor_server), self->collection(), std::move(cpu_token_override),
-                std::move(startup_lease_peer), self->IsHermeticPowerTest(),
+                self->collection(), std::move(cpu_token_override), std::move(startup_lease_peer),
+                self->IsHermeticPowerTest(),
                 [weak_self = self->weak_from_this(), handles_ptr = handles_ptr,
                  create_host_and_start_driver_cb = std::move(create_host_and_start_driver_cb),
                  url = url](zx::result<bool> pe_created) mutable {

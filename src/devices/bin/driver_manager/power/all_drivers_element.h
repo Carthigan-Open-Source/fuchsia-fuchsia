@@ -194,7 +194,6 @@ class AllDriversElement : public fidl::WireServer<fuchsia_power_broker::ElementR
 
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementRunner> element_runner_bindings_;
   fidl::Client<fuchsia_power_broker::ElementControl> element_control_;
-  fidl::Client<fuchsia_power_broker::Lessor> lessor_;
 
   // The current power level of this element. 0 represents low power, 1 represents the active/on
   // state.

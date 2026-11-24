@@ -206,7 +206,6 @@ AllDriversElement::AllDriversElement(PowerManager* power_manager, std::weak_ptr<
 
 void AllDriversElement::AttachElement(PowerElementHandles handles) {
   element_control_ = std::move(handles.element_control);
-  lessor_ = std::move(handles.lessor);
   if (handles.element_runner.is_valid()) {
     element_runner_bindings_.AddBinding(dispatcher_, std::move(handles.element_runner), this,
                                         fidl::kIgnoreBindingClosure);
