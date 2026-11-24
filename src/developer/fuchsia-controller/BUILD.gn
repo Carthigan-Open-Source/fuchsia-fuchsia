@@ -6,7 +6,6 @@ import("//build/config/python_interpreter.gni")
 import("//build/fidl/fidl.gni")
 import("//build/python/host.gni")
 import("//build/python/python_host_test.gni")
-import("//build/python/python_library.gni")
 import("//build/python/python_wheel.gni")
 import("//sdk/categories/compatibility.gni")
 import("//sdk/fidl/fidl_category_lists.gni")
@@ -14,40 +13,6 @@ import("//src/tests/fidl/conformance_suite/gidl-conformance-suite.gni")
 import("//tools/fidl/gidl/gidl.gni")
 
 if (is_host) {
-  python_library("fuchsia_controller_py") {
-    library_name = "fuchsia_controller_py"
-    source_root = "python/fuchsia_controller_py"
-    library_deps = [
-      "cpp:fuchsia_controller_internal",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension",
-    ]
-    sources = [ "__init__.py" ]
-
-    # Ensure all FIDL dependencies meet the compatibility and stability
-    # requirements.
-    # There are currently exceptions - see https://fxbug.dev/42081073.
-    # Host tools in the IDK can depend on SDK categories up to "host_tool".
-    assert_no_deps = markers_partner_idk_host_tools_must_not_depend_on
-  }
-
-  python_library("fidl_bindings") {
-    library_name = "fidl"
-    source_root = "python/fidl"
-    library_deps = [ ":fuchsia_controller_py" ]
-    sources = [
-      "__init__.py",
-      "_async_channel.py",
-      "_async_socket.py",
-      "_client.py",
-      "_decoder.py",
-      "_encoder.py",
-      "_fidl_common.py",
-      "_ipc.py",
-      "_registry.py",
-      "_server.py",
-    ]
-  }
-
   static_conformance_test_source = "$target_gen_dir/static_conformance_test.py"
 
   gidl("static_conformance_tests_py") {
@@ -306,6 +271,39 @@ if (is_host) {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_host) {
+  python_library("fuchsia_controller_py") {
+    sources = [ "python/fuchsia_controller_py/__init__.py" ]
+    imports = [ "python" ]
+    visibility = [ "//*" ]
+    deps = [
+      "//src/developer/fuchsia-controller/cpp:fuchsia_controller_internal",
+      "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension",
+    ]
+    enable_mypy = true
+    assert_no_deps = markers_partner_idk_host_tools_must_not_depend_on
+  }
+}
+if (is_host) {
+  python_library("fidl_bindings") {
+    sources = [
+      "python/fidl/__init__.py",
+      "python/fidl/_async_channel.py",
+      "python/fidl/_async_socket.py",
+      "python/fidl/_client.py",
+      "python/fidl/_decoder.py",
+      "python/fidl/_encoder.py",
+      "python/fidl/_fidl_common.py",
+      "python/fidl/_ipc.py",
+      "python/fidl/_registry.py",
+      "python/fidl/_server.py",
+    ]
+    imports = [ "python" ]
+    visibility = [ "//*" ]
+    deps = [ ":fuchsia_controller_py" ]
+    enable_mypy = true
+  }
+}
 if (is_host) {
   rustc_staticlib("lib") {
     sources = [
