@@ -3,16 +3,118 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "target_tests",
+    tests = [":aml-saradc-rust-test"],
+    visibility = ["//src/devices:__pkg__"],
 )
 
+test_suite(
+    name = "host_tests",
+    tests = [":aml_saradc_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "aml-saradc-dml",
+    dml = "meta/aml-saradc.dml",
+    driver_name = "aml-saradc",
+)
+
+driver_bind_bytecode(
+    name = "aml_saradc_bind",
+    bind_output = "aml-saradc.bindbc",
+    dml = ":aml-saradc-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.amlogic.platform",
+        "//src/devices/bind/fuchsia.platform",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "aml_saradc_bind_test",
+    bytecode = ":aml_saradc_bind",
+    test_specification = "meta/test_bind.json",
+)
+
+rust_driver(
+    name = "aml-saradc-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/registers.rs",
+    ],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    output_name = "aml-saradc",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/metadata/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/platform-device/rust:pdev",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "aml-saradc-component",
+    component_name = "aml-saradc",
+    dml = ":aml-saradc-dml",
+    includes = ["//sdk/lib/driver:platform-device.shard"],
+    deps = [
+        ":aml-saradc-driver",
+        ":aml_saradc_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "aml-saradc",
+    components = [":aml-saradc-component"],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# TODO(https://fxbug.dev/583936559): Remove once Astro/Sherlock/Nelson board
+# input bundles switch to the native Bazel :package target.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "aml-saradc",
     archive = "@gn_targets//src/devices/adc/drivers/aml-saradc:package",
     drivers = [
         "meta/aml-saradc.cm",
     ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+rustc_test(
+    name = "aml-saradc-driver_test",
+    crate = ":aml-saradc-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "aml-saradc-rust-test",
+    # test_get_sample_fails_if_interrupt_cannot_be_waited_on logs an error.
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-saradc-driver_test"],
 )

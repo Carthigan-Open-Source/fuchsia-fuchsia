@@ -442,10 +442,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/devices/adc/drivers/aml-saradc/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/devices/bind/fuchsia.reset/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
