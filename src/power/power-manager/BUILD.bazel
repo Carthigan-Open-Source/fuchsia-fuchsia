@@ -5,6 +5,7 @@
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
@@ -134,4 +135,11 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     deps = [":power_manager_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "power-manager",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
