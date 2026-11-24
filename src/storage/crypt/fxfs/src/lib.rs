@@ -213,8 +213,8 @@ impl CryptService {
 
 #[cfg(test)]
 mod tests {
-    use super::CryptService;
-    use fidl_fuchsia_fxfs::{FxfsKey, KeyPurpose, ObjectType, WrappedKey};
+    use super::{CryptService, Services};
+    use fidl_fuchsia_fxfs::{CryptMarker, FxfsKey, KeyPurpose, ObjectType, WrappedKey};
 
     #[fuchsia::test]
     async fn wrap_unwrap_key() {
@@ -393,5 +393,48 @@ mod tests {
 
         service.forget_wrapping_key(0).expect_err("forget_key should fail on an active key");
         service.forget_wrapping_key(1).expect_err("forget_key should fail on an active key");
+    }
+
+    #[fuchsia::test]
+    async fn create_key_with_id_over_fidl() {
+        let service = CryptService::new();
+        let wrapping_key_id = 2u128;
+        service.add_wrapping_key(wrapping_key_id, vec![0xABu8; 32]).expect("add_key failed");
+
+        let (proxy, server_end) = fidl::endpoints::create_proxy::<CryptMarker>();
+        let server_fut = service.handle_request(Services::Crypt(server_end.into_stream()));
+        let client_fut = async move {
+            for (owner, object_type, expected_len) in [
+                (0, ObjectType::Directory, 64),
+                (1, ObjectType::Symlink, 64),
+                (2, ObjectType::File, 32),
+            ] {
+                let (wrapped_key, unwrapped_key, key_token) = proxy
+                    .create_key_with_id(
+                        owner,
+                        &wrapping_key_id.to_le_bytes(),
+                        object_type,
+                        fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                    )
+                    .await
+                    .expect("create_key_with_id FIDL failed")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("create_key_with_id returned error");
+                assert_eq!(unwrapped_key.len(), expected_len);
+                assert!(key_token.is_none());
+
+                let (unwrapped_back, unwrap_token) = proxy
+                    .unwrap_key(owner, &wrapped_key)
+                    .await
+                    .expect("unwrap_key FIDL failed")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("unwrap_key returned error");
+                assert_eq!(unwrapped_back, unwrapped_key);
+                assert!(unwrap_token.is_none());
+            }
+        };
+
+        let (server_res, ()) = futures::join!(server_fut, client_fut);
+        server_res.expect("server failed");
     }
 }

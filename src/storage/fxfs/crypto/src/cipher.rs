@@ -156,24 +156,21 @@ pub fn key_to_cipher(
     key_type: &impl ToKeyType,
     unwrapped_key: &UnwrappedKey,
 ) -> Result<Arc<dyn Cipher>, zx::Status> {
-    key_type
-        .to_key_type()
-        .map(|key_type| match key_type {
-            KeyType::Fxfs => Arc::new(fxfs::FxfsCipher::new(unwrapped_key)) as Arc<dyn Cipher>,
-            KeyType::FscryptInoLblk32Dir => {
-                Arc::new(fscrypt_ino_lblk32::FscryptInoLblk32DirCipher::new(unwrapped_key))
-            }
-            KeyType::FscryptInoLblk32File => {
-                Arc::new(fscrypt_ino_lblk32::FscryptInoLblk32FileCipher::new(unwrapped_key))
-            }
-            KeyType::FscryptInoLblk64Dir => {
-                Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64DirCipher::new(unwrapped_key))
-            }
-            KeyType::FscryptInoLblk64File => {
-                Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64FileCipher::new(unwrapped_key))
-            }
-        })
-        .ok_or(zx::Status::NOT_SUPPORTED)
+    match key_type.to_key_type().ok_or(zx::Status::NOT_SUPPORTED)? {
+        KeyType::Fxfs => Ok(Arc::new(fxfs::FxfsCipher::new(unwrapped_key))),
+        KeyType::FscryptInoLblk32Dir => {
+            Ok(Arc::new(fscrypt_ino_lblk32::FscryptInoLblk32DirCipher::new(unwrapped_key)?))
+        }
+        KeyType::FscryptInoLblk32File => {
+            Ok(Arc::new(fscrypt_ino_lblk32::FscryptInoLblk32FileCipher::new(unwrapped_key)))
+        }
+        KeyType::FscryptInoLblk64Dir => {
+            Ok(Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64DirCipher::new(unwrapped_key)))
+        }
+        KeyType::FscryptInoLblk64File => {
+            Ok(Arc::new(fscrypt_ino_lblk64::FscryptInoLblk64FileCipher::new(unwrapped_key)))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

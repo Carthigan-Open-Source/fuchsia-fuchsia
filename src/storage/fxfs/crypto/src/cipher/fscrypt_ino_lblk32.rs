@@ -21,12 +21,15 @@ pub(crate) struct FscryptInoLblk32DirCipher {
     dir_hash_key: [u8; 16],
 }
 impl FscryptInoLblk32DirCipher {
-    pub fn new(key: &UnwrappedKey) -> Self {
-        Self {
+    pub fn new(key: &UnwrappedKey) -> Result<Self, zx_status::Status> {
+        if key.len() != 64 {
+            return Err(zx_status::Status::INVALID_ARGS);
+        }
+        Ok(Self {
             cts_key: key[..32].try_into().unwrap(),
             ino_hash_key: key[32..48].try_into().unwrap(),
             dir_hash_key: key[48..64].try_into().unwrap(),
-        }
+        })
     }
 }
 impl Cipher for FscryptInoLblk32DirCipher {
@@ -263,7 +266,8 @@ mod tests {
     fn test_encrypt_filename() {
         let mut unwrapped_key = UnwrappedKey::new([0; 64].to_vec());
         unwrapped_key[0] = 0x10;
-        let cipher: Arc<dyn Cipher> = Arc::new(FscryptInoLblk32DirCipher::new(&unwrapped_key));
+        let cipher: Arc<dyn Cipher> =
+            Arc::new(FscryptInoLblk32DirCipher::new(&unwrapped_key).unwrap());
         let object_id = 2;
 
         // One block case.
@@ -345,7 +349,8 @@ mod tests {
         // ```
         let mut unwrapped_key = UnwrappedKey::new([0; 64].to_vec());
         unwrapped_key[0] = 0x10;
-        let cipher: Arc<dyn Cipher> = Arc::new(FscryptInoLblk32DirCipher::new(&unwrapped_key));
+        let cipher: Arc<dyn Cipher> =
+            Arc::new(FscryptInoLblk32DirCipher::new(&unwrapped_key).unwrap());
         let object_id = 2;
 
         // One block case.
@@ -363,14 +368,17 @@ mod tests {
 
     #[test]
     fn test_generated_filenames() {
-        let cipher: Arc<dyn Cipher> = Arc::new(FscryptInoLblk32DirCipher::new(&UnwrappedKey::new(
-            fscrypt::to_directory_keys(
-                fscrypt_test_data::KEY,
-                fscrypt_test_data::UUID,
-                fscrypt_test_data::DIR_NONCE,
-            )
-            .to_unwrapped_key(),
-        )));
+        let cipher: Arc<dyn Cipher> = Arc::new(
+            FscryptInoLblk32DirCipher::new(&UnwrappedKey::new(
+                fscrypt::to_directory_keys(
+                    fscrypt_test_data::KEY,
+                    fscrypt_test_data::UUID,
+                    fscrypt_test_data::DIR_NONCE,
+                )
+                .to_unwrapped_key(),
+            ))
+            .unwrap(),
+        );
 
         for file in fscrypt_test_data::FILES {
             let mut buffer = file.unencrypted_name.as_bytes().to_vec();
@@ -399,7 +407,7 @@ mod tests {
             )
             .to_unwrapped_key(),
         );
-        let cipher_struct = FscryptInoLblk32DirCipher::new(&unwrapped);
+        let cipher_struct = FscryptInoLblk32DirCipher::new(&unwrapped).unwrap();
         let cipher: Arc<dyn Cipher> = Arc::new(cipher_struct);
 
         for file in fscrypt_test_data::CASEFOLD_FILES {
@@ -438,7 +446,7 @@ mod tests {
             )
             .to_unwrapped_key(),
         );
-        let cipher_struct = FscryptInoLblk32DirCipher::new(&unwrapped);
+        let cipher_struct = FscryptInoLblk32DirCipher::new(&unwrapped).unwrap();
         let cipher: Arc<dyn Cipher> = Arc::new(cipher_struct);
 
         for file in fscrypt_test_data::SYMLINKS {
@@ -545,5 +553,17 @@ mod tests {
         let (dun32, slot32) = cipher_lblk32.crypt_ctx(ino, 0, file_offset).unwrap();
         assert_eq!(slot32, 5);
         assert!(dun32 <= u32::MAX as u64);
+    }
+
+    #[test]
+    fn test_dir_cipher_invalid_key_length() {
+        assert_eq!(
+            FscryptInoLblk32DirCipher::new(&UnwrappedKey::new(vec![0u8; 63])).unwrap_err(),
+            zx_status::Status::INVALID_ARGS
+        );
+        assert_eq!(
+            FscryptInoLblk32DirCipher::new(&UnwrappedKey::new(vec![0u8; 96])).unwrap_err(),
+            zx_status::Status::INVALID_ARGS
+        );
     }
 }

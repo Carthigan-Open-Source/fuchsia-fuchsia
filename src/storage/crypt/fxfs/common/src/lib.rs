@@ -191,17 +191,14 @@ impl Crypt for CryptBase {
                 rand::make_rng::<StdRng>().fill(&mut nonce);
                 let inner = self.inner.lock();
                 let cipher = inner.ciphers.get(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
-                let mut unwrapped_key = [0u8; 96];
+                let mut unwrapped_key = [0u8; 64];
                 fscrypt::hkdf::hkdf(&cipher.wrapping_key, &nonce, &mut unwrapped_key);
                 Ok((
-                    EncryptionKey::FscryptInoLblk32Dir {
-                        key_identifier: wrapping_key_id,
-                        nonce: nonce.try_into().map_err(|_| zx::Status::INTERNAL)?,
-                    },
+                    EncryptionKey::FscryptInoLblk32Dir { key_identifier: wrapping_key_id, nonce },
                     UnwrappedKey::new(unwrapped_key.to_vec()),
                 ))
             }
-            _ => {
+            ObjectType::File => {
                 let inner = self.inner.lock();
                 let cipher = inner.ciphers.get(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
                 let nonce = zero_extended_nonce(owner);
@@ -216,6 +213,7 @@ impl Crypt for CryptBase {
                     UnwrappedKey::new(unwrapped_key.to_vec()),
                 ))
             }
+            _ => Err(zx::Status::NOT_SUPPORTED),
         }
     }
 
@@ -235,7 +233,7 @@ impl Crypt for CryptBase {
             }) => {
                 let inner = self.inner.lock();
                 let cipher = inner.ciphers.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
-                let mut unwrapped_key = [0u8; 96];
+                let mut unwrapped_key = [0u8; 64];
                 fscrypt::hkdf::hkdf(&cipher.wrapping_key, nonce, &mut unwrapped_key);
                 Ok(UnwrappedKey::new(unwrapped_key.to_vec()))
             }
@@ -467,6 +465,41 @@ mod tests {
                 .await
                 .is_err(),
             true
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_unwrap_directory_and_symlink_keys() {
+        let crypt = CryptBase::new();
+        let key = [0xABu8; 32];
+        let id = [3u8; 16];
+        crypt.add_wrapping_key(id, key).expect("add_wrapping_key failed");
+
+        for object_type in [ObjectType::Directory, ObjectType::Symlink] {
+            let (wrapped_key, unwrapped_key) = crypt
+                .create_key_with_id(0, id, object_type)
+                .await
+                .expect("create_key_with_id failed");
+            assert_eq!(unwrapped_key.len(), 64);
+            assert!(matches!(
+                wrapped_key,
+                EncryptionKey::FscryptInoLblk32Dir { key_identifier, .. } if key_identifier == id
+            ));
+
+            let unwrap_result = crypt
+                .unwrap_key(&WrappedKey::from(wrapped_key), 0)
+                .await
+                .expect("unwrap_key failed");
+            assert_eq!(unwrap_result.len(), 64);
+            assert_eq!(*unwrap_result, *unwrapped_key);
+        }
+
+        assert_eq!(
+            crypt
+                .create_key_with_id(0, id, ObjectType::from_primitive_allow_unknown(99))
+                .await
+                .expect_err("unknown object_type should fail"),
+            zx::Status::NOT_SUPPORTED
         );
     }
 }
