@@ -135,14 +135,6 @@ class DriverContext {
   // host.
   std::optional<fidl::ServerEnd<fuchsia_power_broker::ElementRunner>> take_power_element_runner();
 
-  // Takes the `fuchsia.power.broker/Lessor` channel. This allows the caller to lease the power
-  // element.
-  //
-  // Returns std::nullopt if the driver did not specify `suspend_enabled` in its manifest's program
-  // section, this is not a suspend enabled platform, or the channel was not provided to the driver
-  // host.
-  std::optional<fidl::ClientEnd<fuchsia_power_broker::Lessor>> take_power_element_lessor();
-
   // Returns a copy of the power element token for the driver's power element. This can be called
   // repeatedly.
   //

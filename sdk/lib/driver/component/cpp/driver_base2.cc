@@ -243,18 +243,6 @@ DriverContext::take_power_element_runner() {
   return result;
 }
 
-std::optional<fidl::ClientEnd<fuchsia_power_broker::Lessor>>
-DriverContext::take_power_element_lessor() {
-  if (!start_args_.power_element_args().has_value() ||
-      !start_args_.power_element_args()->lessor_client().has_value()) {
-    return std::nullopt;
-  }
-
-  std::optional result = std::move(start_args_.power_element_args()->lessor_client());
-  start_args_.power_element_args()->lessor_client().reset();
-  return result;
-}
-
 std::optional<fuchsia_power_broker::DependencyToken> DriverContext::power_element_token() {
   if (!start_args_.power_element_args().has_value() ||
       !start_args_.power_element_args()->token().has_value()) {
