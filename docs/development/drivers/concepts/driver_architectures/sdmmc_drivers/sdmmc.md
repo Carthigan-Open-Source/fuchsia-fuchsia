@@ -1,8 +1,5 @@
 # SDMMC drivers architecture
 
-Caution: This page may contain information that is specific to the legacy
-version of the driver framework (DFv1).
-
 The SDMMC driver stack is divided into two main components: platform drivers
 that talk directly to controller hardware, and the core driver that handles
 protocol-specific device initialization and communication. The core driver is
@@ -37,14 +34,14 @@ and the child `cqhci` driver serves the partition and RPMB services.
 
 ## SDIO core driver
 
-The SDIO core driver creates devices that implement
+The SDIO core driver creates child nodes that serve
 [fuchsia.hardware.sdio](/sdk/fidl/fuchsia.hardware.sdio/sdio.fidl), one for
 each IO function. Whereas the only expected client of the SD/eMMC block driver
 is the storage stack, the SDIO driver will have different clients depending on
 what kind of SDIO card is detected. Client drivers bind to the SDIO core driver
-using the bind variables specified in the table below. Client drivers that use
-more than one IO function should bind to a composite device that has each
-function device as a fragment. Note that there could be multiple concurrent SDIO
+using the bind properties specified in the table below. Client drivers that use
+more than one IO function should bind to a composite node that has each
+function node as a parent. Note that there could be multiple concurrent SDIO
 client drivers for combo cards, e.g. for Bluetooth and WiFi, in which case
 access to the bus will be shared through the core driver. Clients also cannot
 directly access function 0 to prevent possibly disrupting other clients. See the
@@ -52,11 +49,11 @@ SDIO protocol definition for more information.
 
 ### SDIO client binding
 
-| Bind variable        | Meaning                                               |
-| ---------------------| ------------------------------------------------------|
-| `BIND_SDIO_VID`      | The IO function's manufacturer ID read from FBR       |
-| `BIND_SDIO_PID`      | The IO function's product ID read from FBR            |
-| `BIND_SDIO_FUNCTION` | The IO function number from 1 to 7                    |
+| Bind property                | Meaning                                         |
+| ---------------------------- | ----------------------------------------------- |
+| `fuchsia.BIND_SDIO_VID`      | The IO function's manufacturer ID read from FBR |
+| `fuchsia.BIND_SDIO_PID`      | The IO function's product ID read from FBR      |
+| `fuchsia.BIND_SDIO_FUNCTION` | The IO function number from 1 to 7              |
 
 ## Device diagram
 
