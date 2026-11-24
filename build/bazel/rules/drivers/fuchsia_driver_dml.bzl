@@ -7,6 +7,7 @@
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_library_for_inherit_attrs = "cc_library")
 load("@rules_fuchsia//fuchsia:defs.bzl", "COMPATIBILITY")
+load(":dml_common.bzl", "dmlc_compile_driver")
 
 visibility([
     "//src/devices/...",
@@ -30,30 +31,19 @@ def _generate_dml_cc_sources_impl(ctx):
     driver_name = ctx.attr.driver_name
     dml = ctx.file.dml
 
-    bind = ctx.actions.declare_file(driver_name + ".bind")
-    cml = ctx.actions.declare_file(driver_name + ".cml")
-    parser_h = ctx.actions.declare_file(driver_name + "_parser.h")
-    parser_cc = ctx.actions.declare_file(driver_name + "_parser.cc")
-    outputs = [bind, cml, parser_h, parser_cc]
-
-    ctx.actions.run(
-        executable = ctx.executable._dmlc,
-        inputs = [dml],
-        outputs = outputs,
-        arguments = [
-            "compile-driver",
-            dml.path,
-            "--bind-output",
-            bind.path,
-            "--cml-output",
-            cml.path,
-            "--h-output",
-            parser_h.path,
-            "--cc-output",
-            parser_cc.path,
-        ],
+    gen = dmlc_compile_driver(
+        ctx,
+        dmlc = ctx.executable._dmlc,
+        dml = dml,
+        driver_name = driver_name,
+        cml_basename = driver_name + ".cml",
         mnemonic = "DmlCompiler",
     )
+    bind = gen.bind
+    cml = gen.cml
+    parser_h = gen.parser_h
+    parser_cc = gen.parser_cc
+    outputs = [bind, cml, parser_h, parser_cc]
 
     return [
         DefaultInfo(

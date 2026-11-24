@@ -12,6 +12,9 @@ load(
     "fx_test_component",
 )
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
@@ -24,6 +27,7 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 load(
     ":driver_rules_test.bzl",
     "build_driver_unittest_package",
+    "dml_outputs_info_test",
     "driver_assert_no_deps_failure_test",
     "driver_binary_info_test",
     "driver_component_info_test",
@@ -44,6 +48,10 @@ test_suite(
         ":cc_driver_binary_info_test",
         ":cc_driver_component_info_test",
         ":cm_label_driver_component_info_test",
+        ":dml_outputs_disable_autobind_info_test",
+        ":dml_outputs_info_test",
+        ":driver_bind_bytecode_deps_without_dml_bind_failure_test",
+        ":driver_bind_bytecode_src_and_dml_failure_test",
         ":driver_component_sdk_platform_failure_test",
         ":driver_component_two_drivers_failure_test",
         ":driver_component_zero_drivers_failure_test",
@@ -58,11 +66,52 @@ test_suite(
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 
+dml_outputs(
+    name = "test_driver_dml",
+    testonly = True,
+    dml = "meta/test-driver.dml",
+    driver_name = "test_driver",
+)
+
+dml_outputs(
+    name = "test_manual_bind_dml",
+    testonly = True,
+    disable_autobind = True,
+    dml = "meta/test-driver.dml",
+    driver_name = "test_manual_bind_driver",
+    golden_cml = "meta/test_driver.cml",
+    tags = ["manual"],
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_info_test",
+    expected_has_bind = True,
+    target_under_test = ":test_driver_dml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_disable_autobind_info_test",
+    expected_has_bind = False,
+    target_under_test = ":test_manual_bind_dml",
+)
+
+dml_parser_cc_library(
+    name = "test_driver_dml_parser_cc",
+    testonly = True,
+    dml = ":test_driver_dml",
+)
+
+dml_parser_rust_library(
+    name = "test_driver_dml_parser_rust",
+    testonly = True,
+    dml = ":test_driver_dml",
+)
+
 driver_bind_bytecode(
     name = "test_driver_bind",
     testonly = True,
-    src = "meta/test_driver.bind",
     bind_output = "test_driver.bindbc",
+    dml = ":test_driver_dml",
     deps = ["//src/devices/bind/fuchsia"],
 )
 
@@ -71,18 +120,17 @@ cc_driver(
     testonly = True,
     srcs = ["test_cc_driver.cc"],
     output_name = "test_driver",
-    deps = ["//src/devices/lib/driver:driver_runtime"],
+    deps = [
+        ":test_driver_dml_parser_cc",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
 )
 
 driver_component(
     name = "test_cc_driver_component",
     testonly = True,
     component_name = "test_driver",
-    includes = [
-        "//sdk/lib/inspect:client.shard",
-        "//sdk/lib/syslog:client.shard",
-    ],
-    manifest = "meta/test_driver.cml",
+    dml = ":test_driver_dml",
     deps = [
         ":test_cc_driver_bin",
         ":test_driver_bind",
@@ -97,6 +145,7 @@ rust_driver(
     crate_root = "test_rust_driver.rs",
     edition = "2024",
     output_name = "test_rust_driver",
+    deps = [":test_driver_dml_parser_rust"],
 )
 
 # The default component name is the target name with `_` replaced by `-`.
@@ -231,7 +280,10 @@ cc_driver(
     testonly = True,
     srcs = ["test_cc_driver.cc"],
     tags = ["manual"],
-    deps = ["//src/devices/bin/driver_runtime"],
+    deps = [
+        ":test_driver_dml_parser_cc",
+        "//src/devices/bin/driver_runtime",
+    ],
 )
 
 driver_assert_no_deps_failure_test(
@@ -248,6 +300,7 @@ rust_driver(
     edition = "2024",
     link_deps = ["//src/devices/bin/driver_runtime"],
     tags = ["manual"],
+    deps = [":test_driver_dml_parser_rust"],
 )
 
 driver_assert_no_deps_failure_test(
@@ -321,6 +374,34 @@ driver_sdk_platform_failure_test(
     name = "driver_component_sdk_platform_failure_test",
     expected_message = "`driver_component` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
     target_under_test = ":test_cc_driver_component",
+)
+
+driver_bind_bytecode(
+    name = "bad_driver_bind_with_src_and_dml",
+    testonly = True,
+    src = "meta/test_driver.bind",
+    dml = ":test_driver_dml",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "driver_bind_bytecode_src_and_dml_failure_test",
+    expected_message = "`src` and `dml` are mutually exclusive",
+    target_under_test = ":bad_driver_bind_with_src_and_dml",
+)
+
+driver_bind_bytecode(
+    name = "bad_driver_bind_deps_with_autobind_disabled_dml",
+    testonly = True,
+    dml = ":test_manual_bind_dml",
+    tags = ["manual"],
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+analysis_failure_test(
+    name = "driver_bind_bytecode_deps_without_dml_bind_failure_test",
+    expected_message = "`deps` cannot be set without bind rules",
+    target_under_test = ":bad_driver_bind_deps_with_autobind_disabled_dml",
 )
 
 filegroup(

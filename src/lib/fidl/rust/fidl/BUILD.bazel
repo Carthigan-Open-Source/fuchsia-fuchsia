@@ -44,6 +44,7 @@ rustc_library(
     # In both, it is used outside the FIDL bindings in other places.
     visibility = [
         "//build/bazel/rules/components:__subpackages__",
+        "//build/bazel/rules/drivers:__subpackages__",
         "//build/bazel/rules/fidl:__subpackages__",
         "//build/components:__subpackages__",
         "//examples:__subpackages__",

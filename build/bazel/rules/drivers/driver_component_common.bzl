@@ -29,6 +29,15 @@ load(":providers.bzl", "DriverBinaryInfo")
 
 visibility("private")
 
+# Shards that `dmlc` adds to generated driver manifests. The `.dml` file
+# selects `driver_component/driver.shard.cml` (for example for Rust drivers);
+# the other two are always included.
+_DML_DEFAULT_INCLUDES = [
+    Label("//sdk/lib/driver_component:driver.shard"),
+    Label("//sdk/lib/inspect:client.shard"),
+    Label("//sdk/lib/syslog:client.shard"),
+]
+
 def _check_driver_deps_impl(ctx):
     validate_fuchsia_platform_only(
         ctx,
@@ -89,6 +98,7 @@ def _driver_component_common_impl(
         component_name,
         manifest,
         cm_label,
+        dml,
         includes,
         restricted_features,
         deps,
@@ -98,8 +108,13 @@ def _driver_component_common_impl(
         target_compatible_with,
         testonly,
         **kwargs):
-    if (manifest == None) == (cm_label == None):
-        fail("{}: set exactly one of `manifest` or `cm_label`.".format(name))
+    manifest_sources = (
+        (1 if manifest != None else 0) +
+        (1 if cm_label != None else 0) +
+        (1 if dml != None else 0)
+    )
+    if manifest_sources != 1:
+        fail("{}: set exactly one of `manifest`, `cm_label`, or `dml`.".format(name))
 
     resolved_deps = deps if deps != None else []
     inner_tags = ["manual"] + (tags if tags != None else [])
@@ -118,6 +133,17 @@ def _driver_component_common_impl(
         )
         compiled_manifest = ":" + check_includes_name
     else:
+        full_includes = includes
+        if dml != None:
+            # `dml_outputs()` defines `{name}.cml` for its generated manifest,
+            # which can include any of `_DML_DEFAULT_INCLUDES`.
+            manifest = dml.same_package_label(dml.name + ".cml")
+            full_includes = full_includes + [
+                inc
+                for inc in _DML_DEFAULT_INCLUDES
+                if inc not in full_includes
+            ]
+
         resolved_component_name = (
             component_name if component_name != "" else name.replace("_", "-")
         )
@@ -131,7 +157,7 @@ def _driver_component_common_impl(
             manifest = manifest,
             # Target names use `_` and component names use `-`.
             component_name = resolved_component_name,
-            includes = includes,
+            includes = full_includes,
             restricted_features = restricted_features,
             tags = inner_tags,
             target_compatible_with = target_compatible_with,
@@ -175,12 +201,20 @@ driver_component_common = macro(
             configurable = False,
         ),
         "manifest": attr.label(
-            doc = "The component manifest (`.cml`). Mutually exclusive with `cm_label`.",
+            doc = "The component manifest (`.cml`). Mutually exclusive with `cm_label` and `dml`.",
             allow_single_file = [".cml"],
             configurable = False,
         ),
         "cm_label": attr.label(
-            doc = "A compiled `fx_component_manifest()` target. Mutually exclusive with `manifest`.",
+            doc = "A compiled `fx_component_manifest()` target. Mutually exclusive with `manifest` and `dml`.",
+            configurable = False,
+        ),
+        "dml": attr.label(
+            doc = """A `dml_outputs()` target whose generated `.cml` is the component manifest.
+
+            Mutually exclusive with `manifest` and `cm_label`.
+            GN equivalent: `dml_label`
+            """,
             configurable = False,
         ),
         "includes": attr.label_list(

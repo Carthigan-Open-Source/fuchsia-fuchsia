@@ -14,6 +14,7 @@ load(
     "DebugSymbolManifestInfo",
     "collect_debug_symbols_manifest_aspect",
 )
+load("//build/bazel/rules/bind:providers.bzl", "DriverDmlBindInfo")
 load("//build/bazel/rules/drivers:providers.bzl", "DriverBinaryInfo")
 load("//build/bazel/rules/testing:fx_test.bzl", "FuchsiaTestInfo")
 
@@ -25,6 +26,31 @@ def _end_or_fail_build(env):
     if env.failures:
         fail("\n".join(env.failures))
     return analysistest.end(env)
+
+def _dml_outputs_info_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    dml_info = target[DriverDmlBindInfo]
+    groups = target[OutputGroupInfo]
+    asserts.equals(env, ctx.attr.expected_has_bind, dml_info.bind != None)
+    asserts.equals(env, 1, len(groups.cml.to_list()))
+    asserts.equals(env, 1 if ctx.attr.expected_has_bind else 0, len(groups.bind.to_list()))
+    asserts.equals(env, 1, len(groups.parser_hdrs.to_list()))
+    asserts.equals(env, 1, len(groups.parser_srcs.to_list()))
+    asserts.equals(env, 1, len(groups.parser_rs.to_list()))
+    return _end_or_fail_build(env)
+
+dml_outputs_info_test = analysistest.make(
+    _dml_outputs_info_test_impl,
+    doc = "Checks `DriverDmlBindInfo` and `OutputGroupInfo` of a `dml_outputs()` target.",
+    attrs = {
+        "expected_has_bind": attr.bool(
+            doc = "Whether `DriverDmlBindInfo.bind` is expected to be non-None.",
+            mandatory = True,
+        ),
+    },
+)
 
 def _driver_binary_info_test_impl(ctx):
     env = analysistest.begin(ctx)

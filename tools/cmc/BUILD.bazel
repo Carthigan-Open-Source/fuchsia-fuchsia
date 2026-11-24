@@ -61,6 +61,7 @@ idk_rustc_binary_host_tool(
     visibility = [
         "//build/bazel/rules/assembly:__pkg__",
         "//build/bazel/rules/components:__pkg__",
+        "//build/bazel/rules/drivers:__pkg__",
         "//build/bazel/rules/packages:__pkg__",
         "//tools/lib/reference_doc/macro/derive-reference-doc-tests:__pkg__",
         "//vendor/google:__subpackages__",
