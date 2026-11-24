@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -28,4 +30,17 @@ rustc_library(
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "package-binary",
+    binary = "//src/sys/tools/shared-multi-call-tool-binary",
+    binary_name = "package",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "package_tool.bootfs_files_package",
+    resources = [":package-binary"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

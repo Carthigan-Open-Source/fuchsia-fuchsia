@@ -5,6 +5,9 @@
 import("//build/assembly/bootfs_files_for_assembly.gni")
 import("//build/dist/renamed_binary.gni")
 
+# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
+# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 renamed_binary("component-binary") {
   source = "$root_out_dir/shared-multi-call-tool-binary"
   source_deps = [ "//src/sys/tools/shared-multi-call-tool-binary" ]
