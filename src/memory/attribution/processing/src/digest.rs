@@ -6,7 +6,6 @@ use crate::{ProcessedAttributionData, ZXName};
 use anyhow::Result;
 use fidl_fuchsia_kernel_common as fkernel;
 use fidl_fuchsia_memory_attribution_plugin_common as fplugin;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 #[cfg(target_os = "fuchsia")]
@@ -140,15 +139,27 @@ pub struct Digest {
     pub buckets: Vec<Bucket>,
 }
 
-/// Non-owning structure to keep track of known undigested VMOs.
-struct UndigestedVmo<'a> {
+struct VmoEntry<'a> {
+    idx: usize,
+    vmo: &'a fplugin::Vmo,
+    name: &'a ZXName,
     populated_size: u64,
     committed_size: u64,
-    name: &'a ZXName,
-    principals: &'a [&'a str],
-    /// Set of buckets whose `process` pattern matches at least one process referencing this VMO
-    /// (including buckets that do not constrain the process name).
-    process_buckets: BucketSet,
+}
+
+fn valid_vmos(attribution_data: &ProcessedAttributionData) -> impl Iterator<Item = VmoEntry<'_>> {
+    attribution_data.resources.values().enumerate().filter_map(|(idx, r)| {
+        let fplugin::ResourceType::Vmo(vmo) = &r.resource.resource_type else {
+            return None;
+        };
+        Some(VmoEntry {
+            idx,
+            vmo,
+            name: attribution_data.resource_names.get(r.resource.name_index)?,
+            populated_size: vmo.scaled_populated_bytes?,
+            committed_size: vmo.scaled_committed_bytes?,
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -173,8 +184,10 @@ impl Digest {
         #[cfg(target_os = "fuchsia")]
         duration!(CATEGORY_MEMORY_CAPTURE, c"Digest::compute");
 
-        // Maps resources' (VMO, Process, Job. See Resource) ids
-        // to their owner, i.e. the principal they have been
+        let resources = &attribution_data.resources;
+        let num_resources = resources.len();
+
+        // Maps each resource's dense index to its owners, i.e. the principals it has been
         // attributed to.
         //
         // On a test run (2026-08), we found that the number of VMOs for each number of owners
@@ -187,65 +200,35 @@ impl Digest {
         // - 05 :  0002
         // - 06 :  0001
         // - .... (each subsequent entry has 1 VMO at most)
-        let owners: FxHashMap<u64, SmallVec<[&str; 1]>> = {
+        let owners: Vec<SmallVec<[&str; 1]>> = {
             // `owners` are only needed when detailed_vmos is true, or when one bucket definition
             // uses a principal matcher, which is the case on all the products where memory monitor
             // 2 is deployed. Therefore we always compute it.
-            let mut owners: FxHashMap<u64, SmallVec<[&str; 1]>> = FxHashMap::default();
-            for (_, p) in &attribution_data.principals {
+            let mut owners: Vec<SmallVec<[&str; 1]>> = vec![SmallVec::new(); num_resources];
+            for p in attribution_data.principals.values() {
                 let p_name = p.name();
-                for r in &p.resources {
-                    owners.entry(*r).or_default().push(p_name);
+                for &r_koid in &p.resources {
+                    if let Some(idx) = resources.get_index_of(&r_koid) {
+                        owners[idx].push(p_name);
+                    }
                 }
             }
             owners
         };
 
-        let mut populated_reclaimable_bytes = 0;
-        let mut undigested_vmos: FxHashMap<u64, UndigestedVmo<'_>> = attribution_data
-            .resources
-            .iter()
-            .filter_map(|(koid, r)| match &r.resource.resource_type {
-                fplugin::ResourceType::Vmo(vmo) => {
-                    attribution_data.resource_names.get(r.resource.name_index).and_then(|name| {
-                        let populated_size = vmo.scaled_populated_bytes?;
-                        let committed_size = vmo.scaled_committed_bytes?;
-                        if vmo.flags.map_or(false, |flags| {
-                            flags
-                                & (zx_types::ZX_INFO_VMO_PAGER_BACKED
-                                    | zx_types::ZX_INFO_VMO_DISCARDABLE)
-                                != 0
-                        }) {
-                            populated_reclaimable_bytes += populated_size;
-                        }
-                        Some((
-                            *koid,
-                            UndigestedVmo {
-                                name,
-                                populated_size,
-                                committed_size,
-                                principals: owners.get(koid).map_or(&[], |v| v.as_slice()),
-                                process_buckets: BucketSet::default(),
-                            },
-                        ))
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-
         // Traverse the process trie once per process and accumulate matching bucket sets
-        // onto each VMO referenced by that process.
-        for r in attribution_data.resources.values() {
+        // onto each VMO referenced by that process using dense resource indices.
+        let mut process_buckets = vec![BucketSet::default(); num_resources];
+        for r in resources.values() {
             if let fplugin::ResourceType::Process(process) = &r.resource.resource_type {
                 if let Some(process_name) =
                     attribution_data.resource_names.get(r.resource.name_index)
                 {
                     let proc_buckets = bucket_definitions.match_process(process_name);
                     if !proc_buckets.is_empty() {
-                        for koid in process.vmos.iter().flatten() {
-                            if let Some(vmo) = undigested_vmos.get_mut(koid) {
-                                vmo.process_buckets = vmo.process_buckets.union(proc_buckets);
+                        for &koid in process.vmos.iter().flatten() {
+                            if let Some(idx) = resources.get_index_of(&koid) {
+                                process_buckets[idx] = process_buckets[idx].union(proc_buckets);
                             }
                         }
                     }
@@ -272,11 +255,11 @@ impl Digest {
             vmos: if detailed_vmos { Some(Vec::new()) } else { None },
         };
 
-        for vmo in undigested_vmos.into_values() {
-            let matched = vmo
-                .process_buckets
+        for vmo in valid_vmos(attribution_data) {
+            let vmo_principals = owners[vmo.idx].as_slice();
+            let matched = process_buckets[vmo.idx]
                 .intersection(bucket_definitions.match_vmo(vmo.name))
-                .intersection(bucket_definitions.match_any_principal(vmo.principals));
+                .intersection(bucket_definitions.match_any_principal(vmo_principals));
 
             let target_bucket = if let Some(bucket_idx) = matched.min_index() {
                 &mut buckets[bucket_idx]
@@ -291,7 +274,7 @@ impl Digest {
                     name: vmo.name.clone(),
                     populated_size: vmo.populated_size,
                     committed_size: vmo.committed_size,
-                    principals: vmo.principals.iter().map(|&name| name.to_owned()).collect(),
+                    principals: vmo_principals.iter().map(|&name| name.to_owned()).collect(),
                 });
             }
         }
@@ -404,6 +387,18 @@ impl Digest {
             },
             // This bucket accounts for all populated anonymous memory (non-reclaimable).
             {
+                let populated_reclaimable_bytes: u64 = valid_vmos(attribution_data)
+                    .filter(|e| {
+                        e.vmo.flags.is_some_and(|flags| {
+                            flags
+                                & (zx_types::ZX_INFO_VMO_PAGER_BACKED
+                                    | zx_types::ZX_INFO_VMO_DISCARDABLE)
+                                != 0
+                        })
+                    })
+                    .map(|e| e.populated_size)
+                    .sum();
+
                 let size = (kmem_stats.total_bytes.unwrap_or(0)
                     + kmem_stats_compression.uncompressed_storage_bytes.unwrap_or(0))
                 .saturating_sub(kmem_stats.free_bytes.unwrap_or(0))
