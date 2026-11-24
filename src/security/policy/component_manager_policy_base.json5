@@ -241,6 +241,56 @@
                 ],
             },
             {
+                // We restrict access to dev because it is equivalent to giving access to the
+                // component hub.
+                // Users should try to use the dev-class directory capability instead.
+                // OWNERS: surajmalhotra@google.com, dgilhooley@google.com
+                source_moniker: "/bootstrap/devfs",
+                source: "component",
+                source_name: "dev-topological",
+                capability: "directory",
+                target_monikers: [
+                    "/bootstrap/devfs",
+                    "/bootstrap/devfs-with-pkg",
+                ],
+            },
+            {
+                source_moniker: "/bootstrap/devfs-with-pkg",
+                source: "component",
+                source_name: "dev-topological",
+                capability: "directory",
+                target_monikers: [
+                    "/bootstrap",
+                    "/bootstrap/console-launcher",
+                    "/bootstrap/cpu_manager",
+                    "/bootstrap/devfs-with-pkg",
+                    "/bootstrap/flashmap",
+                    "/bootstrap/power_manager",
+                    "/bootstrap/sysinfo",
+                    "/bootstrap/vboot-fwparam",
+                    "/core/factory",
+                    "/core/factory_env",
+                    "/core/factory/framework",
+                    "/core/factory_reset",
+                    "/core/oemcrypto",
+                    "/core/playready-cdm",
+                    "/core/pre-migration-service",
+                    "/core/reverse-migration",
+                    "/core/termina-guest-manager",
+                ],
+            },
+            {
+                // devfs access should be routed through the /bootstrap/devfs component
+                source_moniker: "/bootstrap/driver_manager",
+                source: "component",
+                source_name: "dev",
+                capability: "directory",
+                target_monikers: [
+                    "/bootstrap/devfs",
+                    "/bootstrap/driver_manager",
+                ],
+            },
+            {
                 source_moniker: "/bootstrap/fshost",
                 source: "component",
                 source_name: "blob",
