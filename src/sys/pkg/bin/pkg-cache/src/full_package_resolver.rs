@@ -3,27 +3,26 @@
 // found in the LICENSE file.
 
 use crate::index::PackageIndex;
+use crate::package_resolver::{self, PackageResolver as _, SubpackageError};
 use anyhow::{Context as _, anyhow};
-use fidl::endpoints::ServerEnd;
 use fidl_connector::Connect as _;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg as fpkg;
 use fidl_fuchsia_pkg_ext as fpkg_ext;
 use fidl_fuchsia_pkg_resolution as fpkg_resolution;
+use fuchsia_hash::Hash;
 use fuchsia_inspect as finspect;
-use fuchsia_sync::Mutex;
 use fuchsia_trace as ftrace;
-use fuchsia_url::fuchsia_pkg::{AbsolutePackageUrl, PackageUrl};
+use fuchsia_url::RelativePackageUrl;
+use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use futures::stream::TryStreamExt as _;
 use log::{error, warn};
-use std::borrow::Cow;
 use std::sync::Arc;
 
 const SLOW_CACHE_FALLBACK_WARN_DURATION: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(10);
 const SLOW_CACHE_FALLBACK_WARN_SQUELCH_DURATION: zx::MonotonicDuration =
     zx::MonotonicDuration::from_minutes(10);
-const INSPECT_RECENT_RESOLVE_COUNT: usize = 50;
 
 /// Used to resolve most non-OTA packages on products that support ephemeral resolution.
 /// * always uses open package tracking
@@ -43,12 +42,7 @@ pub(crate) struct Resolver {
     open_packages: crate::RootDirCache,
     executability_decider: crate::executability::Decider,
     scope: package_directory::ExecutionScope,
-
-    // Only used for inspect.
-    inspect_active: finspect::Node,
-    inspect_recent: Mutex<fuchsia_inspect_contrib::nodes::BoundedListNode>,
-    request_count: std::sync::atomic::AtomicU64,
-    _inspect: finspect::Node,
+    inspect: package_resolver::Inspect,
 }
 
 impl Resolver {
@@ -74,200 +68,16 @@ impl Resolver {
             open_packages,
             executability_decider,
             scope,
-            inspect_active: inspect.create_child("active"),
-            inspect_recent: Mutex::new(fuchsia_inspect_contrib::nodes::BoundedListNode::new(
-                inspect.create_child("recent"),
-                INSPECT_RECENT_RESOLVE_COUNT,
-            )),
-            request_count: std::sync::atomic::AtomicU64::new(0),
-            _inspect: inspect,
+            inspect: package_resolver::Inspect::new(inspect, c"full resolve"),
         })
     }
 
-    pub(crate) async fn serve_request_stream(
-        self: Arc<Self>,
-        stream: fpkg::PackageResolverRequestStream,
-    ) -> anyhow::Result<()> {
-        stream
-            .map_err(anyhow::Error::new)
-            .try_for_each_concurrent(None, |req| async {
-                match req {
-                    fpkg::PackageResolverRequest::Resolve { package_url, dir, responder } => {
-                        self.handle_resolve_request(package_url, dir, responder).await
-                    }
-                    fpkg::PackageResolverRequest::ResolveWithContext {
-                        package_url,
-                        context,
-                        dir,
-                        responder,
-                    } => {
-                        self.handle_resolve_with_context_request(
-                            package_url,
-                            context,
-                            dir,
-                            responder,
-                        )
-                        .await
-                    }
-                    fpkg::PackageResolverRequest::GetHash { package_url, responder } => {
-                        self.handle_get_hash_request(package_url, responder).await
-                    }
-                }
-            })
-            .await
-    }
-
-    async fn handle_resolve_request(
-        &self,
-        package_url: String,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveResponder,
-    ) -> Result<(), anyhow::Error> {
-        match self.resolve_unparsed_and_serve(&package_url, dir).await {
-            Ok(context) => responder.send(Ok(&context)),
-            Err(e) => {
-                let fidl_error = (&e).into();
-                error!("full resolver failed to resolve {package_url}: {:#}", anyhow!(e));
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-full.Resolve response")
-    }
-
-    async fn handle_resolve_with_context_request(
-        &self,
-        package_url: String,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveWithContextResponder,
-    ) -> Result<(), anyhow::Error> {
-        match self.resolve_with_context_unparsed_and_serve(&package_url, context, dir).await {
-            Ok(context) => responder.send(Ok(&context)),
-            Err(e) => {
-                let fidl_error = (&e).into();
-                error!(
-                    "full resolver failed to resolve with context {package_url}: {:#}",
-                    anyhow!(e)
-                );
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-full.ResolveWithContext response")
-    }
-
-    async fn handle_get_hash_request(
-        &self,
-        package_url: fpkg::PackageUrl,
-        responder: fpkg::PackageResolverGetHashResponder,
-    ) -> Result<(), anyhow::Error> {
-        match self.lookup_unparsed(&package_url.url).await {
-            Ok(hash) => responder.send(Ok(&fpkg::BlobId { merkle_root: hash.into() })),
-            Err(e) => {
-                let status = zx::Status::from(&e);
-                error!("full resolver failed to get hash {}: {:#}", package_url.url, anyhow!(e));
-                responder.send(Err(status.into_raw()))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-full.GetHash response")
-    }
-
-    async fn resolve_with_context_unparsed_and_serve(
-        &self,
-        package_url: &str,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        let (context, _) = self
-            .resolve_with_context_and_serve(
-                &PackageUrl::parse(package_url).map_err(Error::InvalidUrl)?,
-                context,
-                dir,
-            )
-            .await?;
-        Ok(context)
-    }
-
-    async fn resolve_with_context_and_serve(
-        &self,
-        url: &PackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        let root_dir = match url {
-            PackageUrl::Absolute(url) => {
-                if !context.bytes.is_empty() {
-                    return Err(Error::ContextWithAbsoluteUrl);
-                }
-                self.resolve_manage_inspect(url).await
-            }
-            PackageUrl::Relative(url) => self.resolve_subpackage(url, context).await,
-        }?;
-        let hash = *root_dir.hash();
-        let flags = self.executability_decider.decide(hash).into();
-        vfs::directory::serve_on(Arc::clone(&root_dir), flags, self.scope.clone(), dir);
-        Ok((self.authenticator.clone().create(&hash), root_dir))
-    }
-
-    async fn resolve_unparsed_and_serve(
-        &self,
-        url: &str,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        let (context, _) =
-            self.resolve_and_serve(&url.parse().map_err(Error::InvalidUrl)?, dir).await?;
-        Ok(context)
-    }
-
-    async fn resolve_and_serve(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        let root_dir = self.resolve_manage_inspect(url).await?;
-        let hash = *root_dir.hash();
-        let flags = self.executability_decider.decide(hash).into();
-        vfs::directory::serve_on(Arc::clone(&root_dir), flags, self.scope.clone(), dir);
-        Ok((self.authenticator.clone().create(&hash), root_dir))
-    }
-
-    async fn resolve_manage_inspect(
-        &self,
-        url: &AbsolutePackageUrl,
-    ) -> Result<Arc<crate::root_dir::CachedRootDir>, Error> {
-        let inspect = self.inspect_active.create_child(
-            self.request_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string(),
-        );
-        let trace_id = ftrace::Id::new();
-        let guard = ftrace::async_enter!(
-            trace_id,
-            c"app",
-            c"full resolve",
-            "url" => url.to_string().as_ref(),
-            // An async duration cannot have multiple concurrent child async durations so we include
-            // the id as metadata to manually determine the relationship.
-            "trace_id" => u64::from(trace_id)
-        );
-        let res = self.resolve(url, &inspect, trace_id).await;
-        let result_str = res.as_ref().err().map_or(Cow::Borrowed("success"), |e| {
-            format!("error: {}", crate::stringify_error(e)).into()
-        });
-        if let Some(o) = guard {
-            o.end(&[ftrace::ArgValue::of("result", result_str.as_ref())]);
-        }
-        inspect.record_string("result", result_str);
-        inspect.record_int("end_boot_ns", zx::BootInstant::get().into_nanos());
-        self.move_inspect_node_to_recent(inspect);
-        res
-    }
-
-    async fn resolve(
+    async fn resolve_impl(
         &self,
         url: &AbsolutePackageUrl,
         inspect: &finspect::Node,
         trace_id: ftrace::Id,
     ) -> Result<Arc<crate::root_dir::CachedRootDir>, Error> {
-        inspect.record_int("start_boot_ns", zx::BootInstant::get().into_nanos());
-        inspect.record_string("url", url.to_string());
         let (pkg_id, source) = {
             let _guard = ftrace::async_enter!(trace_id, c"app", c"lookup");
             self.lookup(url, inspect).await?
@@ -296,15 +106,6 @@ impl Resolver {
                 res
             }
         }
-    }
-
-    async fn lookup_unparsed(&self, url: &str) -> Result<fuchsia_hash::Hash, Error> {
-        // lookup_unparsed is only used by GetHash which is only used for debugging, we don't want
-        // that complicating the inspect.
-        let (pkg_id, _source) = self
-            .lookup(&url.parse().map_err(Error::InvalidUrl)?, &finspect::Node::default())
-            .await?;
-        Ok(pkg_id)
     }
 
     async fn lookup(
@@ -378,44 +179,6 @@ impl Resolver {
         Ok((pkg_id, LookupSource::Local(None)))
     }
 
-    async fn resolve_subpackage(
-        &self,
-        url: &fuchsia_url::RelativePackageUrl,
-        context: fpkg::ResolutionContext,
-    ) -> Result<Arc<crate::root_dir::CachedRootDir>, Error> {
-        let super_hash = self
-            .authenticator
-            .clone()
-            .authenticate(context)
-            .map_err(Error::ContextAuthenticator)?;
-        let super_package = self.open_packages.get(&super_hash).ok_or_else(|| {
-            Error::SuperpackageNotOpen { superpackage: super_hash, subpackage: url.clone() }
-        })?;
-        let sub_hash = *super_package
-            .subpackages()
-            .await
-            .map_err(Error::ReadingSubpackages)?
-            .subpackages()
-            .get(url)
-            .ok_or_else(|| Error::SubpackageNotFound {
-                subpackage: url.clone(),
-                superpackage: super_hash,
-            })?;
-        self.open_packages
-            .get_or_insert(sub_hash, None)
-            .await
-            .map_err(|source| Error::CreatingSubpackageRootDir { source, subpackage: sub_hash })
-    }
-
-    fn move_inspect_node_to_recent(&self, node: finspect::Node) {
-        let () = self
-            .inspect_recent
-            .lock()
-            .adopt_entry(node)
-            .map(|_: &finspect::Node| ())
-            .unwrap_or_else(|e| warn!("failed to move inspect node to recent: {:#}", anyhow!(e)));
-    }
-
     pub(crate) async fn serve_toolbox_resolver_request_stream(
         self: Arc<Self>,
         stream: fpkg_resolution::PackageResolverRequestStream,
@@ -460,7 +223,7 @@ impl Resolver {
         &self,
         payload: &fpkg_resolution::PackageResolverResolveRequest,
     ) -> Result<(), Error> {
-        self.resolve_manage_inspect(
+        self.resolve(
             &payload
                 .package_url
                 .as_ref()
@@ -473,24 +236,47 @@ impl Resolver {
     }
 }
 
-impl crate::component_resolver::PackageResolver for Resolver {
+impl package_resolver::PackageResolver for Resolver {
+    const NAME: &'static str = "full";
     type Error = Error;
+    type Dir = crate::CachedRootDir;
 
-    async fn resolve_and_serve(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        self.resolve_and_serve(url, dir).await
+    async fn resolve(&self, url: &AbsolutePackageUrl) -> Result<Arc<crate::CachedRootDir>, Error> {
+        self.inspect
+            .record_resolve(url, async |inspect, trace_id| {
+                self.resolve_impl(url, inspect, trace_id).await
+            })
+            .await
     }
 
-    async fn resolve_with_context_and_serve(
+    async fn resolve_subpackage(
         &self,
-        url: &PackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        self.resolve_with_context_and_serve(url, context, dir).await
+        superpackage: Hash,
+        url: &RelativePackageUrl,
+    ) -> Result<Arc<crate::CachedRootDir>, SubpackageError> {
+        package_resolver::resolve_subpackage_with_open_package_tracking(
+            &self.open_packages,
+            superpackage,
+            url,
+        )
+        .await
+    }
+
+    async fn get_hash(&self, url: &AbsolutePackageUrl) -> Option<Result<Hash, Error>> {
+        // GetHash is only used for debugging, so its lookups are kept out of inspect.
+        Some(self.lookup(url, &finspect::Node::default()).await.map(|(pkg_id, _source)| pkg_id))
+    }
+
+    fn flags(&self, package: &Hash) -> fio::Flags {
+        self.executability_decider.decide(*package).into()
+    }
+
+    fn authenticator(&self) -> &context_authenticator::ContextAuthenticator {
+        &self.authenticator
+    }
+
+    fn scope(&self) -> &package_directory::ExecutionScope {
+        &self.scope
     }
 }
 
@@ -554,9 +340,6 @@ pub(crate) enum Error {
     #[error("invalid url")]
     InvalidUrl(#[source] fuchsia_url::ParseError),
 
-    #[error("absolute package URLs must have an empty context")]
-    ContextWithAbsoluteUrl,
-
     #[error("forwarding to base resolver")]
     BaseResolver(#[source] crate::base_package_resolver::Error),
 
@@ -585,33 +368,6 @@ pub(crate) enum Error {
         pkg_id: fuchsia_merkle::Hash,
     },
 
-    #[error("authenticating context")]
-    ContextAuthenticator(#[source] context_authenticator::ContextAuthenticatorError),
-
-    #[error(
-        "package directory for {superpackage} was not open when resolving subpackage {subpackage}"
-    )]
-    SuperpackageNotOpen {
-        superpackage: fuchsia_merkle::Hash,
-        subpackage: fuchsia_url::RelativePackageUrl,
-    },
-
-    #[error("reading subpackage manifest")]
-    ReadingSubpackages(#[source] package_directory::SubpackagesError),
-
-    #[error("subpackage {subpackage} of {superpackage} not found")]
-    SubpackageNotFound {
-        subpackage: fuchsia_url::RelativePackageUrl,
-        superpackage: fuchsia_merkle::Hash,
-    },
-
-    #[error("creating subpackage root dir")]
-    CreatingSubpackageRootDir {
-        #[source]
-        source: package_directory::Error,
-        subpackage: fuchsia_merkle::Hash,
-    },
-
     #[error("the url was not set in the fidl request")]
     MissingUrl,
 }
@@ -622,7 +378,6 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
         use fidl_fuchsia_component_resolution::ResolverError as Err;
         match err {
             InvalidUrl(_) => Err::InvalidArgs,
-            ContextWithAbsoluteUrl => Err::InvalidArgs,
             BaseResolver(e) => e.into(),
             PinnedUpgradablePackage => Err::InvalidArgs,
             ConnectToAuthority(_) => Err::Io,
@@ -631,11 +386,6 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
             InvalidBlobDirUri(_) => Err::Internal,
             CreatingRootDir { .. } => Err::Io,
             PackageFetcher(source) => source.into(),
-            ContextAuthenticator(_) => Err::InvalidArgs,
-            SuperpackageNotOpen { .. } => Err::Internal,
-            ReadingSubpackages(_) => Err::Io,
-            SubpackageNotFound { .. } => Err::PackageNotFound,
-            CreatingSubpackageRootDir { .. } => Err::Io,
             MissingUrl => Err::InvalidArgs,
         }
     }
@@ -662,7 +412,6 @@ impl From<&Error> for fpkg::ResolveError {
         use fpkg::ResolveError as Err;
         match err {
             InvalidUrl(_) => Err::InvalidUrl,
-            ContextWithAbsoluteUrl => Err::InvalidContext,
             BaseResolver(e) => e.into(),
             PinnedUpgradablePackage => Err::InvalidUrl,
             ConnectToAuthority(_) => Err::Io,
@@ -671,32 +420,7 @@ impl From<&Error> for fpkg::ResolveError {
             InvalidBlobDirUri(_) => Err::Internal,
             CreatingRootDir { .. } => Err::Io,
             PackageFetcher(source) => source.into(),
-            ContextAuthenticator(_) => Err::InvalidContext,
-            SuperpackageNotOpen { .. } => Err::Internal,
-            ReadingSubpackages(_) => Err::Io,
-            SubpackageNotFound { .. } => Err::PackageNotFound,
-            CreatingSubpackageRootDir { .. } => Err::Io,
             MissingUrl => Err::InvalidUrl,
-        }
-    }
-}
-
-impl From<&Error> for zx::Status {
-    fn from(err: &Error) -> Self {
-        let fidl_err: fpkg::ResolveError = err.into();
-        use fpkg::ResolveError::*;
-        match fidl_err {
-            Internal => zx::Status::INTERNAL,
-            AccessDenied => zx::Status::ACCESS_DENIED,
-            Io => zx::Status::IO,
-            BlobNotFound => zx::Status::INTERNAL,
-            PackageNotFound => zx::Status::NOT_FOUND,
-            RepoNotFound => zx::Status::NOT_FOUND,
-            NoSpace => zx::Status::NO_SPACE,
-            UnavailableBlob => zx::Status::UNAVAILABLE,
-            UnavailableRepoMetadata => zx::Status::UNAVAILABLE,
-            InvalidUrl => zx::Status::INVALID_ARGS,
-            InvalidContext => zx::Status::INVALID_ARGS,
         }
     }
 }
@@ -837,7 +561,7 @@ mod tests {
 
         // Start resolving `url`; `Resolver::resolve` obtains a `CleanupGuard` for `old_meta` and
         // pauses inside `open_packages.get_or_insert` while reading `old_meta` from `BlobReader`.
-        let mut resolve_future = pin!(resolver.resolve_manage_inspect(&url));
+        let mut resolve_future = pin!(resolver.resolve(&url));
         assert!(fasync::TestExecutor::poll_until_stalled(&mut resolve_future).await.is_pending());
         let get_old_meta_responder = expect_get_vmo_async(&mut blob_reader_stream, old_meta).await;
 

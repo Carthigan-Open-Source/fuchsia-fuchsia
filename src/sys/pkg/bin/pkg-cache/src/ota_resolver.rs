@@ -2,24 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{Context as _, anyhow};
-use fidl::endpoints::ServerEnd;
+use crate::package_resolver::{self, SubpackageError};
 use fidl_connector::Connect as _;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg as fpkg;
 use fidl_fuchsia_pkg_ext as fpkg_ext;
+use fuchsia_hash::Hash;
 use fuchsia_inspect as finspect;
-use fuchsia_sync::Mutex;
 use fuchsia_trace as ftrace;
-use fuchsia_url::fuchsia_pkg::{AbsolutePackageUrl, PackageUrl};
-use futures::stream::TryStreamExt as _;
-use log::{error, warn};
-use std::borrow::Cow;
+use fuchsia_url::RelativePackageUrl;
+use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use std::sync::Arc;
 
 // Packages resolved during OTA never need to be executed.
 const FLAGS: fio::Flags = fio::PERM_READABLE;
-const INSPECT_RECENT_RESOLVE_COUNT: usize = 50;
 
 /// Used only by the system-updater and system-update-checker to resolve packages during OTA, and
 /// so:
@@ -36,12 +32,7 @@ pub(crate) struct Resolver {
     root_dir_factory: crate::root_dir::RootDirFactory,
     package_index: Arc<crate::index::PackageIndex>,
     scope: package_directory::ExecutionScope,
-
-    // Only used for inspect.
-    inspect_active: finspect::Node,
-    inspect_recent: Mutex<fuchsia_inspect_contrib::nodes::BoundedListNode>,
-    request_count: std::sync::atomic::AtomicU64,
-    _inspect: finspect::Node,
+    inspect: package_resolver::Inspect,
 }
 
 impl Resolver {
@@ -61,180 +52,16 @@ impl Resolver {
             root_dir_factory,
             package_index,
             scope,
-            inspect_active: inspect.create_child("active"),
-            inspect_recent: Mutex::new(fuchsia_inspect_contrib::nodes::BoundedListNode::new(
-                inspect.create_child("recent"),
-                INSPECT_RECENT_RESOLVE_COUNT,
-            )),
-            request_count: std::sync::atomic::AtomicU64::new(0),
-            _inspect: inspect,
+            inspect: package_resolver::Inspect::new(inspect, c"ota resolve"),
         })
-    }
-
-    pub(crate) async fn serve_request_stream(
-        self: Arc<Self>,
-        stream: fpkg::PackageResolverRequestStream,
-    ) -> anyhow::Result<()> {
-        stream
-            .map_err(anyhow::Error::new)
-            .try_for_each_concurrent(None, |req| async {
-                match req {
-                    fpkg::PackageResolverRequest::Resolve { package_url, dir, responder } => {
-                        self.handle_resolve_request(package_url, dir, responder).await
-                    }
-                    fpkg::PackageResolverRequest::ResolveWithContext {
-                        package_url,
-                        context,
-                        dir,
-                        responder,
-                    } => {
-                        self.handle_resolve_with_context_request(
-                            package_url,
-                            context,
-                            dir,
-                            responder,
-                        )
-                        .await
-                    }
-                    fpkg::PackageResolverRequest::GetHash { package_url, responder } => {
-                        error!(
-                            "unsupported fuchsia.pkg/PackageResolver-ota.GetHash called with {:?}",
-                            package_url
-                        );
-                        responder
-                            .send(Err(zx::Status::NOT_SUPPORTED.into_raw()))
-                            .context("sending fuchsia.pkg/PackageResolver.GetHash response")
-                    }
-                }
-            })
-            .await
-    }
-
-    async fn handle_resolve_request(
-        &self,
-        package_url: String,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveResponder,
-    ) -> Result<(), anyhow::Error> {
-        let inspect = self.inspect_active.create_child(
-            self.request_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string(),
-        );
-        match self.resolve(&package_url, dir, &inspect).await {
-            Ok(context) => {
-                inspect.record_string("result", "success");
-                self.move_inspect_node_to_recent(inspect);
-                responder.send(Ok(&context))
-            }
-            Err(e) => {
-                let fidl_error = (&e).into();
-                let log_error = format!("{:#}", anyhow!(e));
-                inspect.record_string("result", format!("error: {log_error}"));
-                self.move_inspect_node_to_recent(inspect);
-                error!("ota resolver failed to resolve {package_url}: {log_error}");
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-ota.Resolve response")
-    }
-
-    async fn handle_resolve_with_context_request(
-        &self,
-        package_url: String,
-        context: fpkg::ResolutionContext,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveWithContextResponder,
-    ) -> Result<(), anyhow::Error> {
-        let inspect = self.inspect_active.create_child(
-            self.request_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string(),
-        );
-        match self.resolve_with_context(&package_url, context, dir, &inspect).await {
-            Ok(context) => {
-                inspect.record_string("result", "success");
-                self.move_inspect_node_to_recent(inspect);
-                responder.send(Ok(&context))
-            }
-            Err(e) => {
-                let fidl_error = (&e).into();
-                let log_error = format!("{:#}", anyhow!(e));
-                inspect.record_string("result", &log_error);
-                self.move_inspect_node_to_recent(inspect);
-                error!("ota resolver failed to resolve with context {package_url}: {log_error}");
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-ota.ResolveWithContext response")
-    }
-
-    async fn resolve_with_context(
-        &self,
-        package_url: &str,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        inspect: &finspect::Node,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        match &PackageUrl::parse(package_url).map_err(Error::InvalidUrl)? {
-            PackageUrl::Absolute(url) => {
-                if !context.bytes.is_empty() {
-                    return Err(Error::ContextWithAbsoluteUrl);
-                }
-                self.resolve_manage_tracing(url, dir, inspect).await
-            }
-            PackageUrl::Relative(url) => self.resolve_subpackage(url, context, dir, inspect).await,
-        }
-    }
-
-    async fn resolve(
-        &self,
-        url: &str,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        inspect: &finspect::Node,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        self.resolve_manage_tracing(&url.parse().map_err(Error::InvalidUrl)?, dir, inspect).await
-    }
-
-    async fn resolve_manage_tracing(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        inspect: &finspect::Node,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        let trace_id = ftrace::Id::new();
-        let guard = ftrace::async_enter!(
-            trace_id,
-            c"app",
-            c"ota resolve",
-            "url" => url.to_string().as_ref(),
-            // An async duration cannot have multiple concurrent child async durations so we include
-            // the id as metadata to manually determine the relationship.
-            "trace_id" => u64::from(trace_id)
-        );
-        let res = self.resolve_impl(url, dir, inspect, trace_id).await;
-        if let Some(o) = guard {
-            o.end(&[ftrace::ArgValue::of(
-                "result",
-                res.as_ref()
-                    .err()
-                    .map_or(Cow::Borrowed("success"), |e| {
-                        format!("error: {}", crate::stringify_error(e)).into()
-                    })
-                    .as_ref(),
-            )])
-        }
-        res
     }
 
     async fn resolve_impl(
         &self,
         url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
         inspect: &finspect::Node,
         trace_id: ftrace::Id,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        inspect.record_int("start_boot_ns", zx::BootInstant::get().into_nanos());
-        let _end_inspect = scopeguard::guard(&inspect, |inspect| {
-            inspect.record_int("end_boot_ns", zx::BootInstant::get().into_nanos());
-        });
-        inspect.record_string("url", url.to_string());
+    ) -> Result<Arc<crate::RootDir>, Error> {
         let (fpkg::BlobId { merkle_root }, http_blob_dir) = {
             let _guard = ftrace::async_enter!(trace_id, c"app", c"lookup");
             self.authority
@@ -254,77 +81,61 @@ impl Resolver {
         inspect.record_string("hash", pkg_id.to_string());
         inspect.record_string("blob_source", &http_blob_dir);
         ftrace::async_instant!(trace_id, c"app", c"enqueue fetch");
-        let root_dir = self
-            .package_fetcher
+        self.package_fetcher
             .fetch_retained(
                 pkg_id,
                 http_blob_dir.parse().map_err(Error::InvalidBlobDirUri)?,
                 trace_id,
             )
             .await
-            .map_err(Error::PackageFetcher)?;
-        let hash = *root_dir.hash();
-        vfs::directory::serve_on(root_dir, FLAGS, self.scope.clone(), dir);
-        Ok(self.authenticator.clone().create(&hash))
+            .map_err(Error::PackageFetcher)
+    }
+}
+
+impl package_resolver::PackageResolver for Resolver {
+    const NAME: &'static str = "ota";
+    type Error = Error;
+    type Dir = crate::RootDir;
+
+    async fn resolve(&self, url: &AbsolutePackageUrl) -> Result<Arc<crate::RootDir>, Error> {
+        self.inspect
+            .record_resolve(url, async |inspect, trace_id| {
+                self.resolve_impl(url, inspect, trace_id).await
+            })
+            .await
     }
 
     async fn resolve_subpackage(
         &self,
-        url: &fuchsia_url::RelativePackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-        inspect: &finspect::Node,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        inspect.record_int("start_boot_ns", zx::BootInstant::get().into_nanos());
-        let _end_inspect = scopeguard::guard(&inspect, |inspect| {
-            inspect.record_int("end_boot_ns", zx::BootInstant::get().into_nanos());
-        });
-        inspect.record_string("url", url.to_string());
-        let super_hash = self
-            .authenticator
-            .clone()
-            .authenticate(context)
-            .map_err(Error::ContextAuthenticator)?;
-        let super_package = self.root_dir_factory.create(super_hash).await.map_err(|source| {
-            Error::CreatingSuperpackageRootDir { source, superpackage: super_hash }
+        superpackage: Hash,
+        url: &RelativePackageUrl,
+    ) -> Result<Arc<crate::RootDir>, SubpackageError> {
+        let super_package = self.root_dir_factory.create(superpackage).await.map_err(|source| {
+            SubpackageError::CreatingSuperpackageRootDir { source, superpackage }
         })?;
-        let sub_hash = *super_package
-            .subpackages()
-            .await
-            .map_err(Error::ReadingSubpackages)?
-            .subpackages()
-            .get(url)
-            .ok_or_else(|| Error::SubpackageNotFound {
-                subpackage: url.clone(),
-                superpackage: super_hash,
-            })?;
-        inspect.record_string("hash", sub_hash.to_string());
+        let subpackage = package_resolver::subpackage_hash(&super_package, url).await?;
         let sub_package =
-            self.root_dir_factory.create(sub_hash).await.map_err(|source| {
-                Error::CreatingSubpackageRootDir { source, subpackage: sub_hash }
+            self.root_dir_factory.create(subpackage).await.map_err(|source| {
+                SubpackageError::CreatingSubpackageRootDir { source, subpackage }
             })?;
-        vfs::directory::serve_on(Arc::new(sub_package), FLAGS, self.scope.clone(), dir);
-        Ok(self.authenticator.clone().create(&sub_hash))
+        Ok(Arc::new(sub_package))
     }
 
-    fn move_inspect_node_to_recent(&self, node: finspect::Node) {
-        let () = self
-            .inspect_recent
-            .lock()
-            .adopt_entry(node)
-            .map(|_: &finspect::Node| ())
-            .unwrap_or_else(|e| warn!("failed to move inspect node to recent: {:#}", anyhow!(e)));
+    fn flags(&self, _package: &Hash) -> fio::Flags {
+        FLAGS
+    }
+
+    fn authenticator(&self) -> &context_authenticator::ContextAuthenticator {
+        &self.authenticator
+    }
+
+    fn scope(&self) -> &package_directory::ExecutionScope {
+        &self.scope
     }
 }
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum Error {
-    #[error("invalid url")]
-    InvalidUrl(#[source] fuchsia_url::ParseError),
-
-    #[error("absolute package URLs must have an empty context")]
-    ContextWithAbsoluteUrl,
-
     #[error("connecting to authority")]
     ConnectToAuthority(#[source] anyhow::Error),
 
@@ -339,32 +150,6 @@ pub(crate) enum Error {
 
     #[error("forwarding to package fetcher")]
     PackageFetcher(#[source] crate::package_fetcher::Error),
-
-    #[error("authenticating context")]
-    ContextAuthenticator(#[source] context_authenticator::ContextAuthenticatorError),
-
-    #[error("creating superpackage root dir")]
-    CreatingSuperpackageRootDir {
-        #[source]
-        source: package_directory::Error,
-        superpackage: fuchsia_merkle::Hash,
-    },
-
-    #[error("reading subpackage manifest")]
-    ReadingSubpackages(#[source] package_directory::SubpackagesError),
-
-    #[error("subpackage {subpackage} of {superpackage} not found")]
-    SubpackageNotFound {
-        subpackage: fuchsia_url::RelativePackageUrl,
-        superpackage: fuchsia_merkle::Hash,
-    },
-
-    #[error("creating subpackage root dir")]
-    CreatingSubpackageRootDir {
-        #[source]
-        source: package_directory::Error,
-        subpackage: fuchsia_merkle::Hash,
-    },
 }
 
 impl From<&Error> for fpkg::ResolveError {
@@ -372,18 +157,11 @@ impl From<&Error> for fpkg::ResolveError {
         use Error::*;
         use fpkg::ResolveError as Err;
         match err {
-            InvalidUrl(_) => Err::InvalidUrl,
-            ContextWithAbsoluteUrl => Err::InvalidContext,
             ConnectToAuthority(_) => Err::Io,
             AuthorityFidl(_) => Err::Io,
             Authority(e) => fpkg_ext::errors::authority_to_resolve_err(e),
             InvalidBlobDirUri(_) => Err::Internal,
             PackageFetcher(source) => source.into(),
-            ContextAuthenticator(_) => Err::InvalidContext,
-            CreatingSuperpackageRootDir { .. } => Err::Io,
-            ReadingSubpackages(_) => Err::Io,
-            SubpackageNotFound { .. } => Err::PackageNotFound,
-            CreatingSubpackageRootDir { .. } => Err::Io,
         }
     }
 }

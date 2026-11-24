@@ -2,12 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::package_resolver::{PackageResolver, SubpackageError};
+use fidl_fuchsia_component_resolution as fcomponent_resolution;
+use fidl_fuchsia_io as fio;
+use fidl_fuchsia_pkg as fpkg;
 use fuchsia_hash::Hash;
 use fuchsia_pkg::{MetaContents, MetaPackage, MetaSubpackages};
+use fuchsia_url::RelativePackageUrl;
+use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use std::collections::BTreeMap;
 use std::convert::TryInto as _;
 use std::io;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 pub fn add_meta_far_to_blobfs(
@@ -122,5 +129,69 @@ pub fn next_get_vmo(
     match executor.run_until_stalled(&mut pin!(next_get_vmo_async(blob_reader_stream))) {
         Poll::Ready(res) => res,
         Poll::Pending => panic!("BlobReaderRequest::GetVmo stalled"),
+    }
+}
+
+/// A package resolver that panics if it is asked to resolve or serve a package, for testing what
+/// is rejected before a resolver is reached.
+pub struct UnreachablePackageResolver {
+    authenticator: context_authenticator::ContextAuthenticator,
+    scope: package_directory::ExecutionScope,
+}
+
+impl UnreachablePackageResolver {
+    pub fn new() -> Self {
+        Self {
+            authenticator: context_authenticator::ContextAuthenticator::new(),
+            scope: package_directory::ExecutionScope::new(),
+        }
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum UnreachablePackageResolverError {}
+
+impl From<&UnreachablePackageResolverError> for fpkg::ResolveError {
+    fn from(error: &UnreachablePackageResolverError) -> Self {
+        match *error {}
+    }
+}
+
+impl From<&UnreachablePackageResolverError> for fcomponent_resolution::ResolverError {
+    fn from(error: &UnreachablePackageResolverError) -> Self {
+        match *error {}
+    }
+}
+
+impl PackageResolver for UnreachablePackageResolver {
+    const NAME: &'static str = "unreachable";
+    type Error = UnreachablePackageResolverError;
+    type Dir = crate::CachedRootDir;
+
+    async fn resolve(
+        &self,
+        url: &AbsolutePackageUrl,
+    ) -> Result<Arc<crate::CachedRootDir>, UnreachablePackageResolverError> {
+        panic!("unexpected resolve of {url}");
+    }
+
+    async fn resolve_subpackage(
+        &self,
+        superpackage: Hash,
+        url: &RelativePackageUrl,
+    ) -> Result<Arc<crate::CachedRootDir>, SubpackageError> {
+        panic!("unexpected resolve of subpackage {url} of {superpackage}");
+    }
+
+    fn flags(&self, package: &Hash) -> fio::Flags {
+        panic!("unexpected serving of {package}");
+    }
+
+    fn authenticator(&self) -> &context_authenticator::ContextAuthenticator {
+        &self.authenticator
+    }
+
+    fn scope(&self) -> &package_directory::ExecutionScope {
+        &self.scope
     }
 }

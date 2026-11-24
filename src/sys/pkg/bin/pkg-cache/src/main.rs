@@ -54,6 +54,7 @@ mod index;
 mod ota_downloader;
 mod ota_resolver;
 mod package_fetcher;
+mod package_resolver;
 mod required_blobs;
 mod retained_packages_service;
 mod root_dir;
@@ -440,11 +441,13 @@ async fn main_inner() -> Result<(), Error> {
             .add_entry(
                 format!("{}-base", fpkg::PackageResolverMarker::PROTOCOL_NAME),
                 vfs::service::host(move |stream: fpkg::PackageResolverRequestStream| {
-                    Arc::clone(&base_package_resolver).serve_request_stream(stream).unwrap_or_else(
-                        |e: anyhow::Error| {
-                            error!("serving fuchsia.pkg/PackageResolver-base: {e:#}")
-                        },
+                    package_resolver::serve_request_stream(
+                        stream,
+                        Arc::clone(&base_package_resolver),
                     )
+                    .unwrap_or_else(|e: anyhow::Error| {
+                        error!("serving fuchsia.pkg/PackageResolver-base: {e:#}")
+                    })
                 }),
             )
             .context("adding fuchsia.pkg/PackageResolver-base to /svc")?;
@@ -519,9 +522,10 @@ async fn main_inner() -> Result<(), Error> {
             .add_entry(
                 format!("{}-ota", fpkg::PackageResolverMarker::PROTOCOL_NAME),
                 vfs::service::host(move |stream: fpkg::PackageResolverRequestStream| {
-                    Arc::clone(&resolver).serve_request_stream(stream).unwrap_or_else(
-                        |e: anyhow::Error| error!("serving fuchsia.pkg/PackageResolver-ota: {e:#}"),
-                    )
+                    package_resolver::serve_request_stream(stream, Arc::clone(&resolver))
+                        .unwrap_or_else(|e: anyhow::Error| {
+                            error!("serving fuchsia.pkg/PackageResolver-ota: {e:#}")
+                        })
                 }),
             )
             .context("adding fuchsia.pkg/PackageResolver-ota to /svc")?;
@@ -544,11 +548,13 @@ async fn main_inner() -> Result<(), Error> {
             .add_entry(
                 format!("{}-full", fpkg::PackageResolverMarker::PROTOCOL_NAME),
                 vfs::service::host(move |stream: fpkg::PackageResolverRequestStream| {
-                    Arc::clone(&full_package_resolver).serve_request_stream(stream).unwrap_or_else(
-                        |e: anyhow::Error| {
-                            error!("serving fuchsia.pkg/PackageResolver-full: {e:#}")
-                        },
+                    package_resolver::serve_request_stream(
+                        stream,
+                        Arc::clone(&full_package_resolver),
                     )
+                    .unwrap_or_else(|e: anyhow::Error| {
+                        error!("serving fuchsia.pkg/PackageResolver-full: {e:#}")
+                    })
                 }),
             )
             .context("adding fuchsia.pkg/PackageResolver-full to /svc")?;
@@ -639,13 +645,12 @@ async fn serve_base_package_if_present(
     resolver: &base_package_resolver::Resolver,
 ) -> anyhow::Result<fio::DirectoryProxy> {
     let (proxy, server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
-    match resolver
-        .resolve_and_serve(&url, server)
+    match package_resolver::resolve_and_serve(resolver, &url, server)
         .await
         .map(|(_, _): (fpkg::ResolutionContext, Arc<CachedRootDir>)| ())
     {
         Ok(()) => (),
-        Err(base_package_resolver::Error::PackageNotInIndex) => {
+        Err(package_resolver::Error::Resolve(base_package_resolver::Error::PackageNotInIndex)) => {
             log::warn!(url:%; "package not in base, so exposed directory will close connections")
         }
         Err(e) => Err(e).context("resolving specific base package")?,

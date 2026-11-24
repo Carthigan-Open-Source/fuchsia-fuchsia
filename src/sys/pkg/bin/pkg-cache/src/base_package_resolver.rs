@@ -2,13 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::Context as _;
-use fidl::endpoints::ServerEnd;
+use crate::package_resolver::{self, SubpackageError};
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg as fpkg;
-use fuchsia_url::fuchsia_pkg::{AbsolutePackageUrl, PackageUrl};
-use futures::stream::TryStreamExt as _;
-use log::error;
+use fuchsia_hash::Hash;
+use fuchsia_url::RelativePackageUrl;
+use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use std::sync::Arc;
 
 const FLAGS: fio::Flags = fio::PERM_READABLE.union(fio::PERM_EXECUTABLE);
@@ -29,143 +28,6 @@ impl Resolver {
         scope: package_directory::ExecutionScope,
     ) -> Arc<Self> {
         Arc::new(Self { base_index, authenticator, open_packages, scope })
-    }
-
-    pub(crate) async fn serve_request_stream(
-        self: Arc<Self>,
-        stream: fpkg::PackageResolverRequestStream,
-    ) -> anyhow::Result<()> {
-        stream
-            .map_err(anyhow::Error::new)
-            .try_for_each_concurrent(None, |req| async {
-                match req {
-                    fpkg::PackageResolverRequest::Resolve { package_url, dir, responder } => {
-                        self.handle_resolve_request(package_url, dir, responder).await
-                    }
-                    fpkg::PackageResolverRequest::ResolveWithContext {
-                        package_url,
-                        context,
-                        dir,
-                        responder,
-                    } => {
-                        self.handle_resolve_with_context_request(
-                            package_url,
-                            context,
-                            dir,
-                            responder,
-                        )
-                        .await
-                    }
-                    fpkg::PackageResolverRequest::GetHash { package_url, responder } => {
-                        error!(
-                            "unsupported fuchsia.pkg/PackageResolver-base.GetHash called with {:?}",
-                            package_url
-                        );
-                        responder
-                            .send(Err(zx::Status::NOT_SUPPORTED.into_raw()))
-                            .context("sending fuchsia.pkg/PackageResolver-base.GetHash response")
-                    }
-                }
-            })
-            .await
-    }
-
-    async fn handle_resolve_request(
-        &self,
-        package_url: String,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveResponder,
-    ) -> Result<(), anyhow::Error> {
-        match self.resolve_unparsed_and_serve(&package_url, dir).await {
-            Ok(context) => responder.send(Ok(&context)),
-            Err(e) => {
-                let fidl_error = (&e).into();
-                error!("base resolver failed to resolve {}: {:#}", package_url, anyhow::anyhow!(e));
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-base.Resolve response")
-    }
-
-    async fn handle_resolve_with_context_request(
-        &self,
-        package_url: String,
-        context: fpkg::ResolutionContext,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        responder: fpkg::PackageResolverResolveWithContextResponder,
-    ) -> Result<(), anyhow::Error> {
-        match self.resolve_with_context_unparsed_and_serve(&package_url, context, dir).await {
-            Ok(context) => responder.send(Ok(&context)),
-            Err(e) => {
-                let fidl_error = (&e).into();
-                error!(
-                    "base resolver failed to resolve with context {}: {:#}",
-                    package_url,
-                    anyhow::anyhow!(e)
-                );
-                responder.send(Err(fidl_error))
-            }
-        }
-        .context("sending fuchsia.pkg/PackageResolver-base.ResolveWithContext response")
-    }
-
-    async fn resolve_with_context_unparsed_and_serve(
-        &self,
-        url: &str,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        let (context, _) =
-            self.resolve_with_context_and_serve(&PackageUrl::parse(url)?, context, dir).await?;
-        Ok(context)
-    }
-
-    async fn resolve_with_context_and_serve(
-        &self,
-        url: &PackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        let root_dir = match url {
-            PackageUrl::Absolute(url) => {
-                if !context.bytes.is_empty() {
-                    return Err(Error::ContextWithAbsoluteUrl);
-                }
-                self.resolve(url).await?
-            }
-            PackageUrl::Relative(url) => self.resolve_subpackage(url, context).await?,
-        };
-        let hash = *root_dir.hash();
-        vfs::directory::serve_on(Arc::clone(&root_dir), FLAGS, self.scope.clone(), dir);
-        Ok((self.authenticator.clone().create(&hash), root_dir))
-    }
-
-    async fn resolve_unparsed_and_serve(
-        &self,
-        url: &str,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<fpkg::ResolutionContext, Error> {
-        let (context, _) = self.resolve_and_serve(&url.parse()?, dir).await?;
-        Ok(context)
-    }
-
-    pub(crate) async fn resolve_and_serve(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        let root_dir = self.resolve(url).await?;
-        let hash = *root_dir.hash();
-        vfs::directory::serve_on(Arc::clone(&root_dir), FLAGS, self.scope.clone(), dir);
-        Ok((self.authenticator.clone().create(&hash), root_dir))
-    }
-
-    async fn resolve(
-        &self,
-        url: &AbsolutePackageUrl,
-    ) -> Result<Arc<crate::root_dir::CachedRootDir>, Error> {
-        let pkg_id = self.lookup(url)?;
-        self.open_packages.get_or_insert(pkg_id, None).await.map_err(Error::CreatePackageDirectory)
     }
 
     pub(crate) fn lookup(&self, url: &AbsolutePackageUrl) -> Result<fuchsia_hash::Hash, Error> {
@@ -204,83 +66,54 @@ impl Resolver {
             },
         }
     }
+}
+
+impl package_resolver::PackageResolver for Resolver {
+    const NAME: &'static str = "base";
+    type Error = Error;
+    type Dir = crate::CachedRootDir;
+
+    async fn resolve(&self, url: &AbsolutePackageUrl) -> Result<Arc<crate::CachedRootDir>, Error> {
+        let pkg_id = self.lookup(url)?;
+        self.open_packages.get_or_insert(pkg_id, None).await.map_err(Error::CreatePackageDirectory)
+    }
 
     async fn resolve_subpackage(
         &self,
-        url: &fuchsia_url::RelativePackageUrl,
-        context: fpkg::ResolutionContext,
-    ) -> Result<Arc<crate::root_dir::CachedRootDir>, Error> {
-        let super_hash = self.authenticator.clone().authenticate(context)?;
-        let super_package = self.open_packages.get(&super_hash).ok_or_else(|| {
-            Error::SuperpackageNotOpen { superpackage: super_hash, subpackage: url.clone() }
-        })?;
-        let subpackage = *super_package
-            .subpackages()
-            .await?
-            .subpackages()
-            .get(url)
-            .ok_or_else(|| Error::SubpackageNotFound)?;
-        self.open_packages
-            .get_or_insert(subpackage, None)
-            .await
-            .map_err(Error::CreatePackageDirectory)
-    }
-}
-
-impl crate::component_resolver::PackageResolver for Resolver {
-    type Error = Error;
-
-    async fn resolve_and_serve(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        self.resolve_and_serve(url, dir).await
+        superpackage: Hash,
+        url: &RelativePackageUrl,
+    ) -> Result<Arc<crate::CachedRootDir>, SubpackageError> {
+        package_resolver::resolve_subpackage_with_open_package_tracking(
+            &self.open_packages,
+            superpackage,
+            url,
+        )
+        .await
     }
 
-    async fn resolve_with_context_and_serve(
-        &self,
-        url: &PackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Error> {
-        self.resolve_with_context_and_serve(url, context, dir).await
+    fn flags(&self, _package: &Hash) -> fio::Flags {
+        FLAGS
+    }
+
+    fn authenticator(&self) -> &context_authenticator::ContextAuthenticator {
+        &self.authenticator
+    }
+
+    fn scope(&self) -> &package_directory::ExecutionScope {
+        &self.scope
     }
 }
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum Error {
-    #[error("invalid URL")]
-    InvalidUrl(#[from] fuchsia_url::errors::ParseError),
-
     #[error("hash in URL does not match hash in index, url: {pinned_hash}, index: {index_hash}")]
     MismatchedPin { pinned_hash: fuchsia_hash::Hash, index_hash: fuchsia_hash::Hash },
 
     #[error("create package directory")]
     CreatePackageDirectory(#[source] package_directory::Error),
 
-    #[error("context must be empty when resolving absolute URL")]
-    ContextWithAbsoluteUrl,
-
-    #[error("subpackage name was not found in the package's subpackage list")]
-    SubpackageNotFound,
-
     #[error("the package URL was not found in the index")]
     PackageNotInIndex,
-
-    #[error("failed to read the superpackage's subpackage manifest")]
-    ReadingSubpackageManifest(#[from] package_directory::SubpackagesError),
-
-    #[error("invalid context")]
-    InvalidContext(#[from] context_authenticator::ContextAuthenticatorError),
-
-    #[error(
-        "package directory for {superpackage} was not open when resolving subpackage {subpackage}"
-    )]
-    SuperpackageNotOpen {
-        superpackage: fuchsia_hash::Hash,
-        subpackage: fuchsia_url::RelativePackageUrl,
-    },
 }
 
 impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
@@ -288,12 +121,9 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
         use Error::*;
         use fidl_fuchsia_component_resolution::ResolverError as ferror;
         match err {
-            InvalidUrl(_) | MismatchedPin { .. } | InvalidContext(_) | ContextWithAbsoluteUrl => {
-                ferror::InvalidArgs
-            }
-            CreatePackageDirectory(_) | ReadingSubpackageManifest(_) => ferror::Io,
-            SuperpackageNotOpen { .. } => ferror::Internal,
-            SubpackageNotFound | PackageNotInIndex => ferror::PackageNotFound,
+            MismatchedPin { .. } => ferror::InvalidArgs,
+            CreatePackageDirectory(_) => ferror::Io,
+            PackageNotInIndex => ferror::PackageNotFound,
         }
     }
 }
@@ -309,11 +139,9 @@ impl From<&Error> for fpkg::ResolveError {
         use Error::*;
         use fpkg::ResolveError as ferror;
         match err {
-            InvalidUrl(_) | MismatchedPin { .. } => ferror::InvalidUrl,
-            SuperpackageNotOpen { .. } => ferror::Internal,
-            CreatePackageDirectory(_) | ReadingSubpackageManifest(_) => ferror::Io,
-            PackageNotInIndex | SubpackageNotFound => ferror::PackageNotFound,
-            ContextWithAbsoluteUrl | InvalidContext(_) => ferror::InvalidContext,
+            MismatchedPin { .. } => ferror::InvalidUrl,
+            CreatePackageDirectory(_) => ferror::Io,
+            PackageNotInIndex => ferror::PackageNotFound,
         }
     }
 }
@@ -321,6 +149,7 @@ impl From<&Error> for fpkg::ResolveError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package_resolver::PackageResolver as _;
     use assert_matches::assert_matches;
     use std::collections::HashSet;
 
@@ -336,13 +165,14 @@ mod tests {
             vfs::execution_scope::ExecutionScope::new(),
         );
         assert_matches!(
-            resolver.resolve_unparsed_and_serve(
-                "fuchsia-pkg://fuchsia.test/name?\
-                    hash=1111111111111111111111111111111111111111111111111111111111111111",
-                fidl::endpoints::create_endpoints().1,
-
-            )
-            .await,
+            resolver
+                .resolve(
+                    &"fuchsia-pkg://fuchsia.test/name?\
+                        hash=1111111111111111111111111111111111111111111111111111111111111111"
+                        .parse()
+                        .unwrap()
+                )
+                .await,
             Err(Error::MismatchedPin{pinned_hash, index_hash})
                 if pinned_hash == [17; 32].into() && index_hash == [0; 32].into()
         )
@@ -363,17 +193,11 @@ mod tests {
             open_packages,
             vfs::execution_scope::ExecutionScope::new(),
         );
-        let (proxy, server) = fidl::endpoints::create_proxy();
 
-        let _: fpkg::ResolutionContext = resolver
-            .resolve_unparsed_and_serve("fuchsia-pkg://fuchsia.test/name/0", server)
-            .await
-            .unwrap();
+        let root_dir =
+            resolver.resolve(&"fuchsia-pkg://fuchsia.test/name/0".parse().unwrap()).await.unwrap();
 
-        assert_eq!(
-            fuchsia_pkg::PackageDirectory::from_proxy(proxy).merkle_root().await.unwrap(),
-            *pkg.hash()
-        );
+        assert_eq!(root_dir.hash(), pkg.hash());
     }
 
     #[fuchsia::test]
@@ -391,20 +215,11 @@ mod tests {
             open_packages,
             vfs::execution_scope::ExecutionScope::new(),
         );
-        let (proxy, server) = fidl::endpoints::create_proxy();
+        let url = format!("fuchsia-pkg://fuchsia.test/name?hash={}", pkg.hash());
 
-        let _: fpkg::ResolutionContext = resolver
-            .resolve_unparsed_and_serve(
-                &format!("fuchsia-pkg://fuchsia.test/name?hash={}", pkg.hash()),
-                server,
-            )
-            .await
-            .unwrap();
+        let root_dir = resolver.resolve(&url.parse().unwrap()).await.unwrap();
 
-        assert_eq!(
-            fuchsia_pkg::PackageDirectory::from_proxy(proxy).merkle_root().await.unwrap(),
-            *pkg.hash()
-        );
+        assert_eq!(root_dir.hash(), pkg.hash());
     }
 
     #[fuchsia::test]
@@ -419,12 +234,7 @@ mod tests {
             vfs::execution_scope::ExecutionScope::new(),
         );
         assert_matches!(
-            resolver
-                .resolve_unparsed_and_serve(
-                    "fuchsia-pkg://fuchsia.test/name/1",
-                    fidl::endpoints::create_proxy().1,
-                )
-                .await,
+            resolver.resolve(&"fuchsia-pkg://fuchsia.test/name/1".parse().unwrap()).await,
             Err(Error::PackageNotInIndex)
         );
     }

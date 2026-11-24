@@ -2,60 +2,33 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::package_resolver::{self, PackageDir as _, PackageResolver, ToFidlError};
 use anyhow::Context as _;
 use fidl_fuchsia_component_decl as fcomponent_decl;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
 use fidl_fuchsia_pkg as fpkg;
-use fuchsia_url::fuchsia_pkg::{AbsolutePackageUrl, ComponentUrl, PackageUrl};
+use fuchsia_url::fuchsia_pkg::{ComponentUrl, PackageUrl};
 use futures::stream::TryStreamExt as _;
 use log::{error, warn};
 use std::sync::Arc;
 use version_history::AbiRevision;
 
-/// Abstracts package resolution from the component resolution process.
+/// Serves `fuchsia.component.resolution/Resolver` with `package_resolver`.
+///
 /// Component resolution is just package resolution plus copying some data out of the package into
-/// the structure returned by the component resolution FIDL, so by abstracting package resolution
-/// we can reuse the following component resolution FIDL serving code with each component resolver.
-pub(crate) trait PackageResolver {
-    type Error: ToFidlError + std::error::Error + Send + Sync + 'static;
-
-    async fn resolve_and_serve(
-        &self,
-        url: &AbsolutePackageUrl,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Self::Error>;
-
-    async fn resolve_with_context_and_serve(
-        &self,
-        url: &PackageUrl,
-        context: fpkg::ResolutionContext,
-        dir: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-    ) -> Result<(fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>), Self::Error>;
-}
-
-/// This is just `impl Into<fcomponent_resolution::ResolverError> for &Self`, except the bound can
-/// be placed on the error type item in the `PackageResolver` trait. Possibly this can be replaced
-/// with higher rank bounds somehow.
-pub(crate) trait ToFidlError {
-    fn to_fidl_error(&self) -> fcomponent_resolution::ResolverError;
-}
-
-impl<T> ToFidlError for T
-where
-    for<'a> &'a T: Into<fcomponent_resolution::ResolverError>,
-{
-    fn to_fidl_error(&self) -> fcomponent_resolution::ResolverError {
-        self.into()
-    }
-}
-
-pub(crate) async fn serve_request_stream(
+/// the structure returned by the component resolution FIDL, so this is used with each package
+/// resolver that has a component resolver.
+pub(crate) async fn serve_request_stream<R>(
     stream: fcomponent_resolution::ResolverRequestStream,
-    package_resolver: Arc<impl PackageResolver>,
+    package_resolver: Arc<R>,
     log_tag: &'static str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    R: PackageResolver,
+    R::Error: ToFidlError<fcomponent_resolution::ResolverError>,
+{
     stream
         .map_err(anyhow::Error::new)
         .try_for_each_concurrent(None, |req| async {
@@ -107,49 +80,57 @@ pub(crate) async fn serve_request_stream(
         .await
 }
 
-async fn resolve(
+async fn resolve<R>(
     url: &str,
-    package_resolver: &impl PackageResolver,
-) -> Result<fcomponent_resolution::Component, Error> {
+    package_resolver: &R,
+) -> Result<fcomponent_resolution::Component, Error>
+where
+    R: PackageResolver,
+    R::Error: ToFidlError<fcomponent_resolution::ResolverError>,
+{
     let url = ComponentUrl::parse(url).map_err(Error::InvalidUrl)?;
     let (package_dir, server_end) = fidl::endpoints::create_endpoints();
-    let (context, root_dir) = package_resolver
-        .resolve_and_serve(
-            match url.package_url() {
-                PackageUrl::Absolute(url) => url,
-                PackageUrl::Relative(_) => Err(Error::AbsoluteUrlRequired)?,
-            },
-            server_end,
-        )
-        .await
-        .map_err(|e| Error::PackageResolve(e.to_fidl_error(), anyhow::anyhow!(e)))?;
+    let (context, root_dir) = package_resolver::resolve_and_serve(
+        package_resolver,
+        match url.package_url() {
+            PackageUrl::Absolute(url) => url,
+            PackageUrl::Relative(_) => Err(Error::AbsoluteUrlRequired)?,
+        },
+        server_end,
+    )
+    .await
+    .map_err(|e| Error::PackageResolve((&e).into(), anyhow::anyhow!(e)))?;
     resolve_from_package(
         &url,
-        &root_dir,
+        root_dir.as_root_dir(),
         package_dir,
         fcomponent_resolution::Context { bytes: context.bytes },
     )
     .await
 }
 
-async fn resolve_with_context(
+async fn resolve_with_context<R>(
     url: &str,
     context: fcomponent_resolution::Context,
-    package_resolver: &impl PackageResolver,
-) -> Result<fcomponent_resolution::Component, Error> {
+    package_resolver: &R,
+) -> Result<fcomponent_resolution::Component, Error>
+where
+    R: PackageResolver,
+    R::Error: ToFidlError<fcomponent_resolution::ResolverError>,
+{
     let url = ComponentUrl::parse(url).map_err(Error::InvalidUrl)?;
     let (package_dir, server_end) = fidl::endpoints::create_endpoints();
-    let (context, root_dir) = package_resolver
-        .resolve_with_context_and_serve(
-            url.package_url(),
-            fpkg::ResolutionContext { bytes: context.bytes },
-            server_end,
-        )
-        .await
-        .map_err(|e| Error::PackageResolve(e.to_fidl_error(), anyhow::anyhow!(e)))?;
+    let (context, root_dir) = package_resolver::resolve_with_context_and_serve(
+        package_resolver,
+        url.package_url(),
+        fpkg::ResolutionContext { bytes: context.bytes },
+        server_end,
+    )
+    .await
+    .map_err(|e| Error::PackageResolve((&e).into(), anyhow::anyhow!(e)))?;
     resolve_from_package(
         &url,
-        &root_dir,
+        root_dir.as_root_dir(),
         package_dir,
         fcomponent_resolution::Context { bytes: context.bytes },
     )
@@ -273,48 +254,13 @@ impl From<Error> for fcomponent_resolution::ResolverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::UnreachablePackageResolver;
     use assert_matches::assert_matches;
-
-    #[derive(thiserror::Error, Debug)]
-    enum BrokenPackageResolverError {}
-    impl ToFidlError for BrokenPackageResolverError {
-        fn to_fidl_error(&self) -> fcomponent_resolution::ResolverError {
-            unimplemented!();
-        }
-    }
-
-    struct BrokenPackageResolver;
-    impl PackageResolver for BrokenPackageResolver {
-        type Error = BrokenPackageResolverError;
-
-        async fn resolve_and_serve(
-            &self,
-            _: &AbsolutePackageUrl,
-            _: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        ) -> Result<
-            (fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>),
-            BrokenPackageResolverError,
-        > {
-            unimplemented!();
-        }
-
-        async fn resolve_with_context_and_serve(
-            &self,
-            _: &PackageUrl,
-            _: fpkg::ResolutionContext,
-            _: fidl::endpoints::ServerEnd<fio::DirectoryMarker>,
-        ) -> Result<
-            (fpkg::ResolutionContext, Arc<crate::root_dir::CachedRootDir>),
-            BrokenPackageResolverError,
-        > {
-            unimplemented!();
-        }
-    }
 
     #[fuchsia::test]
     async fn resolve_rejects_relative_url() {
         assert_matches!(
-            resolve("relative#meta/missing", &BrokenPackageResolver,).await,
+            resolve("relative#meta/missing", &UnreachablePackageResolver::new()).await,
             Err(Error::AbsoluteUrlRequired)
         )
     }

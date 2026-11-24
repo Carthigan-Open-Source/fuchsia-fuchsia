@@ -94,6 +94,7 @@ rustc_binary("bin") {
     "src/ota_downloader.rs",
     "src/ota_resolver.rs",
     "src/package_fetcher.rs",
+    "src/package_resolver.rs",
     "src/required_blobs.rs",
     "src/retained_packages_service.rs",
     "src/root_dir.rs",
@@ -157,7 +158,6 @@ rustc_binary("bin") {
     "//third_party/rust_crates:itertools",
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:rand",
-    "//third_party/rust_crates:scopeguard",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:typed-builder",
   ]
@@ -195,6 +195,7 @@ rustc_test("bin_test") {
     "src/ota_downloader.rs",
     "src/ota_resolver.rs",
     "src/package_fetcher.rs",
+    "src/package_resolver.rs",
     "src/required_blobs.rs",
     "src/retained_packages_service.rs",
     "src/root_dir.rs",
@@ -255,7 +256,6 @@ rustc_test("bin_test") {
            "//third_party/rust_crates:itertools",
            "//third_party/rust_crates:log",
            "//third_party/rust_crates:rand",
-           "//third_party/rust_crates:scopeguard",
            "//third_party/rust_crates:thiserror",
            "//third_party/rust_crates:typed-builder",
          ] + [
@@ -266,6 +266,7 @@ rustc_test("bin_test") {
            "//src/sys/pkg/testing/blobfs-ramdisk",
            "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:maplit",
+           "//third_party/rust_crates:scopeguard",
            "//third_party/rust_crates:tempfile",
            "//third_party/rust_crates:test-case",
          ]
