@@ -23,6 +23,7 @@ test_suite(
         "//src/developer/hw_info:tests",
         "//src/developer/process_explorer/tests",
         "//src/developer/remote-control/identify-host:tests",
+        "//src/developer/sys_info:tests",
         "//src/developer/zxsh:tests",
     ],
 )

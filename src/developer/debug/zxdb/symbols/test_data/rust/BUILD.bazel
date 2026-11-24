@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This target must be added to the build graph when updating the source file.
+rustc_binary(
+    name = "rust_bin",
+    testonly = True,
+    srcs = ["rust_symbol_test.rs"],
+    crate_name = "rust_symbol_test",
+    crate_root = "rust_symbol_test.rs",
+    edition = "2024",
+    deps = ["//src/lib/fuchsia"],
+)

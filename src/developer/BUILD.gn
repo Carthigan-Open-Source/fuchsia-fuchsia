@@ -37,7 +37,6 @@ group("tests") {
     "process_explorer:tests",
     "remote-control:tests",
     "sshd-host:tests",
-    "sys_info:tests",
     "vsock-sshd-host:tests",
     "zxsh:tests",
   ]
