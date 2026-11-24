@@ -1,0 +1,10 @@
+{{>copyright comment="//"}}
+{
+    name: "{{snake_case PROJECT_NAME}}",
+    program: {
+        // TODO: Replace these placeholder bind rules with the rules for your
+        // device and delete this comment.
+        // For more info see: https://fuchsia.dev/fuchsia-src/development/drivers/dml_reference
+        bind: { compat: "fuchsia,{{PROJECT_NAME}}" },
+    },
+}

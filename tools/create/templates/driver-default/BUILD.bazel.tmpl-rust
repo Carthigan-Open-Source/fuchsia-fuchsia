@@ -16,6 +16,7 @@ exports_files(
         "README.md",
         "meta/{{snake_case PROJECT_NAME}}.bind",
         "meta/{{snake_case PROJECT_NAME}}.cml",
+        "meta/{{snake_case PROJECT_NAME}}.dml",
         "meta/{{snake_case PROJECT_NAME}}_info.json",
         "src/lib.rs",
     ],

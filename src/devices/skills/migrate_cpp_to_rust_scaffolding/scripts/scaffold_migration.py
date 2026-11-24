@@ -175,6 +175,10 @@ impl Driver for %s {
             f'fuchsia_driver_component("{args.name}-rust-component")',
         )
         gn_content = gn_content.replace(
+            'dml_label = ":dml"',
+            f'component_name = "{args.name}-rust"\n  manifest = "meta/{args.name}-rust.cml"',
+        )
+        gn_content = gn_content.replace(
             'component_name = "{{snake_case PROJECT_NAME}}"',
             f'component_name = "{args.name}-rust"',
         )

@@ -43,6 +43,8 @@ TEMPLATES = [
     "driver-default/meta/{{snake_case PROJECT_NAME}}.bind.tmpl-rust",
     "driver-default/meta/{{snake_case PROJECT_NAME}}.cml.tmpl-cpp",
     "driver-default/meta/{{snake_case PROJECT_NAME}}.cml.tmpl-rust",
+    "driver-default/meta/{{snake_case PROJECT_NAME}}.dml.tmpl-cpp",
+    "driver-default/meta/{{snake_case PROJECT_NAME}}.dml.tmpl-rust",
     "driver-default/meta/{{snake_case PROJECT_NAME}}_info.json.tmpl-cpp",
     "driver-default/meta/{{snake_case PROJECT_NAME}}_info.json.tmpl-rust",
     "driver-default/src/lib.rs.tmpl-rust",

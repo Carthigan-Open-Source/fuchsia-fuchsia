@@ -12,9 +12,15 @@ group("{{PROJECT_NAME}}") {
   ]
 }
 
+fuchsia_driver_dml("dml") {
+  dml = "meta/{{snake_case PROJECT_NAME}}.dml"
+  driver_name = "{{snake_case PROJECT_NAME}}"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/{{snake_case PROJECT_NAME}}.bind"
+  dml_label = ":dml"
   bind_output = "{{snake_case PROJECT_NAME}}.bindbc"
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 fuchsia_rust_driver("driver") {
@@ -34,8 +40,7 @@ fuchsia_rust_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "{{snake_case PROJECT_NAME}}"
-  manifest = "meta/{{snake_case PROJECT_NAME}}.cml"
+  dml_label = ":dml"
   deps = [
     ":bind",
     ":driver",

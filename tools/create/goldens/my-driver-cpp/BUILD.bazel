@@ -16,6 +16,7 @@ load(
     "fuchsia_package",
     "fuchsia_unittest_package",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -26,6 +27,7 @@ exports_files(
         "README.md",
         "meta/my_driver_cpp.bind",
         "meta/my_driver_cpp.cml",
+        "meta/my_driver_cpp.dml",
         "meta/my_driver_cpp_info.json",
         "my_driver_cpp.cc",
         "my_driver_cpp.h",
@@ -34,10 +36,17 @@ exports_files(
     visibility = ["//tools/create/goldens:__pkg__"],
 )
 
+dml_outputs(
+    name = "dml",
+    dml = "meta/my_driver_cpp.dml",
+    driver_name = "my_driver_cpp",
+)
+
 fuchsia_driver_bind_bytecode(
     name = "bind_bytecode",
     output = "my_driver_cpp.bindbc",
-    rules = "meta/my_driver_cpp.bind",
+    rules = ":dml.bind",
+    deps = ["@fuchsia_sdk//bind/fuchsia"],
 )
 
 cc_library(
@@ -65,7 +74,7 @@ fuchsia_cc_driver(
 
 fuchsia_component_manifest(
     name = "manifest",
-    src = "meta/my_driver_cpp.cml",
+    src = ":dml.cml",
     component_name = "my_driver_cpp",
 )
 

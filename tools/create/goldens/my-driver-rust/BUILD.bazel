@@ -16,6 +16,7 @@ exports_files(
         "README.md",
         "meta/my_driver_rust.bind",
         "meta/my_driver_rust.cml",
+        "meta/my_driver_rust.dml",
         "meta/my_driver_rust_info.json",
         "src/lib.rs",
     ],

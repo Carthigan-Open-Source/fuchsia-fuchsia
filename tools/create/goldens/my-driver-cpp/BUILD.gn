@@ -25,9 +25,15 @@ group("tests") {
   deps = [ ":test_pkg_gn" ]
 }
 
+fuchsia_driver_dml("dml") {
+  dml = "meta/my_driver_cpp.dml"
+  driver_name = "my_driver_cpp"
+}
+
 driver_bind_rules("bind_rules") {
-  rules = "meta/my_driver_cpp.bind"
+  dml_label = ":dml"
   bind_output = "my_driver_cpp.bindbc"
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("my_driver_cpp_common") {
@@ -47,8 +53,7 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "my_driver_cpp"
-  manifest = "meta/my_driver_cpp.cml"
+  dml_label = ":dml"
   deps = [
     ":bind_rules",
     ":driver",
