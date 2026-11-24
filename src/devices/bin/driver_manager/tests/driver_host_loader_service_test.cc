@@ -24,6 +24,9 @@ TEST_F(LoaderServiceTest, LoadObject) {
       {"asan/libfdio.so", "asan fdio", true},
       {"asan/libother.so", "not allowed", true},
       {"libstd-661b5bcf15972e43.so", "std", true},
+      {"libvfs-1069634238.so", "vfs", true},
+      {"asan/libvfs-1069634238.so", "asan vfs", true},
+      {"libvfs_rust.so", "vfs_rust", true},
   };
   ASSERT_NO_FATAL_FAILURE(CreateTestLoader(std::move(config), &loader));
 
@@ -35,13 +38,22 @@ TEST_F(LoaderServiceTest, LoadObject) {
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libother.so", zx::error(ZX_ERR_ACCESS_DENIED)));
 
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libfdio.so", zx::ok("fdio")));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs-1069634238.so", zx::ok("vfs")));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs_rust.so", zx::ok("vfs_rust")));
   ASSERT_NO_FATAL_FAILURE(Config(client, "asan", zx::ok(ZX_OK)));
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libfdio.so", zx::ok("asan fdio")));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs-1069634238.so", zx::ok("asan vfs")));
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libother.so", zx::error(ZX_ERR_ACCESS_DENIED)));
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libstd-661b5bcf15972e43.so", zx::ok("std")));
   EXPECT_NO_FATAL_FAILURE(
       LoadObject(client, "libnotstd-661b5bcf15972e43.so", zx::error(ZX_ERR_ACCESS_DENIED)));
   EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libstd.so", zx::error(ZX_ERR_ACCESS_DENIED)));
+  EXPECT_NO_FATAL_FAILURE(
+      LoadObject(client, "libnotvfs-1069634238.so", zx::error(ZX_ERR_ACCESS_DENIED)));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs.so", zx::error(ZX_ERR_ACCESS_DENIED)));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs-.so", zx::error(ZX_ERR_ACCESS_DENIED)));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs-foo.so", zx::error(ZX_ERR_ACCESS_DENIED)));
+  EXPECT_NO_FATAL_FAILURE(LoadObject(client, "libvfs-1069634238", zx::error(ZX_ERR_ACCESS_DENIED)));
 }
 
 }  // namespace

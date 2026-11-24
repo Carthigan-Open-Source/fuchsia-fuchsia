@@ -6,6 +6,10 @@
 
 #include <zircon/errors.h>
 
+#include <algorithm>
+#include <cctype>
+#include <string_view>
+
 #include "src/devices/lib/log/log.h"
 #include "src/lib/files/path.h"
 
@@ -39,6 +43,9 @@ constexpr std::array kDriverAllowlist{
 // kDriverAllowlist.
 constexpr std::array kDriverPrefixAllowlist{
     "libstd-",
+    // Bazel's @rules_rust names dylibs `lib<crate_name>-<hash>.so` (GN uses
+    // `libvfs_rust.so` above).
+    "libvfs-",
 };
 
 // Check if the driver is in the allowlist.
@@ -52,9 +59,15 @@ bool InAllowlist(std::string path) {
     }
   }
 
-  for (const char* prefix : kDriverPrefixAllowlist) {
-    if (base.starts_with(prefix)) {
-      return true;
+  constexpr std::string_view kSoSuffix = ".so";
+  for (std::string_view prefix : kDriverPrefixAllowlist) {
+    if (base.starts_with(prefix) && base.ends_with(kSoSuffix)) {
+      std::string_view hash = std::string_view(base).substr(
+          prefix.size(), base.size() - prefix.size() - kSoSuffix.size());
+      if (!hash.empty() &&
+          std::ranges::all_of(hash, [](unsigned char c) { return std::isxdigit(c); })) {
+        return true;
+      }
     }
   }
 
