@@ -212,6 +212,28 @@ CRATE_ANNOTATION_OVERWRITES = {
             gen_build_script = False,
         ),
     ],
+    # rust_icu_* crates use `icu_version_in_env` + `renaming` with ICU libraries
+    # and RUST_ICU_MAJOR_VERSION_NUMBER supplied by `icu_rustc_library()`.
+    # Running their upstream build.rs fails because rust_icu_sys's build.rs
+    # unconditionally emits `-licudata`, whereas Fuchsia loads `icudtl.dat`.
+    "rust_icu_sys": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
+    "rust_icu_udat": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
+    "rust_icu_uloc": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
     "stacker": [
         crate.annotation(
             version = "*",

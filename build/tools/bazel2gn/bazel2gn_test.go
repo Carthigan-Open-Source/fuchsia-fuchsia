@@ -4959,6 +4959,21 @@ func TestCmlShardValidation(t *testing.T) {
 	includes = [":invalid_target"],
 )`,
 		},
+		{
+			name: "icu_renamed_binary missing binary",
+			bazel: `icu_renamed_binary(
+	name = "renamed",
+	dest = "bin/foo",
+)`,
+		},
+		{
+			name: "icu_renamed_binary absolute dest",
+			bazel: `icu_renamed_binary(
+	name = "renamed",
+	binary = ":bin",
+	dest = "/bin/foo",
+)`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -4966,5 +4981,115 @@ func TestCmlShardValidation(t *testing.T) {
 				t.Fatalf("Expected error converting invalid Bazel target, got nil:\n%s", tc.bazel)
 			}
 		})
+	}
+}
+
+func TestIcuRustResourceAndRenamedBinaryConversion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bazel  string
+		wantGN string
+	}{
+		{
+			name: "icu_resource with src/dest and @fuchsia_icu_config icudtl.dat",
+			bazel: `icu_resource(
+	name = "icudtl_versioned",
+	src = "@fuchsia_icu_config//default:icudtl.dat",
+	dest = "data/icudt||icu_major_version_number||l.dat",
+)
+
+icu_resource(
+	name = "custom_res",
+	sources = ["res/a.dat"],
+	outputs = ["data/{{source_file_part}}"],
+)`,
+			wantGN: `icu_resource("icudtl_versioned") {
+	sources = [
+		"//third_party/icu/default/common/icudtl.dat",
+	]
+	outputs = [
+		"data/icudt||icu_major_version_number||l.dat",
+	]
+}
+icu_resource("custom_res") {
+	sources = [
+		"res/a.dat",
+	]
+	outputs = [
+		"data/{{source_file_part}}",
+	]
+}`,
+		},
+		{
+			name: "icu_renamed_binary same-file output_name and cross-package gn_source",
+			bazel: `icu_executable(
+	name = "bin",
+	srcs = ["main.cc"],
+	output_name = "local_daemon",
+)
+
+icu_renamed_binary(
+	name = "renamed_local",
+	binary = ":bin",
+	dest = "bin/fused_daemon",
+)
+
+icu_renamed_binary(
+	name = "renamed_a11y_manager",
+	binary = "//src/ui/a11y/bin/a11y_manager:bin",
+	dest = "bin/intl_services",
+	gn_source = "$root_out_dir/a11y_manager",
+)`,
+			wantGN: `icu_executable("bin") {
+	sources = [
+		"main.cc",
+	]
+	output_name = "local_daemon"
+}
+icu_renamed_binary("renamed_local") {
+	source = "$root_out_dir/local_daemon"
+	icu_source_deps = [
+		":bin",
+	]
+	dest = "bin/fused_daemon"
+}
+icu_renamed_binary("renamed_a11y_manager") {
+	source = "$root_out_dir/a11y_manager"
+	icu_source_deps = [
+		"//src/ui/a11y/bin/a11y_manager:bin",
+	]
+	dest = "bin/intl_services"
+}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := toSyntaxFile(t, tc.bazel)
+			lines, err := bazel2gn.FileToGN(f)
+			if err != nil {
+				t.Fatalf("Unexpected failure converting Bazel build targets: %v", err)
+			}
+			gotGN := strings.Join(lines, "\n")
+			if diff := cmp.Diff(gotGN, tc.wantGN); diff != "" {
+				t.Errorf("Diff found after GN conversion (-got +want):\n%s\nBazel source:\n%s", diff, tc.bazel)
+			}
+		})
+	}
+}
+
+func TestIcuRenamedBinaryRejectsIcuRustcBinary(t *testing.T) {
+	bazel := `icu_rustc_binary(
+	name = "bin",
+	srcs = ["src/main.rs"],
+	output_name = "local_daemon",
+)
+
+icu_renamed_binary(
+	name = "renamed",
+	binary = ":bin",
+	dest = "bin/fused_daemon",
+)`
+	f := toSyntaxFile(t, bazel)
+	if _, err := bazel2gn.FileToGN(f); err == nil || !strings.Contains(err.Error(), "only icu_executable sources are supported") {
+		t.Errorf("FileToGN() error = %v, want icu_rustc_binary rejection. Bazel source:\n%s", err, bazel)
 	}
 }

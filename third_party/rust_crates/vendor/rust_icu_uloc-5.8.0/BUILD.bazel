@@ -8,8 +8,7 @@
 
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:package_info.bzl", "package_info")
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
 
 package(
     default_package_metadata = [
@@ -32,7 +31,7 @@ license(
     license_text = "LICENSE",
 )
 
-rust_library(
+icu_rustc_library(
     name = "rust_icu_uloc",
     srcs = glob(
         include = ["**/*.rs"],
@@ -56,6 +55,12 @@ rust_library(
     ],
     crate_root = "src/lib.rs",
     edition = "2018",
+    icu_deps = [
+        "//third_party/rust_crates/vendor/rust_icu_common-5.8.0:rust_icu_common",
+        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+        "//third_party/rust_crates/vendor/rust_icu_uenum-5.8.0:rust_icu_uenum",
+        "//third_party/rust_crates/vendor/rust_icu_ustring-5.8.0:rust_icu_ustring",
+    ],
     proc_macro_deps = [
         "//third_party/rust_crates/vendor/paste-1.0.15:paste",
     ],
@@ -79,79 +84,7 @@ rust_library(
     }),
     version = "5.8.0",
     deps = [
-        ":build_script_build",
         "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
         "//third_party/rust_crates/vendor/log-0.4.35:log",
-        "//third_party/rust_crates/vendor/rust_icu_common-5.8.0:rust_icu_common",
-        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
-        "//third_party/rust_crates/vendor/rust_icu_uenum-5.8.0:rust_icu_uenum",
-        "//third_party/rust_crates/vendor/rust_icu_ustring-5.8.0:rust_icu_ustring",
     ],
-)
-
-cargo_build_script(
-    name = "_bs",
-    srcs = glob(
-        include = ["**/*.rs"],
-        allow_empty = False,
-    ),
-    compile_data = glob(
-        include = ["**"],
-        allow_empty = True,
-        exclude = [
-            "**/* *",
-            "**/*.rs",
-            ".tmp_git_root/**/*",
-            "BUILD",
-            "BUILD.bazel",
-            "WORKSPACE",
-            "WORKSPACE.bazel",
-        ],
-    ),
-    crate_features = [
-        "icu_version_in_env",
-        "renaming",
-    ],
-    crate_name = "build_script_build",
-    crate_root = "build.rs",
-    data = glob(
-        include = ["**"],
-        allow_empty = True,
-        exclude = [
-            "**/* *",
-            ".tmp_git_root/**/*",
-            "BUILD",
-            "BUILD.bazel",
-            "WORKSPACE",
-            "WORKSPACE.bazel",
-        ],
-    ),
-    edition = "2018",
-    emit_warnings = False,
-    link_deps = [
-        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
-    ],
-    pkg_name = "rust_icu_uloc",
-    rustc_flags = [
-        "--cap-lints=allow",
-    ],
-    tags = [
-        "cargo-bazel",
-        "crate-name=rust_icu_uloc",
-        "manual",
-        "noclippy",
-        "norustfmt",
-    ],
-    version = "5.8.0",
-    visibility = ["//visibility:private"],
-    deps = [
-        "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
-        "//third_party/rust_crates/vendor/rust_icu_release-5.8.0:rust_icu_release",
-    ],
-)
-
-alias(
-    name = "build_script_build",
-    actual = ":_bs",
-    tags = ["manual"],
 )

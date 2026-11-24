@@ -85,10 +85,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "build/bazel/icu/repository_rules.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "build/bazel/module_extensions.bzl",
             "bug": "https://fxbug.dev/570203009"
         },
@@ -178,14 +174,6 @@
         },
         {
             "path": "build/bazel/rules/host_tests/host_test_data.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/icu/icu_assembly_input_bundle.bzl",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "build/bazel/rules/icu/icu_prebuilt_package.bzl",
             "bug": "https://fxbug.dev/570203009"
         },
         {

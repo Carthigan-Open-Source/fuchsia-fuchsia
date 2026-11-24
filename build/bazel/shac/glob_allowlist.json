@@ -1,6 +1,5 @@
 {
     "allowed_paths": [
-        "build/bazel/icu/repository_rules.bzl",
         "build/bazel/toolchains/clang/prebuilt_clang.BUILD.bazel",
         "build/bazel/toolchains/clang/prebuilt_llvm.BUILD.bazel",
         "build/bazel/toolchains/linux_sysroot.bzl",

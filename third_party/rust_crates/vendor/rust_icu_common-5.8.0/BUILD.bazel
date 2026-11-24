@@ -8,7 +8,7 @@
 
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:package_info.bzl", "package_info")
-load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
 
 package(
     default_package_metadata = [
@@ -31,7 +31,7 @@ license(
     license_text = "LICENSE",
 )
 
-rust_library(
+icu_rustc_library(
     name = "rust_icu_common",
     srcs = glob(
         include = ["**/*.rs"],
@@ -55,6 +55,9 @@ rust_library(
     ],
     crate_root = "src/lib.rs",
     edition = "2018",
+    icu_deps = [
+        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+    ],
     rustc_flags = [
         "--cap-lints=allow",
     ],
@@ -76,7 +79,6 @@ rust_library(
     version = "5.8.0",
     deps = [
         "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
-        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
         "//third_party/rust_crates/vendor/thiserror-1.0.69:thiserror",
     ],
 )

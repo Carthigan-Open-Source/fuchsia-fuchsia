@@ -111,6 +111,8 @@ filegroup(
         "//src/sys/pkg/testing/invalid-fars:resource",
         # Tests `cmc_merge()` and `fx_component_manifest()`.
         "//build/bazel/rules/components/tests:build_only_tests",
+        # Tests ICU C++, Rust, resource, renamed_binary, component, and package macros.
+        "//build/bazel/rules/icu/tests:build_only_tests",
         # Tests `fx_test()`.
         "//build/bazel/rules/packages/tests:build_only_tests",
         # Tests `fx_package()`, `fx_test_component()`, `fx_test()`,
@@ -283,6 +285,7 @@ test_suite(
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/devicetree/tests:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
+        "//build/bazel/rules/icu/tests:host_tests",
         "//build/bazel/rules/python/tests:host_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:host_tests",
         "//src/lib/fostr/build/tests:host_tests",
@@ -304,5 +307,6 @@ test_suite(
         "//build/bazel/rules/assembly/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/drivers/tests:analysis_tests",
+        "//build/bazel/rules/icu/tests:analysis_tests",
     ],
 )

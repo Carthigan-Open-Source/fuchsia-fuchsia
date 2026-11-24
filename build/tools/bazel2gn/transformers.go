@@ -108,10 +108,14 @@ func bazelDepToGN(expr syntax.Expr) (syntax.Expr, error) {
 		`"//third_party/rust_crates:`,
 	)
 
-	lit.Raw = thirdPartyRustCrateModifiedRE.ReplaceAllString(
-		lit.Raw,
-		`"//third_party/rust_crates:$1`,
-	)
+	// Preserve version-agnostic ICU crate aliases (`//third_party/rust_crates/compat/icu:<crate>`),
+	// which have identical labels in `//third_party/rust_crates/compat/icu/BUILD.gn`.
+	if !strings.HasPrefix(rawDep, "//third_party/rust_crates/compat/icu:") {
+		lit.Raw = thirdPartyRustCrateModifiedRE.ReplaceAllString(
+			lit.Raw,
+			`"//third_party/rust_crates:$1`,
+		)
+	}
 
 	// Replace matching Go third-party dependencies with aggregate dependencies.
 	//

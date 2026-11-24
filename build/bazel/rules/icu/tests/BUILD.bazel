@@ -1,0 +1,349 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `//build/bazel/rules/icu:*`."""
+
+load(
+    "@fuchsia_icu_config//:constants.bzl",
+    "icu_flavors",
+    "icu_major_versions",
+)
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/icu:icu_executable.bzl", "icu_executable")
+load("//build/bazel/rules/icu:icu_fuchsia_component.bzl", "icu_fuchsia_component")
+load("//build/bazel/rules/icu:icu_fuchsia_package.bzl", "icu_fuchsia_package")
+load("//build/bazel/rules/icu:icu_group.bzl", "icu_group")
+load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
+load("//build/bazel/rules/icu:icu_renamed_binary.bzl", "icu_renamed_binary")
+load("//build/bazel/rules/icu:icu_resource.bzl", "icu_resource")
+load("//build/bazel/rules/icu:icu_rustc_binary.bzl", "icu_rustc_binary")
+load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+load("//build/bazel/rules/icu:icu_rustc_staticlib.bzl", "icu_rustc_staticlib")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/icu:third_party_icu_headers.bzl", "third_party_icu_headers")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    ":icu_rules_test.bzl",
+    "icu_group_providers_test",
+    "icu_header_content_test",
+    "icu_packaged_binary_info_test",
+    "icu_resource_info_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+third_party_icu_headers(
+    name = "test_icu_headers",
+    testonly = True,
+    headers = [
+        "third_party/icu/source/common/unicode/utypes.h",
+        "third_party/icu/source/common/unicode/uvernum.h",
+        "third_party/icu/source/common/unicode/uversion.h",
+    ],
+)
+
+fx_cc_library(
+    name = "extra_platform_dep",
+    testonly = True,
+)
+
+# Exercises `.h` in `srcs`, `icu_deps`, and `select()` in `deps`.
+icu_source_set(
+    name = "test_icu_cpp_lib",
+    testonly = True,
+    srcs = [
+        "icu_cpp_lib.cc",
+        "icu_cpp_lib.h",
+    ],
+    icu_deps = [":test_icu_headers"],
+    deps = select({
+        "@platforms//os:fuchsia": [":extra_platform_dep"],
+        "//conditions:default": [],
+    }),
+)
+
+icu_rustc_library(
+    name = "test_icu_rust_lib",
+    testonly = True,
+    srcs = ["icu_rust_lib.rs"],
+    crate_root = "icu_rust_lib.rs",
+    edition = "2024",
+    icu_deps = [
+        "//third_party/rust_crates/compat/icu:common",
+        "//third_party/rust_crates/compat/icu:uloc",
+    ],
+)
+
+icu_rustc_staticlib(
+    name = "test_icu_staticlib",
+    testonly = True,
+    srcs = ["icu_ffi_staticlib.rs"],
+    crate_name = "icu_ffi_staticlib",
+    crate_root = "icu_ffi_staticlib.rs",
+    edition = "2024",
+    icu_deps = [
+        "//third_party/rust_crates/compat/icu:uloc",
+    ],
+)
+
+icu_source_set(
+    name = "test_icu_staticlib_headers",
+    testonly = True,
+    hdrs = ["icu_ffi_staticlib.h"],
+    icu_public_deps = [":test_icu_staticlib"],
+)
+
+icu_group(
+    name = "test_icu_lib_group",
+    testonly = True,
+    icu_public_deps = [
+        ":test_icu_cpp_lib",
+        ":test_icu_staticlib_headers",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "icu_cpp_and_ffi_test_bin",
+    srcs = ["icu_cpp_test.cc"],
+    deps = [":test_icu_lib_group"],
+)
+
+host_test(
+    name = "icu_cpp_and_ffi_host_test",
+    binary = ":icu_cpp_and_ffi_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rustc_test(
+    name = "icu_rust_lib_test",
+    crate = ":test_icu_rust_lib",
+)
+
+wrap_host_rust_test(
+    name = "icu_rust_lib_host_test",
+    binary_name = "icu_rust_lib_test",
+)
+
+rustc_test(
+    name = "icu_ffi_staticlib_test",
+    crate = ":test_icu_staticlib",
+)
+
+wrap_host_rust_test(
+    name = "icu_ffi_staticlib_host_test",
+    binary_name = "icu_ffi_staticlib_test",
+)
+
+# Fuchsia-packaged ICU binaries, renamed binary, resource, component, and package.
+icu_executable(
+    name = "test_icu_cc_bin",
+    testonly = True,
+    srcs = ["icu_cc_main.cc"],
+    icu_deps = [":test_icu_cpp_lib"],
+    output_name = "custom_icu_cc_bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+icu_renamed_binary(
+    name = "test_icu_renamed_cc_bin",
+    testonly = True,
+    binary = ":test_icu_cc_bin",
+    dest = "bin/renamed_icu_cc_bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+icu_rustc_binary(
+    name = "test_icu_rust_bin",
+    testonly = True,
+    srcs = ["icu_rust_main.rs"],
+    crate_root = "icu_rust_main.rs",
+    edition = "2024",
+    icu_deps = [":test_icu_rust_lib"],
+    output_name = "custom_icu_rs_bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+rustc_test(
+    name = "icu_rust_bin_unit_test",
+    crate = ":test_icu_rust_bin.bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+icu_resource(
+    name = "test_versioned_icudtl",
+    testonly = True,
+    src = "@fuchsia_icu_config//default:icudtl.dat",
+    dest = "data/icudt||icu_major_version_number||l_custom.dat",
+)
+
+icu_fuchsia_component(
+    name = "test_icu_component",
+    testonly = True,
+    icu_deps = [
+        ":test_icu_cc_bin",
+        ":test_icu_renamed_cc_bin",
+        ":test_icu_rust_bin",
+        "//src/lib/icu:icudtl",
+    ],
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_icu_component.cml",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+icu_fuchsia_package(
+    name = "test_icu_pkg",
+    package_name = "icu-rules-test-pkg",
+    testonly = True,
+    icu_components = [":test_icu_component"],
+    icu_resources = [":test_versioned_icudtl"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Starlark analysis tests.
+icu_header_content_test(
+    name = "icu_header_unflavored_analysis_test",
+    expected_header_basename = "test_icu_headers.h",
+    expected_variant_define = "FUCHSIA_ICU_VARIANT=3",
+    target_under_test = ":test_icu_headers",
+)
+
+icu_header_content_test(
+    name = "icu_header_default_analysis_test",
+    expected_header_basename = "test_icu_headers.h",
+    expected_variant_define = "FUCHSIA_ICU_VARIANT=0",
+    target_under_test = ":%s" % icu_flavored_name("test_icu_headers", "default"),
+)
+
+icu_header_content_test(
+    name = "icu_header_latest_analysis_test",
+    expected_header_basename = "test_icu_headers.h",
+    expected_variant_define = "FUCHSIA_ICU_VARIANT=2",
+    target_under_test = ":%s" % icu_flavored_name("test_icu_headers", "latest"),
+)
+
+icu_group_providers_test(
+    name = "icudtl_group_no_cc_info_test",
+    expect_cc_info = False,
+    expect_resources_info = True,
+    target_under_test = "//src/lib/icu:icudtl",
+)
+
+icu_group_providers_test(
+    name = "lib_group_has_cc_info_test",
+    expect_cc_info = True,
+    expect_resources_info = False,
+    target_under_test = ":test_icu_lib_group",
+)
+
+icu_packaged_binary_info_test(
+    name = "cc_bin_unflavored_info_test",
+    expected_primary_dest = "bin/custom_icu_cc_bin",
+    expected_shared_lib_dests = [
+        "lib/libicui18n.so",
+        "lib/libicuuc.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_icu_cc_bin",
+)
+
+[
+    icu_packaged_binary_info_test(
+        name = "cc_bin_%s_info_test" % _flavor,
+        expected_primary_dest = "bin/custom_icu_cc_bin",
+        expected_shared_lib_dests = [
+            "lib/libicui18n.so",
+            "lib/libicuuc.so",
+        ],
+        target_compatible_with = ["@platforms//os:fuchsia"],
+        target_under_test = ":%s" % icu_flavored_name("test_icu_cc_bin", _flavor),
+    )
+    for _flavor in icu_flavors
+]
+
+icu_packaged_binary_info_test(
+    name = "renamed_cc_bin_latest_info_test",
+    expected_primary_dest = "bin/renamed_icu_cc_bin",
+    expected_shared_lib_dests = [
+        "lib/libicui18n.so",
+        "lib/libicuuc.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":%s" % icu_flavored_name("test_icu_renamed_cc_bin", "latest"),
+)
+
+icu_packaged_binary_info_test(
+    name = "rust_bin_latest_info_test",
+    expected_primary_dest = "bin/custom_icu_rs_bin",
+    expected_shared_lib_dests = [
+        "lib/libicui18n.so",
+        "lib/libicuuc.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":%s" % icu_flavored_name("test_icu_rust_bin", "latest"),
+)
+
+[
+    icu_resource_info_test(
+        name = "versioned_resource_%s_info_test" % _flavor,
+        expected_dests = [
+            "data/icudt%sl_custom.dat" % icu_major_versions[_flavor],
+        ],
+        expected_src_substring = "/%s/icudtl.dat" % _flavor,
+        target_under_test = ":%s" % icu_flavored_name("test_versioned_icudtl", _flavor),
+    )
+    for _flavor in icu_flavors
+]
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":cc_bin_default_info_test",
+        ":cc_bin_latest_info_test",
+        ":cc_bin_unflavored_info_test",
+        ":icu_header_default_analysis_test",
+        ":icu_header_latest_analysis_test",
+        ":icu_header_unflavored_analysis_test",
+        ":icudtl_group_no_cc_info_test",
+        ":lib_group_has_cc_info_test",
+        ":renamed_cc_bin_latest_info_test",
+        ":rust_bin_latest_info_test",
+        ":versioned_resource_default_info_test",
+        ":versioned_resource_latest_info_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Run in the host configuration by //build/bazel/rules/tests:host_tests, which
+# `//build/tools:host_tests` exports to `tests.json`, so only list tests that
+# provide `FuchsiaHostTestInfo` here. Analysis tests belong in `:analysis_tests`.
+test_suite(
+    name = "host_tests",
+    tests = [
+        ":icu_cpp_and_ffi_host_test",
+        ":icu_ffi_staticlib_host_test",
+        ":icu_rust_lib_host_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":icu_cpp_and_ffi_test_bin",
+        ":icu_ffi_staticlib_test",
+        ":icu_rust_bin_unit_test",
+        ":icu_rust_lib_test",
+        ":test_icu_pkg",
+    ] + [
+        ":%s" % icu_flavored_name("test_icu_pkg", _flavor)
+        for _flavor in icu_flavors
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

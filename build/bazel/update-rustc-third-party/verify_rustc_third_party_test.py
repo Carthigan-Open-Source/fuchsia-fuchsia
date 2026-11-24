@@ -757,6 +757,84 @@ class VerifyRustcThirdPartyTest(unittest.TestCase):
             )
             self.assertIn("extra_feature", findings[0].message)
 
+    def test_verify_icu_rustc_library_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cargo_toml_str = """\
+                [gn.package.rust_icu_common."5.8.0"]
+                target_renaming = { import = "//build/icu/icu_rustc_library.gni", rule_name = "icu_rustc_library" }
+
+                [gn.package.rust_icu_sys."5.8.0"]
+                target_renaming = { import = "//build/icu/icu_rustc_library.gni", rule_name = "icu_rustc_library" }
+            """
+            self._write(
+                root, "third_party/rust_crates/Cargo.toml", cargo_toml_str
+            )
+            cargo_toml = tomllib.loads(textwrap.dedent(cargo_toml_str))
+            self._write(root, "third_party/rust_crates/BUILD.bazel", "")
+            self._write(root, "third_party/rust_crates/vendor/BUILD.bazel", "")
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/rust_icu_sys-5.8.0/BUILD.bazel",
+                """\
+                load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+
+                package(default_visibility = ["//visibility:public"])
+
+                icu_rustc_library(
+                    name = "rust_icu_sys",
+                )
+                """,
+            )
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/rust_icu_common-5.8.0/BUILD.bazel",
+                """\
+                load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+
+                package(default_visibility = ["//visibility:public"])
+
+                icu_rustc_library(
+                    name = "rust_icu_common",
+                    icu_deps = [
+                        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+                    ],
+                )
+                """,
+            )
+
+            self.assertEqual(
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml
+                ),
+                [],
+            )
+
+            # Put ICU crate dep into `deps` instead of `icu_deps`.
+            self._write(
+                root,
+                "third_party/rust_crates/vendor/rust_icu_common-5.8.0/BUILD.bazel",
+                """\
+                load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+
+                package(default_visibility = ["//visibility:public"])
+
+                icu_rustc_library(
+                    name = "rust_icu_common",
+                    deps = [
+                        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+                    ],
+                )
+                """,
+            )
+            findings = (
+                verify_rustc_third_party.verify_postprocess_crates_vendor(
+                    root, cargo_toml
+                )
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertIn("icu_deps", findings[0].message)
+
 
 if __name__ == "__main__":
     unittest.main()

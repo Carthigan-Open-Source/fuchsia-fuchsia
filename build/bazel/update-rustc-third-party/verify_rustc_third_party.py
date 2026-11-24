@@ -243,6 +243,9 @@ def verify_postprocess_crates_vendor(
             fuchsia_dir, cargo_toml
         )
     )
+    icu_crates = postprocess_crates_vendor.get_icu_rustc_library_crates(
+        fuchsia_dir, cargo_toml
+    )
 
     try:
         postprocess_crates_vendor.check_package_groups_exist(
@@ -266,6 +269,11 @@ def verify_postprocess_crates_vendor(
         fuchsia_license_pkgs = (
             postprocess_crates_vendor.get_fuchsia_license_crate_packages(
                 fuchsia_dir, path_overrides, fuchsia_license_crates
+            )
+        )
+        icu_pkg_paths = (
+            postprocess_crates_vendor.get_icu_rustc_library_crate_packages(
+                fuchsia_dir, path_overrides, icu_crates
             )
         )
     except ValueError as err:
@@ -385,6 +393,45 @@ def verify_postprocess_crates_vendor(
                     ),
                 )
             )
+
+    for pkg_path in sorted(icu_pkg_paths):
+        build_file = fuchsia_dir / pkg_path / "BUILD.bazel"
+        if not build_file.is_file():
+            continue
+        rel_build = str(build_file.relative_to(fuchsia_dir))
+        content = build_file.read_text()
+        if (
+            postprocess_crates_vendor._ICU_RUSTC_LIBRARY_LOAD not in content
+            or not re.search(r"(?m)^icu_rustc_library\(", content)
+        ):
+            findings.append(
+                Finding(
+                    filepath=rel_build,
+                    message=(
+                        f"ICU crate {pkg_path} must use icu_rustc_library() "
+                        "from //build/bazel/rules/icu:icu_rustc_library.bzl. "
+                        "Run `fx update-rustc-third-party`."
+                    ),
+                )
+            )
+            continue
+        deps_match = re.search(
+            r"(?ms)^    deps\s*=\s*\[(.*?)\],\n",
+            content,
+        )
+        if deps_match:
+            for dep_label in re.findall(r'"(//[^"]+)"', deps_match.group(1)):
+                if dep_label[2:].split(":", 1)[0] in icu_pkg_paths:
+                    findings.append(
+                        Finding(
+                            filepath=rel_build,
+                            message=(
+                                f"ICU crate {pkg_path} lists ICU dependency "
+                                f"{dep_label!r} in `deps` instead of `icu_deps`. "
+                                "Run `fx update-rustc-third-party`."
+                            ),
+                        )
+                    )
 
     # Verify alias targets and visibilities in vendor/BUILD.bazel.
     vendor_build_rel = "third_party/rust_crates/vendor/BUILD.bazel"
@@ -1232,7 +1279,7 @@ def verify_bazel_files(
             bazel_files.extend(sub_dir.rglob("BUILD.bazel"))
 
     bazel_rule_re = re.compile(
-        r'^(rust_library|rust_proc_macro)\(\s*name\s*=\s*"([^"]+)",(.*?)^\)$',
+        r'^(rust_library|rust_proc_macro|icu_rustc_library)\(\s*name\s*=\s*"([^"]+)",(.*?)^\)$',
         re.MULTILINE | re.DOTALL,
     )
 
@@ -1285,7 +1332,7 @@ def verify_bazel_files(
             "third_party/rust_crates/empty/"
         ):
             bazel_deps: set[str] = set()
-            for attr in ("deps", "proc_macro_deps"):
+            for attr in ("deps", "icu_deps", "proc_macro_deps"):
                 attr_m = re.search(
                     rf"\b{attr}\s*=\s*(.*?)(?:\n    [a-z_]+\s*=|\Z)",
                     body,

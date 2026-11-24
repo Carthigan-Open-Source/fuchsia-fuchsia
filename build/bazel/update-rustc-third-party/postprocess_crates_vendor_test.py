@@ -18,8 +18,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 from postprocess_crates_vendor import (
     _apply_alias_visibility,
     apply_fuchsia_license,
+    apply_icu_rustc_library,
     check_package_groups_exist,
     get_fuchsia_license_crate_packages,
+    get_icu_rustc_library_crate_packages,
+    get_icu_rustc_library_crates,
     get_restricted_crate_packages,
     get_rust_fuchsia_license_crates,
     get_rust_package_paths,
@@ -556,6 +559,90 @@ class PostprocessCratesVendorTest(unittest.TestCase):
             )
             process_one(build_file, fuchsia_dir, {}, {})
             self.assertEqual(build_file.read_text(), want)
+
+    def test_apply_icu_rustc_library_rewrites_rule_and_icu_deps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = pathlib.Path(tmp)
+            cargo_dir = fuchsia_dir / "third_party/rust_crates"
+            cargo_dir.mkdir(parents=True)
+            (cargo_dir / "Cargo.toml").write_text(
+                textwrap.dedent(
+                    """\
+                    [gn.package.rust_icu_sys."5.8.0"]
+                    target_renaming = { import = "//build/icu/icu_rustc_library.gni", rule_name = "icu_rustc_library" }
+
+                    [gn.package.rust_icu_common."5.8.0"]
+                    target_renaming = { import = "//build/icu/icu_rustc_library.gni", rule_name = "icu_rustc_library" }
+                    """
+                )
+            )
+            sys_dir = cargo_dir / "vendor/rust_icu_sys-5.8.0"
+            common_dir = cargo_dir / "vendor/rust_icu_common-5.8.0"
+            sys_dir.mkdir(parents=True)
+            common_dir.mkdir(parents=True)
+
+            crates = get_icu_rustc_library_crates(fuchsia_dir)
+            self.assertEqual(
+                crates,
+                {
+                    ("rust_icu_sys", "5.8.0"),
+                    ("rust_icu_common", "5.8.0"),
+                },
+            )
+            icu_pkgs = get_icu_rustc_library_crate_packages(
+                fuchsia_dir, {}, crates
+            )
+            self.assertEqual(
+                icu_pkgs,
+                {
+                    "third_party/rust_crates/vendor/rust_icu_sys-5.8.0",
+                    "third_party/rust_crates/vendor/rust_icu_common-5.8.0",
+                },
+            )
+
+            common_build = common_dir / "BUILD.bazel"
+            common_build.write_text(
+                textwrap.dedent(
+                    """\
+                    load("@rules_license//rules:license.bzl", "license")
+                    load("@rules_rust//rust:defs.bzl", "rust_library")
+
+                    rust_library(
+                        name = "rust_icu_common",
+                        edition = "2018",
+                        version = "5.8.0",
+                        deps = [
+                            "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
+                            "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+                        ],
+                    )
+                    """
+                )
+            )
+
+            apply_icu_rustc_library(common_build, icu_pkgs)
+            expected = textwrap.dedent(
+                """\
+                load("@rules_license//rules:license.bzl", "license")
+                load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+
+                icu_rustc_library(
+                    name = "rust_icu_common",
+                    edition = "2018",
+                    icu_deps = [
+                        "//third_party/rust_crates/vendor/rust_icu_sys-5.8.0:rust_icu_sys",
+                    ],
+                    version = "5.8.0",
+                    deps = [
+                        "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
+                    ],
+                )
+                """
+            )
+            self.assertEqual(common_build.read_text(), expected)
+            # Idempotent on rerun.
+            apply_icu_rustc_library(common_build, icu_pkgs)
+            self.assertEqual(common_build.read_text(), expected)
 
 
 if __name__ == "__main__":

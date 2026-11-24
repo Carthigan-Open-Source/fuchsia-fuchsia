@@ -408,7 +408,11 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		if err := validateCompiledAction(expr); err != nil {
 			return nil, err
 		}
-	case "resource", "fuchsia_package_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
+	case "icu_renamed_binary":
+		if err := prepareIcuRenamedBinary(expr, nil); err != nil {
+			return nil, err
+		}
+	case "resource", "fuchsia_package_resource", "icu_resource", "resource_group", "fuchsia_package_resource_group", "resource_tree", "fuchsia_package_resource_collection":
 		if err := prepareResourceCall(expr, &gnTemplateName, pkgPath, hasPkgPath); err != nil {
 			return nil, err
 		}
@@ -504,7 +508,7 @@ func callExprToGNWithConfig(expr *syntax.CallExpr, stmtComments *syntax.Comments
 		// require a string literal so that `fx_packaged_binary` and
 		// `linux_resource` lookups (see `indexGNBinaries`) see the same name as
 		// GN, and reject a conflicting raw `output_name` annotation.
-		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary" || bazelRule == "icu_executable" || bazelRule == "vulkan_executable" || bazelRule == "vulkan_test") && ident.Name == "gn_output_name" {
+		if (bazelRule == "fx_cc_binary" || bazelRule == "fx_cc_test_binary" || bazelRule == "vulkan_executable" || bazelRule == "vulkan_test") && ident.Name == "gn_output_name" {
 			if _, err := stringLiteralValue(binaryExpr.Y); err != nil {
 				return nil, fmt.Errorf("gn_output_name of %s must be a string literal: %v", bazelRule, err)
 			}
@@ -1128,7 +1132,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 		switch attrName {
 		case "visibility":
 			transformers = append(transformers, bazelVisibilityToGN)
-		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "subpackages", "public_configs":
+		case "deps", "data_deps", "test_deps", "proc_macro_deps", "link_deps", "args_deps", "plugin_deps", "fidls", "fidl_target", "non_rust_deps", "sdk_deps", "non_sdk_deps", "validations", "cm_label", "dml_label", "source_deps", "icu_deps", "icu_public_deps", "icu_non_rust_deps", "icu_source_deps", "icu_test_deps", "subpackages", "public_configs":
 			transformers = append(transformers, bazelDepToGN)
 		case "files":
 			if bazelRule == "resource_group" || bazelRule == "fuchsia_package_resource_group" {

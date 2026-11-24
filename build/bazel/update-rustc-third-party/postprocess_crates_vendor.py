@@ -160,6 +160,24 @@ def get_rust_license_file_overrides(
     return resolved
 
 
+def get_icu_rustc_library_crates(
+    fuchsia_dir: pathlib.Path,
+    cargo_toml: dict[str, object] | None = None,
+) -> set[tuple[str, str]]:
+    """Returns `(crate, version)` pairs whose GN `target_renaming` uses `icu_rustc_library`."""
+    if cargo_toml is None:
+        cargo_toml = _load_cargo_toml(fuchsia_dir)
+    crates: set[tuple[str, str]] = set()
+    for crate_name, version, cfg in _iter_gn_package_configs(cargo_toml):
+        renaming = cfg.get("target_renaming")
+        if (
+            isinstance(renaming, dict)
+            and renaming.get("rule_name") == "icu_rustc_library"
+        ):
+            crates.add((crate_name, version))
+    return crates
+
+
 def _apply_alias_visibility(full_block: str, vis_label: str) -> str:
     """Sets the visibility of an alias() block to [vis_label].
 
@@ -240,6 +258,103 @@ def get_fuchsia_license_crate_packages(
             fuchsia_dir, path_overrides, crates, "uses_fuchsia_license crate"
         ).values()
     )
+
+
+def get_icu_rustc_library_crate_packages(
+    fuchsia_dir: pathlib.Path,
+    path_overrides: dict[str, str],
+    crates: Iterable[tuple[str, str]],
+) -> set[str]:
+    """Returns package paths for crates with `icu_rustc_library` target renaming."""
+    return set(
+        _resolve_crate_packages(
+            fuchsia_dir, path_overrides, crates, "icu_rustc_library crate"
+        ).values()
+    )
+
+
+_RUST_LIBRARY_LOAD = 'load("@rules_rust//rust:defs.bzl", "rust_library")'
+_ICU_RUSTC_LIBRARY_LOAD = (
+    'load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")'
+)
+_ICU_CRATE_RULE_RE = re.compile(
+    r"^(rust_library|icu_rustc_library)\(\n(.*?)^\)$",
+    re.MULTILINE | re.DOTALL,
+)
+_ATTR_LIST_RE_TEMPLATE = r"^    {attr}\s*=\s*\[(.*?)\],\n"
+
+
+def _format_label_list_attr(attr: str, items: list[str]) -> str:
+    body = "".join(f'        "{item}",\n' for item in items)
+    return f"    {attr} = [\n{body}    ],\n"
+
+
+def apply_icu_rustc_library(
+    build_file: pathlib.Path, icu_pkg_paths: set[str]
+) -> None:
+    """Rewrites a crate's `rust_library()` target into `icu_rustc_library()`.
+
+    Moves dependencies whose package path is in `icu_pkg_paths` from `deps` into
+    `icu_deps` so flavored `.icu_<flavor>_<commit>` targets link against
+    matching flavored crates. Idempotent on rerun.
+    """
+    orig_content = build_file.read_text()
+    content = orig_content.replace(_RUST_LIBRARY_LOAD, _ICU_RUSTC_LIBRARY_LOAD)
+    if _ICU_RUSTC_LIBRARY_LOAD not in content:
+        raise ValueError(f"failed to load icu_rustc_library in {build_file}")
+
+    rule_match = _ICU_CRATE_RULE_RE.search(content)
+    if not rule_match:
+        raise ValueError(
+            f"failed to find rust_library/icu_rustc_library in {build_file}"
+        )
+
+    body = rule_match.group(2)
+    collected_labels: list[str] = []
+    for attr in ("icu_deps", "deps"):
+        attr_re = re.compile(
+            _ATTR_LIST_RE_TEMPLATE.format(attr=attr),
+            re.MULTILINE | re.DOTALL,
+        )
+        m = attr_re.search(body)
+        if m:
+            collected_labels.extend(re.findall(r'"([^"]+)"', m.group(1)))
+            body = body[: m.start()] + body[m.end() :]
+
+    icu_deps: list[str] = []
+    regular_deps: list[str] = []
+    for label in sorted(set(collected_labels)):
+        if (
+            label.startswith("//")
+            and label[2:].split(":", 1)[0] in icu_pkg_paths
+        ):
+            icu_deps.append(label)
+        else:
+            regular_deps.append(label)
+
+    if icu_deps:
+        icu_deps_block = _format_label_list_attr("icu_deps", icu_deps)
+        edition_match = re.search(
+            r'^    edition\s*=\s*"[^"]+",\n', body, re.MULTILINE
+        )
+        if edition_match:
+            body = (
+                body[: edition_match.end()]
+                + icu_deps_block
+                + body[edition_match.end() :]
+            )
+        else:
+            body += icu_deps_block
+
+    if regular_deps:
+        body += _format_label_list_attr("deps", regular_deps)
+
+    new_rule = f"icu_rustc_library(\n{body})"
+    new_content = (
+        content[: rule_match.start()] + new_rule + content[rule_match.end() :]
+    )
+    if new_content != orig_content:
+        build_file.write_text(new_content)
 
 
 _PUBLIC_DEFAULT_VISIBILITY = 'default_visibility = ["//visibility:public"]'
@@ -627,6 +742,10 @@ def main() -> int:
     license_file_overrides = get_rust_license_file_overrides(
         args.fuchsia_dir, cargo_toml
     )
+    icu_crates = get_icu_rustc_library_crates(args.fuchsia_dir, cargo_toml)
+    icu_pkg_paths = get_icu_rustc_library_crate_packages(
+        args.fuchsia_dir, path_overrides, icu_crates
+    )
     check_package_groups_exist(args.fuchsia_dir, visibilities)
 
     for bf in build_files:
@@ -638,8 +757,8 @@ def main() -> int:
             license_file_overrides,
         )
 
-    # Restricted and Fuchsia-licensed crates in [patch.crates-io] may live
-    # outside --search-dir, so update them explicitly.
+    # Restricted, Fuchsia-licensed, and ICU crates in [patch.crates-io] or
+    # vendor/ may live outside --search-dir, so update them explicitly.
     for pkg_path in get_restricted_crate_packages(
         args.fuchsia_dir, path_overrides, visibilities
     ):
@@ -650,6 +769,10 @@ def main() -> int:
         )
     ):
         apply_fuchsia_license(args.fuchsia_dir / pkg_path / "BUILD.bazel")
+    for pkg_path in sorted(icu_pkg_paths):
+        apply_icu_rustc_library(
+            args.fuchsia_dir / pkg_path / "BUILD.bazel", icu_pkg_paths
+        )
 
     return 0
 

@@ -459,6 +459,12 @@ func compiledActionArgToGN(arg string, outs map[string]string) (string, error) {
 //	//path/to:foo.txt   -> //path/to/foo.txt
 //	//:prebuilt/foo.txt -> //prebuilt/foo.txt
 func bazelFileLabelToGNPath(label string) (string, error) {
+	switch label {
+	case "@fuchsia_icu_config//default:icudtl.dat":
+		return "//third_party/icu/default/common/icudtl.dat", nil
+	case "@fuchsia_icu_config//latest:icudtl.dat":
+		return "//third_party/icu/latest/common/icudtl.dat", nil
+	}
 	if strings.HasPrefix(label, "@") {
 		return "", fmt.Errorf("labels in external repositories are not supported, got %q", label)
 	}

@@ -26,6 +26,16 @@ var procMacroRules = map[string]bool{
 	"rust_proc_macro":  true,
 }
 
+// icuRustRules are the ICU flavor-aware Bazel Rust rules whose `icu_deps`,
+// `icu_public_deps`, `icu_link_deps`, and implicit `//src/lib/icu:lib` +
+// `//src/lib/icu:version` config must be materialized
+// when a `rustc_test` / `host_rustc_test` tests them via `crate`.
+var icuRustRules = map[string]bool{
+	"icu_rustc_binary":    true,
+	"icu_rustc_library":   true,
+	"icu_rustc_staticlib": true,
+}
+
 // rustSharedLibWithPublicDepsRules are Bazel Rust shared-library rules whose
 // `public_deps` are native link dependencies that must be propagated as
 // `link_deps` when a `rustc_test` / `host_rustc_test` tests them via `crate`.
@@ -53,6 +63,7 @@ var fuchsiaRustDsoImplicitDeps = []string{
 // `src/lib.rs`, so `bazel2gn` must explicitly emit `source_root = "src/main.rs"`
 // when inlining a binary crate into `rustc_test()`.
 var rustBinaryRules = map[string]bool{
+	"icu_rustc_binary":       true,
 	"rustc_binary":           true,
 	"rust_binary":            true,
 	"rustc_binary_host_tool": true,
@@ -134,6 +145,9 @@ func inlineRustTestCrates(f *syntax.File) error {
 		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "rust_driver" {
 			targets[name+"_cdylib"] = call
 		}
+		if fn, ok := call.Fn.(*syntax.Ident); ok && fn.Name == "icu_rustc_binary" {
+			targets[name+".bin"] = call
+		}
 		targets[name] = call
 	}
 
@@ -183,11 +197,16 @@ func inlineRustTestCrates(f *syntax.File) error {
 			}
 		}
 		crateCall = prepareCrateForInlining(crateCall, testArgs["deps"])
+		cfn, isIdent := crateCall.Fn.(*syntax.Ident)
+		isIcuCrate := isIdent && icuRustRules[cfn.Name]
+		isCrateListAttr := func(attr string) bool {
+			return crateListAttrs[attr] || (isIcuCrate && attr == "data")
+		}
 
 		var newArgs []syntax.Expr
 		for _, arg := range crateCall.Args {
 			attr, ok := attrName(arg)
-			if !ok || !(crateAttrs[attr] || crateListAttrs[attr]) {
+			if !ok || !(crateAttrs[attr] || isCrateListAttr(attr)) {
 				continue
 			}
 			crateArg := arg.(*syntax.BinaryExpr)
@@ -198,7 +217,7 @@ func inlineRustTestCrates(f *syntax.File) error {
 			switch {
 			case !inTest:
 				newArgs = append(newArgs, crateArg)
-			case crateListAttrs[attr]:
+			case isCrateListAttr(attr):
 				merged := *testArg
 				merged.Y = &syntax.BinaryExpr{X: crateArg.Y, Op: syntax.PLUS, Y: testArg.Y}
 				newArgs = append(newArgs, &merged)
@@ -213,7 +232,7 @@ func inlineRustTestCrates(f *syntax.File) error {
 		// `crate_root` (`src/main.rs`), explicitly set `crate_root = "src/main.rs"`
 		// (which converts to `source_root = "src/main.rs"` in GN) so GN's
 		// `rustc_test()` does not fall back to its own `src/lib.rs` default.
-		if cfn, ok := crateCall.Fn.(*syntax.Ident); ok && rustBinaryRules[cfn.Name] && !crateArgs["crate_root"] && testArgs["crate_root"] == nil {
+		if isIdent && rustBinaryRules[cfn.Name] && !crateArgs["crate_root"] && testArgs["crate_root"] == nil {
 			newArgs = append(newArgs, attrExpr("crate_root", stringLiteral("src/main.rs")))
 		}
 		for i, arg := range call.Args {
@@ -221,21 +240,41 @@ func inlineRustTestCrates(f *syntax.File) error {
 				continue
 			}
 			// The crate's value wins, or was merged into a list above.
-			if attr, ok := attrName(arg); ok && (crateAttrs[attr] || crateListAttrs[attr]) && crateArgs[attr] {
+			if attr, ok := attrName(arg); ok && (crateAttrs[attr] || isCrateListAttr(attr)) && crateArgs[attr] {
 				continue
 			}
 			newArgs = append(newArgs, arg)
 		}
 		// GN's `rustc_macro()` adds this config to its own unit tests, because
 		// rustc only links the `proc_macro` crate into proc-macro crates.
-		if cfn, ok := crateCall.Fn.(*syntax.Ident); ok && procMacroRules[cfn.Name] {
+		if isIdent && procMacroRules[cfn.Name] {
 			newArgs = append(newArgs, attrExpr("build_flags", &syntax.ListExpr{
 				List: []syntax.Expr{stringLiteral("//build/config/rust:proc_macro_test")},
 			}))
 		}
+		// ICU Rust targets set `RUST_ICU_MAJOR_VERSION_NUMBER` via `//src/lib/icu:version` in GN.
+		if isIcuCrate {
+			newArgs = appendBuildFlag(newArgs, "//src/lib/icu:version")
+		}
 		call.Args = newArgs
 	}
 	return nil
+}
+
+func appendBuildFlag(args []syntax.Expr, flagLabel string) []syntax.Expr {
+	flag := stringLiteral(flagLabel)
+	for i, arg := range args {
+		if skip, err := hasSkipAnnotation(arg); err != nil || skip {
+			continue
+		}
+		if attr, ok := attrName(arg); ok && attr == "build_flags" {
+			copied := *arg.(*syntax.BinaryExpr)
+			copied.Y = appendToListExpr(copied.Y, flag)
+			args[i] = &copied
+			return args
+		}
+	}
+	return append(args, attrExpr("build_flags", &syntax.ListExpr{List: []syntax.Expr{flag}}))
 }
 
 // prepareCrateForInlining returns a synthetic crate call with rule-specific
@@ -249,9 +288,18 @@ func inlineRustTestCrates(f *syntax.File) error {
 //   - `rustc_cdylib()`, `rustc_dylib()`, and `fuchsia_rust_dso()` treat
 //     `public_deps` as native link dependencies; any un-skipped `public_deps`
 //     are folded into `link_deps`.
+//   - `icu_rustc_library()`, `icu_rustc_binary()`, and `icu_rustc_staticlib()`
+//     fold `icu_deps` + `icu_public_deps` into `deps`, and `icu_link_deps` +
+//     `//src/lib/icu:lib` into `link_deps`.
 func prepareCrateForInlining(crateCall *syntax.CallExpr, testDeps *syntax.BinaryExpr) *syntax.CallExpr {
 	cfn, ok := crateCall.Fn.(*syntax.Ident)
-	if !ok || (cfn.Name != "fuchsia_rust_dso" && !rustSharedLibWithPublicDepsRules[cfn.Name]) {
+	if !ok {
+		return crateCall
+	}
+	if icuRustRules[cfn.Name] {
+		return prepareIcuCrateForInlining(crateCall)
+	}
+	if cfn.Name != "fuchsia_rust_dso" && !rustSharedLibWithPublicDepsRules[cfn.Name] {
 		return crateCall
 	}
 
@@ -331,6 +379,57 @@ func prepareCrateForInlining(crateCall *syntax.CallExpr, testDeps *syntax.Binary
 		args = append(args, attrExpr("deps", &syntax.ListExpr{List: missingImplicitDeps}))
 	}
 	return &syntax.CallExpr{Fn: crateCall.Fn, Args: args}
+}
+
+func prepareIcuCrateForInlining(crateCall *syntax.CallExpr) *syntax.CallExpr {
+	var depsExpr, linkDepsExpr syntax.Expr
+	var otherArgs []syntax.Expr
+
+	for _, arg := range crateCall.Args {
+		if skip, err := hasSkipAnnotation(arg); err != nil || skip {
+			otherArgs = append(otherArgs, arg)
+			continue
+		}
+		attr, ok := attrName(arg)
+		if !ok {
+			otherArgs = append(otherArgs, arg)
+			continue
+		}
+		kv := arg.(*syntax.BinaryExpr)
+		switch attr {
+		case "deps", "icu_deps", "icu_public_deps":
+			if depsExpr == nil {
+				depsExpr = kv.Y
+			} else {
+				depsExpr = concatListExpr(depsExpr, kv.Y)
+			}
+		case "link_deps", "icu_link_deps":
+			if linkDepsExpr == nil {
+				linkDepsExpr = kv.Y
+			} else {
+				linkDepsExpr = concatListExpr(linkDepsExpr, kv.Y)
+			}
+		default:
+			otherArgs = append(otherArgs, arg)
+		}
+	}
+
+	icuLib := &syntax.ListExpr{List: []syntax.Expr{stringLiteral("//src/lib/icu:lib")}}
+	if linkDepsExpr == nil {
+		linkDepsExpr = icuLib
+	} else {
+		existing := map[string]bool{}
+		collectLiteralLabels(linkDepsExpr, existing)
+		if !existing[normalizeLabel("//src/lib/icu:lib")] {
+			linkDepsExpr = concatListExpr(linkDepsExpr, icuLib)
+		}
+	}
+
+	if depsExpr != nil {
+		otherArgs = append(otherArgs, attrExpr("deps", depsExpr))
+	}
+	otherArgs = append(otherArgs, attrExpr("link_deps", linkDepsExpr))
+	return &syntax.CallExpr{Fn: crateCall.Fn, Args: otherArgs}
 }
 
 func collectLiteralLabels(expr syntax.Expr, out map[string]bool) {

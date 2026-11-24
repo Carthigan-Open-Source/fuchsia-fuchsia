@@ -434,10 +434,12 @@ Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
 #### ICU and internationalization rules
 
 ICU flavor-aware rules (`icu_source_set()`, `icu_executable()`,
-`icu_fuchsia_component()`, `icu_fuchsia_package()`, `icu_group()`, and
-`third_party_icu_headers()` from `//build/bazel/rules/icu:*`) and
-`intl_strings()` (from `//build/bazel/rules/intl:intl_strings.bzl`) sync to
-their GN counterparts in `//build/icu/*.gni` and `//build/intl/intl_strings.gni`:
+`icu_rustc_library()`, `icu_rustc_binary()`, `icu_rustc_staticlib()`,
+`icu_renamed_binary()`, `icu_resource()`, `icu_fuchsia_component()`,
+`icu_fuchsia_package()`, `icu_group()`, and `third_party_icu_headers()` from
+`//build/bazel/rules/icu:*`) and `intl_strings()` (from
+`//build/bazel/rules/intl:intl_strings.bzl`) sync to their GN counterparts in
+`//build/icu/*.gni` and `//build/intl/intl_strings.gni`:
 
 *   `icu_source_set()` uses the same attribute mappings as `fx_cc_library()`
     (`srcs` to `sources`, `hdrs` to `public`, `deps` to `public_deps`,
@@ -445,6 +447,31 @@ their GN counterparts in `//build/icu/*.gni` and `//build/intl/intl_strings.gni`
     `icu_public_deps` through with dependency label translation.
 *   `icu_executable()` uses the same attribute mappings as `fx_cc_binary()`,
     and passes `output_name`, `icu_deps`, and `icu_public_deps` through.
+*   `icu_rustc_library()`, `icu_rustc_binary()`, and `icu_rustc_staticlib()` use
+    the common Rust attribute mappings (`srcs` to `sources`, `crate_features`
+    to `features`, `compile_data` to `inputs`, `data` to `non_rust_deps`, and
+    `icu_link_deps` to `icu_non_rust_deps`), map `crate_name` to `name` on
+    `icu_rustc_staticlib()` (and keep it as `crate_name` elsewhere), preserve
+    version-agnostic `//third_party/rust_crates/compat/icu:<crate>` aliases
+    unchanged, and pass `icu_deps` and `icu_public_deps` through.
+    `icu_rustc_binary()` is named only by `output_name` (it has no
+    `binary_name`). When a `rustc_test()` or `host_rustc_test()` sets
+    `crate = ":<lib>"` (or `crate = ":<bin>.bin"` for `icu_rustc_binary()`),
+    `bazel2gn` folds the ICU crate's `icu_deps`, `icu_public_deps`,
+    `icu_link_deps` + `//src/lib/icu:lib`, and `//src/lib/icu:version` config
+    into the GN `rustc_test()`.
+*   `icu_renamed_binary()` only supports `icu_executable()` binaries. It
+    converts `binary` into `icu_source_deps = [<binary>]` and computes GN
+    `source = "$root_out_dir/<output_name>"` (inferring the output name of a
+    same-file binary or using `gn_source` when a cross-package binary sets a
+    custom GN `output_name`). Same-file `icu_rustc_binary()` sources are
+    rejected, because GN `icu_rustc_binary()` writes
+    `<output_name>_icu_<flavor>_<commit>` rather than the
+    `<source>.icu_<flavor>_<commit>` that GN `icu_renamed_binary()` expects.
+*   `icu_resource()` uses the same `src`/`dest` and `sources`/`outputs`
+    conversions as `resource()`, and maps
+    `@fuchsia_icu_config//{default,latest}:icudtl.dat` to
+    `//third_party/icu/{default,latest}/common/icudtl.dat`.
 *   `icu_fuchsia_component()` and `icu_group()` pass `icu_deps` and
     `icu_public_deps` through with dependency label translation
     (`icu_fuchsia_component()` also translates `manifest` / `compiled_manifest`

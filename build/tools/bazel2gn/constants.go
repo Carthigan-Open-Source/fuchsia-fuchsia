@@ -172,6 +172,11 @@ var bazelRuleToGNTemplate = map[string]string{
 	"icu_fuchsia_component":   "icu_fuchsia_component",
 	"icu_fuchsia_package":     "icu_fuchsia_package",
 	"icu_group":               "icu_group",
+	"icu_renamed_binary":      "icu_renamed_binary",
+	"icu_resource":            "icu_resource",
+	"icu_rustc_binary":        "icu_rustc_binary",
+	"icu_rustc_library":       "icu_rustc_library",
+	"icu_rustc_staticlib":     "icu_rustc_staticlib",
 	"icu_source_set":          "icu_source_set",
 	"intl_strings":            "intl_strings",
 	"third_party_icu_headers": "third_party_icu_headers",
@@ -557,6 +562,26 @@ var rustBinAttrMap = mustMergeMaps(rustCommonAttrMap, map[string]string{
 	"crate_name":  "output_name",
 })
 
+// icuRustLibAttrMap maps attribute names in Bazel `icu_rustc_library()` to GN
+// `icu_rustc_library()` parameter names.
+var icuRustLibAttrMap = mustMergeMaps(rustCommonAttrMap, map[string]string{
+	"icu_link_deps": "icu_non_rust_deps",
+})
+
+// icuRustStaticlibAttrMap maps attribute names in Bazel `icu_rustc_staticlib()`
+// to GN `icu_rustc_staticlib()` parameter names. GN `icu_rustc_staticlib()`
+// flavors internal subtarget names using `name` (or `output_name`), not
+// `crate_name`.
+var icuRustStaticlibAttrMap = mustMergeMaps(icuRustLibAttrMap, map[string]string{
+	"crate_name": "name",
+})
+
+// icuRustBinAttrMap maps attribute names in Bazel `icu_rustc_binary()` to GN
+// `icu_rustc_binary()` parameter names. Unlike `rustBinAttrMap`, `crate_name`
+// stays `crate_name`: `output_name` is the only naming attribute on both sides
+// (Bazel `icu_rustc_binary()` has no `binary_name`).
+var icuRustBinAttrMap = icuRustLibAttrMap
+
 // ffxPluginAttrMap maps from attribute names in Bazel `ffx_plugin()` to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
 var ffxPluginAttrMap = mustMergeMaps(rustCommonAttrMap, map[string]string{
@@ -753,6 +778,9 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Rust
 	"fuchsia_rust_dso":    rustCommonAttrMap,
+	"icu_rustc_binary":    icuRustBinAttrMap,
+	"icu_rustc_library":   icuRustLibAttrMap,
+	"icu_rustc_staticlib": icuRustStaticlibAttrMap,
 	"rust_binary":         rustBinAttrMap,
 	"rust_driver":         rustCommonAttrMap,
 	"rust_library":        rustCommonAttrMap,
@@ -976,6 +1004,8 @@ var rustHighmemGN = []string{
 var rustHighmemGNTemplates = map[string]bool{
 	"fuchsia_rust_driver": true,
 	"fuchsia_rust_dso":    true,
+	"icu_rustc_binary":    true,
+	"icu_rustc_library":   true,
 	"rustc_binary":        true,
 	"rustc_cdylib":        true,
 	"rustc_library":       true,

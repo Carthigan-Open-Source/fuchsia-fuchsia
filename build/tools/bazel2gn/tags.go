@@ -29,6 +29,7 @@ const excludeToolchainTagsTagPrefix = "exclude_toolchain_tags="
 // binaries use `disable_instrumentation` instead.
 var excludeToolchainTagsGNTemplates = map[string]bool{
 	"fuchsia_rust_dso": true,
+	"icu_rustc_binary": true,
 	"rustc_binary":     true,
 	"rustc_cdylib":     true,
 	"rustc_dylib":      true,

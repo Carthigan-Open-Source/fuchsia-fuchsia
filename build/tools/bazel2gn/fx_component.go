@@ -7,6 +7,7 @@ package bazel2gn
 import (
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -94,6 +95,17 @@ var (
 		"binary":                 true,
 		"binary_name":            true,
 		"install_root":           true,
+		"testonly":               true,
+		"visibility":             true,
+		"tags":                   true,
+		"target_compatible_with": true,
+	}
+
+	allowedIcuRenamedBinaryAttrs = map[string]bool{
+		"name":                   true,
+		"binary":                 true,
+		"dest":                   true,
+		"gn_source":              true,
 		"testonly":               true,
 		"visibility":             true,
 		"tags":                   true,
@@ -470,7 +482,7 @@ func resolveComponentTargetsWithConfig(f *syntax.File, cfg *Config) error {
 		}
 		var targetAttrs []string
 		switch {
-		case isConvertedFxComponentRule(fn.Name):
+		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component":
 			targetAttrs = []string{"deps"}
 		case fn.Name == "fx_unittest_package" || fn.Name == internalFxTestPackageRule || fn.Name == "fuchsia_package_resource_collection":
 			targetAttrs = []string{"resources"}
@@ -512,6 +524,149 @@ func resolveComponentTargetsWithConfig(f *syntax.File, cfg *Config) error {
 		}
 	}
 
+	if err := resolveIcuRenamedBinaries(f, gnBins); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func resolveIcuRenamedBinaries(f *syntax.File, gnBins map[string]gnBinaryOutput) error {
+	for _, stmt := range f.Stmts {
+		call, ok := callOfStmt(stmt)
+		if !ok {
+			continue
+		}
+		fn, ok := call.Fn.(*syntax.Ident)
+		if !ok || fn.Name != "icu_renamed_binary" {
+			continue
+		}
+		skip, err := hasSkipAnnotation(stmt)
+		if err != nil {
+			return stmtError(stmt, err)
+		}
+		if skip {
+			continue
+		}
+		if err := prepareIcuRenamedBinary(call, gnBins); err != nil {
+			return stmtError(stmt, err)
+		}
+	}
+	return nil
+}
+
+func prepareIcuRenamedBinary(call *syntax.CallExpr, gnBins map[string]gnBinaryOutput) error {
+	// Already prepared by `resolveIcuRenamedBinaries()`.
+	for _, arg := range call.Args {
+		if attr, ok := attrName(arg); ok && attr == "icu_source_deps" {
+			return nil
+		}
+	}
+
+	var name, binaryLabel, dest, gnSource string
+	var binaryArg, destArg, testonlyArg *syntax.BinaryExpr
+	var trailingArgs []syntax.Expr
+	for _, arg := range call.Args {
+		binaryExpr, ok := arg.(*syntax.BinaryExpr)
+		if !ok || binaryExpr.Op != syntax.EQ {
+			return fmt.Errorf("icu_renamed_binary only accepts keyword arguments, got %T", arg)
+		}
+		argSkip, err := hasSkipAnnotation(binaryExpr)
+		if err != nil {
+			return err
+		}
+		if argSkip {
+			continue
+		}
+		ident, ok := binaryExpr.X.(*syntax.Ident)
+		if !ok {
+			return fmt.Errorf("expected identifier for argument name in icu_renamed_binary, got %T", binaryExpr.X)
+		}
+		if !allowedIcuRenamedBinaryAttrs[ident.Name] {
+			return fmt.Errorf("bazel2gn doesn't support attribute %q of icu_renamed_binary; use # @bazel2gn:skip and write the GN copy by hand", ident.Name)
+		}
+		switch ident.Name {
+		case "name":
+			name, err = stringLiteralValue(binaryExpr.Y)
+			if err != nil {
+				return fmt.Errorf("icu_renamed_binary name: %v", err)
+			}
+		case "binary":
+			binaryLabel, err = stringLiteralValue(binaryExpr.Y)
+			if err != nil {
+				return fmt.Errorf("icu_renamed_binary %q binary: %v", name, err)
+			}
+			binaryArg = binaryExpr
+		case "dest":
+			dest, err = stringLiteralValue(binaryExpr.Y)
+			if err != nil {
+				return fmt.Errorf("icu_renamed_binary %q dest: %v", name, err)
+			}
+			destArg = binaryExpr
+		case "gn_source":
+			gnSource, err = stringLiteralValue(binaryExpr.Y)
+			if err != nil {
+				return fmt.Errorf("icu_renamed_binary %q gn_source: %v", name, err)
+			}
+		case "testonly":
+			testonlyArg = binaryExpr
+		case "visibility", "tags", "target_compatible_with":
+			trailingArgs = append(trailingArgs, binaryExpr)
+		}
+	}
+	if name == "" {
+		return errors.New("missing `name` attribute in icu_renamed_binary")
+	}
+	if binaryArg == nil || binaryLabel == "" {
+		return fmt.Errorf("missing `binary` attribute in icu_renamed_binary %q", name)
+	}
+	if destArg == nil || dest == "" {
+		return fmt.Errorf("missing `dest` attribute in icu_renamed_binary %q", name)
+	}
+	if strings.HasPrefix(dest, "/") {
+		return fmt.Errorf("icu_renamed_binary %q dest %q must be a relative package path (must not start with \"/\")", name, dest)
+	}
+
+	if strings.HasPrefix(binaryLabel, ":") {
+		// GN `icu_renamed_binary()` expects `<source>.icu_<flavor>_<commit>`
+		// outputs, but GN `icu_rustc_binary()` writes
+		// `<output_name>_icu_<flavor>_<commit>`, so only `icu_executable()`
+		// sources are supported.
+		if gnOut, ok := gnBins[strings.TrimPrefix(binaryLabel, ":")]; ok && gnOut.ruleName == "icu_rustc_binary" {
+			return fmt.Errorf("icu_renamed_binary %q binary %q is an icu_rustc_binary; only icu_executable sources are supported", name, binaryLabel)
+		}
+	}
+	if gnSource == "" {
+		if strings.HasPrefix(binaryLabel, ":") {
+			binTarget := strings.TrimPrefix(binaryLabel, ":")
+			if gnOut, ok := gnBins[binTarget]; ok {
+				gnSource = "$root_out_dir/" + gnOut.outFile
+			} else {
+				gnSource = "$root_out_dir/" + binTarget
+			}
+		} else if _, target, ok := strings.Cut(binaryLabel, ":"); ok && target != "" {
+			gnSource = "$root_out_dir/" + target
+		} else {
+			gnSource = "$root_out_dir/" + path.Base(binaryLabel)
+		}
+	}
+
+	binaryList, err := scalarToListExpr(binaryArg)
+	if err != nil {
+		return fmt.Errorf("icu_renamed_binary %q binary: %v", name, err)
+	}
+
+	newArgs := []syntax.Expr{attrExpr("name", stringLiteral(name))}
+	if testonlyArg != nil {
+		newArgs = append(newArgs, testonlyArg)
+	}
+	newArgs = append(newArgs,
+		attrExpr("source", stringLiteral(gnSource)),
+		attrExpr("icu_source_deps", binaryList),
+		destArg,
+	)
+	newArgs = append(newArgs, trailingArgs...)
+	call.Args = newArgs
 	return nil
 }
 
@@ -811,13 +966,15 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 		}
 
 		rawOut, hasRawOut := rawOutputNameFromStmt(stmt, call)
-		// `gn_output_name` on `fx_cc_binary`, `fx_cc_test_binary`, `icu_executable`, `vulkan_executable`, and `vulkan_test` sets the GN `output_name`.
-		if fn.Name == "fx_cc_binary" || fn.Name == "fx_cc_test_binary" || fn.Name == "icu_executable" || fn.Name == "vulkan_executable" || fn.Name == "vulkan_test" {
+		// `gn_output_name` on `fx_cc_binary`, `fx_cc_test_binary`, `vulkan_executable`, and `vulkan_test` sets the GN `output_name`.
+		if fn.Name == "fx_cc_binary" || fn.Name == "fx_cc_test_binary" || fn.Name == "vulkan_executable" || fn.Name == "vulkan_test" {
 			if out, ok := unskippedCallStringAttr(call, "gn_output_name"); ok && out != "" {
 				rawOut, hasRawOut = out, true
 			}
 		}
-		if fn.Name == "icu_executable" {
+		// `output_name` on `icu_executable` and `icu_rustc_binary` is the only naming
+		// attribute, and maps directly to GN `output_name`.
+		if fn.Name == "icu_executable" || fn.Name == "icu_rustc_binary" {
 			if out, ok := unskippedCallStringAttr(call, "output_name"); ok && out != "" {
 				rawOut, hasRawOut = out, true
 			}
@@ -859,12 +1016,15 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 				ruleName:     fn.Name,
 				allowRenamed: true,
 			}
-		case "rustc_binary", "rust_binary", "idk_rustc_binary_host_tool":
+		case "rustc_binary", "rust_binary", "idk_rustc_binary_host_tool", "icu_rustc_binary":
 			outName := name
-			if bn, ok := unskippedCallStringAttr(call, "binary_name"); ok {
-				outName = bn
-			} else if cn, ok := unskippedCallStringAttr(call, "crate_name"); ok {
-				outName = cn
+			// `icu_rustc_binary` is named only by `output_name` (see `rawOut` above).
+			if fn.Name != "icu_rustc_binary" {
+				if bn, ok := unskippedCallStringAttr(call, "binary_name"); ok {
+					outName = bn
+				} else if cn, ok := unskippedCallStringAttr(call, "crate_name"); ok {
+					outName = cn
+				}
 			}
 			if hasRawOut {
 				outName = rawOut

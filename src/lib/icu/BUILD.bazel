@@ -2,17 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "@fuchsia_icu_config//:constants.bzl",
+    "icu_flavors",
+    "icu_source_lists",
+)
+load("@rules_cc//cc:defs.bzl", "cc_import")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/icu:icu_group.bzl", "icu_group")
+load("//build/bazel/rules/icu:icu_resource.bzl", "icu_resource")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Placeholder targets mirroring //src/lib/icu/BUILD.gn for bazel2gn and Bazel
-# graph wiring until //third_party/icu libraries and icudtl.dat are exposed to Bazel.
-# Marked incompatible so targets depending on ICU fail loudly instead of linking
-# headers-only stubs.
-
-_ICU_DEFINES = [
+# Public defines matching `config("icu_config")` in //third_party/icu/*/BUILD.gn
+# (`is_component_build = false`, `icu_use_data_file = true`).
+_ICU_PUBLIC_DEFINES = [
     "U_USING_ICU_NAMESPACE=0",
     "U_ENABLE_DYLOAD=0",
     "USE_CHROMIUM_ICU=1",
@@ -22,51 +28,188 @@ _ICU_DEFINES = [
     "ICU_UTIL_DATA_IMPL=ICU_UTIL_DATA_FILE",
 ]
 
-# TODO(https://fxbug.dev/571374004): Back these targets with real //third_party/icu libraries.
-fx_cc_library(
-    name = "icu_default",
-    defines = _ICU_DEFINES,
-    target_compatible_with = ["@platforms//:incompatible"],
-    visibility = ["//:__subpackages__"],
-    deps = [
-        "//third_party/icu/default/source/common:headers",
-        "//third_party/icu/default/source/i18n:headers",
-    ],
-)
+# Private defines matching `config("icu_code")` in //third_party/icu/*/BUILD.gn.
+_ICU_CODE_DEFINES = [
+    "HAVE_DLOPEN=0",
+    "UCONFIG_ONLY_HTML_CONVERSION=1",
+    "UCONFIG_USE_ML_PHRASE_BREAKING=1",
+    "UCONFIG_USE_WINDOWS_LCID_MAPPING_API=0",
+    "U_CHARSET_IS_UTF8=1",
+    "ICU_IS_IN_FUCHSIA",
+]
 
-fx_cc_library(
-    name = "icu_latest",
-    defines = _ICU_DEFINES,
-    target_compatible_with = ["@platforms//:incompatible"],
-    visibility = ["//:__subpackages__"],
-    deps = [
-        "//third_party/icu/latest/source/common:headers",
-        "//third_party/icu/latest/source/i18n:headers",
-    ],
-)
+# Compiler flags matching `config("icu_code")` + `icu_fuchsia_extra_compile_flags`
+# in //third_party/icu/*/BUILD.gn and //build/icu.gni.
+_ICU_COPTS = [
+    "-Wno-unused-function",
+    "-Wno-parentheses",
+    "-Wno-unused-variable",
+    "-Wno-header-hygiene",
+    "-Wno-ambiguous-reversed-operator",
+    "-Wno-deprecated-declarations",
+    "-Wno-thread-safety",
+    "-Wno-implicit-int-float-conversion",
+    "-Wno-conversion",
+    "-Wno-rewrite-not-bool",
+    "-Wno-deprecated-anon-enum-enum-conversion",
+    "-Wno-deprecated-array-compare",
+    "-Wno-deprecated-pragma",
+    "-Wno-newline-eof",
+    "-Wno-unnecessary-virtual-specifier",
+]
+
+_ICU_BUILD_FLAGS = ["//build/config:rtti"]
+
+_ICU_DISABLE_BUILD_FLAGS = [
+    "//build/config:no_rtti",
+    "//build/config:symbol_visibility_hidden",
+]
+
+[
+    (
+        fx_cc_library(
+            name = "icu_headers_%s" % _flavor,
+            defines = _ICU_PUBLIC_DEFINES,
+            deps = ["@fuchsia_icu_config//%s:headers" % _flavor],
+        ),
+        fx_cc_library(
+            name = "icuuc_impl_%s" % _flavor,
+            srcs = icu_source_lists[_flavor]["icuuc_srcs"],
+            build_flags = _ICU_BUILD_FLAGS,
+            copts = _ICU_COPTS,
+            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            local_defines = _ICU_CODE_DEFINES + [
+                "U_COMMON_IMPLEMENTATION",
+                "U_ICUDATAENTRY_IN_COMMON",
+            ],
+            deps = [":icu_headers_%s" % _flavor] + select({
+                "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
+                "//conditions:default": [],
+            }),
+            alwayslink = True,
+        ),
+        fx_cc_shared_library(
+            name = "icuuc_shared_%s" % _flavor,
+            build_flags = _ICU_BUILD_FLAGS,
+            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            shared_lib_name = "%s/libicuuc.so" % _flavor,
+            target_compatible_with = ["@platforms//os:fuchsia"],
+            deps = [":icuuc_impl_%s" % _flavor],
+        ),
+        cc_import(
+            name = "icuuc_import_%s" % _flavor,
+            shared_library = ":icuuc_shared_%s" % _flavor,
+            target_compatible_with = ["@platforms//os:fuchsia"],
+            deps = [":icu_headers_%s" % _flavor],
+        ),
+        fx_cc_library(
+            name = "icui18n_fuchsia_impl_%s" % _flavor,
+            srcs = icu_source_lists[_flavor]["icu18n_srcs"],
+            build_flags = _ICU_BUILD_FLAGS,
+            copts = _ICU_COPTS,
+            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            local_defines = _ICU_CODE_DEFINES + ["U_I18N_IMPLEMENTATION"],
+            target_compatible_with = ["@platforms//os:fuchsia"],
+            deps = [":icu_headers_%s" % _flavor] + select({
+                "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
+                "//conditions:default": [],
+            }),
+            alwayslink = True,
+        ),
+        fx_cc_shared_library(
+            name = "icui18n_shared_%s" % _flavor,
+            build_flags = _ICU_BUILD_FLAGS,
+            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            dynamic_deps = [":icuuc_shared_%s" % _flavor],
+            shared_lib_name = "%s/libicui18n.so" % _flavor,
+            target_compatible_with = ["@platforms//os:fuchsia"],
+            deps = [":icui18n_fuchsia_impl_%s" % _flavor],
+        ),
+        cc_import(
+            name = "icui18n_import_%s" % _flavor,
+            shared_library = ":icui18n_shared_%s" % _flavor,
+            target_compatible_with = ["@platforms//os:fuchsia"],
+            deps = [":icuuc_import_%s" % _flavor],
+        ),
+        fx_cc_library(
+            name = "icui18n_host_%s" % _flavor,
+            srcs = icu_source_lists[_flavor]["icu18n_srcs"],
+            build_flags = _ICU_BUILD_FLAGS,
+            copts = _ICU_COPTS,
+            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            linkopts = [
+                "-ldl",
+                "-lpthread",
+            ],
+            local_defines = _ICU_CODE_DEFINES + ["U_I18N_IMPLEMENTATION"],
+            target_compatible_with = HOST_OS_CONSTRAINTS,
+            deps = [
+                ":icu_headers_%s" % _flavor,
+                ":icuuc_impl_%s" % _flavor,
+            ],
+            alwayslink = True,
+        ),
+        fx_cc_library(
+            name = "icu_%s" % _flavor,
+            visibility = ["//:__subpackages__"],
+            deps = [":icu_headers_%s" % _flavor] + select({
+                "@platforms//os:fuchsia": [":icui18n_import_%s" % _flavor],
+                "//conditions:default": [":icui18n_host_%s" % _flavor],
+            }),
+        ),
+    )
+    for _flavor in icu_flavors
+]
 
 fx_cc_library(
     name = "lib",
-    target_compatible_with = ["@platforms//:incompatible"],
     visibility = ["//:__subpackages__"],
     deps = [":icu_default"],
 )
 
 fx_cc_library(
     name = "data",
-    target_compatible_with = ["@platforms//:incompatible"],
     visibility = ["//:__subpackages__"],
 )
 
-# TODO(https://fxbug.dev/571374004): Back these targets with icudtl.dat resources.
+icu_resource(
+    name = "icudtl_orig",
+    outputs = ["data/icudtl.dat"],
+    sources = ["@fuchsia_icu_config//default:icudtl.dat"],
+)
+
+icu_resource(
+    name = "icudtl_versioned",
+    outputs = ["data/icudt||icu_major_version_number||l.dat"],
+    sources = ["@fuchsia_icu_config//default:icudtl.dat"],
+)
+
 icu_group(
     name = "icudtl",
-    target_compatible_with = ["@platforms//:incompatible"],
+    icu_public_deps = [
+        ":icudtl_orig",
+        ":icudtl_versioned",
+    ],
     visibility = ["//:__subpackages__"],
+)
+
+icu_resource(
+    name = "icudtl_root_orig",
+    outputs = ["icudtl.dat"],
+    sources = ["@fuchsia_icu_config//default:icudtl.dat"],
+)
+
+icu_resource(
+    name = "icudtl_root_versioned",
+    outputs = ["icudt||icu_major_version_number||l.dat"],
+    sources = ["@fuchsia_icu_config//default:icudtl.dat"],
 )
 
 icu_group(
     name = "icudtl_root",
-    target_compatible_with = ["@platforms//:incompatible"],
+    public_deps = [
+        ":icudtl_root_orig",
+        ":icudtl_root_versioned",
+    ],
     visibility = ["//:__subpackages__"],
 )

@@ -385,6 +385,24 @@ CRATE_ANNOTATIONS = {
             },
         ),
     ],
+    "rust_icu_sys": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
+    "rust_icu_udat": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
+    "rust_icu_uloc": [
+        crate.annotation(
+            version = "*",
+            gen_build_script = False,
+        ),
+    ],
     "rutabaga_gfx": [
         crate.annotation(
             version = "*",

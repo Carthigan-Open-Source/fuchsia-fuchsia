@@ -81,6 +81,7 @@ func isResourceRule(rule string) bool {
 	switch rule {
 	case "resource",
 		"fuchsia_package_resource",
+		"icu_resource",
 		"resource_group",
 		"fuchsia_package_resource_group",
 		"resource_tree",
@@ -379,7 +380,7 @@ func appendGeneratedDeps(call *syntax.CallExpr, deps []string) {
 func prepareResourceCall(call *syntax.CallExpr, gnTemplateName *string, pkgPath string, hasPkgPath bool) error {
 	rule := call.Fn.(*syntax.Ident).Name
 	switch rule {
-	case "resource", "fuchsia_package_resource":
+	case "resource", "fuchsia_package_resource", "icu_resource":
 		return prepareResource(call, rule)
 	case "resource_group", "fuchsia_package_resource_group":
 		return prepareResourceGroup(call, rule, gnTemplateName, pkgPath, hasPkgPath)

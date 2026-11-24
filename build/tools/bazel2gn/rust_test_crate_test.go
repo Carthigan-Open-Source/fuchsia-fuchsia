@@ -448,6 +448,168 @@ rustc_test("core_test") {
 	}
 }
 
+func TestRustTestIcuCrates(t *testing.T) {
+	bazel := `icu_rustc_library(
+	name = "icu_data",
+	srcs = ["src/lib.rs"],
+	edition = "2024",
+	icu_deps = [
+		"//third_party/rust_crates/compat/icu:common",
+		"//third_party/rust_crates/compat/icu:udata",
+	],
+	icu_link_deps = [":native_icu_helper"],
+	deps = [
+		"//sdk/rust/zx",
+		"//third_party/rust_crates/vendor:anyhow",
+	],
+)
+
+rustc_test(
+	name = "icu_data_test",
+	crate = ":icu_data",
+	deps = [
+		"//third_party/rust_crates/compat/icu:uenum",
+		"//third_party/rust_crates/vendor:assert_matches",
+	],
+)
+
+icu_rustc_staticlib(
+	name = "lib",
+	srcs = ["src/lookup.rs"],
+	crate_name = "intl_lookup",
+	crate_root = "src/lookup.rs",
+	edition = "2024",
+	hdrs = ["lookup.h"],
+	icu_deps = ["//third_party/rust_crates/compat/icu:uloc"],
+	link_deps = ["//zircon/system/ulib/zx"],
+)
+
+rustc_test(
+	name = "intl_lookup_test",
+	crate = ":lib",
+)
+
+icu_rustc_binary(
+	name = "svc_bin",
+	srcs = ["src/main.rs"],
+	edition = "2024",
+	icu_deps = [":icu_data"],
+	output_name = "my_icu_svc",
+)
+
+rustc_test(
+	name = "my_icu_svc_bin_test",
+	crate = ":svc_bin.bin",
+)`
+	wantGN := `icu_rustc_library("icu_data") {
+	sources = [
+		"src/lib.rs",
+	]
+	edition = "2024"
+	icu_deps = [
+		"//third_party/rust_crates/compat/icu:common",
+		"//third_party/rust_crates/compat/icu:udata",
+	]
+	icu_non_rust_deps = [
+		":native_icu_helper",
+	]
+	deps = [
+		"//sdk/rust/zx",
+		"//third_party/rust_crates:anyhow",
+	]
+}
+rustc_test("icu_data_test") {
+	sources = [
+		"src/lib.rs",
+	]
+	edition = "2024"
+	deps = [
+		"//third_party/rust_crates/compat/icu:common",
+		"//third_party/rust_crates/compat/icu:udata",
+		"//sdk/rust/zx",
+		"//third_party/rust_crates:anyhow",
+	] + [
+		"//third_party/rust_crates/compat/icu:uenum",
+		"//third_party/rust_crates:assert_matches",
+	]
+	link_deps = [
+		":native_icu_helper",
+		"//src/lib/icu:lib",
+	]
+	configs += [
+		"//src/lib/icu:version",
+	]
+}
+icu_rustc_staticlib("lib") {
+	sources = [
+		"src/lookup.rs",
+	]
+	name = "intl_lookup"
+	source_root = "src/lookup.rs"
+	edition = "2024"
+	public = [
+		"lookup.h",
+	]
+	icu_deps = [
+		"//third_party/rust_crates/compat/icu:uloc",
+	]
+	link_deps = [
+		"//zircon/system/ulib/zx",
+	]
+}
+rustc_test("intl_lookup_test") {
+	sources = [
+		"src/lookup.rs",
+	]
+	source_root = "src/lookup.rs"
+	edition = "2024"
+	deps = [
+		"//third_party/rust_crates/compat/icu:uloc",
+	]
+	link_deps = [
+		"//zircon/system/ulib/zx",
+		"//src/lib/icu:lib",
+	]
+	configs += [
+		"//src/lib/icu:version",
+	]
+}
+icu_rustc_binary("svc_bin") {
+	sources = [
+		"src/main.rs",
+	]
+	edition = "2024"
+	icu_deps = [
+		":icu_data",
+	]
+	output_name = "my_icu_svc"
+}
+rustc_test("my_icu_svc_bin_test") {
+	sources = [
+		"src/main.rs",
+	]
+	edition = "2024"
+	deps = [
+		":icu_data",
+	]
+	link_deps = [
+		"//src/lib/icu:lib",
+	]
+	source_root = "src/main.rs"
+	configs += [
+		"//src/lib/icu:version",
+	]
+}`
+	f := toSyntaxFile(t, bazel)
+	lines, err := bazel2gn.FileToGN(f)
+	if err != nil {
+		t.Fatalf("FileToGN() failed: %s", err)
+	}
+	if diff := cmp.Diff(strings.Join(lines, "\n"), wantGN); diff != "" {
+		t.Errorf("FileToGN() diff (-got +want):\n%s", diff)
+	}
+}
+
 func TestRustTestCrateErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
