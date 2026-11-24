@@ -190,6 +190,16 @@ impl SessionMultiplexer {
         dlci: DLCI,
         channel_parameters: DlcNegotiationParameters,
     ) -> DlcNegotiationParameters {
+        // Per RFCOMM 1.2 Section 5.5.3, after a DLC is established the responder may refuse to
+        // change any parameters by returning its current parameter set, and no credits are issued
+        // since initial credits cannot be set more than once per DLC activation.
+        if let Some(channel) = self.channels.get(&dlci).filter(|c| c.is_established()) {
+            warn!(dlci:%; "Ignoring PN for already-established DLC");
+            let max_frame_size =
+                channel.max_packet_size().unwrap_or_else(|| self.default_max_packet_size());
+            return DlcNegotiationParameters { max_frame_size, initial_credits: 0 };
+        }
+
         // The negotiated maximum frame size is always the smaller value requested between the peer
         // and our preferred default.
         let negotiated_max_packet_size =
@@ -493,6 +503,42 @@ mod tests {
         // Should be ignored, and return the current parameters (credit based).
         assert_eq!(negotiated.credit_based_flow, true);
         assert!(multiplexer.credit_based_flow());
+    }
+
+    #[test_case(ConnectionBackendType::Socket; "socket")]
+    #[test_case(ConnectionBackendType::FidlClient; "fidl")]
+    #[fuchsia::test]
+    fn negotiate_channel_parameters_after_dlc_established_echoes_active_with_zero_credits(
+        backend_type: ConnectionBackendType,
+    ) {
+        let _exec = fuchsia_async::TestExecutor::new();
+        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        let dlci = DLCI::try_from(8).unwrap();
+
+        // Negotiate initial parameters and establish the channel.
+        let initial = multiplexer.negotiate_channel_parameters(
+            dlci,
+            DlcNegotiationParameters { max_frame_size: 500, initial_credits: 10 },
+        );
+        assert_eq!(initial.max_frame_size, 500);
+        assert_eq!(initial.initial_credits, DEFAULT_INITIAL_CREDITS);
+
+        let (sender, _receiver) = mpsc::channel(0);
+        let _channel = multiplexer.establish_session_channel(dlci, sender).expect("can establish");
+        assert!(multiplexer.dlci_established(&dlci));
+
+        // Repeat PN on the already-established DLC should be ignored, echoing the active
+        // max_frame_size and 0 initial credits so no phantom credits are granted on the wire.
+        let repeat = multiplexer.negotiate_channel_parameters(
+            dlci,
+            DlcNegotiationParameters { max_frame_size: 200, initial_credits: 15 },
+        );
+        assert_eq!(repeat.max_frame_size, 500);
+        assert_eq!(repeat.initial_credits, 0);
+        assert_eq!(
+            multiplexer.get_session_channel(dlci).expect("channel exists").max_packet_size(),
+            Some(500)
+        );
     }
 
     #[test_case(ConnectionBackendType::Socket; "socket")]

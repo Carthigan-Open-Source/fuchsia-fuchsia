@@ -571,6 +571,7 @@ impl SessionInner {
                 }
 
                 // Update the session and channel specific parameters.
+                let dlci_established = self.multiplexer().dlci_established(&pn_command.dlci);
                 let session_channel_parameters = self.handle_parameter_negotiation(&pn_command);
 
                 // Reply back with the negotiated parameters as a response - most parameters are
@@ -579,8 +580,11 @@ impl SessionInner {
                 // DLC-specific parameters: Max packet size & initial credit count.
                 let mut pn_response = pn_command.clone();
                 let updated_session_parameters = self.multiplexer().parameters();
+                // Per RFCOMM 1.2 Section 5.5.3, on an already-open DLC CL1-CL4 must be 0
+                // (`Unsupported`) and no credits are issued because initial credits cannot be set
+                // more than once per DLC activation.
                 pn_response.credit_based_flow_handshake =
-                    if updated_session_parameters.credit_based_flow {
+                    if !dlci_established && updated_session_parameters.credit_based_flow {
                         CreditBasedFlowHandshake::SupportedResponse
                     } else {
                         CreditBasedFlowHandshake::Unsupported
@@ -2714,6 +2718,64 @@ mod tests {
         drop(handle_fut);
 
         assert!(session.multiplexer().started());
+    }
+
+    #[fuchsia::test]
+    fn repeat_pn_on_established_dlc_echoes_active_mtu_and_zero_credits() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut session, mut outgoing_frames, mut channel_receiver) = setup_session();
+        assert!(session.multiplexer().start(Role::Responder).is_ok());
+
+        let user_dlci = DLCI::try_from(8).unwrap();
+
+        // Initial PN negotiates MTU 500 and grants DEFAULT_INITIAL_CREDITS.
+        let initial_pn = make_dlc_pn_frame(CommandResponse::Command, user_dlci, true, 500);
+        let expected_initial_resp =
+            make_dlc_pn_frame(CommandResponse::Response, user_dlci, true, 500);
+        handle_and_expect_frame(
+            &mut exec,
+            &mut session,
+            &mut outgoing_frames,
+            initial_pn,
+            expected_initial_resp.data,
+        );
+
+        // Establish the DLC via SABM and keep the local channel alive.
+        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
+        let _local_channel = {
+            let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
+            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
+            let c = expect_channel(&mut exec, &mut channel_receiver);
+            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for UA");
+            expect_frame(
+                &mut exec,
+                &mut outgoing_frames,
+                FrameData::UnnumberedAcknowledgement,
+                Some(user_dlci),
+            );
+            exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for MSC");
+            expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
+            let _ = exec.run_until_stalled(&mut handle_fut).expect("should be done handling frame");
+            c
+        };
+        assert!(session.multiplexer().dlci_established(&user_dlci));
+
+        // Repeat PN on the already-established DLC must echo the active MTU (500) with CL = 0x0
+        // (`Unsupported`) and 0 credits, regardless of whether the peer sends CL = 0x0 (per
+        // RFCOMM 1.2 Section 5.5.3) or CL = 0xF.
+        let expected_repeat_resp =
+            make_dlc_pn_frame_with_credits(CommandResponse::Response, user_dlci, false, 500, 0);
+        for peer_credit_flow in [false, true] {
+            let repeat_pn =
+                make_dlc_pn_frame(CommandResponse::Command, user_dlci, peer_credit_flow, 200);
+            handle_and_expect_frame(
+                &mut exec,
+                &mut session,
+                &mut outgoing_frames,
+                repeat_pn,
+                expected_repeat_resp.data.clone(),
+            );
+        }
     }
 
     #[fuchsia::test]
