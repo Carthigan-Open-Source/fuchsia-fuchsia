@@ -163,6 +163,7 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertIsNone(context.profile)
         self.assertIsNone(context.rbe)
         self.assertIsNone(context.resultstore)
+        self.assertIsNone(context.python_forkserver)
         self.assertEqual(context.log_dir, self.log_dir)
 
     def test_tui_enabled(self) -> None:
@@ -319,6 +320,38 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertEqual(
             layer.post_build_uploads, [expected_sys_log, expected_hw_log]
         )
+
+    def test_python_forkserver_enabled(self) -> None:
+        context = self.make_context(python_forkserver=True, verbose=True)
+        layer = context.python_forkserver
+        assert layer is not None
+        self.assertEqual(
+            layer.log_dir,
+            self.log_dir / top_build_wrap._PYTHON_FORKSERVER_LOGS_DIR,
+        )
+        self.assertEqual(
+            context.command_prefix(),
+            python_subprocess.cmd(
+                self.tmp_path,
+                self.tmp_path / top_build_wrap._PYTHON_FORKSERVER_WRAPPER,
+                "--build-dir",
+                str(self.build_dir),
+                "--logdir",
+                str(layer.log_dir),
+                "--verbose",
+                "--",
+            ),
+        )
+        self.assertEqual(
+            layer.artifacts["stats"].name, "python_forkserver.stats.json"
+        )
+
+    def test_python_forkserver_is_innermost(self) -> None:
+        context = self.make_context(
+            python_forkserver=True, needs_reproxy_rbe=True
+        )
+        names = [layer.name for layer in context.active_layers]
+        self.assertEqual(names[-2:], ["rbe", "python_forkserver"])
 
     def test_rbe_enabled_without_resultstore(self) -> None:
         context = self.make_context(

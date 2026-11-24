@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Whether Python build actions run on the per-build Python forkserver
+# (//build/scripts/python_forkserver/README.md).
+#
+# Not a GN arg: //.fx/config/python_forkserver turns it on for every build
+# directory of a checkout when it has the line
+# FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1. A missing file, or anything else, is
+# off. `fx build` reads the same file with the same rule (setting.py) to decide
+# whether to start a server.
+#
+# Editing the file regenerates the build (GN tracks read_file()) at the start
+# of the next build, so the commands and the server agree. Creating or deleting
+# it doesn't (path_exists() isn't tracked): creating it makes one build start a
+# server that no action uses, and deleting it leaves client.py in the commands
+# without a server. So to toggle, always write the file, with =1 or =0.
+# LINT.IfChange(rule)
+_python_forkserver_enabled = false
+_config = "//.fx/config/python_forkserver"
+if (path_exists(_config)) {
+  _python_forkserver_enabled =
+      filter_include(read_file(_config, "list lines"),
+                     [ "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1" ]) != []
+}
+# LINT.ThenChange(
+#   //build/scripts/python_forkserver/client.py:turn_off,
+#   //build/scripts/python_forkserver/setting.py:rule,
+# )

@@ -26,6 +26,7 @@ from build.profile import profile_wrap
 from build.rbe import reproxy_wrap
 from build.resultstore import rsproxy_wrap
 from build.scripts import python_subprocess
+from build.scripts.python_forkserver import forkserver_wrap
 from build.tui import build_tui_wrap
 
 _SCRIPT: pathlib.Path = pathlib.Path(__file__)
@@ -38,6 +39,9 @@ _HARDWARE_PROFILER: pathlib.Path = pathlib.Path(
 _REPROXY_WRAPPER: pathlib.Path = reproxy_wrap.REPROXY_WRAP
 _RSPROXY_WRAPPER: pathlib.Path = pathlib.Path(
     "build/resultstore/rsproxy_wrap.py"
+)
+_PYTHON_FORKSERVER_WRAPPER: pathlib.Path = pathlib.Path(
+    "build/scripts/python_forkserver/forkserver_wrap.py"
 )
 
 _BUILD_LOGS_DIR: str = "_build_logs"
@@ -68,6 +72,7 @@ _RBE_METRICS_TXT: str = reproxy_wrap.METRICS_TXT_NAME
 _REPROXY_RRPL: str = reproxy_wrap.RRPL_NAME
 
 _RSPROXY_LOGS_DIR: str = rsproxy_wrap.LOGS_SUBDIR
+_PYTHON_FORKSERVER_LOGS_DIR: str = forkserver_wrap.LOGS_SUBDIR
 
 
 def msg(text: str, file: TextIO = sys.stderr) -> None:
@@ -92,6 +97,7 @@ class Config:
     collect_system_profile: bool = False
     needs_reproxy_rbe: bool = False
     reproxy_cfgs: list[pathlib.Path] = dataclasses.field(default_factory=list)
+    python_forkserver: bool = False
     enable_resultstore: bool = False
     pre_build_uploads: list[pathlib.Path] = dataclasses.field(
         default_factory=list
@@ -149,9 +155,9 @@ class WrapContext:
     def active_layers(self) -> list[FeatureLayer]:
         """Returns all active feature layers in canonical nesting order (outer to inner).
 
-        Layer Nesting Order Rationale:
-        1. tui (buildminder): Outermost layer. Starts the local Buildminder server,
-           which binds and listens on a local UNIX domain socket (JOBSTATUS_ADDR).
+        Layer Nesting Order Rationale, from outer to inner:
+        1. tui (buildminder): Starts the local Buildminder server, which binds
+           and listens on a local UNIX domain socket (JOBSTATUS_ADDR).
            Must wrap resultstore so JOBSTATUS_ADDR is exported and ready before
            rsproxy initializes its gRPC client channel.
         2. resultstore (rsproxy): Connects to JOBSTATUS_ADDR (if active) to stream
@@ -159,14 +165,17 @@ class WrapContext:
            and rbe so their logs and artifacts can be collected for post-build uploads.
         3. profile: Wraps rbe and build actions to collect system-wide resource
            usage and telemetry.
-        4. rbe (reproxy): Innermost proxy layer. Starts the local reproxy daemon to
-           serve remote execution requests directly from Ninja and Bazel build actions.
+        4. rbe (reproxy): Starts the local reproxy daemon to serve remote
+           execution requests directly from Ninja and Bazel build actions.
+        5. python_forkserver: Starts the per-build Python forkserver that
+           Ninja's Python actions hand their scripts to.
         """
         layers = [
             self.tui,
             self.resultstore,
             self.profile,
             self.rbe,
+            self.python_forkserver,
         ]
         return [layer for layer in layers if layer is not None]
 
@@ -344,6 +353,31 @@ class WrapContext:
         )
 
     @functools.cached_property
+    def python_forkserver(self) -> FeatureLayer | None:
+        """Composes the Python build-action forkserver feature layer."""
+        if not self.config.python_forkserver:
+            return None
+
+        log_dir = self.log_dir / _PYTHON_FORKSERVER_LOGS_DIR
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _PYTHON_FORKSERVER_WRAPPER,
+            "--build-dir",
+            str(self.config.build_dir),
+            "--logdir",
+            str(log_dir),
+        )
+        if self.config.verbose:
+            cmd.append("--verbose")
+        cmd.append("--")
+        return FeatureLayer(
+            name="python_forkserver",
+            prefix=cmd,
+            log_dir=log_dir,
+            artifacts=forkserver_wrap.forkserver_artifacts(log_dir),
+        )
+
+    @functools.cached_property
     def resultstore(self) -> FeatureLayer | None:
         """Composes the ResultStore rsproxy wrapper feature layer."""
         # The ResultStore proxy (rsproxy) is required in two scenarios:
@@ -510,6 +544,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Enable Remote Build Execution using reproxy.",
     )
     parser.add_argument(
+        "--python-forkserver",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Run Python build actions through a per-build forkserver.",
+    )
+    parser.add_argument(
         "--reproxy-cfg",
         action="append",
         type=pathlib.Path,
@@ -597,6 +639,7 @@ def parse_args(argv: Sequence[str]) -> tuple[Config | None, list[str]]:
         collect_system_profile=args.profile,
         needs_reproxy_rbe=args.rbe,
         reproxy_cfgs=args.reproxy_cfg or [],
+        python_forkserver=args.python_forkserver,
         enable_resultstore=args.resultstore,
         pre_build_uploads=args.pre_build_uploads or [],
         post_build_uploads=args.post_build_uploads or [],

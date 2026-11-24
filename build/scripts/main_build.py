@@ -194,7 +194,7 @@ class FuchsiaBuildConfig(object):
       rbe: if True, build uses RBE
       rbe_casfs: if True, virtualize RBE outputs on casfs instead of downloading them
       python_forkserver: if True, run Python build actions through a
-        per-build forkserver
+        per-build forkserver (//.fx/config/python_forkserver)
       resultstore: "all", "none", "ninja", or "bazel"
       profile: if True, collect system profile during build
       tui: if True, enable terminal UI for monitoring build
@@ -1094,7 +1094,7 @@ class FuchsiaBuildContext(object):
                 args,
                 default_resultstore=resultstore_pref,
                 default_rbe_casfs=rbe_casfs_pref,
-                python_forkserver=forkserver_setting.load(source_dir, environ),
+                python_forkserver=forkserver_setting.load(source_dir),
             ),
         )
 
@@ -1674,6 +1674,7 @@ class BuildInvocation(object):
             use_machine_credentials=use_machine_credentials,
             collect_system_profile=context.config.profile,
             needs_reproxy_rbe=context.rbe_enabled,
+            python_forkserver=context.config.python_forkserver,
             reproxy_cfgs=context.get_reproxy_configs(),
             enable_resultstore=context.config.resultstore in ("all", "ninja"),
             pre_build_uploads=pre_build_uploads,

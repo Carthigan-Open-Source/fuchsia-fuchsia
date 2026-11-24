@@ -16,10 +16,48 @@ Design doc: [go/fuchsia-python-forkserver](http://go/fuchsia-python-forkserver).
 * `client.py`: the launcher. `python3 -S client.py SCRIPT ARGS` runs `SCRIPT` on
   the server when one is advertised, or execs `python3 -S SCRIPT ARGS`
   otherwise.
-* `setting.py`: reads the `//.fx/config/python_forkserver` opt-in.
+* `forkserver_wrap.py`: runs a command with a server for it.
+* `setting.py`: tells `fx build` whether the `//.fx/config/python_forkserver`
+  opt-in is on, with the same rule as `python_forkserver.gni`.
+* `python_forkserver.gni`: reads the `//.fx/config/python_forkserver` opt-in
+  for GN.
 * `example/`: a toy build action, and how to run it on a server by hand.
 
 Linux only.
+
+## In `fx build`
+
+Turn it on for a checkout, then build as usual:
+
+```sh
+echo FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1 > .fx/config/python_forkserver
+fx build
+```
+
+GN (`python_forkserver.gni`) and `fx build` (`setting.py`) both read that file,
+with the same rule: on if a line is exactly
+`FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1`, off otherwise or without the file.
+When it's on, `top_build_wrap.py` runs the build under `forkserver_wrap.py`,
+which starts one server per build, sets `FX_PYTHON_FORKSERVER_SOCKET` for the
+build, and stops the server afterwards. The server's log and stats land under
+the build's log directory as `python_forkserver.log` and
+`python_forkserver.stats.json`.
+
+To turn it off, write `FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0` to the same file.
+Write the file rather than deleting it: Ninja regenerates at the start of the
+next build when the file changes, but not when it appears or disappears. So
+creating it makes that one build start a server that no action uses
+(harmless), and deleting it leaves `client.py` in the commands without a
+server, which then run the slow way.
+
+`fx ninja` doesn't start a server. To run Ninja by hand with one, wrap it with
+`top_build_wrap.py`, as `fx build` does:
+`PYTHONPATH=$PWD prebuilt/third_party/python3/linux-x64/bin/python3 -S
+build/scripts/top_build_wrap.py --build-dir out/default --python-forkserver --
+prebuilt/third_party/ninja/linux-x64/ninja -C out/default`, which puts the
+server's log under `out/_build_logs`. Or wrap it with
+`build/scripts/python_forkserver/forkserver_wrap.py --build-dir out/default
+--logdir /tmp/forkserver --` directly.
 
 ## Cheat sheet
 
@@ -42,7 +80,7 @@ workers and writes its stats to `<stats>.<pid>`, and the controller merges them
 into `<stats>` (`stats.py`).
 
 ```
-server.py (controller)
+server.py (controller), started by forkserver_wrap.py for each build
   bind → warm up → ready byte → fork N forkers → sigwait() until SIGTERM/HUP/INT
   └─ forker × N  loop: accept → check peer uid → send READY → fork worker
       │                → send PID

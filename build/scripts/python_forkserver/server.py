@@ -14,9 +14,9 @@ Platform support: Linux only (abstract AF_UNIX sockets, SO_PEERCRED,
 SCM_RIGHTS), matching the Fuchsia build host requirement
 (//build/config/BUILDCONFIG.gn).
 
-Lifecycle: forkserver_wrap.py starts one server per build when the
-//.fx/config/python_forkserver setting is on (see setting.py), advertises it
-to the build through $FX_PYTHON_FORKSERVER_SOCKET, and stops it with SIGTERM
+Lifecycle: forkserver_wrap.py starts one server per build when
+//.fx/config/python_forkserver turns it on (see setting.py), advertises it to
+the build through $FX_PYTHON_FORKSERVER_SOCKET, and stops it with SIGTERM
 after the build. Its CPU time, including all workers, is therefore
 accounted to the build. Build actions reach it by starting their script
 through client.py (`python3 -S client.py SCRIPT ARGS`).

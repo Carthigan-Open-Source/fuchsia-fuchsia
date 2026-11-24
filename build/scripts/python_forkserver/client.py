@@ -117,14 +117,21 @@ class Request:
 
 # ---- Client ------------------------------------------------------------------
 
-_SLOW_PATH_MARKER = ".python_forkserver_slow_path"
+# Created in the build directory when an action runs without a server, so
+# that only one warns; forkserver_wrap.py deletes it to re-arm the warning.
+SLOW_PATH_MARKER = ".python_forkserver_slow_path"
 _HANDSHAKE_TIMEOUT_S = 2.0
 _FORWARDED_SIGNALS = (_signal.SIGINT, _signal.SIGTERM, _signal.SIGHUP)
 # How to turn the forkserver off. setting.py owns this setting, but importing
 # it (and pathlib) here would slow down every action.
+# LINT.IfChange(turn_off)
 _TURN_OFF = (
     "echo FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0 > .fx/config/python_forkserver"
 )
+# LINT.ThenChange(
+#   //build/scripts/python_forkserver/python_forkserver.gni:rule,
+#   //build/scripts/python_forkserver/setting.py:rule,
+# )
 
 
 def _worker_alive(pid: int) -> bool:
@@ -171,7 +178,7 @@ def _run_without_server() -> None:
     try:  # O_EXCL: exactly one action wins, even with hundreds running at once.
         posix.close(
             posix.open(
-                _SLOW_PATH_MARKER,
+                SLOW_PATH_MARKER,
                 posix.O_WRONLY | posix.O_CREAT | posix.O_EXCL,
                 0o644,
             )

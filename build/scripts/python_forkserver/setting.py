@@ -2,26 +2,36 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Sticky opt-in setting for the Python forkserver."""
+"""Whether a checkout runs its Python build actions on the forkserver.
+
+Reads //.fx/config/python_forkserver with the same rule as
+python_forkserver.gni, which decides whether build commands go through
+client.py. Ninja regenerates at the start of a build when the file changes,
+so `fx build` starts a server exactly when the regenerated commands use one.
+"""
 
 import pathlib
-from collections.abc import Mapping
 
-from build.scripts import properties
-
-# Path relative to the Fuchsia source root for the sticky setting.
+# LINT.IfChange(rule)
 _CONFIG = pathlib.Path(".fx/config/python_forkserver")
+_ON = "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1"
 
-_ENV_PYTHON_FORKSERVER = "FX_BUILD_INTERNAL_PYTHON_FORKSERVER"
 
+def load(source_dir: pathlib.Path) -> bool:
+    """Returns True if a line of the config file is exactly _ON.
 
-def load(source_dir: pathlib.Path, environ: Mapping[str, str]) -> bool:
-    """Returns the forkserver setting from the environment or //.fx/config.
-
-    The environment takes precedence over the config file, which holds a line
-    like FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1.
+    A missing file, or anything else, is off. This ignores whitespace around
+    each line because GN's read_file(..., "list lines") trims each line too
+    (`gn help io_conversion`).
     """
-    value = environ.get(_ENV_PYTHON_FORKSERVER) or properties.load_properties(
-        source_dir / _CONFIG
-    ).get(_ENV_PYTHON_FORKSERVER, "")
-    return properties.str_to_bool(value, default=False)
+    try:
+        text = (source_dir / _CONFIG).read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return any(line.strip() == _ON for line in text.splitlines())
+
+
+# LINT.ThenChange(
+#   //build/scripts/python_forkserver/client.py:turn_off,
+#   //build/scripts/python_forkserver/python_forkserver.gni:rule,
+# )

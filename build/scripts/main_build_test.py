@@ -671,7 +671,7 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
                 ctx = main_build.FuchsiaBuildContext.from_args(
                     parsed_args, environ
                 )
-            mock_load.assert_called_once_with(ctx.source_dir, environ)
+            mock_load.assert_called_once_with(ctx.source_dir)
             self.assertEqual(ctx.config.python_forkserver, setting)
 
     def test_log_dir_argument_parsing(self) -> None:

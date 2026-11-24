@@ -8,7 +8,6 @@ import("//build/testing/python_build_time_tests.gni")
 if (is_host) {
   python_library("setting") {
     sources = [ "setting.py" ]
-    library_deps = [ "//build/scripts:properties_lib" ]
   }
 
   python_build_time_tests("setting_test") {
@@ -64,12 +63,27 @@ if (is_host) {
       ":worker",
     ]
   }
+
+  python_library("forkserver_wrap") {
+    sources = [ "forkserver_wrap.py" ]
+    library_deps = [
+      ":client",
+      ":server",
+      "//build/scripts:signal_utils_lib",
+    ]
+  }
+
+  python_build_time_tests("forkserver_wrap_test") {
+    tests = [ "forkserver_wrap_test.py" ]
+    deps = [ ":forkserver_wrap" ]
+  }
 }
 
 group("tests") {
   testonly = true
   deps = [
     ":client_test($host_toolchain)",
+    ":forkserver_wrap_test($host_toolchain)",
     ":server_test($host_toolchain)",
     ":setting_test($host_toolchain)",
   ]

@@ -81,6 +81,7 @@ if (is_host) {
       "//build/profile:profile_wrap",
       "//build/rbe:reproxy_wrap",
       "//build/resultstore:rsproxy_wrap",
+      "//build/scripts/python_forkserver:forkserver_wrap",
       "//build/tui:build_tui_wrap",
     ]
   }

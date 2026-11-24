@@ -10,8 +10,6 @@ import unittest
 
 from build.scripts.python_forkserver import setting as forkserver_setting
 
-_ENV = forkserver_setting._ENV_PYTHON_FORKSERVER
-
 
 class LoadTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -19,35 +17,26 @@ class LoadTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.source_dir = pathlib.Path(self._tmp.name)
 
-    def _write_config(self, content: str) -> None:
+    def test_off_without_a_config_file(self) -> None:
+        self.assertFalse(forkserver_setting.load(self.source_dir))
+
+    def test_same_rule_as_python_forkserver_gni(self) -> None:
         config_dir = self.source_dir / ".fx" / "config"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        (config_dir / "python_forkserver").write_text(content)
-
-    def test_off_by_default(self) -> None:
-        self.assertFalse(forkserver_setting.load(self.source_dir, {}))
-
-    def test_config_file(self) -> None:
+        config_dir.mkdir(parents=True)
         for content, expected in (
-            (f"{_ENV}=1\n", True),
-            (f"{_ENV}=true\n", True),
-            (f"export {_ENV}=yes\n", True),
-            (f"# comment\n{_ENV}=0\n", False),
-            (f"{_ENV}=invalid\n", False),
-            ("UNRELATED=1\n", False),
+            ("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n", True),
+            ("# comment\n FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1 \r\n", True),
+            ("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=0\n", False),
+            ("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=10\n", False),
+            ("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=true\n", False),
+            ("export FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n", False),
+            ("", False),
         ):
             with self.subTest(content=content):
-                self._write_config(content)
+                (config_dir / "python_forkserver").write_text(content)
                 self.assertEqual(
-                    forkserver_setting.load(self.source_dir, {}), expected
+                    forkserver_setting.load(self.source_dir), expected
                 )
-
-    def test_environment_overrides_config_file(self) -> None:
-        self._write_config(f"{_ENV}=1\n")
-        self.assertFalse(forkserver_setting.load(self.source_dir, {_ENV: "0"}))
-        self.assertTrue(forkserver_setting.load(self.source_dir, {_ENV: ""}))
-        self._write_config(f"{_ENV}=0\n")
-        self.assertTrue(forkserver_setting.load(self.source_dir, {_ENV: "1"}))
 
 
 if __name__ == "__main__":
