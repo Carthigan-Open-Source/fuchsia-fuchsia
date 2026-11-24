@@ -2,12 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_library(
-    name = "cpp",
+fx_cc_library_headers(
+    name = "headers",
     hdrs = [
         "capabilities.h",
         "capabilities/pci_express.h",
@@ -16,18 +16,30 @@ cc_library(
         "include/lib/pci/constants.h",
         "include/lib/pci/hw.h",
     ],
-    includes = ["include"],
-    visibility = ["//visibility:public"],
-    deps = [
-        "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
-        "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//pkg/hwreg",
-        "@fuchsia_sdk//pkg/zx",
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+            "//sdk/lib/driver/mmio/cpp",
+            "//zircon/system/ulib/hwreg",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/driver_mmio_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/hwreg",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 alias(
-    name = "headers",
-    actual = ":cpp",
-    visibility = ["//visibility:public"],
+    name = "cpp",
+    actual = ":headers",
+    visibility = ["//:__subpackages__"],
 )

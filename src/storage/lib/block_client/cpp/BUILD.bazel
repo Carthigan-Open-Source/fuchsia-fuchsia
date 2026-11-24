@@ -2,14 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+# Contains just the BlockDevice interface, but not the concrete implementation
+# (RemoteBlockDevice). This also includes Reader and Writer which are simple
+# wrappers around the interface.
+fx_cc_library(
     name = "interface",
     srcs = [
         "block_device.cc",
@@ -19,25 +19,35 @@ cc_library(
         "block_device.h",
         "reader_writer.h",
     ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/safemath",
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = [
         "//src/storage/lib/block_protocol:block_fifo",
         "//src/storage/lib/buffer",
-        "//zircon/third_party/ulib/safemath",
-        "@fuchsia_sdk//pkg/zx",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
             "//zircon/system/ulib/fzl",
+            "//zircon/system/ulib/zx",
         ],
-        "//conditions:default": [
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fzl",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
         ],
+        "//conditions:default": [],
     }),
+    alwayslink = True,
 )
 
-cc_library(
+fx_cc_library(
     name = "cpp",
     srcs = [
         "client.cc",
@@ -48,23 +58,38 @@ cc_library(
         "pass_through_read_only_device.h",
         "remote_block_device.h",
     ],
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        ":interface",
-        "//src/storage/lib/block_protocol:block_fifo",
-        "//src/storage/lib/buffer",
+    implementation_deps = [
         "//zircon/third_party/ulib/safemath",
-        "@fuchsia_sdk//pkg/zx",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
             "//sdk/lib/fdio",
         ],
-        "//conditions:default": [
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.io:fuchsia.io_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            # @bazel2gn:skip
             "@fuchsia_sdk//pkg/fdio",
         ],
+        "//conditions:default": [],
+    }),
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":interface",
+        "//src/storage/lib/block_protocol:block_fifo",
+        "//src/storage/lib/buffer",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
     }),
 )

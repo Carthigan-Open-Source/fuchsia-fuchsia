@@ -2,26 +2,45 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "fake-gpio",
+    testonly = True,
     srcs = [
         "fake-gpio.cc",
     ],
     hdrs = [
         "fake-gpio.h",
     ],
+    implementation_deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/async-default",
+            "//sdk/lib/driver/runtime:driver_runtime_cpp",
+            "//src/devices/bin/driver_runtime",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/async-default",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/driver_runtime",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/driver_runtime_cpp",
+        ],
+        "//conditions:default": [],
+    }),
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
-        "@fuchsia_sdk//pkg/async-default",
-        "@fuchsia_sdk//pkg/driver_runtime",
-        "@fuchsia_sdk//pkg/driver_runtime_cpp",
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        ],
+        "//conditions:default": [],
+    }),
 )
