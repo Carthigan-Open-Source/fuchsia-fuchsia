@@ -600,7 +600,7 @@
     <!-- ARM Mali Vulkan ICDs -->
     <package name="fuchsia/prebuilt/proprietary/vendor/arm/libvulkan/libvulkan_arm_mali_g52_r0p0"
              path="prebuilt/proprietary/vendor/arm/libvulkan_arm_g52_r0p0"
-             version="git_revision:18082c71069910e4517d82cbae3e61faea01cd8b"
+             version="git_revision:ffe6f1c944d8b70c545f8e50515b89c9b9ebab6d"
              internal="true"/>
 
      <!-- Components built OOT -->

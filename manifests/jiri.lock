@@ -156,8 +156,8 @@
     },
     {
         "package": "fuchsia/prebuilt/proprietary/vendor/arm/libvulkan/libvulkan_arm_mali_g52_r0p0",
-        "version": "git_revision:18082c71069910e4517d82cbae3e61faea01cd8b",
-        "instance_id": "pO9Zsgrcq9N7k85oU9NLqL6SQExJgor0PxGMZOJAU0YC"
+        "version": "git_revision:ffe6f1c944d8b70c545f8e50515b89c9b9ebab6d",
+        "instance_id": "Tih47YRWqB6xo-4A8f-lmhWuustNBC3pixQdAlVKZJQC"
     },
     {
         "package": "fuchsia/prebuilt/third_party/firmware/vim3",
