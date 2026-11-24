@@ -181,11 +181,11 @@ libc_source_set("musl-tls") {
   # asm-linkage shenanigans can be removed from thread-storage.h.
   basic_abi = true
   global_symbols = [
-    "${libc_namespace}_GetTlsLayout",
-    "${libc_namespace}_InitializeTls",
+    "${libc_asm_namespace}_GetTlsLayout",
+    "${libc_asm_namespace}_InitializeTls",
   ]
   undefined_symbols = [
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
     "_dl_tls_layout",
     "_dl_copy_tls",
   ]
@@ -228,11 +228,11 @@ libc_source_set("thread-exit-finish") {
 
   public_deps = [ ":thread" ]
   basic_abi = true
-  global_symbols = [ "${libc_namespace}_ThreadExitFinish" ]
+  global_symbols = [ "${libc_asm_namespace}_ThreadExitFinish" ]
   undefined_symbols = [
-    "${libc_namespace}_gAllThreadsLock",
-    "${libc_namespace}_gAllThreads",
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gAllThreadsLock",
+    "${libc_asm_namespace}_gAllThreads",
+    "${libc_asm_namespace}_gLog",
     "__sanitizer_thread_exit_hook",
     "_zx_thread_self",  # libsync uses this.
   ]

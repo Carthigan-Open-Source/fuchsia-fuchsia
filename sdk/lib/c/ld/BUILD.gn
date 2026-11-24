@@ -42,7 +42,7 @@ libc_source_set("ld-start-compiler-abi") {
   # hermetic set here once startup:musl-glue is removed.  Instead, it can just
   # be a plain libc_source_set in deps of startup:start-compiler-abi.
   basic_abi = true
-  global_symbols = [ "${libc_namespace}_InitialStackSize" ]
+  global_symbols = [ "${libc_asm_namespace}_InitialStackSize" ]
   undefined_symbols = [ "_ld_abi" ]
   sources = [ "initial-stack-size.cc" ]
   libc_deps = [ ":ld-abi" ]
@@ -60,11 +60,11 @@ libc_source_set("ld-tls") {
   # hermetic set here once startup:musl-glue is removed.
   basic_abi = true
   global_symbols = [
-    "${libc_namespace}_GetTlsLayout",
-    "${libc_namespace}_InitializeTls",
+    "${libc_asm_namespace}_GetTlsLayout",
+    "${libc_asm_namespace}_InitializeTls",
   ]
   undefined_symbols = [
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
     "_ld_abi",
   ]
   sources = [ "ld-tls.cc" ]
@@ -135,7 +135,7 @@ libc_source_set("sanitizer-log-write") {
   global_symbols = [ "__sanitizer_log_write" ]
   undefined_symbols = [
     "_ld_abi",
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
   ]
 
   sources = [ "sanitizer-log-write.cc" ]
@@ -146,8 +146,8 @@ libc_source_set("sanitizer-log-write") {
 }
 
 # This is meant to be used in deps of basic_abi libc_source_set()s, which must
-# list "${libc_namespace}_gLog" in $undefined_symbols.  It provides the panic
-# printfs used by various assert macros and such.
+# list "${libc_asm_namespace}_gLog" in $undefined_symbols.  It provides the
+# panic printfs used by various assert macros and such.
 libc_source_set("log-panic") {
   visibility = [ "//src/bringup/lib/userboot/*" ]
   sources = [ "log-panic.cc" ]
@@ -233,7 +233,7 @@ libc_source_set("musl-glue.basic") {
   ]
 
   undefined_symbols = [
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
     "_dl_log_unlogged",
   ]
 

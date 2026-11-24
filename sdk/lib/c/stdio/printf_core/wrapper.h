@@ -17,7 +17,15 @@ namespace LIBC_NAMESPACE::printf_core {
 
 enum class PrintfNewline : bool { kNo, kYes };
 
-int PrintfImpl(int (*write)(std::string_view str, void* hook), void* hook, std::span<char> buffer,
+struct WrapperString {
+  const char* data;
+  size_t size;
+};
+
+// This uses the LIBC_NAMESPACE type rather than std::string_view so that it
+// gets different namespace mangling in different build environments, giving
+// each a disjoint set of type signatures that cannot cross-talk for CFI.
+int PrintfImpl(int (*write)(WrapperString str, void* hook), void* hook, std::span<char> buffer,
                PrintfNewline newline, const char* format, va_list args);
 
 template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo, typename T>
@@ -66,8 +74,8 @@ inline int Printf(T&& write, const char* format, va_list args) {
       }
     }
 
-    static int Call(std::string_view wrapper_str, void* hook) {
-      std::string_view str{wrapper_str.data(), wrapper_str.size()};
+    static int Call(WrapperString wrapper_str, void* hook) {
+      std::string_view str{wrapper_str.data, wrapper_str.size};
       return Unerase(hook)(str);
     }
 

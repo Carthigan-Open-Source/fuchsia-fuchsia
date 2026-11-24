@@ -15,18 +15,33 @@
 // and build code, unlike the complexity of C++ ABI name mangling.
 //
 // A function or variable used in assembly as LIBC_ASM_LINKAGE(SymbolName) and
-// in build code as "${libc_namespace}_SymbolName" must be declared `extern` by
-// some header file, inside `namespace LIBC_NAMESPACE_DECL` by adding the
-// clause `LIBC_ASM_LINKAGE_DECLARE(SymbolName)` at the end of the declaration.
-// The actual definition might be either in C++ code that includes that header,
-// or in assembly code that uses the prefixed name via this macro.
+// in build code as "${libc_asm_namespace}_SymbolName" must be declared
+// `extern` by some header file, inside `namespace LIBC_NAMESPACE_DECL` by
+// adding the clause `LIBC_ASM_LINKAGE_DECLARE(SymbolName)` at the end of the
+// declaration.  The actual definition might be either in C++ code that
+// includes that header, or in assembly code that uses the prefixed name via
+// this macro.
 //
 // The optional second argument can be a literal prefix for the mangled name.
 // This is used for the `__start_` and `__stop_` when the name isn't really a
 // symbol but is instead an identifier-compatible section name.
-#define LIBC_ASM_LINKAGE(name, ...) LIBC_ASM_LINKAGE_PASTE4(__VA_ARGS__, LIBC_NAMESPACE, _, name)
+#define LIBC_ASM_LINKAGE(name, ...) \
+  LIBC_ASM_LINKAGE_PASTE4(__VA_ARGS__, LIBC_ASM_NAMESPACE, _, name)
 #define LIBC_ASM_LINKAGE_PASTE4(a, b, c, d) LIBC_ASM_LINKAGE_PASTE4_HELPER(a, b, c, d)
 #define LIBC_ASM_LINKAGE_PASTE4_HELPER(a, b, c, d) a##b##c##d
+
+#ifndef LIBC_ASM_NAMESPACE
+#error "asm-linkage.h must be used with direct deps on //sdk/lib/c:asm-linkage"
+#endif
+
+// In the testonly compilations, a single (different) namespace is used for all
+// environments and variants to stay distinct from the production compilations
+// and there is no need to vary LIBC_NAMESPACE by environment and variant since
+// the same corners of hermeticity don't matter for the test environments.
+#if LIBC_TESTONLY()
+#undef LIBC_ASM_NAMESPACE
+#define LIBC_ASM_NAMESPACE LIBC_NAMESPACE
+#endif
 
 #ifndef __ASSEMBLER__
 

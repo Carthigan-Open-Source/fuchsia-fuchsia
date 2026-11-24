@@ -5,6 +5,7 @@
 import("//build/config/clang/clang_cpu.gni")
 import("//build/config/sanitizers/sanitizer_runtime_symbols.gni")
 import("//build/toolchain/hermetic_source_set.gni")
+import("//build/toolchain/toolchain_environment.gni")
 import("//build/toolchain/zircon/user_basic_redirect.gni")
 import("//src/zircon/lib/zircon/libzircon.gni")
 
@@ -83,8 +84,21 @@ if (!_diagnose_libzircon_refs) {
 # version.  This name is used by the production libc that winds up in the
 # Fuchsia SDK sysroot that someone doing a local LLVM CMake build might be
 # using as the baseline system.  That will only be visible to users with a
-# statically-linked libc, but that will happen eventually.
-libc_namespace = "__fuchsia_libc"
+# statically-linked libc, but that will happen eventually.  The hermetic
+# environments use a different namespace to get differently-mangled symbols
+# that go into things like CFI hashes so they're considered disjoint types from
+# anything in the outer libc environment.
+libc_namespace = "__fuchsia_${toolchain_environment}"
+if (toolchain_variant.name != "") {
+  libc_namespace += "_${toolchain_variant.name}"
+}
+libc_namespace = string_replace(libc_namespace, ".", "_")
+libc_namespace = string_replace(libc_namespace, "-", "_")
+
+# The asm-linkage.h macros must use a common "namespace" prefix that matches
+# across the environments.  These names are intended to be shared across those
+# boundaries, unlike everything defined in C++ with $libc_namespace.
+libc_asm_namespace = "__fuchsia_libc"
 
 # This is used instead of $libc_namespace in the .testonly targets.
 libc_test_namespace = "fuchsia_libc_unittest"

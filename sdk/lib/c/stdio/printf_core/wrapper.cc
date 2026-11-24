@@ -10,13 +10,13 @@ namespace LIBC_NAMESPACE::printf_core {
 namespace {
 
 struct WriteHook {
-  int (*write)(std::string_view str, void* hook);
+  int (*write)(WrapperString str, void* hook);
   void* hook;
 };
 
 int WriteHookSink(cpp::string_view str, void* arg) {
   auto [write, hook] = *static_cast<const WriteHook*>(arg);
-  return write({str.data(), str.size()}, hook);
+  return write({.data = str.data(), .size = str.size()}, hook);
 }
 
 constexpr cpp::string_view MaybeNewline(PrintfNewline newline) {
@@ -28,7 +28,7 @@ constexpr cpp::string_view MaybeNewline(PrintfNewline newline) {
 
 }  // namespace
 
-int PrintfImpl(int (*write)(std::string_view str, void* hook), void* hook, std::span<char> buffer,
+int PrintfImpl(int (*write)(WrapperString str, void* hook), void* hook, std::span<char> buffer,
                PrintfNewline newline, const char* format, va_list args) {
   WriteHook write_hook = {.write = write, .hook = hook};
   Writer writer = make_writer(buffer.data(), buffer.size(),

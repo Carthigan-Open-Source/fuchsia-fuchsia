@@ -21,8 +21,8 @@ libc_test("unittests") {
 # These are referenced by StartCompilerAbi in one basic_abi libc_source_set()
 # and defined in a different basic_abi libc_source_set() for modularity.
 startup_relocate_symbols = [
-  "${libc_namespace}_StartupRelocateCreate",
-  "${libc_namespace}_StartupRelocateProtectRelro",
+  "${libc_asm_namespace}_StartupRelocateCreate",
+  "${libc_asm_namespace}_StartupRelocateProtectRelro",
 ]
 
 libc_source_set("shared-only") {
@@ -51,7 +51,7 @@ libc_source_set("static-pie-relocate") {
   basic_abi = true
   global_symbols = startup_relocate_symbols + [ "_ld_abi" ]
   undefined_symbols = [
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
 
     # These will be defined implicitly by the linker in the outer link.
     "_DYNAMIC",
@@ -221,12 +221,12 @@ source_set("headers") {
 # expected references from startup-random.cc are checked by each separate
 # hermetic link.  Both hermetic and non-hermetic users of startup-random.h need
 # deps on :startup-random just for the header visibility.
-startup_random_symbols = [ "${libc_namespace}_InitStartupRandom" ]
+startup_random_symbols = [ "${libc_asm_namespace}_InitStartupRandom" ]
 
 source_set("startup-random") {
   visibility = [ "../*" ]
   public = [ "startup-random.h" ]
-  deps = [ "..:asm-linkage" ]
+  public_deps = [ "..:asm-linkage" ]
 }
 
 libc_source_set("startup-random-impl") {
@@ -238,8 +238,8 @@ libc_source_set("startup-random-impl") {
 
   # These will be defined implicitly by the linker in the outer link.
   undefined_symbols = [
-    "__start_${libc_namespace}_StartupRandom",
-    "__stop_${libc_namespace}_StartupRandom",
+    "__start_${libc_asm_namespace}_StartupRandom",
+    "__stop_${libc_asm_namespace}_StartupRandom",
   ]
 
   # This helps the legacy C code call the function declared only in C++.
@@ -268,21 +268,21 @@ libc_source_set("startup-trampoline") {
   basic_abi = true
   global_symbols = [ "__libc_start_main" ]
   undefined_symbols = [
-                        "${libc_namespace}_SetStartHandles",
-                        "${libc_namespace}_gLog",
-                        "${libc_namespace}_start_main",
+                        "${libc_asm_namespace}_SetStartHandles",
+                        "${libc_asm_namespace}_gLog",
+                        "${libc_asm_namespace}_start_main",
                         "_zx_startup_get_handles",
                       ] + startup_relocate_symbols + startup_random_symbols
 
   undefined_symbols += [
     # TODO(https://fxbug.dev/349433421): These won't be used anymore when
     # ../threads:musl-tls is removed.
-    "${libc_namespace}_GetTlsLayout",
-    "${libc_namespace}_InitializeTls",
+    "${libc_asm_namespace}_GetTlsLayout",
+    "${libc_asm_namespace}_InitializeTls",
 
     # TODO(https://fxbug.dev/349433421): This won't be used anymore when
     # :musl-glue is removed.
-    "${libc_namespace}_InitialStackSize",
+    "${libc_asm_namespace}_InitialStackSize",
   ]
 
   sources = [ "startup-trampoline.S" ]
@@ -351,11 +351,11 @@ libc_source_set("processargs-get-handles") {
 
   basic_abi = true
   global_symbols = [
-    "${libc_namespace}_ProcessargsGetHandles",
+    "${libc_asm_namespace}_ProcessargsGetHandles",
     "_zx_startup_get_handles",
   ]
   undefined_symbols = [
-    "${libc_namespace}_gLog",
+    "${libc_asm_namespace}_gLog",
     "__libc",
   ]
 
@@ -390,7 +390,7 @@ libc_source_set("musl-glue") {
   visibility = [ ":*" ]
 
   basic_abi = true
-  global_symbols = [ "${libc_namespace}_InitialStackSize" ]
+  global_symbols = [ "${libc_asm_namespace}_InitialStackSize" ]
   undefined_symbols = [ "_dl_stack_size" ]
 
   sources = [ "musl-stack-size.cc" ]

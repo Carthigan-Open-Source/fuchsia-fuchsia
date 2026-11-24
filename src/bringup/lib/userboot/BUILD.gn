@@ -42,7 +42,7 @@ hermetic_source_set("startup") {
     "_zx_startup_preinit",
   ]
   undefined_symbols = libzircon_underscore_linkage_names + [
-                        "${libc_namespace}_gLog",
+                        "${libc_asm_namespace}_gLog",
                         "__cxa_atexit",
                         "__dso_handle",
                       ]

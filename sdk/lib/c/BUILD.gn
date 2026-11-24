@@ -149,6 +149,7 @@ config("testonly.config") {
     # libc code, it's not actually ambiguous what it means in the context of
     # which binary contained the symbol.  But using a separate name is clearer.
     "LIBC_NAMESPACE=$libc_test_namespace",
+    "LIBC_TESTONLY()=(1)",
   ]
 }
 
@@ -168,6 +169,7 @@ config("llvm-libc-public.config") {
     # those separate integrations are using subsets of what an eventual libc.a
     # could provide to those use cases.
     "LIBC_NAMESPACE=$libc_namespace",
+    "LIBC_TESTONLY()=(0)",
   ]
 }
 
@@ -631,6 +633,12 @@ source_set("asm-linkage") {
   visibility = [ "./*" ]
   public = [ "asm-linkage.h" ]
   public_deps = [ "//zircon/kernel/lib/arch:headers" ]
+  public_configs = [ ":asm-linkage.config" ]
+}
+
+config("asm-linkage.config") {
+  visibility = [ ":asm-linkage" ]
+  defines = [ "LIBC_ASM_NAMESPACE=$libc_asm_namespace" ]
 }
 
 source_set("weak") {
