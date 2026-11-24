@@ -95,12 +95,12 @@ mod everything {
         }
 
         /// Starts a new async task that watches the process lifecycle handle for a stop
-        /// instruction, and exits this process if/when such a signal is received.
+        /// instruction, and exits this process with code `0` if/when such a signal is received.
         pub fn watch_for_stop(&self) -> Result<(), Error> {
             let mut inner_guard = self.inner.lock();
             let lifecycle_handle = inner_guard.lifecycle_handle.take().ok_or_else(|| {
                 format_err!(
-                    "EscrowOperation::wait_for_stop called without setting lifecycle handle"
+                    "EscrowOperation::watch_for_stop called without setting lifecycle handle"
                 )
             })?;
             let (mut stream, control_handle) = lifecycle_handle.into_stream_and_control_handle();
@@ -111,18 +111,11 @@ mod everything {
                 };
                 match request {
                     flifecycle::LifecycleRequest::Stop { .. } => {
-                        // Component manager will never initiate escrow operations. If we're being
-                        // asked to stop, then it's not expected of us to escrow our handles. Had
-                        // we not asked for our process lifecycle handle then at this point we'd
-                        // have our process unceremoniously stopped, so it's fine to do the same
-                        // thing manually.
-                        //
-                        // We use exit code 1 because this function is only used by components that
-                        // would not otherwise have a process lifecycle handle were it not a
-                        // requirement for escrowing their state, and if they didn't have the
-                        // handle they'd be stopped by the ELF runner terminating their process,
-                        // which results in a non-zero exit code.
-                        process::exit(1);
+                        // Component manager never escrows state on Stop. Exit with code 0 so the
+                        // runner records a clean stop rather than a crash. Exit directly while
+                        // still holding the Lifecycle channel so the runner does not kill our job
+                        // before that exit code is recorded.
+                        process::exit(0);
                     }
                 }
             }));

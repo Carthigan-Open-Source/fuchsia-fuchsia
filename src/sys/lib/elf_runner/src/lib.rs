@@ -1952,11 +1952,13 @@ mod tests {
         .await;
     }
 
-    /// Creates start info for a component which runs immediately escrows its
-    /// outgoing directory and then exits.
-    pub fn immediate_escrow_startinfo(
+    /// Creates start info for the `immediate_escrow` test component, either
+    /// escrowing its outgoing directory immediately or passing
+    /// `--watch-for-stop` when `watch_for_stop` is true.
+    fn immediate_escrow_startinfo(
         outgoing_dir: ServerEnd<fio::DirectoryMarker>,
         runtime_dir: ServerEnd<fio::DirectoryMarker>,
+        watch_for_stop: bool,
     ) -> fcrunner::ComponentStartInfo {
         let ns = vec![
             pkg_dir_namespace_entry(),
@@ -1964,23 +1966,31 @@ mod tests {
             svc_dir_namespace_entry(),
         ];
 
+        let mut entries = Vec::new();
+        if watch_for_stop {
+            entries.push(fdata::DictionaryEntry {
+                key: "args".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::StrVec(vec![
+                    "--watch-for-stop".to_string(),
+                ]))),
+            });
+        }
+        entries.extend([
+            fdata::DictionaryEntry {
+                key: "binary".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::Str(
+                    "bin/immediate_escrow".to_string(),
+                ))),
+            },
+            fdata::DictionaryEntry {
+                key: "lifecycle.stop_event".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::Str("notify".to_string()))),
+            },
+        ]);
+
         fcrunner::ComponentStartInfo {
             resolved_url: Some("#meta/immediate_escrow_component.cm".to_string()),
-            program: Some(fdata::Dictionary {
-                entries: Some(vec![
-                    fdata::DictionaryEntry {
-                        key: "binary".to_string(),
-                        value: Some(Box::new(fdata::DictionaryValue::Str(
-                            "bin/immediate_escrow".to_string(),
-                        ))),
-                    },
-                    fdata::DictionaryEntry {
-                        key: "lifecycle.stop_event".to_string(),
-                        value: Some(Box::new(fdata::DictionaryValue::Str("notify".to_string()))),
-                    },
-                ]),
-                ..Default::default()
-            }),
+            program: Some(fdata::Dictionary { entries: Some(entries), ..Default::default() }),
             ns: Some(ns),
             outgoing_dir: Some(outgoing_dir),
             runtime_dir: Some(runtime_dir),
@@ -1996,7 +2006,7 @@ mod tests {
         let (outgoing_dir_client, outgoing_dir_server) =
             fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
         let (_, runtime_dir_server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
-        let start_info = immediate_escrow_startinfo(outgoing_dir_server, runtime_dir_server);
+        let start_info = immediate_escrow_startinfo(outgoing_dir_server, runtime_dir_server, false);
 
         let runner = new_elf_runner_for_test();
         let runner = runner.get_scoped_runner(ScopedPolicyChecker::new(
@@ -2024,6 +2034,35 @@ mod tests {
             }
             other => panic!("unexpected event result: {:?}", other),
         }
+
+        expect_on_stop(&mut event_stream, zx::sys::ZX_OK, Some(0)).await;
+        expect_channel_closed(&mut event_stream).await;
+    }
+
+    /// Test that a component using `EscrowOperation::watch_for_stop` exits cleanly
+    /// (`ZX_OK`, `exit_code = 0`) when stopped via `ComponentController.Stop`.
+    #[fuchsia::test]
+    async fn test_lifecycle_watch_for_stop_exits_cleanly() {
+        let (outgoing_dir_client, outgoing_dir_server) = create_endpoints::<fio::DirectoryMarker>();
+        let (_runtime_dir_client, runtime_dir_server) = create_endpoints::<fio::DirectoryMarker>();
+        let start_info = immediate_escrow_startinfo(outgoing_dir_server, runtime_dir_server, true);
+
+        let runner = new_elf_runner_for_test();
+        let runner = runner.get_scoped_runner(ScopedPolicyChecker::new(
+            Arc::new(SecurityPolicy::default()),
+            Moniker::root(),
+        ));
+        let (controller, server_controller) = create_proxy::<fcrunner::ComponentControllerMarker>();
+
+        runner.start(start_info, server_controller).await;
+
+        let mut event_stream = controller.take_event_stream();
+        expect_diagnostics_event(&mut event_stream).await;
+
+        fasync::OnSignals::new(&outgoing_dir_client, zx::Signals::CHANNEL_PEER_CLOSED)
+            .await
+            .expect("failed waiting for outgoing_dir close");
+        controller.stop().expect("stop request failed");
 
         expect_on_stop(&mut event_stream, zx::sys::ZX_OK, Some(0)).await;
         expect_channel_closed(&mut event_stream).await;
