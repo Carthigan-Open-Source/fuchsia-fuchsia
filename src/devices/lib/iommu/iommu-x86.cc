@@ -41,7 +41,7 @@ std::optional<cpp20::span<const T>> record_span(const TABLE* table) {
 // That is RECORD::Length is the length of each record. The provided func will be called on every
 // record that is found.
 template <typename RECORD, typename TABLE, typename FUNC>
-zx_status_t for_each_record(const TABLE* table, FUNC func) {
+zx_status_t for_each_record(const TABLE* table, const FUNC& func) {
   cpp20::span<const uint8_t> records;
   if (auto r = record_span<uint8_t>(table)) {
     records = std::move(*r);
@@ -70,8 +70,8 @@ zx_status_t for_each_record(const TABLE* table, FUNC func) {
 // Convenience wrapper around for_each_record that filters for the requested record type and calls
 // the provided func with a pointer to the correctly typed table.
 template <AcpiDmarType Type, typename F>
-zx_status_t for_each_dmar_of_type(const ACPI_TABLE_DMAR* dmar, F func) {
-  return for_each_record<ACPI_DMAR_HEADER>(dmar, [func](const ACPI_DMAR_HEADER* h) {
+zx_status_t for_each_dmar_of_type(const ACPI_TABLE_DMAR* dmar, const F& func) {
+  return for_each_record<ACPI_DMAR_HEADER>(dmar, [&func](const ACPI_DMAR_HEADER* h) {
     if (h->Type == Type) {
       if constexpr (Type == ACPI_DMAR_TYPE_HARDWARE_UNIT) {
         const ACPI_DMAR_HARDWARE_UNIT* r = reinterpret_cast<const ACPI_DMAR_HARDWARE_UNIT*>(h);
@@ -138,18 +138,19 @@ zx_status_t acpi_scope_to_desc(const ACPI_DMAR_DEVICE_SCOPE* acpi_scope,
 // Walks the given unit's scopes and calls the supplied closure on each of them. This can be used
 // on any TABLE where the records that follow it are scope records.
 template <typename TABLE, typename F>
-zx_status_t for_each_scope(const TABLE* unit, F func) {
-  return for_each_record<ACPI_DMAR_DEVICE_SCOPE>(unit, [func](const ACPI_DMAR_DEVICE_SCOPE* scope) {
-    zx_iommu_desc_intel_scope_t intel_scope;
-    zx_status_t status = acpi_scope_to_desc(scope, &intel_scope);
-    if (status == ZX_ERR_WRONG_TYPE) {
-      return ZX_ERR_NEXT;
-    }
-    if (status == ZX_OK) {
-      status = func(intel_scope);
-    }
-    return status;
-  });
+zx_status_t for_each_scope(const TABLE* unit, const F& func) {
+  return for_each_record<ACPI_DMAR_DEVICE_SCOPE>(
+      unit, [&func](const ACPI_DMAR_DEVICE_SCOPE* scope) {
+        zx_iommu_desc_intel_scope_t intel_scope;
+        zx_status_t status = acpi_scope_to_desc(scope, &intel_scope);
+        if (status == ZX_ERR_WRONG_TYPE) {
+          return ZX_ERR_NEXT;
+        }
+        if (status == ZX_OK) {
+          status = func(intel_scope);
+        }
+        return status;
+      });
 }
 
 bool scope_eq(const zx_iommu_desc_intel_scope_t* scope,
@@ -173,10 +174,10 @@ bool scope_eq(const zx_iommu_desc_intel_scope_t* scope,
 // regions. See CreateDesc for an explanation of scope_func.
 template <typename SCOPE_DESC, typename APPEND_MEM, typename APPEND_SCOPE>
 zx_status_t process_reserved_mem(const ACPI_TABLE_DMAR* table, uint16_t pci_segment,
-                                 bool whole_segment, SCOPE_DESC scope_func, APPEND_MEM append_mem,
-                                 APPEND_SCOPE append_scope) {
+                                 bool whole_segment, const SCOPE_DESC& scope_func,
+                                 APPEND_MEM append_mem, APPEND_SCOPE append_scope) {
   return for_each_dmar_of_type<ACPI_DMAR_TYPE_RESERVED_MEMORY>(
-      table, [pci_segment, whole_segment, scope_func, append_mem, append_scope](const auto* rec) {
+      table, [pci_segment, whole_segment, &scope_func, append_mem, append_scope](const auto* rec) {
         if (pci_segment != rec->Segment) {
           return ZX_ERR_NEXT;
         }
@@ -231,9 +232,10 @@ namespace x86 {
 // Processes enough of the tables to determine how big much memory we need to describe the
 // descriptor and allocates + fills in the basic information of the descriptor. See CreateDesc for
 // an explanation of ScopeFunc.
-template <typename F>
-zx_status_t IommuDesc::AllocDesc(const ACPI_TABLE_DMAR* table, uint16_t pci_segment,
-                                 bool whole_segment, F scope_func) {
+zx_status_t IommuDesc::AllocDesc(
+    const ACPI_TABLE_DMAR* table, uint16_t pci_segment, bool whole_segment,
+    const fit::function<
+        zx_status_t(fit::function<zx_status_t(const zx_iommu_desc_intel_scope_t&)>)>& scope_func) {
   size_t num_scopes = 0;
   zx_status_t status = scope_func([&num_scopes](const auto& scope) {
     num_scopes++;
@@ -275,9 +277,10 @@ zx_status_t IommuDesc::AllocDesc(const ACPI_TABLE_DMAR* table, uint16_t pci_segm
 // zx_status_t (*scope_func)(zx_status_t(*scope_callback)(zx_iommu_desc_intel_scope_t &scope))
 // This provides an abstract way to 'do something for every scope' where finding scopes is itself
 // something we want to be abstract over.
-template <typename F>
-zx_status_t IommuDesc::CreateDesc(const ACPI_TABLE_DMAR* table, uint64_t base, uint16_t pci_segment,
-                                  bool whole_segment, F scope_func) {
+zx_status_t IommuDesc::CreateDesc(
+    const ACPI_TABLE_DMAR* table, uint64_t base, uint16_t pci_segment, bool whole_segment,
+    const fit::function<
+        zx_status_t(fit::function<zx_status_t(const zx_iommu_desc_intel_scope_t&)>)>& scope_func) {
   zx_status_t status = AllocDesc(table, pci_segment, whole_segment, scope_func);
   if (status != ZX_OK) {
     return status;
@@ -287,14 +290,13 @@ zx_status_t IommuDesc::CreateDesc(const ACPI_TABLE_DMAR* table, uint64_t base, u
   desc->register_base = base;
   desc->pci_segment = pci_segment;
 
-  size_t scopes_found = 0;
   auto scopes = Scopes();
-  status = scope_func([&scopes, &scopes_found](const auto& scope) {
-    if (scopes_found > scopes.size()) {
+  status = scope_func([&scopes](const auto& scope) {
+    if (scopes.empty()) {
       return ZX_ERR_BUFFER_TOO_SMALL;
     }
-    scopes[scopes_found] = scope;
-    scopes_found++;
+    scopes.front() = scope;
+    scopes = scopes.subspan(1);
     return ZX_ERR_NEXT;
   });
 

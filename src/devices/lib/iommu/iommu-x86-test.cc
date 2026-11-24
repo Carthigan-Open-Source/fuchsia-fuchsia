@@ -138,6 +138,13 @@ class IommuTest : public zxtest::Test {
       CompareScope(*it1, *it2);
     }
   }
+  zx_status_t CreateDesc(
+      IommuDesc *desc, const ACPI_TABLE_DMAR *table, uint64_t base, uint16_t pci_segment,
+      bool whole_segment,
+      const fit::function<zx_status_t(
+          fit::function<zx_status_t(const zx_iommu_desc_intel_scope_t &)>)> &scope_func) {
+    return desc->CreateDesc(table, base, pci_segment, whole_segment, scope_func);
+  }
   void CompareDesc(IommuDesc &desc, const Desc &expected) {
     zx_iommu_desc_intel_t *raw_desc = desc.RawDesc();
     EXPECT_EQ(raw_desc->register_base, expected.data.base);
@@ -287,6 +294,30 @@ TEST_F(IommuTest, NoMatchingReservedScopes) {
       {hu0, {scope0}, {}},
   };
   ASSERT_NO_FATAL_FAILURE(RunTest(dmar.Build(), expected));
+}
+
+TEST_F(IommuTest, ScopeBufferTooSmall) {
+  DmarBuilder dmar;
+  const ACPI_TABLE_DMAR *table = dmar.Build();
+
+  IommuDesc desc;
+  size_t pass = 0;
+  auto scope_func = [&pass](auto callback) -> zx_status_t {
+    pass++;
+    const size_t count = (pass == 1) ? 1 : 2;
+    for (size_t i = 0; i < count; i++) {
+      zx_iommu_desc_intel_scope_t scope = {};
+      zx_status_t status = callback(scope);
+      if (status != ZX_ERR_NEXT) {
+        return status;
+      }
+    }
+    return ZX_OK;
+  };
+
+  EXPECT_STATUS(CreateDesc(&desc, table, 0xFEDA0000, 0, false, std::move(scope_func)),
+                ZX_ERR_BUFFER_TOO_SMALL);
+  EXPECT_EQ(pass, 2);
 }
 
 }  // namespace x86

@@ -60,13 +60,15 @@ class IommuDesc {
   // Give the unit test code access.
   friend IommuTest;
 
-  template <typename F>
-  zx_status_t CreateDesc(const ACPI_TABLE_DMAR* table, uint64_t base, uint16_t pci_segment,
-                         bool whole_segment, F scope_func);
+  zx_status_t CreateDesc(
+      const ACPI_TABLE_DMAR* table, uint64_t base, uint16_t pci_segment, bool whole_segment,
+      const fit::function<
+          zx_status_t(fit::function<zx_status_t(const zx_iommu_desc_intel_scope_t&)>)>& scope_func);
 
-  template <typename F>
-  zx_status_t AllocDesc(const ACPI_TABLE_DMAR* table, uint16_t pci_segment, bool whole_segment,
-                        F scope_func);
+  zx_status_t AllocDesc(
+      const ACPI_TABLE_DMAR* table, uint16_t pci_segment, bool whole_segment,
+      const fit::function<
+          zx_status_t(fit::function<zx_status_t(const zx_iommu_desc_intel_scope_t&)>)>& scope_func);
 
   cpp20::span<uint8_t> ReservedMem() {
     // The reserved memory information starts at the end of the scopes.
