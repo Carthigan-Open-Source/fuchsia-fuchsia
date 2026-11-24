@@ -303,14 +303,20 @@ impl<'de> fidl_next::Decoder<'de> for RecvBufferDecoder<'de> {
 
 impl fidl_next::decoder::InternalHandleDecoder for RecvBufferDecoder<'_> {
     fn __internal_take_handles(&mut self, count: usize) -> Result<(), fidl_next::DecodeError> {
+        if count == 0 {
+            return Ok(());
+        }
         let Some(handles) = self.buffer.message.as_mut().and_then(Message::handles_mut) else {
             return Err(fidl_next::DecodeError::InsufficientHandles);
         };
-        if handles.len() < self.handle_offset + count {
+        if count > handles.len() - self.handle_offset {
             return Err(fidl_next::DecodeError::InsufficientHandles);
         }
-        let pos = self.handle_offset;
-        self.handle_offset = pos + count;
+        let end = self.handle_offset + count;
+        for handle in &mut handles[self.handle_offset..end] {
+            drop(handle.take());
+        }
+        self.handle_offset = end;
         Ok(())
     }
 
@@ -497,5 +503,123 @@ impl<D: OnDispatcher + 'static> HasExecutor for DriverChannel<D> {
 
     fn executor(&self) -> Self::Executor {
         FidlExecutor::from(self.dispatcher.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl_next::decoder::InternalHandleDecoder as _;
+    use fidl_next::fuchsia::HandleDecoder as _;
+    use fidl_next::{DecodeError, Decoder as _};
+
+    fn is_peer_closed(channel: &zx::Channel) -> bool {
+        channel
+            .wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result()
+            == Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+    }
+
+    fn recv_buffer_with_channels(channels: Vec<zx::Channel>) -> RecvBuffer {
+        let arena = Arena::new();
+        let handles: Vec<Option<MixedHandle>> =
+            channels.into_iter().map(|c| MixedHandle::from_zircon_handle(c.into())).collect();
+        let handles = arena.insert_boxed_slice(handles.into_boxed_slice());
+        RecvBuffer { message: Some(Message::new(&arena, None, Some(handles))) }
+    }
+
+    #[test]
+    fn take_zero_handles_without_handle_buffer() {
+        let arena = Arena::new();
+        let mut recv = RecvBuffer { message: Some(Message::new(&arena, None, None)) };
+        let mut decoder = recv.as_decoder();
+
+        decoder.__internal_take_handles(0).unwrap();
+        assert_eq!(decoder.__internal_handles_remaining(), 0);
+        decoder.finish().unwrap();
+        assert!(matches!(
+            decoder.__internal_take_handles(1),
+            Err(DecodeError::InsufficientHandles)
+        ));
+    }
+
+    #[test]
+    fn take_handles_drops_skipped_handles_and_preserves_taken_on_commit() {
+        let (c1, c1_peer) = zx::Channel::create();
+        let (c2, c2_peer) = zx::Channel::create();
+        let mut recv = recv_buffer_with_channels(vec![c1, c2]);
+
+        let taken_channel = {
+            let mut decoder = recv.as_decoder();
+            let raw_c1 = decoder.take_raw_handle().unwrap();
+            decoder.__internal_take_handles(1).unwrap();
+            assert!(is_peer_closed(&c2_peer), "skipped handle must be closed immediately");
+            assert!(!is_peer_closed(&c1_peer), "taken handle must remain open");
+
+            decoder.commit();
+            decoder.finish().unwrap();
+
+            // SAFETY: `raw_c1` was transferred from `recv` by `take_raw_handle` + `commit`.
+            zx::Channel::from(unsafe { zx::NullableHandle::from_raw(raw_c1) })
+        };
+
+        drop(recv);
+        assert!(
+            !is_peer_closed(&c1_peer),
+            "dropping committed RecvBuffer must not close transferred handle"
+        );
+        drop(taken_channel);
+        assert!(is_peer_closed(&c1_peer), "dropping reconstructed channel must close handle");
+    }
+
+    #[test]
+    fn partial_decode_failure_drops_taken_skipped_and_remaining_handles() {
+        let (c1, c1_peer) = zx::Channel::create();
+        let (c2, c2_peer) = zx::Channel::create();
+        let (c3, c3_peer) = zx::Channel::create();
+        let mut recv = recv_buffer_with_channels(vec![c1, c2, c3]);
+
+        {
+            let mut decoder = recv.as_decoder();
+            let _raw_c1 = decoder.take_raw_handle().unwrap();
+            decoder.__internal_take_handles(1).unwrap();
+            assert!(is_peer_closed(&c2_peer), "skipped handle must be closed");
+            assert!(!is_peer_closed(&c1_peer), "uncommitted taken handle still owned by buffer");
+            assert!(!is_peer_closed(&c3_peer), "remaining handle still owned by buffer");
+            // Drop decoder without calling `commit()`, simulating a decode error.
+        }
+
+        drop(recv);
+        assert!(is_peer_closed(&c1_peer), "taken handle must be closed on uncommitted drop");
+        assert!(is_peer_closed(&c2_peer), "skipped handle must remain closed without double-drop");
+        assert!(is_peer_closed(&c3_peer), "remaining handle must be closed on drop");
+    }
+
+    #[test]
+    fn take_handles_out_of_bounds_and_overflow() {
+        let (c1, c1_peer) = zx::Channel::create();
+        let mut recv = recv_buffer_with_channels(vec![c1]);
+
+        {
+            let mut decoder = recv.as_decoder();
+            assert!(matches!(
+                decoder.__internal_take_handles(2),
+                Err(DecodeError::InsufficientHandles)
+            ));
+            assert!(matches!(
+                decoder.__internal_take_handles(usize::MAX),
+                Err(DecodeError::InsufficientHandles)
+            ));
+            assert_eq!(decoder.__internal_handles_remaining(), 1);
+            assert!(!is_peer_closed(&c1_peer), "failed take must not drop handle");
+
+            decoder.__internal_take_handles(1).unwrap();
+            assert!(matches!(
+                decoder.__internal_take_handles(usize::MAX),
+                Err(DecodeError::InsufficientHandles)
+            ));
+        }
+
+        assert!(is_peer_closed(&c1_peer));
     }
 }
