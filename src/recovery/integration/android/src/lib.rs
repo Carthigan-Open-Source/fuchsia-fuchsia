@@ -35,6 +35,12 @@ use zerocopy::IntoBytes as _;
 const EXECUTOR_FLUSH_ROUNDS: usize = 4;
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: usize = 7;
 
+#[derive(Debug)]
+enum AdbEvent {
+    SetSystemType(fadb::SystemType),
+    Closed,
+}
+
 struct TestEnvBuilder {
     recovery_args: String,
     use_fake_clock: bool,
@@ -79,7 +85,7 @@ impl TestEnvBuilder {
         })));
 
         let (factory_reset_sender, factory_reset_receiver) = mpsc::channel(1);
-        let (adb_system_type_sender, adb_system_type_receiver) = mpsc::unbounded();
+        let (adb_event_sender, adb_event_receiver) = mpsc::unbounded();
         let (input_reader_sender, input_reader_receiver) = mpsc::unbounded();
         let (blob_mount_sender, blob_mount_receiver) = mpsc::unbounded();
         let hold_blob_mount = self.hold_blob_mount;
@@ -118,17 +124,19 @@ impl TestEnvBuilder {
                     }
                 }),
                 fadb::StateControllerMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: fadb::StateControllerRequestStream| {
-                    let adb_system_type_sender = adb_system_type_sender.clone();
+                    let adb_event_sender = adb_event_sender.clone();
                     async move {
                         while let Some(Ok(request)) = stream.next().await {
                             match request {
                                 fadb::StateControllerRequest::SetSystemType { system_type, responder } => {
                                     responder.send(Ok(())).unwrap();
-                                    let _ = adb_system_type_sender.unbounded_send(system_type);
+                                    let _ = adb_event_sender
+                                        .unbounded_send(AdbEvent::SetSystemType(system_type));
                                 }
                                 _ => {}
                             }
                         }
+                        let _ = adb_event_sender.unbounded_send(AdbEvent::Closed);
                     }
                 }),
                 RecoveryMarker::PROTOCOL_NAME => vfs::service::host(move |mut stream: RecoveryRequestStream| {
@@ -329,7 +337,7 @@ impl TestEnvBuilder {
             mount_called,
             reboot_receiver,
             factory_reset_receiver,
-            adb_system_type_receiver,
+            adb_event_receiver,
             blob_mount_receiver,
             input_reader_receiver,
             input_reader_stream: None,
@@ -343,7 +351,7 @@ struct TestEnv {
     mount_called: Arc<AtomicU32>,
     reboot_receiver: mpsc::UnboundedReceiver<ShutdownOptions>,
     factory_reset_receiver: mpsc::Receiver<FactoryResetRequest>,
-    adb_system_type_receiver: mpsc::UnboundedReceiver<fadb::SystemType>,
+    adb_event_receiver: mpsc::UnboundedReceiver<AdbEvent>,
     blob_mount_receiver: mpsc::UnboundedReceiver<RecoveryMountSystemBlobVolumeResponder>,
     input_reader_receiver: mpsc::UnboundedReceiver<finput::InputReportsReaderV2RequestStream>,
     input_reader_stream: Option<finput::InputReportsReaderV2RequestStream>,
@@ -372,7 +380,22 @@ impl TestEnv {
     }
 
     async fn wait_for_adb_system_type(&mut self) -> fadb::SystemType {
-        self.adb_system_type_receiver.next().await.expect("wait for adb system type")
+        match self.adb_event_receiver.next().await.expect("wait for adb system type") {
+            AdbEvent::SetSystemType(system_type) => system_type,
+            AdbEvent::Closed => panic!("adb state controller closed before SetSystemType"),
+        }
+    }
+
+    // Wait for `system_recovery` to drop its `StateController` proxy after `run_sideload`
+    // finishes `SetSystemType(Recovery)`. Because `system_recovery` runs on Carnelian's
+    // single-threaded executor with no `.await` between that drop and queueing
+    // `RecoveryMessages::TaskDone`, any input report sent afterwards is queued strictly after
+    // `TaskDone`.
+    async fn wait_for_adb_state_controller_closed(&mut self) {
+        match self.adb_event_receiver.next().await.expect("wait for adb state controller closed") {
+            AdbEvent::Closed => {}
+            other => panic!("expected adb state controller close, got {other:?}"),
+        }
     }
 
     async fn wait_for_blob_mount_request(&mut self) -> RecoveryMountSystemBlobVolumeResponder {
@@ -477,6 +500,7 @@ async fn test_sideload_from_menu() {
     let () = env.updater_proxy().update("https://fuchsia.com/ota_manifest").await.unwrap();
     assert_eq!(env.mount_called(), 1);
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
@@ -519,12 +543,13 @@ async fn test_sideload_timeout() {
         .expect("advance fidl")
         .expect("advance 4 minutes");
     env.flush_recovery_executor().await;
-    assert!(env.adb_system_type_receiver.try_recv().is_err());
+    assert!(env.adb_event_receiver.try_recv().is_err());
 
     fast_forward_fake_clock(&fake_clock).await;
 
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
     fake_clock.pause().await.expect("pause fake clock");
+    env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
     let err = env
         .updater_proxy()
@@ -571,6 +596,7 @@ async fn test_sideload_timeout_from_menu() {
 
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
     fake_clock.pause().await.expect("pause fake clock");
+    env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
     assert_eq!(env.mount_called(), 0);
     assert!(env.reboot_receiver.try_recv().is_err());
@@ -627,6 +653,7 @@ async fn test_power_button_count_resets_on_other_button() {
     fast_forward_fake_clock(&fake_clock).await;
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
     fake_clock.pause().await.expect("pause fake clock");
+    env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
 
     // Pressing Power once on the timeout confirmation screen should dismiss back to the main menu
@@ -684,6 +711,7 @@ async fn test_power_button_ignored_during_sideload_update() {
     mount_responder.send(Err(zx::Status::INTERNAL.into_raw())).unwrap();
     let () = update_future.await.unwrap();
     assert_eq!(env.wait_for_adb_system_type().await, fadb::SystemType::Recovery);
+    env.wait_for_adb_state_controller_closed().await;
     env.flush_recovery_executor().await;
     assert!(env.reboot_receiver.try_recv().is_err());
 
