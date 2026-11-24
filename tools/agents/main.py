@@ -8,8 +8,13 @@
 import argparse
 import sys
 from collections.abc import Sequence
+from typing import Callable
 
 from agents.commands import setup
+
+
+class _MainArgs(argparse.Namespace):
+    func: Callable[[argparse.Namespace], int] | None = None
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -33,13 +38,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
-    args = parser.parse_args(argv)
-    func = getattr(args, "func", None)
-    if func is None:
+    args = parser.parse_args(argv, namespace=_MainArgs())
+    if args.func is None:
         parser.print_help(sys.stderr)
         return 1
 
-    return func(args)
+    return args.func(args)
 
 
 if __name__ == "__main__":
