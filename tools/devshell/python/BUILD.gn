@@ -4,15 +4,12 @@
 
 group("tests") {
   testonly = true
-  deps = [
-    "status:tests",
-    "test-category:tests",
-  ]
+  deps = [ "test-category:tests" ]
 }
 
 group("install") {
   deps = [
-    "status:install",
+    "status($host_toolchain)",
     "system-status:install",
     "test-category:install",
   ]

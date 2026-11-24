@@ -47,6 +47,7 @@ test_suite(
         "//tools/debug/symbolize:symbolize_tests",
         "//tools/devshell/contrib:host_tests",
         "//tools/devshell/host_tools:host_tests",
+        "//tools/devshell/python/status:host_tests",
         "//tools/devshell/python/system-status:host_tests",
         "//tools/devshell/worktree:host_tests",
         "//tools/directory_owners:directory_owners_tests",
