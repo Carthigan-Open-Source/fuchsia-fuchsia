@@ -693,9 +693,11 @@ zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_c
     }
     executor_.run_until_idle();
     {
+      // ERDP[3] (EHB, RW1C) and ERDP[2:0] (DESI) reside in the low Dword (+0x0), so Write64Reg's
+      // final low-Dword store latches pointer, DESI, and EHB together.
       fbl::AutoLock l(&segment_mutex_);
-      erdp_reg_ =
-          erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1).WriteTo(mmio_);
+      erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1);
+      hci_->Write64Reg(mmio_, erdp_reg_);
     }
     last_phys = erdp_phys_;
     async_id_.emplace(TRACE_NONCE());
@@ -713,8 +715,8 @@ zx_status_t EventRing::HandleIRQ() {
   auto update_inspect_data = fit::defer([&processed_trbs, this] {
     if (processed_trbs == 0) {
       fbl::AutoLock l(&segment_mutex_);
-      erdp_reg_ =
-          erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1).WriteTo(mmio_);
+      erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1);
+      hci_->Write64Reg(mmio_, erdp_reg_);
     }
     iman_reg_.set_IP(0).set_IE(1).WriteTo(mmio_);
     total_event_trbs_.Add(processed_trbs);

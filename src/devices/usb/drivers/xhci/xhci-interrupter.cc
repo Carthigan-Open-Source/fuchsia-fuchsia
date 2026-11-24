@@ -78,12 +78,15 @@ zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset, fdf::MmioVie
     start_completion->Signal();
   });
 
-  ERDP erdp = ERDP::Get(offset, interrupter_).ReadFrom(&mmio_view);
-  erdp.set_reg_value(event_ring_.erdp_phys());
-  erdp.WriteTo(&mmio_view);
-  ERSTBA ba = ERSTBA::Get(offset, interrupter_).ReadFrom(&mmio_view);
+  // Initialize ERDP before ERSTBA because writing ERSTBA_LO (+0x30) enables the Event Ring State
+  // Machine and triggers an immediate ERST DMA fetch using ERSTBA_HI (+0x34) (xHCI 1.2 4.9.4).
+  hci_->Write64Reg(
+      &mmio_view,
+      ERDP::Get(offset, interrupter_).ReadFrom(&mmio_view).set_reg_value(event_ring_.erdp_phys()));
   // This enables the interrupter
-  ba.set_Pointer(event_ring_.erst()).WriteTo(&mmio_view);
+  hci_->Write64Reg(
+      &mmio_view,
+      ERSTBA::Get(offset, interrupter_).ReadFrom(&mmio_view).set_Pointer(event_ring_.erst()));
   // TODO(https://fxbug.dev/42105800): See https://fxbug.dev/42105800.  Get rid of this.  For now we
   // need thread priorities so that realtime transactions use the completer which ends up getting
   // realtime latency guarantees.

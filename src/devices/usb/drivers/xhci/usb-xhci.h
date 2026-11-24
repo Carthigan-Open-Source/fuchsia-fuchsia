@@ -344,6 +344,31 @@ class UsbXhci : public fdf::DriverBase2,
   // Indicates whether or not the controller supports cache coherency
   // for transfers.
   bool HasCoherentCache() const { return has_coherent_cache_; }
+
+  // Per the Intel xHCI 1.2 Specification, Section 5.1 (Register Conventions)
+  // (https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+  // 64-bit address registers (CRCR in Section 5.4.5, DCBAAP in Section 5.4.6, ERSTBA in Section
+  // 5.5.2.3.2, and ERDP in Section 5.5.2.3.3) are normally written with Qword accesses when
+  // HCCPARAMS1.AC64 = 1 (retained for coherent PCI controllers). However, non-coherent platform
+  // controllers using Synopsys DWC3 / DWC_usb31 sit
+  // behind a 32-bit internal CSR bridge that downsizes an AArch64 64-bit store into LO (+0x0)
+  // followed by HI (+0x4), latching the 64-bit pointer on the LO write while HI is still stale.
+  // Issue two ordered 32-bit stores with HI (+0x4) before LO (+0x0) so physical addresses >= 4 GiB
+  // are never truncated.
+  template <typename RegType>
+  void Write64Reg(fdf::MmioBuffer* mmio, RegType reg) const {
+    static_assert(sizeof(typename RegType::ValueType) == sizeof(uint64_t),
+                  "Write64Reg requires a 64-bit hwreg register");
+    if (!HasCoherentCache()) {
+      const uint64_t val = reg.reg_value();
+      mmio->Write32(static_cast<uint32_t>(val >> 32u), reg.reg_addr() + sizeof(uint32_t));
+      mmio->Write32(static_cast<uint32_t>(val), reg.reg_addr());
+    } else {
+      reg.WriteTo(mmio);
+    }
+  }
+
+  void SetHasCoherentCacheForTesting(bool coherent) { has_coherent_cache_ = coherent; }
   // Indicates whether or not the controller has a cache coherent state.
   // Currently, this is the same as HasCoherentCache, but the spec
   // leaves open the possibility that a controller may have a coherent cache,

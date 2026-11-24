@@ -93,13 +93,12 @@ class FakeDevice {
     constexpr auto kUsbCmd = 7 * sizeof(uint32_t);
     constexpr auto kUsbSts = 8 * sizeof(uint32_t);
     constexpr auto kUsbPageSize = 9 * sizeof(uint32_t);
-    constexpr auto kConfig = 14 * sizeof(uint32_t);
-    constexpr auto kCrCr = 13 * sizeof(uint32_t);
-    constexpr auto kDcbaa = 19 * sizeof(uint32_t);
+    constexpr uint8_t kCapLength = 0x1c;
+    const auto kConfig = CONFIG::Get(kCapLength).addr();
+    const auto kCrCr = CRCR::Get(kCapLength).addr();
+    const auto kDcbaa = DCBAAP::Get(kCapLength).addr();
     constexpr auto kDoorbellBase = 1024 * sizeof(uint32_t);
     constexpr auto kImodi = 457 * sizeof(uint32_t);
-
-    constexpr uint8_t kCapLength = 0x1c;
 
     region_.emplace(sizeof(uint32_t), 2048);
 
@@ -197,15 +196,11 @@ class FakeDevice {
       slots_enabled_ = config.MaxSlotsEn();
     });
 
-    region()[kCrCr].SetWriteCallback([=](uint64_t value) {
-      CRCR cr = CRCR::Get(kCapLength).FromValue(value);
-      crcr_ = reinterpret_cast<zx_paddr_t>(cr.PTR());
+    BindSplit64Reg(region(), kCrCr, &crcr_reg_, [this](uint64_t full) {
+      crcr_reg_.value = reinterpret_cast<zx_paddr_t>(CRCR::Get(kCapLength).FromValue(full).PTR());
     });
-
-    region()[kDcbaa].SetReadCallback([=]() { return dcbaa_; });
-    region()[kDcbaa].SetWriteCallback([=](uint64_t value) {
-      auto val = DCBAAP::Get(kCapLength).FromValue(value);
-      dcbaa_ = val.PTR();
+    BindSplit64Reg(region(), kDcbaa, &dcbaa_reg_, [this](uint64_t full) {
+      dcbaa_reg_.value = DCBAAP::Get(kCapLength).FromValue(full).PTR();
     });
     doorbell_callback_ = [](uint8_t doorbell, uint8_t target) {};
     for (size_t i = 0; i <= 64; i++) {
@@ -245,9 +240,21 @@ class FakeDevice {
 
   void set_max_slots(uint8_t max_slots) { max_slots_ = max_slots; }
 
-  zx_paddr_t dcbaa_phys() const { return dcbaa_; }
+  zx_paddr_t dcbaa_phys() const { return dcbaa_reg_.value; }
+  zx_paddr_t crcr_phys() const { return crcr_reg_.value; }
+  uint32_t dcbaa_hi() const { return dcbaa_reg_.hi; }
+  uint32_t crcr_hi() const { return crcr_reg_.hi; }
+  bool dcbaa_hi_pending() const { return dcbaa_reg_.hi_pending; }
+  bool crcr_hi_pending() const { return crcr_reg_.hi_pending; }
+  bool dcbaa_wrote_hi_before_lo() const { return dcbaa_reg_.wrote_hi_before_lo; }
+  bool crcr_wrote_hi_before_lo() const { return crcr_reg_.wrote_hi_before_lo; }
 
-  FakeTRB* crcr() { return FakeTRB::get(crcr_); }
+  void Reset64BitWriteTracking() {
+    crcr_reg_.ResetTracking();
+    dcbaa_reg_.ResetTracking();
+  }
+
+  FakeTRB* crcr() const { return FakeTRB::get(crcr_reg_.value); }
 
   void set_max_scratchpad_buffers(uint8_t low, uint8_t high) {
     max_scratchpad_buffers_low_ = low;
@@ -275,8 +282,8 @@ class FakeDevice {
   uint8_t max_scratchpad_buffers_high_ = 0;
   usb_speed_t port_speeds_[kMaxPorts] = {};
   uint32_t slots_enabled_ = 0;
-  zx_paddr_t crcr_ = 0;
-  zx_paddr_t dcbaa_ = 0;
+  Split64Reg crcr_reg_;
+  Split64Reg dcbaa_reg_;
   uint16_t imodi_;
   fit::function<void(uint8_t, uint8_t)> doorbell_callback_;
 };
@@ -5375,6 +5382,76 @@ TEST_F(XhciMmioHarness, SetBusInterfaceNullFencesInFlightDdkCallback) {
   // ddk_interaction_dispatcher_ returns cleanly without blocking or crashing.
   xhci->UsbHciSetBusInterface(nullptr);
   EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+}
+
+TEST_F(XhciMmioHarness, Writes64BitDmaPointersHiBeforeLoOnNonCoherentPlatform) {
+  fdf::MmioBuffer mmio =
+      driver_test().RunInEnvironmentTypeContext<fdf::MmioBuffer>([](XhciTestEnvironment& env) {
+        EXPECT_TRUE(env.fake_device().dcbaa_wrote_hi_before_lo());
+        EXPECT_TRUE(env.fake_device().crcr_wrote_hi_before_lo());
+        EXPECT_FALSE(env.fake_device().dcbaa_hi_pending());
+        EXPECT_FALSE(env.fake_device().crcr_hi_pending());
+        EXPECT_NE(env.fake_device().dcbaa_phys(), 0u);
+        EXPECT_NE(env.fake_device().crcr(), nullptr);
+        return env.fake_device().mmio();
+      });
+
+  UsbXhci* xhci = driver_test().driver();
+  constexpr uint8_t kCapLength = 0x1c;
+  constexpr zx_paddr_t kHighDcbaa = 0x8'1234'5640ULL;
+  constexpr zx_paddr_t kHighCrcr = 0x9'ABCD'EF40ULL;
+
+  // Non-coherent platform controller writes HI (+0x4) before LO (+0x0) for addresses > 4 GiB.
+  driver_test().RunInEnvironmentTypeContext(
+      [](XhciTestEnvironment& env) { env.fake_device().Reset64BitWriteTracking(); });
+  xhci->Write64Reg(&mmio, DCBAAP::Get(kCapLength).FromValue(0).set_PTR(kHighDcbaa));
+  xhci->Write64Reg(&mmio, CRCR::Get(kCapLength).FromValue(0).set_PTR(kHighCrcr));
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    EXPECT_TRUE(env.fake_device().dcbaa_wrote_hi_before_lo());
+    EXPECT_FALSE(env.fake_device().dcbaa_hi_pending());
+    EXPECT_EQ(env.fake_device().dcbaa_hi(), 0x8u);
+    EXPECT_EQ(env.fake_device().dcbaa_phys(), kHighDcbaa);
+
+    EXPECT_TRUE(env.fake_device().crcr_wrote_hi_before_lo());
+    EXPECT_FALSE(env.fake_device().crcr_hi_pending());
+    EXPECT_EQ(env.fake_device().crcr_hi(), 0x9u);
+    EXPECT_EQ(env.fake_device().crcr_phys(), kHighCrcr);
+  });
+
+  // Coherent controller retains single 64-bit Qword store (HI register is not written separately),
+  // and a subsequent < 4 GiB 64-bit Qword write without Reset64BitWriteTracking() does not merge
+  // stale |hi| from the prior non-coherent write.
+  auto restore_coherency =
+      fit::defer([xhci] { xhci->SetHasCoherentCacheForTesting(/*coherent=*/false); });
+  xhci->SetHasCoherentCacheForTesting(/*coherent=*/true);
+  constexpr zx_paddr_t kCoherentDcbaa = 0xA'2233'4440ULL;
+  constexpr zx_paddr_t kCoherentCrcr = 0xB'5566'7740ULL;
+  driver_test().RunInEnvironmentTypeContext(
+      [](XhciTestEnvironment& env) { env.fake_device().Reset64BitWriteTracking(); });
+  xhci->Write64Reg(&mmio, DCBAAP::Get(kCapLength).FromValue(0).set_PTR(kCoherentDcbaa));
+  xhci->Write64Reg(&mmio, CRCR::Get(kCapLength).FromValue(0).set_PTR(kCoherentCrcr));
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    EXPECT_FALSE(env.fake_device().dcbaa_wrote_hi_before_lo());
+    EXPECT_FALSE(env.fake_device().dcbaa_hi_pending());
+    EXPECT_EQ(env.fake_device().dcbaa_hi(), 0u);
+    EXPECT_EQ(env.fake_device().dcbaa_phys(), kCoherentDcbaa);
+
+    EXPECT_FALSE(env.fake_device().crcr_wrote_hi_before_lo());
+    EXPECT_FALSE(env.fake_device().crcr_hi_pending());
+    EXPECT_EQ(env.fake_device().crcr_hi(), 0u);
+    EXPECT_EQ(env.fake_device().crcr_phys(), kCoherentCrcr);
+  });
+
+  xhci->SetHasCoherentCacheForTesting(/*coherent=*/false);
+  xhci->Write64Reg(&mmio, DCBAAP::Get(kCapLength).FromValue(0).set_PTR(kHighDcbaa));
+  xhci->SetHasCoherentCacheForTesting(/*coherent=*/true);
+  constexpr zx_paddr_t kLowCoherentDcbaa = 0x0'2233'4440ULL;
+  xhci->Write64Reg(&mmio, DCBAAP::Get(kCapLength).FromValue(0).set_PTR(kLowCoherentDcbaa));
+  driver_test().RunInEnvironmentTypeContext([&](XhciTestEnvironment& env) {
+    EXPECT_FALSE(env.fake_device().dcbaa_wrote_hi_before_lo());
+    EXPECT_FALSE(env.fake_device().dcbaa_hi_pending());
+    EXPECT_EQ(env.fake_device().dcbaa_phys(), kLowCoherentDcbaa);
+  });
 }
 }  // namespace
 

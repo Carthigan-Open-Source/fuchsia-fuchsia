@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
+#include <lib/fit/defer.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
 
@@ -208,6 +209,8 @@ class EventRingTestConfig final {
 
 class EventRingHarness : public ::testing::Test {
  public:
+  static constexpr uint32_t kFakeRuntimeOffset = 0x2000;
+
   EventRingHarness() : trb_context_allocator_(-1, true) {}
   void SetUp() override {
     // Globals
@@ -229,14 +232,21 @@ class EventRingHarness : public ::testing::Test {
     });
 
     // Core registers
-    (*region_)[kRuntimeRegisterOffset].SetReadCallback([=]() { return 0x2000; });
-    (*region_)[kErdp].SetReadCallback([=]() { return erdp_; });
-    (*region_)[kErdp].SetWriteCallback([=](uint64_t value) {
+    const auto kRtOffset = RuntimeRegisterOffset::Get().FromValue(kFakeRuntimeOffset);
+    const auto kErstba1 = ERSTBA::Get(kRtOffset, 1).addr();
+    const auto kErdp1 = ERDP::Get(kRtOffset, 1).addr();
+    (*region_)[kRuntimeRegisterOffset].SetReadCallback([] { return kFakeRuntimeOffset; });
+
+    BindSplit64Reg(*region_, kErdp, &erdp_reg_state_, [this](uint64_t full) {
       ERDP reg;
-      reg.set_reg_value(value);
-      erdp_ = reg.Pointer();
+      reg.set_reg_value(full);
+      erdp_reg_state_.value = reg.Pointer();
       last_erdp_ = reg;
     });
+    BindSplit64Reg(*region_, kErstba1, &erstba1_reg_state_,
+                   [this](uint64_t full) { erstba1_reg_state_.value = full; });
+    BindSplit64Reg(*region_, kErdp1, &erdp1_reg_state_,
+                   [this](uint64_t full) { erdp1_reg_state_.value = full; });
 
     // Port/per-slot registers
     (*region_)[PORTSC::Get(0, kPortNo).addr()].SetReadCallback([=]() {
@@ -304,10 +314,10 @@ class EventRingHarness : public ::testing::Test {
   zx_status_t Ring0Bringup() { return ring_->Ring0Bringup(); }
 
   void AddTRB(const TRB& trb) {
-    auto ptr = ddk_fake::PhysToVirt<TRB*>(erdp_);
+    auto ptr = ddk_fake::PhysToVirt<TRB*>(erdp_reg_state_.value);
     *ptr = trb;
     Control::FromTRB(ptr).set_Cycle(1).ToTrb(ptr);
-    erdp_ += sizeof(TRB);
+    erdp_reg_state_.value += sizeof(TRB);
   }
 
   void ConnectDevice() {
@@ -347,7 +357,7 @@ class EventRingHarness : public ::testing::Test {
     AddTRB(trb);
   }
 
-  TRB* trb() const { return ddk_fake::PhysToVirt<TRB*>(erdp_); }
+  TRB* trb() const { return ddk_fake::PhysToVirt<TRB*>(erdp_reg_state_.value); }
 
   const ERDP& last_erdp() const { return last_erdp_; }
 
@@ -419,6 +429,7 @@ class EventRingHarness : public ::testing::Test {
     ERDP reg;
     reg.set_Pointer(ddk_fake::PhysToVirt<zx_paddr_t*>(ring_->erst())[0]);
     (*region_)[2062 * sizeof(uint32_t)].Write(reg.reg_value());
+    erdp_reg_state_.ResetTracking();
     return ZX_OK;
   }
   void SetShortPacketHandler(
@@ -490,6 +501,20 @@ class EventRingHarness : public ::testing::Test {
   }
   void SetPortScReadHook(fit::function<void()> hook) { port_sc_read_hook_ = std::move(hook); }
   EventRing* event_ring() { return ring_; }
+  size_t erdp_write_count() const { return erdp_reg_state_.write_count; }
+  size_t erdp_hi_before_lo_count() const { return erdp_reg_state_.hi_before_lo_count; }
+  bool erdp_hi_pending() const { return erdp_reg_state_.hi_pending; }
+  bool erstba1_wrote_hi_before_lo() const { return erstba1_reg_state_.wrote_hi_before_lo; }
+  bool erstba1_hi_pending() const { return erstba1_reg_state_.hi_pending; }
+  bool erdp1_wrote_hi_before_lo() const { return erdp1_reg_state_.wrote_hi_before_lo; }
+  bool erdp1_hi_pending() const { return erdp1_reg_state_.hi_pending; }
+  uint64_t erstba1_phys() const { return erstba1_reg_state_.value; }
+  uint64_t erdp1_phys() const { return erdp1_reg_state_.value; }
+  void Reset64BitWriteTracking() {
+    erdp_reg_state_.ResetTracking();
+    erstba1_reg_state_.ResetTracking();
+    erdp1_reg_state_.ResetTracking();
+  }
   fake_mmio::FakeMmioRegRegion& mmio_region() {
     ZX_ASSERT(region_.has_value());
     return *region_;
@@ -570,7 +595,10 @@ class EventRingHarness : public ::testing::Test {
   PORTSC second_port_sc_;
   CommandRing command_ring_;
   uint64_t dcbaa_[128];
-  uint64_t erdp_;
+
+  Split64Reg erdp_reg_state_;
+  Split64Reg erstba1_reg_state_;
+  Split64Reg erdp1_reg_state_;
   ERDP last_erdp_;
   std::optional<fake_mmio::FakeMmioRegRegion> region_;
   std::optional<fake_mmio::FakeMmioRegRegion> controller_region_;
@@ -1988,6 +2016,72 @@ TEST_F(EventRingHarness, InterrupterConcurrentStartAndStopDuringStartingState) {
   EXPECT_TRUE(interrupter.active());
   EXPECT_EQ(IMAN::Get(regoffset, 1).FromValue(iman_val.load(std::memory_order_acquire)).IE(), 1u);
   interrupter.Stop();
+}
+
+TEST_F(EventRingHarness, WritesErdpHiBeforeLoOnNonCoherentController) {
+  Interrupt();
+  EXPECT_TRUE(last_erdp().EHB());
+  const size_t writes_after_empty_irq = erdp_write_count();
+  EXPECT_GT(writes_after_empty_irq, 0u);
+  EXPECT_EQ(erdp_hi_before_lo_count(), writes_after_empty_irq);
+  EXPECT_FALSE(erdp_hi_pending());
+
+  ConnectDevice();
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  EXPECT_TRUE(last_erdp().EHB());
+  EXPECT_GT(erdp_write_count(), writes_after_empty_irq);
+  EXPECT_EQ(erdp_hi_before_lo_count(), erdp_write_count());
+  EXPECT_FALSE(erdp_hi_pending());
+  EXPECT_EQ(last_erdp().Pointer(), event_ring()->erdp_phys());
+
+  const auto rt_offset = RuntimeRegisterOffset::Get().FromValue(kFakeRuntimeOffset);
+  Interrupter interrupter;
+  ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), rt_offset, kErstMax,
+                             DoorbellOffset::Get().FromValue(0), driver_test().driver(),
+                             HCCPARAMS1::Get().FromValue(0), dcbaa()));
+  ASSERT_OK(interrupter.ring().AddSegmentIfNoneLock());
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
+  ASSERT_OK(interrupter.Start(rt_offset, mmio_buffer()->View(0)));
+  EXPECT_TRUE(erdp1_wrote_hi_before_lo());
+  EXPECT_FALSE(erdp1_hi_pending());
+  EXPECT_TRUE(erstba1_wrote_hi_before_lo());
+  EXPECT_FALSE(erstba1_hi_pending());
+  EXPECT_EQ(erdp1_phys(), interrupter.ring().erdp_phys());
+  EXPECT_EQ(erstba1_phys(), interrupter.ring().erst());
+  interrupter.Stop();
+
+  // Coherent controllers retain single 64-bit Qword MMIO writes on EventRing and Interrupter paths.
+  auto restore_coherency = fit::defer(
+      [this] { driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/false); });
+  driver_test().driver()->SetHasCoherentCacheForTesting(/*coherent=*/true);
+  Reset64BitWriteTracking();
+
+  ConnectDevice();
+  InsertPortStatusChangeEvent();
+  Interrupt();
+  EXPECT_TRUE(last_erdp().EHB());
+  EXPECT_GT(erdp_write_count(), 0u);
+  EXPECT_EQ(erdp_hi_before_lo_count(), 0u);
+  EXPECT_FALSE(erdp_hi_pending());
+  EXPECT_EQ(last_erdp().Pointer(), event_ring()->erdp_phys());
+
+  Interrupter coherent_interrupter;
+  ASSERT_OK(coherent_interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), rt_offset,
+                                      kErstMax, DoorbellOffset::Get().FromValue(0),
+                                      driver_test().driver(), HCCPARAMS1::Get().FromValue(0),
+                                      dcbaa()));
+  ASSERT_OK(coherent_interrupter.ring().AddSegmentIfNoneLock());
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL,
+                                  &coherent_interrupter.GetIrq()));
+  ASSERT_OK(coherent_interrupter.Start(rt_offset, mmio_buffer()->View(0)));
+  EXPECT_FALSE(erdp1_wrote_hi_before_lo());
+  EXPECT_FALSE(erdp1_hi_pending());
+  EXPECT_FALSE(erstba1_wrote_hi_before_lo());
+  EXPECT_FALSE(erstba1_hi_pending());
+  EXPECT_EQ(erdp1_phys(), coherent_interrupter.ring().erdp_phys());
+  EXPECT_EQ(erstba1_phys(), coherent_interrupter.ring().erst());
+  coherent_interrupter.Stop();
 }
 
 }  // namespace

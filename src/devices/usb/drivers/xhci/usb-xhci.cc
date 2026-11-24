@@ -2321,7 +2321,9 @@ zx_status_t UsbXhci::HciFinalize() {
     return ZX_ERR_NO_MEMORY;
   }
   DataMemoryBarrier();
-  DCBAAP::Get(cap_length_).FromValue(0).set_PTR(dcbaa_buffer_->phys()[0]).WriteTo(&mmio_.value());
+  ZX_ASSERT(mmio_.has_value());
+  Write64Reg(&mmio_.value(),
+             DCBAAP::Get(cap_length_).FromValue(0).set_PTR(dcbaa_buffer_->phys()[0]));
   // Initialize command ring
   doorbell_offset_ = DoorbellOffset::Get().ReadFrom(&mmio_.value());
   // Interrupt moderation interval == 30 microseconds (optimal value derived from scheduler trace)
@@ -2340,8 +2342,8 @@ zx_status_t UsbXhci::HciFinalize() {
     fdf::error("command_ring_.Init(): {}", zx_status_get_string(status));
     return ZX_ERR_INTERNAL;
   }
-  CRCR cr = command_ring_.phys(cap_length_);
-  cr.WriteTo(&mmio_.value());
+  ZX_ASSERT(mmio_.has_value());
+  Write64Reg(&mmio_.value(), command_ring_.phys(cap_length_));
 
   // Initialize all interrupters.
   // TODO: For optimization, we could demand allocate interrupters and not start all interrupters
