@@ -14,8 +14,10 @@ import elfinfo
 
 def try_link(binary: str, build_id_dir: Path) -> Path | None:
     info = elfinfo.get_elf_info(binary)
+    if info is None:
+        return None
     build_id = info.build_id
-    if not build_id or len(build_id) <= 2:
+    if not isinstance(build_id, str) or len(build_id) <= 2:
         return None
     dest_dir = build_id_dir / build_id[:2]
     dest_dir.mkdir(exist_ok=True)

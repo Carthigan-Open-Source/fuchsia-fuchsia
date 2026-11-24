@@ -319,6 +319,8 @@ class FileToTestPackageFinder:
                 data = json.load(f)
         except (ValueError, OSError):
             return {}
+        if not isinstance(data, dict):
+            return {}
 
         # Check dependencies
         deps = [
@@ -343,7 +345,8 @@ class FileToTestPackageFinder:
                 except OSError:
                     self.log_func(f"WARNING: Could not stat {dep_path}")
 
-        return data.get("mapping", {})
+        mapping = data.get("mapping", {})
+        return mapping if isinstance(mapping, dict) else {}
 
     def _save_cache(self, mapping: dict[str, list[str]]) -> None:
         """Saves the mapping to cache with current timestamp."""

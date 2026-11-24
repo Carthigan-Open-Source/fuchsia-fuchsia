@@ -64,10 +64,11 @@ def _get_target_cpu(build_dir: Path) -> str:
         return "unknown_cpu"
     import json
 
-    args_json = json.load(args_json_path.open())
+    args_json = json.loads(args_json_path.read_text())
     if not isinstance(args_json, dict):
         return "unknown_cpu"
-    return args_json.get("target_cpu", "unknown_cpu")
+    target_cpu = args_json.get("target_cpu")
+    return target_cpu if isinstance(target_cpu, str) else "unknown_cpu"
 
 
 def get_build_dir(fuchsia_dir: Path) -> Path:

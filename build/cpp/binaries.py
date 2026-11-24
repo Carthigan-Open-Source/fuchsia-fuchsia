@@ -21,4 +21,6 @@ def get_sdk_debug_path(binary: str) -> str:
     if not elf_info:
         raise RuntimeError(f"Unable to extract ELF info from {binary}")
     build_id = elf_info.build_id
+    if not isinstance(build_id, str) or len(build_id) <= 2:
+        raise RuntimeError(f"Unable to extract build ID from {binary}")
     return ".build-id/" + build_id[:2] + "/" + build_id[2:] + ".debug"

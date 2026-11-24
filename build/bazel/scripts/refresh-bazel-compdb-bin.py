@@ -122,8 +122,8 @@ def init_logger(verbose: bool) -> None:
         _SHOULD_LOG = True
 
 
-def is_none(obj: Any) -> bool:
-    return obj == None
+def is_none(obj: object) -> bool:
+    return obj is None
 
 
 def main(argv: Sequence[str]) -> None:

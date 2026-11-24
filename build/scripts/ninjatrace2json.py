@@ -186,7 +186,8 @@ def extract_trace_events(raw_trace: Any) -> list[JsonTrace]:
     if isinstance(raw_trace, list):
         return raw_trace
     if isinstance(raw_trace, dict):
-        return raw_trace.get("traceEvents", [])
+        trace_events = raw_trace.get("traceEvents", [])
+        return trace_events if isinstance(trace_events, list) else []
     return []
 
 
