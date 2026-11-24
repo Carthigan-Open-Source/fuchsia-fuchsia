@@ -8,11 +8,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{Context as _, Result, anyhow, bail};
 use flyweights::FlyStr;
 
 use crate::ir::Declaration;
-use crate::{compare, ir, Version};
+use crate::{Version, compare, ir};
 
 pub enum Context<'a> {
     Root {
@@ -249,11 +249,7 @@ impl ConvertType for ir::Type {
                         }
                     };
 
-                    if *nullable {
-                        compare::Type::Box(path, Box::new(t))
-                    } else {
-                        t
-                    }
+                    if *nullable { compare::Type::Box(path, Box::new(t)) } else { t }
                 }
             }
 
@@ -391,20 +387,12 @@ impl ConvertType for ir::Declaration {
 
 fn convert_nullable(nullable: &bool) -> compare::Optionality {
     use compare::Optionality::*;
-    if *nullable {
-        Optional
-    } else {
-        Required
-    }
+    if *nullable { Optional } else { Required }
 }
 
 fn convert_strict(strict: bool) -> compare::Flexibility {
     use compare::Flexibility::*;
-    if strict {
-        Strict
-    } else {
-        Flexible
-    }
+    if strict { Strict } else { Flexible }
 }
 
 fn convert_primitive_subtype(subtype: &str) -> Result<compare::Primitive> {
@@ -447,11 +435,7 @@ fn maybe_convert_type<'a>(
 }
 
 fn maybe_type_identifier(maybe_type: &Option<ir::Type>) -> Option<&str> {
-    if let Some(t) = maybe_type {
-        t.identifier()
-    } else {
-        None
-    }
+    if let Some(t) = maybe_type { t.identifier() } else { None }
 }
 
 fn convert_method<'a>(
@@ -538,8 +522,8 @@ pub fn convert_protocol<'a>(
                 .map(|l| l.trim().into())
                 .collect();
             compare::Scopes {
-                platform: locs.contains(&"platform".to_string()),
-                external: locs.contains(&"external".to_string()),
+                platform: locs.iter().any(|i| i == "platform"),
+                external: locs.iter().any(|i| i == "external"),
             }
         };
         compare::Discoverable {
