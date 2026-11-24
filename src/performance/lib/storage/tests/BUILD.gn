@@ -7,7 +7,10 @@ import("//build/python/python_host_test.gni")
 if (is_host) {
   python_host_test("block_io_test") {
     main_source = "block_io_test.py"
-    libraries = [ "//src/performance/lib/storage" ]
+    libraries = [
+      "//src/performance/lib/reporting",
+      "//src/performance/lib/storage",
+    ]
   }
 }
 

@@ -10,10 +10,50 @@ import tempfile
 import unittest
 import zipfile
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest import mock
 
 import storage
 from reporting import metrics
+
+
+def _ufs_start_and_end_entries() -> (
+    tuple[storage.InspectEntry, storage.InspectEntry]
+):
+    start_entry = storage.InspectEntry(
+        moniker="bootstrap/boot-drivers:dev.ufs",
+        name="ufs",
+        timestamp_ns=100_000_000_000,
+        root={
+            "ufs": {
+                "block.read.kib": 1000,
+                "block.read.count": 100,
+                "block.write.kib": 2000,
+                "block.write.count": 200,
+                "block.flush.kib": 0,
+                "block.flush.count": 50,
+                "block.trim.kib": 0,
+                "block.trim.count": 0,
+            }
+        },
+    )
+    end_entry = storage.InspectEntry(
+        moniker="bootstrap/boot-drivers:dev.ufs",
+        name="ufs",
+        timestamp_ns=105_000_000_000,
+        root={
+            "ufs": {
+                "block.read.kib": 1020,
+                "block.read.count": 105,
+                "block.write.kib": 2050,
+                "block.write.count": 215,
+                "block.flush.kib": 0,
+                "block.flush.count": 55,
+                "block.trim.kib": 0,
+                "block.trim.count": 0,
+            }
+        },
+    )
+    return start_entry, end_entry
 
 
 def _expected_metrics(
@@ -285,10 +325,10 @@ class BlockIoTest(unittest.TestCase):
                 def __init__(self) -> None:
                     self.log_path = str(log_path)
                     self._teardown_class_artifacts = str(teardown_dir)
-                    self.dut = Mock()
+                    self.dut = mock.Mock()
 
             fake_test = FakeTest()
-            with patch(
+            with mock.patch(
                 "storage.block_io.publish.publish_fuchsiaperf"
             ) as mock_publish:
                 published = storage.publish_teardown_storage_io_metrics(
@@ -516,7 +556,7 @@ class BlockIoTest(unittest.TestCase):
             ),
         )
 
-    def test_storage_io_metrics_processor_structured_and_freeform(self) -> None:
+    def test_storage_io_capture_report(self) -> None:
         start_entry = storage.InspectEntry(
             moniker="bootstrap/boot-drivers:dev.ufs",
             name="ufs",
@@ -551,14 +591,15 @@ class BlockIoTest(unittest.TestCase):
                 }
             },
         )
-        processor = storage.StorageIoMetricsProcessor(
-            start_entries=[start_entry],
-            end_entries=[end_entry],
+        io_capture = storage.StorageIoCapture(
+            start_entries=(start_entry,),
+            end_entries=(end_entry,),
         )
-        self.assertEqual(processor.event_patterns, set())
-        self.assertEqual(
-            processor.process_metrics(),
-            [
+
+        report = io_capture.report()
+        self.assertSequenceEqual(
+            report.structured,
+            (
                 metrics.TestCaseResult(
                     label="Storage/System/BlockWriteOpsPerSec",
                     unit=metrics.Unit.count,
@@ -573,13 +614,12 @@ class BlockIoTest(unittest.TestCase):
                     doc="Block flush operations per second of interval.",
                     direction=metrics.Direction.smallerIsBetter,
                 ),
-            ],
+            ),
         )
         self.assertEqual(
-            processor.process_freeform_metrics(),
-            (
-                "storage_io",
-                {
+            report.freeform,
+            {
+                "storage_io": {
                     "read": {
                         "bytes_per_sec": 4096.0,
                         "ops_per_sec": 1.0,
@@ -596,139 +636,101 @@ class BlockIoTest(unittest.TestCase):
                         "bytes_per_sec": 1024.0,
                         "ops_per_sec": 0.2,
                     },
-                },
+                }
+            },
+        )
+
+    @mock.patch.object(
+        storage.block_io, "load_inspect_entries", autospec=True, spec_set=True
+    )
+    def test_storage_io_capture_context_manager_with_dut(
+        self, mock_load: mock.MagicMock
+    ) -> None:
+        start_entry, end_entry = _ufs_start_and_end_entries()
+        mock_load.side_effect = [[start_entry], [end_entry]]
+        dut = mock.Mock()
+        with storage.StorageIoCapture(dut) as io_capture:
+            pass
+
+        self.assertSequenceEqual(
+            tuple(m.values for m in io_capture.report().structured),
+            ((3.0,), (1.0,)),
+        )
+
+    def test_storage_io_capture_empty_end_entries(self) -> None:
+        start_entry, _ = _ufs_start_and_end_entries()
+        io_capture = storage.StorageIoCapture(
+            start_entries=(start_entry,), end_entries=()
+        )
+        report = io_capture.report()
+        self.assertSequenceEqual(report.structured, ())
+        self.assertEqual(report.freeform, {"storage_io": {}})
+
+    def test_storage_io_capture_uptime_fallback_without_baseline(self) -> None:
+        start_entry, _ = _ufs_start_and_end_entries()
+        io_capture = storage.StorageIoCapture(end_entries=(start_entry,))
+        report = io_capture.report()
+        self.assertSequenceEqual(
+            report.structured,
+            (
+                metrics.TestCaseResult(
+                    label="Storage/System/BlockWriteOpsPerSec",
+                    unit=metrics.Unit.count,
+                    values=(2.0,),
+                    doc="Block write operations per second of device uptime.",
+                    direction=metrics.Direction.smallerIsBetter,
+                ),
+                metrics.TestCaseResult(
+                    label="Storage/System/BlockFlushOpsPerSec",
+                    unit=metrics.Unit.count,
+                    values=(0.5,),
+                    doc="Block flush operations per second of device uptime.",
+                    direction=metrics.Direction.smallerIsBetter,
+                ),
             ),
         )
 
-    def test_storage_io_metrics_processor_context_manager_with_dut(
-        self,
+    @mock.patch.object(
+        storage.block_io, "load_inspect_entries", autospec=True, spec_set=True
+    )
+    def test_storage_io_capture_async_context_manager(
+        self, mock_load: mock.MagicMock
     ) -> None:
-        start_entry = storage.InspectEntry(
-            moniker="bootstrap/boot-drivers:dev.ufs",
-            name="ufs",
-            timestamp_ns=100_000_000_000,
-            root={
-                "ufs": {
-                    "block.read.kib": 1000,
-                    "block.read.count": 100,
-                    "block.write.kib": 2000,
-                    "block.write.count": 200,
-                    "block.flush.kib": 0,
-                    "block.flush.count": 50,
-                    "block.trim.kib": 0,
-                    "block.trim.count": 0,
-                }
-            },
-        )
-        end_entry = storage.InspectEntry(
-            moniker="bootstrap/boot-drivers:dev.ufs",
-            name="ufs",
-            timestamp_ns=105_000_000_000,
-            root={
-                "ufs": {
-                    "block.read.kib": 1020,
-                    "block.read.count": 105,
-                    "block.write.kib": 2050,
-                    "block.write.count": 215,
-                    "block.flush.kib": 0,
-                    "block.flush.count": 55,
-                    "block.trim.kib": 0,
-                    "block.trim.count": 0,
-                }
-            },
-        )
-        dut = Mock()
-        with patch(
-            "storage.block_io.load_inspect_entries",
-            side_effect=[[start_entry], [end_entry]],
-        ) as mock_load:
-            with storage.StorageIoMetricsProcessor(dut) as processor:
-                pass
+        async def run_test() -> storage.StorageIoCapture:
+            async with storage.StorageIoCapture(dut) as c:
+                return c
 
-        self.assertEqual(mock_load.call_count, 2)
-        self.assertEqual(
-            [m.values for m in processor.process_metrics()],
-            [(3.0,), (1.0,)],
+        start_entry, end_entry = _ufs_start_and_end_entries()
+        mock_load.side_effect = [[start_entry], [end_entry]]
+        dut = mock.Mock()
+        io_capture = asyncio.run(run_test())
+
+        self.assertSequenceEqual(
+            tuple(m.values for m in io_capture.report().structured),
+            ((3.0,), (1.0,)),
         )
 
-    def test_storage_io_metrics_processor_empty_end_entries(self) -> None:
-        start_entry = storage.InspectEntry(
-            moniker="bootstrap/boot-drivers:dev.ufs",
-            name="ufs",
-            timestamp_ns=100_000_000_000,
-            root={
-                "ufs": {
-                    "block.read.kib": 1000,
-                    "block.read.count": 100,
-                    "block.write.kib": 2000,
-                    "block.write.count": 200,
-                    "block.flush.kib": 0,
-                    "block.flush.count": 50,
-                    "block.trim.kib": 0,
-                    "block.trim.count": 0,
-                }
-            },
-        )
-        processor = storage.StorageIoMetricsProcessor(
-            start_entries=[start_entry], end_entries=[]
-        )
-        self.assertEqual(processor.process_metrics(), [])
-        self.assertEqual(
-            processor.process_freeform_metrics(), ("storage_io", {})
-        )
-
-    def test_storage_io_metrics_processor_async_context_manager(
-        self,
+    @mock.patch.object(
+        storage.block_io, "load_inspect_entries", autospec=True, spec_set=True
+    )
+    def test_storage_io_metrics_processor_soft_transition_wrapper(
+        self, mock_load: mock.MagicMock
     ) -> None:
-        async def run_test() -> storage.StorageIoMetricsProcessor:
-            async with storage.StorageIoMetricsProcessor(dut) as p:
-                return p
-
-        start_entry = storage.InspectEntry(
-            moniker="bootstrap/boot-drivers:dev.ufs",
-            name="ufs",
-            timestamp_ns=100_000_000_000,
-            root={
-                "ufs": {
-                    "block.read.kib": 1000,
-                    "block.read.count": 100,
-                    "block.write.kib": 2000,
-                    "block.write.count": 200,
-                    "block.flush.kib": 0,
-                    "block.flush.count": 50,
-                    "block.trim.kib": 0,
-                    "block.trim.count": 0,
-                }
-            },
+        start_entry, end_entry = _ufs_start_and_end_entries()
+        mock_load.side_effect = [[start_entry], [end_entry]]
+        dut = mock.Mock()
+        processor = storage.StorageIoMetricsProcessor(dut)
+        processor.capture_start()
+        self.assertEqual(processor.event_patterns, set())
+        self.assertSequenceEqual(
+            tuple(m.values for m in processor.process_metrics()),
+            ((3.0,), (1.0,)),
         )
-        end_entry = storage.InspectEntry(
-            moniker="bootstrap/boot-drivers:dev.ufs",
-            name="ufs",
-            timestamp_ns=105_000_000_000,
-            root={
-                "ufs": {
-                    "block.read.kib": 1020,
-                    "block.read.count": 105,
-                    "block.write.kib": 2050,
-                    "block.write.count": 215,
-                    "block.flush.kib": 0,
-                    "block.flush.count": 55,
-                    "block.trim.kib": 0,
-                    "block.trim.count": 0,
-                }
-            },
-        )
-        dut = Mock()
-        with patch(
-            "storage.block_io.load_inspect_entries",
-            side_effect=[[start_entry], [end_entry]],
-        ) as mock_load:
-            processor = asyncio.run(run_test())
-
-        self.assertEqual(mock_load.call_count, 2)
+        filename, breakdown = processor.process_freeform_metrics()
+        self.assertEqual(filename, "storage_io")
+        assert isinstance(breakdown, dict)
         self.assertEqual(
-            [m.values for m in processor.process_metrics()],
-            [(3.0,), (1.0,)],
+            breakdown["write"], {"bytes_per_sec": 10240.0, "ops_per_sec": 3.0}
         )
 
 

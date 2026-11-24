@@ -9,7 +9,7 @@ import os
 import pathlib
 import typing
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, Protocol, Self
 
@@ -390,7 +390,7 @@ def _extract_block_io_metrics(
     return rates
 
 
-class StorageIoMetricsProcessor(trace_metrics.MetricsProcessor):
+class StorageIoCapture:
     """Computes block/storage I/O rate metrics from Inspect data.
 
     Publishes headline block write and flush operation rates
@@ -417,11 +417,6 @@ class StorageIoMetricsProcessor(trace_metrics.MetricsProcessor):
         self._end_entries: Sequence[
             InspectEntry | Mapping[str, Any]
         ] | None = end_entries
-
-    @property
-    @typing.override
-    def event_patterns(self) -> set[str]:
-        return set()
 
     def capture_start(
         self, dut: InspectDataProvider | None = None
@@ -475,48 +470,84 @@ class StorageIoMetricsProcessor(trace_metrics.MetricsProcessor):
             return None
         return rates, baseline is not None
 
+    def report(self) -> metrics.Report:
+        """Builds a `metrics.Report` with headline rates and freeform breakdown."""
+        headline_metrics: list[metrics.TestCaseResult]
+        io_breakdown: dict[str, metrics.JSON]
+        if (computed := self._compute_rates()) is None:
+            headline_metrics = []
+            io_breakdown = {}
+        else:
+            rates, has_baseline = computed
+            prefix = f"{self._label_prefix}/" if self._label_prefix else ""
+            period_str = "interval" if has_baseline else "device uptime"
+            headline_metrics = [
+                metrics.TestCaseResult(
+                    label=f"{prefix}Block{op_label}OpsPerSec",
+                    unit=metrics.Unit.count,
+                    values=(rates[op_label][1],),
+                    doc=f"Block {op_key} operations per second of {period_str}.",
+                    direction=metrics.Direction.smallerIsBetter,
+                )
+                for op_key, op_label in _DEFAULT_HEADLINE_OPERATIONS
+            ]
+            io_breakdown = {
+                op_key: {
+                    "bytes_per_sec": rates[op_label][0],
+                    "ops_per_sec": rates[op_label][1],
+                }
+                for op_key, op_label in _BLOCK_OPERATIONS
+            }
+
+        description = metrics.describe_callable(type(self))
+        return metrics.Report(
+            structured=headline_metrics,
+            freeform={self.FREEFORM_METRICS_FILENAME: io_breakdown},
+            metrics_processors=[
+                metrics.MetricsProcessorDescription(
+                    classname=type(self).__name__,
+                    doc=description["doc"],
+                    code_path=description["code_path"],
+                    line_no=description["line_no"],
+                    metrics=tuple(tcr.describe() for tcr in headline_metrics),
+                )
+            ],
+        )
+
+
+# TODO(cmasone): Remove StorageIoMetricsProcessor and the
+# //src/performance/lib/trace_processing dependency once vendor/google callers
+# migrate to StorageIoCapture.
+class StorageIoMetricsProcessor(
+    StorageIoCapture, trace_metrics.MetricsProcessor
+):
+    """Computes block/storage I/O rate metrics from Inspect data.
+
+    Publishes headline block write and flush operation rates
+    (`BlockWriteOpsPerSec` and `BlockFlushOpsPerSec`) as structured metrics for
+    regression detection, and all block operation rates (`read`, `write`,
+    `flush`, `trim` bytes/sec and ops/sec) as freeform metrics.
+    """
+
+    @property
+    @typing.override
+    def event_patterns(self) -> Set[str]:
+        return set()
+
     @typing.override
     def process_metrics(
         self, model: trace_model.Model | None = None
     ) -> Sequence[metrics.TestCaseResult]:
-        computed = self._compute_rates()
-        if computed is None:
-            return []
-        rates, has_baseline = computed
-
-        prefix = f"{self._label_prefix}/" if self._label_prefix else ""
-        period_str = "interval" if has_baseline else "device uptime"
-        results: list[metrics.TestCaseResult] = []
-        for op_key, op_label in _DEFAULT_HEADLINE_OPERATIONS:
-            _, ops_per_sec = rates[op_label]
-            results.append(
-                metrics.TestCaseResult(
-                    label=f"{prefix}Block{op_label}OpsPerSec",
-                    unit=metrics.Unit.count,
-                    values=[ops_per_sec],
-                    doc=f"Block {op_key} operations per second of {period_str}.",
-                    direction=metrics.Direction.smallerIsBetter,
-                )
-            )
-        return results
+        return self.report().structured
 
     @typing.override
     def process_freeform_metrics(
         self, model: trace_model.Model | None = None
     ) -> tuple[str, metrics.JSON]:
-        computed = self._compute_rates()
-        if computed is None:
-            return self.FREEFORM_METRICS_FILENAME, {}
-        rates, _ = computed
-
-        breakdown: dict[str, metrics.JSON] = {
-            op_key: {
-                "bytes_per_sec": rates[op_label][0],
-                "ops_per_sec": rates[op_label][1],
-            }
-            for op_key, op_label in _BLOCK_OPERATIONS
-        }
-        return self.FREEFORM_METRICS_FILENAME, breakdown
+        return (
+            self.FREEFORM_METRICS_FILENAME,
+            self.report().freeform[self.FREEFORM_METRICS_FILENAME],
+        )
 
 
 def extract_storage_io_metrics(
