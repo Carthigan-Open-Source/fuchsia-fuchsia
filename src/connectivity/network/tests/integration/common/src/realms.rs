@@ -25,6 +25,7 @@ use fidl_fuchsia_net_name as fnet_name;
 use fidl_fuchsia_net_ndp as fnet_ndp;
 use fidl_fuchsia_net_neighbor as fnet_neighbor;
 use fidl_fuchsia_net_policy_properties as fnp_properties;
+use fidl_fuchsia_net_policy_socketproxy as fnp_socketproxy;
 use fidl_fuchsia_net_power as fnet_power;
 use fidl_fuchsia_net_reachability as fnet_reachability;
 use fidl_fuchsia_net_root as fnet_root;
@@ -360,6 +361,9 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                             fnet_reachability::MonitorMarker::PROTOCOL_NAME,
                         ]
                         .into_iter()
+                        .chain(matches!(socket_proxy_type, SocketProxyType::None).then_some(
+                            fnp_socketproxy::SocketProviderConnectorMarker::PROTOCOL_NAME,
+                        ))
                         .map(|service| service.to_string())
                         .collect(),
                     ),
@@ -634,6 +638,7 @@ impl<'a> From<&'a KnownServiceProvider> for fnetemul::ChildDef {
                 exposes: Some(vec![
                     fposix_socket::ProviderMarker::PROTOCOL_NAME.to_string(),
                     fposix_socket_raw::ProviderMarker::PROTOCOL_NAME.to_string(),
+                    fnp_socketproxy::SocketProviderConnectorMarker::PROTOCOL_NAME.to_string(),
                 ]),
                 uses: Some(fnetemul::ChildUses::Capabilities(vec![
                     fnetemul::Capability::ChildDep(protocol_dep::<fposix_socket::ProviderMarker>(

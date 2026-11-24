@@ -9,7 +9,9 @@ use fidl::endpoints::create_proxy;
 use fidl_fuchsia_net as fnet;
 use fidl_fuchsia_net_name as fnet_name;
 use fidl_fuchsia_net_policy_properties as fnp_properties;
+use fidl_fuchsia_net_policy_socketproxy as fnp_socketproxy;
 use fidl_fuchsia_net_reachability as freachability;
+use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_net_root as fnet_root;
 use fidl_fuchsia_net_routes as fnet_routes;
 use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
@@ -26,8 +28,8 @@ use net_declare::fidl_ip_v6;
 use net_types::ip::{Ip, Ipv4};
 use netstack_testing_common::realms::{self, ManagerConfig, SocketProxyType};
 use netstack_testing_common::{
-    ASYNC_EVENT_NEGATIVE_CHECK_TIMEOUT, ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT,
-    wait_for_component_stopped,
+    ASYNC_EVENT_CHECK_INTERVAL, ASYNC_EVENT_NEGATIVE_CHECK_TIMEOUT,
+    ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT, wait_for_component_stopped,
 };
 use netstack_testing_macros::netstack_test;
 use policy_properties::{NetworkTokenExt, NetworksWatchDefaultResponseExt};
@@ -1731,6 +1733,317 @@ async fn test_fuchsia_network_tracking_without_socket_proxy(name: &str) {
                         .map(|_signal: zx::Signals| ())
                         .unwrap();
                 }
+            }
+            .boxed_local()
+        },
+    )
+    .await;
+}
+
+async fn get_mark(provider: &fposix_socket::ProviderProxy) -> fposix_socket::OptionalUint32 {
+    let socket = provider
+        .stream_socket(fposix_socket::Domain::Ipv4, fposix_socket::StreamSocketProtocol::Tcp)
+        .await
+        .expect("fidl error")
+        .expect("create stream socket")
+        .into_proxy();
+    socket.get_mark(fnet::MarkDomain::Mark1).await.expect("fidl error").expect("get mark")
+}
+
+async fn wait_for_mark(
+    provider: &fposix_socket::ProviderProxy,
+    expected: fposix_socket::OptionalUint32,
+) {
+    async {
+        while get_mark(provider).await != expected {
+            fasync::Timer::new(ASYNC_EVENT_CHECK_INTERVAL.after_now()).await;
+        }
+    }
+    .on_timeout(ASYNC_EVENT_POSITIVE_CHECK_TIMEOUT.after_now(), || {
+        panic!("timed out waiting for socket mark {expected:?}")
+    })
+    .await;
+}
+
+fn connect_provider(
+    connector: &fnp_socketproxy::SocketProviderConnectorProxy,
+    network_token: Option<fnet_resources::NetworkToken>,
+) -> fposix_socket::ProviderProxy {
+    let (provider, server_end) = create_proxy::<fposix_socket::ProviderMarker>();
+    connector
+        .connect(
+            fnp_socketproxy::SocketProviderOptions { network_token, ..Default::default() },
+            server_end,
+        )
+        .expect("connect provider");
+    provider
+}
+
+async fn assert_provider_closed_with(
+    provider: fposix_socket::ProviderProxy,
+    expected: fidl::Status,
+) {
+    assert_matches!(
+        provider.take_event_stream().next().await,
+        Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. })) if epitaph == expected
+    );
+}
+
+#[netstack_test]
+async fn test_lookup_network_and_socket_provider_connector(name: &str) {
+    let _if_name = with_netcfg_owned_device(
+        name,
+        ManagerConfig::EnableSocketProxy,
+        NetcfgOwnedDeviceArgs { socket_proxy_type: SocketProxyType::Real, ..Default::default() },
+        |_if_id, _network, _interface_state, realm, _sandbox| {
+            async move {
+                let delegated_networks = realm
+                    .connect_to_protocol_from_child::<fnp_properties::NetworkRegistryMarker>(
+                        realms::constants::netcfg::COMPONENT_NAME,
+                    )
+                    .expect("connect to NetworkRegistry");
+                let networks = realm
+                    .connect_to_protocol::<fnp_properties::NetworksMarker>()
+                    .expect("connect to Networks");
+                let privileged_lookup = realm
+                    .connect_to_protocol::<fnp_properties::PrivilegedNetworkLookupMarker>()
+                    .expect("connect to PrivilegedNetworkLookup");
+                let connector = realm
+                    .connect_to_protocol::<fnp_socketproxy::SocketProviderConnectorMarker>()
+                    .expect("connect to SocketProviderConnector");
+
+                // Register a network, set it as the default, and grab the default network token
+                // tracking that network.
+                delegated_networks
+                    .add(&network(TEST_NETWORK_ID, Some(TEST_MARK)))
+                    .await
+                    .expect("fidl error")
+                    .expect("add network");
+                delegated_networks
+                    .set_default(&fposix_socket::OptionalUint32::Value(TEST_NETWORK_ID))
+                    .await
+                    .expect("fidl error")
+                    .expect("set default network");
+                let default_token = networks
+                    .watch_default()
+                    .await
+                    .expect("watch_default")
+                    .into_network()
+                    .expect("default network present");
+
+                // Look up a token pinned to that specific network, and keep a duplicate to verify
+                // stale-token rejection once the network is removed.
+                let lookup_token = privileged_lookup
+                    .lookup(&fnp_properties::LookupRequest::StarnixHandle(TEST_NETWORK_ID.into()))
+                    .await
+                    .expect("fidl error")
+                    .expect("lookup network");
+                let stale_token = lookup_token.duplicate().expect("duplicate lookup token");
+
+                // Omitting a token dynamically follows the default network once socket-proxy's
+                // background WatchDefault + WatchProperties loop observes the default mark.
+                let default_tracking_provider = connect_provider(&connector, None);
+                wait_for_mark(
+                    &default_tracking_provider,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK),
+                )
+                .await;
+
+                // A token from Lookup pins the provider to that specific network regardless of
+                // default status.
+                let pinned_provider = connect_provider(&connector, Some(lookup_token));
+                assert_eq!(
+                    get_mark(&pinned_provider).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK)
+                );
+
+                // A WatchDefault token binds the provider to the current default network.
+                let default_bound_provider = connect_provider(&connector, Some(default_token));
+                assert_eq!(
+                    get_mark(&default_bound_provider).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK)
+                );
+
+                // Switching the default network cancels the WatchDefault-bound provider and
+                // updates the default-tracking provider to the new default network, while the
+                // pinned provider remains bound to TEST_NETWORK_ID.
+                delegated_networks
+                    .add(&network(TEST_NETWORK_ID_2, Some(TEST_MARK_2)))
+                    .await
+                    .expect("fidl error")
+                    .expect("add second network");
+                delegated_networks
+                    .set_default(&fposix_socket::OptionalUint32::Value(TEST_NETWORK_ID_2))
+                    .await
+                    .expect("fidl error")
+                    .expect("switch default network");
+                assert_provider_closed_with(default_bound_provider, fidl::Status::CANCELED).await;
+                wait_for_mark(
+                    &default_tracking_provider,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK_2),
+                )
+                .await;
+                assert_eq!(
+                    get_mark(&pinned_provider).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK)
+                );
+
+                // Grab the new default network token after the switch and bind a provider to it.
+                let default_token2 = networks
+                    .watch_default()
+                    .await
+                    .expect("watch_default after switch")
+                    .into_network()
+                    .expect("second default network present");
+                let default_bound_provider2 = connect_provider(&connector, Some(default_token2));
+                assert_eq!(
+                    get_mark(&default_bound_provider2).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK_2)
+                );
+
+                // Unsetting the default network cancels the new WatchDefault-bound provider and
+                // clears the default-tracking provider's mark, while the pinned provider stays
+                // bound to TEST_NETWORK_ID.
+                delegated_networks
+                    .set_default(&fposix_socket::OptionalUint32::Unset(fposix_socket::Empty))
+                    .await
+                    .expect("fidl error")
+                    .expect("unset default network");
+                assert_provider_closed_with(default_bound_provider2, fidl::Status::CANCELED).await;
+                wait_for_mark(
+                    &default_tracking_provider,
+                    fposix_socket::OptionalUint32::Unset(fposix_socket::Empty),
+                )
+                .await;
+                assert_eq!(
+                    get_mark(&pinned_provider).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK)
+                );
+
+                // Removing the network closes the pinned provider with CANCELED.
+                delegated_networks
+                    .remove(TEST_NETWORK_ID)
+                    .await
+                    .expect("fidl error")
+                    .expect("remove network");
+                assert_provider_closed_with(pinned_provider, fidl::Status::CANCELED).await;
+
+                // A stale token whose network was removed (peer closed) is rejected at Connect
+                // with NOT_FOUND.
+                let _: zx::Signals =
+                    fasync::OnSignals::new(&stale_token.value, zx::Signals::EVENTPAIR_PEER_CLOSED)
+                        .await
+                        .expect("stale token peer closed");
+                assert_provider_closed_with(
+                    connect_provider(&connector, Some(stale_token)),
+                    fidl::Status::NOT_FOUND,
+                )
+                .await;
+
+                // An unknown token is rejected at Connect with NOT_FOUND.
+                let (unknown_token, _peer) = fidl::EventPair::create();
+                assert_provider_closed_with(
+                    connect_provider(
+                        &connector,
+                        Some(fnet_resources::NetworkToken { value: unknown_token }),
+                    ),
+                    fidl::Status::NOT_FOUND,
+                )
+                .await;
+            }
+            .boxed_local()
+        },
+    )
+    .await;
+}
+
+#[netstack_test]
+async fn test_netcfg_passthrough_socket_provider_connector(name: &str) {
+    let _if_name = with_netcfg_owned_device(
+        name,
+        ManagerConfig::Empty,
+        NetcfgOwnedDeviceArgs { socket_proxy_type: SocketProxyType::None, ..Default::default() },
+        |_if_id, _network, _interface_state, realm, _sandbox| {
+            async move {
+                let connector = realm
+                    .connect_to_protocol::<fnp_socketproxy::SocketProviderConnectorMarker>()
+                    .expect("connect to pass-through SocketProviderConnector on netcfg");
+
+                // Token-less Connect forwards the Provider channel directly to Netstack.
+                let provider = connect_provider(&connector, None);
+                assert_eq!(
+                    get_mark(&provider).await,
+                    fposix_socket::OptionalUint32::Unset(fposix_socket::Empty)
+                );
+
+                // The pass-through connector closes token-bound requests with
+                // NOT_SUPPORTED rather than silently ignoring the token.
+                let (token_handle, _peer) = fidl::EventPair::create();
+                assert_provider_closed_with(
+                    connect_provider(
+                        &connector,
+                        Some(fnet_resources::NetworkToken { value: token_handle }),
+                    ),
+                    fidl::Status::NOT_SUPPORTED,
+                )
+                .await;
+            }
+            .boxed_local()
+        },
+    )
+    .await;
+}
+
+// Verifies that `PrivilegedNetworkLookup.Lookup` returns `NOT_FOUND` before a
+// network is registered with netcfg, succeeds as soon as `NetworkRegistry.Add`
+// returns (even without a default network), and yields a token that immediately
+// binds sockets via `SocketProviderConnector`.
+#[netstack_test]
+async fn test_lookup_network_before_registration(name: &str) {
+    let _if_name = with_netcfg_owned_device(
+        name,
+        ManagerConfig::EnableSocketProxy,
+        NetcfgOwnedDeviceArgs { socket_proxy_type: SocketProxyType::Real, ..Default::default() },
+        |_if_id, _network, _interface_state, realm, _sandbox| {
+            async move {
+                let delegated_networks = realm
+                    .connect_to_protocol_from_child::<fnp_properties::NetworkRegistryMarker>(
+                        realms::constants::netcfg::COMPONENT_NAME,
+                    )
+                    .expect("connect to NetworkRegistry");
+                let privileged_lookup = realm
+                    .connect_to_protocol::<fnp_properties::PrivilegedNetworkLookupMarker>()
+                    .expect("connect to PrivilegedNetworkLookup");
+                let connector = realm
+                    .connect_to_protocol::<fnp_socketproxy::SocketProviderConnectorMarker>()
+                    .expect("connect to SocketProviderConnector");
+
+                let lookup_request =
+                    fnp_properties::LookupRequest::StarnixHandle(TEST_NETWORK_ID.into());
+
+                assert_matches!(
+                    privileged_lookup.lookup(&lookup_request).await,
+                    Ok(Err(fnp_properties::LookupError::NotFound))
+                );
+
+                // Register the network without setting a default network.
+                delegated_networks
+                    .add(&network(TEST_NETWORK_ID, Some(TEST_MARK)))
+                    .await
+                    .expect("fidl error")
+                    .expect("add network");
+
+                let token = privileged_lookup
+                    .lookup(&lookup_request)
+                    .await
+                    .expect("fidl error")
+                    .expect("lookup network after registration");
+
+                let provider = connect_provider(&connector, Some(token));
+                assert_eq!(
+                    get_mark(&provider).await,
+                    fposix_socket::OptionalUint32::Value(TEST_MARK)
+                );
             }
             .boxed_local()
         },

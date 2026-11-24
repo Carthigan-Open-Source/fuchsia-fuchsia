@@ -18,12 +18,24 @@
                 "#reachability",
             ],
         },
+        {
+            protocol: [ "fuchsia.net.policy.socketproxy.SocketProviderConnector" ],
+            from: "#netcfg",
+            to: [
+                "#google-http-client",
+                "#http-client",
+            ],
+        },
     ],
     expose: [
         {
             protocol: [ "fuchsia.net.policy.properties.NetworkRegistry" ],
             from: "void",
             availability: "optional",
+        },
+        {
+            protocol: [ "fuchsia.net.policy.socketproxy.SocketProviderConnector" ],
+            from: "#netcfg",
         },
         {
             protocol: [

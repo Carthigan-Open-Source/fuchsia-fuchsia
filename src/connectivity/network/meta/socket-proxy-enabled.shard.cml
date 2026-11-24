@@ -42,6 +42,14 @@
             ],
         },
         {
+            protocol: [ "fuchsia.net.policy.socketproxy.SocketProviderConnector" ],
+            from: "#socket-proxy",
+            to: [
+                "#google-http-client",
+                "#http-client",
+            ],
+        },
+        {
             protocol: [ "fuchsia.net.policy.properties.Networks" ],
             from: "#netcfg",
             to: "#socket-proxy",
@@ -64,6 +72,7 @@
         },
         {
             protocol: [
+                "fuchsia.net.policy.socketproxy.SocketProviderConnector",
                 "fuchsia.posix.socket.Provider",
                 "fuchsia.posix.socket.raw.Provider",
             ],
