@@ -68,13 +68,17 @@ class MemoryMonitor2EndToEndTest(fuchsia_base_test.FuchsiaBaseTest):
             await asyncio.sleep(4)
 
         model = trace_importing.create_model_from_trace_file_path(
-            trace_path, patterns=EXPECTED_EVENTS
+            trace_path,
+            patterns=EXPECTED_EVENTS,
+            without_json_conversion=True,
         )
+        # Direct FXT import via Perfetto does not preserve categories on
+        # CounterEvent records (counter_track omits FXT category); the trace
+        # session above already restricts capture to [CATEGORY].
         events = list(
             trace_utils.filter_events(
                 model.all_events(),
-                category=CATEGORY,
-                type=trace_model.Event,
+                type=trace_model.CounterEvent,
             )
         )
         asserts.assert_greater(len(events), 0)
