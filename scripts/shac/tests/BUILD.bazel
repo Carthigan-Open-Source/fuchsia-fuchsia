@@ -28,6 +28,7 @@ test_suite(
         ":prebuilts_test",
         ":python_test",
         ":skills_test",
+        ":starlark_test",
         ":underscore_vs_dash_test",
     ],
     visibility = ["//scripts:__pkg__"],
@@ -145,6 +146,12 @@ host_shac_test(
 host_shac_test(
     name = "skills_test",
     src = "skills_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "starlark_test",
+    src = "starlark_test.star",
     data = ["//scripts/shac:starlark_files"],
 )
 

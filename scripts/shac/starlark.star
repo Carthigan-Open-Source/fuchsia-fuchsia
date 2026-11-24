@@ -99,22 +99,23 @@ def _buildifier_lint(ctx):
         for warning in file_result.get("warnings", []):
             level = "warning"
 
-            # docstring-related warnings are not that important, so treat them as notices,
-            # except for module-docstring in build/bazel_sdk/ which is exported and rolled
-            # to external repositories that enforce buildifier's module-docstring lint.
+            # docstring-related warnings are not that important in general, so
+            # treat them as notices.
             if "docstring" in warning["category"]:
-                if (
-                    warning["category"] == "module-docstring" and
-                    file_result["filename"].startswith("build/bazel_sdk/") and
-                    file_result["filename"].endswith(".bzl")
-                ):
-                    level = "error"
-                else:
-                    level = "notice"
+                level = "notice"
 
             if warning["category"] == "load":
                 # Unused imports are completely unnecessary, so treat them as
                 # errors.
+                level = "error"
+
+            # Files under build/bazel_sdk/ are exported and rolled to external
+            # repositories (e.g. Android) whose AyeAye Buildifier analyzer
+            # treats all actionable buildifier warnings as blocking errors.
+            if (
+                file_result["filename"].startswith("build/bazel_sdk/") and
+                warning.get("actionable", True)
+            ):
                 level = "error"
 
             ctx.emit.finding(
