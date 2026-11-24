@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import importlib.resources
 import io
 import json
 import os
@@ -17,20 +16,12 @@ import unittest
 
 import perfcompare
 
-# The following allows perfcompare_test.py to be run either:
-#
-# 1. Using Fuchsia's GN plumbing for Python code, where test data must
-#    be imported through a special module using importlib.  This case
-#    allows the test to be run on Fuchsia Infra.
-# 2. By running perfcompare_test.py directly through
-#    fuchsia-vendored-python or python3.  This case allows the golden file
-#    to be updated, by passing "--generate".
-try:
-    import perfcompare_test_data
-except ModuleNotFoundError:
-    RESOURCES_DIR = pathlib.Path(__file__).parent
-else:
-    RESOURCES_DIR = importlib.resources.files(perfcompare_test_data)
+# The golden file is next to this file, both in the Bazel test and when
+# perfcompare_test.py is run directly through fuchsia-vendored-python or
+# python3 (which allows the golden file to be updated by passing
+# "--generate"). The GN build, removed in d9e9fdba0fd, provided it through a
+# `perfcompare_test_data` package instead.
+RESOURCES_DIR = pathlib.Path(__file__).parent
 
 
 # Test case helper class for creating temporary directories that will
