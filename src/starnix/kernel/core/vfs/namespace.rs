@@ -20,7 +20,7 @@ use crate::vfs::{
     UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
-use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope};
+use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuOptionBox, RcuReadScope};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
 use smallvec::SmallVec;
 use starnix_logging::log_warn;
@@ -396,7 +396,7 @@ struct MountRelations {
     /// The membership of this mount in its peer group.
     peer_group: LockGuarded<RcuArc<PeerGroup>, MountsWriteToken>,
     /// The membership of this mount in a PeerGroup's downstream.
-    upstream: LockGuarded<RcuBox<Option<(Weak<PeerGroup>, PtrKey<Mount>)>>, MountsWriteToken>,
+    upstream: LockGuarded<RcuOptionBox<(Weak<PeerGroup>, PtrKey<Mount>)>, MountsWriteToken>,
 }
 
 impl MountRelations {
@@ -1030,7 +1030,7 @@ impl Mount {
 
     fn upstream(&self) -> Option<Arc<PeerGroup>> {
         let scope = RcuReadScope::new();
-        let (group, _) = self.relations.upstream.as_ref(&scope).as_ref()?;
+        let (group, _) = self.relations.upstream.as_ref(&scope)?;
         group.upgrade()
     }
 
