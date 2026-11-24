@@ -41,6 +41,7 @@ template("fuchsia_driver_dml") {
   compiled_action(_action_target) {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                            ])
@@ -82,7 +83,11 @@ template("fuchsia_driver_dml") {
   }
 
   compiled_action("${_action_target}_format_cml") {
-    forward_variables_from(invoker, [ "testonly" ])
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                           ])
     tool = "//tools/cmc:cmc"
     tool_output_name = "cmc"
     inputs = [ "$target_gen_dir/${_driver_name}.cml.raw" ]
@@ -143,6 +148,7 @@ template("fuchsia_driver_dml") {
   fuchsia_component_manifest("${_action_target}_manifest") {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                            ])
@@ -180,6 +186,7 @@ template("fuchsia_driver_dml_cpp_parser") {
   source_set(target_name) {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                            ])
@@ -214,6 +221,7 @@ template("fuchsia_driver_dml_rust_parser") {
   rustc_library(target_name) {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                            ])
@@ -253,6 +261,7 @@ template("fuchsia_board_dml") {
   compiled_action(_action_target) {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                              "sources",
@@ -285,7 +294,11 @@ template("fuchsia_board_dml") {
   }
 
   compiled_action("${_action_target}_format_cml") {
-    forward_variables_from(invoker, [ "testonly" ])
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                           ])
     tool = "//tools/cmc:cmc"
     tool_output_name = "cmc"
     inputs = [ "$target_gen_dir/${_board_name}.cml.raw" ]
@@ -334,6 +347,7 @@ template("fuchsia_board_dml") {
   fuchsia_component_manifest("${_action_target}_manifest") {
     forward_variables_from(invoker,
                            [
+                             "applicable_licenses",
                              "testonly",
                              "visibility",
                            ])
@@ -393,7 +407,11 @@ template("dml_parsed") {
     _dumper_output_name = string_replace(_dumper_target, "-", "_")
     if (is_host) {
       rustc_binary(_dumper_target) {
-        forward_variables_from(invoker, [ "testonly" ])
+        forward_variables_from(invoker,
+                               [
+                                 "applicable_licenses",
+                                 "testonly",
+                               ])
         edition = "2024"
         output_name = _dumper_output_name
         sources = invoker.sources
@@ -431,7 +449,11 @@ template("dml_parsed") {
   }
 
   compiled_action(_dump_target) {
-    forward_variables_from(invoker, [ "testonly" ])
+    forward_variables_from(invoker,
+                           [
+                             "applicable_licenses",
+                             "testonly",
+                           ])
     tool = _tool
     tool_output_name = _tool_output_name
     inputs = [ _config_file ]
