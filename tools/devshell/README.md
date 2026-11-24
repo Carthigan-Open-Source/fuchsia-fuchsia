@@ -14,9 +14,17 @@ supporting the scripts there.
 particular vendor and will have an ownership and support model documented
 there.
 
-Subcommands can be implemented in a number of languages, but it is
-recommended to use `bash` at this time, so as to be able to consume some of
-the helpers provided by `//tools/devshell/lib/vars.sh`.
+New `fx` subcommands should be registered in
+[`//tools/devshell/fx_host_tools.json`](fx_host_tools.json) as self-contained
+host tools or scripts (without sourcing `//tools/devshell/lib/vars.sh`). For
+authoring, Bazel packaging, and migration workflows, see the
+[`fx-host-tool`](.agents/skills/fx-host-tool/SKILL.md) agent skill (also
+available via
+`fx manage-skills --add=//tools/devshell/.agents/skills/fx-host-tool`).
+
+Legacy shell subcommands under `//tools/devshell` were historically written in
+`bash` to consume helpers provided by `//tools/devshell/lib/vars.sh` (documented
+below for maintaining existing scripts).
 
 It is recommended that scripts be kept short and simple. Authoring large
 shell programs without a significant test plan can lead to hard to maintain
