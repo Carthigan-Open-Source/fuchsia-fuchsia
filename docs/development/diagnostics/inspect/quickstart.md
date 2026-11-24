@@ -283,6 +283,9 @@ a value. The callback function is invoked when the property value is read.
   `inspect::Inspector`, the only difference is how the dynamic values are
   stored in the tree.
 
+  `RecordLazyNode` and `RecordLazyValues` work the same way, but tie the lazy
+  node's lifetime to the parent node instead of returning a `LazyNode`.
+
   `root->CreateLazyNode(name, callback)` creates a child node of
   `root` with the given `name`. The `callback` returns a promise for an
   `inspect::Inspector` whose root node is spliced into the parent hierarchy
@@ -290,22 +293,21 @@ a value. The callback function is invoked when the property value is read.
   the string property "version" and has an additional child that is called
   "lazy."
 
-  `root->CreateLazyValues(name, callback)` works like `root->CreateLazyNode(name,
-  callback)`, except all properties and child nodes on the promised root node are
-  added directly as values
-  to the original `root`. In the second output of this example, the internal
-  lazy nodes do not appear and their values are flattened into properties on
-  `root`.
+  `root->CreateLazyValues(name, callback)` works like
+  `root->CreateLazyNode(name, callback)`, except all properties and child nodes
+  on the promised root node are added directly as values to the original `root`.
+  In the second output of this example, the internal lazy nodes do not appear
+  and their values are flattened into properties on `root`.
 
   ```cpp
-  root->CreateLazy{Node,Values}("lazy", [] {
+  inspect::LazyNode lazy = root->CreateLazy{Node,Values}("lazy", [] {
     Inspector a;
-    a.GetRoot().CreateString("version", "1.0", &a);
-    a.GetRoot().CreateLazy{Node,Values}("lazy", [] {
+    a.GetRoot().RecordString("version", "1.0");
+    a.GetRoot().RecordLazy{Node,Values}("lazy", [] {
       Inspector b;
       b.GetRoot().RecordInt("value", 10);
       return fpromise::make_ok_promise(std::move(b));
-    }, &a);
+    });
 
     return fpromise::make_ok_promise(std::move(a));
   });
@@ -334,7 +336,7 @@ a value. The callback function is invoked when the property value is read.
   output behavior is undefined.
 
   The return value of `CreateLazy{Node,Values}` is a `LazyNode` that owns
-  the passed callback.  The callback is never called once the `LazyNode` is
+  the passed callback. The callback is never called once the `LazyNode` is
   destroyed. If you destroy a `LazyNode` concurrently with the execution of
   a callback, the destroy operation is blocked until the callback returns
   its promise.
@@ -387,36 +389,52 @@ a value. The callback function is invoked when the property value is read.
 * {Rust}
 
   Refer to [C++ Dynamic Value Support](#dynamic-values), as similar concepts
-  apply in Rust.
+  apply in Rust. In Rust, the equivalent methods are `create_lazy_child`,
+  `create_lazy_values`, `record_lazy_child`, and `record_lazy_values`.
+
+  Note: On a single-threaded executor where the callback isn't `Send + Sync`
+  or the future it returns isn't `Send`, use the `*_with_thread_local`
+  variants of these methods, which accept a callback returning a
+  `LocalBoxFuture`.
 
   Example:
 
   ```rust
-  root.create_lazy_{child,values}("lazy", [] {
+  let _lazy = root.create_lazy_{child,values}("lazy", || {
       async move {
           let inspector = Inspector::default();
           inspector.root().record_string("version", "1.0");
-          inspector.root().record_lazy_{node,values}("lazy", || {
-              let inspector = Inspector::default();
-              inspector.root().record_int("value", 10);
-              // `_value`'s drop is called when the function returns, so it will be removed.
-              // For these situations `record_` is provided.
-              let _value = inspector.root().create_int("gone", 2);
-              Ok(inspector)
+          inspector.root().record_lazy_{child,values}("lazy", || {
+              async move {
+                  let inspector = Inspector::default();
+                  inspector.root().record_int("value", 10);
+                  // `_value`'s drop is called when the function returns, so it
+                  // will be removed. For these situations `record_` is
+                  // provided.
+                  let _value = inspector.root().create_int("gone", 2);
+                  Ok(inspector)
+              }
+              .boxed()
           });
           Ok(inspector)
       }
       .boxed()
   });
+  ```
 
-  Output (create_lazy_node):
+  Output (create_lazy_child):
+
+  ```none {:.devsite-disable-click-to-copy}
   root:
     lazy:
       version = "1.0"
       lazy:
         value = 10
+  ```
 
   Output (create_lazy_values):
+
+  ```none {:.devsite-disable-click-to-copy}
   root:
     value = 10
     version = "1.0"
