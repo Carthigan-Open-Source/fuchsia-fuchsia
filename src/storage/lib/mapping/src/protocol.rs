@@ -293,10 +293,8 @@ pub enum DeliveryCommand {
         offset: u32,
         /// The length of the Merkle leaf data in bytes.
         length: u32,
-        /// The initial file's delivery read alignment in bytes (a multiple of the 8 KiB Merkle
-        /// leaf size). The verifier chooses a `ReadSizedMerkleVerifier` read size compatible with
-        /// both this alignment and any chunk size used if the blob is later overwritten in a
-        /// different compression format.
+        /// Byte alignment of non-final chunks delivered for this file (a non-zero multiple of the
+        /// 8 KiB Merkle leaf size).
         read_alignment: u32,
     },
     /// Informs the verifier that a parent blob chunk has been read and decompressed into the
