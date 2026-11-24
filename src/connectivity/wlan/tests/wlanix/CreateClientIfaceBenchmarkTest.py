@@ -117,6 +117,7 @@ class CreateClientIfaceBenchmarkTest(
         model = trace_importing.create_model_from_trace_file_path(
             self.trace_path,
             patterns=set(["create_client_iface", "destroy_client_iface"]),
+            without_json_conversion=True,
         )
 
         creation_durations_ms = self._get_event_durations(
