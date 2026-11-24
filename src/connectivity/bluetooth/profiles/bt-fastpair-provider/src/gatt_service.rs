@@ -5,7 +5,7 @@
 use anyhow::Context as _;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use fidl::endpoints::{create_request_stream, ControlHandle, RequestStream, Responder};
+use fidl::endpoints::{ControlHandle, RequestStream, Responder, create_request_stream};
 use fidl_fuchsia_bluetooth_gatt2::{
     self as gatt, AttributePermissions, Characteristic, CharacteristicPropertyBits, Handle,
     LocalServiceMarker, LocalServiceReadValueResponder, LocalServiceRequest,
@@ -18,6 +18,7 @@ use fuchsia_component::client::connect_to_protocol;
 use futures::ready;
 use futures::stream::{FusedStream, Stream, StreamExt};
 use log::{trace, warn};
+use std::collections::VecDeque;
 use std::str::FromStr;
 
 use crate::config::Config;
@@ -135,6 +136,9 @@ impl std::fmt::Debug for GattRequest {
     }
 }
 
+/// Maximum number of GATT notifications to buffer while waiting for `ValueChangedCredit`.
+const MAX_PENDING_NOTIFICATIONS: usize = 32;
+
 /// Represents a published Fast Pair Provider GATT service.
 pub struct GattService {
     /// The connection to the `fuchsia.bluetooth.gatt2.Server` capability.
@@ -144,11 +148,19 @@ pub struct GattService {
     local_service_server: LocalServiceRequestStream,
     /// The configuration of the local Fast Pair component.
     config: Config,
+    /// Available credits for sending `OnNotifyValue` events on `LocalService`.
+    notification_credits: u32,
+    /// Pending notifications queued when `notification_credits` is exhausted.
+    pending_notifications: VecDeque<ValueChangedParameters>,
 }
 
 impl std::fmt::Debug for GattService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GattService").field("server_svc", &self.server_svc).finish()
+        f.debug_struct("GattService")
+            .field("server_svc", &self.server_svc)
+            .field("notification_credits", &self.notification_credits)
+            .field("pending_notifications", &self.pending_notifications.len())
+            .finish()
     }
 }
 
@@ -162,7 +174,13 @@ impl GattService {
 
     pub async fn from_proxy(proxy: Server_Proxy, config: Config) -> Result<Self, Error> {
         let local_service = Self::publish_service(&proxy).await?;
-        Ok(Self { server_svc: proxy, local_service_server: local_service, config })
+        Ok(Self {
+            server_svc: proxy,
+            local_service_server: local_service,
+            config,
+            notification_credits: gatt::INITIAL_VALUE_CHANGED_CREDITS,
+            pending_notifications: VecDeque::new(),
+        })
     }
 
     // Builds and returns the characteristics associated with the Fast Pair Provider GATT service.
@@ -283,27 +301,88 @@ impl GattService {
         Ok(service_stream)
     }
 
-    pub fn notify_key_based_pairing(&self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
+    /// Notifies `id` with `value` on the Key-based Pairing characteristic.
+    ///
+    /// Sends immediately if credits are available; otherwise queues the notification in FIFO order
+    /// until `ValueChangedCredit` arrives. Returns an error if the pending queue is full or
+    /// sending fails.
+    pub fn notify_key_based_pairing(&mut self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
         self.notify(id, KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE, value)
     }
 
-    pub fn notify_passkey(&self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
+    /// Notifies `id` with `value` on the Passkey characteristic.
+    ///
+    /// Sends immediately if credits are available; otherwise queues the notification in FIFO order
+    /// until `ValueChangedCredit` arrives. Returns an error if the pending queue is full or
+    /// sending fails.
+    pub fn notify_passkey(&mut self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
         self.notify(id, PASSKEY_CHARACTERISTIC_HANDLE, value)
     }
 
-    pub fn notify_additional_data(&self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
+    /// Notifies `id` with `value` on the Additional Data characteristic.
+    ///
+    /// Sends immediately if credits are available; otherwise queues the notification in FIFO order
+    /// until `ValueChangedCredit` arrives. Returns an error if the pending queue is full or
+    /// sending fails.
+    pub fn notify_additional_data(&mut self, id: PeerId, value: Vec<u8>) -> Result<(), Error> {
         self.notify(id, ADDITIONAL_DATA_CHARACTERISTIC_HANDLE, value)
     }
 
-    fn notify(&self, id: PeerId, handle: Handle, value: Vec<u8>) -> Result<(), Error> {
-        // TODO(https://fxbug.dev/42178875): Only send request if we have enough credits.
+    fn ensure_channel_open(&mut self) -> Result<(), Error> {
+        if self.local_service_server.control_handle().is_closed() {
+            self.pending_notifications.clear();
+            return Err(Error::internal("LocalService channel is closed"));
+        }
+        Ok(())
+    }
+
+    fn notify(&mut self, id: PeerId, handle: Handle, value: Vec<u8>) -> Result<(), Error> {
+        self.ensure_channel_open()?;
+        debug_assert!(self.notification_credits == 0 || self.pending_notifications.is_empty());
         let params = ValueChangedParameters {
             peer_ids: Some(vec![id.into()]),
             handle: Some(handle),
             value: Some(value),
             ..Default::default()
         };
-        self.local_service_server.control_handle().send_on_notify_value(&params).map_err(Into::into)
+        if self.notification_credits > 0 {
+            self.local_service_server.control_handle().send_on_notify_value(&params)?;
+            self.notification_credits -= 1;
+            return Ok(());
+        }
+        if self.pending_notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+            return Err(Error::internal("Pending GATT notification queue is full"));
+        }
+        self.pending_notifications.push_back(params);
+        Ok(())
+    }
+
+    fn send_pending_notifications(&mut self) {
+        if self.ensure_channel_open().is_err() {
+            return;
+        }
+        let control_handle = self.local_service_server.control_handle();
+        while self.notification_credits > 0 {
+            // Check `control_handle.is_closed()` before each send rather than `e.is_closed()`:
+            // `send_on_notify_value` swallows `PEER_CLOSED` as `Ok(())` and `fidl::Error::is_closed`
+            // only matches `ClientChannelClosed`.
+            if control_handle.is_closed() {
+                self.pending_notifications.clear();
+                return;
+            }
+            let Some(params) = self.pending_notifications.pop_front() else {
+                break;
+            };
+            match control_handle.send_on_notify_value(&params) {
+                Ok(()) => self.notification_credits -= 1,
+                Err(e) => {
+                    warn!(
+                        "Failed to send pending GATT notification (handle: {:?}): {e:?}",
+                        params.handle
+                    );
+                }
+            }
+        }
     }
 
     /// Handle an incoming GATT read request for the local GATT characteristic at `handle`.
@@ -380,8 +459,11 @@ impl GattService {
             LocalServiceRequest::CharacteristicConfiguration { responder, .. } => {
                 let _ = responder.send();
             }
-            // TODO(https://fxbug.dev/42178875): Track allocated credits
-            LocalServiceRequest::ValueChangedCredit { .. } => {}
+            LocalServiceRequest::ValueChangedCredit { additional_credit, .. } => {
+                self.notification_credits =
+                    self.notification_credits.saturating_add(u32::from(additional_credit));
+                self.send_pending_notifications();
+            }
             LocalServiceRequest::PeerUpdate { responder, .. } => {
                 // Per FIDL docs, this can be safely ignored
                 responder.drop_without_shutdown();
@@ -436,7 +518,7 @@ pub(crate) mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::{expect_stream_item, run_while};
     use async_utils::PollExt;
-    use fidl_fuchsia_bluetooth_gatt2::LocalServiceProxy;
+    use fidl_fuchsia_bluetooth_gatt2::{LocalServiceEventStream, LocalServiceProxy};
     use fuchsia_async as fasync;
     use futures::future::Either;
     use std::pin::pin;
@@ -756,7 +838,8 @@ pub(crate) mod tests {
     #[fuchsia::test]
     fn key_based_pairing_notification() {
         let mut exec = fasync::TestExecutor::new();
-        let (gatt_service, upstream_service_client) = exec.run_singlethreaded(setup_gatt_service());
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
 
         let mut local_service_event_stream = upstream_service_client.take_event_stream();
         let _ = exec
@@ -780,7 +863,8 @@ pub(crate) mod tests {
     #[fuchsia::test]
     fn passkey_notification() {
         let mut exec = fasync::TestExecutor::new();
-        let (gatt_service, upstream_service_client) = exec.run_singlethreaded(setup_gatt_service());
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
 
         let mut local_service_event_stream = upstream_service_client.take_event_stream();
         let _ = exec
@@ -798,5 +882,299 @@ pub(crate) mod tests {
         assert_eq!(peer_ids, Some(vec![PeerId(123).into()]));
         assert_eq!(handle, Some(PASSKEY_CHARACTERISTIC_HANDLE));
         assert_eq!(v, Some(value));
+    }
+
+    fn expect_notify_event(
+        exec: &mut fasync::TestExecutor,
+        event_stream: &mut LocalServiceEventStream,
+        expected_peer_id: PeerId,
+        expected_handle: Handle,
+        expected_value: Vec<u8>,
+    ) {
+        let event = expect_stream_item(exec, event_stream).expect("fidl event");
+        let ValueChangedParameters { peer_ids, handle, value, .. } =
+            event.into_on_notify_value().expect("notify event");
+        assert_eq!(peer_ids, Some(vec![expected_peer_id.into()]));
+        assert_eq!(handle, Some(expected_handle));
+        assert_eq!(value, Some(expected_value));
+    }
+
+    fn exhaust_initial_credits(
+        exec: &mut fasync::TestExecutor,
+        gatt_service: &mut GattService,
+        event_stream: &mut LocalServiceEventStream,
+        peer_id: PeerId,
+    ) {
+        for i in 0..gatt::INITIAL_VALUE_CHANGED_CREDITS {
+            let value = vec![i as u8];
+            gatt_service
+                .notify_key_based_pairing(peer_id, value.clone())
+                .expect("notification with available credit should succeed");
+            expect_notify_event(
+                exec,
+                event_stream,
+                peer_id,
+                KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+                value,
+            );
+        }
+        assert_eq!(gatt_service.notification_credits, 0);
+    }
+
+    #[fuchsia::test]
+    fn notifications_respect_initial_credits_and_queue_in_fifo_order() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        // Sending up to INITIAL_VALUE_CHANGED_CREDITS notifications succeeds immediately.
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(123),
+        );
+
+        // Additional notifications from multiple peers when credits == 0 are queued and not sent
+        // immediately.
+        gatt_service.notify_key_based_pairing(PeerId(123), vec![100]).expect("queued");
+        gatt_service.notify_passkey(PeerId(456), vec![101]).expect("queued");
+        gatt_service.notify_additional_data(PeerId(789), vec![102]).expect("queued");
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("no notifications sent without credits");
+
+        // Adding 2 credits flushes the first 2 queued notifications in FIFO order, leaving the 3rd.
+        upstream_service_client.value_changed_credit(2).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+
+        expect_notify_event(
+            &mut exec,
+            &mut local_service_event_stream,
+            PeerId(123),
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            vec![100],
+        );
+        expect_notify_event(
+            &mut exec,
+            &mut local_service_event_stream,
+            PeerId(456),
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            vec![101],
+        );
+
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("third notification still queued");
+        assert_eq!(gatt_service.notification_credits, 0);
+
+        // Adding 2 more credits flushes the 3rd queued notification and retains the surplus credit.
+        upstream_service_client.value_changed_credit(2).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+
+        expect_notify_event(
+            &mut exec,
+            &mut local_service_event_stream,
+            PeerId(789),
+            ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+            vec![102],
+        );
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("queue is empty");
+        assert_eq!(gatt_service.notification_credits, 1);
+    }
+
+    #[fuchsia::test]
+    fn credits_added_when_queue_empty_are_saved_and_saturate() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(1),
+        );
+
+        // Add credits while the pending queue is empty.
+        upstream_service_client.value_changed_credit(2).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+        assert_eq!(gatt_service.notification_credits, 2);
+
+        // Subsequent notifications immediately consume the saved credits.
+        for i in 0..2 {
+            let value = vec![200 + i];
+            gatt_service.notify_passkey(PeerId(1), value.clone()).expect("can notify");
+            expect_notify_event(
+                &mut exec,
+                &mut local_service_event_stream,
+                PeerId(1),
+                PASSKEY_CHARACTERISTIC_HANDLE,
+                value,
+            );
+        }
+        assert_eq!(gatt_service.notification_credits, 0);
+
+        // Verify saturating addition prevents overflow when credits are near u32::MAX.
+        gatt_service.notification_credits = u32::MAX - 1;
+        upstream_service_client.value_changed_credit(10).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+        assert_eq!(gatt_service.notification_credits, u32::MAX);
+    }
+
+    #[fuchsia::test]
+    fn pending_notification_queue_cap_returns_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(1),
+        );
+
+        // Fill the pending notification queue to its maximum capacity.
+        for i in 0..MAX_PENDING_NOTIFICATIONS {
+            gatt_service
+                .notify_key_based_pairing(PeerId(1), vec![i as u8])
+                .expect("within queue capacity");
+        }
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("no events sent without credits");
+
+        // Exceeding the queue cap returns an error without sending.
+        let result = gatt_service.notify_key_based_pairing(PeerId(1), vec![0xFF]);
+        assert_matches!(result, Err(Error::Internal(_)));
+        let _ = exec
+            .run_until_stalled(&mut local_service_event_stream.next())
+            .expect_pending("still no events sent");
+        assert_eq!(gatt_service.pending_notifications.len(), MAX_PENDING_NOTIFICATIONS);
+
+        // Granting 1 credit flushes the oldest queued notification (not the rejected one) and frees
+        // a slot for a subsequent notification.
+        upstream_service_client.value_changed_credit(1).expect("fidl send");
+        let _ = exec
+            .run_until_stalled(&mut gatt_service.next())
+            .expect_pending("credit request does not yield GattRequest");
+        expect_notify_event(
+            &mut exec,
+            &mut local_service_event_stream,
+            PeerId(1),
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            vec![0],
+        );
+        assert_eq!(gatt_service.pending_notifications.len(), MAX_PENDING_NOTIFICATIONS - 1);
+
+        gatt_service
+            .notify_key_based_pairing(PeerId(1), vec![0xFE])
+            .expect("queue accepts notification after freeing a slot");
+        assert_eq!(gatt_service.pending_notifications.len(), MAX_PENDING_NOTIFICATIONS);
+    }
+
+    #[fuchsia::test]
+    fn closed_channel_clears_pending_notifications_and_returns_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(1),
+        );
+
+        // Queue notifications while credits are exhausted.
+        gatt_service.notify_key_based_pairing(PeerId(1), vec![1]).expect("queued");
+        gatt_service.notify_passkey(PeerId(1), vec![2]).expect("queued");
+        assert_eq!(gatt_service.pending_notifications.len(), 2);
+
+        // Close the peer end of the LocalService channel before poll_next observes EOF.
+        drop(local_service_event_stream);
+        drop(upstream_service_client);
+
+        // Notifying on a closed channel clears queued notifications and returns an error.
+        let result = gatt_service.notify_additional_data(PeerId(1), vec![3]);
+        assert_matches!(result, Err(Error::Internal(_)));
+        assert!(gatt_service.pending_notifications.is_empty());
+        assert_eq!(gatt_service.notification_credits, 0);
+    }
+
+    #[fuchsia::test]
+    fn credit_after_channel_closed_clears_pending_notifications_without_consuming_credits() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+        let mut local_service_event_stream = upstream_service_client.take_event_stream();
+
+        exhaust_initial_credits(
+            &mut exec,
+            &mut gatt_service,
+            &mut local_service_event_stream,
+            PeerId(1),
+        );
+
+        // Queue notifications while credits are exhausted.
+        gatt_service.notify_key_based_pairing(PeerId(1), vec![1]).expect("queued");
+        gatt_service.notify_passkey(PeerId(1), vec![2]).expect("queued");
+        assert_eq!(gatt_service.pending_notifications.len(), 2);
+
+        // Send credit and immediately close the channel before GattService polls the stream.
+        upstream_service_client.value_changed_credit(2).expect("fidl send");
+        drop(local_service_event_stream);
+        drop(upstream_service_client);
+
+        // Polling processes the buffered ValueChangedCredit, observes the closed channel, clears
+        // pending notifications without consuming credits, and then terminates the stream.
+        let result =
+            exec.run_until_stalled(&mut gatt_service.next()).expect("stream should terminate");
+        assert_matches!(result, None);
+        assert!(gatt_service.pending_notifications.is_empty());
+        assert_eq!(gatt_service.notification_credits, 2);
+    }
+
+    #[fuchsia::test]
+    fn closed_channel_with_credits_returns_error_without_consuming_credits() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+
+        drop(upstream_service_client);
+
+        let result = gatt_service.notify_key_based_pairing(PeerId(1), vec![1]);
+        assert_matches!(result, Err(Error::Internal(_)));
+        assert_eq!(gatt_service.notification_credits, gatt::INITIAL_VALUE_CHANGED_CREDITS);
+        assert!(gatt_service.pending_notifications.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn send_error_with_credits_returns_error_without_consuming_credits() {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut gatt_service, _upstream_service_client) =
+            exec.run_singlethreaded(setup_gatt_service());
+
+        // Exceeding MAX_VALUE_LENGTH causes FIDL encoding in `send_on_notify_value` to fail.
+        let oversized_value = vec![0u8; usize::from(gatt::MAX_VALUE_LENGTH) + 1];
+        let result = gatt_service.notify_key_based_pairing(PeerId(1), oversized_value);
+        assert_matches!(result, Err(Error::Fidl(_)));
+        assert_eq!(gatt_service.notification_credits, gatt::INITIAL_VALUE_CHANGED_CREDITS);
+        assert!(gatt_service.pending_notifications.is_empty());
     }
 }
