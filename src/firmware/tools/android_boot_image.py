@@ -67,6 +67,7 @@ class AndroidBootImage:
         Raises an exception if the image looks wrong or isn't a supported version.
         """
         # Determine what chunks exist in the file based on the magic bytes & version.
+        self.page_size: int
         if image.startswith(b"ANDROID!"):
             self.file_type = "Android boot image"
             # Version is at byte 40 in the boot image.
@@ -113,7 +114,7 @@ class AndroidBootImage:
             raise ValueError("Not an Android boot image")
 
         # Unpack the chunks, starting at page 1 (after the header).
-        self.chunks = []
+        self.chunks: list[ImageChunk] = []
         self.total_size = self.page_size
         for chunk_type, size_offset in chunk_type_and_offset:
             size = struct.unpack_from("<I", image, size_offset)[0]

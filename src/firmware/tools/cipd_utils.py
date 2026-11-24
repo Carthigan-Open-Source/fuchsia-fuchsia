@@ -294,7 +294,17 @@ def get_cipd_version_manifest(
     def read_manifest(path: str) -> dict[str, str]:
         try:
             with open(path, "r") as file:
-                return json.load(file)
+                manifest = json.load(file)
+            if not isinstance(manifest, dict):
+                raise ValueError(f"Expected JSON object in {path}")
+            result: dict[str, str] = {}
+            for k, v in manifest.items():
+                if not isinstance(k, str) or not isinstance(v, str):
+                    raise ValueError(
+                        f"Expected string mapping in {path}, got {k!r}: {v!r}"
+                    )
+                result[k] = v
+            return result
         except FileNotFoundError:
             return {}
 
@@ -458,7 +468,12 @@ def upload(package: str, contents_dir: str) -> str:
         # }
         with open(json_out_path, "r") as file:
             output = json.load(file)
-        return output["result"]["instance_id"]
+        instance_id = output["result"]["instance_id"]
+        if not isinstance(instance_id, str):
+            raise ValueError(
+                f"Expected string instance_id, got {type(instance_id).__name__}"
+            )
+        return instance_id
 
 
 def _parse_args() -> argparse.Namespace:

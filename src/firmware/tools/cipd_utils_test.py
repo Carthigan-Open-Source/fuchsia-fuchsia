@@ -343,9 +343,9 @@ def set_up_changelog_mocks(
 
             def changelog(old_revision: str, new_revision: str) -> str:
                 if old_revision == rev_a and new_revision == rev_b:
-                    return "\n".join(a_to_b)
+                    return "\n".join(str(c) for c in a_to_b)
                 elif old_revision == rev_b and new_revision == rev_a:
-                    return "\n".join(b_to_a)
+                    return "\n".join(str(c) for c in b_to_a)
                 raise ValueError(
                     f"Unknown {name} revisions {old_revision}, {new_revision}"
                 )
