@@ -59,7 +59,10 @@ class Kind:
 
 def kind_or_string(json_data: dict[str, Any] | str) -> Kind | str:
     if isinstance(json_data, dict):
-        return Kind.from_dict(json_data)  # type: ignore[attr-defined]
+        kind = Kind.from_dict(json_data)  # type: ignore[attr-defined]
+        if not isinstance(kind, Kind):
+            raise TypeError(f"Expected Kind, got {type(kind).__name__}")
+        return kind
     elif isinstance(json_data, str):
         return Kind(text=json_data)
     else:
