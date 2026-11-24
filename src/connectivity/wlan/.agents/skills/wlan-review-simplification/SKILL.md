@@ -10,8 +10,9 @@ description: >
 
 # WLAN code simplification guidelines
 
-Apply these rules to WLAN Rust and Python changes. They add WLAN-specific checks
-on top of [code-simplification](/.agents/skills/code-simplification/SKILL.md).
+Apply these rules to WLAN Rust and Python changes. Defer general
+language-agnostic simplification checks to the global `code-simplification`
+skill.
 
 ## Scope and guardrails
 
