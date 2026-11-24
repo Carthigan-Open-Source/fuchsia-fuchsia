@@ -4,7 +4,7 @@
 
 #![deny(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::BuildType;
 use crate::platform_settings::sysmem_config::BoardSysmemConfig;
@@ -210,20 +210,43 @@ impl BoardConfig {
         Ok(self)
     }
 
-    /// Merge the board input bundle sets.
+    /// Merge the board input bundle sets, replacing all entries belonging to
+    /// each referenced BIB set wholesale.
     pub fn merge_board_input_bundle_sets(&mut self, bib_sets: Vec<crate::BoardInputBundleSet>) {
-        let replace_bib_sets: BTreeMap<String, crate::BoardInputBundleSet> =
-            bib_sets.into_iter().map(|set| (set.name.clone(), set)).collect();
+        let existing_sets: BTreeSet<String> = self
+            .input_bundles
+            .keys()
+            .filter_map(|full_bib_name| match BibReference::from(full_bib_name) {
+                BibReference::FromBibSet { set, .. } => Some(set),
+                BibReference::Independent { .. } => None,
+            })
+            .chain(self.release_info.bib_sets.iter().map(|info| info.name.clone()))
+            .collect();
 
-        for (full_bib_name, bib_path) in &mut self.input_bundles {
-            let bib_ref = BibReference::from(full_bib_name);
+        let replace_bib_sets: BTreeMap<String, crate::BoardInputBundleSet> = bib_sets
+            .into_iter()
+            .filter(|set| existing_sets.contains(&set.name))
+            .map(|set| (set.name.clone(), set))
+            .collect();
 
-            // Replace BIBs that are part of a BIB set.
-            if let BibReference::FromBibSet { set, name } = bib_ref
-                && let Some(replace_bib_set) = replace_bib_sets.get(&set)
-                && let Some(replace_bib_entry) = replace_bib_set.board_input_bundles.get(&name)
-            {
-                *bib_path = replace_bib_entry.path.clone();
+        self.input_bundles.retain(|full_bib_name, _| {
+            !matches!(
+                BibReference::from(full_bib_name),
+                BibReference::FromBibSet { set, .. } if replace_bib_sets.contains_key(&set)
+            )
+        });
+
+        for bib_set_info in &mut self.release_info.bib_sets {
+            if let Some(replace_bib_set) = replace_bib_sets.get(&bib_set_info.name) {
+                *bib_set_info = replace_bib_set.release_info.clone();
+            }
+        }
+
+        for (set_name, replace_bib_set) in replace_bib_sets {
+            for (bib_name, replace_bib_entry) in replace_bib_set.board_input_bundles {
+                let full_bib_name =
+                    BibReference::FromBibSet { set: set_name.clone(), name: bib_name }.to_string();
+                self.input_bundles.insert(full_bib_name, replace_bib_entry.path);
             }
         }
     }
@@ -605,6 +628,10 @@ mod test {
             input_bundles: [
                 ("myset::mybib".to_string(), DirectoryPathBuf::new("path/to/old/bib".into())),
                 (
+                    "myset::removed_bib".to_string(),
+                    DirectoryPathBuf::new("path/to/removed/bib".into()),
+                ),
+                (
                     "otherset::otherbib".to_string(),
                     DirectoryPathBuf::new("path/to/other/bib".into()),
                 ),
@@ -620,10 +647,31 @@ mod test {
 
         let bib_set = crate::BoardInputBundleSet {
             name: "myset".to_string(),
+            board_input_bundles: [
+                (
+                    "mybib".to_string(),
+                    crate::BoardInputBundleEntry {
+                        path: DirectoryPathBuf::new("path/to/new/bib".into()),
+                    },
+                ),
+                (
+                    "added_bib".to_string(),
+                    crate::BoardInputBundleEntry {
+                        path: DirectoryPathBuf::new("path/to/added/bib".into()),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            release_info: Default::default(),
+        };
+
+        let unreferenced_set = crate::BoardInputBundleSet {
+            name: "unreferenced".to_string(),
             board_input_bundles: [(
-                "mybib".to_string(),
+                "extra_bib".to_string(),
                 crate::BoardInputBundleEntry {
-                    path: DirectoryPathBuf::new("path/to/new/bib".into()),
+                    path: DirectoryPathBuf::new("path/to/extra/bib".into()),
                 },
             )]
             .into_iter()
@@ -631,12 +679,18 @@ mod test {
             release_info: Default::default(),
         };
 
-        board.merge_board_input_bundle_sets(vec![bib_set]);
+        board.merge_board_input_bundle_sets(vec![bib_set, unreferenced_set]);
 
         assert_eq!(
             board.input_bundles.get("myset::mybib").unwrap(),
             &DirectoryPathBuf::new("path/to/new/bib".into())
         );
+        assert_eq!(
+            board.input_bundles.get("myset::added_bib").unwrap(),
+            &DirectoryPathBuf::new("path/to/added/bib".into())
+        );
+        assert!(!board.input_bundles.contains_key("myset::removed_bib"));
+        assert!(!board.input_bundles.contains_key("unreferenced::extra_bib"));
         assert_eq!(
             board.input_bundles.get("otherset::otherbib").unwrap(),
             &DirectoryPathBuf::new("path/to/other/bib".into())
