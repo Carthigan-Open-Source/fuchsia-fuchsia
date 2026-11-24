@@ -19,9 +19,9 @@ namespace {
 using LIBC_NAMESPACE::gLog;
 
 [[noreturn]] void VPanic(const char* format, va_list args) {
-  using LIBC_NAMESPACE::printf_core::Printf;
   using LIBC_NAMESPACE::printf_core::PrintfNewline;
-  Printf<ld::Log::kBufferSize, PrintfNewline::kYes>(gLog, format, args);
+  using LIBC_NAMESPACE::printf_core::VPrintf;
+  VPrintf<ld::Log::kBufferSize, PrintfNewline::kYes>(gLog, format, args);
   __builtin_trap();
 }
 

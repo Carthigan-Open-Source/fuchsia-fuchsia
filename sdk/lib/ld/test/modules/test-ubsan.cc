@@ -44,7 +44,7 @@ Report::~Report() {
 }
 
 void VPrintf(const char* fmt, va_list args) {
-  LIBC_NAMESPACE::printf_core::Printf<                                 //
+  LIBC_NAMESPACE::printf_core::VPrintf<                                //
       kBufferSize, LIBC_NAMESPACE::printf_core::PrintfNewline::kYes>(  //
       LogError, fmt, args);
 }

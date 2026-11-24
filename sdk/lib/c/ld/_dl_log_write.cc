@@ -19,9 +19,9 @@ void _dl_log_write(const char* buffer, size_t len) { gLog({buffer, len}); }
 // unsafe stack) has been set up, so they cannot use stdio's vfprintf.  This
 // code is built for the basic machine ABI and uses the hermetic printf core.
 void _dl_log_vprintf(const char* format, va_list args) {
-  using LIBC_NAMESPACE::printf_core::Printf;
   using LIBC_NAMESPACE::printf_core::PrintfNewline;
-  Printf<ld::Log::kBufferSize, PrintfNewline::kNo>(gLog, format, args);
+  using LIBC_NAMESPACE::printf_core::VPrintf;
+  VPrintf<ld::Log::kBufferSize, PrintfNewline::kNo>(gLog, format, args);
 }
 
 // This is called by __dls3 for any PA_FD handle in the bootstrap message.

@@ -22,9 +22,6 @@ enum class PrintfNewline : bool { kNo, kYes };
 template <typename T>
 concept PrintfBuffer = requires(T&& buffer) { std::span<char>{std::forward<T>(buffer)}; };
 
-template <typename T>
-concept PrintfVaList = std::same_as<T, std::decay_t<va_list>>;
-
 struct WrapperString {
   const char* data;
   size_t size;
@@ -38,8 +35,7 @@ int PrintfImpl(int (*write)(WrapperString str, void* hook), void* hook, std::spa
 
 template <PrintfNewline AddNewline = PrintfNewline::kNo, std::invocable<std::string_view> T>
   requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
-inline int Printf(T&& write, PrintfBuffer auto&& buffer, const char* format,
-                  PrintfVaList auto args) {
+inline int VPrintf(T&& write, PrintfBuffer auto&& buffer, const char* format, va_list args) {
   struct Wrapper {
     using Pointable = std::remove_reference_t<T>;
     using Pointee = std::remove_pointer_t<Pointable>;
@@ -97,9 +93,9 @@ inline int Printf(T&& write, PrintfBuffer auto&& buffer, const char* format,
 template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo,
           std::invocable<std::string_view> T>
   requires std::convertible_to<std::invoke_result_t<T, std::string_view>, int>
-inline int Printf(T&& write, const char* format, PrintfVaList auto args) {
+inline int VPrintf(T&& write, const char* format, va_list args) {
   std::array<char, BufferSize> buffer;
-  return Printf<AddNewline>(std::forward<T>(write), buffer, format, args);
+  return VPrintf<AddNewline>(std::forward<T>(write), buffer, format, args);
 }
 
 template <PrintfNewline AddNewline = PrintfNewline::kNo, std::invocable<std::string_view> T,
@@ -110,7 +106,7 @@ template <PrintfNewline AddNewline = PrintfNewline::kNo, std::invocable<std::str
   va_list args;
   va_start(args, format);
   int result =
-      Printf<AddNewline>(std::forward<T>(write), std::forward<Buffer>(buffer), format, args);
+      VPrintf<AddNewline>(std::forward<T>(write), std::forward<Buffer>(buffer), format, args);
   va_end(args);
   return result;
 }
@@ -121,7 +117,7 @@ template <size_t BufferSize, PrintfNewline AddNewline = PrintfNewline::kNo,
 [[gnu::format(printf, 2, 3)]] inline int Printf(T&& write, const char* format, ...) {
   va_list args;
   va_start(args, format);
-  int result = Printf<BufferSize, AddNewline>(std::forward<T>(write), format, args);
+  int result = VPrintf<BufferSize, AddNewline>(std::forward<T>(write), format, args);
   va_end(args);
   return result;
 }

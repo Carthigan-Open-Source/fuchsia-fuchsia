@@ -26,9 +26,9 @@ void DiagnosticsReport::Printf(const char* format, ...) const {
 // The formatted message from elfldltl::PrintfDiagnosticsReport should be a
 // single line with no newline, so append one.
 void DiagnosticsReport::Printf(const char* format, va_list args) const {
-  using LIBC_NAMESPACE::printf_core::Printf;
   using LIBC_NAMESPACE::printf_core::PrintfNewline;
-  Printf<PrintfNewline::kYes>(startup_.log, startup_.diagnostics_buffer.get(), format, args);
+  using LIBC_NAMESPACE::printf_core::VPrintf;
+  VPrintf<PrintfNewline::kYes>(startup_.log, startup_.diagnostics_buffer.get(), format, args);
 }
 
 template <>

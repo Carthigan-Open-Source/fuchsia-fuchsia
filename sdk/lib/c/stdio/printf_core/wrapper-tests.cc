@@ -17,6 +17,7 @@ using LIBC_NAMESPACE::printf_core::MakePrintf;
 using LIBC_NAMESPACE::printf_core::Printf;
 using LIBC_NAMESPACE::printf_core::PrintfBuffer;
 using LIBC_NAMESPACE::printf_core::PrintfNewline;
+using LIBC_NAMESPACE::printf_core::VPrintf;
 
 static_assert(PrintfBuffer<char (&)[16]>);
 static_assert(PrintfBuffer<std::array<char, 16>&>);
@@ -30,7 +31,7 @@ template <size_t BufferSize, PrintfNewline AddNewline>
 int CallVaListBufferSize(auto&& write, const char* format, ...) {
   va_list args;
   va_start(args, format);
-  int result = Printf<BufferSize, AddNewline>(write, format, args);
+  int result = VPrintf<BufferSize, AddNewline>(write, format, args);
   va_end(args);
   return result;
 }
@@ -39,7 +40,7 @@ template <PrintfNewline AddNewline>
 int CallVaListSpan(auto&& write, std::span<char> buffer, const char* format, ...) {
   va_list args;
   va_start(args, format);
-  int result = Printf<AddNewline>(write, buffer, format, args);
+  int result = VPrintf<AddNewline>(write, buffer, format, args);
   va_end(args);
   return result;
 }
@@ -93,7 +94,7 @@ TEST(LibcPrintfCoreWrapperTests, CallerBufferOverloads) {
   EXPECT_EQ(fn("made %d", 1), 7);
   EXPECT_EQ(out, "made 1\n");
 
-  // Ensure literal 0 and typed pointers dispatch to `...` rather than `va_list`.
+  // Single trailing 0, typed-pointer, and void* arguments all format via '...'.
   out.clear();
   EXPECT_EQ(Printf(sink, array_buf, "zero %d", 0), 6);
   EXPECT_EQ(out, "zero 0");
@@ -101,6 +102,27 @@ TEST(LibcPrintfCoreWrapperTests, CallerBufferOverloads) {
   out.clear();
   EXPECT_EQ(Printf<16>(sink, "zero %d", 0), 6);
   EXPECT_EQ(out, "zero 0");
+
+  char ok[] = "ok";
+  char* typed_ptr = ok;
+  out.clear();
+  EXPECT_EQ(Printf(sink, array_buf, "%s", typed_ptr), 2);
+  EXPECT_EQ(out, "ok");
+
+  out.clear();
+  EXPECT_EQ(Printf<16>(sink, "%s", typed_ptr), 2);
+  EXPECT_EQ(out, "ok");
+
+  int dummy = 0;
+  void* void_ptr = &dummy;
+  out.clear();
+  int ptr_len = Printf(sink, array_buf, "%p", void_ptr);
+  EXPECT_GT(ptr_len, 0);
+  std::string ptr_out = out;
+
+  out.clear();
+  EXPECT_EQ(Printf<32>(sink, "%p", void_ptr), ptr_len);
+  EXPECT_EQ(out, ptr_out);
 }
 
 TEST(LibcPrintfCoreWrapperTests, SinkErrors) {
