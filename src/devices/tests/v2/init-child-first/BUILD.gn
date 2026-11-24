@@ -21,8 +21,15 @@ group("drivers") {
   deps = [ ":component" ]
 }
 
+fuchsia_driver_dml("init-test-dml") {
+  dml = "meta/init-test.dml"
+  driver_name = "init-test"
+  component_name = "init-child-first"
+  golden_cml = "meta/component.cml"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/init-test.bind"
+  dml_label = ":init-test-dml"
   bind_output = "init-test.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -43,9 +50,8 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "init-child-first"
+  dml_label = ":init-test-dml"
   deps = [ ":driver" ]
-  manifest = "meta/component.cml"
 }
 
 rustc_test("init-child-first") {

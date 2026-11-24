@@ -4,14 +4,28 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  disable_autobind = true
+}
+
 fuchsia_driver_dml("composite-a-dml") {
   dml = "meta/composite-a.dml"
   driver_name = "composite-a"
+  component_name = "reload_test_nested_composite_a"
+}
+
+fuchsia_driver_dml("composite-b-dml") {
+  dml = "meta/composite-b.dml"
+  driver_name = "composite-b"
+  component_name = "reload_test_nested_composite_b"
 }
 
 fuchsia_driver_dml("top-b-dml") {
   dml = "meta/top-b.dml"
   driver_name = "top-b"
+  component_name = "reload_test_nested_top_b"
 }
 
 driver_bind_rules("bind") {
@@ -32,8 +46,7 @@ fuchsia_cc_driver("root_driver") {
 
 fuchsia_driver_component("component_root") {
   testonly = true
-  manifest = "meta/root.cml"
-  component_name = "root"
+  dml_label = ":root-dml"
   deps = [ ":root_driver" ]
 }
 
@@ -60,14 +73,16 @@ fuchsia_cc_driver("driver_composite_a") {
 
 fuchsia_driver_component("component_composite_a") {
   testonly = true
-  manifest = "meta/composite-a.cml"
-  component_name = "reload_test_nested_composite_a"
+  dml_label = ":composite-a-dml"
   deps = [ ":driver_composite_a" ]
 }
 
 driver_bind_rules("bind_composite_b") {
-  rules = "meta/composite-b.bind"
-  deps = [ "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test" ]
+  dml_label = ":composite-b-dml"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+  ]
   bind_output = "composite-b.bindbc"
 }
 
@@ -84,8 +99,7 @@ fuchsia_cc_driver("driver_composite_b") {
 
 fuchsia_driver_component("component_composite_b") {
   testonly = true
-  manifest = "meta/composite-b.cml"
-  component_name = "reload_test_nested_composite_b"
+  dml_label = ":composite-b-dml"
   deps = [ ":driver_composite_b" ]
 }
 
@@ -112,7 +126,6 @@ fuchsia_cc_driver("driver_top_b") {
 
 fuchsia_driver_component("component_top_b") {
   testonly = true
-  manifest = "meta/top-b.cml"
-  component_name = "reload_test_nested_top_b"
+  dml_label = ":top-b-dml"
   deps = [ ":driver_top_b" ]
 }

@@ -7,6 +7,7 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("target_2-dml") {
   dml = "meta/target_2.dml"
   driver_name = "target_2"
+  component_name = "target_2_replacement"
 }
 
 driver_bind_rules("bind") {
@@ -31,7 +32,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/target_2.cml"
-  component_name = "target_2_replacement"
+  dml_label = ":target_2-dml"
   deps = [ ":driver" ]
 }

@@ -4,9 +4,18 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("right_parent-dml") {
+  dml = "meta/right_parent.dml"
+  driver_name = "right_parent"
+  golden_bind = "right_parent.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "right_parent.bind"
-  deps = [ "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test" ]
+  dml_label = ":right_parent-dml"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+  ]
   bind_output = "right_parent.bindbc"
 }
 
@@ -23,7 +32,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/right_parent.cml"
-  component_name = "right_parent"
+  dml_label = ":right_parent-dml"
   deps = [ ":driver" ]
 }

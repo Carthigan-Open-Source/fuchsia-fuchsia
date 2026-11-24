@@ -9,6 +9,7 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("node-group-dml") {
   dml = "meta/node-group.dml"
   driver_name = "node-group"
+  component_name = "node_group"
 }
 
 driver_bind_rules("node-group-bind") {
@@ -32,7 +33,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  component_name = "node_group"
-  manifest = "meta/node-group.cml"
+  dml_label = ":node-group-dml"
   deps = [ ":driver" ]
 }

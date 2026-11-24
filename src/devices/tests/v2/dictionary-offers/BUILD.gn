@@ -25,6 +25,12 @@ fuchsia_driver_dml("child-dml") {
   driver_name = "child"
 }
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  disable_autobind = true
+}
+
 driver_bind_rules("root_bind") {
   disable_autobind = true
   bind_output = "dictionary_offers_root.bindbc"
@@ -46,7 +52,7 @@ fuchsia_cc_driver("root_driver") {
 
 fuchsia_driver_component("root") {
   testonly = true
-  manifest = "meta/root.cml"
+  dml_label = ":root-dml"
   deps = [ ":root_driver" ]
 }
 
@@ -57,10 +63,19 @@ driver_bind_rules("child_bind") {
   bind_output = "dictionary_offers_child.bindbc"
 }
 
+fuchsia_driver_dml("composite-child-dml") {
+  dml = "meta/composite-child.dml"
+  driver_name = "composite-child"
+  component_name = "composite_child"
+}
+
 driver_bind_rules("composite_child_bind") {
   testonly = true
-  deps = [ "//src/devices/tests/v2/node_group:fuchsia.nodegroupbind.test" ]
-  rules = "meta/composite-child.bind"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/node_group:fuchsia.nodegroupbind.test",
+  ]
+  dml_label = ":composite-child-dml"
   bind_output = "dictionary_offers_composite_child.bindbc"
 }
 
@@ -87,7 +102,7 @@ fuchsia_driver_component("child") {
 
 fuchsia_driver_component("composite_child") {
   testonly = true
-  manifest = "meta/composite-child.cml"
+  dml_label = ":composite-child-dml"
   deps = [
     ":child_driver",
     ":composite_child_bind",

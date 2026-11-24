@@ -63,10 +63,18 @@ fuchsia_driver_component("root") {
   deps = [ ":root_driver" ]
 }
 
+fuchsia_driver_dml("leaf-dml") {
+  dml = "meta/leaf.dml"
+  driver_name = "leaf"
+}
+
 driver_bind_rules("nodegroup_leaf_bind") {
-  rules = "meta/leaf.bind"
+  dml_label = ":leaf-dml"
   bind_output = "leaf.bindbc"
-  deps = [ ":fuchsia.nodegroupbind.test" ]
+  deps = [
+    ":fuchsia.nodegroupbind.test",
+    "//src/devices/bind/fuchsia",
+  ]
 }
 
 fuchsia_cc_driver("leaf_driver") {
@@ -83,8 +91,8 @@ fuchsia_cc_driver("leaf_driver") {
 }
 
 fuchsia_driver_component("leaf") {
+  dml_label = ":leaf-dml"
   testonly = true
-  manifest = "meta/leaf.cml"
   deps = [ ":leaf_driver" ]
 }
 

@@ -6,10 +6,17 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/rust/rustc_test.gni")
 
+# Reuses the reload-driver target_1 binary and bind rules, so the DML's `name`
+# is "target_1" to keep `meta/bind/target_1.bindbc` as the bind path.
+fuchsia_driver_dml("target_1_no_colocate-dml") {
+  dml = "meta/target_1_no_colocate.dml"
+  driver_name = "target_1_no_colocate"
+  disable_autobind = true
+}
+
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/target_1_no_colocate.cml"
-  component_name = "target_1_no_colocate"
+  dml_label = ":target_1_no_colocate-dml"
   deps = [ "//src/devices/tests/v2/reload-driver/target-1:driver" ]
 }
 

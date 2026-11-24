@@ -4,6 +4,12 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  disable_autobind = true
+}
+
 driver_bind_rules("bind") {
   disable_autobind = true
   bind_output = "root.bindbc"
@@ -22,7 +28,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/root.cml"
-  component_name = "root"
+  dml_label = ":root-dml"
   deps = [ ":driver" ]
 }

@@ -19,6 +19,12 @@ fidl("fuchsia.devfs.test") {
   sources = [ "devfs.test.fidl" ]
 }
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  disable_autobind = true
+}
+
 driver_bind_rules("root_bind") {
   disable_autobind = true
   bind_output = "root.bindbc"
@@ -39,7 +45,7 @@ fuchsia_cc_driver("root_driver") {
 
 fuchsia_driver_component("root") {
   testonly = true
-  manifest = "meta/root.cml"
+  dml_label = ":root-dml"
   deps = [ ":root_driver" ]
 }
 

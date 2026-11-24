@@ -1,0 +1,35 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "dictionary_offers_composite_child",
+    composite_name: "composite_child",
+    program: {
+        binary: "driver/dictionary_offers_child.so",
+        service_connect_validation: "true",
+    },
+    use: [
+        { service: "fuchsia.dictionaryoffers.test.ControlService" },
+        { service: "fuchsia.dictionaryoffers.test.DataService" },
+        {
+            name: "right",
+            primary: true,
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_RIGHT" },
+            },
+        },
+        {
+            name: "left",
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_LEFT" },
+            },
+        },
+        {
+            name: "opt",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_OPTIONAL" },
+            },
+        },
+    ],
+}

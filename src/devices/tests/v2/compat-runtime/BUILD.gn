@@ -29,6 +29,12 @@ fidl("fuchsia.compat.runtime.test") {
   contains_drivers = true
 }
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  disable_autobind = true
+}
+
 driver_bind_rules("root-bind") {
   disable_autobind = true
   bind_output = "root.bindbc"
@@ -54,12 +60,18 @@ fuchsia_cc_driver("root-driver") {
 
 fuchsia_driver_component("root") {
   testonly = true
-  manifest = "meta/root.cml"
+  dml_label = ":root-dml"
   deps = [ ":root-driver" ]
 }
 
+fuchsia_driver_dml("v1-dml") {
+  dml = "meta/v1.dml"
+  driver_name = "v1"
+  golden_cml = "meta/leaf.cml"
+}
+
 driver_bind_rules("compat-runtime-v1-bind") {
-  rules = "meta/v1.bind"
+  dml_label = ":v1-dml"
   bind_output = "v1.bindbc"
   tests = "meta/v1.bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.test" ]
@@ -87,7 +99,7 @@ fuchsia_cc_driver("v1-driver") {
 
 fuchsia_driver_component("v1") {
   testonly = true
-  manifest = "meta/leaf.cml"
+  dml_label = ":v1-dml"
   deps = [
     ":v1-driver",
     "//src/devices/misc/drivers/compat:driver",

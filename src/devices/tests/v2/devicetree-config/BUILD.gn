@@ -21,8 +21,16 @@ group("drivers") {
 }
 
 # Board Driver
+fuchsia_driver_dml("board-dml") {
+  dml = "board.dml"
+  driver_name = "board"
+  component_name = "devicetree-config"
+  golden_cml = "board_driver.cml"
+  golden_bind = "board.bind"
+}
+
 driver_bind_rules("board_bind") {
-  rules = "board.bind"
+  dml_label = ":board-dml"
   bind_output = "board.bindbc"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
@@ -43,8 +51,7 @@ fuchsia_cc_driver("board_driver_bin") {
 }
 
 fuchsia_driver_component("board_driver") {
-  component_name = "devicetree-config"
-  manifest = "board_driver.cml"
+  dml_label = ":board-dml"
   deps = [
     ":board_bind",
     ":board_driver_bin",
@@ -52,8 +59,15 @@ fuchsia_driver_component("board_driver") {
 }
 
 # Child Driver
+fuchsia_driver_dml("child_driver-dml") {
+  dml = "child_driver.dml"
+  driver_name = "child_driver"
+  golden_cml = "child_driver.cml"
+  golden_bind = "child.bind"
+}
+
 driver_bind_rules("child_driver_bind") {
-  rules = "child.bind"
+  dml_label = ":child_driver-dml"
   bind_output = "child_driver.bindbc"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
@@ -80,8 +94,7 @@ fuchsia_rust_driver("child_driver_bin") {
 }
 
 fuchsia_driver_component("child_driver") {
-  component_name = "child_driver"
-  manifest = "child_driver.cml"
+  dml_label = ":child_driver-dml"
   deps = [
     ":child_driver_bin",
     ":child_driver_bind",

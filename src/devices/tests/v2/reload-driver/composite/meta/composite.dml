@@ -1,0 +1,33 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "composite",
+    composite_name: "H",
+    program: {
+        binary: "driver/reload_test_composite_driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        { protocol: "fuchsia.reloaddriver.test.Waiter" },
+        {
+            name: "D",
+            primary: true,
+            bind: {
+                rules: { "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY": "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY.COMPOSITE_PARENT_D" },
+            },
+        },
+        {
+            name: "E",
+            bind: {
+                rules: { "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY": "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY.COMPOSITE_PARENT_E" },
+            },
+        },
+        {
+            name: "F",
+            bind: {
+                rules: { "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY": "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY.COMPOSITE_PARENT_F" },
+            },
+        },
+    ],
+}

@@ -4,9 +4,18 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("target-dml") {
+  dml = "meta/target.dml"
+  driver_name = "target"
+  golden_bind = "target.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "target.bind"
-  deps = [ "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test" ]
+  dml_label = ":target-dml"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+  ]
   bind_output = "target.bindbc"
 }
 
@@ -23,7 +32,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/target.cml"
-  component_name = "target"
+  dml_label = ":target-dml"
   deps = [ ":driver" ]
 }

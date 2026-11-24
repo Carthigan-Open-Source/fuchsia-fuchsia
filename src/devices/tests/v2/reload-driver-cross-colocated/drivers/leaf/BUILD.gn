@@ -4,9 +4,18 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("leaf-dml") {
+  dml = "meta/leaf.dml"
+  driver_name = "leaf"
+  golden_bind = "leaf.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "leaf.bind"
-  deps = [ "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test" ]
+  dml_label = ":leaf-dml"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+  ]
   bind_output = "leaf.bindbc"
 }
 
@@ -23,7 +32,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/leaf.cml"
-  component_name = "leaf"
+  dml_label = ":leaf-dml"
   deps = [ ":driver" ]
 }

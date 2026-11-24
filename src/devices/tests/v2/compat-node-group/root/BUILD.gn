@@ -6,8 +6,14 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("root-dml") {
+  dml = "meta/root.dml"
+  driver_name = "root"
+  golden_cml = "meta/component.cml"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/root.bind"
+  dml_label = ":root-dml"
   bind_output = "root.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -29,7 +35,6 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("component") {
-  component_name = "root"
+  dml_label = ":root-dml"
   deps = [ ":driver" ]
-  manifest = "meta/component.cml"
 }

@@ -4,6 +4,12 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("crasher-dml") {
+  dml = "meta/crasher.dml"
+  driver_name = "crasher"
+  disable_autobind = true
+}
+
 driver_bind_rules("bind") {
   disable_autobind = true
   bind_output = "crasher.bindbc"
@@ -24,7 +30,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/crasher.cml"
-  component_name = "crasher"
+  dml_label = ":crasher-dml"
   deps = [ ":driver" ]
 }

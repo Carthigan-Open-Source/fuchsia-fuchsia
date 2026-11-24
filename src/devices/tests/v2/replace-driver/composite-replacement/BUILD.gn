@@ -4,9 +4,19 @@
 
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("composite_replacement-dml") {
+  dml = "meta/composite.dml"
+  driver_name = "composite_replacement"
+  golden_cml = "meta/composite.cml"
+  golden_bind = "meta/composite.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/composite.bind"
-  deps = [ "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test" ]
+  dml_label = ":composite_replacement-dml"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
+  ]
   bind_output = "composite_replacement.bindbc"
 }
 
@@ -23,7 +33,6 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/composite.cml"
-  component_name = "composite_replacement"
+  dml_label = ":composite_replacement-dml"
   deps = [ ":driver" ]
 }

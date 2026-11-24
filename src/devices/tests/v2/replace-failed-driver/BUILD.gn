@@ -6,14 +6,26 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/rust/rustc_test.gni")
 
+fuchsia_driver_dml("fail-to-start-dml") {
+  dml = "meta/fail-to-start.dml"
+  driver_name = "fail-to-start"
+  golden_bind = "meta/failer.bind"
+}
+
+fuchsia_driver_dml("fail-to-start-replacement-dml") {
+  dml = "meta/fail-to-start-replacement.dml"
+  driver_name = "fail-to-start-replacement"
+  golden_bind = "meta/failer-replacement.bind"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/failer.bind"
+  dml_label = ":fail-to-start-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
   bind_output = "failer.bindbc"
 }
 
 driver_bind_rules("replacement-bind") {
-  rules = "meta/failer-replacement.bind"
+  dml_label = ":fail-to-start-replacement-dml"
   deps = [ "//src/devices/bind/fuchsia.test" ]
   bind_output = "failer-replacement.bindbc"
 }
@@ -40,8 +52,7 @@ fuchsia_cc_driver("replacement-driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  manifest = "meta/fail-to-start.cml"
-  component_name = "fail-to-start"
+  dml_label = ":fail-to-start-dml"
   deps = [
     ":bind",
     ":driver",
@@ -50,8 +61,7 @@ fuchsia_driver_component("component") {
 
 fuchsia_driver_component("replacement-component") {
   testonly = true
-  manifest = "meta/fail-to-start-replacement.cml"
-  component_name = "fail-to-start-replacement"
+  dml_label = ":fail-to-start-replacement-dml"
   deps = [
     ":replacement-bind",
     ":replacement-driver",
