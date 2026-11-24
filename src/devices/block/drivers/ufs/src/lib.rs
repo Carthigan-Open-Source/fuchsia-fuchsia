@@ -1385,8 +1385,8 @@ impl SuspendableDriver for UfsDriver {
         if self.system_suspend_enabled
             && let Some(worker) = &self.power_worker
         {
-            // The framework cannot act on a failed resume; hardware reset failures panic inside
-            // the worker, and `Err` means the power worker has already stopped.
+            // The framework cannot act on a failed resume; `worker.resume()` only arms demand wake
+            // and returns `Err` only if the power worker has already stopped.
             let _ = worker.resume().await;
         }
     }

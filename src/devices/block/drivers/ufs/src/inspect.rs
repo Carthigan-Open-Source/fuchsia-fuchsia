@@ -451,8 +451,8 @@ impl DeviceFlags {
     }
 }
 
-/// Creates an exponential microsecond latency histogram (`floor = 1 us`, `step_multiplier = 2`)
-/// on `node`.
+/// Creates an exponential histogram (`floor = 1`, `initial_step = 1`, `step_multiplier = 2`) on
+/// `node`.
 pub fn make_exp_hist(
     node: &inspect::Node,
     name: &str,
@@ -494,12 +494,18 @@ pub struct DeviceInspect {
     pub runtime_sleep_count: inspect::UintProperty,
     pub link_idle_count: inspect::UintProperty,
     pub link_vote_error_count: inspect::UintProperty,
+    /// System resumes that returned to suspend without waking hardware, to retune demand-wake
+    /// policy from field data.
+    pub dark_wake_resuspend_count: inspect::UintProperty,
     pub suspend_latency_us: inspect::UintExponentialHistogramProperty,
     pub wake_latency_us: inspect::UintExponentialHistogramProperty,
     pub link_idle_latency_us: inspect::UintExponentialHistogramProperty,
     pub link_active_latency_us: inspect::UintExponentialHistogramProperty,
     pub runtime_sleep_enter_latency_us: inspect::UintExponentialHistogramProperty,
     pub runtime_sleep_wake_latency_us: inspect::UintExponentialHistogramProperty,
+    /// Delay from system resume arming demand wake to the first IO wake request in ms, to retune
+    /// demand-wake policy from field data.
+    pub demand_wake_delay_ms: inspect::UintExponentialHistogramProperty,
     _max_transfer_bytes: inspect::UintProperty,
     pub logical_unit_count: inspect::UintProperty,
     pub reference_clock: inspect::StringProperty,
@@ -552,6 +558,7 @@ impl DeviceInspect {
             runtime_sleep_count: ufs_node.create_uint("runtime_sleep_count", 0),
             link_idle_count: ufs_node.create_uint("link_idle_count", 0),
             link_vote_error_count: ufs_node.create_uint("link_vote_error_count", 0),
+            dark_wake_resuspend_count: ufs_node.create_uint("dark_wake_resuspend_count", 0),
             suspend_latency_us: make_exp_hist(ufs_node, "suspend_latency_us", 20),
             wake_latency_us: make_exp_hist(ufs_node, "wake_latency_us", 20),
             link_idle_latency_us: make_exp_hist(ufs_node, "link_idle_latency_us", 14),
@@ -566,6 +573,8 @@ impl DeviceInspect {
                 "runtime_sleep_wake_latency_us",
                 16,
             ),
+            // 17 buckets with floor 1 ms and multiplier 2 cover [1, 65_537) ms (~1 ms to >1 min).
+            demand_wake_delay_ms: make_exp_hist(ufs_node, "demand_wake_delay_ms", 17),
             _max_transfer_bytes: controller_node
                 .create_uint("max_transfer_bytes", MAX_TRANSFER_BYTES),
             logical_unit_count: controller_node.create_uint("logical_unit_count", 0),
@@ -810,12 +819,14 @@ mod tests {
                 runtime_sleep_count: 0u64,
                 link_idle_count: 0u64,
                 link_vote_error_count: 0u64,
+                dark_wake_resuspend_count: 0u64,
                 suspend_latency_us: AnyProperty,
                 wake_latency_us: AnyProperty,
                 link_idle_latency_us: AnyProperty,
                 link_active_latency_us: AnyProperty,
                 runtime_sleep_enter_latency_us: AnyProperty,
                 runtime_sleep_wake_latency_us: AnyProperty,
+                demand_wake_delay_ms: AnyProperty,
                 request_gap_us: AnyProperty,
                 version: {
                     major_version_number: 4u64,

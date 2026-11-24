@@ -23,15 +23,19 @@
 //!   `RuntimeSleep`).
 //! - `Active / LinkIdle / RuntimeSleep -> PowerDown`: [`PowerGuard::suspend`] ->
 //!   [`PowerGuard::enter_suspend`] -> [`PowerGuard::enter_power_down`].
-//! - `SystemSleep -> Active`: [`PowerGuard::resume`] -> [`PowerGuard::exit_sleep`] +
+//! - System resume (dark-wake arming): [`PowerGuard::arm_demand_wake`] switches `Admission::Wait`
+//!   to `Admission::RequestWake` without waking hardware; a dark-wake re-suspend switches back via
+//!   [`PowerGuard::suspend`].
+//! - `SystemSleep -> Active` (demand wake after system resume): [`PowerGuard::resume`] ->
+//!   [`PowerGuard::exit_sleep`] + [`PowerGuard::finish_resume`].
+//! - `PowerDown -> Active` (demand wake after system resume), and reset after a failed
+//!   transition: [`PowerGuard::resume`] -> [`PowerGuard::reset_hardware`] +
 //!   [`PowerGuard::finish_resume`].
-//! - `PowerDown -> Active`, and reset after a failed transition: [`PowerGuard::resume`] ->
-//!   [`PowerGuard::reset_hardware`] + [`PowerGuard::finish_resume`].
 //!
 //! Failures: transitions do not try to undo individual steps. If draining in-flight transfers
 //! times out, nothing has changed yet, so suspend reopens client IO and stays `Active`. Any other
 //! suspend failure stops the transition where it is, keeps client IO paused, and marks the hardware
-//! as needing a reset on the next resume. A runtime entry that fails after touching hardware
+//! as needing a reset on the next demand wake. A runtime entry that fails after touching hardware
 //! switches that runtime state off and resets immediately via [`PowerGuard::resume`], while a
 //! deferral query error before sleep leaves runtime sleep enabled and returns `Active`. If the
 //! hardware reset during resume fails, resume panics so the system reboots rather than hanging
@@ -74,9 +78,11 @@ pub enum PowerState {
     LinkIdle,
     /// Runtime device sleep and link hibernate; incoming client IO requests a wake.
     RuntimeSleep,
-    /// System suspend in device sleep (`PowerDown` unsupported), client IO paused.
+    /// System suspend in device sleep (`PowerDown` unsupported); client IO waits while suspended
+    /// and wakes on demand after resume.
     SystemSleep,
-    /// System suspend with controller and rails off, client IO paused.
+    /// System suspend with controller and rails off; client IO waits while suspended and wakes on
+    /// demand after resume.
     PowerDown,
 }
 
@@ -101,8 +107,8 @@ impl PowerState {
 pub enum Admission {
     /// Hardware is active; client IO proceeds immediately.
     Allow,
-    /// Hardware is in runtime low power; client IO parks and `PowerWorker` wakes it via
-    /// [`PowerGuard::resume`], the same wake path system resume uses.
+    /// Hardware is in runtime low power or armed after system resume; client IO parks and
+    /// `PowerWorker` wakes it via [`PowerGuard::resume`].
     RequestWake,
     /// System suspend; client IO parks until the next resume.
     Wait,
@@ -124,6 +130,10 @@ impl DevicePowerState {
         Self { mode: PowerState::Active, admission: Admission::Allow, needs_reset: false };
 
     /// Returns the settled [`DevicePowerState`] for `mode` and `needs_reset`.
+    ///
+    /// Armed dark-wake states (`PowerState::SystemSleep | PowerState::PowerDown` with
+    /// `Admission::RequestWake`) are not settled states and exist only until the next wake or
+    /// suspend.
     fn settled(mode: PowerState, needs_reset: bool) -> Self {
         let admission = if needs_reset {
             Admission::Wait
@@ -491,8 +501,40 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// settled admission on drop.
     fn pause_client_io(&mut self, admission: Admission) -> IoGuard<'_, 'a, M, H> {
         debug_assert_ne!(admission, Admission::Allow);
-        self.update_power(|cur| DevicePowerState { admission, ..cur });
+        self.update_power(|cur| {
+            debug_assert!(
+                matches!(
+                    cur.mode,
+                    PowerState::Active | PowerState::LinkIdle | PowerState::RuntimeSleep
+                ),
+                "pause_client_io called in unexpected power mode {:?}",
+                cur.mode
+            );
+            DevicePowerState { admission, ..cur }
+        });
         IoGuard { guard: self, admission }
+    }
+
+    /// Arms demand-wake admission during system resume so suspended hardware stays powered down
+    /// until client IO arrives.
+    ///
+    /// A system wake that never reads the disk can then return to suspend without cycling the link
+    /// or the power rails. Parked requests switch from [`Admission::Wait`] to
+    /// [`Admission::RequestWake`], and the first one triggers [`Self::resume`]. `needs_reset` is
+    /// kept, so a suspend before any request still resets at the next wake.
+    ///
+    /// Returns whether admission was switched, so the caller can time the wait for the first IO.
+    pub fn arm_demand_wake(&mut self) -> bool {
+        let mut armed = false;
+        self.update_power(|cur| {
+            if cur.admission == Admission::Wait {
+                armed = true;
+                DevicePowerState { admission: Admission::RequestWake, ..cur }
+            } else {
+                cur
+            }
+        });
+        armed
     }
 
     /// Requests a power state on the attached PHY, if any, and counts failures in
@@ -682,7 +724,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// The framework cannot veto system suspend, so otherwise the controller would stay enabled
     /// across suspend with interrupts unmasked and an admin command possibly still in flight.
     /// PHY power and bus votes stay up: the device has not confirmed `Sleep` or `PowerDown`, so
-    /// cutting its supply could lose cached data, and resume resets the hardware from here.
+    /// cutting its supply could lose cached data, and the next demand wake resets the hardware.
     /// Skipped once register access is blocked (PHY `LinkIdle` or `HibernateSleep`) or the
     /// controller is already off, since `IE` is then masked and the registers may be unclocked.
     /// Not called after a drain timeout: requests remain in flight and data slots cannot be
@@ -755,12 +797,13 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     ///
     /// Returns `Timeout` if in-flight client IO fails to drain, or the transition error. After a
     /// transition error, the target state is recorded with client IO paused, the hardware is
-    /// marked for a reset on resume, and the host controller is stopped if still reachable.
+    /// marked for a reset on the next demand wake, and the host controller is stopped if still
+    /// reachable.
     pub async fn suspend(&mut self) -> Result<(), UfsError> {
         let state = self.power();
-        // `needs_reset` is set by a failed suspend and cleared by the `resume()` that follows,
-        // which resets or panics, so it can appear before `resume()` only in `SystemSleep` or
-        // `PowerDown`.
+        // A failed suspend leaves `needs_reset` set in `SystemSleep` or `PowerDown` until a
+        // client's demand wake resets the hardware, so a suspend after a dark wake can see it.
+        // Runtime failures reset at once or panic, so no other mode carries it.
         debug_assert!(
             !state.needs_reset
                 || matches!(state.mode, PowerState::SystemSleep | PowerState::PowerDown),
@@ -772,7 +815,12 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         let target =
             if self.power_down_supported { PowerState::PowerDown } else { PowerState::SystemSleep };
         let res = match from {
-            PowerState::SystemSleep | PowerState::PowerDown => return Ok(()),
+            PowerState::SystemSleep | PowerState::PowerDown => {
+                // Dark-wake re-suspend: switch demand-wake admission back to parked while keeping
+                // `needs_reset` so the next client wake resets instead of calling `exit_sleep`.
+                self.set_state(from, state.needs_reset);
+                return Ok(());
+            }
             PowerState::RuntimeSleep if target == PowerState::SystemSleep => {
                 // Device is already in `Sleep`, link in Hibernate, and PHY in `HibernateSleep`.
                 self.set_state(PowerState::SystemSleep, false);
@@ -870,9 +918,9 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         self.set_state(PowerState::Active, false);
     }
 
-    /// Resumes from [`PowerState::SystemSleep`] or [`PowerState::PowerDown`], wakes
-    /// [`PowerState::RuntimeSleep`] or [`PowerState::LinkIdle`], or recovers any failed low-power
-    /// entry back to [`PowerState::Active`].
+    /// Resumes from [`PowerState::SystemSleep`] or [`PowerState::PowerDown`] on demand wake,
+    /// wakes [`PowerState::RuntimeSleep`] or [`PowerState::LinkIdle`], or recovers any failed
+    /// low-power entry back to [`PowerState::Active`].
     ///
     /// Wakes a cleanly suspended `SystemSleep`, `RuntimeSleep`, or `LinkIdle` directly, and
     /// resets the hardware from scratch for `PowerDown`, after an earlier failure, or if the
@@ -1475,6 +1523,11 @@ pub mod tests {
         p.set_state(PowerState::SystemSleep, false);
         assert!(!p.power().allows_client_io());
         assert_eq!(p.power().admission, Admission::Wait);
+        assert_eq!(p.power().mode, PowerState::SystemSleep);
+        assert!(p.arm_demand_wake());
+        assert!(!p.arm_demand_wake());
+        assert_eq!(p.power().admission, Admission::RequestWake);
+        assert_eq!(p.power().mode, PowerState::SystemSleep);
         p.set_state(PowerState::Active, false);
         assert!(p.power().allows_client_io());
     }

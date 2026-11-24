@@ -188,13 +188,18 @@ controller:
 * `PowerDown`: Deep system suspend where the device enters power-down, the link
   hibernates, and the controller is disabled, parking client IO.
 
+On system resume, the driver acknowledges Power Broker immediately and switches
+client IO admission from parked to demand-wake rather than powering up hardware
+eagerly, allowing dark wakes with no storage IO to re-suspend without link or
+device churn.
+
 Because `PowerDown` clears volatile controller state, waking resets and
 re-enables the controller, re-initializes the PHY, UniPro link, and pre-pinned
 transfer ring, and clears logical unit attention before reopening client IO.
 
 If a suspend step fails, the driver does not undo earlier steps. It keeps client
-IO parked and resets the hardware on the next resume. If a hardware reset during
-resume fails, the driver panics rather than hanging client IO.
+IO parked and resets the hardware on the next demand wake. If that hardware
+reset fails, the driver panics rather than hanging client IO.
 
 ## Configuration {:#configuration}
 

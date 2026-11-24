@@ -7,10 +7,11 @@
 //!
 //! [`PowerWorker`] sends `SystemSuspend`, `SystemResume`, and `Shutdown` commands over an
 //! unbounded MPSC channel to a single background [`PowerWorkerTask`], which acquires
-//! [`PowerControl::lock`] for each transition. Between commands, when the device is idle,
-//! [`PowerWorkerTask`] steps down on [`IdleModeState`] timers (`LinkIdle` after
-//! `link_idle_timeout`, then `RuntimeSleep` after `runtime_sleep_timeout`) and services client
-//! demand wakes ahead of idle steps.
+//! [`PowerControl::lock`] for each transition. `SystemResume` switches parked requests to demand
+//! wake via [`crate::power::PowerGuard::arm_demand_wake`] without powering hardware up. Between
+//! commands, when the device is idle, [`PowerWorkerTask`] steps down on [`IdleModeState`] timers
+//! (`LinkIdle` after `link_idle_timeout`, then `RuntimeSleep` after `runtime_sleep_timeout`) and
+//! services client demand wakes ahead of idle steps.
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -18,6 +19,7 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use fuchsia_async as fasync;
+use fuchsia_inspect::{HistogramProperty, NumericProperty};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot::{self, Sender as OneshotSender};
 use futures::future::Fuse;
@@ -67,6 +69,7 @@ impl PowerWorker {
                 phase_generation: 0,
                 link_idle: IdleModeState::Pending,
                 runtime_sleep: IdleModeState::Pending,
+                demand_wake_armed_at: None,
             };
             task.run().await;
         });
@@ -79,10 +82,12 @@ impl PowerWorker {
         done_rx.await.map_err(|_| zx::Status::CANCELED)?
     }
 
+    /// Completes system resume once demand-wake admission is armed, deferring hardware bring-up
+    /// until client IO arrives.
     pub async fn resume(&self) -> Result<(), zx::Status> {
-        let (done_tx, done_rx) = oneshot::channel();
-        self.tx.unbounded_send(PowerCommand::SystemResume(done_tx)).map_err(|_| zx::Status::IO)?;
-        done_rx.await.map_err(|_| zx::Status::CANCELED)
+        let (armed_tx, armed_rx) = oneshot::channel();
+        self.tx.unbounded_send(PowerCommand::SystemResume(armed_tx)).map_err(|_| zx::Status::IO)?;
+        armed_rx.await.map_err(|_| zx::Status::CANCELED)
     }
 
     pub async fn shutdown(&self) {
@@ -154,6 +159,9 @@ struct PowerWorkerTask<M: Mmio, H: PowerHooks> {
     phase_generation: u64,
     link_idle: IdleModeState,
     runtime_sleep: IdleModeState,
+    /// When `SystemResume` armed demand wake; cleared before hardware bring-up starts or on a
+    /// dark-wake re-suspend so the histogram records only the idle wait before the first IO.
+    demand_wake_armed_at: Option<zx::MonotonicInstant>,
 }
 
 impl<M, H> PowerWorkerTask<M, H>
@@ -229,10 +237,18 @@ where
         }
     }
 
-    /// Wakes the hardware for a client parked on admission in `LinkIdle` or `RuntimeSleep`.
+    /// Services a pending demand wake from `LinkIdle`, `RuntimeSleep`, or post-resume
+    /// `SystemSleep` / `PowerDown`.
     async fn handle_wake(&mut self) {
         let mut guard = self.power.lock().await;
         if guard.processor.requests().needs_wake() {
+            if let Some(armed_at) = self.demand_wake_armed_at.take() {
+                let delay_ms = u64::try_from(
+                    (fasync::MonotonicInstant::now().into_zx() - armed_at).into_millis(),
+                )
+                .unwrap_or(0);
+                guard.inspect().demand_wake_delay_ms.insert(delay_ms);
+            }
             guard.resume().await;
         }
         Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
@@ -278,19 +294,24 @@ where
             PowerCommand::SystemSuspend(done_tx) => {
                 Self::reset_idle_epoch(&mut self.link_idle, &mut self.runtime_sleep);
                 let mut guard = self.power.lock().await;
+                if self.demand_wake_armed_at.take().is_some() {
+                    guard.inspect().dark_wake_resuspend_count.add(1);
+                }
                 let res = guard.suspend().await;
                 Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
                 drop(guard);
                 let _ = done_tx.send(res.map_err(zx::Status::from));
                 ControlFlow::Continue(())
             }
-            PowerCommand::SystemResume(done_tx) => {
+            PowerCommand::SystemResume(armed_tx) => {
                 Self::reset_idle_epoch(&mut self.link_idle, &mut self.runtime_sleep);
                 let mut guard = self.power.lock().await;
-                guard.resume().await;
+                if guard.arm_demand_wake() {
+                    self.demand_wake_armed_at = Some(fasync::MonotonicInstant::now().into_zx());
+                }
                 Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
                 drop(guard);
-                let _ = done_tx.send(());
+                let _ = armed_tx.send(());
                 ControlFlow::Continue(())
             }
         }
@@ -403,8 +424,10 @@ where
 #[cfg(test)]
 pub mod tests {
     use std::cell::Cell;
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
+    use std::task::Poll;
     use std::thread;
 
     use diagnostics_assertions::assert_data_tree;
@@ -413,6 +436,7 @@ pub mod tests {
     use fidl_fuchsia_hardware_ufs as fufs;
     use fidl_fuchsia_hardware_ufs_phy as fufs_phy;
     use fidl_fuchsia_mem::Range;
+    use fuchsia_inspect::hierarchy::ExponentialHistogram;
     use fuchsia_inspect::{self as inspect, reader as inspect_reader};
     use fuchsia_sync::Mutex;
     use futures::{TryStreamExt, poll};
@@ -439,7 +463,8 @@ pub mod tests {
     use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
     use crate::server::UfsServer;
     use crate::testing::fake_ufs::{
-        CAP_AUTO_HIBERNATE_SUPPORT, HCS_ACTIVE_LINK, hcs_power_mode_status, uic_hardware,
+        CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, complete_uic_command,
+        hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
         ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, answer_admin_query, answer_runtime_sleep_entry,
@@ -448,7 +473,7 @@ pub mod tests {
         expire_deadline, fake_phy, fake_utp, io_callback, reject_admin_query, scsi_response,
         ufs_histogram_samples, wait_async, wait_for_any_doorbell,
     };
-    use crate::transfer_request_processor::DataTransfer;
+    use crate::transfer_request_processor::{DataTransfer, TransferRequestProcessor};
     use crate::uic::UicCommandOpcode;
     use crate::upiu::{CommandUpiu, UpiuTransactionCode};
     use crate::{Bus, PlatformPower, UfsError};
@@ -635,11 +660,14 @@ pub mod tests {
             "expected block, Ufs, and Rpmb clients to park on client IO admission"
         );
 
-        // `PowerWorker::resume()` awaits hardware bring-up before returning `Ok(())`.
-        let mut resume_fut = pin!(worker.resume());
-        assert!(poll!(&mut resume_fut).is_pending());
+        // Early-ack `PowerWorker::resume()` returns `Ok(())` before hardware bring-up completes,
+        // while switching admission from Wait to RequestWake triggers demand wake for the 3 parked
+        // clients.
+        assert_eq!(worker.resume().await, Ok(()));
         entered_phy_active_rx.await.unwrap();
-        assert!(poll!(&mut resume_fut).is_pending());
+        assert!(poll!(&mut block_fut).is_pending());
+        assert!(poll!(&mut ufs_fut).is_pending());
+        assert!(poll!(&mut rpmb_fut).is_pending());
         assert!(!processor.requests().power().allows_client_io());
         assert_data_tree!(inspector, root: {
             ufs: contains {
@@ -653,9 +681,8 @@ pub mod tests {
             }
         });
 
-        // Release PHY power-up; hardware re-init completes, `resume()` returns, and clients finish.
+        // Release PHY power-up; demand-wake re-init completes and all 3 parked clients finish.
         allow_phy_active_tx.send(()).unwrap();
-        assert_eq!(resume_fut.await, Ok(()));
         assert_eq!(block_fut.await.unwrap().io_status(), Ok(()));
         block_submitter.join().unwrap();
         assert_eq!(ufs_fut.await.unwrap(), Ok(1));
@@ -862,6 +889,7 @@ pub mod tests {
             phase_generation: 0,
             link_idle: IdleModeState::Unavailable,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
         let iterations = Cell::new(0);
         {
@@ -1009,6 +1037,7 @@ pub mod tests {
             phase_generation: 0,
             link_idle: IdleModeState::Pending,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
         assert_eq!(power.lock().await.enter_link_idle().await, Ok(()));
         assert_eq!(processor.requests().power().mode, PowerState::Active);
@@ -1359,7 +1388,6 @@ pub mod tests {
             ]
         );
         assert!(!power.lock().await.runtime_sleep_disabled);
-
         scope.cancel().await;
         drop(power);
         phy_task.await;
@@ -1398,6 +1426,7 @@ pub mod tests {
             phase_generation: 0,
             link_idle: IdleModeState::Pending,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
 
         let (power_state, activity) = {
@@ -1452,6 +1481,7 @@ pub mod tests {
             phase_generation: 0,
             link_idle: IdleModeState::Pending,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
         PowerWorkerTask::sync_availability(
             &power.lock().await,
@@ -1647,6 +1677,7 @@ pub mod tests {
             phase_generation: processor.activity_generation(),
             link_idle: IdleModeState::Tried,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
         let idle_gen = processor.activity_generation();
         worker_task.try_enter_runtime_sleep(idle_gen).await;
@@ -1700,6 +1731,7 @@ pub mod tests {
             phase_generation: 0,
             link_idle: IdleModeState::Tried,
             runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
         };
 
         let gen_before = processor.activity_generation();
@@ -1727,5 +1759,462 @@ pub mod tests {
         drop(power);
         phy_task.await;
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_dark_wake_early_ack_resume_and_resuspend_skips_hardware_bringup() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            // Only the initial suspend and the eventual IO-triggered demand wake touch hardware.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+        });
+
+        let scope = fasync::Scope::new();
+        let power = Arc::new(PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            (),
+        ));
+        let worker = spawn_test_power_worker(&scope, Arc::clone(&power));
+
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+
+        // Dark wake: resume switches admission to RequestWake without waking hardware.
+        assert_eq!(worker.resume().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::RequestWake,
+                needs_reset: false,
+            }
+        );
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::HibernateSleep]);
+
+        // Re-suspend before any client IO arrives: returns admission to Wait with zero HW calls.
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::HibernateSleep]);
+
+        // Dark wake where client IO parks while suspend arrives before the worker polls the wake:
+        // suspend wins, the client stays parked without touching hardware, and the next resume
+        // wakes and serves it.
+        assert_eq!(worker.resume().await, Ok(()));
+        let mut parked_client = pin!(processor.begin_client_transaction());
+        assert!(poll!(parked_client.as_mut()).is_pending());
+        assert!(processor.requests().needs_wake());
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+        assert!(!processor.requests().needs_wake());
+        assert!(poll!(parked_client.as_mut()).is_pending());
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::HibernateSleep]);
+
+        assert_eq!(worker.resume().await, Ok(()));
+        let tx = parked_client.await.unwrap();
+        assert_eq!(power.lock().await.power(), DevicePowerState::ACTIVE);
+        assert_eq!(
+            &*phy_calls.lock(),
+            &[fufs_phy::PowerState::HibernateSleep, fufs_phy::PowerState::Active]
+        );
+        drop(tx);
+
+        worker.shutdown().await;
+        {
+            let mut p = power.lock().await;
+            let _ = p.quiesce().await;
+        }
+        scope.cancel().await;
+        drop(power);
+        phy_task.await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_dark_wake_resume_after_failed_suspend_repairs_on_first_client_io() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            // Suspend fails at DME_HIBERNATE_ENTER so needs_reset becomes true.
+            answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+            assert!(wait_until(
+                || uic_opcode(&uic_regs) == UicCommandOpcode::DmeHibernateEnter as u32
+            ));
+            complete_uic_command(&mut uic_regs, 1, 0, |_| {});
+
+            // First client IO triggers full hardware reset (`exit_sleep` skipped).
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+            // Subsequent suspend succeeds cleanly.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+        });
+
+        let scope = fasync::Scope::new();
+        let power = Arc::new(PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            (),
+        ));
+        let worker = spawn_test_power_worker(&scope, Arc::clone(&power));
+
+        assert_eq!(worker.suspend().await, Err(zx::Status::INTERNAL));
+        assert!(power.lock().await.power().needs_reset);
+
+        // Dark wake: resume arms RequestWake without touching hardware until client IO arrives.
+        assert_eq!(worker.resume().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::RequestWake,
+                needs_reset: true,
+            }
+        );
+        assert!(phy_calls.lock().is_empty());
+
+        let tx = processor.begin_client_transaction().await.unwrap();
+        assert_eq!(power.lock().await.power(), DevicePowerState::ACTIVE);
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::Active]);
+        drop(tx);
+
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(power.lock().await.power().mode, PowerState::SystemSleep);
+
+        worker.shutdown().await;
+        {
+            let mut p = power.lock().await;
+            p.allow_register_access_for_reset();
+            let _ = p.quiesce().await;
+        }
+        scope.cancel().await;
+        drop(power);
+        phy_task.await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_resuspend_after_dark_wake_preserves_needs_reset() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            // Suspend fails at DME_HIBERNATE_ENTER so needs_reset becomes true.
+            answer_admin_query(&mut utp, QueryOpcode::ClearFlag, Flag::BackgroundOpsEn as u8);
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+            assert!(wait_until(
+                || uic_opcode(&uic_regs) == UicCommandOpcode::DmeHibernateEnter as u32
+            ));
+            complete_uic_command(&mut uic_regs, 1, 0, |_| {});
+
+            // Next client wake must go directly through hardware reset, not `exit_sleep`.
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+        });
+
+        let scope = fasync::Scope::new();
+        let power = Arc::new(PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            (),
+        ));
+        let worker = spawn_test_power_worker(&scope, Arc::clone(&power));
+
+        assert_eq!(worker.suspend().await, Err(zx::Status::INTERNAL));
+        assert_eq!(worker.resume().await, Ok(()));
+        assert!(phy_calls.lock().is_empty());
+
+        // Dark-wake re-suspend re-parks admission while preserving `needs_reset`.
+        assert_eq!(worker.suspend().await, Ok(()));
+        assert_eq!(
+            power.lock().await.power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::Wait,
+                needs_reset: true,
+            }
+        );
+        assert!(phy_calls.lock().is_empty());
+
+        assert_eq!(worker.resume().await, Ok(()));
+        let tx = processor.begin_client_transaction().await.unwrap();
+        assert_eq!(power.lock().await.power(), DevicePowerState::ACTIVE);
+        assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::Active]);
+        drop(tx);
+
+        worker.shutdown().await;
+        {
+            let mut p = power.lock().await;
+            let _ = p.quiesce().await;
+        }
+        scope.cancel().await;
+        drop(power);
+        phy_task.await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "UFS hardware reset failed during resume from DevicePowerState { \
+                    mode: SystemSleep, admission: RequestWake, \
+                    needs_reset: false }: UFS I/O error")]
+    async fn test_failed_demand_wake_panics_on_reset_failure() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_ACTIVE_LINK;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        // Fail both `SetPowerState(Active)` calls (`exit_sleep` and fallback `reset_hardware`).
+        let (phy_proxy, _phy_calls, _phy_task) = fake_phy(2);
+
+        let _hardware = thread::spawn(move || {
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = false;
+        let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), Some(phy_proxy), ()));
+        let (_tx, power_rx) = mpsc::unbounded();
+        let mut worker_task = PowerWorkerTask {
+            power: Arc::clone(&power),
+            link_idle_timeout: zx::MonotonicDuration::from_seconds(60),
+            runtime_sleep_timeout: zx::MonotonicDuration::from_seconds(60),
+            power_rx,
+            phase_generation: 0,
+            link_idle: IdleModeState::Pending,
+            runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
+        };
+
+        let (suspend_tx, suspend_rx) = oneshot::channel();
+        assert!(
+            worker_task.handle_command(PowerCommand::SystemSuspend(suspend_tx)).await.is_continue()
+        );
+        assert_eq!(suspend_rx.await, Ok(Ok(())));
+
+        let (resume_tx, resume_rx) = oneshot::channel();
+        assert!(
+            worker_task.handle_command(PowerCommand::SystemResume(resume_tx)).await.is_continue()
+        );
+        assert_eq!(resume_rx.await, Ok(()));
+
+        let mut tx_fut = pin!(processor.begin_client_transaction());
+        assert!(poll!(&mut tx_fut).is_pending());
+        assert!(processor.requests().needs_wake());
+        let _ = worker_task.run_once().await;
+    }
+
+    fn setup_suspended_inspect_worker<H: PowerHooks>(
+        exec: &mut fasync::TestExecutor,
+        hooks: H,
+    ) -> (
+        Arc<TransferRequestProcessor<FakeMmio>>,
+        inspect::Inspector,
+        PowerWorkerTask<FakeMmio, H>,
+        UnboundedSender<PowerCommand>,
+    ) {
+        let (_mmio_vmo, processor) = create_test_processor();
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+
+        let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, hooks));
+        {
+            let mut lock_fut = pin!(power.lock());
+            let Poll::Ready(mut guard) = exec.run_until_stalled(&mut lock_fut) else {
+                panic!("power lock stalled unexpectedly");
+            };
+            guard.set_state(PowerState::SystemSleep, false);
+        }
+
+        let (tx, power_rx) = mpsc::unbounded();
+        let worker_task = PowerWorkerTask {
+            power,
+            link_idle_timeout: zx::MonotonicDuration::from_seconds(60),
+            runtime_sleep_timeout: zx::MonotonicDuration::from_seconds(60),
+            power_rx,
+            phase_generation: 0,
+            link_idle: IdleModeState::Unavailable,
+            runtime_sleep: IdleModeState::Unavailable,
+            demand_wake_armed_at: None,
+        };
+        (processor, inspector, worker_task, tx)
+    }
+
+    fn send_resume<H: PowerHooks>(
+        exec: &mut fasync::TestExecutor,
+        worker_task: &mut PowerWorkerTask<FakeMmio, H>,
+    ) {
+        let (tx, mut rx) = oneshot::channel();
+        assert!(matches!(
+            exec.run_until_stalled(&mut pin!(
+                worker_task.handle_command(PowerCommand::SystemResume(tx))
+            )),
+            Poll::Ready(ControlFlow::Continue(()))
+        ));
+        assert_eq!(exec.run_until_stalled(&mut rx), Poll::Ready(Ok(())));
+    }
+
+    fn send_suspend<H: PowerHooks>(
+        exec: &mut fasync::TestExecutor,
+        worker_task: &mut PowerWorkerTask<FakeMmio, H>,
+    ) {
+        let (tx, mut rx) = oneshot::channel();
+        assert!(matches!(
+            exec.run_until_stalled(&mut pin!(
+                worker_task.handle_command(PowerCommand::SystemSuspend(tx))
+            )),
+            Poll::Ready(ControlFlow::Continue(()))
+        ));
+        assert_eq!(exec.run_until_stalled(&mut rx), Poll::Ready(Ok(Ok(()))));
+    }
+
+    #[test]
+    fn test_dark_wake_resuspend_increments_counter_without_histogram_sample() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+        exec.set_fake_time(t0);
+        let (_processor, inspector, mut worker_task, _tx) =
+            setup_suspended_inspect_worker(&mut exec, ());
+
+        send_resume(&mut exec, &mut worker_task);
+        exec.set_fake_time(t0 + fasync::MonotonicDuration::from_millis(125));
+        send_suspend(&mut exec, &mut worker_task);
+
+        assert_data_tree!(@executor exec, inspector, root: {
+            ufs: contains {
+                dark_wake_resuspend_count: 1u64,
+                demand_wake_delay_ms: ExponentialHistogram {
+                    floor: 1u64,
+                    initial_step: 1u64,
+                    step_multiplier: 2u64,
+                    counts: Vec::<u64>::new(),
+                    indexes: Some(Vec::<usize>::new()),
+                    size: 19,
+                },
+            }
+        });
+
+        // A duplicate suspend while already suspended must not double-count.
+        send_suspend(&mut exec, &mut worker_task);
+        assert_data_tree!(@executor exec, inspector, root: {
+            ufs: contains {
+                dark_wake_resuspend_count: 1u64,
+            }
+        });
+    }
+
+    #[test]
+    fn test_demand_wake_records_delay_in_expected_histogram_bucket() {
+        struct ParkOnRestoreHooks(Option<oneshot::Sender<()>>);
+
+        impl PowerHooks for ParkOnRestoreHooks {
+            fn init_phy(&mut self) -> impl Future<Output = Result<(), UfsError>> + Send {
+                async { Ok(()) }
+            }
+
+            fn drop_bus_bandwidth(&mut self) -> impl Future<Output = Result<(), UfsError>> + Send {
+                async { Ok(()) }
+            }
+
+            fn restore_bus_bandwidth(
+                &mut self,
+            ) -> impl Future<Output = Result<(), UfsError>> + Send {
+                let entered_tx = self.0.take();
+                async move {
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        }
+
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+        exec.set_fake_time(t0);
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let (processor, inspector, mut worker_task, _tx) =
+            setup_suspended_inspect_worker(&mut exec, ParkOnRestoreHooks(Some(entered_tx)));
+
+        send_resume(&mut exec, &mut worker_task);
+        exec.set_fake_time(t0 + fasync::MonotonicDuration::from_millis(125));
+        let mut tx_fut = pin!(processor.begin_client_transaction());
+        assert!(exec.run_until_stalled(&mut tx_fut).is_pending());
+        assert!(processor.requests().needs_wake());
+
+        // Advance past the wake request while `guard.resume()` is still paused: the 125 ms sample
+        // must already be recorded in bucket 8 (`[65, 129) ms`) so bring-up time does not skew it.
+        let mut wake_fut = pin!(worker_task.run_once());
+        assert!(exec.run_until_stalled(&mut wake_fut).is_pending());
+        assert_eq!(exec.run_until_stalled(&mut entered_rx), Poll::Ready(Ok(())));
+
+        exec.set_fake_time(t0 + fasync::MonotonicDuration::from_millis(1_125));
+        assert_data_tree!(@executor exec, inspector, root: {
+            ufs: contains {
+                dark_wake_resuspend_count: 0u64,
+                demand_wake_delay_ms: ExponentialHistogram {
+                    floor: 1u64,
+                    initial_step: 1u64,
+                    step_multiplier: 2u64,
+                    counts: vec![1u64],
+                    indexes: Some(vec![8]),
+                    size: 19,
+                },
+            }
+        });
     }
 }
