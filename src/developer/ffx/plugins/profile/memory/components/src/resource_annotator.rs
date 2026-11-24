@@ -95,7 +95,9 @@ fn get_blob_hash(vmo_name: &ZXName) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use attribution_processing::{InflatedResource, ProcessedAttributionData, Resource};
+    use attribution_processing::{
+        InflatedResource, InflatedResources, ProcessedAttributionData, Resource,
+    };
     use fdomain_fuchsia_memory_attribution_plugin as fplugin;
     use rustc_hash::FxHashMap;
 
@@ -120,7 +122,7 @@ mod tests {
             })],
         );
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         // VMO with a blob name
         resources.insert(
             1,

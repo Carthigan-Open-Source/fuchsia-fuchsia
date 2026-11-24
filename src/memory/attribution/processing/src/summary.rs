@@ -5,7 +5,7 @@
 use crate::digest::Digest;
 use crate::macros::vmo_digests;
 use crate::{
-    Claim, GlobalPrincipalIdentifier, InflatedPrincipal, InflatedResource, PrincipalType, ZXName,
+    Claim, GlobalPrincipalIdentifier, InflatedPrincipal, InflatedResources, PrincipalType, ZXName,
     fplugin_serde,
 };
 use bstr::ByteSlice;
@@ -71,7 +71,7 @@ fn compute_share_count(
 impl MemorySummary {
     pub(crate) fn build(
         principals: &FxHashMap<GlobalPrincipalIdentifier, InflatedPrincipal>,
-        resources: &FxHashMap<u64, InflatedResource>,
+        resources: &InflatedResources,
         resource_names: &Vec<ZXName>,
     ) -> MemorySummary {
         #[cfg(target_os = "fuchsia")]
@@ -79,11 +79,9 @@ impl MemorySummary {
         let digested_names: Vec<&ZXName> =
             resource_names.iter().map(vmo_name_to_digest_zxname).collect();
         let mut subjects_buf = Vec::new();
-        let share_counts: FxHashMap<u64, usize> = resources
-            .iter()
-            .map(|(&koid, resource)| {
-                (koid, compute_share_count(&resource.claims, &mut subjects_buf))
-            })
+        let share_counts: Vec<usize> = resources
+            .values()
+            .map(|resource| compute_share_count(&resource.claims, &mut subjects_buf))
             .collect();
 
         let mut output = MemorySummary { principals: Default::default(), unclaimed: 0 };
@@ -101,7 +99,7 @@ impl MemorySummary {
         output.principals.sort_unstable_by(|a, b| b.populated_total.cmp(&a.populated_total));
 
         let mut unclaimed = 0;
-        for (_, resource) in resources {
+        for resource in resources.values() {
             if resource.claims.is_empty() {
                 match &resource.resource.resource_type {
                     fplugin::ResourceType::Job(_) | fplugin::ResourceType::Process(_) => {}
@@ -119,10 +117,10 @@ impl MemorySummary {
     fn build_one_principal(
         principal: &InflatedPrincipal,
         principals: &FxHashMap<GlobalPrincipalIdentifier, InflatedPrincipal>,
-        resources: &FxHashMap<u64, InflatedResource>,
+        resources: &InflatedResources,
         resource_names: &Vec<ZXName>,
         digested_names: &[&ZXName],
-        share_counts: &FxHashMap<u64, usize>,
+        share_counts: &[usize],
     ) -> PrincipalSummary {
         let mut output = PrincipalSummary {
             name: principal.name().to_owned(),
@@ -149,10 +147,11 @@ impl MemorySummary {
         };
 
         for resource_id in &principal.resources {
-            let Some(resource) = resources.get(resource_id) else {
+            let Some(res_idx) = resources.get_index_of(resource_id) else {
                 continue;
             };
-            let share_count = *share_counts.get(resource_id).unwrap();
+            let resource = &resources[res_idx];
+            let share_count = share_counts[res_idx];
             match &resource.resource.resource_type {
                 fplugin::ResourceType::Job(_) => todo!(),
                 fplugin::ResourceType::Process(_) => {
@@ -596,7 +595,7 @@ mod tests {
         principals.insert(GlobalPrincipalIdentifier::new_for_test(2), p2);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(3), p3);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         resources
             .insert(101, make_test_vmo_resource(101, 0, 100_000_000, 100_000_000, vec![(1, 1)]));
         resources.insert(
@@ -638,7 +637,7 @@ mod tests {
         p1.resources.push(1002);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(1), p1);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         resources.insert(1001, make_test_vmo_resource(1001, 0, 100, 200, vec![(1, 1)]));
         resources.insert(1002, make_test_vmo_resource(1002, 1, 300, 400, vec![(1, 1)]));
 
@@ -674,7 +673,7 @@ mod tests {
         p1.resources.push(2002);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(1), p1);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         let r1 = InflatedResource::new(
             fplugin::Resource {
                 koid: Some(2001),
@@ -735,7 +734,7 @@ mod tests {
         principals.insert(GlobalPrincipalIdentifier::new_for_test(1), p1);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(2), p2);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         resources.insert(3001, make_test_vmo_resource(3001, 0, 1000, 2000, vec![(1, 1), (2, 2)]));
 
         let resource_names = vec![ZXName::from_string_lossy("shared_mem")];
@@ -761,7 +760,7 @@ mod tests {
     #[test]
     fn test_memory_summary_unclaimed_vmos() {
         let principals = FxHashMap::default();
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         resources.insert(4001, make_test_vmo_resource(4001, 0, 500, 1234, vec![]));
 
         let resource_names = vec![ZXName::from_string_lossy("unclaimed_vmo")];
@@ -851,7 +850,7 @@ mod tests {
         principals.insert(GlobalPrincipalIdentifier::new_for_test(1), p1);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(2), p2);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         // 3 claims: (1, 1), (2, 1), (2, 2) -> subjects: 1, 1, 2 -> unique subjects: 1, 2 -> share_count = 2
         resources
             .insert(5001, make_test_vmo_resource(5001, 0, 600, 1200, vec![(1, 1), (2, 1), (2, 2)]));
@@ -884,7 +883,7 @@ mod tests {
         p1.resources.push(99999);
         principals.insert(GlobalPrincipalIdentifier::new_for_test(1), p1);
 
-        let mut resources = FxHashMap::default();
+        let mut resources = InflatedResources::default();
         resources.insert(5001, make_test_vmo_resource(5001, 0, 400, 800, vec![(1, 1)]));
 
         let resource_names = vec![ZXName::from_string_lossy("valid_vmo")];

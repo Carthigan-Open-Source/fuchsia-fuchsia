@@ -41,6 +41,7 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:indexmap",
         "//third_party/rust_crates/vendor:rustc-hash",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:smallvec",

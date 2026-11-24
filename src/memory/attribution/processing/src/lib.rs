@@ -4,7 +4,8 @@
 use core::cell::RefCell;
 use core::convert::Into;
 use fidl_fuchsia_memory_attribution_plugin_common as fplugin;
-use rustc_hash::FxHashMap;
+use indexmap::IndexMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -486,18 +487,21 @@ pub trait AttributionDataProvider: Send + Sync {
     fn get_attribution_data(&self) -> Result<AttributionData, anyhow::Error>;
 }
 
+/// Dense insertion-ordered map of [`InflatedResource`] items keyed by KOID.
+pub type InflatedResources = IndexMap<u64, InflatedResource, FxBuildHasher>;
+
 /// Processed snapshot of the memory usage of a device, with attribution of memory resources to
 /// Principals resolved.
 pub struct ProcessedAttributionData {
     pub principals: FxHashMap<GlobalPrincipalIdentifier, InflatedPrincipal>,
-    pub resources: FxHashMap<u64, InflatedResource>,
+    pub resources: InflatedResources,
     pub resource_names: Vec<ZXName>,
 }
 
 impl ProcessedAttributionData {
     fn new(
         principals: FxHashMap<GlobalPrincipalIdentifier, InflatedPrincipal>,
-        resources: FxHashMap<u64, InflatedResource>,
+        resources: InflatedResources,
         resource_names: Vec<ZXName>,
     ) -> Self {
         Self { principals, resources, resource_names }
@@ -526,12 +530,12 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
     let principal_by_id: FxHashMap<GlobalPrincipalIdentifier, usize> =
         principals.iter().enumerate().map(|(idx, p)| (p.principal.identifier, idx)).collect();
 
-    // Vector of resources with dense integer indexing.
-    let mut resources: Vec<InflatedResource> =
-        attribution_data.resources_vec.into_iter().map(InflatedResource::new).collect();
-
-    let resource_by_koid: FxHashMap<u64, usize> =
-        resources.iter().enumerate().map(|(idx, r)| (r.resource.koid, idx)).collect();
+    // Dense index-addressed map of resources keyed by KOID.
+    let mut resources: InflatedResources = attribution_data
+        .resources_vec
+        .into_iter()
+        .map(|r| (r.koid, InflatedResource::new(r)))
+        .collect();
 
     // Cache used to avoid repeated heap allocations.
     let mut matched_vmo_indices: Vec<usize> = Vec::new();
@@ -541,8 +545,8 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
         for resource in attribution.resources {
             match resource {
                 ResourceReference::KernelObject(koid) => {
-                    if let Some(&r_idx) = resource_by_koid.get(&koid) {
-                        resources[r_idx].claims.insert(Claim {
+                    if let Some(r) = resources.get_mut(&koid) {
+                        r.claims.insert(Claim {
                             source: attribution.source,
                             subject: attribution.subject,
                             claim_type: ClaimType::Direct,
@@ -558,7 +562,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                     if let Some(&principal_idx) = principal_by_id.get(&attribution.subject) {
                         principals[principal_idx].mapped_processes.push(process);
                     }
-                    let Some(&process_idx) = resource_by_koid.get(&process) else {
+                    let Some(process_idx) = resources.get_index_of(&process) else {
                         continue;
                     };
                     matched_vmo_indices.clear();
@@ -587,7 +591,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                                 // within the claimed region.
                                 if mapping_base.saturating_add(mapping_size) <= end_bound {
                                     if let Some(vmo_koid) = mapping.vmo {
-                                        if let Some(&vmo_idx) = resource_by_koid.get(&vmo_koid) {
+                                        if let Some(vmo_idx) = resources.get_index_of(&vmo_koid) {
                                             matched_vmo_indices.push(vmo_idx);
                                         }
                                     }
@@ -630,7 +634,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
         let mut frontier = Vec::new();
         frontier.extend(resources[res_idx].children());
         while let Some(child) = frontier.pop() {
-            let Some(&child_idx) = resource_by_koid.get(&child) else {
+            let Some(child_idx) = resources.get_index_of(&child) else {
                 // This can happen if a resource is created or disappears while we were
                 // collecting information about all the resources in the system. This should
                 // remain a rare event.
@@ -645,7 +649,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
         }
     }
 
-    for resource in &mut resources {
+    for resource in resources.values_mut() {
         resource.process_claims();
     }
 
@@ -691,7 +695,7 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                         break;
                     }
                     ancestors_buf.push(parent_koid);
-                    let Some(&parent_idx) = resource_by_koid.get(&parent_koid) else {
+                    let Some(parent_idx) = resources.get_index_of(&parent_koid) else {
                         break;
                     };
                     resources[parent_idx].claims.extend(child_claims_buf.iter().cloned());
@@ -728,9 +732,8 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
     }
 
     let principals_map = principals.into_iter().map(|p| (p.principal.identifier, p)).collect();
-    let resources_map = resources.into_iter().map(|r| (r.resource.koid, r)).collect();
 
-    ProcessedAttributionData::new(principals_map, resources_map, attribution_data.resource_names)
+    ProcessedAttributionData::new(principals_map, resources, attribution_data.resource_names)
 }
 
 #[cfg(test)]
