@@ -2027,6 +2027,182 @@ class GenerateFxHostToolTest(unittest.TestCase):
                 ),
             )
 
+    def _make_rules_python_stage1(
+        self,
+        *,
+        stage2_bootstrap: str = "_main/pkg/stage2.py",
+        python_binary_actual: str = "compact_prebuilt_python/python3",
+        is_zipfile: str = "0",
+        resolve_at_runtime: str = "0",
+        interpreter_args_raw: str = "",
+        runtime_venv_symlinks: str = "",
+    ) -> str:
+        return (
+            "#!/bin/bash\n"
+            '"exec" "${RUNFILES_DIR:-$(readlink $0 || echo $0).runfiles}/compact_prebuilt_python/python3" "$0" "$@"\n'
+            f'STAGE2_BOOTSTRAP="{stage2_bootstrap}"\n'
+            f'PYTHON_BINARY_ACTUAL = "{python_binary_actual}"\n'
+            f'IS_ZIPFILE = "{is_zipfile}" == "1"\n'
+            'RECREATE_VENV_AT_RUNTIME = "1" == "1"\n'
+            f'RESOLVE_PYTHON_BINARY_AT_RUNTIME = "{resolve_at_runtime}" == "1"\n'
+            f"_INTERPRETER_ARGS_RAW = {interpreter_args_raw!r}\n"
+            'RUNTIME_VENV_SYMLINKS = """\n'
+            f"{runtime_venv_symlinks}\n"
+            '""".strip().split("\\n")\n'
+        )
+
+    def test_bypasses_rules_python_stage1_bootstrap_directly_to_stage2(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            execroot = tmp_path / "execroot"
+            stage2_py = execroot / "pkg" / "stage2.py"
+            stage2_py.parent.mkdir(parents=True, exist_ok=True)
+            stage2_py.write_text("# stage2\n", encoding="utf-8")
+
+            rc, _, out_launcher, out_runtime = _generate_compact_python_tool(
+                execroot,
+                entry_body=self._make_rules_python_stage1(
+                    interpreter_args_raw="-u\n-B",
+                ),
+                extra_manifest_entries=(("_main/pkg/stage2.py", stage2_py),),
+            )
+            self.assertEqual(rc, 0)
+
+            launcher_text = out_launcher.read_text(encoding="utf-8")
+            self.assertIn(
+                "compact_prebuilt_python/bin/python3.14",
+                launcher_text,
+            )
+            self.assertIn("_main/pkg/stage2.py", launcher_text)
+            self.assertIn("unset PYTHONHOME __PYVENV_LAUNCHER__", launcher_text)
+
+            # Relocate bundle and remove execroot to verify full relocatability.
+            relocated = tmp_path / "relocated"
+            relocated.mkdir()
+            shutil.copy2(out_launcher, relocated / "my-py-tool")
+            shutil.copytree(
+                out_runtime, relocated / "my-py-tool.runtime_dir", symlinks=True
+            )
+            # Replace stage-1 entry with a failing sentinel to prove stage-1 is
+            # completely bypassed on the normal fast path.
+            stage1_entry = relocated / "my-py-tool.runtime_dir" / "my_py_bin"
+            stage1_entry.write_text(
+                "#!/bin/bash\necho STAGE1_CALLED >&2\nexit 99\n",
+                encoding="utf-8",
+            )
+            stage1_entry.chmod(0o755)
+            shutil.rmtree(execroot)
+
+            proc_default = subprocess.run(
+                (str(relocated / "my-py-tool"), "arg1", "arg with spaces"),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "PYTHONHOME": "/polluted/pythonhome",
+                    "__PYVENV_LAUNCHER__": "/polluted/launcher",
+                    "PYTHONPATH": "/caller/site",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_default.stdout.strip().splitlines(),
+                (
+                    "flags=-P -S -s -u -B",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=/caller/site",
+                    "PYTHONSAFEPATH=<UNSET>",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=arg1 arg with spaces",
+                ),
+            )
+
+            # Caller's explicit PYTHONSAFEPATH is preserved unmodified.
+            proc_explicit_safepath = subprocess.run(
+                (str(relocated / "my-py-tool"), "keep"),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "PYTHONSAFEPATH": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertSequenceEqual(
+                proc_explicit_safepath.stdout.strip().splitlines(),
+                (
+                    "flags=-P -S -s -u -B",
+                    "script=stage2.py",
+                    "PYTHONHOME=<UNSET>",
+                    "PYTHONPATH=<UNSET>",
+                    "PYTHONSAFEPATH=1",
+                    "_FX_UNSET_PYTHONSAFEPATH=<UNSET>",
+                    "args=keep",
+                ),
+            )
+
+            # Setting RULES_PYTHON_ADDITIONAL_INTERPRETER_ARGS falls back to
+            # the stage-1 bootstrap script so additional args are honored.
+            proc_fallback = subprocess.run(
+                (str(relocated / "my-py-tool"), "extra"),
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "RULES_PYTHON_ADDITIONAL_INTERPRETER_ARGS": "-v",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fallback.returncode, 99)
+            self.assertIn("STAGE1_CALLED", proc_fallback.stderr)
+
+    def test_stage1_bootstrap_falls_back_on_unsupported_options(self) -> None:
+        cases = (
+            ("is_zipfile", {"is_zipfile": "1"}),
+            ("resolve_at_runtime", {"resolve_at_runtime": "1"}),
+            (
+                "non_empty_venv_symlinks",
+                {"runtime_venv_symlinks": "lib/foo|_main/pkg/foo"},
+            ),
+            ("missing_stage2", {"stage2_bootstrap": "_main/pkg/missing.py"}),
+            ("escaping_stage2", {"stage2_bootstrap": "../escape.py"}),
+            (
+                "unsubstituted_sentinel",
+                {"stage2_bootstrap": "%stage2_bootstrap%"},
+            ),
+            (
+                "unmatched_python_repo",
+                {"python_binary_actual": "other_repo/python3"},
+            ),
+        )
+        for name, kwargs in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                execroot = Path(tmp) / "execroot"
+                stage2_py = execroot / "pkg" / "stage2.py"
+                stage2_py.parent.mkdir(parents=True, exist_ok=True)
+                stage2_py.write_text("# stage2\n", encoding="utf-8")
+
+                rc, _, out_launcher, _ = _generate_compact_python_tool(
+                    execroot,
+                    entry_body=self._make_rules_python_stage1(**kwargs),
+                    extra_manifest_entries=(
+                        ("_main/pkg/stage2.py", stage2_py),
+                    ),
+                )
+                self.assertEqual(rc, 0)
+                launcher_text = out_launcher.read_text(encoding="utf-8")
+                self.assertNotIn(
+                    "compact_prebuilt_python/bin/python3.14",
+                    launcher_text,
+                    msg=f"Expected stage-1 fallback for case={name}",
+                )
+                self.assertIn(
+                    'exec "${_FX_RUNTIME_DIR}"/my_py_bin "$@"', launcher_text
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

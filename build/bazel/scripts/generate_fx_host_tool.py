@@ -6,8 +6,11 @@
 """Generate a relocatable fx_host_tool launcher and runtime directory."""
 
 import argparse
+import ast
+import dataclasses
 import hashlib
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -20,6 +23,36 @@ from build.bazel.scripts import runfiles_utils
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent.parent
 _COMPACT_PYTHON_REAL_RE = re.compile(r"^python(\d+)\.(\d+)-real$")
+_STAGE2_BOOTSTRAP_RE = re.compile(
+    r'^STAGE2_BOOTSTRAP\s*=\s*(["\'].*["\'])\s*$', re.MULTILINE
+)
+_PYTHON_BINARY_ACTUAL_RE = re.compile(
+    r'^PYTHON_BINARY_ACTUAL\s*=\s*(["\'].*["\'])\s*$', re.MULTILINE
+)
+_IS_ZIPFILE_FALSE_RE = re.compile(
+    r'^IS_ZIPFILE\s*=\s*"0"\s*==\s*"1"\s*$', re.MULTILINE
+)
+_RESOLVE_PYTHON_FALSE_RE = re.compile(
+    r'^RESOLVE_PYTHON_BINARY_AT_RUNTIME\s*=\s*"0"\s*==\s*"1"\s*$',
+    re.MULTILINE,
+)
+_INTERPRETER_ARGS_RAW_RE = re.compile(
+    r'^_INTERPRETER_ARGS_RAW\s*=\s*(["\'].*["\'])\s*$', re.MULTILINE
+)
+_RUNTIME_VENV_SYMLINKS_RE = re.compile(
+    r'^RUNTIME_VENV_SYMLINKS\s*=\s*"""(.*?)"""\.strip\(\)\.split\("\\n"\)\s*$',
+    re.MULTILINE | re.DOTALL,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DirectStage2Launch:
+    """Parameters for launching a rules_python stage-2 bootstrap directly."""
+
+    python_repo: str
+    python_bin_rel: str
+    stage2_rel: str
+    interpreter_args: tuple[str, ...]
 
 
 def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
@@ -245,7 +278,7 @@ def _file_git_sha1(path: Path) -> str:
 
 def _normalize_compact_python_runtimes(
     output_runfiles_dir: Path,
-) -> Sequence[str]:
+) -> Mapping[str, str]:
     """Relayout staged compact Python runtimes to CPython's native prefix layout.
 
     Fuchsia's @prebuilt_python compact runtime stages `python<X>.<Y>-real` and
@@ -259,8 +292,12 @@ def _normalize_compact_python_runtimes(
     lets CPython derive its prefix natively from argv[0] without PYTHONHOME or
     PYTHONPATH. The rewritten `python3` wrapper unsets PYTHONHOME and converts
     rules_python's injected PYTHONSAFEPATH into the non-inheritable `-P` flag.
+
+    Returns:
+      Mapping from normalized repository directory name to its relative
+      interpreter path (e.g. `bin/python3.14`).
     """
-    normalized_repos = []
+    normalized_repos: dict[str, str] = {}
     for repo_dir in sorted(output_runfiles_dir.iterdir(), key=lambda p: p.name):
         if not repo_dir.is_dir() or repo_dir.is_symlink():
             continue
@@ -317,9 +354,9 @@ def _normalize_compact_python_runtimes(
         )
         wrapper_path.chmod(0o755)
 
-        normalized_repos.append(repo_dir.name)
+        normalized_repos[repo_dir.name] = bin_rel
 
-    return tuple(normalized_repos)
+    return normalized_repos
 
 
 def _entry_uses_compact_python(
@@ -332,6 +369,98 @@ def _entry_uses_compact_python(
         header = f.read(65536)
     return header.startswith(b"#!") and any(
         f"{repo}/python3".encode("utf-8") in header for repo in repo_names
+    )
+
+
+def _eval_string_literal(raw_literal: str) -> str | None:
+    try:
+        value = ast.literal_eval(raw_literal)
+    except (SyntaxError, ValueError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _extract_direct_stage2_launch(
+    entry_path: Path,
+    runfiles_dir: Path,
+    compact_python_bins: Mapping[str, str],
+) -> _DirectStage2Launch | None:
+    """Detect a standard rules_python stage-1 bootstrap that can exec stage-2 directly.
+
+    rules_python's Python stage-1 bootstrap spawns Python a first time solely to
+    recreate a throwaway venv in /tmp (unused under `-S`) and exec/wait on the
+    stage-2 bootstrap script. When all stage-1 template parameters match the
+    standard non-zipfile, non-dynamic-interpreter shape, the fx_host_tool
+    launcher can exec the normalized compact interpreter directly on stage-2.
+    """
+    if not compact_python_bins or not entry_path.is_file():
+        return None
+    with entry_path.open("rb") as f:
+        raw_bytes = f.read(65536)
+    if not raw_bytes.startswith(b"#!"):
+        return None
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+    stage2_match = _STAGE2_BOOTSTRAP_RE.search(text)
+    python_actual_match = _PYTHON_BINARY_ACTUAL_RE.search(text)
+    args_match = _INTERPRETER_ARGS_RAW_RE.search(text)
+    symlinks_match = _RUNTIME_VENV_SYMLINKS_RE.search(text)
+    if (
+        stage2_match is None
+        or python_actual_match is None
+        or args_match is None
+        or symlinks_match is None
+        or _IS_ZIPFILE_FALSE_RE.search(text) is None
+        or _RESOLVE_PYTHON_FALSE_RE.search(text) is None
+    ):
+        return None
+
+    if symlinks_match.group(1).strip():
+        return None
+
+    stage2_raw = _eval_string_literal(stage2_match.group(1))
+    python_actual = _eval_string_literal(python_actual_match.group(1))
+    args_raw = _eval_string_literal(args_match.group(1))
+    if stage2_raw is None or python_actual is None or args_raw is None:
+        return None
+
+    if (
+        not stage2_raw
+        or stage2_raw == "%stage2_bootstrap%"
+        or not python_actual.endswith("/python3")
+    ):
+        return None
+
+    python_repo = python_actual.removesuffix("/python3")
+    python_bin_rel = compact_python_bins.get(python_repo)
+    if python_bin_rel is None:
+        return None
+
+    stage2_rel = posixpath.normpath(stage2_raw)
+    if (
+        not stage2_rel
+        or stage2_rel == "."
+        or stage2_rel.startswith("/")
+        or stage2_rel == ".."
+        or stage2_rel.startswith("../")
+    ):
+        return None
+    if not (runfiles_dir / stage2_rel).is_file():
+        return None
+
+    if args_raw == "%interpreter_args%":
+        interpreter_args: tuple[str, ...] = ()
+    else:
+        interpreter_args = tuple(arg for arg in args_raw.split("\n") if arg)
+
+    return _DirectStage2Launch(
+        python_repo=python_repo,
+        python_bin_rel=python_bin_rel,
+        stage2_rel=stage2_rel,
+        interpreter_args=interpreter_args,
     )
 
 
@@ -504,14 +633,22 @@ def generate_fx_host_tool(
             _stage_artifact(
                 resolved_target, dest_path, execroot, effective_fuchsia_dir
             )
-        compact_python_repos = _normalize_compact_python_runtimes(
+        compact_python_bins = _normalize_compact_python_runtimes(
             output_runfiles_dir
         )
         entry_uses_compact_python = _entry_uses_compact_python(
-            output_entry, compact_python_repos
+            output_entry, compact_python_bins
+        )
+        direct_stage2 = (
+            _extract_direct_stage2_launch(
+                output_entry, output_runfiles_dir, compact_python_bins
+            )
+            if entry_uses_compact_python
+            else None
         )
     else:
         entry_uses_compact_python = False
+        direct_stage2 = None
 
     resolved_cipd_dirs = runtime_cipd_dirs or {}
     resolved_fx_tools = runtime_fx_tools or {}
@@ -676,17 +813,42 @@ def generate_fx_host_tool(
                 'export PATH="${FX_RUNTIME_TOOLS_DIR}${PATH:+:$PATH}"',
             ]
         )
-    if entry_uses_compact_python:
+    if direct_stage2 is not None:
+        quoted_py_bin = shlex.quote(
+            f"{direct_stage2.python_repo}/{direct_stage2.python_bin_rel}"
+        )
+        quoted_stage2 = shlex.quote(direct_stage2.stage2_rel)
+        quoted_interp_args = "".join(
+            f" {shlex.quote(arg)}" for arg in direct_stage2.interpreter_args
+        )
         launcher_lines.extend(
             (
-                'if [[ -z "${PYTHONSAFEPATH+x}" ]]; then',
-                "  export _FX_UNSET_PYTHONSAFEPATH=1",
-                "else",
-                "  unset _FX_UNSET_PYTHONSAFEPATH",
+                'if [[ -n "${RULES_PYTHON_ADDITIONAL_INTERPRETER_ARGS:-}" ]]; then',
+                '  if [[ -z "${PYTHONSAFEPATH+x}" ]]; then',
+                "    export _FX_UNSET_PYTHONSAFEPATH=1",
+                "  else",
+                "    unset _FX_UNSET_PYTHONSAFEPATH",
+                "  fi",
+                f'  exec "${{_FX_RUNTIME_DIR}}"/{quoted_entry} "$@"',
                 "fi",
+                "unset PYTHONHOME __PYVENV_LAUNCHER__",
+                f'exec "${{RUNFILES_DIR}}"/{quoted_py_bin} -P -S -s{quoted_interp_args} "${{RUNFILES_DIR}}"/{quoted_stage2} "$@"',
             )
         )
-    launcher_lines.append(f'exec "${{_FX_RUNTIME_DIR}}"/{quoted_entry} "$@"')
+    else:
+        if entry_uses_compact_python:
+            launcher_lines.extend(
+                (
+                    'if [[ -z "${PYTHONSAFEPATH+x}" ]]; then',
+                    "  export _FX_UNSET_PYTHONSAFEPATH=1",
+                    "else",
+                    "  unset _FX_UNSET_PYTHONSAFEPATH",
+                    "fi",
+                )
+            )
+        launcher_lines.append(
+            f'exec "${{_FX_RUNTIME_DIR}}"/{quoted_entry} "$@"'
+        )
 
     manifest_entries: dict[str, str] = {}
     for item in source_files or []:
