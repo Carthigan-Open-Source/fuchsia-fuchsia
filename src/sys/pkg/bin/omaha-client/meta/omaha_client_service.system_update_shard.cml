@@ -105,6 +105,15 @@
         },
         {
             config: [
+                "fuchsia.omaha.CupPublicKey",
+                "fuchsia.omaha.CupPublicKeyId",
+            ],
+            from: "parent",
+            to: "#omaha-client-service",
+            availability: "same_as_target",
+        },
+        {
+            config: [
                 "fuchsia.omaha_app_id",
                 "fuchsia.omaha_url",
                 "fuchsia.ota_channel",

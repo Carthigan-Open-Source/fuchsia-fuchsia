@@ -110,6 +110,7 @@ struct TestEnvBuilder {
     paver: Option<MockPaverService>,
     crash_reporter: Option<MockCrashReporterService>,
     eager_package_config_builder: Option<EagerPackageConfigBuilder>,
+    cup_public_key: Option<(u64, String)>,
     cup_info_map: HashMap<UnpinnedAbsolutePackageUrl, (String, String)>,
     private_keys: Option<PrivateKeys>,
     etag_override: Option<String>,
@@ -124,6 +125,7 @@ impl TestEnvBuilder {
             paver: None,
             crash_reporter: None,
             eager_package_config_builder: None,
+            cup_public_key: None,
             cup_info_map: HashMap::new(),
             private_keys: None,
             etag_override: None,
@@ -168,6 +170,10 @@ impl TestEnvBuilder {
         eager_package_config_builder: EagerPackageConfigBuilder,
     ) -> Self {
         Self { eager_package_config_builder: Some(eager_package_config_builder), ..self }
+    }
+
+    fn cup_public_key(self, id: u64, key: impl Into<String>) -> Self {
+        Self { cup_public_key: Some((id, key.into())), ..self }
     }
 
     fn add_cup_info(
@@ -599,6 +605,43 @@ impl TestEnvBuilder {
             )
             .await
             .unwrap();
+        if let Some((key_id, key_pem)) = self.cup_public_key {
+            builder
+                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                    name: "fuchsia.omaha.CupPublicKeyId".parse().unwrap(),
+                    value: key_id.into(),
+                }))
+                .await
+                .unwrap();
+            builder
+                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                    name: "fuchsia.omaha.CupPublicKey".parse().unwrap(),
+                    value: key_pem.into(),
+                }))
+                .await
+                .unwrap();
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKeyId"))
+                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKey"))
+                        .from(Ref::self_())
+                        .to(&omaha_client_service),
+                )
+                .await
+                .unwrap();
+        } else {
+            builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKeyId"))
+                        .capability(Capability::configuration("fuchsia.omaha.CupPublicKey"))
+                        .from(Ref::void())
+                        .to(&omaha_client_service),
+                )
+                .await
+                .unwrap();
+        }
 
         if use_real_system_updater {
             let system_updater = builder
@@ -1441,6 +1484,66 @@ async fn test_omaha_client_update_cup_empty_etag() {
                 ]
             })
         })
+        .build()
+        .await;
+    do_failed_update_check(&env).await;
+}
+
+#[fuchsia::test]
+async fn test_omaha_client_update_standalone_cup_public_key() {
+    let env = TestEnvBuilder::new()
+        .responses_and_metadata(vec![(
+            APP_ID.to_string(),
+            ResponseAndMetadata { response: OmahaResponse::Update, ..Default::default() },
+        )])
+        .private_keys(PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: 42_i32.try_into().unwrap(),
+                key: make_default_private_key_for_test(),
+            },
+            historical: vec![],
+        })
+        .cup_public_key(42, RAW_PUBLIC_KEY_FOR_TEST)
+        .build()
+        .await;
+    omaha_client_update(
+        env,
+        tree_assertion!(
+            "children": {
+                "0": contains {
+                    "event": "CheckingForUpdates",
+                },
+                "1": contains {
+                    "event": "InstallingUpdate",
+                    "target-version": "0.1.2.3",
+                },
+                "2": contains {
+                    "event": "WaitingForReboot",
+                    "target-version": "0.1.2.3",
+                }
+            }
+        ),
+        true,
+        update_info(),
+    )
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_omaha_client_update_standalone_cup_public_key_mismatch() {
+    let env = TestEnvBuilder::new()
+        .responses_and_metadata(vec![(
+            APP_ID.to_string(),
+            ResponseAndMetadata { response: OmahaResponse::Update, ..Default::default() },
+        )])
+        .private_keys(PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: 100_i32.try_into().unwrap(),
+                key: make_default_private_key_for_test(),
+            },
+            historical: vec![],
+        })
+        .cup_public_key(42, RAW_PUBLIC_KEY_FOR_TEST)
         .build()
         .await;
     do_failed_update_check(&env).await;

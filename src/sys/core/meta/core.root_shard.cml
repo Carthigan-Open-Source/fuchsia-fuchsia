@@ -117,6 +117,8 @@
                 "fuchsia.memory.PeriodicCaptureDelay",
                 "fuchsia.memory.WarningCaptureDelay",
                 "fuchsia.omaha.AllowRebootWhenIdle",
+                "fuchsia.omaha.CupPublicKey",
+                "fuchsia.omaha.CupPublicKeyId",
                 "fuchsia.omaha.FuzzPercentageRange",
                 "fuchsia.omaha.PeriodicIntervalMinutes",
                 "fuchsia.omaha.RetryDelaySeconds",

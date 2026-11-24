@@ -102,6 +102,26 @@
             type: "uint8",
         },
         {
+            //   cup_public_key_id
+            //     The numeric key ID for the Omaha CUP ECDSA public key.
+            config: "fuchsia.omaha.CupPublicKeyId",
+            key: "cup_public_key_id",
+            type: "uint64",
+            availability: "optional",
+            default: 0,
+        },
+        {
+            //   cup_public_key
+            //     The PEM-encoded ECDSA P-256 public key used for Omaha CUP
+            //     verification. Empty if not configured.
+            config: "fuchsia.omaha.CupPublicKey",
+            key: "cup_public_key",
+            type: "string",
+            max_size: 512,
+            availability: "optional",
+            default: "",
+        },
+        {
             config: "fuchsia.omaha_app_id",
             key: "app_id",
             type: "string",

@@ -104,6 +104,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:camino",
         "//third_party/rust_crates/vendor:handlebars",
+        "//third_party/rust_crates/vendor:p256",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:serde_json5",

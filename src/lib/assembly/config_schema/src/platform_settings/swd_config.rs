@@ -129,6 +129,23 @@ pub struct OtaConfigs {
 
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub include_empty_eager_config: bool,
+
+    /// Public key used for Omaha Client Update Protocol (CUP) ECDSA verification.
+    /// Ignored if `eager_package_config.json` is also present, in which case omaha-client uses
+    /// the public keys from `eager_package_config.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cup_public_key: Option<CupPublicKey>,
+}
+
+/// An Omaha CUP ECDSA P-256 public key paired with its numeric key ID.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CupPublicKey {
+    /// Numeric key ID identifying this public key to the Omaha server.
+    pub id: u64,
+
+    /// PEM-encoded ECDSA P-256 public key.
+    pub key: String,
 }
 
 type ServerUrl = String;
@@ -225,6 +242,7 @@ mod tests {
                         ..Default::default()
                     },
                     include_empty_eager_config: false,
+                    cup_public_key: None,
                 })),
                 on_verification_failure: VerificationFailureAction::Reboot,
                 tuf_config_paths: vec!["/path/to/tuf_config.json".into()],
@@ -380,6 +398,7 @@ mod tests {
                     ..Default::default()
                 },
                 include_empty_eager_config: true,
+                cup_public_key: None,
             }))
         );
     }
@@ -405,6 +424,35 @@ mod tests {
                 server_url: Some("http://localhost:5000".to_string()),
                 policy_config: PolicyConfig::default(),
                 include_empty_eager_config: false,
+                cup_public_key: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_ota_configs_cup_public_key() {
+        let json5 = r#"
+            {
+              "update_checker": {
+                "omaha_client": {
+                    "cup_public_key": {
+                        "id": 16,
+                        "key": "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n",
+                    },
+                },
+              }
+            }
+        "#;
+        let mut cursor = std::io::Cursor::new(json5);
+        let config: SwdConfig = util::from_reader(&mut cursor).unwrap();
+        assert_eq!(
+            config.update_checker,
+            Some(UpdateChecker::OmahaClient(OtaConfigs {
+                cup_public_key: Some(CupPublicKey {
+                    id: 16,
+                    key: "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n".to_string(),
+                }),
+                ..Default::default()
             }))
         );
     }

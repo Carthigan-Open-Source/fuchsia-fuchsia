@@ -1810,6 +1810,8 @@ mod tests {
         use std::convert::TryInto;
         let manifest_config = omaha_client_structured_config::Config {
             allow_reboot_when_idle: true,
+            cup_public_key: "".to_string(),
+            cup_public_key_id: 0,
             fuzz_percentage_range: 201,
             periodic_interval_minutes: 1,
             retry_delay_seconds: 1,

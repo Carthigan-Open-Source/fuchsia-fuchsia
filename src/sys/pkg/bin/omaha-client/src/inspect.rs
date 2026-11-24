@@ -234,7 +234,7 @@ mod tests {
     async fn test_configuration_node() {
         let inspector = Inspector::default();
         let node = ConfigurationNode::new(inspector.root().create_child("configuration"));
-        node.set(&get_config("0.1.2", None, None));
+        node.set(&get_config("0.1.2", None, None, None));
 
         assert_data_tree!(
             inspector,

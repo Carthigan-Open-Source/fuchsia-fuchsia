@@ -10,6 +10,7 @@ use fidl_fuchsia_pkg::{self as fpkg, CupMarker, CupProxy, GetInfoError};
 use log::{error, info, warn};
 use omaha_client::common::App;
 use omaha_client::configuration::{Config, Updater};
+use omaha_client::cup_ecdsa::{PublicKeyAndId, PublicKeys};
 use omaha_client::protocol::Cohort;
 use omaha_client::protocol::request::OS;
 use omaha_client::version::Version;
@@ -70,16 +71,18 @@ impl ClientConfiguration {
     pub async fn initialize(
         channel_configs: Option<&ChannelConfigs>,
         config: &omaha_client_structured_config::Config,
-    ) -> Result<Self, io::Error> {
+    ) -> Result<Self, Error> {
         let version = get_version()?;
         let vbmeta_data = VbMetaData::from_config(config);
-        Ok(Self::initialize_from(&version, channel_configs, vbmeta_data).await)
+        let public_keys = parse_public_keys_from_config(config)?;
+        Ok(Self::initialize_from(&version, channel_configs, vbmeta_data, public_keys).await)
     }
 
     async fn initialize_from(
         version: &str,
         channel_configs: Option<&ChannelConfigs>,
         VbMetaData { appid: vbmeta_appid, channel_name, realm_id, product_id, service_url }: VbMetaData,
+        public_keys: Option<PublicKeys>,
     ) -> Self {
         let (channel_name, channel_source) = if channel_name.is_some() {
             (channel_name, ChannelSource::VbMeta)
@@ -125,7 +128,8 @@ impl ClientConfiguration {
         let mut app_set = FuchsiaAppSet::new(app, AppMetadata { appid_source });
 
         let eager_package_configs = EagerPackageConfigs::from_namespace();
-        let platform_config = get_config(version, eager_package_configs.as_ref().ok(), service_url);
+        let platform_config =
+            get_config(version, eager_package_configs.as_ref().ok(), public_keys, service_url);
 
         match eager_package_configs {
             Ok(eager_package_configs) => {
@@ -249,9 +253,24 @@ impl ClientConfiguration {
     }
 }
 
+fn parse_public_keys_from_config(
+    config: &omaha_client_structured_config::Config,
+) -> Result<Option<PublicKeys>, Error> {
+    if config.cup_public_key.is_empty() {
+        return Ok(None);
+    }
+    let key =
+        config.cup_public_key.parse().map_err(|e| anyhow!("parsing cup_public_key PEM: {e}"))?;
+    Ok(Some(PublicKeys {
+        latest: PublicKeyAndId { id: config.cup_public_key_id, key },
+        historical: vec![],
+    }))
+}
+
 pub fn get_config(
     version: &str,
     eager_package_configs: Option<&EagerPackageConfigs>,
+    public_keys: Option<PublicKeys>,
     vbmeta_service_url: Option<String>,
 ) -> Config {
     // If eager_package_configs defines a service_url and vbmeta does too,
@@ -261,6 +280,14 @@ pub fn get_config(
 
     let service_url = service_url
         .unwrap_or_else(|| "https://clients2.google.com/service/update2/fuchsia/json".to_string());
+    if eager_package_configs.is_some() && public_keys.is_some() {
+        warn!(
+            "Both eager_package_config.json and standalone cup_public_key are configured; \
+             using public keys from eager_package_config.json"
+        );
+    }
+    let omaha_public_keys =
+        eager_package_configs.map(|epc| epc.server.public_keys.clone()).or(public_keys);
     Config {
         updater: Updater { name: "Fuchsia".to_string(), version: Version::from([0, 0, 1, 0]) },
 
@@ -272,7 +299,7 @@ pub fn get_config(
         },
 
         service_url,
-        omaha_public_keys: eager_package_configs.map(|epc| epc.server.public_keys.clone()),
+        omaha_public_keys,
     }
 }
 
@@ -312,14 +339,15 @@ mod tests {
     use futures::prelude::*;
     use omaha_client::app_set::AppSet;
     use omaha_client::cup_ecdsa::test_support::{
-        make_default_public_key_for_test, make_default_public_keys_for_test,
+        RAW_PUBLIC_KEY_FOR_TEST, make_default_public_key_for_test,
+        make_default_public_keys_for_test,
     };
-    use omaha_client::cup_ecdsa::{PublicKeyAndId, PublicKeys};
 
     #[fuchsia::test]
     async fn test_get_config() {
         let client_config =
-            ClientConfiguration::initialize_from("1.2.3.4", None, VbMetaData::default()).await;
+            ClientConfiguration::initialize_from("1.2.3.4", None, VbMetaData::default(), None)
+                .await;
         let config = client_config.platform_config;
         assert_eq!(config.updater.name, "Fuchsia");
         let os = config.os;
@@ -343,6 +371,7 @@ mod tests {
                     },
                     packages: vec![],
                 }),
+                None,
                 /*vbmeta_service_url=*/ None,
             )
             .service_url,
@@ -358,6 +387,7 @@ mod tests {
                     },
                     packages: vec![],
                 }),
+                None,
                 /*vbmeta_service_url=*/ Some("bar".to_string()),
             )
             .service_url,
@@ -366,22 +396,92 @@ mod tests {
         // If EagerPackageConfigs is not present, use the service_url from
         // vbmeta if it is available.
         assert_eq!(
-            get_config("1.2.3.4", None, /*vbmeta_service_url=*/ Some("bar".to_string()),)
+            get_config("1.2.3.4", None, None, /*vbmeta_service_url=*/ Some("bar".to_string()))
                 .service_url,
             "bar"
         );
         // If neither source is present, fall back to a hard-coded string used
         // in integration/e2e testing.
         assert_eq!(
-            get_config("1.2.3.4", None, None,).service_url,
+            get_config("1.2.3.4", None, None, None).service_url,
             "https://clients2.google.com/service/update2/fuchsia/json"
         );
+    }
+
+    #[test]
+    fn test_get_config_public_keys() {
+        let standalone_keys = PublicKeys {
+            latest: PublicKeyAndId { id: 16, key: make_default_public_key_for_test() },
+            historical: vec![],
+        };
+        let eager_keys = make_default_public_keys_for_test();
+        let eager_configs = EagerPackageConfigs {
+            server: OmahaServer {
+                service_url: "https://example.com".to_string(),
+                public_keys: eager_keys.clone(),
+            },
+            packages: vec![],
+        };
+
+        // Neither source present -> None.
+        assert_eq!(get_config("1.2.3.4", None, None, None).omaha_public_keys, None);
+
+        // Standalone public keys without eager_package_config -> standalone keys.
+        assert_eq!(
+            get_config("1.2.3.4", None, Some(standalone_keys.clone()), None).omaha_public_keys,
+            Some(standalone_keys.clone())
+        );
+
+        // Eager package config without standalone public keys -> eager keys.
+        assert_eq!(
+            get_config("1.2.3.4", Some(&eager_configs), None, None).omaha_public_keys,
+            Some(eager_keys.clone())
+        );
+
+        // Both present -> eager package config public keys take precedence.
+        assert_eq!(
+            get_config("1.2.3.4", Some(&eager_configs), Some(standalone_keys), None)
+                .omaha_public_keys,
+            Some(eager_keys)
+        );
+    }
+
+    #[test]
+    fn test_parse_public_keys_from_config() {
+        let make_config =
+            |cup_public_key_id: u64, cup_public_key: &str| omaha_client_structured_config::Config {
+                app_id: "".to_string(),
+                cup_public_key: cup_public_key.to_string(),
+                cup_public_key_id,
+                ota_channel: "".to_string(),
+                ota_realm: "".to_string(),
+                product_id: "".to_string(),
+                omaha_url: "".to_string(),
+                periodic_interval_minutes: 0,
+                startup_delay_seconds: 0,
+                allow_reboot_when_idle: false,
+                retry_delay_seconds: 0,
+                fuzz_percentage_range: 0,
+            };
+
+        assert_eq!(parse_public_keys_from_config(&make_config(0, "")).unwrap(), None);
+
+        assert_eq!(
+            parse_public_keys_from_config(&make_config(16, RAW_PUBLIC_KEY_FOR_TEST)).unwrap(),
+            Some(PublicKeys {
+                latest: PublicKeyAndId { id: 16, key: make_default_public_key_for_test() },
+                historical: vec![],
+            })
+        );
+
+        assert!(parse_public_keys_from_config(&make_config(16, "not-a-pem-key")).is_err());
     }
 
     #[fuchsia::test]
     async fn test_get_app_set_config_read_init() {
         let config =
-            ClientConfiguration::initialize_from("1.2.3.4", None, VbMetaData::default()).await;
+            ClientConfiguration::initialize_from("1.2.3.4", None, VbMetaData::default(), None)
+                .await;
         assert_eq!(config.channel_data.source, ChannelSource::MinFS);
         assert_eq!(
             config.app_set.get_system_app_metadata().appid_source,
@@ -401,6 +501,8 @@ mod tests {
     fn test_vbmetadata_from_config_empty_strings() {
         let config = omaha_client_structured_config::Config {
             app_id: "".to_string(),
+            cup_public_key: "".to_string(),
+            cup_public_key_id: 0,
             ota_channel: "".to_string(),
             ota_realm: "".to_string(),
             product_id: "".to_string(),
@@ -428,6 +530,7 @@ mod tests {
                 known_channels: vec![],
             }),
             VbMetaData::default(),
+            None,
         )
         .await;
         assert_eq!(config.channel_data.source, ChannelSource::Default);
@@ -454,6 +557,7 @@ mod tests {
             "1.2.3.4",
             Some(&channel_configs),
             VbMetaData::default(),
+            None,
         )
         .await;
         let channel_data = config.channel_data;
@@ -477,6 +581,7 @@ mod tests {
                 ],
             }),
             VbMetaData::default(),
+            None,
         )
         .await;
         assert_eq!(config.channel_data.source, ChannelSource::Default);
@@ -490,9 +595,13 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_get_app_set_invalid_version() {
-        let config =
-            ClientConfiguration::initialize_from("invalid version", None, VbMetaData::default())
-                .await;
+        let config = ClientConfiguration::initialize_from(
+            "invalid version",
+            None,
+            VbMetaData::default(),
+            None,
+        )
+        .await;
         let apps = config.app_set.get_apps();
         assert_eq!(apps[0].version, Version::from([0]));
     }
@@ -515,6 +624,7 @@ mod tests {
                 product_id: Some("vbmeta-product".to_string()),
                 service_url: Some("vbmeta-url".to_string()),
             },
+            None,
         )
         .await;
         assert_eq!(config.channel_data.source, ChannelSource::VbMeta);
@@ -540,6 +650,8 @@ mod tests {
     async fn test_get_data_from_vbmeta() {
         let config = omaha_client_structured_config::Config {
             allow_reboot_when_idle: true,
+            cup_public_key: "".to_string(),
+            cup_public_key_id: 0,
             fuzz_percentage_range: 201,
             periodic_interval_minutes: 1,
             retry_delay_seconds: 1,
@@ -564,7 +676,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_add_eager_packages() {
-        let platform_config = get_config("1.0.0.0", None, None);
+        let platform_config = get_config("1.0.0.0", None, None, None);
         let system_app = App::builder().id("system_app_id").version([1]).build();
         let app_metadata = AppMetadata { appid_source: AppIdSource::VbMetadata };
         let mut app_set = FuchsiaAppSet::new(system_app.clone(), app_metadata);

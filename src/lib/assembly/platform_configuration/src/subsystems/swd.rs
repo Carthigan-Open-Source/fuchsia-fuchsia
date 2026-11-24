@@ -18,6 +18,7 @@ use std::fs::File;
 const OTA_MANIFEST_DEV_PUBLIC_KEY: &str =
     "b1d9c9414b0a97a225da46ce6ae05753fa69cf722da706132ced72ccf48213e9";
 const OTA_MANIFEST_PUBLIC_KEY_HEX_LEN: usize = 64;
+const CUP_PUBLIC_KEY_MAX_SIZE: u32 = 512;
 // Value of fuchsia.pkgcache.PostCommitGcEarliestBootSeconds that disables post-commit garbage
 // collection in pkg-cache, which treats any negative value as disabled.
 const POST_COMMIT_GC_DISABLED: i32 = -1;
@@ -220,11 +221,17 @@ impl SwdSubsystemConfig {
                 channels_path,
                 policy_config,
                 include_empty_eager_config,
+                cup_public_key,
                 ..
             }) => {
                 if *include_empty_eager_config {
                     if build_type == &BuildType::User {
                         bail!("The empty_eager_config cannot be enabled on user builds");
+                    }
+                    if cup_public_key.is_some() {
+                        bail!(
+                            "include_empty_eager_config and cup_public_key cannot both be enabled"
+                        );
                     }
                     builder.platform_bundle("omaha_client_empty_eager_config")?;
                 }
@@ -256,6 +263,34 @@ impl SwdSubsystemConfig {
                     "fuchsia.omaha.FuzzPercentageRange",
                     Config::new(ConfigValueType::Uint8, policy_config.fuzz_percentage_range.into()),
                 )?;
+
+                let (cup_public_key_id, cup_public_key_pem) = match cup_public_key {
+                    Some(cup_public_key) => {
+                        if cup_public_key.key.is_empty() {
+                            bail!("cup_public_key.key must not be empty");
+                        }
+                        if cup_public_key.key.len() > CUP_PUBLIC_KEY_MAX_SIZE as usize {
+                            bail!(
+                                "cup_public_key.key exceeds maximum length of {} bytes (got {})",
+                                CUP_PUBLIC_KEY_MAX_SIZE,
+                                cup_public_key.key.len(),
+                            );
+                        }
+                        cup_public_key.key.parse::<p256::ecdsa::VerifyingKey>().context(
+                            "cup_public_key.key is not a valid PEM-encoded ECDSA P-256 public key",
+                        )?;
+                        (
+                            Config::new(ConfigValueType::Uint64, cup_public_key.id.into()),
+                            Config::new(
+                                ConfigValueType::String { max_size: CUP_PUBLIC_KEY_MAX_SIZE },
+                                cup_public_key.key.clone().into(),
+                            ),
+                        )
+                    }
+                    None => (Config::new_void(), Config::new_void()),
+                };
+                builder.set_config_capability("fuchsia.omaha.CupPublicKeyId", cup_public_key_id)?;
+                builder.set_config_capability("fuchsia.omaha.CupPublicKey", cup_public_key_pem)?;
 
                 if let Some(channel_config) = channels_path {
                     builder.package("omaha-client").config_data(FileEntry {
@@ -335,12 +370,14 @@ impl DefaultByBuildType for UpdateChecker {
                 server_url: None,
                 policy_config: PolicyConfig::default(),
                 include_empty_eager_config: false,
+                cup_public_key: None,
             }),
             BuildType::User => UpdateChecker::OmahaClient(OtaConfigs {
                 channels_path: None,
                 server_url: None,
                 policy_config: PolicyConfig::default(),
                 include_empty_eager_config: false,
+                cup_public_key: None,
             }),
         }
     }
@@ -382,6 +419,7 @@ impl VerificationFailureConfigDetails {
 mod tests {
     use super::*;
     use crate::subsystems::ConfigurationBuilderImpl;
+    use assembly_config_schema::platform_settings::swd_config::CupPublicKey;
 
     #[test]
     fn test_swd_config_default_from_build_type_eng() {
@@ -423,6 +461,7 @@ mod tests {
                 server_url: None,
                 policy_config: PolicyConfig::default(),
                 include_empty_eager_config: false,
+                cup_public_key: None,
             })
         );
         assert_eq!(on_verification_failure, VerificationFailureAction::Reboot);
@@ -449,6 +488,7 @@ mod tests {
                 server_url: None,
                 policy_config: PolicyConfig::default(),
                 include_empty_eager_config: false,
+                cup_public_key: None,
             })
         );
         assert_eq!(on_verification_failure, VerificationFailureAction::Reboot);
@@ -784,6 +824,169 @@ mod tests {
         for invalid in [0, 4] {
             let mut builder: ConfigurationBuilderImpl = Default::default();
             let config = SwdConfig { delivery_blob_type: Some(invalid), ..Default::default() };
+            assert!(
+                SwdSubsystemConfig::define_configuration(
+                    &context,
+                    &(&config, &VolumeConfig::Fxfs),
+                    &mut builder,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    const TEST_CUP_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\n\
+        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHKz/tV8vLO/YnYnrN0smgRUkUoAt\n\
+        7qCZFgaBN9g5z3/EgaREkjBNfvZqwRe+/oOo0I8VXytS+fYY3URwKQSODw==\n\
+        -----END PUBLIC KEY-----";
+
+    #[test]
+    fn test_cup_public_key_config() {
+        let cup_public_key = CupPublicKey { id: 16, key: TEST_CUP_PUBLIC_KEY_PEM.to_string() };
+
+        for build_type in [BuildType::User, BuildType::UserDebug, BuildType::Eng] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let gendir = Utf8PathBuf::from_path_buf(tempdir.path().to_path_buf()).unwrap();
+            let context = ConfigurationContext {
+                feature_set_level: &FeatureSetLevel::Standard,
+                build_type: &build_type,
+                board_config: &Default::default(),
+                gendir,
+                resource_dir: Default::default(),
+                developer_only_options: Default::default(),
+            };
+
+            // Unset: capabilities are void.
+            {
+                let config = SwdConfig {
+                    update_checker: Some(UpdateChecker::OmahaClient(OtaConfigs::default())),
+                    ..Default::default()
+                };
+                let mut builder: ConfigurationBuilderImpl = Default::default();
+                SwdSubsystemConfig::define_configuration(
+                    &context,
+                    &(&config, &VolumeConfig::Fxfs),
+                    &mut builder,
+                )
+                .unwrap();
+                let completed = builder.build();
+                assert_eq!(
+                    completed.configuration_capabilities.get("fuchsia.omaha.CupPublicKeyId"),
+                    Some(&Config::new_void()),
+                );
+                assert_eq!(
+                    completed.configuration_capabilities.get("fuchsia.omaha.CupPublicKey"),
+                    Some(&Config::new_void()),
+                );
+            }
+
+            // Configured: capabilities carry key ID and PEM without touching pkg-resolver.
+            {
+                let config = SwdConfig {
+                    update_checker: Some(UpdateChecker::OmahaClient(OtaConfigs {
+                        cup_public_key: Some(cup_public_key.clone()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let mut builder: ConfigurationBuilderImpl = Default::default();
+                SwdSubsystemConfig::define_configuration(
+                    &context,
+                    &(&config, &VolumeConfig::Fxfs),
+                    &mut builder,
+                )
+                .unwrap();
+                let completed = builder.build();
+
+                assert!(completed.bundles.contains("omaha_client"));
+                assert!(!completed.bundles.contains("omaha_client_empty_eager_config"));
+                assert_eq!(
+                    completed.configuration_capabilities.get("fuchsia.omaha.CupPublicKeyId"),
+                    Some(&Config::new(ConfigValueType::Uint64, 16u64.into())),
+                );
+                assert_eq!(
+                    completed.configuration_capabilities.get("fuchsia.omaha.CupPublicKey"),
+                    Some(&Config::new(
+                        ConfigValueType::String { max_size: CUP_PUBLIC_KEY_MAX_SIZE },
+                        TEST_CUP_PUBLIC_KEY_PEM.into(),
+                    )),
+                );
+                if let Some(pkg_resolver_config) = completed.package_configs.get("pkg-resolver") {
+                    assert!(
+                        !pkg_resolver_config.config_data.contains_key("eager_package_config.json")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cup_public_key_validation() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let gendir = Utf8PathBuf::from_path_buf(tempdir.path().to_path_buf()).unwrap();
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::UserDebug,
+            board_config: &Default::default(),
+            gendir,
+            resource_dir: Default::default(),
+            developer_only_options: Default::default(),
+        };
+
+        let invalid_configs = [
+            // Conflicts with include_empty_eager_config.
+            OtaConfigs {
+                include_empty_eager_config: true,
+                cup_public_key: Some(CupPublicKey {
+                    id: 16,
+                    key: TEST_CUP_PUBLIC_KEY_PEM.to_string(),
+                }),
+                ..Default::default()
+            },
+            // Empty key string.
+            OtaConfigs {
+                cup_public_key: Some(CupPublicKey { id: 16, key: String::new() }),
+                ..Default::default()
+            },
+            // Exceeds max size.
+            OtaConfigs {
+                cup_public_key: Some(CupPublicKey {
+                    id: 16,
+                    key: "a".repeat(CUP_PUBLIC_KEY_MAX_SIZE as usize + 1),
+                }),
+                ..Default::default()
+            },
+            // Not valid PEM.
+            OtaConfigs {
+                cup_public_key: Some(CupPublicKey { id: 16, key: "not-a-valid-pem".to_string() }),
+                ..Default::default()
+            },
+            // Truncated / malformed PEM.
+            OtaConfigs {
+                cup_public_key: Some(CupPublicKey {
+                    id: 16,
+                    key: "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQc=\n-----END PUBLIC KEY-----"
+                        .to_string(),
+                }),
+                ..Default::default()
+            },
+            // Valid PEM for a non-P-256 key (Ed25519 SPKI).
+            OtaConfigs {
+                cup_public_key: Some(CupPublicKey {
+                    id: 16,
+                    key: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----"
+                        .to_string(),
+                }),
+                ..Default::default()
+            },
+        ];
+
+        for ota_configs in invalid_configs {
+            let config = SwdConfig {
+                update_checker: Some(UpdateChecker::OmahaClient(ota_configs)),
+                ..Default::default()
+            };
+            let mut builder: ConfigurationBuilderImpl = Default::default();
             assert!(
                 SwdSubsystemConfig::define_configuration(
                     &context,
