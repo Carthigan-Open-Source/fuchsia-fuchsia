@@ -7,9 +7,11 @@ import("//build/components.gni")
 import("//build/drivers.gni")
 import("//build/test.gni")
 
+# [START manifest_declaration]
 fuchsia_driver_dml("config_driver-dml") {
   dml = "meta/config_driver.dml"
   driver_name = "config_driver"
+  component_name = "example_config_driver_rust"
 }
 
 driver_bind_rules("bind") {
@@ -18,18 +20,12 @@ driver_bind_rules("bind") {
   deps = [ "//examples/drivers/bind/bindlib:gizmo.example" ]
 }
 
-# [START manifest_declaration]
-fuchsia_component_manifest("manifest") {
-  component_name = "example_config_driver_rust"
-  manifest = "meta/config_driver.cml"
-}
-
 fuchsia_structured_config_rust_lib("example-config-driver-config") {
-  cm_label = ":manifest"
+  cm_label = ":config_driver-dml_manifest"
 }
 
 fuchsia_driver_component("component") {
-  cm_label = ":manifest"
+  dml_label = ":config_driver-dml"
   deps = [
     ":bind",
     ":driver",

@@ -6,6 +6,13 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("sender-dml") {
+  testonly = true
+  dml = "meta/sender.dml"
+  driver_name = "sender"
+  disable_autobind = true
+}
+
 driver_bind_rules("bind") {
   testonly = true
   disable_autobind = true
@@ -28,8 +35,7 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  component_name = "sender"
-  manifest = "meta/sender.cml"
+  dml_label = ":sender-dml"
   deps = [
     ":bind",
     ":driver",

@@ -1,0 +1,26 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "metadata_forwarder_test_driver",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        compat: "driver/metadata_forwarder_test_driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            rules: { "metadata.server.test.PURPOSE": "metadata.server.test.PURPOSE.FORWARD_METADATA" },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.test.Metadata" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.test.Metadata" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.test.Metadata",
+            from: "self",
+        },
+    ],
+}

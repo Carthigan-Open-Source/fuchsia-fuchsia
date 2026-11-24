@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "metadata_retriever_sdk_test_driver_use",
+    program: {
+        binary: "driver/metadata_retriever_sdk_test_driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            rules: {
+                "fuchsia.driver.metadata.test.PURPOSE": "fuchsia.driver.metadata.test.PURPOSE.RETRIEVE_METADATA",
+                "fuchsia.driver.metadata.test.USES_METADATA_FIDL_SERVICE": true,
+            },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.test.MetadataRetrieverService" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.test.Metadata" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.test.MetadataRetrieverService",
+            from: "self",
+        },
+    ],
+}

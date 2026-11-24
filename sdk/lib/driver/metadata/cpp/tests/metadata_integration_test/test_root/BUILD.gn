@@ -6,6 +6,13 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("test_root-dml") {
+  testonly = true
+  dml = "meta/test_root.dml"
+  driver_name = "test_root"
+  disable_autobind = true
+}
+
 driver_bind_rules("bind") {
   testonly = true
   disable_autobind = true
@@ -32,8 +39,7 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  component_name = "test_root"
-  manifest = "meta/test_root.cml"
+  dml_label = ":test_root-dml"
   deps = [
     ":bind",
     ":driver",

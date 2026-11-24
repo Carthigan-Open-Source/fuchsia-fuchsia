@@ -6,9 +6,16 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("metadata_retriever_test_driver-dml") {
+  testonly = true
+  dml = "meta/metadata_retriever_test_driver.dml"
+  driver_name = "metadata_retriever_test_driver"
+  golden_bind = "metadata_retriever_test_driver.bind"
+}
+
 driver_bind_rules("bind") {
   testonly = true
-  rules = "metadata_retriever_test_driver.bind"
+  dml_label = ":metadata_retriever_test_driver-dml"
   bind_output = "metadata_retriever_test_driver.bindbc"
   deps = [ "//src/lib/ddktl/tests/metadata-server-test:metadata_server_test_bind_library" ]
 }
@@ -39,8 +46,7 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("component") {
   testonly = true
-  component_name = "metadata_retriever_test_driver"
-  manifest = "meta/metadata_retriever_test_driver.cml"
+  dml_label = ":metadata_retriever_test_driver-dml"
   deps = [
     ":bind",
     ":driver",

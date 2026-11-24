@@ -1,0 +1,17 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake_driver",
+    include: [ "//sdk/lib/driver/compat/compat.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        compat: "driver/driver-test-realm-fake-driver.so",
+        colocate: "true",
+        // This driver should not bind so we make it impossible here.
+        bind: {
+            protocol: "fuchsia.test.BIND_PROTOCOL.PARENT",
+            rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.DEVICE" },
+        },
+    },
+}

@@ -12,8 +12,13 @@ fidl("fuchsia.hardware.sample") {
   sources = [ "sample.test.fidl" ]
 }
 
+fuchsia_driver_dml("sample_driver-dml") {
+  dml = "meta/sample_driver.dml"
+  driver_name = "sample_driver"
+}
+
 driver_bind_rules("bind") {
-  rules = "meta/sample_driver.bind"
+  dml_label = ":sample_driver-dml"
   bind_output = "sample_driver.bindbc"
   deps = [ "//src/devices/bind/fuchsia.test" ]
 }
@@ -34,7 +39,6 @@ fuchsia_cc_driver("driver") {
 }
 
 fuchsia_driver_component("sample_driver") {
-  component_name = "sample_driver"
   deps = [ ":driver" ]
-  manifest = "meta/sample_driver.cml"
+  dml_label = ":sample_driver-dml"
 }

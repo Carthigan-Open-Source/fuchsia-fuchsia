@@ -6,16 +6,30 @@ import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/drivers.gni")
 
+fuchsia_driver_dml("use-dml") {
+  testonly = true
+  dml = "meta/use.dml"
+  driver_name = "use"
+  component_name = "metadata_retriever_sdk_test_driver_use"
+}
+
 driver_bind_rules("use_bind") {
   testonly = true
-  rules = "meta/use.bind"
+  dml_label = ":use-dml"
   bind_output = "metadata_retriever_sdk_test_driver_use.bindbc"
   deps = [ "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test:fuchsia_driver_metadata_test_bind_library" ]
 }
 
+fuchsia_driver_dml("no_use-dml") {
+  testonly = true
+  dml = "meta/no_use.dml"
+  driver_name = "no_use"
+  component_name = "metadata_retriever_sdk_test_driver_no_use"
+}
+
 driver_bind_rules("no_use_bind") {
   testonly = true
-  rules = "meta/no_use.bind"
+  dml_label = ":no_use-dml"
   bind_output = "metadata_retriever_sdk_test_driver_no_use.bindbc"
   deps = [ "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test:fuchsia_driver_metadata_test_bind_library" ]
 }
@@ -41,8 +55,7 @@ fuchsia_cc_driver("driver") {
 
 fuchsia_driver_component("use_component") {
   testonly = true
-  component_name = "metadata_retriever_sdk_test_driver_use"
-  manifest = "meta/use.cml"
+  dml_label = ":use-dml"
   deps = [
     ":driver",
     ":use_bind",
@@ -51,8 +64,7 @@ fuchsia_driver_component("use_component") {
 
 fuchsia_driver_component("no_use_component") {
   testonly = true
-  component_name = "metadata_retriever_sdk_test_driver_no_use"
-  manifest = "meta/no_use.cml"
+  dml_label = ":no_use-dml"
   deps = [
     ":driver",
     ":no_use_bind",

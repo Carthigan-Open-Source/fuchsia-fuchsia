@@ -33,21 +33,23 @@ fuchsia_cc_driver("receiver_driver") {
   ]
 }
 
-fuchsia_component_manifest("receiver_manifest") {
+fuchsia_driver_dml("receiver-dml") {
   testonly = true
+  dml = "meta/receiver.dml"
+  driver_name = "receiver"
   component_name = "cpp_driver_receiver"
-  manifest = "meta/receiver.cml"
+  disable_autobind = true
 }
 
 fuchsia_driver_component("receiver_component") {
   testonly = true
-  cm_label = ":receiver_manifest"
+  dml_label = ":receiver-dml"
   deps = [ ":receiver_driver" ]
 }
 
 fuchsia_structured_config_cpp_elf_lib("receiver_config") {
   testonly = true
-  cm_label = ":receiver_manifest"
+  cm_label = ":receiver-dml_manifest"
 }
 
 rustc_binary("shim_bin") {

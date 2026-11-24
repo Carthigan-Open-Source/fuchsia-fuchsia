@@ -1,0 +1,27 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "sender",
+    program: {
+        binary: "driver/sender_driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: [
+                "fuchsia.examples.metadata.Metadata",
+                "fuchsia.examples.metadata.SenderService",
+            ],
+        },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.examples.metadata.Metadata",
+                "fuchsia.examples.metadata.SenderService",
+            ],
+            from: "self",
+        },
+    ],
+}

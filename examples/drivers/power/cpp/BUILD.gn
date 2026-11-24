@@ -42,13 +42,15 @@ fuchsia_cc_driver("driver") {
   public_deps = [ ":component-config" ]
 }
 
-fuchsia_component_manifest("component-manifest-suspend-disabled") {
-  component_name = "power_driver_suspend_disabled"
-  manifest = "meta/power_driver_suspend_disabled.cml"
+# Shares the bind rules generated from `power_driver-dml`.
+fuchsia_driver_dml("power_driver_suspend_disabled-dml") {
+  dml = "meta/power_driver_suspend_disabled.dml"
+  driver_name = "power_driver_suspend_disabled"
+  disable_autobind = true
 }
 
 fuchsia_driver_component("component-suspend-disabled") {
-  cm_label = ":component-manifest-suspend-disabled"
+  dml_label = ":power_driver_suspend_disabled-dml"
   deps = [
     ":bind",
     ":driver",
