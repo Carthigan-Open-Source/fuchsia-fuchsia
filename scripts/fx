@@ -296,15 +296,17 @@ case ":${PATH:-}:" in
   *) export PATH="${script_dir}${PATH:+:${PATH}}" ;;
 esac
 
-# Experimental opt-in (FX_PYTHON_CLI=1) to dispatch through the Python front
-# door (tools/devshell/fx_cli/main.py). Unregistered commands re-exec this
-# script with _FX_LEGACY_FALLBACK=1 to run the bash dispatcher below.
+# Dispatch through the Python front door (tools/devshell/fx_cli/main.py) by
+# default. The Python CLI handles built-ins and commands registered in
+# fx_host_tools.json directly; everything else re-execs this script with
+# _FX_LEGACY_FALLBACK=1 (see exec_legacy_fx in main.py) to run the bash
+# dispatcher below.
 if [[ "${_FX_LEGACY_FALLBACK:-0}" != "1" ]]; then
   unset _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND _FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE
 fi
 if [[ "${_FX_LEGACY_FALLBACK:-0}" == "1" ]]; then
   unset _FX_LEGACY_FALLBACK
-elif [[ "${FX_PYTHON_CLI:-0}" != "0" ]]; then
+elif [[ "${FX_PYTHON_CLI:-1}" != "0" ]]; then
   case "${OSTYPE:-}" in
     darwin*) _host_os="mac" ;;
     *) _host_os="linux" ;;
