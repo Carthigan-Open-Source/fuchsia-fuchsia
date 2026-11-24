@@ -2,7 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Discovery and querying of `fuchsia.hardware.power.stats.Service` provider instances.
+//! Discovery, connection management, and cached residency querying for
+//! `fuchsia.hardware.power.stats.Service` providers.
+//!
+//! # Service Model
+//!
+//! Multiple independent Fuchsia Driver Framework drivers may publish instances of
+//! `fuchsia.hardware.power.stats.Service` concurrently, each serving a distinct set of named power
+//! entities over its `Device` protocol. When a service instance appears, its entities are queried
+//! once via `Device.GetEntities` (bounded by [`PROVIDER_TIMEOUT`]); providers are assumed to
+//! report their complete, static entity set as soon as they publish, and failed or timed-out
+//! queries are not retried unless the instance is re-published.
+//!
+//! # Querying and Caching
+//!
+//! `Device.GetStats` fetches residency snapshots for all entities served by a provider in one RPC.
+//! [`PowerStatsProvider::entity_stats`] reuses the most recent `GetStats` outcome for
+//! [`STATS_CACHE_TTL`] on the boot timeline and performs blocking synchronous FIDL IPC (bounded by
+//! [`PROVIDER_TIMEOUT`]), so it must only be called from blocking syscall or worker threads, never
+//! on the kernel's main async executor.
 
 use crate::device::service_watcher::{ServiceBindingScope, ServiceWatcher};
 use crate::task::{CurrentTask, Kernel};
@@ -66,7 +84,8 @@ impl CacheClock for SystemClock {
     }
 }
 
-/// Connected `fuchsia.hardware.power.stats.Service` provider instance and its reported entities.
+/// Connected `fuchsia.hardware.power.stats.Service` provider instance with its discovered entity
+/// set and short-lived `GetStats` snapshot cache.
 #[derive(Debug)]
 pub struct PowerStatsProvider {
     instance_name: String,
@@ -76,7 +95,12 @@ pub struct PowerStatsProvider {
 }
 
 impl PowerStatsProvider {
-    /// Creates a [`PowerStatsProvider`] for `instance_name` serving `entity_names` over `proxy`.
+    /// Creates a [`PowerStatsProvider`] backed by `proxy` for `instance_name` advertising
+    /// `entity_names`.
+    ///
+    /// Used both by service discovery and by tests injecting a fake `Device` channel without going
+    /// through [`ServiceWatcher`]. `entity_names` records the set returned by
+    /// [`Self::entity_names`] and is not re-validated by [`Self::entity_stats`].
     pub fn new(
         instance_name: impl Into<String>,
         entity_names: impl IntoIterator<Item = impl Into<String>>,
@@ -90,32 +114,56 @@ impl PowerStatsProvider {
         }
     }
 
-    /// Registers `bind` to be invoked for each connected [`PowerStatsProvider`] instance, with a
-    /// [`ServiceBindingScope`] tied to that provider's connection lifetime.
+    /// Watches for Fuchsia drivers serving `fuchsia.hardware.power.stats.Service` on `kernel`,
+    /// opening a `fuchsia.hardware.power.stats.Device` connection to each discovered driver,
+    /// querying its entity list, and invoking `bind` with the resulting [`PowerStatsProvider`].
     ///
-    /// Each `watch` call connects to and probes service instances independently, giving each caller
-    /// its own [`PowerStatsProvider`] connection and [`ServiceBindingScope`].
+    /// Callbacks run synchronously on the kernel's main async executor with `system_task` under
+    /// `ServiceWatcherDriverStateLock` (see [`ServiceWatcher`] for execution and lock-ordering
+    /// constraints):
+    ///
+    /// * Entity stats must not be requested directly from within `bind` or `on_disconnect`,
+    ///   because querying stats performs blocking synchronous FIDL IPC.
+    /// * Returning `Err` from `bind` logs a warning and rolls back any hooks or scoped devices
+    ///   already attached to `scope` in reverse registration order.
+    /// * The provider's FIDL channel to the Fuchsia driver is automatically monitored for peer
+    ///   closure on `scope`. If `bind` returns `Ok(())` without attaching any disconnect hooks or
+    ///   scoped devices (for example, when the driver reports no entities of interest) and does
+    ///   not retain a clone of `provider`, the scope is discarded and its FIDL connection to that
+    ///   Fuchsia driver is closed immediately rather than retaining an unused channel and monitor
+    ///   task.
+    ///
+    /// Each call to `watch` opens its own `fuchsia.hardware.power.stats.Device` connection to each
+    /// discovered Fuchsia driver, queries `GetEntities` independently, and maintains a separate
+    /// snapshot cache.
     pub fn watch<F>(kernel: &Kernel, mut bind: F)
     where
-        F: FnMut(&CurrentTask, &Arc<PowerStatsProvider>, &mut ServiceBindingScope) + Send + 'static,
+        F: FnMut(
+                &CurrentTask,
+                &Arc<PowerStatsProvider>,
+                &mut ServiceBindingScope,
+            ) -> Result<(), anyhow::Error>
+            + Send
+            + 'static,
     {
-        ServiceWatcher::register_with_probe(
+        ServiceWatcher::register_with_prepare(
             kernel,
             fpowerstats::ServiceMarker,
-            Self::probe_service_instance,
+            Self::prepare_service_instance,
             move |current_task, provider, scope| {
                 scope.monitor_channel(provider.proxy.clone());
-                bind(current_task, &provider, scope);
+                bind(current_task, &provider, scope)
             },
         );
     }
 
-    /// Name of the service instance within `fuchsia.hardware.power.stats.Service`.
+    /// Ephemeral, framework-generated name for this provider instance, unique to a single driver
+    /// lifetime (intended for diagnostics only, not stable identity).
     pub fn instance_name(&self) -> &str {
         &self.instance_name
     }
 
-    /// Names of the power entities reported by this provider when probed.
+    /// Names of the power entities advertised by this provider's initial `GetEntities` response.
     pub fn entity_names(&self) -> &HashSet<String> {
         &self.entity_names
     }
@@ -143,6 +191,10 @@ impl PowerStatsProvider {
     /// Reuses the provider's `GetStats` report for [`STATS_CACHE_TTL`] after it is received. A
     /// failed `GetStats` call is reused in the same way, so that a sweep over a hung provider
     /// waits for one [`PROVIDER_TIMEOUT`] rather than one per entity.
+    ///
+    /// Performs blocking synchronous FIDL IPC and must **not** be called on the kernel's main
+    /// async executor (including inside [`Self::watch`] or [`ServiceBindingScope::on_disconnect`]
+    /// callbacks).
     ///
     /// Returns `Err(EIO)` if the provider is disconnected, times out, or omits `entity_name` from
     /// its report.
@@ -208,7 +260,7 @@ impl PowerStatsProvider {
         CachedStats { generation, fetched_at, by_entity }
     }
 
-    async fn probe_service_instance(
+    async fn prepare_service_instance(
         instance: Arc<fpowerstats::ServiceProxy>,
     ) -> Option<Arc<PowerStatsProvider>> {
         let instance_name = instance.instance_name().to_string();
@@ -339,6 +391,7 @@ mod tests {
             let (notified_tx, mut notified_rx) = mpsc::unbounded();
             PowerStatsProvider::watch(kernel, move |_, provider, _| {
                 let _ = notified_tx.unbounded_send(provider.clone());
+                Ok(())
             });
 
             add_provider_instance(
@@ -390,7 +443,7 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn probe_service_instance_skips_failing_provider_and_discovers_subsequent_instances() {
+    async fn prepare_service_instance_skips_failing_provider_and_discovers_subsequent_instances() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let dir = start_test_service_dir(kernel);
@@ -398,6 +451,7 @@ mod tests {
             let (notified_tx, mut notified_rx) = mpsc::unbounded();
             PowerStatsProvider::watch(kernel, move |_, provider, _| {
                 let _ = notified_tx.unbounded_send(provider.clone());
+                Ok(())
             });
 
             add_service_instance(&dir, "broken_closed", vfs::service::endpoint(|_, _| {}));
@@ -420,6 +474,7 @@ mod tests {
             let (notified_tx, mut notified_rx) = mpsc::unbounded();
             PowerStatsProvider::watch(kernel, move |_, provider, _| {
                 let _ = notified_tx.unbounded_send(provider.clone());
+                Ok(())
             });
 
             add_provider_instance(
@@ -486,6 +541,7 @@ mod tests {
                 scope.on_disconnect(move |_| {
                     let _ = disconnected_tx.unbounded_send(instance_name);
                 });
+                Ok(())
             });
 
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -538,6 +594,89 @@ mod tests {
             let recovered = restarted.entity_stats("cpu_c2").unwrap();
             assert_eq!(recovered.state_residency_data[0].total_time_ms, 250);
             assert_eq!(restarted.entity_stats("unrecovered_entity"), error!(EIO));
+        })
+        .await;
+    }
+
+    /// Adds a provider instance that serves a single `GetEntities` response and resolves the
+    /// returned receiver once the client closes its `Device` channel without further requests.
+    fn add_expect_close_after_get_entities_instance(
+        dir: &Simple,
+        name: &str,
+        entity_name: &'static str,
+    ) -> oneshot::Receiver<()> {
+        let (stream_closed_tx, stream_closed_rx) = oneshot::channel();
+        let stream_closed_tx = Arc::new(Mutex::new(Some(stream_closed_tx)));
+        add_service_instance(
+            dir,
+            name,
+            vfs::service::host(move |mut stream: fpowerstats::DeviceRequestStream| {
+                let stream_closed_tx = stream_closed_tx.clone();
+                async move {
+                    if let Some(Ok(fpowerstats::DeviceRequest::GetEntities { responder })) =
+                        stream.next().await
+                    {
+                        let _ = responder.send(&[fpowerstats::Entity {
+                            name: entity_name.to_string(),
+                            states: vec![],
+                        }]);
+                    }
+                    assert!(
+                        stream.next().await.is_none(),
+                        "provider channel should close immediately after GetEntities"
+                    );
+                    if let Some(tx) = stream_closed_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }),
+        );
+        stream_closed_rx
+    }
+
+    #[::fuchsia::test]
+    async fn ignored_provider_closes_device_channel_immediately() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+
+            let (bound_tx, mut bound_rx) = mpsc::unbounded();
+            PowerStatsProvider::watch(kernel, move |_, provider, _scope| {
+                // Ignore the provider without cloning `provider` or attaching any hooks/devices.
+                let _ = bound_tx.unbounded_send(provider.instance_name().to_string());
+                Ok(())
+            });
+
+            let stream_closed_rx =
+                add_expect_close_after_get_entities_instance(&dir, "unrelated", "gpu_dvfs");
+
+            assert_eq!(bound_rx.next().await.as_deref(), Some("unrelated"));
+            stream_closed_rx.await.expect("device stream closed immediately");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn watch_rolls_back_scope_when_bind_returns_err() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let dir = start_test_service_dir(kernel);
+
+            let (rolled_back_tx, mut rolled_back_rx) = mpsc::unbounded();
+            PowerStatsProvider::watch(kernel, move |_, provider, scope| {
+                let rolled_back_tx = rolled_back_tx.clone();
+                let name = provider.instance_name().to_string();
+                scope.on_disconnect(move |_| {
+                    let _ = rolled_back_tx.unbounded_send(name);
+                });
+                Err(anyhow::anyhow!("simulated bind failure"))
+            });
+
+            let stream_closed_rx =
+                add_expect_close_after_get_entities_instance(&dir, "failing", "cpu_c2");
+
+            assert_eq!(rolled_back_rx.next().await.as_deref(), Some("failing"));
+            stream_closed_rx.await.expect("device stream closed on rollback");
         })
         .await;
     }
