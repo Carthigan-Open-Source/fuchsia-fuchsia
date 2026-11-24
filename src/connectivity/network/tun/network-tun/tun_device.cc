@@ -328,10 +328,7 @@ void TunDevice::AddPort(AddPortRequestView request, AddPortCompleter::Sync& _com
 }
 
 void TunDevice::GetDevice(GetDeviceRequestView request, GetDeviceCompleter::Sync& _completer) {
-  zx_status_t status = device_->Bind(std::move(request->device));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "Failed to bind to network device";
-  }
+  device_->Bind(std::move(request->device));
 }
 
 void TunDevice::DelegateRxLease(DelegateRxLeaseRequestView request,
@@ -457,10 +454,7 @@ void TunDevice::Port::SetOnline(bool online) {
 }
 
 void TunDevice::Port::GetPort(GetPortRequestView request, GetPortCompleter::Sync& _completer) {
-  zx_status_t status = parent_->device_->BindPort(adapter_->id(), std::move(request->port));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "BindPort " << adapter_->id() << " failed";
-  }
+  parent_->device_->BindPort(adapter_->id(), std::move(request->port));
 }
 
 void TunDevice::Port::Remove(RemoveCompleter::Sync& _completer) {

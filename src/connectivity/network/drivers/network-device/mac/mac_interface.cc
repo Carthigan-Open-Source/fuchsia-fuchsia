@@ -87,23 +87,22 @@ void MacInterface::Init(fit::callback<void(zx_status_t)>&& on_complete) {
   });
 }
 
-zx_status_t MacInterface::Bind(async_dispatcher_t* dispatcher,
-                               fidl::ServerEnd<netdev::MacAddressing> req) {
+void MacInterface::Bind(async_dispatcher_t* dispatcher,
+                        fidl::ServerEnd<netdev::MacAddressing> req) {
   fbl::AutoLock lock(&lock_);
   if (teardown_callback_ || impl_torn_down_) {
     // Don't allow new bindings if we're tearing down.
-    return ZX_ERR_BAD_STATE;
+    return;
   }
   fbl::AllocChecker ac;
   std::unique_ptr<MacClientInstance> client_instance(new (&ac)
                                                          MacClientInstance(this, default_mode_));
   if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
+    LOG_ERROR("failed to allocate memory for mac addressing binding");
+    req.Close(ZX_ERR_NO_MEMORY);
+    return;
   }
-  zx_status_t status = client_instance->Bind(dispatcher, std::move(req));
-  if (status != ZX_OK) {
-    return status;
-  }
+  client_instance->Bind(dispatcher, std::move(req));
 
   clients_.push_back(std::move(client_instance));
   // TODO(https://fxbug.dev/42051219): Improve communication with parent driver.
@@ -117,7 +116,6 @@ zx_status_t MacInterface::Bind(async_dispatcher_t* dispatcher,
       mac_interface->Consolidate([](zx_status_t /*unused*/) {});
     }
   });
-  return ZX_OK;
 }
 
 std::optional<netdev::wire::MacFilterMode> MacInterface::ConvertMode(
@@ -382,15 +380,14 @@ void MacClientInstance::RemoveMulticastAddress(RemoveMulticastAddressRequestView
 MacClientInstance::MacClientInstance(MacInterface* parent, netdev::wire::MacFilterMode default_mode)
     : parent_(parent), state_(default_mode) {}
 
-zx_status_t MacClientInstance::Bind(async_dispatcher_t* dispatcher,
-                                    fidl::ServerEnd<netdev::MacAddressing> req) {
+void MacClientInstance::Bind(async_dispatcher_t* dispatcher,
+                             fidl::ServerEnd<netdev::MacAddressing> req) {
   binding_ =
       fidl::BindServer(dispatcher, std::move(req), this,
                        [](MacClientInstance* client_instance, fidl::UnbindInfo /*unused*/,
                           fidl::ServerEnd<fuchsia_hardware_network::MacAddressing> /*unused*/) {
                          client_instance->parent_->CloseClient(client_instance);
                        });
-  return ZX_OK;
 }
 
 void MacClientInstance::Unbind() {

@@ -65,9 +65,9 @@ class DeviceAdapter : public fdf::WireServer<fuchsia_hardware_network_driver::Ne
       fdf::UnownedUnsynchronizedDispatcher&& netdev_dispatcher, DeviceAdapterParent* parent);
 
   // Binds `req` to this adapter's `NetworkDeviceInterface`.
-  zx_status_t Bind(fidl::ServerEnd<fuchsia_hardware_network::Device> req);
+  void Bind(fidl::ServerEnd<fuchsia_hardware_network::Device> req);
   // Binds `req` to the port with `port_id` in this adapter's `NetworkDeviceInterface`.
-  zx_status_t BindPort(uint8_t port_id, fidl::ServerEnd<fuchsia_hardware_network::Port> req);
+  void BindPort(uint8_t port_id, fidl::ServerEnd<fuchsia_hardware_network::Port> req);
   // Binds a new driver connection and returns the client end.
   fdf::ClientEnd<fuchsia_hardware_network_driver::NetworkDeviceImpl> BindDriver();
 

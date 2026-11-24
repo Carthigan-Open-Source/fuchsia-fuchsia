@@ -95,8 +95,9 @@ class NetworkDeviceInterface {
   virtual void Teardown(fit::callback<void()>) = 0;
 
   // Binds the request channel req to this NetworkDeviceInterface. Requests will be handled on the
-  // dispatcher given to the device on creation.
-  virtual zx_status_t Bind(fidl::ServerEnd<netdev::Device> req) = 0;
+  // dispatcher given to the device on creation. If teardown has started, `req` is dropped without
+  // binding.
+  virtual void Bind(fidl::ServerEnd<netdev::Device> req) = 0;
 
   // Binds the request channel req to a port belonging to this NetworkDeviceInterface. Requests will
   // be handled on the dispatcher given to the device on creation.

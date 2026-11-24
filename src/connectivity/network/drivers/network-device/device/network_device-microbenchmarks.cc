@@ -279,7 +279,7 @@ bool LatencyTest(perftest::RepeatState* state, const uint16_t buffer_count) {
   std::unique_ptr device = std::move(device_status.value());
 
   auto device_endpoints = fidl::Endpoints<network::netdev::Device>::Create();
-  ZX_ASSERT_OK(device->Bind(std::move(device_endpoints.server)), "failed to bind to device");
+  device->Bind(std::move(device_endpoints.server));
 
   auto port_endpoints = fidl::Endpoints<network::netdev::Port>::Create();
   ZX_ASSERT_OK(device->BindPort(network::FakeDeviceImpl::kPortId, std::move(port_endpoints.server)),

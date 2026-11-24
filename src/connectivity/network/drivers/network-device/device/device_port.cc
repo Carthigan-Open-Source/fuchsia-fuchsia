@@ -314,10 +314,7 @@ void DevicePort::GetMac(GetMacRequestView request, GetMacCompleter::Sync& _compl
     req.Close(ZX_ERR_NOT_SUPPORTED);
     return;
   }
-  zx_status_t status = mac_->Bind(dispatcher_, std::move(req));
-  if (status != ZX_OK) {
-    LOGF_ERROR("failed to bind to MacAddr on port %d: %s", id_.base, zx_status_get_string(status));
-  }
+  mac_->Bind(dispatcher_, std::move(req));
 }
 
 void DevicePort::SessionAttached() {
@@ -431,9 +428,7 @@ void DevicePort::GetStatus(GetStatusCompleter::Sync& completer) {
 }
 
 void DevicePort::GetDevice(GetDeviceRequestView request, GetDeviceCompleter::Sync& _completer) {
-  if (zx_status_t status = parent_->Bind(std::move(request->device)); status != ZX_OK) {
-    LOGF_ERROR("bind failed %s", zx_status_get_string(status));
-  }
+  parent_->Bind(std::move(request->device));
 }
 
 void DevicePort::Clone(CloneRequestView request, CloneCompleter::Sync& _completer) {

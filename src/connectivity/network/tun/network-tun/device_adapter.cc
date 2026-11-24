@@ -50,13 +50,14 @@ zx::result<std::unique_ptr<DeviceAdapter>> DeviceAdapter::Create(
   return zx::ok(std::move(adapter));
 }
 
-zx_status_t DeviceAdapter::Bind(fidl::ServerEnd<fuchsia_hardware_network::Device> req) {
-  return device_->Bind(std::move(req));
+void DeviceAdapter::Bind(fidl::ServerEnd<fuchsia_hardware_network::Device> req) {
+  device_->Bind(std::move(req));
 }
 
-zx_status_t DeviceAdapter::BindPort(uint8_t port_id,
-                                    fidl::ServerEnd<fuchsia_hardware_network::Port> req) {
-  return device_->BindPort(port_id, std::move(req));
+void DeviceAdapter::BindPort(uint8_t port_id, fidl::ServerEnd<fuchsia_hardware_network::Port> req) {
+  // NetworkDeviceInterface::BindPort logs a warning for invalid/missing port
+  // IDs and drops `req` if teardown has already started.
+  static_cast<void>(device_->BindPort(port_id, std::move(req)));
 }
 
 fdf::ClientEnd<fuchsia_hardware_network_driver::NetworkDeviceImpl> DeviceAdapter::BindDriver() {

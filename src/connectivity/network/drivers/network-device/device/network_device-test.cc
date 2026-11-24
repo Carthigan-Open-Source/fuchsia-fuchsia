@@ -182,7 +182,7 @@ class NetworkDeviceTest : public ::testing::Test {
 
   fidl::WireSyncClient<netdev::Device> OpenConnection() {
     auto [client_end, server_end] = fidl::Endpoints<netdev::Device>::Create();
-    EXPECT_OK(device_->Bind(std::move(server_end)));
+    device_->Bind(std::move(server_end));
     return fidl::WireSyncClient(std::move(client_end));
   }
 

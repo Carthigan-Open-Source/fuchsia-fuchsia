@@ -31,9 +31,8 @@ class MacAddrDeviceInterface {
                      fdf_dispatcher_t* dispatcher, OnCreated&& on_created);
 
   // Binds the request channel req to this MacAddrDeviceInterface. Requests will be handled on the
-  // provided dispatcher.
-  virtual zx_status_t Bind(async_dispatcher_t* dispatcher,
-                           fidl::ServerEnd<netdev::MacAddressing> req) = 0;
+  // provided dispatcher. If teardown has started, `req` is dropped without binding.
+  virtual void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<netdev::MacAddressing> req) = 0;
 
   // Tears down this device, closing all bound FIDL clients.
   // It is safe to destroy this `MacAddrDeviceInterface` instance only once the callback is invoked.

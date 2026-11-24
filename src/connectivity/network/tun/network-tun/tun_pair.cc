@@ -163,31 +163,20 @@ void TunPair::RemovePort(RemovePortRequestView request, RemovePortCompleter::Syn
 }
 
 void TunPair::GetLeft(GetLeftRequestView request, GetLeftCompleter::Sync& _completer) {
-  zx_status_t status = left_->Bind(std::move(request->device));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "bind to left device failed";
-  }
+  left_->Bind(std::move(request->device));
 }
 
 void TunPair::GetRight(GetRightRequestView request, GetRightCompleter::Sync& _completer) {
-  zx_status_t status = right_->Bind(std::move(request->device));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "bind to right device failed";
-  }
+  right_->Bind(std::move(request->device));
 }
 
 void TunPair::GetLeftPort(GetLeftPortRequestView request, GetLeftCompleter::Sync& _completer) {
-  zx_status_t status = left_->BindPort(request->id, std::move(request->port));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "bind to left port " << request->id << " failed";
-  }
+  left_->BindPort(request->id, std::move(request->port));
 }
+
 void TunPair::GetRightPort(GetRightPortRequestView request,
                            GetRightPortCompleter::Sync& _completer) {
-  zx_status_t status = right_->BindPort(request->id, std::move(request->port));
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, "tun", status) << "bind to right port " << request->id << " failed";
-  }
+  right_->BindPort(request->id, std::move(request->port));
 }
 
 void TunPair::OnTxAvail(DeviceAdapter* device) {

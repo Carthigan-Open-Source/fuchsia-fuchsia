@@ -55,7 +55,7 @@ class MacDeviceTest : public ::testing::Test {
       loop_ = std::make_unique<async::Loop>(&kAsyncLoopConfigNeverAttachToThread);
       EXPECT_OK(loop_->StartThread("test-thread"));
     }
-    EXPECT_OK(device->Bind(loop_->dispatcher(), std::move(server_end)));
+    device->Bind(loop_->dispatcher(), std::move(server_end));
     return fidl::WireSyncClient(std::move(client_end));
   }
 

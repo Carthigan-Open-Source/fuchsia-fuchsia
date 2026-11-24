@@ -368,13 +368,13 @@ void DeviceInterface::Teardown(fit::callback<void()> teardown_callback) {
   ContinueTeardown(TeardownState::RUNNING);
 }
 
-zx_status_t DeviceInterface::Bind(fidl::ServerEnd<netdev::Device> req) {
+void DeviceInterface::Bind(fidl::ServerEnd<netdev::Device> req) {
   fbl::AutoLock lock(&control_lock_);
   // Don't attach new bindings if we're tearing down.
   if (teardown_state_ != TeardownState::RUNNING) {
-    return ZX_ERR_BAD_STATE;
+    return;
   }
-  return Binding::Bind(this, std::move(req));
+  Binding::Bind(this, std::move(req));
 }
 
 zx_status_t DeviceInterface::BindPort(uint8_t port_id, fidl::ServerEnd<netdev::Port> req) {
@@ -1269,9 +1269,7 @@ void DeviceInterface::GetPortWatcher(GetPortWatcherRequestView request,
 }
 
 void DeviceInterface::Clone(CloneRequestView request, CloneCompleter::Sync& _completer) {
-  if (zx_status_t status = Bind(std::move(request->device)); status != ZX_OK) {
-    LOGF_ERROR("bind failed %s", zx_status_get_string(status));
-  }
+  Bind(std::move(request->device));
 }
 
 void DeviceInterface::DecommitVmo(netdev::VmoId vmo_id) {
@@ -2070,12 +2068,14 @@ DeviceInterface::DeviceInterface(const DeviceInterfaceDispatchers& dispatchers)
   }
 }
 
-zx_status_t DeviceInterface::Binding::Bind(DeviceInterface* interface,
-                                           fidl::ServerEnd<netdev::Device> channel) {
+void DeviceInterface::Binding::Bind(DeviceInterface* interface,
+                                    fidl::ServerEnd<netdev::Device> channel) {
   fbl::AllocChecker ac;
   std::unique_ptr<Binding> binding(new (&ac) Binding);
   if (!ac.check()) {
-    return ZX_ERR_NO_MEMORY;
+    LOG_ERROR("failed to allocate memory for device binding");
+    channel.Close(ZX_ERR_NO_MEMORY);
+    return;
   }
   auto* binding_ptr = binding.get();
   binding->binding_ = fidl::BindServer(
@@ -2093,7 +2093,6 @@ zx_status_t DeviceInterface::Binding::Bind(DeviceInterface* interface,
         }
       });
   interface->bindings_.push_front(std::move(binding));
-  return ZX_OK;
 }
 
 void DeviceInterface::Binding::Unbind() {

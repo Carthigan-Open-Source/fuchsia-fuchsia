@@ -44,8 +44,7 @@ class MacInterface : public ::network::MacAddrDeviceInterface,
   ~MacInterface() override;
 
   // MacAddrDevice implementation:
-  zx_status_t Bind(async_dispatcher_t* dispatcher,
-                   fidl::ServerEnd<netdev::MacAddressing> req) override;
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<netdev::MacAddressing> req) override;
   void Teardown(fit::callback<void()> callback) override;
 
   std::optional<netdev::wire::MacFilterMode> ConvertMode(
@@ -134,7 +133,7 @@ class MacClientInstance : public fidl::WireServer<netdev::MacAddressing>,
                               RemoveMulticastAddressCompleter::Sync& _completer) override;
   // Binds the client instance to serve FIDL requests from the provided request channel.
   // All requests will be operated on the provided dispatcher.
-  zx_status_t Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<netdev::MacAddressing> req);
+  void Bind(async_dispatcher_t* dispatcher, fidl::ServerEnd<netdev::MacAddressing> req);
   // Unbinds the client instance.
   // Once unbound it'll call `CloseClient` on its parent asynchronously.
   void Unbind();

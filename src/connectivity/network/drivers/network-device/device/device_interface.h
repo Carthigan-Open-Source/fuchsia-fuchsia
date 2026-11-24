@@ -75,7 +75,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
 
   // Public NetworkDevice API.
   void Teardown(fit::callback<void()> callback) override;
-  zx_status_t Bind(fidl::ServerEnd<netdev::Device> req) override;
+  void Bind(fidl::ServerEnd<netdev::Device> req) override;
   zx_status_t BindPort(uint8_t port_id, fidl::ServerEnd<netdev::Port> req) override;
 
   // NetworkDeviceIfc implementation.
@@ -239,7 +239,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   // Helper class to keep track of clients bound to DeviceInterface.
   class Binding : public fbl::DoublyLinkedListable<std::unique_ptr<Binding>> {
    public:
-    static zx_status_t Bind(DeviceInterface* interface, fidl::ServerEnd<netdev::Device> channel)
+    static void Bind(DeviceInterface* interface, fidl::ServerEnd<netdev::Device> channel)
         __TA_REQUIRES(interface->control_lock_);
     void Unbind();
 
