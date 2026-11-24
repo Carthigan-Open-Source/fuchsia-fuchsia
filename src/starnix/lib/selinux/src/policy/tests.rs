@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use super::*;
-use crate::InitialSid;
+use crate::kernel::PolicyIndex;
+use crate::{FileClass, InitialSid};
 use anyhow::Context as _;
 use serde::Deserialize;
 
@@ -1304,6 +1305,133 @@ fn policy_genfscon_mixed_order() {
         );
         assert_eq!(policy.serialize_security_context(&context.unwrap()), expected_label.as_bytes());
     }
+}
+
+#[test]
+fn policy_genfscon_literal_wildcards_without_policycap() {
+    let policy_bytes = include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy");
+    let policy = parse_and_validate(policy_bytes);
+    assert!(!policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
+
+    let path_label_expectations = [
+        ("/", "system_u:object_r:fs_literal_wildcards_t:s0"),
+        ("/ab", "system_u:object_r:fs_literal_wildcards_t:s0"),
+        ("/axb", "system_u:object_r:fs_literal_wildcards_t:s0"),
+        ("/a*b", "system_u:object_r:fs_literal_wildcards_star_t:s0"),
+        ("/a*b/child", "system_u:object_r:fs_literal_wildcards_star_t:s0"),
+        ("/cxd", "system_u:object_r:fs_literal_wildcards_t:s0"),
+        ("/c?d", "system_u:object_r:fs_literal_wildcards_qmark_t:s0"),
+        ("/c?d/child", "system_u:object_r:fs_literal_wildcards_qmark_t:s0"),
+    ];
+    for (path, expected_label) in path_label_expectations {
+        let context = policy.genfscon_label_for_fs_and_path(
+            "fs_literal_wildcards".into(),
+            path.into(),
+            /* class_id = */ None,
+        );
+        assert_eq!(
+            policy.serialize_security_context(&context.unwrap()),
+            expected_label.as_bytes(),
+            "path={path}"
+        );
+    }
+}
+
+#[test]
+fn policy_genfscon_wildcard() {
+    let policy_bytes =
+        include_bytes!("../../testdata/composite_policies/compiled/genfscon_wildcard_policy");
+    let policy = parse_and_validate(policy_bytes);
+    assert!(policy.has_policycap(PolicyCap::GenfsSeclabelWildcard));
+
+    // Confirm a compiled root rule (suffixed with trailing `*` by `checkpolicy` when
+    // `genfs_seclabel_wildcard` is set) matches both `/` and unmatched descendant paths.
+    for path in ["/", "/unmatched"] {
+        let context = policy
+            .genfscon_label_for_fs_and_path("fs_wc".into(), path.into(), /* class_id = */ None)
+            .unwrap();
+        assert_eq!(
+            policy.serialize_security_context(context),
+            b"system_u:object_r:fs_wc_root_t:s0",
+            "path={path}"
+        );
+    }
+
+    // Verify class-specific wildcard rules and symlink behavior via PolicyIndex.
+    let mut policy_with_symlinks = policy.clone();
+    policy_with_symlinks.policy_capabilities = PolicyCapSet::from_ids([
+        PolicyCap::GenfsSeclabelWildcard,
+        PolicyCap::GenfsSeclabelSymlinks,
+    ]);
+
+    let index = PolicyIndex::new(policy).expect("build policy index");
+    let dir_ctx = index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/typed/mynode".into(),
+            Some(FileClass::Dir.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        index.serialize_security_context(dir_ctx),
+        b"system_u:object_r:fs_wc_typed_dir_t:s0"
+    );
+    let file_ctx = index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/typed/mynode/leaf".into(),
+            Some(FileClass::File.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        index.serialize_security_context(file_ctx),
+        b"system_u:object_r:fs_wc_typed_file_t:s0"
+    );
+    // An unmatched non-symlink class skips class-specific wildcard rules and falls back to root.
+    let fifo_ctx = index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/typed/mynode".into(),
+            Some(FileClass::FifoFile.into()),
+        )
+        .unwrap();
+    assert_eq!(index.serialize_security_context(fifo_ctx), b"system_u:object_r:fs_wc_root_t:s0");
+    // Without `genfs_seclabel_symlinks`, symlinks receive the root label (`/*` matches `/`).
+    let lnk_ctx = index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/typed/mynode".into(),
+            Some(FileClass::LnkFile.into()),
+        )
+        .unwrap();
+    assert_eq!(index.serialize_security_context(lnk_ctx), b"system_u:object_r:fs_wc_root_t:s0");
+
+    // With both `genfs_seclabel_wildcard` and `genfs_seclabel_symlinks` enabled, symlink
+    // wildcard rules match by path and fall back to root when unmatched.
+    let symlinks_index =
+        PolicyIndex::new(policy_with_symlinks).expect("build policy index with symlinks");
+    let matched_lnk_ctx = symlinks_index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/typed/mynode".into(),
+            Some(FileClass::LnkFile.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        symlinks_index.serialize_security_context(matched_lnk_ctx),
+        b"system_u:object_r:fs_wc_typed_lnk_t:s0"
+    );
+    let unmatched_lnk_ctx = symlinks_index
+        .genfscon_label_for_fs_and_path(
+            "fs_wc".into(),
+            "/unmatched".into(),
+            Some(FileClass::LnkFile.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        symlinks_index.serialize_security_context(unmatched_lnk_ctx),
+        b"system_u:object_r:fs_wc_root_t:s0"
+    );
 }
 
 fn set_type_bounds_for_test(policy: &mut Policy, child: &[u8], parent: Option<&[u8]>) -> TypeId {

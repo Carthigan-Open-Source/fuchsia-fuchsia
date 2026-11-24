@@ -16,9 +16,9 @@ use crate::policy::{
 use crate::sid_table::{PortableSidTable, SidTable};
 use crate::sync::{LockDepMutex, SeLinuxSecurityServerStateLock, SeLinuxStatusLock};
 use crate::{
-    FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions, FileSystemMountSids,
-    HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr, ObjectClass,
-    PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
+    FileClass, FileSystemLabel, FileSystemLabelingScheme, FileSystemMountOptions,
+    FileSystemMountSids, HashStats, InitialSid, KernelClass, KernelPermission, NullessByteStr,
+    ObjectClass, PerThreadCache, PolicyCap, SeLinuxStatus, SeLinuxStatusPublisher, SecurityId,
 };
 use anyhow::Context as _;
 use fuchsia_rcu::{RcuDroppable, RcuOptionArc, RcuReadScope};
@@ -512,13 +512,21 @@ impl SecurityServer {
                 },
                 mount_sids,
             }
-        } else if let Some(context) = active_policy.parsed.genfscon_label_for_fs_and_path(
-            fs_type,
-            ROOT_PATH.into(),
-            /* class = */ None,
-        ) {
+        } else if active_policy.parsed.has_genfscon_for_fs(fs_type) {
             // There is a `genfscon` statement for this file-system type in the policy.
-            let genfscon_sid = resolve_sid(Cow::Borrowed(context))?;
+            // Look up the filesystem root using `dir` so classless `/` and `-d` root rules apply
+            // while non-directory class-specific rules (such as `--`) are ignored, falling back
+            // to `unlabeled` if no rule matches the root, matching Linux.
+            let genfscon_sid = if let Some(context) =
+                active_policy.parsed.genfscon_label_for_fs_and_path(
+                    fs_type,
+                    ROOT_PATH.into(),
+                    Some(FileClass::Dir.into()),
+                ) {
+                resolve_sid(Cow::Borrowed(context))?
+            } else {
+                InitialSid::Unlabeled.into()
+            };
             let fs_sid = mount_sids.fs_context.unwrap_or(genfscon_sid);
 
             // For relabeling to make sense with `genfscon` labeling they must ensure to persist the
@@ -557,24 +565,24 @@ impl SecurityServer {
     }
 
     /// Returns the [`SecurityId`] with which to label an [`FsNode`] in a filesystem of `fs_type`,
-    /// at the specified filesystem-relative `node_path`. Callers are responsible for ensuring that
-    /// this API is never called prior to a policy first being loaded, or for a filesystem that is
-    /// not configured to be `genfscon`-labeled.
+    /// at the specified filesystem-relative `node_path`, or [`InitialSid::Unlabeled`] if no
+    /// `genfscon` rule matches `fs_type`, `node_path`, and `class`.
+    ///
+    /// Callers are responsible for ensuring that this API is never called prior to a policy first
+    /// being loaded.
     pub fn genfscon_label_for_fs_and_path(
         &self,
         fs_type: NullessByteStr<'_>,
         node_path: NullessByteStr<'_>,
         class: Option<KernelClass>,
     ) -> Result<SecurityId, anyhow::Error> {
-        self.compute_sid(|_scope, active_policy| {
-            active_policy
+        self.compute_optional_sid(|_scope, active_policy| {
+            Ok(active_policy
                 .parsed
                 .genfscon_label_for_fs_and_path(fs_type, node_path, class)
-                .map(Cow::Borrowed)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Genfscon label requested for non-genfscon labeled filesystem")
-                })
+                .map(Cow::Borrowed))
         })
+        .map(|maybe_sid| maybe_sid.unwrap_or_else(|| InitialSid::Unlabeled.into()))
     }
 
     /// Returns true if `bounded_sid` is bounded by `parent_sid`, directly or transitively.
@@ -688,16 +696,33 @@ impl SecurityServer {
             &'a ActivePolicy,
         ) -> Result<Cow<'a, SecurityContext>, anyhow::Error>,
     ) -> Result<SecurityId, anyhow::Error> {
+        self.compute_optional_sid(|scope, active_policy| {
+            compute_context(scope, active_policy).map(Some)
+        })
+        .map(|maybe_sid| maybe_sid.expect("compute_context always returns Some"))
+    }
+
+    /// Helper for call-sites that optionally compute a `SecurityContext` and assign a SID to it.
+    fn compute_optional_sid(
+        &self,
+        compute_context: impl for<'a> Fn(
+            &'a RcuReadScope,
+            &'a ActivePolicy,
+        )
+            -> Result<Option<Cow<'a, SecurityContext>>, anyhow::Error>,
+    ) -> Result<Option<SecurityId>, anyhow::Error> {
         // Initially assume that the computed context will most likely already have a SID assigned,
         // so that the operation can be completed via RCU without taking any lock.
         let scope = RcuReadScope::new();
         let active_policy =
             self.active_policy.as_ref(&scope).ok_or_else(|| anyhow::anyhow!("no policy loaded"))?;
-        let context = compute_context(&scope, active_policy)?;
+        let Some(context) = compute_context(&scope, active_policy)? else {
+            return Ok(None);
+        };
         if let Some(sid) =
             active_policy.sid_table.security_context_to_existing_sid(&scope, &context)
         {
-            return Ok(sid);
+            return Ok(Some(sid));
         }
 
         // Since the computed context was not found in the table, acquire the writer lock to
@@ -708,7 +733,10 @@ impl SecurityServer {
         let current_policy =
             self.active_policy.as_ref(&scope).expect("policy cannot be unloaded once loaded");
         let context = if !std::ptr::eq(active_policy, current_policy) {
-            compute_context(&scope, current_policy)?
+            let Some(context) = compute_context(&scope, current_policy)? else {
+                return Ok(None);
+            };
+            context
         } else {
             context
         };
@@ -722,6 +750,7 @@ impl SecurityServer {
                     &mut portable_sids,
                     context,
                 )
+                .map(Some)
                 .map_err(anyhow::Error::from)
         }
     }
@@ -2120,5 +2149,116 @@ pub(crate) mod tests {
         assert_eq!(avc_stats.entries, 1);
         assert_eq!(avc_stats.buckets_used, 1);
         assert_eq!(avc_stats.longest_chain, 1);
+    }
+
+    #[test]
+    fn genfscon_wildcard_resolves_filesystem_labels() {
+        let policy_bytes =
+            include_bytes!("../testdata/composite_policies/compiled/genfscon_wildcard_policy");
+        let security_server = SecurityServer::new_default();
+        security_server.load_policy(policy_bytes.to_vec()).expect("load wildcard policy");
+        assert!(security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));
+
+        // Base-policy filesystems whose `/` rules are compiled to `/*` must still resolve as
+        // `GenFsCon`, not fall back to `None`/`Unlabeled`.
+        for (fs_type, expected_ctx) in [
+            ("proc", b"system_u:object_r:unconfined_t:s0".as_slice()),
+            ("sysfs", b"system_u:object_r:unconfined_t:s0".as_slice()),
+            ("selinuxfs", b"system_u:object_r:selinuxfs_t:s0".as_slice()),
+            ("fs_wc", b"system_u:object_r:fs_wc_root_t:s0".as_slice()),
+        ] {
+            let fs_label = security_server
+                .resolve_fs_label(fs_type.into(), &FileSystemMountOptions::default())
+                .expect("resolve fs label");
+            assert!(
+                matches!(fs_label.scheme, FileSystemLabelingScheme::GenFsCon { .. }),
+                "expected GenFsCon scheme for {fs_type}, got {:?}",
+                fs_label.scheme
+            );
+            assert_eq!(
+                security_server.sid_to_security_context(fs_label.sid).as_deref(),
+                Some(expected_ctx),
+                "unexpected root label for {fs_type}"
+            );
+        }
+
+        let sid = security_server
+            .genfscon_label_for_fs_and_path(
+                "fs_wc".into(),
+                "/typed/mynode".into(),
+                Some(FileClass::Dir.into()),
+            )
+            .expect("resolve wildcard genfscon label");
+        assert_eq!(
+            security_server.sid_to_security_context(sid).as_deref(),
+            Some(b"system_u:object_r:fs_wc_typed_dir_t:s0".as_slice())
+        );
+    }
+
+    #[test]
+    fn genfscon_resolve_fs_label_uses_dir_class() {
+        let policy_bytes =
+            include_bytes!("../testdata/composite_policies/compiled/genfscon_policy");
+        let security_server = SecurityServer::new_default();
+        security_server.load_policy(policy_bytes.to_vec()).expect("load genfscon policy");
+        assert!(!security_server.is_policycap_enabled(PolicyCap::GenfsSeclabelWildcard));
+
+        // When a policy defines both `/ --` and `/ -d`, resolving the filesystem label queries `/`
+        // with `FileClass::Dir` and selects the `-d` context.
+        let matched_fs_label = security_server
+            .resolve_fs_label("fs_root_dir_and_file".into(), &FileSystemMountOptions::default())
+            .expect("resolve fs_root_dir_and_file label");
+        assert!(
+            matches!(matched_fs_label.scheme, FileSystemLabelingScheme::GenFsCon { .. }),
+            "expected GenFsCon scheme, got {:?}",
+            matched_fs_label.scheme
+        );
+        assert_eq!(
+            security_server.sid_to_security_context(matched_fs_label.sid).as_deref(),
+            Some(b"system_u:object_r:fs_root_dir_t:s0".as_slice())
+        );
+
+        // Filesystems with `genfscon` rules that don't match `/` with `dir` still use `GenFsCon`
+        // labeling, with `InitialSid::Unlabeled` as the superblock label.
+        let unmatched_fs_label = security_server
+            .resolve_fs_label("fs_root_file_only".into(), &FileSystemMountOptions::default())
+            .expect("resolve fs_root_file_only label");
+        assert_eq!(unmatched_fs_label.sid, InitialSid::Unlabeled.into());
+        assert!(
+            matches!(unmatched_fs_label.scheme, FileSystemLabelingScheme::GenFsCon { .. }),
+            "expected GenFsCon scheme, got {:?}",
+            unmatched_fs_label.scheme
+        );
+
+        // Unmatched lookups on `genfscon`-labeled filesystems fall back to `unlabeled`, while
+        // matched lookups resolve to the rule's context.
+        assert_eq!(
+            security_server
+                .genfscon_label_for_fs_and_path(
+                    "fs_root_file_only".into(),
+                    "/".into(),
+                    Some(FileClass::Dir.into()),
+                )
+                .expect("unmatched root dir falls back to unlabeled"),
+            InitialSid::Unlabeled.into()
+        );
+        let file_sid = security_server
+            .genfscon_label_for_fs_and_path(
+                "fs_root_file_only".into(),
+                "/file".into(),
+                Some(FileClass::File.into()),
+            )
+            .expect("matched file rule resolves");
+        assert_eq!(
+            security_server.sid_to_security_context(file_sid).as_deref(),
+            Some(b"system_u:object_r:fs_root_file_t:s0".as_slice())
+        );
+
+        // Filesystems without any `genfscon` or `fs_use` rules receive `None` labeling.
+        let unknown_label = security_server
+            .resolve_fs_label("unknown_fs_type".into(), &FileSystemMountOptions::default())
+            .expect("resolve unknown fs label");
+        assert_eq!(unknown_label.sid, InitialSid::Unlabeled.into());
+        assert_eq!(unknown_label.scheme, FileSystemLabelingScheme::None);
     }
 }

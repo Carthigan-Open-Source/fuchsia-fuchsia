@@ -826,9 +826,7 @@ fn policycap_support(policy_cap: PolicyCap) -> PolicyCapSupport {
         PolicyCap::ExtendedSocketClass => PolicyCapSupport::Configurable,
         PolicyCap::FunctionfsSeclabel => PolicyCapSupport::Configurable,
         PolicyCap::GenfsSeclabelSymlinks => PolicyCapSupport::Configurable,
-        PolicyCap::GenfsSeclabelWildcard => {
-            PolicyCapSupport::AlwaysOff(bug_ref!("https://fxbug.dev/452453565"))
-        }
+        PolicyCap::GenfsSeclabelWildcard => PolicyCapSupport::Configurable,
         PolicyCap::IoctlSkipCloexec => PolicyCapSupport::Configurable,
         PolicyCap::MemfdClass => PolicyCapSupport::Configurable,
         PolicyCap::NetifWildcard => {

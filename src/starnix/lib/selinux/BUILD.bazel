@@ -81,6 +81,7 @@ rustc_library(
         "testdata/composite_policies/compiled/conditional_policy",
         "testdata/composite_policies/compiled/exceptions_config_policy",
         "testdata/composite_policies/compiled/genfscon_policy",
+        "testdata/composite_policies/compiled/genfscon_wildcard_policy",
         "testdata/composite_policies/compiled/handle_unknown_policy-allow",
         "testdata/composite_policies/compiled/handle_unknown_policy-deny",
         "testdata/composite_policies/compiled/handle_unknown_policy-reject",

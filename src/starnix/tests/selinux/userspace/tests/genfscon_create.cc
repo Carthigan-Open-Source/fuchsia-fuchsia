@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include <syscall.h>
 #include <unistd.h>
@@ -15,6 +18,7 @@
 
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
@@ -108,6 +112,97 @@ TEST_F(GenfsconCreateTest, FsCreateCon) {
 
   // The child process serving the FUSE filesystem will exit on umount.
   SAFE_SYSCALL(umount("/fuse"));
+}
+
+TEST(GenfsconRootRuleTest, ClassSpecificRootRuleLabelsSuperblock) {
+  test_helper::ScopedTempDir temp_dir;
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("none", temp_dir.path(), "ramfs", 0, ""));
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  EXPECT_THAT(GetLabel(temp_dir.path()),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_ramfs_dir_t:s0"));
+
+  // `test_genfscon_create_ramfs_statfs_t` is only allowed `filesystem { getattr }` on
+  // `test_genfscon_create_ramfs_dir_t`, confirming the superblock matches the `-d` root rule rather
+  // than `--` or `unlabeled_t`.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_genfscon_create_ramfs_statfs_t:s0", [&] {
+    struct statfs fs_info;
+    EXPECT_THAT(statfs(temp_dir.path().c_str(), &fs_info), SyscallSucceeds());
+  }));
+}
+
+TEST_F(IsolatedMountNamespaceTest, GenfsconUnmatchedClassFallsBackToUnlabeled) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string root_path = temp_dir.path() + "/cgroup2_mnt";
+  ASSERT_THAT(mkdir(root_path.c_str(), 0755), SyscallSucceeds());
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("none", root_path, "cgroup2", 0, ""));
+
+  std::string child = root_path + "/unmatched_child";
+  ASSERT_THAT(mkdir(child.c_str(), 0755), SyscallSucceeds());
+  auto cleanup = fit::defer([&] { EXPECT_THAT(rmdir(child.c_str()), SyscallSucceeds()); });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  // Directories match the `-d` root rule.
+  EXPECT_THAT(GetLabel(root_path),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_dir_t:s0"));
+  EXPECT_THAT(GetLabel(child),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_dir_t:s0"));
+
+  // Regular files (`cgroup.procs`) have no matching rule under `-d`-only `genfscon cgroup2`
+  // statements, so they fall back to the `unlabeled` initial SID rather than failing.
+  EXPECT_THAT(GetLabel(root_path + "/cgroup.procs"),
+              SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
+  EXPECT_THAT(GetLabel(child + "/cgroup.procs"),
+              SyscallResultIsOk("unlabeled_u:unlabeled_r:unlabeled_t:s0"));
+}
+
+TEST_F(IsolatedMountNamespaceTest, GenfsconWildcardDisabledMatchesLiterally) {
+  constexpr char kPolicyCap[] = "genfs_seclabel_wildcard";
+  // `genfs_seclabel_wildcard` was introduced in Linux 6.16.
+  // TODO(https://fxbug.dev/515346567): Assert `IsPolicyCapSupported` unconditionally once the
+  // Linux host tests run on a kernel >= 6.16.
+  if (test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(6, 16)) {
+    ASSERT_TRUE(IsPolicyCapSupported(kPolicyCap));
+  }
+  ASSERT_FALSE(IsPolicyCapEnabled(kPolicyCap));
+
+  test_helper::ScopedTempDir temp_dir;
+  std::string root_path = temp_dir.path() + "/cgroup2_mnt";
+  ASSERT_THAT(mkdir(root_path.c_str(), 0755), SyscallSucceeds());
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("none", root_path, "cgroup2", 0, ""));
+
+  std::string lit_star = root_path + "/a*b";
+  ASSERT_THAT(mkdir(lit_star.c_str(), 0755), SyscallSucceeds());
+  auto cleanup_lit_star =
+      fit::defer([&] { EXPECT_THAT(rmdir(lit_star.c_str()), SyscallSucceeds()); });
+
+  std::string non_star = root_path + "/axb";
+  ASSERT_THAT(mkdir(non_star.c_str(), 0755), SyscallSucceeds());
+  auto cleanup_non_star =
+      fit::defer([&] { EXPECT_THAT(rmdir(non_star.c_str()), SyscallSucceeds()); });
+
+  std::string lit_qmark = root_path + "/c?d";
+  ASSERT_THAT(mkdir(lit_qmark.c_str(), 0755), SyscallSucceeds());
+  auto cleanup_lit_qmark =
+      fit::defer([&] { EXPECT_THAT(rmdir(lit_qmark.c_str()), SyscallSucceeds()); });
+
+  std::string non_qmark = root_path + "/cxd";
+  ASSERT_THAT(mkdir(non_qmark.c_str(), 0755), SyscallSucceeds());
+  auto cleanup_non_qmark =
+      fit::defer([&] { EXPECT_THAT(rmdir(non_qmark.c_str()), SyscallSucceeds()); });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  EXPECT_THAT(GetLabel(lit_star),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_star_t:s0"));
+  EXPECT_THAT(GetLabel(non_star),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_dir_t:s0"));
+  EXPECT_THAT(GetLabel(lit_qmark),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_qmark_t:s0"));
+  EXPECT_THAT(GetLabel(non_qmark),
+              SyscallResultIsOk("system_u:object_r:test_genfscon_create_cgroup2_dir_t:s0"));
 }
 
 }  // namespace

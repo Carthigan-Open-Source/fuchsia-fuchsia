@@ -305,6 +305,10 @@ mod parse_tests {
             include_bytes!("../../testdata/composite_policies/compiled/genfscon_policy"),
         ),
         (
+            "genfscon_wildcard_policy",
+            include_bytes!("../../testdata/composite_policies/compiled/genfscon_wildcard_policy"),
+        ),
+        (
             "handle_unknown_policy-allow",
             include_bytes!(
                 "../../testdata/composite_policies/compiled/handle_unknown_policy-allow"

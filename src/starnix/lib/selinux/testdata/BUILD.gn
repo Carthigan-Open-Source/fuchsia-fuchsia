@@ -53,6 +53,10 @@ unittest_policy("genfscon_policy") {
   sources = [ "composite_policies/new_file/genfscon_policy.conf" ]
 }
 
+unittest_policy("genfscon_wildcard_policy") {
+  sources = [ "composite_policies/new_file/genfscon_wildcard_policy.conf" ]
+}
+
 unittest_policy("minimal_policy") {
   sources = [ "composite_policies/new_file/minimal_policy.conf" ]
 }
@@ -171,6 +175,7 @@ group("test_policies") {
     ":conditional_policy",
     ":exceptions_config_policy",
     ":genfscon_policy",
+    ":genfscon_wildcard_policy",
     ":handle_unknown_policy-allow",
     ":handle_unknown_policy-deny",
     ":handle_unknown_policy-reject",

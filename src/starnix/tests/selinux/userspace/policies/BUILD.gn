@@ -76,6 +76,10 @@ userspace_policy("genfscon_create_policy") {
   sources = [ "genfscon_create_policy.conf" ]
 }
 
+userspace_policy("genfscon_wildcard_policy") {
+  sources = [ "genfscon_wildcard_policy.conf" ]
+}
+
 userspace_policy("inherit_policy") {
   sources = [ "inherit_policy.conf" ]
 }
@@ -216,6 +220,7 @@ group("policies") {
     ":file_transition_policy",
     ":fs_test_policy",
     ":genfscon_create_policy",
+    ":genfscon_wildcard_policy",
     ":inherit_policy",
     ":inotify_policy",
     ":invalidated_sid_initial_policy",

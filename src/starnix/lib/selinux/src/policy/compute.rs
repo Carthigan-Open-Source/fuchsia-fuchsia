@@ -197,9 +197,10 @@ impl Policy {
     }
 
     /// If there is a `genfscon` statement for the given filesystem type, returns the associated
-    /// [`SecurityContext`], taking the `node_path` into account. `class` defines the type of
-    /// the file in the given `node_path`. It can only be omitted when looking up the filesystem
-    /// label.
+    /// [`SecurityContext`], taking the `node_path` and optional `class` into account.
+    /// Class-unspecified rules match any query `class`, while class-specific rules match only
+    /// when `class` specifies that exact [`ClassId`] (so `None` matches only class-unspecified
+    /// rules).
     pub fn genfscon_label_for_fs_and_path(
         &self,
         fs_type: NullessByteStr<'_>,
@@ -209,32 +210,33 @@ impl Policy {
         // All contexts listed in the policy for the file system type.
         let fs_contexts = self.genfscon_find_all(fs_type.as_bytes());
 
-        // The correct match is the closest parent among the ones given in the policy file.
-        // E.g. if in the policy we have
-        //     genfscon foofs "/" label1
-        //     genfscon foofs "/abc/" label2
-        //     genfscon foofs "/abc/def" label3
-        //
-        // The correct label for a file "/abc/def/g/h/i" is label3, as "/abc/def" is the closest parent
-        // among those defined.
-        //
-        // Partial paths are prefix-matched, so that "/abc/default" would also be assigned label3.
+        // The correct match is the longest matching path among the ones given in the policy file,
+        // preferring the first match in binary-policy order among equal-length matches. Without
+        // `genfs_seclabel_wildcard`, partial paths are prefix-matched (e.g. "/abc/def" matches
+        // "/abc/def/g/h/i" and "/abc/default"). With `genfs_seclabel_wildcard`, partial paths are
+        // wildcard-matched against the full node path using `*` (zero or more bytes) and `?` (any
+        // single byte); policy compilers append a trailing `*` to preserve prefix semantics.
+        let use_wildcard = self.has_policycap(PolicyCap::GenfsSeclabelWildcard);
+        let node_path_bytes = node_path.as_bytes();
         let mut result: Option<&GenfsConPath> = None;
         for fs_context in fs_contexts {
-            // Check if the class matches.
-            let class_matches = class.is_none()
-                || fs_context.class().map(|other| other == class.unwrap()).unwrap_or(true);
+            // Class-unspecified rules match any query class; class-specific rules match only when
+            // the query specifies the same class.
+            let class_matches = fs_context.class().is_none_or(|other| Some(other) == class);
             if !class_matches {
                 continue;
             }
 
-            if result
-                .as_ref()
-                .is_none_or(|c| c.partial_path().len() < fs_context.partial_path().len())
-                && node_path.as_bytes().starts_with(fs_context.partial_path())
-            {
-                // The path matches, and it's the closest parent so far.
-                result = Some(fs_context);
+            if result.is_none_or(|c| c.partial_path().len() < fs_context.partial_path().len()) {
+                let matches = if use_wildcard {
+                    wildcard_match(fs_context.partial_path(), node_path_bytes)
+                } else {
+                    node_path_bytes.starts_with(fs_context.partial_path())
+                };
+                if matches {
+                    // The path matches, and it's the longest matching rule so far.
+                    result = Some(fs_context);
+                }
             }
         }
 
@@ -637,6 +639,46 @@ impl Policy {
     }
 }
 
+/// Matches `text` against a `genfscon` wildcard `pattern`, where `*` matches zero or more bytes
+/// (including `/`) and `?` matches any single byte. All other bytes are matched literally.
+///
+/// Uses an iterative two-pointer algorithm in O(1) space and O(pattern.len() * text.len())
+/// worst-case time, avoiding recursion and exponential backtracking.
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_idx = 0;
+    let mut text_idx = 0;
+    // Stores `(next_pattern_idx, star_text_idx)` for the most recently encountered `*`.
+    let mut last_star: Option<(usize, usize)> = None;
+
+    while text_idx < text.len() {
+        match pattern.get(pattern_idx) {
+            Some(&b'*') => {
+                // Fast path: a trailing `*` matches the remainder of `text`.
+                if pattern_idx + 1 == pattern.len() {
+                    return true;
+                }
+                pattern_idx += 1;
+                last_star = Some((pattern_idx, text_idx));
+            }
+            Some(&b) if b == b'?' || b == text[text_idx] => {
+                pattern_idx += 1;
+                text_idx += 1;
+            }
+            _ => {
+                let Some((next_pattern_idx, star_text_idx)) = last_star else {
+                    return false;
+                };
+                let next_text_idx = star_text_idx + 1;
+                last_star = Some((next_pattern_idx, next_text_idx));
+                pattern_idx = next_pattern_idx;
+                text_idx = next_text_idx;
+            }
+        }
+    }
+
+    pattern[pattern_idx..].iter().all(|&b| b == b'*')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +733,132 @@ mod tests {
         assert!(!policy.is_bounded_by(b_id, c_id));
         assert!(!policy.is_bounded_by(c_id, d_id));
         assert!(!policy.is_bounded_by(d_id, a_id));
+    }
+
+    #[test]
+    fn test_wildcard_match_basic() {
+        // Empty pattern and empty text.
+        assert!(wildcard_match(b"", b""));
+        assert!(!wildcard_match(b"", b"a"));
+        assert!(!wildcard_match(b"a", b""));
+        assert!(wildcard_match(b"*", b""));
+        assert!(wildcard_match(b"***", b""));
+        assert!(!wildcard_match(b"?", b""));
+
+        // Exact literals (without trailing `*`).
+        assert!(wildcard_match(b"/a/b", b"/a/b"));
+        assert!(!wildcard_match(b"/a/b", b"/a/bc"));
+        assert!(!wildcard_match(b"/a/b", b"/a/b/c"));
+
+        // Trailing `*` (prefix preservation).
+        assert!(wildcard_match(b"/*", b"/"));
+        assert!(wildcard_match(b"/*", b"/a/b/c"));
+        assert!(!wildcard_match(b"/*", b"a"));
+        assert!(wildcard_match(b"/prefix*", b"/prefix"));
+        assert!(wildcard_match(b"/prefix*", b"/prefix/child"));
+        assert!(wildcard_match(b"/prefix*", b"/prefix_sibling"));
+
+        // `*` matches zero or more bytes including `/`.
+        assert!(wildcard_match(b"/devices/*wakeup*", b"/devices/wakeup"));
+        assert!(wildcard_match(b"/devices/*wakeup*", b"/devices/platform/foo/wakeup/wakeup0"));
+        assert!(!wildcard_match(b"/devices/*wakeup*", b"/devices/platform/foo/other"));
+
+        // Multi-byte partial literal matches after `*` that must backtrack.
+        assert!(wildcard_match(b"*abc", b"ababc"));
+        assert!(wildcard_match(b"*abc*", b"aababcx"));
+        assert!(!wildcard_match(b"*abc", b"ababd"));
+
+        // `?` matches any single byte including `/`.
+        assert!(wildcard_match(b"/a?b*", b"/axb"));
+        assert!(wildcard_match(b"/a?b*", b"/a/b"));
+        assert!(wildcard_match(b"/a?b*", b"/a1b/c"));
+        assert!(!wildcard_match(b"/a?b*", b"/ab"));
+        assert!(!wildcard_match(b"/a?b*", b"/axxb"));
+
+        // Trailing `?` (including backtracking from `*` after reaching end of pattern).
+        assert!(wildcard_match(b"*?", b"abc"));
+        assert!(!wildcard_match(b"*?", b""));
+        assert!(wildcard_match(b"/a?", b"/ax"));
+        assert!(!wildcard_match(b"/a?", b"/axy"));
+
+        // Consecutive `*` and `*?*`.
+        assert!(wildcard_match(b"/a**b*", b"/ab"));
+        assert!(wildcard_match(b"/a**b*", b"/a/x/y/b/z"));
+        assert!(!wildcard_match(b"/a*?*b*", b"/ab"));
+        assert!(wildcard_match(b"/a*?*b*", b"/axb"));
+        assert!(wildcard_match(b"/a*?*b*", b"/axxxb"));
+
+        // Non-wildcard metacharacters (`[`, `]`, `\`) are matched literally.
+        assert!(!wildcard_match(b"/d[0-9]*", b"/d5"));
+        assert!(wildcard_match(b"/d[0-9]*", b"/d[0-9]"));
+        assert!(!wildcard_match(b"/a\\?b*", b"/a?b"));
+        assert!(wildcard_match(b"/a\\?b*", b"/a\\?b"));
+        assert!(wildcard_match(b"/a\\?b*", b"/a\\xb"));
+
+        // Wildcards in `pattern` can match literal `*` and `?` bytes in `text`.
+        assert!(wildcard_match(b"/a*b", b"/a*b"));
+        assert!(wildcard_match(b"/a?b", b"/a?b"));
+
+        // `*` and `?` in `text` are literal bytes, not wildcards.
+        assert!(!wildcard_match(b"/axb*", b"/a*b"));
+        assert!(!wildcard_match(b"/axb*", b"/a?b"));
+    }
+
+    #[test]
+    fn test_wildcard_match_non_utf8() {
+        assert!(wildcard_match(b"/\xff*\xfe*", b"/\xff\x80\x81\xfe"));
+        assert!(wildcard_match(b"/\xff?\xfe*", b"/\xff\x80\xfe/tail"));
+        assert!(!wildcard_match(b"/\xff?\xfe*", b"/\xff\xfe"));
+    }
+
+    #[test]
+    fn test_wildcard_match_no_exponential_backtracking() {
+        // Pathological pattern that causes exponential blowup in naive recursive matchers.
+        let mut pattern = b"*a".repeat(30);
+        pattern.push(b'b');
+        let text = vec![b'a'; 100];
+        assert!(!wildcard_match(&pattern, &text));
+
+        let mut matching_text = vec![b'a'; 100];
+        matching_text.push(b'b');
+        assert!(wildcard_match(&pattern, &matching_text));
+    }
+
+    #[test]
+    fn test_genfscon_class_none_ignores_class_specific_rules() {
+        let policy = Policy::parse(include_bytes!(
+            "../../testdata/composite_policies/compiled/genfscon_policy"
+        ))
+        .unwrap();
+
+        let dir_class = policy.classes().get_by_name(b"dir").unwrap().id();
+        let file_class = policy.classes().get_by_name(b"file").unwrap().id();
+        let dir_ctx =
+            policy.parse_security_context(b"system_u:object_r:fs_root_dir_t:s0".into()).unwrap();
+        let file_ctx =
+            policy.parse_security_context(b"system_u:object_r:fs_root_file_t:s0".into()).unwrap();
+
+        // `fs_root_dir_and_file` defines only class-specific `/` rules (`-d` and `--`), so a
+        // `None` query class must not match either rule.
+        assert_eq!(
+            policy.genfscon_label_for_fs_and_path("fs_root_dir_and_file".into(), "/".into(), None),
+            None
+        );
+        assert_eq!(
+            policy.genfscon_label_for_fs_and_path(
+                "fs_root_dir_and_file".into(),
+                "/".into(),
+                Some(dir_class)
+            ),
+            Some(&dir_ctx)
+        );
+        assert_eq!(
+            policy.genfscon_label_for_fs_and_path(
+                "fs_root_dir_and_file".into(),
+                "/".into(),
+                Some(file_class)
+            ),
+            Some(&file_ctx)
+        );
     }
 }
