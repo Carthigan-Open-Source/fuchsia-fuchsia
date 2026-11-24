@@ -100,8 +100,9 @@ impl Mapping {
         self.flags = new_flags;
     }
 
-    /// Maximum [`Access`] permissions allowed for this mapping, used by [`Mapping::write_vm_flags`] to
-    /// report `mr`, `mw`, and `me` in `/proc/[pid]/smaps` (see `proc_pid_smaps(5)`).
+    /// Maximum [`Access`] permissions allowed for this mapping, used by [`Mapping::may_write`],
+    /// [`Mapping::may_exec`], and [`Mapping::write_vm_flags`] (to report `mr`, `mw`, and `me` in
+    /// `/proc/[pid]/smaps`; see `proc_pid_smaps(5)`).
     fn max_access(&self) -> Access {
         let mut access = match self.name() {
             MappingNameRef::None
@@ -127,15 +128,22 @@ impl Mapping {
                 access
             }
         };
-        if let MappingBacking::Memory(backing) = &self.backing
-            && access.contains(Access::WRITE)
-            && !self.flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
-        {
-            // Note: `RemoteFileObject` `O_RDWR` `MAP_SHARED` `PROT_READ` mappings still fetch a
-            // read-only handle in `default_mmap`, so they also lack `zx::Rights::WRITE` until
-            // `RemoteFileObject` supports lazy writable handle upgrades on `mprotect`.
-            if !backing.memory().get_rights().contains(zx::Rights::WRITE) {
-                access -= Access::WRITE;
+        if let MappingBacking::Memory(backing) = &self.backing {
+            let check_write = access.contains(Access::WRITE)
+                && !self.flags.contains(MappingFlags::LAZY_PRIVATE_FILE);
+            // Only file mappings can upgrade a non-executable backing handle on `mprotect()`.
+            let check_exec = access.contains(Access::EXEC) && !self.name().is_file();
+            if check_write || check_exec {
+                let rights = backing.memory().get_rights();
+                // Note: `RemoteFileObject` `O_RDWR` `MAP_SHARED` `PROT_READ` mappings still fetch a
+                // read-only handle in `default_mmap`, so they also lack `zx::Rights::WRITE` until
+                // `RemoteFileObject` supports lazy writable handle upgrades on `mprotect`.
+                if check_write && !rights.contains(zx::Rights::WRITE) {
+                    access -= Access::WRITE;
+                }
+                if check_exec && !rights.contains(zx::Rights::EXECUTE) {
+                    access -= Access::EXEC;
+                }
             }
         }
         access
@@ -218,8 +226,10 @@ impl Mapping {
 
     /// Returns whether this mapping is allowed to be executable, as reported by `me` in
     /// `/proc/[pid]/smaps`. For file mappings, this is false if the file is on a `noexec` mount,
-    /// is sealed against execution, or cannot be mapped executable. Security checks (see
-    /// `security::file_mprotect()`) may still deny making the mapping executable.
+    /// is sealed against execution, or cannot be mapped executable; for non-file mappings backed
+    /// by a memory object (such as ashmem), this is false if the backing handle lacks
+    /// `zx::Rights::EXECUTE`. Security checks (see `security::file_mprotect()`) may still deny
+    /// making the mapping executable.
     pub fn may_exec(&self) -> bool {
         self.max_access().contains(Access::EXEC)
     }
@@ -744,6 +754,47 @@ mod tests {
             backing.set_cow_modified();
             assert!(backing.is_cow_modified());
             assert_eq!(backing.address_to_offset(addr), expected_offset);
+        }
+    }
+
+    #[::fuchsia::test]
+    fn non_file_memory_may_exec_matches_handle_rights() {
+        let non_exec = Arc::new(MemoryObject::from(zx::Vmo::create(0x10000).expect("create VMO")));
+        let exec = Arc::new(MemoryObject::from(
+            zx::Vmo::create(0x10000)
+                .expect("create VMO")
+                .replace_as_executable(&crate::mm::VMEX_RESOURCE)
+                .expect("make executable"),
+        ));
+        let base = UserAddress::from(0x200000u64);
+        let flags = MappingFlags::from_access_flags_and_options(
+            ProtectionFlags::READ,
+            MappingOptions::SHARED,
+        );
+
+        for name in [
+            MappingName::None,
+            MappingName::Vma("renamed".into()),
+            MappingName::Ashmem("region".into()),
+        ] {
+            let non_exec_mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(base, non_exec.clone(), 0)),
+                flags,
+                name.clone(),
+                MappingMode::Eager,
+            );
+            assert!(
+                !non_exec_mapping.may_exec(),
+                "non-exec handle should omit may_exec for {name:?}"
+            );
+
+            let exec_mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(base, exec.clone(), 0)),
+                flags,
+                name,
+                MappingMode::Eager,
+            );
+            assert!(exec_mapping.may_exec(), "exec handle should allow may_exec");
         }
     }
 }

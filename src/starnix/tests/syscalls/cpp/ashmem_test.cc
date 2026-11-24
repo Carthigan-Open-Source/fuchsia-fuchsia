@@ -1194,4 +1194,65 @@ TEST_F(AshmemTest, ProcMaps) {
   EXPECT_TRUE(has_ashmap);
 }
 
+std::optional<test_helper::MemoryMappingExt> FindSmapsEntry(void *addr) {
+  std::ifstream proc_smaps("/proc/self/smaps", std::ios::in);
+  if (!proc_smaps.good()) {
+    return std::nullopt;
+  }
+  std::ostringstream smaps_buf;
+  smaps_buf << proc_smaps.rdbuf();
+  return test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps_buf.str());
+}
+
+TEST_F(AshmemTest, ProtMaskWithoutExecOmitsMayExec) {
+  char name[] = "exec_mask_test";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, PROT_READ | PROT_WRITE), SyscallSucceeds());
+
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, map_flags, fd.get(), 0));
+
+    auto check_non_exec = [&] {
+      auto smaps_entry = FindSmapsEntry(mapping.mapping());
+      ASSERT_NE(smaps_entry, std::nullopt);
+      EXPECT_TRUE(smaps_entry->ContainsFlag("mw"));
+      EXPECT_FALSE(smaps_entry->ContainsFlag("me"));
+
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+                  SyscallFailsWithErrno(EACCES));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(check_non_exec());
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] { ASSERT_NO_FATAL_FAILURE(check_non_exec()); });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST_F(AshmemTest, ProtMaskWithExecPreservesMayExec) {
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    char name[] = "exec_allowed_test";
+    auto fd = CreateRegion(name, PAGE_SIZE);
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, map_flags, fd.get(), 0));
+
+    auto smaps_entry = FindSmapsEntry(mapping.mapping());
+    ASSERT_NE(smaps_entry, std::nullopt);
+    EXPECT_TRUE(smaps_entry->ContainsFlag("mw"));
+    EXPECT_TRUE(smaps_entry->ContainsFlag("me"));
+
+    // Narrowing the protection mask after `mmap` does not restrict existing mappings.
+    ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, PROT_READ | PROT_WRITE), SyscallSucceeds());
+
+    smaps_entry = FindSmapsEntry(mapping.mapping());
+    ASSERT_NE(smaps_entry, std::nullopt);
+    EXPECT_TRUE(smaps_entry->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC), SyscallSucceeds());
+  }
+}
+
 }  // namespace
