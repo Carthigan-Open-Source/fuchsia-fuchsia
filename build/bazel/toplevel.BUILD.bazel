@@ -50,12 +50,16 @@ exports_files(
 
 exports_files(
     # Export these files for the benefit of the //build/bazel/toolchains/clang package.
-    glob(["prebuilt/third_party/clang/**"]) +
-    glob(["prebuilt/third_party/sysroot/linux/**"]) +
+    glob(["prebuilt/third_party/clang/**"]) + glob([
+        "prebuilt/third_party/sysroot/linux/**",
+    ]) +
 
     # Used by code generators in vendor/google:
-    glob(["prebuilt/third_party/gn/*/gn"]) +
-    glob(["prebuilt/third_party/buildifier/*/buildifier"]) +
+    glob([
+        "prebuilt/third_party/gn/*/gn",
+    ]) + glob([
+        "prebuilt/third_party/buildifier/*/buildifier",
+    ]) +
 
     # Used by //build/bazel/toolchains/python:
     _python_prebuilt_files +
@@ -83,14 +87,21 @@ exports_files(
     ) +
 
     # DTC tool for devicetree compile
-    glob(["prebuilt/third_party/dtc/**/*"]) +
+    glob([
+        "prebuilt/third_party/dtc/**/*",
+    ]) +
 
     # vim3 bootloader
-    ["prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned"] +
+    [
+        "prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned",
+    ] +
 
     # zoneinfo resources
-    glob(["prebuilt/third_party/zoneinfo/**"]) +
-    glob(["prebuilt/third_party/tzres/*"]) +
+    glob([
+        "prebuilt/third_party/zoneinfo/**",
+    ]) + glob([
+        "prebuilt/third_party/tzres/*",
+    ]) +
 
     # prebuilt drivers
     glob(
@@ -120,8 +131,7 @@ exports_files(
     [
         "fuchsia_build_generated/git",
         "fuchsia_build_generated/jiri_snapshot.xml",
-    ] +
-    [
+    ] + [
         "fuchsia_build_generated/fuchsia_in_tree_idk.hash",
     ] +
 
@@ -142,17 +152,24 @@ exports_files(
     ] +
 
     # Unicode data, used in //src/storage/fxfs/unicode.
-    ["prebuilt/third_party/ucd/UCD.zip"] +
+    [
+        "prebuilt/third_party/ucd/UCD.zip",
+    ] +
 
     # RobotoSlab font, compiled into //src/lib/ui/carnelian and
     # //src/recovery/lib/recovery-ui with include_bytes!().
-    ["prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf"] +
+    [
+        "prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf",
+    ] +
 
     # RobotoMono font, compiled into //src/lib/ui/terminal with include_bytes!().
-    ["prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf"] +
+    [
+        "prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf",
+    ] +
 
     # end of list.
-    [],
+    [
+    ],
 )
 
 linux_sysroot_headers(

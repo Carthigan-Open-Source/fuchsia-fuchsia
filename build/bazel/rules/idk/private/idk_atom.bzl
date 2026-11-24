@@ -41,8 +41,8 @@ ConfigurableInfo = provider(
 
 visibility([
     "//build/bazel/bazel_idk/tests/...",
-    "//build/bazel/rules/idk/...",
     "//build/bazel/rules/fidl/...",
+    "//build/bazel/rules/idk/...",
     "//build/sdk/...",
 ])
 

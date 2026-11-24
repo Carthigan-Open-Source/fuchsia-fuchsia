@@ -7,8 +7,8 @@
 load("@fuchsia_icu_config//:constants.bzl", "icu_commits")
 
 visibility([
-    "//bundles/assembly/...",
     "//build/bazel/rules/icu/...",
+    "//bundles/assembly/...",
 ])
 
 _ICU_FIXUP_NAMES = {

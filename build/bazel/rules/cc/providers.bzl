@@ -5,8 +5,8 @@
 """Defines providers related to C++ libraries."""
 
 visibility([
-    "//build/bazel/rules/idk/...",
     "//build/bazel/bazel_idk/tests/...",
+    "//build/bazel/rules/idk/...",
 ])
 
 # LINT.IfChange(prebuilt_library_info)

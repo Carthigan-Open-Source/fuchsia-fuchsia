@@ -11,7 +11,7 @@ load(
 )
 load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_transition")
 
-visibility(["//bundles/assembly", "//build/bazel/assembly/assembly_input_bundles"])
+visibility(["//build/bazel/assembly/assembly_input_bundles", "//bundles/assembly"])
 
 def _platform_artifacts_impl(ctx):
     # The platform_artifacts rule can only be created in the non-sdk

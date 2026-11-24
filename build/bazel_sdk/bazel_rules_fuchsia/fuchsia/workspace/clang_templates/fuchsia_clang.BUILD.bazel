@@ -71,28 +71,32 @@ exports_files([
     "lib/debug/.build-id",
 ])
 
+# The Fuchsia SDK handles the API level with a custom scheme that relies on
+# transitions and does not provide a configured target providing it to
+# dependents.
+_FUCHSIA_API_LEVEL = None
+
 [
     generate_clang_cc_toolchain(
         name = "cc-fuchsia-" + cpu,
-        host_os = "linux",
+        extra_target_compatible_with = EXTRA_TARGET_COMPATIBLE_WITH,
+        fuchsia_api_level = _FUCHSIA_API_LEVEL,
         host_arch = "x86_64",
-        target_os = "fuchsia",
-        target_arch = cpu,
+        host_os = "linux",
         sysroot_header_files = [FUCHSIA_SYSROOT_HEADERS_FILEGROUPS[cpu]],
         sysroot_library_files = [FUCHSIA_SYSROOT_LIBS_FILEGROUPS[cpu]],
         sysroot_path = FUCHSIA_SYSROOT_PATHS[cpu],
-        extra_target_compatible_with = EXTRA_TARGET_COMPATIBLE_WITH,
-
-        # The Fuchsia SDK handles the API level with a custom scheme that
-        # relies on transitions and does not provide a configured target
-        # providing it to dependents.
-        fuchsia_api_level = None,
+        target_arch = cpu,
+        target_os = "fuchsia",
     )
     for cpu in TARGET_CPUS
 ]
 
 cc_library(
     name = "sources",
-    srcs = glob(["src/**"], allow_empty = True),
+    srcs = glob(
+        ["src/**"],
+        allow_empty = True,
+    ),
     visibility = ["//visibility:public"],
 )

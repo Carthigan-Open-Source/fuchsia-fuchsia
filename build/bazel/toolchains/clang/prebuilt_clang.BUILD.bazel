@@ -35,11 +35,23 @@ exports_files(
 
 setup_clang_repository(constants)
 
-define_host_prebuilt_clang_cc_toolchains("host_clang", build_config.host_os, build_config.host_arch)
+define_host_prebuilt_clang_cc_toolchains(
+    "host_clang",
+    build_config.host_os,
+    build_config.host_arch,
+)
 
-define_starnix_prebuilt_clang_cc_toolchains("starnix_clang", build_config.host_os, build_config.host_arch)
+define_starnix_prebuilt_clang_cc_toolchains(
+    "starnix_clang",
+    build_config.host_os,
+    build_config.host_arch,
+)
 
-define_fuchsia_platform_prebuilt_clang_cc_toolchains("fuchsia_platform_clang", build_config.host_os, build_config.host_arch)
+define_fuchsia_platform_prebuilt_clang_cc_toolchains(
+    "fuchsia_platform_clang",
+    build_config.host_os,
+    build_config.host_arch,
+)
 
 include_clang_utils_test_suite(
     name = "test_suite",

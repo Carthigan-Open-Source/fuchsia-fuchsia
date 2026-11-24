@@ -11,8 +11,8 @@ load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
 # The working directory depends on local vs. remote execution.
 genrule(
     name = "pwd",
-    cmd = "pwd > $@",
     outs = ["pwd.txt"],
+    cmd = "pwd > $@",
 )
 
 # This test will pass only if :pwd was run remotely.
@@ -25,8 +25,8 @@ diff_test(
 # Explicitly test remote execution on the larger worker pool.
 genrule(
     name = "pwd_large",
-    cmd = "pwd > $@",
     outs = ["pwd_large.txt"],
+    cmd = "pwd > $@",
     exec_properties = RBE_USE_LARGE_WORKER,
 )
 

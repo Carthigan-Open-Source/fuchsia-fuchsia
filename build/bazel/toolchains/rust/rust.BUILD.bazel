@@ -134,6 +134,7 @@ _DEFAULT_COMMON_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS + [
 # necessary in the future, rust_toolchain_with_build_flags will need to populate
 # extra_rustc_flags_for_crate_types.
 _EXTRA_HOST_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS
+
 _EXTRA_HOST_EXEC_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS
 
 # LINT.IfChange(relative_paths)
