@@ -152,8 +152,9 @@ Once the selected mode profile finishes, proceed to Step 5.
 1.  Combine verified results across all repositories in scope. For
     `vendor/google`, prefix every `file_path` in `reviewed_files`,
     `skipped_files`, and `findings` with `vendor/google/` (if not already
-    prefixed) so all paths are relative to the fuchsia.git root. Write one
-    merged JSON object to `<out_dir>/review.json` with:
+    prefixed), stripping any leading `/` first so `"/COMMIT_MSG"` becomes
+    `"vendor/google/COMMIT_MSG"`, so all paths are relative to the fuchsia.git
+    root. Write one merged JSON object to `<out_dir>/review.json` with:
     - `decision`: `changes_requested` if any surviving finding is `blocking`
       (and not `pre_existing` and `effort != "simplify"`),
       `approved_with_suggestions` if there are only suggestions (including

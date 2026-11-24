@@ -2,17 +2,20 @@
 name: wlan-review-commit-message
 description: >
   Reviews WLAN commit messages for clear intent, supporting context links, and
-  alignment with the diff. Use when reviewing committed changes or Gerrit CLs
-  in WLAN code, drivers, APIs, or tests. Do NOT use as a standalone review
-  orchestrator (use /review instead) or for uncommitted working copies.
+  alignment with the diff. Use when reviewing committed changes, described jj
+  working-copy changes, or Gerrit CLs in WLAN code, drivers, APIs, or tests.
+  Do NOT use as a standalone review orchestrator (use /review instead) or for
+  uncommitted git or undescribed jj working copies.
 ---
 
 # WLAN commit message review guidelines
 
-Read the full commit message (from `/COMMIT_MSG`, or via `git show -s
---format=%B` when a shell is available) alongside the diff. Skip this check and
-report nothing when reviewing uncommitted working-copy edits. Attach findings to
-`/COMMIT_MSG` when supported; otherwise report a general change-level finding.
+Read the full commit message alongside that commit's full diff (not just
+WLAN-matched files; in a multi-commit range, check each commit individually
+against its own diff). Skip this check and report nothing when there is no
+commit message (uncommitted `git` working-copy edits or an undescribed `jj`
+working copy). Attach findings to `/COMMIT_MSG` when supported; otherwise report
+a general change-level finding.
 
 ## Intent over mechanics
 

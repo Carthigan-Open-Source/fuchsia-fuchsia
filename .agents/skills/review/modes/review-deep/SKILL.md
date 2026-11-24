@@ -54,18 +54,18 @@ If `define_subagent` and `invoke_subagent` are available:
     fails again, leave it out and say so in the Step 5 report summary.
 1.  **Deduplicate candidate findings**: Read all Round-1 result files per
     repository. Treat findings as duplicates when they have the same
-    `file_path`, overlapping lines, and the same defect (file-level findings
-    with no location: same `file_path` and defect). Keep the one from a skill
-    task over `general`; between a domain skill and `code-simplification`, keep
-    the domain skill when a domain rule or invariant is violated and keep
-    `code-simplification` for pure reuse, scope, altitude, or test-focus
-    findings; otherwise keep the one whose `rule_reference` cites the specific
-    rule or has more specific supporting details (Round 2 determines the
-    authoritative `pre_existing` value). Never merge different defects at the
-    same line. If no candidate findings remain, skip Round 2 (omitting
-    `challenger_kept` and `challenger_total`) and return to Step 5 of
-    [review](../../SKILL.md) (using `decision: "not_applicable"` if every
-    Round-1 task returned `decision: "not_applicable"`).
+    `file_path`, overlapping lines, same `revision` (when set), and the same
+    defect (file-level findings with no location: same `file_path`, `revision`,
+    and defect). Keep the one from a skill task over `general`; between a domain
+    skill and `code-simplification`, keep the domain skill when a domain rule or
+    invariant is violated and keep `code-simplification` for pure reuse, scope,
+    altitude, or test-focus findings; otherwise keep the one whose
+    `rule_reference` cites the specific rule or has more specific supporting
+    details (Round 2 determines the authoritative `pre_existing` value). Never
+    merge different defects at the same line. If no candidate findings remain,
+    skip Round 2 (omitting `challenger_kept` and `challenger_total`) and return
+    to Step 5 of [review](../../SKILL.md) (using `decision: "not_applicable"` if
+    every Round-1 task returned `decision: "not_applicable"`).
 1.  **Round 2 (Adversarial Challenger Pass)**: For each repository with
     candidate findings, write `<out_dir>/draft_findings_<repo>.json` with a
     0-based `finding_index` on each candidate finding. Define a **separate**

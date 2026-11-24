@@ -74,6 +74,13 @@ _PRE_EXISTING_PREFIX_RE = re.compile(
 )
 _BULLET_PREFIX_RE = re.compile(r"^[-*+]\s+")
 _ORDERED_PREFIX_RE = re.compile(r"^(\d+[.)]\s+)(?=\S)")
+_COMMIT_MSG_LABELS = frozenset({"COMMIT_MSG", "vendor/google/COMMIT_MSG"})
+_SHORT_REVISION_LEN = 12
+
+
+def _commit_msg_label(path):
+    normalized = re.sub(r"/+", "/", path).lstrip("/")
+    return normalized if normalized in _COMMIT_MSG_LABELS else None
 
 
 class ReportError(ValueError):
@@ -252,6 +259,14 @@ def validate(payload):
         _validate_finding_body(finding, index, bool(pre_existing))
         if "file_path" in finding:
             _clean_optional_str(finding, "file_path", index, single_line=True)
+        if "revision" in finding:
+            rev = _clean_optional_str(
+                finding, "revision", index, single_line=True
+            )
+            if rev is not None and "`" in rev:
+                raise ReportError(
+                    f"findings[{index}].revision must not contain backticks"
+                )
         confidence = finding.get("confidence")
         if confidence is not None:
             if (
@@ -315,7 +330,7 @@ def _collect_distinct_part_tuples(report):
     seen = {}
     for finding in report.get("findings") or ():
         path = finding.get("file_path")
-        if path is not None:
+        if path is not None and _commit_msg_label(path) is None:
             parts = tuple(p for p in path.split("/") if p)
             if parts:
                 seen[parts] = None
@@ -324,6 +339,8 @@ def _collect_distinct_part_tuples(report):
             raw := entry.get("file_path"), str
         ):
             cleaned = " ".join(raw.split())
+            if _commit_msg_label(cleaned) is not None:
+                continue
             parts = tuple(p for p in cleaned.split("/") if p)
             if parts:
                 seen[parts] = None
@@ -351,20 +368,33 @@ def _build_short_paths(report, workspace_root):
     return {parts: "/".join(parts[idx:]) for parts, idx in indices.items()}
 
 
-def _short_location_link(finding, workspace_root, short_paths):
-    path = finding["file_path"]
-    target = _file_uri(path, workspace_root)
-    parts = tuple(part for part in path.split("/") if part)
-    short_path = short_paths.get(parts, path) if parts else path
+def _format_location_label(base_label, finding):
     start = finding.get("line_start")
     if start is None:
-        return f"[{short_path}]({target})"
+        return base_label, None
     anchor = f"L{start}"
-    label = f"{short_path}:{start}"
+    label = f"{base_label}:{start}"
     end = finding.get("line_end")
     if end is not None and end != start:
         anchor = f"{anchor}-L{end}"
         label = f"{label}-{end}"
+    return label, anchor
+
+
+def _short_location_link(finding, workspace_root, short_paths):
+    path = finding["file_path"]
+    if (commit_label := _commit_msg_label(path)) is not None:
+        label, _ = _format_location_label(commit_label, finding)
+        revision = finding.get("revision")
+        if revision is not None:
+            return f"`{label}` @ `{revision[:_SHORT_REVISION_LEN]}`"
+        return f"`{label}`"
+    target = _file_uri(path, workspace_root)
+    parts = tuple(part for part in path.split("/") if part)
+    short_path = short_paths.get(parts, path) if parts else path
+    label, anchor = _format_location_label(short_path, finding)
+    if anchor is None:
+        return f"[{label}]({target})"
     return f"[{label}]({target}#{anchor})"
 
 
@@ -569,7 +599,12 @@ def render(payload, workspace_root="", min_confidence=None, effort=None):
         report["findings"],
         key=lambda f: (
             0 if f["severity"] == "blocking" else 1,
-            f.get("file_path") or "",
+            (
+                _commit_msg_label(f["file_path"]) or f["file_path"]
+                if f.get("file_path") is not None
+                else ""
+            ),
+            f.get("revision") or "",
             f.get("line_start") or 0,
             f.get("line_end") or 0,
         ),

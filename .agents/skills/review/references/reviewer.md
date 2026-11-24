@@ -44,6 +44,25 @@ Match your context-reading depth to the effort level:
 If a file you need is missing on disk (sparse checkout), read it with
 `git show HEAD:<path>` (or `jj file show -r @ <path>`).
 
+For a skill that reviews commit messages:
+
+- Evaluate each commit individually against its own diff (never a squashed
+  multi-commit range diff) using `-C <repo_root>` / `-R <repo_root>`:
+  - `git`: `git -C <repo_root> show -s --format=%B <rev>` and
+    `git -C <repo_root> show --format= --stat <rev>`, then
+    `git -C <repo_root> show --format= --patch <rev>` for non-generated files
+    (inspect lockfiles or goldens only if a commit-message claim depends on
+    them).
+  - `jj`: `jj -R <repo_root> log -r <rev> --no-graph --color=never --no-pager -T description`
+    and `jj -R <repo_root> diff --stat -r <rev>`, then
+    `jj -R <repo_root> diff --git -r <rev> --no-pager --color=never` for
+    non-generated files.
+- Working copy: for a `git` working copy, skip with `decision: "not_applicable"`
+  and no findings. For a `jj` working copy (`@`), inspect `-r @`; if its
+  description is empty or whitespace-only, skip with `decision: "not_applicable"`;
+  otherwise review it against `jj -R <repo_root> diff --git -r @` and omit
+  `revision`.
+
 ## Step 2: Load the review instructions
 
 - For a skill task, read `skill_path` and any files it tells you to load.
@@ -68,7 +87,7 @@ If a file you need is missing on disk (sparse checkout), read it with
   crashes, UB, security flaws, data races, broken invariants) introduced by the
   diff. Assign an integer `confidence` (`0`-`100`) to each finding and emit only
   `blocking` findings with `confidence >= 90`; skip style, docs, minor
-  suggestions, and pre-existing issues.
+  suggestions, pre-existing issues, and commit-message review skills.
 - In `standard`, `deep`, and `simplify` modes: Check every changed hunk of
   every file in your task against every applicable rule. Do not stop after the
   first few findings; report minor suggestions too. When running the
@@ -82,7 +101,10 @@ If a file you need is missing on disk (sparse checkout), read it with
   calls/exposes a concrete bug in pre-existing code, report it with
   `"pre_existing": true` and `"severity": "suggestion"` (never `"blocking"`).
 - Use the intent summary only to understand the goal, not as proof of
-  correctness. Verify claims, edge cases, and error paths against the code.
+  correctness. Verify claims, edge cases, and error paths against the code. For
+  commit-message review skills, judge commit-message completeness strictly on
+  the literal commit message text rather than conversation context in the
+  intent summary.
 - Confirm each finding against the post-change code. Drop speculative findings
   ("make sure that ...") and issues already handled elsewhere.
 - If a finding depends on an external peer (firmware, hardware, a remote
@@ -132,8 +154,10 @@ Write a single JSON object to your output file:
 - `reviewed_files`: files you evaluated, relative to the repository root.
 - `decision`: optional; set it to `not_applicable` only when your skill's rules
   don't apply to the assigned changes (see Step 2).
-- `severity` *(required)*: `blocking` for correctness, security, or broken
-  invariants; `suggestion` for optional improvements (and all `pre_existing`
+- `severity` *(required)*: `blocking` for correctness, security, broken
+  invariants, or materially false claims / undisclosed behavioral changes in
+  `/COMMIT_MSG`; `suggestion` for optional improvements (including
+  commit-message prose, missing context links, and all `pre_existing`
   findings).
 - `pre_existing`: optional boolean (`true` only when a concrete bug predates the
   change and is moved or newly exposed by it; omit or `false` otherwise).
@@ -158,7 +182,10 @@ Write a single JSON object to your output file:
   and omit `rule_link`.
 - `file_path`, `line_start`, `line_end`, `code_snippet`: 1-based lines in the
   post-change file. Omit `line_end` for single-line findings and all four for
-  findings not tied to a location (for example, missing tests).
+  findings not tied to a location (for example, missing tests). For
+  commit-message findings, set `file_path` to `"/COMMIT_MSG"` (with `revision`
+  when reviewing a commit) and optional 1-based `line_start`/`line_end`
+  counting from line 1 = the subject line of the raw commit description.
 - `revision`: the commit hash the finding applies to. Omit `revision` in both
   `findings[]` and `reviewed_files[]` for uncommitted changes.
 - `suggested_diff`: optional; `-` and `+` lines only, no file headers or code

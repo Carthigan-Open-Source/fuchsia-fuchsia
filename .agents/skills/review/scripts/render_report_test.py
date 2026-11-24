@@ -894,6 +894,114 @@ Reviewed library changes.
             rendered,
         )
 
+    def test_commit_msg_pseudo_paths_render_without_file_links(self):
+        payload = {
+            "decision": "changes_requested",
+            "agent_skills": ["wlan-review-commit-message"],
+            "reviewed_files": [
+                {"file_path": "/COMMIT_MSG"},
+                {"file_path": "vendor/google/COMMIT_MSG"},
+                {"file_path": "other/google/COMMIT_MSG"},
+            ],
+            "findings": [
+                {
+                    "severity": "blocking",
+                    "headline": "Undisclosed timeout change",
+                    "why": "Commit claims pure refactor but doubles timeout.",
+                    "file_path": "/COMMIT_MSG",
+                    "line_start": 3,
+                    "line_end": 5,
+                    "revision": "1234567890abcdef1234567890abcdef12345678",
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Explain motivation.",
+                    "file_path": "COMMIT_MSG",
+                    "revision": "   ",
+                },
+                {
+                    "severity": "suggestion",
+                    "headline": "Vendor message lacks bug link",
+                    "why": "Needs tracking context.",
+                    "file_path": "vendor/google//COMMIT_MSG",
+                    "line_start": 1,
+                    "revision": "abcdef123456",
+                },
+                {
+                    "severity": "suggestion",
+                    "headline": "Second vendor commit issue",
+                    "why": "Needs rationale.",
+                    "file_path": "vendor/google/COMMIT_MSG",
+                    "revision": "000011112222",
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Real file still links.",
+                    "file_path": "foo/COMMIT_MSG",
+                    "line_start": 2,
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Real vendor file still links.",
+                    "file_path": "vendor/google/foo/COMMIT_MSG",
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Sibling real file not disambiguated by pseudo-path.",
+                    "file_path": "other/google/COMMIT_MSG",
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "/repo")
+        # Structured header uses `@` without nested parentheses and truncates SHA to 12 chars.
+        self.assertIn(
+            "1. **Undisclosed timeout change** (`COMMIT_MSG:3-5` @ `1234567890ab`)",
+            rendered,
+        )
+        # Bare COMMIT_MSG with whitespace-only revision drops revision and renders plain code span.
+        self.assertIn("2. `COMMIT_MSG`", rendered)
+        # Real files still render as file:// links and are not disambiguated by pseudo-paths.
+        self.assertIn(
+            "[foo/COMMIT_MSG:2](file:///repo/foo/COMMIT_MSG#L2)", rendered
+        )
+        self.assertIn(
+            "[google/COMMIT_MSG](file:///repo/other/google/COMMIT_MSG)",
+            rendered,
+        )
+        self.assertIn(
+            "[google/foo/COMMIT_MSG](file:///repo/vendor/google/foo/COMMIT_MSG)",
+            rendered,
+        )
+        # Canonicalized vendor/google COMMIT_MSG findings sort by revision.
+        self.assertIn("(`vendor/google/COMMIT_MSG` @ `000011112222`)", rendered)
+        self.assertIn(
+            "(`vendor/google/COMMIT_MSG:1` @ `abcdef123456`)", rendered
+        )
+        self.assertLess(
+            rendered.index("000011112222"),
+            rendered.index("abcdef123456"),
+        )
+        # No broken file:// links for pseudo-paths.
+        self.assertNotIn("file:///repo/COMMIT_MSG", rendered)
+        self.assertNotIn("file:///repo/vendor/google/COMMIT_MSG", rendered)
+        self.assertNotIn("file:///repo/vendor/google//COMMIT_MSG", rendered)
+
+    def test_validate_rejects_invalid_revision(self):
+        for bad_revision in (12345, ["abc"], "abc`def"):
+            payload = {
+                "decision": "approved_with_suggestions",
+                "findings": [
+                    {
+                        "severity": "suggestion",
+                        "comment": "Fix message.",
+                        "file_path": "/COMMIT_MSG",
+                        "revision": bad_revision,
+                    }
+                ],
+            }
+            with self.assertRaises(render_report.ReportError):
+                render_report.validate(payload)
+
 
 if __name__ == "__main__":
     unittest.main()

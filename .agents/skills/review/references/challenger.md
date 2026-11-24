@@ -39,6 +39,13 @@ or rejecting each finding.
 If a file is missing on disk or you are reviewing a non-checked-out commit, read
 it via `git show <rev>:<path>` (or `jj file show -r <rev> <path>`).
 
+When `draft_findings.json` includes `/COMMIT_MSG` findings, read the literal
+commit message and that commit's own `--stat` and diff (using `-C <repo_root>` /
+`-R <repo_root>`, or `-r @` for a `jj` working copy), rather than rejecting them
+because `/COMMIT_MSG` does not appear in file diffs. Judge commit-message
+completeness strictly on the literal commit message text, not on conversation
+context in `intent summary`.
+
 ## Step 2: Challenge each candidate finding
 
 For every candidate finding, actively attempt to **disprove** it against the
@@ -131,6 +138,11 @@ joined onto the candidate finding) to every candidate finding:
   theatre") -> `verdict: "accept"`.
   - For `code-simplification/*` findings, always set `"pre_existing": false`
     and `"adjusted_severity": "suggestion"`.
+  - For `/COMMIT_MSG` findings, verify claims against the commit's full diff
+    and immediate callers, and always set `"pre_existing": false`. Materially
+    false or contradicted claims and undisclosed behavioral changes may remain
+    `"blocking"`; downgrade commit-message prose, missing context links, or
+    style feedback to `"adjusted_severity": "suggestion"`.
   - If a non-simplification defect predates this change and is moved or newly
     exposed by it, set `"pre_existing": true` and
     `"adjusted_severity": "suggestion"`.
