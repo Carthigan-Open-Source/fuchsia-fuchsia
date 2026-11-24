@@ -137,18 +137,6 @@ impl BlobFetcher {
         Self { queue }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_closed() -> Self {
-        Self {
-            queue: WorkQueue::new(
-                NonZeroUsize::MIN,
-                |_blob_id, _params, _trace_id, _cancel| async {
-                    unreachable!("unexpected blob fetch in closed BlobFetcher")
-                },
-            ),
-        }
-    }
-
     /// Allocates a new [`Priority`] with lower priority than any previously allocated [`Priority`].
     pub(crate) fn new_priority(&self) -> Priority {
         self.queue.new_priority()

@@ -55,6 +55,7 @@ mod ota_downloader;
 mod ota_resolver;
 mod package_fetcher;
 mod package_resolver;
+mod push_resolver;
 mod required_blobs;
 mod retained_packages_service;
 mod root_dir;
@@ -530,15 +531,37 @@ async fn main_inner() -> Result<(), Error> {
             )
             .context("adding fuchsia.pkg/PackageResolver-ota to /svc")?;
     }
+    let executability_decider =
+        executability::Decider::new(executability_restrictions, Arc::clone(&base_index));
+    {
+        let resolver = push_resolver::Resolver::new(
+            package_index,
+            authenticator.clone(),
+            open_packages.clone(),
+            executability_decider.clone(),
+            scope.clone(),
+            inspector.root().create_child("fuchsia.pkg.PackageResolver-push"),
+        );
+        let () = svc_dir
+            .add_entry(
+                format!("{}-push", fpkg::PackageResolverMarker::PROTOCOL_NAME),
+                vfs::service::host(move |stream: fpkg::PackageResolverRequestStream| {
+                    package_resolver::serve_request_stream(stream, Arc::clone(&resolver))
+                        .unwrap_or_else(|e: anyhow::Error| {
+                            error!("serving fuchsia.pkg/PackageResolver-push: {e:#}")
+                        })
+                }),
+            )
+            .context("adding fuchsia.pkg/PackageResolver-push to /svc")?;
+    }
     let full_package_resolver = full_package_resolver::Resolver::new(
         Arc::clone(&base_package_resolver),
-        Arc::clone(&package_index),
         tuf_authority,
         cache_index,
         package_fetcher,
         authenticator,
         open_packages,
-        executability::Decider::new(executability_restrictions, Arc::clone(&base_index)),
+        executability_decider,
         scope.clone(),
         inspector.root().create_child("fuchsia.pkg.PackageResolver-full"),
     );

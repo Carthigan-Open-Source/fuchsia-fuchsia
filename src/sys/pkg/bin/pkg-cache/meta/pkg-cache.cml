@@ -22,6 +22,7 @@
                 "fuchsia.pkg.PackageResolver-base",
                 "fuchsia.pkg.PackageResolver-full",
                 "fuchsia.pkg.PackageResolver-ota",
+                "fuchsia.pkg.PackageResolver-push",
                 "fuchsia.pkg.resolution.PackageResolver",
                 "fuchsia.pkg.RetainedBlobs",
                 "fuchsia.pkg.RetainedPackages",
@@ -137,8 +138,8 @@
             default: true,
         },
         {
-            // If true, upgradable packages can be set and upgraded (outside of OTA) and base
-            // resolver will resolve them.
+            // If true, upgradable packages can be set and upgraded (outside of OTA) and the
+            // push resolver will resolve them.
             config: "fuchsia.pkgcache.EnableUpgradablePackages",
             key: "enable_upgradable_packages",
             type: "bool",
@@ -236,6 +237,7 @@
                 "fuchsia.pkg.PackageResolver-base",
                 "fuchsia.pkg.PackageResolver-full",
                 "fuchsia.pkg.PackageResolver-ota",
+                "fuchsia.pkg.PackageResolver-push",
                 "fuchsia.pkg.resolution.PackageResolver",
                 "fuchsia.pkg.RetainedBlobs",
                 "fuchsia.pkg.RetainedPackages",

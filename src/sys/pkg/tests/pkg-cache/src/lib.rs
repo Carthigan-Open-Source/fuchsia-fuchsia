@@ -49,12 +49,12 @@ mod driver_blob_paging;
 mod executability_enforcement;
 mod full_component_resolver;
 mod full_resolver;
-mod full_resolver_upgradable;
 mod get;
 mod inspect;
 mod ota_downloader;
 mod ota_resolver;
 mod pkgfs;
+mod push_resolver;
 mod remote_resolver;
 mod remote_resolver_blobfs_errors;
 mod remote_resolver_recovers_from_http_errors;
@@ -974,6 +974,10 @@ where
                         fpkg::PackageResolverMarker::PROTOCOL_NAME
                     )))
                     .capability(Capability::protocol_by_name(format!(
+                        "{}-push",
+                        fpkg::PackageResolverMarker::PROTOCOL_NAME
+                    )))
+                    .capability(Capability::protocol_by_name(format!(
                         "{}-full",
                         fpkg::PackageResolverMarker::PROTOCOL_NAME
                     )))
@@ -1044,6 +1048,13 @@ where
                     fpkg::PackageResolverMarker::PROTOCOL_NAME
                 ))
                 .expect("connect to OTA package resolver"),
+            push_package_resolver: realm_instance
+                .root
+                .connect_to_named_protocol_at_exposed_dir::<fpkg::PackageResolverMarker>(&format!(
+                    "{}-push",
+                    fpkg::PackageResolverMarker::PROTOCOL_NAME
+                ))
+                .expect("connect to push package resolver"),
             full_package_resolver: realm_instance
                 .root
                 .connect_to_named_protocol_at_exposed_dir::<fpkg::PackageResolverMarker>(&format!(
@@ -1094,6 +1105,7 @@ struct Proxies {
     base_package_resolver: fpkg::PackageResolverProxy,
     base_component_resolver: fcomponent_resolution::ResolverProxy,
     ota_package_resolver: fpkg::PackageResolverProxy,
+    push_package_resolver: fpkg::PackageResolverProxy,
     full_package_resolver: fpkg::PackageResolverProxy,
     full_component_resolver: fcomponent_resolution::ResolverProxy,
     ota_downloader: fpkg_internal::OtaDownloaderProxy,
@@ -1285,6 +1297,33 @@ impl<B: Blobfs> TestEnv<B> {
         let (package, package_server_end) = fidl::endpoints::create_proxy();
         self.proxies
             .ota_package_resolver
+            .resolve_with_context(url, context, package_server_end)
+            .await
+            .unwrap()
+            .map(|context| (package, context))
+    }
+
+    pub async fn resolve_push(
+        &self,
+        url: &str,
+    ) -> Result<(fio::DirectoryProxy, fpkg::ResolutionContext), fpkg::ResolveError> {
+        let (package, package_server_end) = fidl::endpoints::create_proxy();
+        self.proxies
+            .push_package_resolver
+            .resolve(url, package_server_end)
+            .await
+            .unwrap()
+            .map(|context| (package, context))
+    }
+
+    pub async fn resolve_with_context_push(
+        &self,
+        url: &str,
+        context: &fpkg::ResolutionContext,
+    ) -> Result<(fio::DirectoryProxy, fpkg::ResolutionContext), fpkg::ResolveError> {
+        let (package, package_server_end) = fidl::endpoints::create_proxy();
+        self.proxies
+            .push_package_resolver
             .resolve_with_context(url, context, package_server_end)
             .await
             .unwrap()

@@ -66,6 +66,7 @@ rustc_binary(
         "src/ota_resolver.rs",
         "src/package_fetcher.rs",
         "src/package_resolver.rs",
+        "src/push_resolver.rs",
         "src/required_blobs.rs",
         "src/retained_packages_service.rs",
         "src/root_dir.rs",

@@ -98,8 +98,8 @@ open protocol PackageCache {
     /// If upgradable packages are enabled in pkg-cache, this method must be called once on start up
     /// to set the hashes for persisted upgradable packages. All such packages must not be base
     /// packages. If none of the upgradable packages are persisted, a call with an empty vector
-    /// still needs to be made. Package resolution of non base packages and GC (and therefore OTA)
-    /// will block until this is done.
+    /// still needs to be made. The -push resolver and GC (and therefore OTA) will block until this
+    /// is done.
     ///
     /// Subsequent calls can be made to set new upgradable packages or change the hashes associated
     /// with upgradable packages.

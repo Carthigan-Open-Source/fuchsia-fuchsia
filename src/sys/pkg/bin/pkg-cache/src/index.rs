@@ -12,4 +12,4 @@ mod retained;
 mod upgradable;
 mod writing;
 
-pub use package::{AddBlobsError, CleanupGuard, PackageIndex, UpgradablePackagesInitialized};
+pub use package::{AddBlobsError, PackageIndex, UpgradablePackagesInitialized};

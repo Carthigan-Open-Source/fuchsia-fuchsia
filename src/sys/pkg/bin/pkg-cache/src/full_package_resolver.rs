@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::index::PackageIndex;
 use crate::package_resolver::{self, PackageResolver as _, SubpackageError};
 use anyhow::{Context as _, anyhow};
 use fidl_connector::Connect as _;
@@ -28,13 +27,10 @@ const SLOW_CACHE_FALLBACK_WARN_SQUELCH_DURATION: zx::MonotonicDuration =
 /// * always uses open package tracking
 /// * has a hard-coded priority of authorities (url to hash mappings):
 ///   1. base index
-///   2. upgradable packages
-///   3. eager packages
-///   4. the remote TUF repositories managed by pkg-resolver
-///   5. the cache index in case of certain TUF errors
+///   2. the remote TUF repositories managed by pkg-resolver
+///   3. the cache index in case of certain TUF errors
 pub(crate) struct Resolver {
     base_resolver: Arc<crate::base_package_resolver::Resolver>,
-    package_index: Arc<PackageIndex>,
     tuf_authority: fidl_connector::ServiceReconnector<fpkg::AuthorityMarker>,
     cache_index: Arc<crate::CacheIndex>,
     package_fetcher: crate::package_fetcher::PackageFetcher,
@@ -48,7 +44,6 @@ pub(crate) struct Resolver {
 impl Resolver {
     pub(crate) fn new(
         base_resolver: Arc<crate::base_package_resolver::Resolver>,
-        package_index: Arc<PackageIndex>,
         tuf_authority: fidl_connector::ServiceReconnector<fpkg::AuthorityMarker>,
         cache_index: Arc<crate::CacheIndex>,
         package_fetcher: crate::package_fetcher::PackageFetcher,
@@ -60,7 +55,6 @@ impl Resolver {
     ) -> Arc<Self> {
         Arc::new(Self {
             base_resolver,
-            package_index,
             tuf_authority,
             cache_index,
             package_fetcher,
@@ -95,16 +89,11 @@ impl Resolver {
                     .await
                     .map_err(Error::PackageFetcher)
             }
-            LookupSource::Local(cleanup_guard) => {
-                let res = self
-                    .open_packages
-                    .get_or_insert(pkg_id, None)
-                    .await
-                    .map_err(|source| Error::CreatingRootDir { source, pkg_id });
-                // Explicitly drop to guarantee it lives across open package insertion.
-                drop(cleanup_guard);
-                res
-            }
+            LookupSource::Local => self
+                .open_packages
+                .get_or_insert(pkg_id, None)
+                .await
+                .map_err(|source| Error::CreatingRootDir { source, pkg_id }),
         }
     }
 
@@ -118,25 +107,11 @@ impl Resolver {
         let () = match self.base_resolver.lookup(url) {
             Ok(pkg_id) => {
                 inspect.record_string("authority", "base");
-                return Ok((pkg_id, LookupSource::Local(None)));
+                return Ok((pkg_id, LookupSource::Local));
             }
             Err(crate::base_package_resolver::Error::PackageNotInIndex) => (),
             Err(e) => return Err(Error::BaseResolver(e)),
         };
-
-        // `CleanupGuard` keeps the resolved package protected from GC even if `SetUpgradableUrls`
-        // replaces its URL before `resolve` inserts it into `open_packages`.
-        if let Some((hash, cleanup_guard)) =
-            self.package_index.open_upgradable(url.as_unpinned()).await
-        {
-            if url.hash().is_some() {
-                return Err(Error::PinnedUpgradablePackage);
-            }
-            inspect.record_string("authority", "upgradable");
-            return Ok((hash, LookupSource::Local(Some(cleanup_guard))));
-        }
-
-        // TODO(https://fxbug.dev/542690903): Add eager package support.
 
         let (tuf_err, deprecated_fallback) = match self
             .tuf_authority
@@ -176,7 +151,7 @@ impl Resolver {
         }
         let () = log_slow_cache_fallback(start_mono, url);
         inspect.record_string("authority", "cache");
-        Ok((pkg_id, LookupSource::Local(None)))
+        Ok((pkg_id, LookupSource::Local))
     }
 
     pub(crate) async fn serve_toolbox_resolver_request_stream(
@@ -343,9 +318,6 @@ pub(crate) enum Error {
     #[error("forwarding to base resolver")]
     BaseResolver(#[source] crate::base_package_resolver::Error),
 
-    #[error("upgradable packages must not be pinned")]
-    PinnedUpgradablePackage,
-
     #[error("connecting to authority")]
     ConnectToAuthority(#[source] anyhow::Error),
 
@@ -379,7 +351,6 @@ impl From<&Error> for fidl_fuchsia_component_resolution::ResolverError {
         match err {
             InvalidUrl(_) => Err::InvalidArgs,
             BaseResolver(e) => e.into(),
-            PinnedUpgradablePackage => Err::InvalidArgs,
             ConnectToAuthority(_) => Err::Io,
             AuthorityFidl(_) => Err::Io,
             Authority(e) => authority_to_component_resolve_err(e),
@@ -413,7 +384,6 @@ impl From<&Error> for fpkg::ResolveError {
         match err {
             InvalidUrl(_) => Err::InvalidUrl,
             BaseResolver(e) => e.into(),
-            PinnedUpgradablePackage => Err::InvalidUrl,
             ConnectToAuthority(_) => Err::Io,
             AuthorityFidl(_) => Err::Io,
             Authority(e) => fpkg_ext::errors::authority_to_resolve_err(e),
@@ -429,16 +399,15 @@ enum LookupSource {
     /// Package blobs may not all be present in local storage and can be fetched from this HTTP
     /// blob directory.
     Remote(http::Uri),
-    /// Package blobs are guaranteed to be present in local storage. Holds an optional
-    /// `CleanupGuard` keeping an upgradable package protected from GC until opened.
-    Local(Option<crate::index::CleanupGuard>),
+    /// Package blobs are guaranteed to be present in local storage.
+    Local,
 }
 
 impl LookupSource {
     fn blob_source(&self) -> Option<&http::Uri> {
         match self {
             Self::Remote(uri) => Some(uri),
-            Self::Local(_) => None,
+            Self::Local => None,
         }
     }
 }
@@ -458,148 +427,5 @@ fn internal_to_toolbox_error(err: fpkg::ResolveError) -> fpkg_resolution::Resolv
         UnavailableRepoMetadata => Err::UnavailableRepoMetadata,
         InvalidUrl => Err::InvalidUrl,
         InvalidContext => Err::InvalidContext,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::{
-        expect_get_vmo_async, get_meta_far, next_get_vmo_async, respond_get_vmo,
-    };
-    use fidl_fuchsia_fxfs as ffxfs;
-    use fuchsia_async as fasync;
-    use std::collections::{HashMap, HashSet};
-    use std::pin::pin;
-    use std::task::Poll;
-
-    async fn read_protected_blobs(
-        package_index: &PackageIndex,
-        initialized: crate::index::UpgradablePackagesInitialized,
-        blob_reader_stream: &mut ffxfs::BlobReaderRequestStream,
-        meta_fars: &HashMap<fuchsia_hash::Hash, Vec<u8>>,
-    ) -> HashSet<fuchsia_hash::Hash> {
-        let gc_guard = package_index.acquire_gc_lock(initialized).await;
-        let mut protected_blobs_future = pin!(gc_guard.protected_blobs());
-        loop {
-            if let Poll::Ready(blobs) =
-                fasync::TestExecutor::poll_until_stalled(&mut protected_blobs_future).await
-            {
-                return blobs;
-            }
-            let (blob_hash, responder) = next_get_vmo_async(blob_reader_stream).await;
-            respond_get_vmo(responder, &meta_fars[&blob_hash]);
-        }
-    }
-
-    #[fuchsia::test(allow_stalls = false)]
-    async fn resolve_keeps_replaced_upgradable_package_protected_until_opened() {
-        let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
-        let base_index = Arc::new(crate::BaseIndex::new_test_only(HashSet::new(), []));
-        let cache_index = Arc::new(crate::CacheIndex::new_test_only(HashSet::new(), []));
-        let package_index =
-            Arc::new(PackageIndex::new(blobfs.clone(), Some(Arc::clone(&cache_index))));
-
-        let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-        let (root_dir_factory, open_packages) =
-            crate::root_dir::new(bootfs, blobfs.clone()).await.unwrap();
-
-        let authenticator = context_authenticator::ContextAuthenticator::new();
-        let scope = vfs::execution_scope::ExecutionScope::new();
-        let base_resolver = crate::base_package_resolver::Resolver::new(
-            Arc::clone(&base_index),
-            authenticator.clone(),
-            open_packages.clone(),
-            scope.clone(),
-        );
-        let inspector = finspect::Inspector::default();
-        let package_fetcher = crate::package_fetcher::PackageFetcher::new(
-            Arc::clone(&package_index),
-            blobfs,
-            crate::blob_fetcher::BlobFetcher::new_closed(),
-            root_dir_factory,
-            open_packages.clone(),
-            inspector.root().create_child("package_fetcher"),
-        );
-        let executability_decider = crate::executability::Decider::new(
-            system_image::ExecutabilityRestrictions::Enforce,
-            Arc::clone(&base_index),
-        );
-        let resolver = Resolver::new(
-            base_resolver,
-            Arc::clone(&package_index),
-            fidl_connector::ServiceReconnector::<fpkg::AuthorityMarker>::new(),
-            cache_index,
-            package_fetcher,
-            authenticator,
-            open_packages.clone(),
-            executability_decider,
-            scope,
-            inspector.root().create_child("resolver"),
-        );
-
-        let url: AbsolutePackageUrl = "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
-        let old_content = fuchsia_hash::Hash::from([1u8; 32]);
-        let old_meta = fuchsia_hash::Hash::from([2u8; 32]);
-        let old_meta_bytes = get_meta_far("upgradable", [old_content], []);
-
-        let new_content = fuchsia_hash::Hash::from([3u8; 32]);
-        let new_meta = fuchsia_hash::Hash::from([4u8; 32]);
-        let new_meta_bytes = get_meta_far("upgradable", [new_content], []);
-
-        let meta_fars =
-            HashMap::from([(old_meta, old_meta_bytes.clone()), (new_meta, new_meta_bytes)]);
-
-        package_index
-            .set_upgradable_urls(
-                vec![fpkg::PackageUrl { url: format!("{url}?hash={old_meta}") }],
-                &base_index,
-            )
-            .await
-            .unwrap();
-        let initialized = package_index.wait_until_upgradable_packages_initialized().await;
-
-        // Start resolving `url`; `Resolver::resolve` obtains a `CleanupGuard` for `old_meta` and
-        // pauses inside `open_packages.get_or_insert` while reading `old_meta` from `BlobReader`.
-        let mut resolve_future = pin!(resolver.resolve(&url));
-        assert!(fasync::TestExecutor::poll_until_stalled(&mut resolve_future).await.is_pending());
-        let get_old_meta_responder = expect_get_vmo_async(&mut blob_reader_stream, old_meta).await;
-
-        // Replace `url` with `new_meta` before `resolve_future` inserts `old_meta` into
-        // `open_packages`.
-        package_index
-            .set_upgradable_urls(
-                vec![fpkg::PackageUrl { url: format!("{url}?hash={new_meta}") }],
-                &base_index,
-            )
-            .await
-            .unwrap();
-        assert!(open_packages.list().is_empty());
-
-        // `cleanup_guard` held inside `Resolver::resolve` keeps `old_meta` and `old_content`
-        // protected in `PackageIndex` alongside `new_meta` and `new_content`.
-        assert_eq!(
-            read_protected_blobs(&package_index, initialized, &mut blob_reader_stream, &meta_fars)
-                .await,
-            HashSet::from([old_meta, old_content, new_meta, new_content])
-        );
-
-        // Complete the `BlobReader` request so `Resolver::resolve` inserts `old_meta` into
-        // `open_packages` and drops `cleanup_guard` upon returning.
-        respond_get_vmo(get_old_meta_responder, &old_meta_bytes);
-        let old_root_dir = resolve_future.await.unwrap();
-        assert_eq!(*old_root_dir.hash(), old_meta);
-        assert_eq!(
-            open_packages.list().into_iter().map(|dir| *dir.hash()).collect::<Vec<_>>(),
-            vec![old_meta]
-        );
-
-        // Once `Resolver::resolve` returns, `PackageIndex` only protects `new_meta` (while
-        // `old_meta` remains protected via `open_packages` until `old_root_dir` is dropped).
-        assert_eq!(
-            read_protected_blobs(&package_index, initialized, &mut blob_reader_stream, &meta_fars)
-                .await,
-            HashSet::from([new_meta, new_content])
-        );
     }
 }
