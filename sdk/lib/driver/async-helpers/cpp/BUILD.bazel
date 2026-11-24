@@ -24,9 +24,16 @@ cc_library(
         "include",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        "@fuchsia_sdk//pkg/async-cpp",
-        "@fuchsia_sdk//pkg/driver_runtime_cpp",
-        "@fuchsia_sdk//pkg/fit",
-    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/driver/runtime:driver_runtime_cpp",
+            "//sdk/lib/fit",
+        ],
+        "//conditions:default": [
+            "@fuchsia_sdk//pkg/async-cpp",
+            "@fuchsia_sdk//pkg/driver_runtime_cpp",
+            "@fuchsia_sdk//pkg/fit",
+        ],
+    }),
 )

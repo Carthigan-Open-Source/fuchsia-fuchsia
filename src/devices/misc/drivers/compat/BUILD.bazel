@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "api.cc",
+        "compat_driver_server.cc",
+        "compat_driver_server.h",
+        "composite_node_spec_util.h",
+        "device.cc",
+        "device.h",
+        "driver.cc",
+        "driver.h",
+        "simple_binding.cc",
+        "simple_binding.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/fidl:devfs_fidl",
+        "//src/devices/lib/log",
+        "//src/lib/driver_symbols",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/promise/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/bind/fuchsia.platform:fuchsia.platform_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    alwayslink = True,
+)
+
+# Packaged as `driver/compat.so` by deprecated_do_not_use_legacy_dfv1_driver_component().
+cc_driver(
+    name = "driver",
+    additional_linker_inputs = [":compat.ld"],
+    linkopts = ["-Wl,--version-script=$(location :compat.ld)"],
+    output_name = "compat",
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [":lib"],
+)

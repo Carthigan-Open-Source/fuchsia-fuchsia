@@ -2,9 +2,51 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_cc//cc:defs.bzl", "cc_import")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load(
+    "//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl",
+    "DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "driver_impl",
+    srcs = ["api.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/ddk"],
+    alwayslink = True,
+)
+
+fx_cc_shared_library(
+    name = "driver_shlib",
+    shared_lib_name = "libdriver.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":driver_impl"],
+)
+
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+# New Fuchsia drivers must use `cc_driver()` or `rust_driver()`. Only existing
+# legacy drivers in `//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl` may
+# depend on this target.
+cc_import(
+    name = "driver",
+    interface_library = ":driver_shlib",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY,
+)
 
 # LINT.IfChange
 cc_link_stub_from_ifs_file(

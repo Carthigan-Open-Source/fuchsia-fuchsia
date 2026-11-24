@@ -24,6 +24,7 @@ shared_library("driver") {
   #
   # Please allowlist entire directories rather than individual targets as it
   # requires less allowlist churn over time.
+  # LINT.IfChange(legacy_dfv1_allowlist)
   visibility = [
     "//examples/drivers/driver_test_realm/sample_driver:*",
     "//examples/drivers/simple/dfv1:*",
@@ -240,6 +241,8 @@ shared_library("driver") {
     "//tools/create/goldens/my-driver-cpp:*",
     "//vendor/*",
   ]
+
+  # LINT.ThenChange(//build/bazel/rules/drivers/legacy_dfv1_allowlist.bzl:legacy_dfv1_allowlist)
 }
 
 # LINT.IfChange

@@ -36,6 +36,24 @@ fidl_library(
     ],
 )
 
+# Fuchsia platform C++ bindings for non-SDK targets.
+# @bazel2gn:skip
+fidl_library(
+    name = "fuchsia.driver.compat_in_tree",
+    srcs = [
+        "compat.fidl",
+    ],
+    enable_cpp = True,
+    enable_hlcpp = False,
+    enable_rust = False,
+    enable_rust_next = False,
+    library_name = "fuchsia.driver.compat",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//zircon/vdso/zx",
+    ],
+)
+
 # @bazel2gn:skip
 fuchsia_fidl_library(
     name = "fuchsia.driver.compat_sdk",
@@ -59,10 +77,7 @@ fuchsia_fidl_library(
 # @bazel2gn:skip
 fuchsia_cc_library(
     name = "fuchsia.driver.compat_cpp",
-    target_compatible_with = [
-        "@platforms//os:fuchsia",
-        "//build/bazel/platforms:fuchsia_artifacts_build_with_sdk_rules",
-    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//sdk/lib/driver/compat/cpp:__pkg__",
         "//src/connectivity:__subpackages__",
@@ -73,5 +88,8 @@ fuchsia_cc_library(
         "//vendor/google:__subpackages__",
         "//zircon/third_party:__subpackages__",
     ],
-    deps = [":fuchsia.driver.compat_sdk_cpp"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [":fuchsia.driver.compat_sdk_cpp"],
+        "//conditions:default": [":fuchsia.driver.compat_in_tree_cpp"],
+    }),
 )

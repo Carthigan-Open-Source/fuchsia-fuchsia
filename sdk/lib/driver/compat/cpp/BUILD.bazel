@@ -38,11 +38,20 @@ cc_library(
         "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
         "//sdk/lib/driver/async-helpers/cpp",
         "//src/devices/bind/fuchsia:fuchsia_cc",
-        "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-        "@fuchsia_sdk//pkg/component_incoming_cpp",
-        "@fuchsia_sdk//pkg/component_outgoing_cpp",
-        "@fuchsia_sdk//pkg/driver_component_cpp",
-    ],
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/component/outgoing/cpp",
+            "//sdk/lib/driver/component/cpp",
+        ],
+        "//conditions:default": [
+            "@fuchsia_sdk//fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+            "@fuchsia_sdk//pkg/component_incoming_cpp",
+            "@fuchsia_sdk//pkg/component_outgoing_cpp",
+            "@fuchsia_sdk//pkg/driver_component_cpp",
+        ],
+    }),
 )
 
 cc_library(
@@ -57,7 +66,12 @@ cc_library(
         "include",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        "@fuchsia_sdk//pkg/driver_logging_cpp",
-    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/driver/logging/cpp",
+        ],
+        "//conditions:default": [
+            "@fuchsia_sdk//pkg/driver_logging_cpp",
+        ],
+    }),
 )
