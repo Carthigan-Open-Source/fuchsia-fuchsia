@@ -24,6 +24,8 @@ fidl_library(
         "//src/storage/fxfs:__subpackages__",
         "//src/sys/component_manager:__subpackages__",
         "//src/sys/lib/elf_runner:__subpackages__",
+        "//src/sys/pkg/bin/pkg-cache:__subpackages__",
+        "//src/sys/pkg/tests/pkg-cache:__subpackages__",
     ],
     deps = [
         "//zircon/vdso/zx",

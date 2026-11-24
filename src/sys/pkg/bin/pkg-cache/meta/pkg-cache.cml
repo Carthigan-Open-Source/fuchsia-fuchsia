@@ -102,11 +102,13 @@
             availability: "optional",
         },
         {
-            // `BlobReader` is used when backed by blobfs; `Mapper`, `MappingProvider`, and
-            // `RoleManager` (`fuchsia.storage.blob.delivery` thread role) are used by
-            // `blob_pager_and_verifier` when driver-assisted blob paging is enabled.
+            // `BlobReader` is used when backed by blobfs; when driver-assisted blob paging is
+            // enabled, `Mapper`, `MappingProvider`, and `RoleManager`
+            // (`fuchsia.storage.blob.delivery` thread role) are used by `blob_pager_and_verifier`,
+            // and `PagerStatsSink` is used by `pkg-cache` to export its page fault stats.
             protocol: [
                 "fuchsia.fxfs.BlobReader",
+                "fuchsia.memory.attribution.PagerStatsSink",
                 "fuchsia.scheduler.RoleManager",
                 "fuchsia.storage.block.Mapper",
                 "fuchsia.storage.mapping.MappingProvider",

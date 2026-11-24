@@ -54,8 +54,10 @@ use fuchsia_merkle::{BLOCK_SIZE, MerkleVerifier, ReadSizedMerkleVerifier};
 use fuchsia_sync::Mutex;
 use futures::TryStreamExt as _;
 use linked_hash_map::LinkedHashMap;
+use refaults_vmo::{AtomicBitVec, PageFaultCounter};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 use storage_ptr_slice::PtrByteSlice;
 use storage_units::page_size;
@@ -64,6 +66,11 @@ use zx;
 /// Default maximum number of unreferenced blobs retained in the LRU cache, matching Fxfs's
 /// `DIRENT_CACHE_LIMIT`.
 const DEFAULT_CACHE_CAPACITY: usize = 2000;
+
+/// Maximum allowed logical size of a child VMO created via `MapperSession::CreateVmo` (16 GiB).
+/// Bounds the per-page `AtomicBitVec` allocation to 512 KiB so an invalid or corrupted size cannot
+/// OOM the process.
+const MAX_CHILD_VMO_SIZE: u64 = 16 * 1024 * 1024 * 1024;
 
 // A `fuchsia_async::PacketReceiver` that watches for a VMO to reach zero children and triggers
 // cache eviction.
@@ -116,6 +123,9 @@ struct CachedBlob {
     registration: fasync::ReceiverRegistration<ZeroChildrenReceiver>,
     // Merkle tree verifier, initialised once the driver delivers the blob's leaf hashes.
     merkle_verifier: OnceLock<ReadSizedMerkleVerifier>,
+    // Tracks which pages have been supplied at least once to distinguish first-time page faults
+    // from refaults while the blob remains cached.
+    pages_supplied: AtomicBitVec,
 }
 
 impl CachedBlob {
@@ -178,6 +188,9 @@ struct ChildVmo {
     parent_key: u64,
     vmo: zx::Vmo,
     len: u64,
+    // Tracks which pages have been supplied at least once to distinguish first-time page faults
+    // from refaults.
+    pages_supplied: AtomicBitVec,
 }
 
 struct CacheState {
@@ -263,6 +276,7 @@ impl PendingEntry {
         let zero_children_receiver = ZeroChildrenReceiver { blob: OnceLock::new() };
         let zero_children_registration =
             fasync::EHandle::local().register_receiver(zero_children_receiver);
+        let pages_supplied = AtomicBitVec::new(page_size().align_up_to_blocks(size));
 
         let (cached, event) = {
             let mut state = self.cache.state.lock();
@@ -288,6 +302,7 @@ impl PendingEntry {
                 len: size,
                 registration: zero_children_registration,
                 merkle_verifier,
+                pages_supplied,
             });
 
             cached
@@ -380,6 +395,7 @@ pub(crate) struct Cache {
     // Leader-follower queue for servicing `ChildInlineTail` commands so at most one delivery worker
     // thread ever blocks on an evicted or unsupplied parent VMO page.
     inline_tail_queue: Mutex<InlineTailQueue>,
+    page_fault_counter: PageFaultCounter,
 }
 
 const MAX_POOLED_TRANSFER_VMOS: usize = 8;
@@ -397,6 +413,7 @@ impl Cache {
         delivery_vmo: zx::Vmo,
         scope: fasync::ScopeHandle,
         cache_capacity: usize,
+        page_fault_counter: PageFaultCounter,
     ) -> Self {
         Self {
             state: Mutex::new(CacheState::default()),
@@ -408,6 +425,7 @@ impl Cache {
             cache_capacity,
             transfer_vmos: Mutex::new(Vec::new()),
             inline_tail_queue: Mutex::new(InlineTailQueue::default()),
+            page_fault_counter,
         }
     }
 
@@ -440,7 +458,13 @@ impl Cache {
     // Registers a pager-backed child VMO (`child_key`) with logical byte size `len` under the
     // parent blob `parent_key`.
     fn register_child_vmo(&self, parent_key: u64, child_key: u64, vmo: zx::Vmo, len: u64) {
-        self.state.lock().child_vmos.insert(child_key, Arc::new(ChildVmo { parent_key, vmo, len }));
+        let child_vmo = Arc::new(ChildVmo {
+            parent_key,
+            vmo,
+            len,
+            pages_supplied: AtomicBitVec::new(page_size().align_up_to_blocks(len)),
+        });
+        self.state.lock().child_vmos.insert(child_key, child_vmo);
     }
 
     // Removes the child VMO registered under `child_key`.
@@ -481,6 +505,22 @@ impl Cache {
         let mut pool = self.transfer_vmos.lock();
         if pool.len() < MAX_POOLED_TRANSFER_VMOS {
             pool.push(vmo);
+        }
+    }
+
+    // Updates `self.page_fault_counter` for the pages in `range`, using `pages_supplied` to count
+    // how many of the supplied pages were already supplied at least once before (refaults).
+    fn record_page_fault_metrics(&self, pages_supplied: &AtomicBitVec, range: Range<u64>) {
+        let page_size = page_size();
+        let start_page = range.start / page_size;
+        let end_page = range.end / page_size;
+        let num_pages = end_page.saturating_sub(start_page);
+        if num_pages > 0 {
+            let refaulted_pages = pages_supplied.test_and_set_range(start_page, end_page);
+            self.page_fault_counter.increment_faults(num_pages, Ordering::Relaxed);
+            if refaulted_pages > 0 {
+                self.page_fault_counter.increment_refaults(refaulted_pages, Ordering::Relaxed);
+            }
         }
     }
 
@@ -625,6 +665,7 @@ impl Cache {
                 &page[..copy_len],
             )
             .context("Failed to supply inline tail page")?;
+            self.record_page_fault_metrics(&child_vmo.pages_supplied, child_range.clone());
             Ok(())
         })();
 
@@ -911,14 +952,16 @@ impl<'a> ChildPagesDelivery<'a> {
     // Supplies `self.child_range()` in `self.child_vmo` from `source_vmo` at `source_offset` and
     // clears `self.status` so `Drop` does not report a pager failure.
     fn supply_pages(&mut self, source_vmo: &zx::Vmo, source_offset: u64) -> Result<(), Error> {
+        let child_range = self.child_range();
         match self.cache.pager.supply_pages(
             &self.child_vmo.vmo,
-            self.child_range(),
+            child_range.clone(),
             source_vmo,
             source_offset,
         ) {
             Ok(()) => {
                 self.status = None;
+                self.cache.record_page_fault_metrics(&self.child_vmo.pages_supplied, child_range);
                 Ok(())
             }
             Err(status) => {
@@ -1066,6 +1109,7 @@ impl delivery::DeliveryQueueProvider for Cache {
             self.report_pager_failure(&cached_blob.vmo, chunk_range, e);
             bail!("Failed to supply pages: {e:?}");
         }
+        self.record_page_fault_metrics(&cached_blob.pages_supplied, chunk_range);
 
         Ok(())
     }
@@ -1199,6 +1243,11 @@ impl BlobPagerAndVerifier {
         self.cache.delivery_vmo()
     }
 
+    /// Returns a reference to the [`PageFaultCounter`] tracking page fault and refault statistics.
+    pub fn page_fault_counter(&self) -> &PageFaultCounter {
+        &self.cache.page_fault_counter
+    }
+
     /// Evicts all unreferenced blobs from the internal LRU cache.
     pub fn clear_cache(&self) {
         let evicted = {
@@ -1297,6 +1346,8 @@ impl BlobPagerAndVerifier {
 
         let scope = fasync::Scope::new();
         let scope_handle = scope.to_handle();
+        let page_fault_counter =
+            PageFaultCounter::new().context("Failed to create PageFaultCounter")?;
         let cache = Arc::new(Cache::new(
             mapping_session,
             pager,
@@ -1304,6 +1355,7 @@ impl BlobPagerAndVerifier {
             delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?,
             scope_handle,
             cache_capacity,
+            page_fault_counter,
         ));
         let _delivery_processor =
             delivery::DeliveryQueueProcessor::spawn(receiver, cache.clone(), delivery_vmo)?;
@@ -1394,6 +1446,10 @@ impl BlobPagerAndVerifier {
             while let Ok(Some(request)) = stream.try_next().await {
                 match request {
                     fblock::MapperSessionRequest::CreateVmo { size, options: _, responder } => {
+                        if size > MAX_CHILD_VMO_SIZE {
+                            let _ = responder.send(Err(zx::Status::OUT_OF_RANGE.into_raw()));
+                            continue;
+                        }
                         let key = cache.state.lock().generate_key();
                         let res = pager
                             .create_vmo(zx::VmoOptions::empty(), &child_port, key, size)
@@ -1486,8 +1542,8 @@ impl BlobPagerAndVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::TryStreamExt;
-    use futures::channel::oneshot;
+    use futures::channel::{mpsc, oneshot};
+    use futures::{StreamExt as _, TryStreamExt};
     use mapping::{DeliveryCommand, RawDeliveryCommand};
     use test_case::test_case;
     use vmo_fifo::{Alignment, SyncSender};
@@ -3047,6 +3103,17 @@ mod tests {
         let parent_key = child_key_rx.await.expect("failed to receive parent_key");
         assert_eq!(parent_key, TEST_VMO_KEY);
 
+        // Oversized child VMOs must be rejected before creating a VMO or allocating a bitvec.
+        for oversized in [MAX_CHILD_VMO_SIZE + 1, u64::MAX] {
+            assert_eq!(
+                client_proxy
+                    .create_vmo(oversized, fblock::CreateVmoOptions::empty())
+                    .await
+                    .expect("oversized create_vmo fidl failed"),
+                Err(zx::Status::OUT_OF_RANGE.into_raw()),
+            );
+        }
+
         let (child_key, _child_vmo) = client_proxy
             .create_vmo(4096, fblock::CreateVmoOptions::empty())
             .await
@@ -3855,8 +3922,15 @@ mod tests {
 
         let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
         let port = zx::Port::create();
-        let cache =
-            Arc::new(Cache::new(mapping_session, pager, port, delivery_vmo, scope.to_handle(), 0));
+        let cache = Arc::new(Cache::new(
+            mapping_session,
+            pager,
+            port,
+            delivery_vmo,
+            scope.to_handle(),
+            0,
+            PageFaultCounter::new().expect("PageFaultCounter::new failed"),
+        ));
 
         let paged_vmo = cache.open_vmo(&valid_root).await.expect("open_vmo failed");
         cache
@@ -4329,5 +4403,328 @@ mod tests {
                 40 * 1024,
             )
             .expect("40 KiB V2 chunk at offset 40 KiB should verify with BLOCK_SIZE fallback");
+    }
+
+    #[fuchsia::test]
+    async fn test_page_fault_and_refault_metrics() {
+        let page_size = page_size().get() as usize;
+        let pages_per_block = (BLOCK_SIZE / page_size) as u64;
+        // Use an unaligned blob size (3 Merkle blocks + 100 bytes = 7 pages on 4 KiB pages) to
+        // exercise `align_up_to_blocks` and `bounded_range` clamping on the final partial page.
+        let blob_size = (3 * BLOCK_SIZE + 100) as u64;
+        let blob_data: Vec<u8> =
+            (0..blob_size as usize).map(|i| ((i / page_size) as u8).wrapping_add(1)).collect();
+        let (root, leaf_hashes) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        let valid_root: [u8; 32] = root.into();
+        let valid_leaves: Vec<u8> =
+            leaf_hashes.iter().flat_map(|hash| hash.as_bytes().iter().copied()).collect();
+
+        let (mapping_session, mut session_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingSessionMarker>();
+        let (opened_tx, mut opened_rx) = mpsc::unbounded();
+        let (closed_tx, mut closed_rx) = mpsc::unbounded();
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            while let Some(request) = session_stream.try_next().await.expect("try_next failed") {
+                match request {
+                    fmapping::MappingSessionRequest::Open { key, identifier, responder } => {
+                        assert_eq!(identifier, valid_root);
+                        let _ = opened_tx.unbounded_send(key);
+                        responder.send(Ok(blob_size)).expect("Open responder send failed");
+                    }
+                    fmapping::MappingSessionRequest::Close { key, responder } => {
+                        responder.send(Ok(())).expect("Close responder send failed");
+                        let _ = closed_tx.unbounded_send(key);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Drive `Cache` synchronously via `vmo_fifo::Receiver` without background worker threads so
+        // fault and refault counter updates are immediately observable with no polling or races.
+        let delivery_vmo =
+            zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).expect("create delivery VMO failed");
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery VMO for sender failed"),
+            storage_units::page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery VMO for receiver failed"),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let pager =
+            Arc::new(zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create failed"));
+        let port = zx::Port::create();
+        let cache = Arc::new(Cache::new(
+            mapping_session,
+            pager,
+            port,
+            delivery_vmo,
+            scope.to_handle(),
+            0,
+            PageFaultCounter::new().expect("PageFaultCounter::new failed"),
+        ));
+
+        let counter = &cache.page_fault_counter;
+        let assert_counts = |expected_faults: u64, expected_refaults: u64| {
+            assert_eq!(counter.read_faults(Ordering::Relaxed), expected_faults);
+            assert_eq!(counter.read_refaults(Ordering::Relaxed), expected_refaults);
+        };
+        assert_counts(0, 0);
+
+        let paged_vmo = cache.open_vmo(&valid_root).await.expect("open_vmo failed");
+        let first_key = opened_rx.next().await.expect("expected first open key");
+        cache
+            .register_blob(first_key, PtrByteSlice::from(&valid_leaves[..]), BLOCK_SIZE)
+            .expect("register_blob failed");
+
+        let deliver_data = |sender: &mut SyncSender<RawDeliveryCommand>,
+                            key: u64,
+                            target_offset: u64,
+                            data: &[u8]|
+         -> Result<(), Error> {
+            let mut payload = sender.reserve_payload(data.len()).expect("reserve_payload failed");
+            payload.data().copy_from_slice(data);
+            let offset = payload.offset();
+            payload
+                .commit(
+                    DeliveryCommand::Data { key, target_offset, length: data.len() as u32, offset }
+                        .into(),
+                )
+                .expect("commit Data failed");
+            let msg = receiver.claim().expect("claim Data failed");
+            let DeliveryCommand::Data { key, target_offset, length, offset } =
+                DeliveryCommand::try_from(*msg).expect("decode Data failed")
+            else {
+                panic!("expected Data command");
+            };
+            cache.deliver_pages(
+                UnverifiedPages::new(msg, key, target_offset, offset, length)
+                    .expect("UnverifiedPages::new failed"),
+            )
+        };
+
+        let deliver_child_data = |sender: &mut SyncSender<RawDeliveryCommand>,
+                                  parent_offset: u64,
+                                  parent_data: Option<&[u8]>,
+                                  child_key: u64,
+                                  child_target_offset: u64,
+                                  in_chunk_offset: u32,
+                                  child_length: u32|
+         -> Result<(), Error> {
+            match parent_data {
+                Some(data) => {
+                    let mut payload =
+                        sender.reserve_payload(data.len()).expect("reserve_payload failed");
+                    payload.data().copy_from_slice(data);
+                    let offset = payload.offset();
+                    payload
+                        .commit(
+                            DeliveryCommand::ChildData {
+                                parent_offset,
+                                offset,
+                                length: data.len() as u32,
+                                child_key,
+                                child_target_offset,
+                                in_chunk_offset,
+                                child_length,
+                            }
+                            .into(),
+                        )
+                        .expect("commit ChildData failed");
+                }
+                None => {
+                    sender
+                        .push(
+                            DeliveryCommand::ChildData {
+                                parent_offset,
+                                offset: 0,
+                                length: 0,
+                                child_key,
+                                child_target_offset,
+                                in_chunk_offset,
+                                child_length,
+                            }
+                            .into(),
+                        )
+                        .expect("push sparse ChildData failed");
+                }
+            }
+            let msg = receiver.claim().expect("claim ChildData failed");
+            let DeliveryCommand::ChildData {
+                parent_offset,
+                offset,
+                length,
+                child_key,
+                child_target_offset,
+                in_chunk_offset,
+                child_length,
+            } = DeliveryCommand::try_from(*msg).expect("decode ChildData failed")
+            else {
+                panic!("expected ChildData command");
+            };
+            cache.deliver_child_pages(delivery::ChildData::new(
+                msg,
+                parent_offset,
+                offset,
+                length,
+                child_key,
+                child_target_offset,
+                in_chunk_offset,
+                child_length,
+            ))
+        };
+
+        // 1. First-time Data delivery of blocks 0..2 (4 pages): +4 faults, +0 refaults.
+        deliver_data(&mut sender, first_key, 0, &blob_data[0..2 * BLOCK_SIZE])
+            .expect("first Data delivery failed");
+        let mut expected_faults = 2 * pages_per_block;
+        let mut expected_refaults = 0;
+        assert_counts(expected_faults, expected_refaults);
+
+        // 2. Failed Merkle verification on block 2 must not increment faults or refaults.
+        let mut corrupted = blob_data[2 * BLOCK_SIZE..3 * BLOCK_SIZE].to_vec();
+        corrupted[0] ^= 0xff;
+        deliver_data(&mut sender, first_key, (2 * BLOCK_SIZE) as u64, &corrupted)
+            .expect_err("corrupted Data delivery should fail verification");
+        assert_counts(expected_faults, expected_refaults);
+
+        // 3. Non-sparse verified ChildData with an unaligned child_len (2 full pages + 100 bytes =
+        // 3 pages). Delivering a BLOCK_SIZE child slice at page 2 clamps to 1 page and updates only
+        // `child_vmo.pages_supplied`, leaving parent block 2 unsupplied in `cached_blob`.
+        let child_port = zx::Port::create();
+        let child_key = cache.state.lock().generate_key();
+        let child_len = (2 * page_size + 100) as u64;
+        let child_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, child_len)
+            .expect("create child VMO failed");
+        cache.register_child_vmo(
+            first_key,
+            child_key,
+            child_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate child VMO failed"),
+            child_len,
+        );
+
+        let block2_slice = &blob_data[2 * BLOCK_SIZE..3 * BLOCK_SIZE];
+        deliver_child_data(
+            &mut sender,
+            (2 * BLOCK_SIZE) as u64,
+            Some(block2_slice),
+            child_key,
+            (2 * page_size) as u64,
+            0,
+            BLOCK_SIZE as u32,
+        )
+        .expect("verified ChildData delivery failed");
+        expected_faults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        // Re-delivery of verified child page 2: +1 fault, +1 refault.
+        deliver_child_data(
+            &mut sender,
+            (2 * BLOCK_SIZE) as u64,
+            Some(block2_slice),
+            child_key,
+            (2 * page_size) as u64,
+            0,
+            BLOCK_SIZE as u32,
+        )
+        .expect("verified ChildData re-delivery failed");
+        expected_faults += 1;
+        expected_refaults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        // Failed Merkle verification on ChildData must not increment faults or refaults.
+        deliver_child_data(
+            &mut sender,
+            (2 * BLOCK_SIZE) as u64,
+            Some(&corrupted),
+            child_key,
+            (2 * page_size) as u64,
+            0,
+            BLOCK_SIZE as u32,
+        )
+        .expect_err("corrupted ChildData delivery should fail verification");
+        assert_counts(expected_faults, expected_refaults);
+
+        // 4. Overlapping parent Data delivery of 3 blocks starting at block 1, clamped by
+        // `bounded_range` to `page_aligned_size` (blocks 1..3 plus the final partial page).
+        // Only block 1 was supplied to the parent in step 1; block 2 (failed in step 2 and served
+        // only to the child VMO in step 3) and the tail page must not count as parent refaults.
+        {
+            let len = 3 * BLOCK_SIZE;
+            let remaining = blob_data.len() - BLOCK_SIZE;
+            let mut buf = vec![0u8; len];
+            buf[..remaining].copy_from_slice(&blob_data[BLOCK_SIZE..]);
+            deliver_data(&mut sender, first_key, BLOCK_SIZE as u64, &buf)
+                .expect("overlapping Data delivery failed");
+        }
+        expected_faults += 2 * pages_per_block + 1;
+        expected_refaults += pages_per_block;
+        assert_counts(expected_faults, expected_refaults);
+
+        // 5. Sparse ChildData (length = 0) on child page 0: first fault, then refault.
+        deliver_child_data(&mut sender, 0, None, child_key, 0, 0, page_size as u32)
+            .expect("sparse ChildData delivery failed");
+        expected_faults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        deliver_child_data(&mut sender, 0, None, child_key, 0, 0, page_size as u32)
+            .expect("sparse ChildData re-delivery failed");
+        expected_faults += 1;
+        expected_refaults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        // 6. ChildInlineTail on child page 1 (reading from already-resident parent page 0):
+        // first fault, then refault.
+        let inline_tail = || delivery::ChildInlineTail {
+            parent_byte_offset: 0,
+            child_key,
+            child_target_offset: page_size as u64,
+            tail_length: 64,
+            trace_flow_id: 0,
+        };
+        cache.process_one_inline_tail(inline_tail()).expect("ChildInlineTail delivery failed");
+        expected_faults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        cache.process_one_inline_tail(inline_tail()).expect("ChildInlineTail re-delivery failed");
+        expected_faults += 1;
+        expected_refaults += 1;
+        assert_counts(expected_faults, expected_refaults);
+
+        // 7. Evicting the blob from cache and reopening it starts with fresh refault tracking
+        // (0 additional refaults on the first delivery after reopen).
+        cache.unregister_child_vmo(child_key);
+        drop(child_vmo);
+        drop(paged_vmo);
+        assert_eq!(closed_rx.next().await.expect("expected Close for evicted blob"), first_key);
+        assert!(cache.get_by_key(first_key).is_none());
+
+        let reopened_vmo = cache.open_vmo(&valid_root).await.expect("reopen open_vmo failed");
+        let second_key = opened_rx.next().await.expect("expected reopened key");
+        assert_ne!(second_key, first_key);
+        cache
+            .register_blob(second_key, PtrByteSlice::from(&valid_leaves[..]), BLOCK_SIZE)
+            .expect("register reopened blob failed");
+        deliver_data(&mut sender, second_key, 0, &blob_data[0..BLOCK_SIZE])
+            .expect("Data delivery after reopen failed");
+        expected_faults += pages_per_block;
+        assert_counts(expected_faults, expected_refaults);
+
+        drop(reopened_vmo);
     }
 }

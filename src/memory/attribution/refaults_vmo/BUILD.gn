@@ -47,6 +47,8 @@ rustc_library("refaults_vmo") {
     "//src/storage/fxfs/remote_volume:*",
     "//src/storage/fxfs/test-fxfs:*",
     "//src/storage/fxfs/tools:*",
+    "//src/storage/lib/blob_pager_and_verifier:*",
+    "//src/sys/pkg/tests/pkg-cache:*",
   ]
   deps = [
     "//sdk/rust/zx",

@@ -15,6 +15,7 @@ use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_memory_attribution as fmemory_attribution;
 use fidl_fuchsia_metrics as fmetrics;
 use fidl_fuchsia_pkg as fpkg;
 use fidl_fuchsia_pkg_ext as fpkg_ext;
@@ -655,6 +656,38 @@ where
                 .unwrap();
         }
 
+        let (pager_stats_vmo_tx, pager_stats_vmo_rx) = futures::channel::mpsc::unbounded();
+        {
+            local_child_svc_dir
+                .add_entry(
+                    fmemory_attribution::PagerStatsSinkMarker::PROTOCOL_NAME,
+                    vfs::service::host(
+                        move |mut stream: fmemory_attribution::PagerStatsSinkRequestStream| {
+                            let pager_stats_vmo_tx = pager_stats_vmo_tx.clone();
+                            async move {
+                                while let Some(request) =
+                                    stream.try_next().await.expect("PagerStatsSink stream failed")
+                                {
+                                    match request {
+                                        fmemory_attribution::PagerStatsSinkRequest::SendPagerStats {
+                                            pager_stats_vmo,
+                                            ..
+                                        } => {
+                                            let _ =
+                                                pager_stats_vmo_tx.unbounded_send(pager_stats_vmo);
+                                        }
+                                        fmemory_attribution::PagerStatsSinkRequest::_UnknownMethod {
+                                            ..
+                                        } => {}
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                )
+                .expect("add PagerStatsSink service entry");
+        }
+
         let bootfs_blobs = {
             // The capability is optional, so if there are no bootfs blobs give pkg-cache a broken
             // proxy.
@@ -842,6 +875,7 @@ where
                         )),
                     )
                     .capability(Capability::protocol::<fpkg::AuthorityMarker>())
+                    .capability(Capability::protocol::<fmemory_attribution::PagerStatsSinkMarker>())
                     .from(&service_reflector)
                     .to(&pkg_cache),
             )
@@ -1090,6 +1124,7 @@ where
                 _paver_service: paver_service,
                 _verifier_service: verifier_service,
                 pkg_authority,
+                pager_stats_vmo_rx,
             },
         }
     }
@@ -1117,6 +1152,20 @@ pub struct Mocks {
     _paver_service: Arc<MockPaverService>,
     _verifier_service: Arc<MockHealthVerificationService>,
     pkg_authority: Arc<MockPkgAuthority>,
+    pager_stats_vmo_rx: futures::channel::mpsc::UnboundedReceiver<zx::Vmo>,
+}
+
+impl Mocks {
+    pub async fn wait_for_pager_stats_vmo(&mut self) -> zx::Vmo {
+        self.pager_stats_vmo_rx
+            .next()
+            .await
+            .expect("pkg-cache should send pager stats VMO on startup")
+    }
+
+    pub fn try_take_pager_stats_vmo(&mut self) -> Option<zx::Vmo> {
+        self.pager_stats_vmo_rx.try_recv().ok()
+    }
 }
 
 struct Apps {

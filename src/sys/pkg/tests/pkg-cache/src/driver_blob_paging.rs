@@ -4,12 +4,21 @@
 
 use crate::TestEnv;
 use diagnostics_assertions::assert_data_tree;
+use fuchsia_async as fasync;
 use fuchsia_pkg_testing::PackageBuilder;
+use refaults_vmo::PageFaultCounter;
+use std::sync::atomic::Ordering;
 
 #[fuchsia::test]
 async fn driver_blob_paging_enabled() {
-    let env = TestEnv::builder().fxblob().use_driver_blob_paging(true).build().await;
+    let mut env = TestEnv::builder().fxblob().use_driver_blob_paging(true).build().await;
     env.block_until_started().await;
+
+    let pager_stats_vmo = env.mocks.wait_for_pager_stats_vmo().await;
+    let page_fault_counter = PageFaultCounter::from_vmo_readonly(pager_stats_vmo)
+        .expect("PageFaultCounter::from_vmo_readonly failed");
+    let faults_before = page_fault_counter.read_faults(Ordering::Relaxed);
+    assert_eq!(page_fault_counter.read_refaults(Ordering::Relaxed), 0);
 
     let hierarchy = env.inspect_hierarchy().await;
     assert_data_tree!(
@@ -24,9 +33,11 @@ async fn driver_blob_paging_enabled() {
     );
 
     let content = "hello from driver blob paging".as_bytes();
+    let extra_pages = vec![0xabu8; zx::system_get_page_size() as usize * 8];
     let blob_hash = fuchsia_merkle::root_from_slice(content);
     let pkg = PackageBuilder::new("driver-paged-pkg")
         .add_resource_at("data/hello.txt", content)
+        .add_resource_at("data/pages.bin", extra_pages.as_slice())
         .build()
         .await
         .expect("build package failed");
@@ -80,12 +91,26 @@ async fn driver_blob_paging_enabled() {
         .expect("get_vmo failed");
     assert_eq!(reader_vmo_2.info().expect("reader_vmo_2 info failed").parent_koid, parent_koid);
 
+    assert_eq!(
+        reader_vmo_2.read_to_vec::<u8>(0, content.len() as u64).expect("read_to_vec failed"),
+        content
+    );
+
+    // `BlobPagerAndVerifier` increments the counter right after `zx_pager_supply_pages` unblocks
+    // client reads, so wait for the delivery worker thread to record the faults from paging in the
+    // package blobs (`data/pages.bin` alone spans 8 pages, exceeding the 4 `system_image` startup
+    // pages even if any startup fault was still in flight when `faults_before` was sampled).
+    while page_fault_counter.read_faults(Ordering::Relaxed) < faults_before + 8 {
+        fasync::Timer::new(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(page_fault_counter.read_refaults(Ordering::Relaxed), 0);
+
     env.stop().await;
 }
 
 #[fuchsia::test]
 async fn blob_reader_forwarding() {
-    let env = TestEnv::builder().cpp_blobfs().use_driver_blob_paging(false).build().await;
+    let mut env = TestEnv::builder().cpp_blobfs().use_driver_blob_paging(false).build().await;
     env.block_until_started().await;
 
     let content = "hello from blob reader forwarding".as_bytes();
@@ -103,6 +128,11 @@ async fn blob_reader_forwarding() {
     assert_eq!(
         reader_vmo.read_to_vec::<u8>(0, content.len() as u64).expect("read_to_vec failed"),
         content
+    );
+
+    assert!(
+        env.mocks.try_take_pager_stats_vmo().is_none(),
+        "pkg-cache should not send pager stats VMO when driver blob paging is disabled"
     );
 
     env.stop().await;

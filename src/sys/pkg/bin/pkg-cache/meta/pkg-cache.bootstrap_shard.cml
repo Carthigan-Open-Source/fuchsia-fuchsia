@@ -63,6 +63,14 @@
             availability: "optional",
         },
         {
+            protocol: "fuchsia.memory.attribution.PagerStatsSink",
+            from: "parent",
+            to: "#pkg-cache",
+            dependency: "weak",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
             protocol: [ "fuchsia.kernel.VmexResource" ],
             from: "parent",
             to: "#pkg-cache",

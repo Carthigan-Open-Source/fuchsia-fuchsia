@@ -43,6 +43,8 @@ fidl("fuchsia.memory.attribution") {
     "//src/storage/fxfs/*",
     "//src/sys/component_manager/*",
     "//src/sys/lib/elf_runner/*",
+    "//src/sys/pkg/bin/pkg-cache/*",
+    "//src/sys/pkg/tests/pkg-cache/*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
 }

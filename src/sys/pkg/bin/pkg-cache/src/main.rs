@@ -17,6 +17,7 @@ use fidl_contrib::protocol_connector::ConnectedProtocol;
 use fidl_fuchsia_component_resolution as fcomponent_resolution;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_memory_attribution::PagerStatsSinkMarker;
 use fidl_fuchsia_metrics::{
     MetricEvent, MetricEventLoggerFactoryMarker, MetricEventLoggerProxy, ProjectSpec,
 };
@@ -34,7 +35,7 @@ use fuchsia_inspect as finspect;
 use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use futures::join;
 use futures::prelude::*;
-use log::{error, info};
+use log::{error, info, warn};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -195,6 +196,17 @@ async fn main_inner() -> Result<(), Error> {
 
         info!("Using driver blob paging");
         inspector.root().record_string("driver_blob_paging_status", "active");
+        match connect_to_protocol::<PagerStatsSinkMarker>() {
+            Ok(sink) => match verifier.page_fault_counter().readonly_vmo() {
+                Ok(vmo) => {
+                    if let Err(error) = sink.send_pager_stats(vmo) {
+                        info!(error:?; "Failed to send pager stats");
+                    }
+                }
+                Err(error) => warn!(error:?; "Failed to duplicate PageFaultCounter VMO"),
+            },
+            Err(error) => info!(error:?; "Failed to connect to PagerStatsSink"),
+        }
         if startup_profiling_seconds > 0 {
             verifier
                 .record_and_replay_profile(
