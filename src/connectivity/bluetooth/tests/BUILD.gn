@@ -14,5 +14,6 @@ group("tests") {
     "bt-inspect-integration:bt-inspect-integration-tests",
     "bt-le-integration:bt-le-integration-tests",
     "bt-profile-integration:bt-profile-integration-tests",
+    "bt-snoop-integration:bt-snoop-integration-tests",
   ]
 }
