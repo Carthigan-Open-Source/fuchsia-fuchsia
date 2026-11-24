@@ -30,6 +30,31 @@ default_section="FIRSTPARTY"
 skip_glob = ["**/.venvs/*", "**/third_party/*", "**/*.pyz", "out/*"]
 
 
+# Ruff is used for linting by the `ruff_lint` shac check
+# (//scripts/shac/python.star). Formatting is still done by black, configured
+# above.
+[tool.ruff]
+line-length = 80
+# LINT.IfChange(ruff_target_version)
+target-version = "py314"
+# LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
+# A leading "./" anchors a pattern to this directory; bare names match a
+# directory of that name anywhere in the tree.
+extend-exclude = ["./out", "./prebuilt", "third_party", "*_pb2.py"]
+
+[tool.ruff.lint]
+# Pyflakes (F) flags likely bugs rather than style. Syntax errors are always
+# reported by Ruff regardless of `select`.
+select = ["F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Workflow scripts use top-level await and globals injected by the runner:
+#   F704: yield-outside-function (also covers top-level `await`)
+#   F821: undefined-name
+# (Ruff only accepts rule names instead of codes in preview mode.)
+"**/.agents/workflows/**/*.py" = ["F704", "F821"]
+
+
 [tool.mypy]
 strict = true
 pretty = true
@@ -73,7 +98,9 @@ ignore-missing-imports = ["*"]
 # Hermeticity: don't query a host Python interpreter; type check against the
 # vendored Python (//prebuilt/third_party/python3) on Linux.
 skip-interpreter-query = true
+# LINT.IfChange(pyrefly_python_version)
 python-version = "3.14"
+# LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
 python-platform = "linux"
 
 [tool.pyrefly.errors]

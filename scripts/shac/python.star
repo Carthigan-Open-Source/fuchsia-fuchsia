@@ -88,6 +88,108 @@ def _py_shebangs(ctx):
                 replacements = [want_shebang + "\n"],
             )
 
+def _ruff_byte_col(lines, row, col):
+    """Converts Ruff's 1-based character column to shac's 1-based byte column.
+
+    Args:
+      lines: The lines of the file.
+      row: 1-based line number.
+      col: 1-based character column within that line.
+
+    Returns:
+      The 1-based byte column.
+    """
+    if row > len(lines):
+        return col
+    n = 0
+    for i, cp in enumerate(lines[row - 1].codepoints()):
+        if i >= col - 1:
+            break
+        n += len(cp)
+    return n + 1
+
+def _ruff_lint(ctx):
+    """Lints affected Python files using ruff (https://docs.astral.sh/ruff/).
+
+    Ruff is configured by the [tool.ruff] section of //pyproject.toml.
+
+    Findings are warnings for now, while existing findings are cleaned up.
+
+    Args:
+      ctx: A ctx instance.
+    """
+    py_files = ctx.scm.affected_files(glob = ["*.py", "*.pyi"]).keys()
+    if not py_files:
+        return
+
+    fuchsia_dir = get_fuchsia_dir(ctx)
+    ruff = "%s/prebuilt/third_party/ruff/%s/bin/ruff" % (
+        fuchsia_dir,
+        cipd_platform_name(ctx),
+    )
+
+    diagnostics = []
+
+    # Split up files into batches to avoid exceeding command-line argument
+    # length limit.
+    batch_size = 5000
+    for i in range(0, len(py_files), batch_size):
+        res = os_exec(
+            ctx,
+            [
+                ruff,
+                "check",
+                "--output-format=json",
+                "--exit-zero",
+                "--no-cache",
+                # Use the same rules everywhere, including nested repos and
+                # directories with their own pyproject.toml.
+                "--config",
+                "%s/pyproject.toml" % fuchsia_dir,
+                # Apply the configured exclusions to the paths passed on the
+                # command line too.
+                "--force-exclude",
+                "--",
+            ] + py_files[i:i + batch_size],
+        ).wait()
+        diagnostics.extend(json.decode(res.stdout))
+
+    root = ctx.scm.root + "/"
+    file_lines = {}
+    for diag in diagnostics:
+        filepath = diag["filename"].removeprefix(root)
+        if filepath not in file_lines:
+            file_lines[filepath] = str(ctx.io.read_file(filepath)).split("\n")
+        lines = file_lines[filepath]
+        start = diag["location"]
+        end = diag["end_location"]
+
+        # Offer single-edit safe fixes as replacements. Use the edit's span,
+        # since shac applies replacements to the finding's span.
+        replacements = []
+        fix = diag.get("fix")
+        if fix and fix["applicability"] == "safe" and len(fix["edits"]) == 1:
+            edit = fix["edits"][0]
+            start = edit["location"]
+            end = edit["end_location"]
+            replacements = [edit["content"]]
+
+        msg = "%s: %s" % (diag.get("code") or "syntax-error", diag["message"])
+        if diag.get("url"):
+            msg += "\n\nSee %s" % diag["url"]
+
+        ctx.emit.finding(
+            level = "warning",
+            message = msg,
+            filepath = filepath,
+            line = start["row"],
+            col = _ruff_byte_col(lines, start["row"], start["column"]),
+            end_line = end["row"],
+            end_col = _ruff_byte_col(lines, end["row"], end["column"]),
+            replacements = replacements,
+        )
+
 def register_python_checks():
     shac.register_check(shac.check(_python_format, formatter = True))
     shac.register_check(_py_shebangs)
+    shac.register_check(shac.check(_ruff_lint, name = "ruff_lint"))

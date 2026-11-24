@@ -5,7 +5,13 @@
 # NOTE: This file is included from //build/config/BUILDCONFIG.gn and other
 # .gni files before host_tag and most other variables are defined.
 
+# The Python version targeted by the linter and type checker in
+# //pyproject.toml must match the vendored interpreter.
+# LINT.IfChange(python_version)
 python_version = "3.14"
+
+# LINT.ThenChange(//pyproject.toml:pyrefly_python_version,
+# //pyproject.toml:ruff_target_version)
 python_exe_src = "//prebuilt/third_party/python3/${host_os}-${host_cpu}/bin/python${python_version}"
 python_include_dir =
     "//prebuilt/third_party/python3/${host_os}-${host_cpu}/include"

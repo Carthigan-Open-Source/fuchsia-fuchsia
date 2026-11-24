@@ -32,7 +32,8 @@ BT_FILE_DEPS=(
 )
 
 MOCK_SHAC="prebuilt/tools/shac/shac"
-MOCK_PYTHON3_DIR="prebuilt/third_party/python3/test"
+MOCK_3P_DIR="prebuilt/third_party"
+MOCK_PYTHON3_DIR="${MOCK_3P_DIR}/python3/test"
 BT_MOCKED_TOOLS=(
   "tools/devshell/build"
   "tools/devshell/list-build-artifacts"
@@ -60,6 +61,8 @@ EOF
     readonly PREBUILT_SHAC=\${BT_TEMP_DIR}/${MOCK_SHAC}
     readonly PREBUILT_PYTHON3_DIR=\${BT_TEMP_DIR}/${MOCK_PYTHON3_DIR}
     readonly PREBUILT_PYTHON3=\${BT_TEMP_DIR}/${MOCK_PYTHON3_DIR}/bin/python3
+    readonly PREBUILT_3P_DIR=\${BT_TEMP_DIR}/${MOCK_3P_DIR}
+    readonly HOST_PLATFORM=test
 INNER_EOF
 }
 
