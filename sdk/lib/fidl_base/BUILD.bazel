@@ -18,8 +18,7 @@ fx_cc_library(
     hdrs = ["include/lib/fidl/txn_header.h"],
     includes = ["include"],
     public_configs = [":fidl_base.config"],  # For bazel2gn.
-    # This is only used in GN (by Zircon).
-    visibility = [],  # @bazel2gn:raw_overwrite:[ "//zircon/system/ulib/ldmsg/*" ]
+    visibility = ["//zircon/system/ulib/ldmsg:__subpackages__"],
     deps = ["//src/zircon/lib/zircon"],
     alwayslink = True,
 )

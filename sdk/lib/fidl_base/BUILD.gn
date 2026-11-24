@@ -36,7 +36,10 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("fidl_txn_header") {
   public = [ "include/lib/fidl/txn_header.h" ]
   public_configs = [ ":fidl_base.config" ]
-  visibility = [ "//zircon/system/ulib/ldmsg/*" ]
+  visibility = [
+    ":*",
+    "//zircon/system/ulib/ldmsg/*",
+  ]
   public_deps = [ "//src/zircon/lib/zircon" ]
 }
 
