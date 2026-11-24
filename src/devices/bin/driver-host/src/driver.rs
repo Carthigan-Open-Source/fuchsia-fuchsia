@@ -17,7 +17,7 @@ use fidl_fuchsia_driver_framework as fidl_fdf;
 use fidl_fuchsia_driver_host as fdh;
 use fidl_fuchsia_power_broker::{
     DependencyToken, ElementControlMarker, ElementRunnerMarker, ElementRunnerRequest,
-    LeaseDependency, LeaseSchema, LessorProxy, TopologyProxy,
+    LeaseDependency, LeaseSchema, TopologyProxy,
 };
 use fidl_next::ClientDispatcher;
 use fidl_next_fuchsia_driver_framework as fidl_next_fdf;
@@ -318,12 +318,10 @@ struct DriverInner {
     resume_requester: Option<fdf_env::ResumeRequesterRegistration>,
 }
 
-#[allow(unused)]
 #[derive(Debug)]
 struct PowerElementHandles {
     control: Option<ClientEnd<ElementControlMarker>>,
     runner: Option<ServerEnd<ElementRunnerMarker>>,
-    lessor: LessorProxy,
     element_token: DependencyToken,
     topology: Option<TopologyProxy>,
 }
@@ -396,7 +394,6 @@ impl Driver {
         let fidl_fdf::PowerElementArgs {
             control_client: Some(control_client),
             runner_server: Some(runner_server),
-            lessor_client: Some(lessor_client),
             token: Some(token),
             ..
         } = args
@@ -410,7 +407,6 @@ impl Driver {
                 let for_driver = Some(fidl_fdf::PowerElementArgs {
                     control_client: None,
                     runner_server: Some(runner_server),
-                    lessor_client: Some(lessor_client),
                     token: Some(token),
                     ..Default::default()
                 });
@@ -431,7 +427,6 @@ impl Driver {
                 let power_element = PowerElementState::RuntimeControlled(PowerElementHandles {
                     control: Some(control_client),
                     runner: Some(runner_server),
-                    lessor: lessor_client.into_proxy(),
                     element_token: token,
                     topology,
                 });
@@ -1370,7 +1365,7 @@ mod tests {
     use super::*;
     use fdf::{DispatcherBuilder, OnDriverDispatcher, WakeVectorRegistration};
     use fidl_fuchsia_power_broker::{
-        ElementRunnerProxy, LessorMarker, TopologyMarker, TopologyRequest, TopologyRequestStream,
+        ElementRunnerProxy, TopologyMarker, TopologyRequest, TopologyRequestStream,
     };
     use libasync::OnSignals;
     use std::pin::Pin;
@@ -1398,8 +1393,6 @@ mod tests {
     struct FakePowerBroker {
         topology: TopologyRequestStream,
         runner: ElementRunnerProxy,
-        // Keep the other end of the lessor channel open.
-        _lessor: ServerEnd<LessorMarker>,
     }
 
     impl FakePowerBroker {
@@ -1420,7 +1413,6 @@ mod tests {
     fn create_test_driver(env: &fdf_env::Environment) -> (Arc<Driver>, FakePowerBroker) {
         let (runner_client, runner_server) =
             fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let (lessor, lessor_server) = fidl::endpoints::create_proxy::<LessorMarker>();
         let (topology, topology_stream) =
             fidl::endpoints::create_proxy_and_stream::<TopologyMarker>();
         let hooks = Hooks::new(std::ptr::addr_of!(FAKE_REGISTRATION).cast_mut()).unwrap();
@@ -1439,7 +1431,6 @@ mod tests {
                 power_element: PowerElementState::RuntimeControlled(PowerElementHandles {
                     control: None,
                     runner: Some(runner_server),
-                    lessor,
                     element_token: zx::Event::create(),
                     topology: Some(topology),
                 }),
@@ -1467,11 +1458,8 @@ mod tests {
             inner.dispatcher = Some(dispatcher);
         }
         *driver.runtime_handle.lock() = Some(runtime_handle);
-        let power_broker = FakePowerBroker {
-            topology: topology_stream,
-            runner: runner_client.into_proxy(),
-            _lessor: lessor_server,
-        };
+        let power_broker =
+            FakePowerBroker { topology: topology_stream, runner: runner_client.into_proxy() };
         (driver, power_broker)
     }
 
@@ -1876,17 +1864,14 @@ mod tests {
         assert!(matches!(state, PowerElementState::NoElement));
         assert!(for_driver.is_none());
 
-        // 2. DriverOwned with handles -> DriverOwned, runner and lessor remain in for_driver
+        // 2. DriverOwned with handles -> DriverOwned, runner and token remain in for_driver
         let (control_client, _control_server) =
             fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
         let (_runner_client, runner_server) =
             fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let (lessor_client, _lessor_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::LessorMarker>();
         let pe_args = fidl_fdf::PowerElementArgs {
             control_client: Some(control_client),
             runner_server: Some(runner_server),
-            lessor_client: Some(lessor_client),
             token: Some(zx::Event::create()),
             ..Default::default()
         };
@@ -1899,7 +1884,6 @@ mod tests {
         let pe_args = for_driver.as_ref().unwrap();
         assert!(pe_args.control_client.is_none());
         assert!(pe_args.runner_server.is_some());
-        assert!(pe_args.lessor_client.is_some());
         assert!(pe_args.token.is_some());
 
         // 3. RuntimeControlled with handles -> RuntimeControlled, only token remains in for_driver
@@ -1907,12 +1891,9 @@ mod tests {
             fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
         let (_runner_client, runner_server) =
             fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let (lessor_client, _lessor_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::LessorMarker>();
         let pe_args = fidl_fdf::PowerElementArgs {
             control_client: Some(control_client),
             runner_server: Some(runner_server),
-            lessor_client: Some(lessor_client),
             token: Some(zx::Event::create()),
             ..Default::default()
         };
@@ -1925,7 +1906,6 @@ mod tests {
         let pe_args = for_driver.as_ref().unwrap();
         assert!(pe_args.control_client.is_none());
         assert!(pe_args.runner_server.is_none());
-        assert!(pe_args.lessor_client.is_none());
         assert!(pe_args.token.is_some());
 
         // 4. NoElement even if handles are provided -> NoElement and None for driver
@@ -1933,12 +1913,9 @@ mod tests {
             fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::ElementControlMarker>();
         let (_runner_client, runner_server) =
             fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
-        let (lessor_client, _lessor_server) =
-            fidl::endpoints::create_endpoints::<fidl_fuchsia_power_broker::LessorMarker>();
         let pe_args = fidl_fdf::PowerElementArgs {
             control_client: Some(control_client),
             runner_server: Some(runner_server),
-            lessor_client: Some(lessor_client),
             token: Some(zx::Event::create()),
             ..Default::default()
         };
@@ -1946,6 +1923,55 @@ mod tests {
             Driver::process_power_elements(Some(pe_args), PowerConfiguration::NoElement, &incoming);
         assert!(matches!(state, PowerElementState::NoElement));
         assert!(for_driver.is_none());
+    }
+
+    #[fuchsia::test]
+    async fn process_power_elements_missing_required_handle_returns_no_element() {
+        let incoming: Incoming = namespace::Namespace::new().into();
+        for config in [PowerConfiguration::DriverOwned, PowerConfiguration::RuntimeControlled] {
+            let (_runner_client_1, runner_server_1) =
+                fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
+            let missing_control = fidl_fdf::PowerElementArgs {
+                control_client: None,
+                runner_server: Some(runner_server_1),
+                token: Some(zx::Event::create()),
+                ..Default::default()
+            };
+            let (control_client_2, _control_server_2) =
+                fidl::endpoints::create_endpoints::<ElementControlMarker>();
+            let missing_runner = fidl_fdf::PowerElementArgs {
+                control_client: Some(control_client_2),
+                runner_server: None,
+                token: Some(zx::Event::create()),
+                ..Default::default()
+            };
+            let (control_client_3, _control_server_3) =
+                fidl::endpoints::create_endpoints::<ElementControlMarker>();
+            let (_runner_client_3, runner_server_3) =
+                fidl::endpoints::create_endpoints::<ElementRunnerMarker>();
+            let missing_token = fidl_fdf::PowerElementArgs {
+                control_client: Some(control_client_3),
+                runner_server: Some(runner_server_3),
+                token: None,
+                ..Default::default()
+            };
+            for (case, pe_args) in [
+                ("missing control_client", missing_control),
+                ("missing runner_server", missing_runner),
+                ("missing token", missing_token),
+            ] {
+                let (state, for_driver) =
+                    Driver::process_power_elements(Some(pe_args), config, &incoming);
+                assert!(
+                    matches!(state, PowerElementState::NoElement),
+                    "config={config:?}, case={case}: expected NoElement, got {state:?}"
+                );
+                assert!(
+                    for_driver.is_none(),
+                    "config={config:?}, case={case}: expected None for_driver, got {for_driver:?}"
+                );
+            }
+        }
     }
 }
 
