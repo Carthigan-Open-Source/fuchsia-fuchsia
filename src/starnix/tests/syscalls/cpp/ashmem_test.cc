@@ -1255,4 +1255,31 @@ TEST_F(AshmemTest, ProtMaskWithExecPreservesMayExec) {
   }
 }
 
+TEST_F(AshmemTest, MprotectCannotBypassProtMask) {
+  char name[] = "prot_mask_test";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, PROT_READ), SyscallSucceeds());
+
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, map_flags, fd.get(), 0));
+
+    std::ifstream proc_smaps("/proc/self/smaps", std::ios::in);
+    ASSERT_TRUE(proc_smaps.good());
+    std::ostringstream smaps_buf;
+    smaps_buf << proc_smaps.rdbuf();
+    auto smaps_entry = test_helper::find_memory_mapping_ext(
+        reinterpret_cast<uintptr_t>(mapping.mapping()), smaps_buf.str());
+    ASSERT_NE(smaps_entry, std::nullopt);
+    EXPECT_FALSE(smaps_entry->ContainsFlag("mw"));
+    EXPECT_FALSE(smaps_entry->ContainsFlag("me"));
+
+    EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
+  }
+}
+
 }  // namespace

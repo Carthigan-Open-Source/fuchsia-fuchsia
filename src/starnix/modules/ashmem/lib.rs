@@ -194,12 +194,19 @@ impl FileOps for Ashmem {
             let memory = MemoryObject::from(vmo).with_zx_name(b"starnix:ashmem");
             Ok(Arc::new(memory))
         })?;
-        // If `PROT_EXEC` has been cleared from the protection mask, strip `Rights::EXECUTE` from
-        // the mapped handle so the mapping cannot later be made executable via `mprotect()`.
-        let memory = if state.prot_flags.contains(ProtectionFlags::EXEC) {
+        // Strip rights that have been cleared from the protection mask so the mapping cannot later
+        // gain them via `mprotect()`.
+        let mut rights_to_strip = zx::Rights::empty();
+        if !state.prot_flags.contains(ProtectionFlags::WRITE) {
+            rights_to_strip |= zx::Rights::WRITE;
+        }
+        if !state.prot_flags.contains(ProtectionFlags::EXEC) {
+            rights_to_strip |= zx::Rights::EXECUTE;
+        }
+        let memory = if rights_to_strip.is_empty() {
             memory.clone()
         } else {
-            let rights = memory.get_rights() - zx::Rights::EXECUTE;
+            let rights = memory.get_rights() - rights_to_strip;
             Arc::new(memory.duplicate_handle(rights).map_err(|_| errno!(ENOMEM))?)
         };
 
