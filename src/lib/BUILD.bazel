@@ -134,6 +134,7 @@ test_suite(
         "//src/lib/lazy_init:tests",
         "//src/lib/line_input:tests",
         "//src/lib/listnode:listnode-package",
+        "//src/lib/loader_service:tests",
         "//src/lib/metrics_buffer:tests",
         "//src/lib/process:process_unittests",
         "//src/lib/regio:tests",
