@@ -7,8 +7,8 @@ import("//build/components.gni")
 # Kept in GN because `group("console")` is referenced by
 # `//src/developer:developer`,
 # `//bundles/assembly/bazel_inputs/src/developer/console:package` exports it,
-# and `:launcher_bin` transitively depends on `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs`.
+# and switching before all Astro bootfs libvfs users switch together overflows
+# Astro's zircon_a partition (https://fxbug.dev/583936559).
 fuchsia_package("package") {
   package_name = "developer-console"
   deps = [ ":component" ]
