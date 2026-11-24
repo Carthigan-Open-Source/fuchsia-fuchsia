@@ -23,7 +23,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     ":fake-thermal-sensor-manager-unittests",
-    "tests",
   ]
 }
 
