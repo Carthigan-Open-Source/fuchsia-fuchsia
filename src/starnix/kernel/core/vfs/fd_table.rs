@@ -360,8 +360,9 @@ impl FdTableMutableState<Base = FdTable> {
     fn fork(&self) -> FdTable {
         let scope = RcuReadScope::new();
         let view = self.base.read_entries(&scope);
-        let mut new_entries = Vec::with_capacity(view.len());
-        for entry in view.slice.iter() {
+        let trimmed_len = view.slice.iter().rposition(|e| e.is_some()).map_or(0, |i| i + 1);
+        let mut new_entries = Vec::with_capacity(trimmed_len);
+        for entry in &view.slice[..trimmed_len] {
             if let Some(guard) = entry.read(&scope) {
                 if let Some(fd_entry) = guard.to_entry() {
                     new_entries.push(EncodedEntry::new(fd_entry));
@@ -1150,6 +1151,98 @@ mod test {
                 assert!(shared_guard.to_handle().is_none());
             }
             rcu_synchronize();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_fork_trims_trailing_closed_fds() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let fd0 = add(&current_task, &files, file.clone()).unwrap();
+            let fd1 = add(&current_task, &files, file.clone()).unwrap();
+            let high_fd = FdNumber::from_raw(128);
+            files.insert(&current_task, high_fd, file.clone()).unwrap();
+            files.close(high_fd).unwrap();
+
+            {
+                let scope = RcuReadScope::new();
+                assert!(files.read_entries(&scope).len() > 128);
+            }
+
+            let forked = SharedFdTable::new(files.fork());
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(forked.read_entries(&scope).len(), 2);
+            }
+            assert!(forked.get(fd0).is_ok());
+            assert!(forked.get(fd1).is_ok());
+            assert_eq!(forked.get(high_fd).map(|_| ()), error!(EBADF));
+
+            let fd2 = add(&current_task, &forked, file).unwrap();
+            assert_eq!(fd2.raw(), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_fork_preserves_interior_closed_slot() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let fd0 = add(&current_task, &files, file.clone()).unwrap();
+            let fd1 = add(&current_task, &files, file.clone()).unwrap();
+            let fd2 = add(&current_task, &files, file.clone()).unwrap();
+            let high_fd = FdNumber::from_raw(128);
+            files.insert(&current_task, high_fd, file.clone()).unwrap();
+            files.close(high_fd).unwrap();
+            files.close(fd1).unwrap();
+
+            let forked = SharedFdTable::new(files.fork());
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(forked.read_entries(&scope).len(), 3);
+            }
+            assert!(forked.get(fd0).is_ok());
+            assert_eq!(forked.get(fd1).map(|_| ()), error!(EBADF));
+            assert!(forked.get(fd2).is_ok());
+            assert_eq!(forked.get(high_fd).map(|_| ()), error!(EBADF));
+
+            let reused_fd = add(&current_task, &forked, file).unwrap();
+            assert_eq!(reused_fd.raw(), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fd_table_fork_trims_to_empty_when_all_fds_closed() {
+        spawn_kernel_and_run(async |current_task| {
+            let files = SharedFdTable::default();
+            let file = SyslogFile::new_file(&current_task);
+
+            let fd0 = add(&current_task, &files, file.clone()).unwrap();
+            let high_fd = FdNumber::from_raw(128);
+            files.insert(&current_task, high_fd, file.clone()).unwrap();
+            files.close(fd0).unwrap();
+            files.close(high_fd).unwrap();
+
+            {
+                let scope = RcuReadScope::new();
+                assert!(files.read_entries(&scope).len() > 128);
+            }
+
+            let forked = SharedFdTable::new(files.fork());
+            {
+                let scope = RcuReadScope::new();
+                assert_eq!(forked.read_entries(&scope).len(), 0);
+            }
+            assert_eq!(forked.get(fd0).map(|_| ()), error!(EBADF));
+
+            let new_fd = add(&current_task, &forked, file).unwrap();
+            assert_eq!(new_fd.raw(), 0);
         })
         .await;
     }
