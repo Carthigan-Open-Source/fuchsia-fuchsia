@@ -77,6 +77,18 @@ alias(
     visibility = ["//:__subpackages__"],
 )
 
+# Exposes `:lib` without `//sdk/lib/inspect:client_includes`, matching
+# `group("unchecked_includes")` above the bazel2gn sentinel in `BUILD.gn`.
+# @bazel2gn:skip
+alias(
+    name = "unchecked_includes",
+    actual = ":lib",
+    visibility = [
+        "//src/connectivity/policy/socket-proxy:__pkg__",
+        "//src/sys/component_manager:__pkg__",
+    ],
+)
+
 rustc_test(
     name = "lib_test",
     crate = ":lib",
