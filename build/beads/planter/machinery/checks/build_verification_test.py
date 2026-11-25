@@ -98,6 +98,131 @@ class BuildVerificationTest(unittest.TestCase):
             cats_bad = {f["category"] for f in out_bad}
             self.assertIn("too_many_test_footer_lines", cats_bad)
 
+    def _run_shac_check(
+        self, devshell_sources: dict[str, str], dry_run: bool
+    ) -> list[dict[str, str]]:
+        """Runs build_verification.sh on a checkout with the given devshell
+        sources and returns its findings. Outside dry-run mode the fake `fx`
+        fails `fx lint` and passes every other command."""
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                '#!/bin/bash\nif [[ "$1" == lint ]]; then\n'
+                '  echo "shac: fail: lint failed"\n  exit 1\nfi\n',
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "tools" / "devshell").mkdir(parents=True)
+            for name, text in devshell_sources.items():
+                (repo / "tools" / "devshell" / name).write_text(
+                    text, encoding="utf-8"
+                )
+            (repo / "src").mkdir()
+            (repo / "src" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "foo", srcs = ["foo.cc"])\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "foo.cc").write_text(
+                "int main() { return 0; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (repo / "src" / "foo.cc").write_text(
+                "int main() { return 1; }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src\n\n"
+                    "Bazel-Migration-Target: //src:foo\n"
+                    "Test: fx build\n"
+                    "Test: fx lint\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345678\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+
+            run_env = dict(
+                os.environ,
+                PLANTER_WORKDIR=str(repo),
+                PLANTER_TARGET_DIR="src",
+                PLANTER_CHANGE_BASE=base_sha,
+                PLANTER_BUILD_NO_REUSE="1",
+                PLANTER_BUILD_DRY_RUN="1" if dry_run else "0",
+            )
+            return json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+
+    def _shac_check_dry_run_command(
+        self, devshell_sources: dict[str, str]
+    ) -> str:
+        out = self._run_shac_check(devshell_sources, dry_run=True)
+        msgs = [
+            f["message"]
+            for f in out
+            if f["category"] == "build_dry_run"
+            and "shac_check would run" in f["message"]
+        ]
+        self.assertEqual(len(msgs), 1, out)
+        return msgs[0]
+
+    def _shac_check_remediation(self, devshell_sources: dict[str, str]) -> str:
+        out = self._run_shac_check(devshell_sources, dry_run=False)
+        failures = [
+            f for f in out if f["category"] == "build_failure_shac_check"
+        ]
+        self.assertEqual(len(failures), 1, out)
+        return failures[0]["remediation"]
+
+    def test_shac_check_omits_include_untracked_on_old_checkout(self) -> None:
+        # Checkouts before `fx lint --include-untracked` existed forward the
+        # unknown flag to shac, which rejects it.
+        old_sources = {
+            "lint": "## usage: fx lint [--all] [--fail-level <level>]\n",
+            "lint.py": 'parser.add_argument("--all", action="store_true")\n',
+            "format-code": "## usage: fx format-code [--all]\n",
+            "format_code.py": 'parser.add_argument("--all")\n',
+        }
+        self.assertIn(
+            "`fx lint --fail-level=warning`",
+            self._shac_check_dry_run_command(old_sources),
+        )
+        remediation = self._shac_check_remediation(old_sources)
+        self.assertIn("(`fx format-code`)", remediation)
+        self.assertNotIn("--include-untracked", remediation)
+
+    def test_shac_check_passes_include_untracked_when_supported(self) -> None:
+        new_sources = {
+            "lint": "##   --include-untracked\n",
+            "lint.py": 'parser.add_argument(\n    "--include-untracked",\n)\n',
+            "format-code": "##   --include-untracked\n",
+            "format_code.py": 'parser.add_argument(\n    "--include-untracked",\n)\n',
+        }
+        self.assertIn(
+            "`fx lint --include-untracked --fail-level=warning`",
+            self._shac_check_dry_run_command(new_sources),
+        )
+        self.assertIn(
+            "(`fx format-code --include-untracked`)",
+            self._shac_check_remediation(new_sources),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,11 @@ set -uo pipefail
 #                              both errors and warnings, including `verify_bazel2gn`
 #                              for BUILD.gn/BUILD.bazel drift, buildifier, gn_format,
 #                              fidl_gn2bazel_migration_check, and check_licenses).
+#                              `--include-untracked` is passed only when the
+#                              checkout's `tools/devshell/lint{,.py}` defines it;
+#                              older `fx lint` forwards unknown flags to shac
+#                              (which rejects it) but already checks untracked
+#                              files by default.
 #   4. bazel_build_fuchsia:    `fx bazel build --config=fuchsia_platform
 #                              --noexpand_test_suites //<dir>:all`
 #                              for every changed directory with a BUILD.bazel
@@ -1382,6 +1387,25 @@ def fmt_cmd(cmd):
     return shlex.join(["fx"] + cmd[1:])
 
 
+# `fx lint` and `fx format-code` gained `--include-untracked` (and began skipping
+# untracked files by default) in commit 9f069d789fb. Planter runs this script
+# from origin/main against checkouts that may predate it, where both commands
+# forward unknown flags to shac, which fails with `shac: unknown flag:
+# --include-untracked`. Those older commands already include untracked files,
+# so pass the flag only if the checkout's devshell command defines it. Grep
+# the command sources instead of running `fx <cmd> --help`, which is slow.
+def fx_cmd_supports_include_untracked(cmd):
+    srcs = (f"tools/devshell/{cmd}", f"tools/devshell/{cmd.replace('-', '_')}.py")
+    return any("--include-untracked" in (read(rel) or "") for rel in srcs)
+
+
+LINT_UNTRACKED_ARGS = ["--include-untracked"] if fx_cmd_supports_include_untracked("lint") else []
+FORMAT_CODE_CMD = (
+    "fx format-code --include-untracked"
+    if fx_cmd_supports_include_untracked("format-code")
+    else "fx format-code"
+)
+
 steps = [
     ("gn_build", [fx, "build"]),
     ("gn_build_dependents", None),  # Labels are computed once gn_build has regenerated the GN graph.
@@ -1389,8 +1413,9 @@ steps = [
 # `fx lint` without file arguments finds and checks all modified files itself;
 # `--include-untracked` ensures newly created untracked migration files (such as
 # new `BUILD.bazel` files before commit) are checked, and `--fail-level=warning`
-# makes `shac check` fail on warnings as well as errors.
-steps.append(("shac_check", [fx, "lint", "--include-untracked", "--fail-level=warning"]))
+# makes `shac check` fail on warnings as well as errors. Checkouts older than
+# the `--include-untracked` option already check untracked files by default.
+steps.append(("shac_check", [fx, "lint", *LINT_UNTRACKED_ARGS, "--fail-level=warning"]))
 # Filter out test_suite-only aggregator packages before running top-level `:all` builds.
 fuchsia_bazel_dirs = [
     d for d in bazel_dirs if d in test_bazel_dirs_set and has_non_suite_bazel_targets(d)
@@ -1539,7 +1564,7 @@ REMEDIATION = {
                            "or the dependents' BUILD files to make it pass.",
     "shac_check": "Fix the `fx lint` (`shac check`) findings above: if BUILD.gn is out of sync with BUILD.bazel (`verify_bazel2gn`), "
                   "run `fx bazel2gn -d <dir>` for every dual-build directory you touched (never hand-edit below the "
-                  "BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`fx format-code --include-untracked`); if "
+                  f"BAZEL2GN SENTINEL); if a build or manifest file is unformatted, format it (`{FORMAT_CODE_CMD}`); if "
                   "`third_party_readme_update` failed on build-only `third_party/` edits, add "
                   "`Skip-Readme-Check: No version change, Bazel build files only.` to the contiguous commit footer "
                   "block (do not edit `README.fuchsia`); then re-run this check.",
