@@ -20,6 +20,7 @@ package_group(
         "//sdk/lib/...",
         "//src/devices/bin/driver_runtime",
         "//src/memory/heapdump/instrumentation",
+        "//src/memory/sampler/instrumentation",
         "//zircon/system/ulib/trace-engine",
     ],
 )
