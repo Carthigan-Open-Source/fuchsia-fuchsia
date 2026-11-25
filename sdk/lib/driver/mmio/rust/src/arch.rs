@@ -10,7 +10,7 @@ use core::ptr::NonNull;
 // The default implementation uses core::ptr::read_volatile and core::ptr::write_volatile for
 // all loads and stores. On certain platforms this may produce instructions that are
 // incompatible with certain hypervisors.
-#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
 mod ops {
     macro_rules! load_op {
         ($_:tt, $ptr:expr) => {
@@ -194,13 +194,66 @@ mod ops {
     macro_rules! read_barrier_op {
         () => {
             // Use `dsb ld` (rather than `dmb ld`) to match `write_barrier_op!`'s use of `dsb st`
-            // and Linux's `rmb()`, ensuring preceding device-memory loads have completed before
-            // subsequent loads execute. This is the C++ `ReadDataSynchronizationBarrier()` in
+            // and Linux's `rmb()`, ensuring preceding loads have completed before subsequent loads
+            // and stores execute. This is the C++ `ReadDataSynchronizationBarrier()` in
             // //sdk/lib/memory_barriers, rather than its `ReadDataMemoryBarrier()`.
             //
             // Safety: N/A; see [`crate::arch::read_barrier`].
             unsafe {
                 core::arch::asm!("dsb ld", options(nostack, preserves_flags));
+            }
+        };
+    }
+
+    pub(super) use load_op;
+    pub(super) use read_barrier_op;
+    pub(super) use store_op;
+    pub(super) use write_barrier_op;
+}
+
+// RISC-V uses ordinary load and store instructions for MMIO, but requires explicit `i` and `o`
+// fence bits to order device I/O (`std::sync::atomic::fence` only sets `r` and `w` for main
+// memory). Matches `//sdk/lib/memory_barriers` and `//zircon/system/ulib/mmio-ptr`.
+#[cfg(target_arch = "riscv64")]
+mod ops {
+    macro_rules! load_op {
+        ($_:tt, $ptr:expr) => {
+            // SAFETY: The caller upholds the pointer validity, alignment, and volatile access
+            // preconditions of `arch::load*`.
+            unsafe { core::ptr::read_volatile($ptr.as_ptr()) }
+        };
+    }
+
+    macro_rules! store_op {
+        ($_type:tt, $ptr:expr, $value:expr) => {
+            // SAFETY: The caller upholds the pointer validity, alignment, exclusivity, and
+            // volatile access preconditions of `arch::store*`.
+            unsafe { core::ptr::write_volatile($ptr.as_ptr(), $value) }
+        };
+    }
+
+    macro_rules! write_barrier_op {
+        () => {
+            // SAFETY: `fence ow,ow` is an unprivileged RISC-V barrier instruction with no memory
+            // safety preconditions. It does not touch the stack or flags, and omitting `nomem`
+            // acts as a compiler memory fence.
+            unsafe {
+                core::arch::asm!("fence ow,ow", options(nostack, preserves_flags));
+            }
+        };
+    }
+
+    macro_rules! read_barrier_op {
+        () => {
+            // Use `ir,iorw` rather than `ir,ir` to match `dsb ld` on AArch64 and
+            // `ReadDataSynchronizationBarrier()` in `//sdk/lib/memory_barriers`, ordering prior
+            // device and memory loads before both subsequent loads and subsequent stores.
+            //
+            // SAFETY: `fence ir,iorw` is an unprivileged RISC-V barrier instruction with no
+            // memory safety preconditions. It does not touch the stack or flags, and omitting
+            // `nomem` acts as a compiler memory fence.
+            unsafe {
+                core::arch::asm!("fence ir,iorw", options(nostack, preserves_flags));
             }
         };
     }

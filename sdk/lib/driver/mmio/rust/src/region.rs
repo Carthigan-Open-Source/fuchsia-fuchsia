@@ -99,12 +99,14 @@ pub trait UnsafeMmio {
     /// See the trait-level documentation.
     unsafe fn store64_unchecked(&self, offset: usize, v: u64);
 
-    /// Issues a memory write barrier.  It is guaranteed that all stores preceding this barrier will
-    /// appear to have happened before all stores following this barrier.
+    /// Issues a memory write barrier. It is guaranteed that all stores preceding this barrier will
+    /// appear to have happened before all stores following this barrier. See
+    /// [`Mmio::write_barrier`].
     fn write_barrier(&self);
 
-    /// Issues a memory read barrier.  It is guaranteed that all loads preceding this barrier will
-    /// appear to have happened before all loads following this barrier.
+    /// Issues a memory read barrier. It is guaranteed that all loads preceding this barrier will
+    /// complete before any loads or stores following this barrier execute. See
+    /// [`Mmio::read_barrier`].
     ///
     /// The default implementation issues the architecture's read barrier.
     fn read_barrier(&self) {

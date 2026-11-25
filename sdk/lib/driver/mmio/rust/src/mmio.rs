@@ -254,6 +254,11 @@ pub trait Mmio {
     /// Issues a memory write barrier.  It is guaranteed that all stores preceding this barrier will
     /// appear to have happened before all stores following this barrier.
     ///
+    /// Accesses to a single peripheral mapped as Device-nGnRE (`zx::CachePolicy::UnCachedDevice`)
+    /// on AArch64 already stay in program order without a barrier; use `write_barrier` to order
+    /// prior normal-memory stores (such as coherent or uncached DMA descriptors) before an MMIO
+    /// store.
+    ///
     /// On AArch64, device memory mapped as Device-nGnRE (`zx::CachePolicy::UnCachedDevice`)
     /// permits early write acknowledgement. This means that this barrier may complete before the
     /// store physically reaches the target device. If a later access to a different device depends
@@ -269,12 +274,16 @@ pub trait Mmio {
     /// can arrive first and the tail of the image is lost.
     fn write_barrier(&self);
 
-    /// Issues a memory read barrier.  It is guaranteed that all loads preceding this barrier will
-    /// appear to have happened before all loads following this barrier.
+    /// Issues a memory read barrier. It is guaranteed that all loads preceding this barrier will
+    /// complete before any loads or stores following this barrier execute.
     ///
-    /// Use this after loading a device register that publishes the state of memory written by the
-    /// device (e.g. a doorbell or completion status register) and before loading that memory, so
-    /// that the memory loads are not satisfied until after the register load has completed.
+    /// Use this in two situations:
+    /// - After loading a device register that publishes the state of memory written by the device
+    ///   (such as a doorbell or completion status register) and before loading or storing to that
+    ///   memory.
+    /// - After reading back from a peripheral that was stored to, because the load returns only
+    ///   after that peripheral has received the prior stores, and before a dependent load or store
+    ///   to a different device (see [`MmioExt::read_back`] and [`Mmio::write_barrier`]).
     ///
     /// The default implementation issues the architecture's read barrier; implementations that
     /// wrap another `Mmio` should forward to it.
@@ -706,6 +715,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq)]
         enum Op {
             Load32(usize),
+            Store32(usize, u32),
             ReadBarrier,
         }
         struct FakeMmio(RefCell<Vec<Op>>);
@@ -739,8 +749,10 @@ mod tests {
             fn try_store16(&mut self, _: usize, _: u16) -> Result<(), MmioError> {
                 unreachable!()
             }
-            fn try_store32(&mut self, _: usize, _: u32) -> Result<(), MmioError> {
-                unreachable!()
+            fn try_store32(&mut self, offset: usize, value: u32) -> Result<(), MmioError> {
+                self.check_suitable_for::<u32>(offset)?;
+                self.0.borrow_mut().push(Op::Store32(offset, value));
+                Ok(())
             }
             fn try_store64(&mut self, _: usize, _: u64) -> Result<(), MmioError> {
                 unreachable!()
@@ -750,9 +762,19 @@ mod tests {
             }
         }
 
-        let mmio = FakeMmio(RefCell::new(Vec::new()));
-        assert_eq!(mmio.read_back::<u32>(4), 0x1234_5678);
-        assert_eq!(*mmio.0.borrow(), [Op::Load32(4), Op::ReadBarrier]);
+        let mut mmio = FakeMmio(RefCell::new(Vec::new()));
+        mmio.store32(0, 0xaaaa_bbbb);
+        assert_eq!(mmio.read_back::<u32>(0), 0x1234_5678);
+        mmio.store32(4, 0xcccc_dddd);
+        assert_eq!(
+            *mmio.0.borrow(),
+            [
+                Op::Store32(0, 0xaaaa_bbbb),
+                Op::Load32(0),
+                Op::ReadBarrier,
+                Op::Store32(4, 0xcccc_dddd)
+            ]
+        );
 
         mmio.0.borrow_mut().clear();
         assert_eq!(mmio.try_read_back::<u32>(2), Err(MmioError::Unaligned));
