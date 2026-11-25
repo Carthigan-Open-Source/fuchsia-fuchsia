@@ -4,7 +4,6 @@
 
 #include "aml-gpio.h"
 
-#include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire_test_base.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -54,7 +53,6 @@ class FakePlatformDevice final
     mmios_.insert({0, std::move(mmio)});
     mmios_.insert({1, std::move(ao_mmio)});
     mmios_.insert({2, std::move(interrupt_mmio)});
-    SetMetadata(fuchsia_hardware_pinimpl::Metadata{});
   }
 
   fuchsia_hardware_platform_device::Service::InstanceHandler GetInstanceHandler() {
@@ -66,19 +64,7 @@ class FakePlatformDevice final
 
   void SetExpectedInterruptFlags(uint32_t flags) { expected_interrupt_flags_ = flags; }
   void SetInterruptCount(uint32_t interrupt_count) { interrupt_count_ = interrupt_count; }
-  void SetMetadata(const fuchsia_hardware_pinimpl::Metadata& metadata) {
-    fit::result result = fidl::Persist(metadata);
-    ZX_ASSERT(result.is_ok());
-    persisted_metadata_ = std::move(*result);
-  }
-  void SetMetadata(const fuchsia_driver_metadata::Dictionary& metadata) {
-    fit::result result = fidl::Persist(metadata);
-    ZX_ASSERT(result.is_ok());
-    persisted_metadata_ = std::move(*result);
-  }
-  const std::vector<uint32_t>& requested_interrupt_indices() const {
-    return requested_interrupt_indices_;
-  }
+  void SetMetadata(const fuchsia_hardware_pinimpl::Metadata& metadata) { metadata_ = metadata; }
 
   void GetMmioById(GetMmioByIdRequestView request, GetMmioByIdCompleter::Sync& completer) override {
     auto mmio = mmios_.find(request->index);
@@ -98,7 +84,6 @@ class FakePlatformDevice final
       return;
     }
 
-    requested_interrupt_indices_.push_back(request->index);
     EXPECT_EQ(request->flags, expected_interrupt_flags_);
     zx::interrupt irq;
     if (zx_status_t status = zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &irq);
@@ -125,8 +110,9 @@ class FakePlatformDevice final
       return;
     }
 
-    completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(persisted_metadata_.data(),
-                                                                   persisted_metadata_.size()));
+    fit::result result = fidl::Persist(metadata_);
+    ZX_ASSERT(result.is_ok());
+    completer.ReplySuccess(fidl::VectorView<uint8_t>::FromExternal(result->data(), result->size()));
   }
 
   void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) override {
@@ -138,8 +124,7 @@ class FakePlatformDevice final
   uint32_t expected_interrupt_flags_ = ZX_INTERRUPT_MODE_EDGE_HIGH;
   std::unordered_map<uint32_t, fdf::MmioBuffer> mmios_;
   uint32_t interrupt_count_ = 0;
-  std::vector<uint8_t> persisted_metadata_;
-  std::vector<uint32_t> requested_interrupt_indices_;
+  fuchsia_hardware_pinimpl::Metadata metadata_;
 };
 
 class TestAmlGpioDriver : public AmlGpioDriver {
@@ -1037,225 +1022,6 @@ TEST_F(A113AmlGpioStartTest, TooManyWakeableInterrupts) {
     // Only one interrupt is provided, so two wakeable interrupt pins should fail the Start() hook.
     pdev.SetInterruptCount(1);
     pdev.SetMetadata(metadata);
-  });
-
-  aml_gpio_config::Config fake_config{{.suspend_enabled = true}};
-  EXPECT_EQ(driver_test()
-                .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& start_args) {
-                  start_args.config(fake_config.ToVmo());
-                })
-                .status_value(),
-            ZX_ERR_INVALID_ARGS);
-}
-
-using S905d2AmlGpioStartTest = AmlGpioTestBase<PDEV_PID_AMLOGIC_S905D2>;
-
-constexpr uint32_t kVirtualInterruptOption = ZX_INTERRUPT_VIRTUAL;
-constexpr uint32_t kWakeVectorOption = 0x20;
-
-TEST_F(S905d2AmlGpioStartTest, WakeableInterruptFromGenericMetadataDevicePinStates) {
-  using Value = fuchsia_driver_metadata::DictionaryValue;
-  std::vector<fuchsia_driver_metadata::DictionaryEntry> entries = {
-      {"pins._count", Value::WithInt64(2)},
-      {"pins.0.pin", Value::WithInt64(0x0B)},
-      {"pins.0.name", Value::WithStr("non-wake")},
-      {"pins.1.pin", Value::WithInt64(0x0C)},
-      {"pins.1.name", Value::WithStr("power")},
-
-      {"device_pin_states._count", Value::WithInt64(1)},
-      {"device_pin_states.0.name", Value::WithStr("gpio-buttons")},
-      {"device_pin_states.0.states._count", Value::WithInt64(1)},
-      {"device_pin_states.0.states.0.name", Value::WithStr("default")},
-      {"device_pin_states.0.states.0.pins._count", Value::WithInt64(1)},
-      {"device_pin_states.0.states.0.pins.0.pin", Value::WithInt64(0x0C)},
-      {
-          "device_pin_states.0.states.0.pins.0.call.pin_config.wake_vector",
-          Value::WithBoolean(true),
-      },
-  };
-
-  WithPDev([&](auto& pdev) {
-    pdev.SetInterruptCount(8);
-    pdev.SetExpectedInterruptFlags(ZX_INTERRUPT_MODE_LEVEL_HIGH);
-    pdev.SetMetadata(fuchsia_driver_metadata::Dictionary{{.entries = std::move(entries)}});
-  });
-
-  aml_gpio_config::Config fake_config{{.suspend_enabled = true}};
-  ASSERT_OK(driver_test().StartDriverWithCustomStartArgs(
-      [&](fdf::DriverStartArgs& start_args) { start_args.config(fake_config.ToVmo()); }));
-
-  zx::result pinimpl = driver_test().Connect<fuchsia_hardware_pinimpl::Service::Device>();
-  ASSERT_OK(pinimpl);
-  client().Bind(std::move(*pinimpl));
-
-  fdf::Arena arena('GPIO');
-  // Request a non-wakeable pin first; it must skip index 0, which is reserved for pin 0x0C.
-  {
-    g_options = kVirtualInterruptOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0B, {});
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-  // Request the wakeable pin from device_pin_states; it must receive wakeable index 0.
-  {
-    g_options = kVirtualInterruptOption | kWakeVectorOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0C, {});
-    g_options = kVirtualInterruptOption;
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-
-  WithPDev([](auto& pdev) {
-    EXPECT_EQ(pdev.requested_interrupt_indices(), (std::vector<uint32_t>{1, 0}));
-  });
-
-  ASSERT_OK(driver_test().StopDriver());
-}
-
-TEST_F(S905d2AmlGpioStartTest, WakeableInterruptFromGenericMetadataPins) {
-  using Value = fuchsia_driver_metadata::DictionaryValue;
-  std::vector<fuchsia_driver_metadata::DictionaryEntry> entries = {
-      {"pins._count", Value::WithInt64(1)},
-      {"pins.0.pin", Value::WithInt64(0x0C)},
-      {"pins.0.name", Value::WithStr("power")},
-      {"pins.0.wake_vector", Value::WithBoolean(true)},
-  };
-
-  WithPDev([&](auto& pdev) {
-    pdev.SetInterruptCount(8);
-    pdev.SetExpectedInterruptFlags(ZX_INTERRUPT_MODE_LEVEL_HIGH);
-    pdev.SetMetadata(fuchsia_driver_metadata::Dictionary{{.entries = std::move(entries)}});
-  });
-
-  aml_gpio_config::Config fake_config{{.suspend_enabled = true}};
-  ASSERT_OK(driver_test().StartDriverWithCustomStartArgs(
-      [&](fdf::DriverStartArgs& start_args) { start_args.config(fake_config.ToVmo()); }));
-
-  zx::result pinimpl = driver_test().Connect<fuchsia_hardware_pinimpl::Service::Device>();
-  ASSERT_OK(pinimpl);
-  client().Bind(std::move(*pinimpl));
-
-  fdf::Arena arena('GPIO');
-  {
-    g_options = kVirtualInterruptOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0B, {});
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-  {
-    g_options = kVirtualInterruptOption | kWakeVectorOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0C, {});
-    g_options = kVirtualInterruptOption;
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-
-  WithPDev([](auto& pdev) {
-    EXPECT_EQ(pdev.requested_interrupt_indices(), (std::vector<uint32_t>{1, 0}));
-  });
-
-  ASSERT_OK(driver_test().StopDriver());
-}
-
-TEST_F(S905d2AmlGpioStartTest, WakeableInterruptFromLegacyDevicePinStates) {
-  fuchsia_hardware_pin::Configuration pin_config{{.wake_vector = true}};
-  std::vector<fuchsia_hardware_pinimpl::PinConfiguration> pins;
-  pins.push_back(fuchsia_hardware_pinimpl::PinConfiguration{{
-      .pin = 0x0C,
-      .call = fuchsia_hardware_pinimpl::InitCall::WithPinConfig(std::move(pin_config)),
-  }});
-  fuchsia_hardware_pinimpl::PinState default_state{{
-      .name = "default",
-      .pins = std::move(pins),
-  }};
-  fuchsia_hardware_pinimpl::DevicePinStates dev_states{{
-      .name = "gpio-buttons",
-      .states = {{std::move(default_state)}},
-      .id = 1,
-  }};
-  fuchsia_hardware_pinimpl::Metadata metadata{{
-      .device_pin_states = {{std::move(dev_states)}},
-  }};
-
-  WithPDev([&](auto& pdev) {
-    pdev.SetInterruptCount(8);
-    pdev.SetExpectedInterruptFlags(ZX_INTERRUPT_MODE_LEVEL_HIGH);
-    pdev.SetMetadata(metadata);
-  });
-
-  aml_gpio_config::Config fake_config{{.suspend_enabled = true}};
-  ASSERT_OK(driver_test().StartDriverWithCustomStartArgs(
-      [&](fdf::DriverStartArgs& start_args) { start_args.config(fake_config.ToVmo()); }));
-
-  zx::result pinimpl = driver_test().Connect<fuchsia_hardware_pinimpl::Service::Device>();
-  ASSERT_OK(pinimpl);
-  client().Bind(std::move(*pinimpl));
-
-  fdf::Arena arena('GPIO');
-  {
-    g_options = kVirtualInterruptOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0B, {});
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-  {
-    g_options = kVirtualInterruptOption | kWakeVectorOption;
-    fdf::WireUnownedResult result = client().buffer(arena)->GetInterrupt(0x0C, {});
-    g_options = kVirtualInterruptOption;
-    ASSERT_TRUE(result.ok());
-    ASSERT_OK(result.value());
-  }
-
-  WithPDev([](auto& pdev) {
-    EXPECT_EQ(pdev.requested_interrupt_indices(), (std::vector<uint32_t>{1, 0}));
-  });
-
-  ASSERT_OK(driver_test().StopDriver());
-}
-
-TEST_F(A113AmlGpioStartTest, TooManyWakeableInterruptsGenericMetadata) {
-  using Value = fuchsia_driver_metadata::DictionaryValue;
-  std::vector<fuchsia_driver_metadata::DictionaryEntry> entries = {
-      {"pins._count", Value::WithInt64(1)},
-      {"pins.0.pin", Value::WithInt64(1)},
-      {"pins.0.wake_vector", Value::WithBoolean(true)},
-
-      {"device_pin_states._count", Value::WithInt64(1)},
-      {"device_pin_states.0.name", Value::WithStr("dev")},
-      {"device_pin_states.0.states._count", Value::WithInt64(1)},
-      {"device_pin_states.0.states.0.name", Value::WithStr("default")},
-      {"device_pin_states.0.states.0.pins._count", Value::WithInt64(1)},
-      {"device_pin_states.0.states.0.pins.0.pin", Value::WithInt64(2)},
-      {
-          "device_pin_states.0.states.0.pins.0.call.pin_config.wake_vector",
-          Value::WithBoolean(true),
-      },
-  };
-
-  WithPDev([&](auto& pdev) {
-    pdev.SetInterruptCount(1);
-    pdev.SetMetadata(fuchsia_driver_metadata::Dictionary{{.entries = std::move(entries)}});
-  });
-
-  aml_gpio_config::Config fake_config{{.suspend_enabled = true}};
-  EXPECT_EQ(driver_test()
-                .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& start_args) {
-                  start_args.config(fake_config.ToVmo());
-                })
-                .status_value(),
-            ZX_ERR_INVALID_ARGS);
-}
-
-TEST_F(A113AmlGpioStartTest, InvalidGenericMetadataFailsStart) {
-  using Value = fuchsia_driver_metadata::DictionaryValue;
-  // Missing required pins._count field.
-  std::vector<fuchsia_driver_metadata::DictionaryEntry> entries = {
-      {"device_pin_states._count", Value::WithInt64(0)},
-  };
-
-  WithPDev([&](auto& pdev) {
-    pdev.SetInterruptCount(1);
-    pdev.SetMetadata(fuchsia_driver_metadata::Dictionary{{.entries = std::move(entries)}});
   });
 
   aml_gpio_config::Config fake_config{{.suspend_enabled = true}};

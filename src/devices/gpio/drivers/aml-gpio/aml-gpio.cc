@@ -4,7 +4,6 @@
 
 #include "aml-gpio.h"
 
-#include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/driver_export.h>
@@ -26,7 +25,6 @@
 #include "a5-blocks.h"
 #include "s905d2-blocks.h"
 #include "src/devices/gpio/drivers/aml-gpio/aml_gpio_config.h"
-#include "src/devices/gpio/drivers/gpio/gpio_parser.h"
 
 namespace {
 
@@ -43,75 +41,6 @@ enum DriveStrength {
   DRV_3000UA,
   DRV_4000UA,
 };
-
-std::set<uint32_t> CollectWakeVectorPins(const gpio::GpioMetadata& metadata) {
-  std::set<uint32_t> wake_vector_pins;
-  for (const auto& pin : metadata.pins) {
-    if (pin.wake_vector.value_or(false)) {
-      wake_vector_pins.insert(pin.pin);
-    }
-  }
-  if (metadata.device_pin_states.has_value()) {
-    for (const auto& device : *metadata.device_pin_states) {
-      for (const auto& state : device.states) {
-        for (const auto& pin_config : state.pins) {
-          if (pin_config.call.pin_config.has_value() &&
-              pin_config.call.pin_config->wake_vector.value_or(false)) {
-            wake_vector_pins.insert(pin_config.pin);
-          }
-        }
-      }
-    }
-  }
-  return wake_vector_pins;
-}
-
-std::set<uint32_t> CollectWakeVectorPins(const fuchsia_hardware_pinimpl::Metadata& metadata) {
-  std::set<uint32_t> wake_vector_pins;
-  auto check_call = [&wake_vector_pins](uint32_t pin,
-                                        const fuchsia_hardware_pinimpl::InitCall& call) {
-    if (call.Which() == fuchsia_hardware_pinimpl::InitCall::Tag::kPinConfig &&
-        call.pin_config()->wake_vector().value_or(false)) {
-      wake_vector_pins.insert(pin);
-    }
-  };
-
-  if (metadata.init_steps().has_value()) {
-    for (const auto& step : *metadata.init_steps()) {
-      if (step.Which() == fuchsia_hardware_pinimpl::InitStep::Tag::kCall) {
-        check_call(step.call()->pin(), step.call()->call());
-      }
-    }
-  }
-  if (metadata.device_pin_states().has_value()) {
-    for (const auto& device : *metadata.device_pin_states()) {
-      for (const auto& state : device.states()) {
-        for (const auto& pin_config : state.pins()) {
-          check_call(pin_config.pin(), pin_config.call());
-        }
-      }
-    }
-  }
-  return wake_vector_pins;
-}
-
-zx::result<std::set<uint32_t>> ParseWakeVectorPins(cpp20::span<const uint8_t> metadata_bytes) {
-  if (const fit::result dict = fidl::Unpersist<fuchsia_driver_metadata::Dictionary>(metadata_bytes);
-      dict.is_ok() && dict->entries().has_value() && !dict->entries()->empty()) {
-    if (const std::optional parsed = gpio::GpioMetadata::Parse(*dict)) {
-      return zx::ok(CollectWakeVectorPins(*parsed));
-    }
-  }
-
-  const fit::result metadata = fidl::Unpersist<fuchsia_hardware_pinimpl::Metadata>(metadata_bytes);
-  if (metadata.is_error()) {
-    fdf::error("Failed to unpersist metadata: {}",
-               zx_status_get_string(metadata.error_value().status()));
-    return zx::error(metadata.error_value().status());
-  }
-
-  return zx::ok(CollectWakeVectorPins(metadata.value()));
-}
 
 }  // namespace
 
@@ -317,21 +246,41 @@ void AmlGpioDriver::OnMapMmios(uint32_t pid, uint32_t irq_count, std::vector<fdf
           return;
         }
 
-        zx::result wake_vector_pins = ParseWakeVectorPins(result.value()->metadata.get());
-        if (wake_vector_pins.is_error()) {
-          completer.complete_error(wake_vector_pins.error_value());
+        const fit::result metadata =
+            fidl::Unpersist<fuchsia_hardware_pinimpl::Metadata>(result.value()->metadata.get());
+        if (metadata.is_error()) {
+          fdf::error("Failed to unpersist metadata: {}",
+                     zx_status_get_string(metadata.error_value().status()));
+          completer.complete_error(metadata.error_value().status());
           return;
         }
 
-        OnGetWakeVectorPins(pid, irq_count, std::move(mmios), std::move(*wake_vector_pins),
-                            std::move(completer));
+        OnGetMetadata(pid, irq_count, std::move(mmios), metadata.value(), std::move(completer));
       });
 }
+void AmlGpioDriver::OnGetMetadata(uint32_t pid, uint32_t irq_count,
+                                  std::vector<fdf::MmioBuffer> mmios,
+                                  const fuchsia_hardware_pinimpl::Metadata& metadata,
+                                  fpromise::completer<void, zx_status_t> completer) {
+  std::set<uint32_t> wake_vector_pins;
+  auto check_call = [&wake_vector_pins](uint32_t pin,
+                                        const fuchsia_hardware_pinimpl::InitCall& call) {
+    if (call.Which() == fuchsia_hardware_pinimpl::InitCall::Tag::kPinConfig) {
+      const auto& config = call.pin_config().value();
+      if (config.wake_vector().has_value() && config.wake_vector().value()) {
+        wake_vector_pins.insert(pin);
+      }
+    }
+  };
 
-void AmlGpioDriver::OnGetWakeVectorPins(uint32_t pid, uint32_t irq_count,
-                                        std::vector<fdf::MmioBuffer> mmios,
-                                        std::set<uint32_t> wake_vector_pins,
-                                        fpromise::completer<void, zx_status_t> completer) {
+  // Check all init steps to build a set of wakeable pins.
+  const auto init_steps = metadata.init_steps().value_or({});
+  for (const auto& step : init_steps) {
+    if (step.Which() == fuchsia_hardware_pinimpl::InitStep::Tag::kCall) {
+      check_call(step.call()->pin(), step.call()->call());
+    }
+  }
+
   if (wake_vector_pins.size() > irq_count) {
     fdf::error("{} wakeable pins exceeds {} provided interrupts", wake_vector_pins.size(),
                irq_count);

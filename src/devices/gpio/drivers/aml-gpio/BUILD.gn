@@ -11,7 +11,6 @@ bazel_driver_package("bazel_package") {
   bazel_target = "//src/devices/gpio/drivers/aml-gpio:aml-gpio"
   package_name = "aml-gpio"
   inputs = [
-    "//src/devices/gpio/drivers/gpio/meta/gpio.dml",
     "a1-blocks.h",
     "a113-blocks.h",
     "a5-blocks.h",
