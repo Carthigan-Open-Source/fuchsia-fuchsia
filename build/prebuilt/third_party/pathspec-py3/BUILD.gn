@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt("pathspec-py3-wheel") {
+  paths = [ "//prebuilt/third_party/pathspec-py3-wheel" ]
+
+  # Host-only Python wheel consumed by mypy at build time via zipimport;
+  # never shipped in products or SDKs (MPL-2.0 approved under b/568442238).
+  applicable_licenses = [ "//build/licenses:no_license" ]
+}

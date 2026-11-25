@@ -326,7 +326,7 @@
             "paths": [
                 "prebuilt/third_party/pathspec-py3-wheel"
             ],
-            "description": "The infra/python/wheels/pathspec-py3 CIPD package installs to a single \nPython wheel file, a zip archive which is extracted by a Jiri hook into \nprebuilt/third_party/pathspec-py3, which has all licensing information."
+            "description": "The infra/python/wheels/pathspec-py3 CIPD package installs a single \nPython wheel file (a binary zip archive) consumed directly at build time via \nPython zipimport by mypy (host-only, MPL-2.0 approved under b/568442238)."
         },
         {
             "paths": [

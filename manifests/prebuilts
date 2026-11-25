@@ -666,9 +666,10 @@
              path="prebuilt/third_party/protobuf-py3-wheel"
              platforms="linux-amd64,linux-arm64"/>
 
-    <!-- The package below provides pathspec-py3 as a single wheel (.whl) file
-         which must be extracted by a Jiri hook defined in 'platform'.
-         See tools/build/scripts/extract_pathspec_wheel.sh
+    <!-- The package below provides pathspec-py3 as a single pure-Python wheel
+         (.whl) file consumed directly via Python's zipimport at build time.
+         See //build/prebuilt/third_party/pathspec-py3/BUILD.gn and
+         //build/python/mypy_checker.py.
     -->
     <package name="infra/python/wheels/pathspec-py3"
              version="version:1.0.4"

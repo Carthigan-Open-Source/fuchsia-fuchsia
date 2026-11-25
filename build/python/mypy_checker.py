@@ -78,6 +78,12 @@ def main() -> int:
         type=Path,
         required=True,
     )
+    parser.add_argument(
+        "--pathspec_wheel_dir",
+        help="Path to the directory containing the pathspec Python wheel",
+        type=Path,
+        required=True,
+    )
 
     args = parser.parse_args()
 
@@ -108,6 +114,7 @@ def main() -> int:
                 args.output,
                 args.depfile,
                 args.cache_dir,
+                args.pathspec_wheel_dir,
             )
         case TargetType.BINARY:
             retval = run_mypy_on_binary_target(
@@ -120,6 +127,7 @@ def main() -> int:
                 args.output,
                 args.depfile,
                 args.cache_dir,
+                args.pathspec_wheel_dir,
             )
         case default:
             # Here so that type checking knows that all code paths either
@@ -133,6 +141,21 @@ def main() -> int:
     return retval
 
 
+def _find_pathspec_wheel(pathspec_wheel_dir: Path) -> Path:
+    """Locates the single pathspec wheel file inside `pathspec_wheel_dir`."""
+    wheels = tuple(
+        w
+        for w in sorted(pathspec_wheel_dir.glob("pathspec-*.whl"))
+        if w.is_file()
+    )
+    if len(wheels) != 1:
+        raise RuntimeError(
+            f"Expected exactly 1 pathspec-*.whl in {pathspec_wheel_dir}, "
+            f"found {len(wheels)}: {tuple(str(w) for w in wheels)}"
+        )
+    return wheels[0]
+
+
 def run_mypy_on_binary_target(
     target_name: str,
     gen_dir: Path,
@@ -143,6 +166,7 @@ def run_mypy_on_binary_target(
     output_file: Path,
     depfile: Path,
     cache_dir: Path,
+    pathspec_wheel_dir: Path,
 ) -> int:
     """
     Runs `mypy` type checking on the sources of a binary target, as well as the
@@ -158,10 +182,13 @@ def run_mypy_on_binary_target(
         output_file: The path to the output stamp file
         depfile: The path to the depfile to generate
         cache_dir: The path to the incremental cache directory
+        pathspec_wheel_dir: Directory containing the pathspec wheel (.whl)
 
     Returns:
         The exit code of the Mypy invocation.
     """
+    pathspec_wheel = _find_pathspec_wheel(pathspec_wheel_dir)
+
     # Temporary directory to stage the source tree for Mypy checks,
     # including sources of itself and all the libraries it imports.
     tmp_dir: str = os.path.join(gen_dir, target_name + "_bin_mypy")
@@ -193,13 +220,15 @@ def run_mypy_on_binary_target(
 
         # Write the depfile
         depfile.write_text(
-            "{}: {}\n".format(output_file, " ".join(list(src_map.values())))
+            "{}: {}\n".format(
+                output_file,
+                " ".join((*src_map.values(), str(pathspec_wheel))),
+            )
         )
 
-        ret = run_mypy_checks(tmp_dir, src_map, cache_dir)
+        return run_mypy_checks(tmp_dir, src_map, cache_dir, pathspec_wheel)
     finally:
         package_python_binary.remove_dir(tmp_dir)
-    return ret
 
 
 def run_mypy_on_library_target(
@@ -209,6 +238,7 @@ def run_mypy_on_library_target(
     output_file: Path,
     depfile: Path,
     cache_dir: Path,
+    pathspec_wheel_dir: Path,
 ) -> int:
     """
     Runs `mypy` type checking on the sources of a library target, as well as the
@@ -221,10 +251,13 @@ def run_mypy_on_library_target(
         output_file: The path to the output stamp file
         depfile: The path to the depfile to generate
         cache_dir: The path to the incremental cache directory
+        pathspec_wheel_dir: Directory containing the pathspec wheel (.whl)
 
     Returns:
         The exit code of the Mypy invocation.
     """
+    pathspec_wheel = _find_pathspec_wheel(pathspec_wheel_dir)
+
     # Temporary directory to stage the source tree for Mypy checks,
     # including sources of itself and all the libraries it imports.
     tmp_dir = gen_dir / f"{target_name}_lib_mypy"
@@ -232,32 +265,35 @@ def run_mypy_on_library_target(
         package_python_binary.remove_dir(str(tmp_dir))
     os.makedirs(tmp_dir)
 
-    # Mapping from the temp dir source file paths to the original source file paths
-    src_map: dict[str, str] = {}
-
-    # Copy mypy enabled library sources to the tmp directory.
-    package_python_binary.copy_library_sources_for_mypy(
-        str(tmp_dir),
-        [info for info in lib_infos if info["mypy_support"]],
-        src_map,
-    )
-
-    # Write the depfile
-    depfile.write_text(
-        "{}: {}\n".format(output_file, " ".join(list(src_map.values())))
-    )
-
     try:
-        ret = run_mypy_checks(str(tmp_dir), src_map, cache_dir)
+        # Mapping from the temp dir source file paths to the original source file paths
+        src_map: dict[str, str] = {}
+
+        # Copy mypy enabled library sources to the tmp directory.
+        package_python_binary.copy_library_sources_for_mypy(
+            str(tmp_dir),
+            [info for info in lib_infos if info["mypy_support"]],
+            src_map,
+        )
+
+        # Write the depfile
+        depfile.write_text(
+            "{}: {}\n".format(
+                output_file,
+                " ".join((*src_map.values(), str(pathspec_wheel))),
+            )
+        )
+
+        return run_mypy_checks(str(tmp_dir), src_map, cache_dir, pathspec_wheel)
     finally:
         package_python_binary.remove_dir(str(tmp_dir))
-    return ret
 
 
 def run_mypy_checks(
     app_dir: str,
     src_map: dict[str, str],
     cache_dir: Path,
+    pathspec_wheel: Path,
     with_incremental_cache: bool = True,
 ) -> int:
     """
@@ -268,6 +304,7 @@ def run_mypy_checks(
         app_dir: The path of the directory to run type checking on
         src_map: Mapping from the original source file paths to app dir paths
         cache_dir: Path to the incremental cache directory.
+        pathspec_wheel: Path to the pathspec Python wheel (.whl) loaded via zipimport.
         with_incremental_cache: If True, use the incremental cache.
             This is known to cause issues in infra due to
             https://fxbug.dev/345717802, so if this option is set
@@ -280,7 +317,6 @@ def run_mypy_checks(
     fuchsia_dir = Path(__file__).parent.parent.parent.absolute()
     config_path = fuchsia_dir / "pyproject.toml"
     pylibs_dir = fuchsia_dir / "third_party" / "pylibs"
-    prebuilt_dir = fuchsia_dir / "prebuilt" / "third_party"
     build_dir = Path(os.environ.get("FUCHSIA_BUILD_DIR_FROM_FX", "."))
     librt_dir = (
         build_dir / "host_x64" / "obj" / "third_party" / "pylibs" / "mypy"
@@ -336,7 +372,7 @@ def run_mypy_checks(
                             str(
                                 pylibs_dir / "typing_extensions" / "src" / "src"
                             ),
-                            str(prebuilt_dir / "pathspec-py3"),
+                            str(pathspec_wheel.resolve()),
                             str(librt_dir.resolve()),
                         ]
                     )
@@ -353,6 +389,7 @@ def run_mypy_checks(
                     app_dir,
                     src_map,
                     cache_dir=cache_dir,
+                    pathspec_wheel=pathspec_wheel,
                     with_incremental_cache=False,
                 )
             if e.stdout:

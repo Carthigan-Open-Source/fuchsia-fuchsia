@@ -252,7 +252,6 @@ declare -ra platform_hooks=(
   "build/info/create_jiri_hook_files.sh"
   "tools/build/scripts/extract_protobuf_py3_wheel.sh"
   "tools/build/scripts/extract_pydantic_core_wheel.sh"
-  "tools/build/scripts/extract_pathspec_wheel.sh"
 )
 # LINT.ThenChange(//manifests/platform:platform_hooks)
 for hook in "${platform_hooks[@]}"; do

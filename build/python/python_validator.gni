@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/prebuilt/cipd_prebuilt.gni")
+
 #  Run mypy for a given target, whether binary or library
 #
 #  Parameters
@@ -71,6 +73,10 @@ template("validate_python") {
       rebase_path(outputs[0], root_build_dir),
       "--cache_dir",
       rebase_path(_cache_dir, root_build_dir),
+      "--pathspec_wheel_dir",
+      rebase_path(
+          "${cipd_prebuilt_root}/prebuilt/third_party/pathspec-py3-wheel",
+          root_build_dir),
     ]
 
     if (invoker.target_type == "binary") {
@@ -88,6 +94,7 @@ template("validate_python") {
       }
     }
     deps = [
+      "//build/prebuilt/third_party/pathspec-py3:pathspec-py3-wheel",
       "//third_party/pylibs/mypy:librt($host_x64_toolchain)",
       invoker.library_infos,
     ]
@@ -95,6 +102,15 @@ template("validate_python") {
     # Required for generated sources like C extension wrappers.
     if (defined(invoker.deps)) {
       deps += invoker.deps
+    }
+
+    if (!is_host) {
+      metadata = {
+        # Mypy validation runs on the host at build time and produces only a
+        # stamp file; prevent target license collection from walking into its
+        # build-time tool dependencies (such as pathspec-py3-wheel).
+        applicable_licenses_host_barrier = []
+      }
     }
   }
 }

@@ -23,7 +23,7 @@ typing_inspection # github.com/pydantic/typing-inspection
 # the build and see //manifests/prebuilts for downloading the CIPD package.
 pydantic_core # Ignore
 # pathspec is vendored in as a prebuilt wheel via CIPD because its upstream git repository is not
-# mirrored on fuchsia.googlesource.com. See //tools/build/scripts/extract_pathspec_wheel.sh and
+# mirrored on fuchsia.googlesource.com. See //build/prebuilt/third_party/pathspec-py3/BUILD.gn and
 # //manifests/prebuilts.
 pathspec==1.0.4 # Ignore
 # librt C extensions are compiled from //third_party/pylibs/mypy/src/mypyc/lib-rt via
