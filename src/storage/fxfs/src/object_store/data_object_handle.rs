@@ -1496,47 +1496,78 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         // We might need to zero out the tail of the old last block.
         let block_size = self.block_size();
         if !block_size.is_aligned(old_size) {
-            let layer_set = store.tree.layer_set();
-            let mut merger = layer_set.merger();
             let aligned_old_size = block_size.align_down(old_size);
-            let iter = merger
-                .query(Query::LimitedRange(&ObjectKey::extent(
-                    self.object_id(),
-                    self.attribute_id(),
-                    aligned_old_size..aligned_old_size + block_size,
-                )))
-                .await?;
-            if let Some(ItemRef {
-                key:
-                    ObjectKey {
-                        object_id,
-                        data:
-                            ObjectKeyData::Attribute(attribute_id, AttributeKey::Extent(extent_key)),
-                    },
-                value: ObjectValue::Extent(ExtentValue::Some { device_offset, key_id, .. }),
-                ..
-            }) = iter.get()
-            {
-                if *object_id == self.object_id()
-                    && *attribute_id == self.attribute_id()
-                    && extent_key.start <= aligned_old_size
-                {
-                    let device_offset = device_offset
-                        .checked_add(aligned_old_size - extent_key.start)
-                        .ok_or(FxfsError::Inconsistent)?;
-                    ensure!(block_size.is_aligned(device_offset), FxfsError::Inconsistent);
-                    let mut buf = self.allocate_buffer(block_size.get() as usize).await;
-                    // In the case that this extent is in OverwritePartial mode, there is a
-                    // possibility that the last block is allocated, but not initialized yet, in
-                    // which case we don't actually need to bother zeroing out the tail. However,
-                    // it's not strictly incorrect to change uninitialized data, so we skip the
-                    // check and blindly do it to keep it simpler here.
-                    self.read_and_decrypt(device_offset, aligned_old_size, buf.as_mut(), *key_id)
-                        .await?;
-                    buf.subslice_mut((old_size % block_size) as usize..buf.len()).fill(0);
+            let tail_block = {
+                let layer_set = store.tree.layer_set();
+                let mut merger = layer_set.merger();
+                let iter = merger
+                    .query(Query::LimitedRange(&ObjectKey::extent(
+                        self.object_id(),
+                        self.attribute_id(),
+                        aligned_old_size..aligned_old_size + block_size,
+                    )))
+                    .await?;
+                match iter.get() {
+                    Some(ItemRef {
+                        key:
+                            ObjectKey {
+                                object_id,
+                                data:
+                                    ObjectKeyData::Attribute(
+                                        attribute_id,
+                                        AttributeKey::Extent(extent_key),
+                                    ),
+                            },
+                        value:
+                            ObjectValue::Extent(ExtentValue::Some { device_offset, key_id, mode }),
+                        ..
+                    }) if *object_id == self.object_id()
+                        && *attribute_id == self.attribute_id()
+                        && extent_key.start <= aligned_old_size =>
+                    {
+                        let (block_initialized, is_overwrite) = match mode {
+                            ExtentMode::OverwritePartial(bitmap) => {
+                                ensure!(
+                                    block_size.is_aligned(extent_key.start),
+                                    FxfsError::Inconsistent
+                                );
+                                let block_index =
+                                    ((aligned_old_size - extent_key.start) / block_size) as usize;
+                                (bitmap.get(block_index).ok_or(FxfsError::Inconsistent)?, true)
+                            }
+                            ExtentMode::Overwrite => (true, true),
+                            ExtentMode::Raw | ExtentMode::Cow(_) => (true, false),
+                        };
+                        if block_initialized {
+                            let device_offset = device_offset
+                                .checked_add(aligned_old_size - extent_key.start)
+                                .ok_or(FxfsError::Inconsistent)?;
+                            ensure!(block_size.is_aligned(device_offset), FxfsError::Inconsistent);
+                            Some((*attribute_id, device_offset, *key_id, is_overwrite))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((attribute_id, device_offset, key_id, is_overwrite)) = tail_block {
+                let mut buf = self.allocate_buffer(block_size.get() as usize).await;
+                self.read_and_decrypt(device_offset, aligned_old_size, buf.as_mut(), key_id)
+                    .await?;
+                buf.subslice_mut((old_size % block_size) as usize..buf.len()).fill(0);
+                if is_overwrite {
+                    self.multi_overwrite(
+                        &mut transaction,
+                        attribute_id,
+                        &[aligned_old_size..aligned_old_size + block_size],
+                        buf.as_mut(),
+                    )
+                    .await?;
+                } else {
                     self.multi_write(
                         &mut transaction,
-                        *attribute_id,
+                        attribute_id,
                         &[aligned_old_size..aligned_old_size + block_size],
                         buf.as_mut(),
                     )
@@ -2288,6 +2319,7 @@ mod tests {
     use std::time::Duration;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
+    use test_case::test_case;
 
     const TEST_DEVICE_BLOCK_SIZE: u32 = 512;
 
@@ -6858,6 +6890,287 @@ mod tests {
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
 
         drop(hooks);
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_grow_uninitialized_overwrite_partial_block_stays_zero(use_encryption: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = use_encryption.then(new_insecure_crypt);
+        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
+        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let block_size = fs.block_size().get();
+
+        // `create_object_with_key` initializes the file to `TEST_OBJECT_SIZE`; truncate to 0
+        // first so `allocate(0..partial_size)` leaves file size at `partial_size` with block 0
+        // as an uninitialized `OverwritePartial` block.
+        let partial_size = 100;
+        object.truncate(0).await.expect("truncate to 0 failed");
+        object.allocate(0..partial_size).await.expect("allocate failed");
+        assert_eq!(object.get_size(), partial_size);
+        let expected_modes =
+            vec![(0..block_size, ExtentMode::OverwritePartial(BitVec::from_elem(1, false)))];
+        assert_eq!(get_modes(&object, 0..block_size).await, expected_modes);
+
+        // Pollute the raw on-disk block backing offset 0 to simulate stale freed data.
+        let device_offset = {
+            let layer_set = object.store().tree.layer_set();
+            let mut merger = layer_set.merger();
+            let iter = merger
+                .query(Query::LimitedRange(&ObjectKey::extent(
+                    object.object_id(),
+                    object.attribute_id(),
+                    0..block_size,
+                )))
+                .await
+                .expect("query failed");
+            match iter.get() {
+                Some(ItemRef {
+                    value: ObjectValue::Extent(ExtentValue::Some { device_offset, .. }),
+                    ..
+                }) => *device_offset,
+                other => panic!("expected allocated extent, got {other:?}"),
+            }
+        };
+        let raw_device = fs.device();
+        let mut junk = raw_device.allocate_buffer(block_size as usize).await;
+        junk.fill(0xab);
+        raw_device.write(device_offset, junk.as_ref()).await.expect("raw device write failed");
+
+        // Growing past the uninitialized tail block must keep it uninitialized rather than
+        // reading and promoting raw on-disk bytes into initialized file data.
+        let grown_size = 2 * block_size;
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..block_size).await, expected_modes);
+        assert_eq!(
+            object.is_allocated(block_size).await.expect("is_allocated"),
+            (false, block_size)
+        );
+
+        let mut read_buf = object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        assert_eq!(
+            read_buf.to_vec(),
+            vec![0u8; grown_size as usize],
+            "expected all zeros after growing uninitialized OverwritePartial block"
+        );
+
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck_with_options failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_grow_uninitialized_overwrite_partial_nonzero_block_index(use_encryption: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = use_encryption.then(new_insecure_crypt);
+        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
+        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let block_size = fs.block_size().get();
+        let partial_size = 100;
+
+        object.truncate(0).await.expect("truncate to 0 failed");
+        object.allocate(0..2 * block_size).await.expect("allocate failed");
+        let mut write_buf = object.allocate_buffer(block_size as usize).await;
+        write_buf.fill(0xcd);
+        let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+        object
+            .multi_overwrite(
+                &mut transaction,
+                AttributeId::DATA,
+                &[0..block_size],
+                write_buf.as_mut(),
+            )
+            .await
+            .expect("multi_overwrite failed");
+        transaction.commit().await.expect("commit failed");
+
+        let mut expected_bitmap = BitVec::from_elem(2, false);
+        expected_bitmap.set(0, true);
+        let expected_modes =
+            vec![(0..2 * block_size, ExtentMode::OverwritePartial(expected_bitmap))];
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        // Pollute the raw on-disk block backing block 1 (still uninitialized).
+        let block1_device_offset = {
+            let layer_set = object.store().tree.layer_set();
+            let mut merger = layer_set.merger();
+            let iter = merger
+                .query(Query::LimitedRange(&ObjectKey::extent(
+                    object.object_id(),
+                    object.attribute_id(),
+                    0..2 * block_size,
+                )))
+                .await
+                .expect("query failed");
+            match iter.get() {
+                Some(ItemRef {
+                    value: ObjectValue::Extent(ExtentValue::Some { device_offset, .. }),
+                    ..
+                }) => *device_offset + block_size,
+                other => panic!("expected allocated extent, got {other:?}"),
+            }
+        };
+        let raw_device = fs.device();
+        let mut junk = raw_device.allocate_buffer(block_size as usize).await;
+        junk.fill(0xab);
+        raw_device
+            .write(block1_device_offset, junk.as_ref())
+            .await
+            .expect("raw device write failed");
+
+        let shrunk_size = block_size + partial_size;
+        let grown_size = 3 * block_size;
+        object.truncate(shrunk_size).await.expect("truncate shrink failed");
+        assert_eq!(object.get_size(), shrunk_size);
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+        assert_eq!(
+            object.is_allocated(2 * block_size).await.expect("is_allocated"),
+            (false, block_size)
+        );
+
+        let mut read_buf = object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        let mut expected = vec![0u8; grown_size as usize];
+        expected[..block_size as usize].fill(0xcd);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck_with_options failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_grow_initialized_overwrite_partial_nonzero_block_index(use_encryption: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = use_encryption.then(new_insecure_crypt);
+        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
+        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let block_size = fs.block_size().get();
+        let partial_size = 100;
+
+        object.truncate(0).await.expect("truncate to 0 failed");
+        object.allocate(0..3 * block_size).await.expect("allocate failed");
+        let mut write_buf = object.allocate_buffer(block_size as usize).await;
+        write_buf.fill(0xcd);
+        let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+        object
+            .multi_overwrite(
+                &mut transaction,
+                AttributeId::DATA,
+                &[block_size..2 * block_size],
+                write_buf.as_mut(),
+            )
+            .await
+            .expect("multi_overwrite failed");
+        transaction.commit().await.expect("commit failed");
+
+        let shrunk_size = block_size + partial_size;
+        let grown_size = 3 * block_size;
+        object.truncate(shrunk_size).await.expect("truncate shrink failed");
+        assert_eq!(object.get_size(), shrunk_size);
+        let mut expected_bitmap = BitVec::from_elem(2, false);
+        expected_bitmap.set(1, true);
+        let expected_modes =
+            vec![(0..2 * block_size, ExtentMode::OverwritePartial(expected_bitmap))];
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+        assert_eq!(
+            object.is_allocated(2 * block_size).await.expect("is_allocated"),
+            (false, block_size)
+        );
+
+        let mut read_buf = object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        let mut expected = vec![0u8; grown_size as usize];
+        expected[block_size as usize..(block_size + partial_size) as usize].fill(0xcd);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck_with_options failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_grow_overwrite_extent_preserves_mode_and_zeros_tail(use_encryption: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = use_encryption.then(new_insecure_crypt);
+        let crypt_ref: Option<&dyn Crypt> = crypt.as_ref().map(|c| c as &dyn Crypt);
+        let object = create_object_with_key(fs.clone(), crypt_ref, false).await;
+        let block_size = fs.block_size().get();
+        let partial_size = 100;
+
+        object.truncate(0).await.expect("truncate to 0 failed");
+        object.allocate(0..2 * block_size).await.expect("allocate failed");
+        let mut write_buf = object.allocate_buffer((2 * block_size) as usize).await;
+        write_buf.fill(0xcd);
+        let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+        object
+            .multi_overwrite(
+                &mut transaction,
+                AttributeId::DATA,
+                &[0..2 * block_size],
+                write_buf.as_mut(),
+            )
+            .await
+            .expect("multi_overwrite failed");
+        transaction.commit().await.expect("commit failed");
+
+        let expected_modes = vec![(0..2 * block_size, ExtentMode::Overwrite)];
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        let shrunk_size = block_size + partial_size;
+        let grown_size = 3 * block_size;
+        object.truncate(shrunk_size).await.expect("truncate shrink failed");
+        assert_eq!(object.get_size(), shrunk_size);
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+
+        object.truncate(grown_size).await.expect("truncate grow failed");
+        assert_eq!(get_modes(&object, 0..2 * block_size).await, expected_modes);
+        assert_eq!(
+            object.is_allocated(2 * block_size).await.expect("is_allocated"),
+            (false, block_size)
+        );
+
+        let mut read_buf = object.allocate_buffer(grown_size as usize).await;
+        read_buf.fill(0xff);
+        let bytes_read =
+            object.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned failed");
+        assert_eq!(bytes_read as u64, grown_size);
+        let mut expected = vec![0u8; grown_size as usize];
+        expected[..shrunk_size as usize].fill(0xcd);
+        assert_eq!(read_buf.to_vec(), expected);
+
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck_with_options failed");
         fs.close().await.expect("close failed");
     }
 }
