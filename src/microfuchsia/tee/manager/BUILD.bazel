@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":ta-manager-tests"],
+    visibility = ["//src/microfuchsia:__pkg__"],
+)
+
+rustc_binary(
+    name = "manager",
+    srcs = ["src/main.rs"],
+    binary_name = "ta_manager",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/microfuchsia/tee/manager-config",
+        "//src/microfuchsia/tee/tee_internal_api:tee_internal",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "manager_packaged",
+    binary = ":manager",
+    binary_name = "ta_manager",
+)
+
+fx_component_manifest(
+    name = "manager-manifest",
+    component_name = "ta-manager",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/ta-manager.cml",
+)
+
+fx_component(
+    name = "manager-component",
+    compiled_manifest = ":manager-manifest",
+    deps = [":manager_packaged"],
+)
+
+resource(
+    name = "test-tee-system-properties",
+    testonly = True,
+    src = "config/test_system_properties.json5",
+    dest = "data/properties/system_properties",
+    visibility = ["//src/microfuchsia/tee/tests:__pkg__"],
+)
+
+fx_package(
+    name = "ta-manager-realm-test",
+    testonly = True,
+    components = [":manager-component"],
+    resources = [":test-tee-system-properties"],
+)
+
+rustc_test(
+    name = "manager_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":manager",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/microfuchsia/tee/lib/tee_properties"],
+)
+
+fx_unittest_component(
+    name = "manager-test-component",
+    binary = ":manager_test",
+    component_name = "ta-manager-test",
+)
+
+fx_package(
+    name = "ta-manager-tests-package",
+    package_name = "ta-manager-tests",
+    resources = [":test-tee-system-properties"],
+    test_components = [":manager-test-component"],
+)
+
+fx_test(
+    name = "ta-manager-tests",
+    package = ":ta-manager-tests-package",
+)
