@@ -7,9 +7,11 @@
 //! This crate provides in-process servers for testing components that interact with Fuchsia Power
 //! Broker without spinning up the full Power Broker component:
 //!
-//! - [`BasicElementRunner`]: serves `ElementRunner::SetLevel` and records level transitions.
+//! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` and `ElementRunner`.
 //! - [`FakeLessor`] and [`FakeLeaseControl`]: serve `Lessor` and hanging-get `LeaseControl`
 //!   channels.
+//! - [`FakeElementInfoProvider`] and [`FakeStatus`]: serve `ElementInfoProviderService` and
+//!   hanging-get / FIFO-queued `Status` channels.
 //!
 //! # Example
 //!
@@ -42,8 +44,17 @@
 
 #![deny(clippy::await_holding_lock)]
 
+mod element_control;
+mod element_info_provider;
 mod lessor;
 mod runner;
+mod status;
 
+pub use element_control::{
+    DependencyError, DependencyFilter, DependencyTokenError, FakeElementControl,
+    RecordedLevelDependency,
+};
+pub use element_info_provider::FakeElementInfoProvider;
 pub use lessor::{FakeLeaseControl, FakeLessor};
 pub use runner::BasicElementRunner;
+pub use status::FakeStatus;

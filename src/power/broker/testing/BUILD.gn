@@ -31,17 +31,23 @@ if (is_fuchsia) {
   rustc_library("testing") {
     testonly = true
     sources = [
+      "src/element_control.rs",
+      "src/element_info_provider.rs",
       "src/lessor.rs",
       "src/lib.rs",
       "src/runner.rs",
+      "src/status.rs",
     ]
     crate_name = "power_broker_testing"
     edition = "2024"
     visibility = [ "//*" ]
     deps = [
       "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+      "//sdk/rust/zx",
       "//src/lib/fidl/rust/fidl",
       "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-sync",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:log",
     ]
