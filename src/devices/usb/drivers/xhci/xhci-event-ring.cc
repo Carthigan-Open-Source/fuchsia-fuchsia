@@ -28,10 +28,11 @@ static constexpr uint16_t kMinERSTEntries = 16;
 // to the HC, at startup.
 static constexpr size_t kTargetEventRingTRBs = 2048;
 
-// The number of TRBs we should update ERDP Reg after. According to note in 4.9.4, we should process
-// as many Events as possible before writing to ERDP. But practically, we need to limit the maximum
-// number of TRBs before writing. Otherwise, the lag between consuming an ED and moving the ERDP
-// forward may cause the ring to become full with consumed EDs which have yet to be relinquished.
+// Per Intel xHCI 1.2 Specification Section 4.9.4 (Event Ring Management) and Section 5.5.2.3.3
+// (Event Ring Dequeue Pointer Register,
+// https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+// software should process as many Event TRBs as practical before writing ERDP to amortize MMIO
+// overhead, while bounding un-relinquished entries so the Event Ring does not fill up.
 static constexpr size_t kUpdateERDPAfterTRBs = 128;
 
 zx_status_t EventRingSegmentTable::Init(size_t page_size, const zx::bti& bti, bool is_32bit,
@@ -685,18 +686,32 @@ std::optional<Control> EventRing::CurrentErdp() {
   return control;
 }
 
-zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_count) {
+zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_count,
+                                    bool clear_ehb) {
   if (last_phys != erdp_phys_) {
     if (async_id_.has_value()) {
       TRACE_ASYNC_END("UsbXhci", "EventRing::UpdateErdpReg", async_id_.value(),
                       "processed_trb_count", processed_trb_count);
     }
+    // Drain runnable tasks on `executor_` before writing `ERDP` to MMIO:
+    // `HandleCommandCompletionInterrupt()` resolves `TRBPromise` continuations with raw `TRB*`
+    // pointers into the Event Ring DMA segment (xHCI 1.2 Section 6.4.2.2), and advancing `ERDP`
+    // immediately relinquishes those Event Ring slots back to xHC DMA (Sections 4.9.4
+    // and 5.5.2.3.3,
+    // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf).
+    // Note: this only flushes tasks still queued on `executor_` on the IRQ thread; non-IRQ callers
+    // of `RunUntilIdle()` (such as `RunSynchronously()` and `UsbHciHubDeviceRemoved()`) move
+    // runnable tasks into their own local queues outside `synchronous_executor`'s mutex, so
+    // draining here does not synchronize against a continuation already executing concurrently on
+    // another thread (closing that pre-existing race would require passing `TRB` by value in
+    // `TRBPromise`).
     executor_.run_until_idle();
     {
       // ERDP[3] (EHB, RW1C) and ERDP[2:0] (DESI) reside in the low Dword (+0x0), so Write64Reg's
-      // final low-Dword store latches pointer, DESI, and EHB together.
+      // final low-Dword store latches pointer, DESI, and EHB together. Only clear EHB after
+      // draining the ring so hardware does not re-latch IMAN.IP mid-burst.
       fbl::AutoLock l(&segment_mutex_);
-      erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(1);
+      erdp_reg_.set_Pointer(erdp_phys_).set_DESI(segment_index_).set_EHB(clear_ehb ? 1 : 0);
       hci_->Write64Reg(mmio_, erdp_reg_);
     }
     last_phys = erdp_phys_;
@@ -736,6 +751,7 @@ zx_status_t EventRing::HandleIRQ() {
   // wouldn't need this loop.
   do {
     avoid_yield = false;
+    size_t batch_trbs{0};
 
     if (reevaluate_) {
       AdvanceErdp();
@@ -744,6 +760,7 @@ zx_status_t EventRing::HandleIRQ() {
     std::optional<Control> control = CurrentErdp();
     while (control.has_value()) {
       ++processed_trbs;
+      ++batch_trbs;
       switch (control->Type()) {
         case Control::PortStatusChangeEvent:
           if (!port_status_change_event_) {
@@ -783,12 +800,13 @@ zx_status_t EventRing::HandleIRQ() {
       AdvanceErdp();
       control = CurrentErdp();
 
-      if (processed_trbs % kUpdateERDPAfterTRBs) {
-        last_phys = UpdateErdpReg(last_phys, processed_trbs / kUpdateERDPAfterTRBs + 1);
+      if (batch_trbs == kUpdateERDPAfterTRBs && control.has_value()) {
+        last_phys = UpdateErdpReg(last_phys, batch_trbs, /*clear_ehb=*/false);
+        batch_trbs = 0;
       }
     }
 
-    last_phys = UpdateErdpReg(last_phys, processed_trbs / kUpdateERDPAfterTRBs + 1);
+    last_phys = UpdateErdpReg(last_phys, batch_trbs, /*clear_ehb=*/true);
     if (!hci_->HasCoherentState()) {
       // Check for stale value in cache
       InvalidatePageCache(erdp_virt_, ZX_CACHE_FLUSH_INVALIDATE | ZX_CACHE_FLUSH_DATA);

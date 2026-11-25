@@ -241,6 +241,7 @@ class EventRingHarness : public ::testing::Test {
       ERDP reg;
       reg.set_reg_value(full);
       erdp_reg_state_.value = reg.Pointer();
+      erdp_writes_.push_back(reg);
       last_erdp_ = reg;
     });
     BindSplit64Reg(*region_, kErstba1, &erstba1_reg_state_,
@@ -357,6 +358,22 @@ class EventRingHarness : public ::testing::Test {
     AddTRB(trb);
   }
 
+  static void InsertHostControllerEvents(size_t count, zx_paddr_t cursor) {
+    TRB* ptr = ddk_fake::PhysToVirt<TRB*>(cursor);
+    for (size_t i = 0; i < count; ++i) {
+      CommandCompletionEvent trb{};
+      trb.set_Type(Control::HostControllerEvent);
+      trb.set_CompletionCode(CommandCompletionEvent::Success);
+      Control::FromTRB(&trb).set_Cycle(1).ToTrb(&trb);
+      ptr[i] = trb;
+    }
+  }
+
+  void InsertHostControllerEvents(size_t count) {
+    InsertHostControllerEvents(count, erdp_reg_state_.value);
+    erdp_reg_state_.value += count * sizeof(TRB);
+  }
+
   TRB* trb() const { return ddk_fake::PhysToVirt<TRB*>(erdp_reg_state_.value); }
 
   const ERDP& last_erdp() const { return last_erdp_; }
@@ -430,6 +447,7 @@ class EventRingHarness : public ::testing::Test {
     reg.set_Pointer(ddk_fake::PhysToVirt<zx_paddr_t*>(ring_->erst())[0]);
     (*region_)[2062 * sizeof(uint32_t)].Write(reg.reg_value());
     erdp_reg_state_.ResetTracking();
+    erdp_writes_.clear();
     return ZX_OK;
   }
   void SetShortPacketHandler(
@@ -502,6 +520,8 @@ class EventRingHarness : public ::testing::Test {
   void SetPortScReadHook(fit::function<void()> hook) { port_sc_read_hook_ = std::move(hook); }
   EventRing* event_ring() { return ring_; }
   size_t erdp_write_count() const { return erdp_reg_state_.write_count; }
+  const std::vector<ERDP>& erdp_writes() const { return erdp_writes_; }
+  uint64_t erdp_paddr() const { return erdp_reg_state_.value; }
   size_t erdp_hi_before_lo_count() const { return erdp_reg_state_.hi_before_lo_count; }
   bool erdp_hi_pending() const { return erdp_reg_state_.hi_pending; }
   bool erstba1_wrote_hi_before_lo() const { return erstba1_reg_state_.wrote_hi_before_lo; }
@@ -512,6 +532,7 @@ class EventRingHarness : public ::testing::Test {
   uint64_t erdp1_phys() const { return erdp1_reg_state_.value; }
   void Reset64BitWriteTracking() {
     erdp_reg_state_.ResetTracking();
+    erdp_writes_.clear();
     erstba1_reg_state_.ResetTracking();
     erdp1_reg_state_.ResetTracking();
   }
@@ -583,6 +604,7 @@ class EventRingHarness : public ::testing::Test {
   std::optional<fit::function<void()>> port_sc_read_hook_;
   size_t port_sc_write_count_ = 0;
   size_t port_sc_read_count_ = 0;
+  std::vector<ERDP> erdp_writes_;
   using AllocatorTraits = fbl::InstancedSlabAllocatorTraits<std::unique_ptr<TRBContext>, 4096U>;
   using AllocatorType = fbl::SlabAllocator<AllocatorTraits>;
   AllocatorType trb_context_allocator_;
@@ -2082,6 +2104,108 @@ TEST_F(EventRingHarness, WritesErdpHiBeforeLoOnNonCoherentController) {
   EXPECT_EQ(erdp1_phys(), coherent_interrupter.ring().erdp_phys());
   EXPECT_EQ(erstba1_phys(), coherent_interrupter.ring().erst());
   coherent_interrupter.Stop();
+}
+
+TEST_F(EventRingHarness, UpdatesErdpOncePerBatchAndAfterRunningExecutor) {
+  const size_t initial_writes = erdp_write_count();
+  const uint64_t base_5 = erdp_paddr();
+  InsertHostControllerEvents(5);
+  size_t writes_seen_by_task = 999;
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    writes_seen_by_task = erdp_write_count();
+    return fpromise::ok();
+  }));
+  Interrupt();
+  ASSERT_EQ(erdp_write_count() - initial_writes, 1u);
+  EXPECT_EQ(writes_seen_by_task, initial_writes);
+  EXPECT_EQ(erdp_writes()[initial_writes].Pointer(), base_5 + (5 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[initial_writes].EHB());
+
+  // Exact 128-TRB batch updates ERDP once after draining the ring with EHB cleared (staying
+  // under the 256-TRB 4 KiB single-segment capacity), and runs queued tasks before that write.
+  const size_t before_exact_batch = erdp_write_count();
+  const uint64_t base_128 = erdp_paddr();
+  InsertHostControllerEvents(128);
+  size_t writes_seen_by_exact_batch_task = 999;
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    writes_seen_by_exact_batch_task = erdp_write_count();
+    return fpromise::ok();
+  }));
+  Interrupt();
+  ASSERT_EQ(erdp_write_count() - before_exact_batch, 1u);
+  EXPECT_EQ(writes_seen_by_exact_batch_task, before_exact_batch);
+  EXPECT_EQ(erdp_writes()[before_exact_batch].Pointer(), base_128 + (128 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[before_exact_batch].EHB());
+}
+
+TEST_F(EventRingHarness, UpdatesErdpForBatchAndTrailingRemainder) {
+  // 130-TRB burst updates ERDP once mid-burst at 128 TRBs (preserving EHB=0 while more TRBs
+  // remain) and once for the 2-TRB trailing remainder (clearing EHB=1), running queued tasks
+  // before the 128-TRB MMIO write.
+  const size_t before_large_batch = erdp_write_count();
+  const uint64_t base_130 = erdp_paddr();
+  InsertHostControllerEvents(130);
+  size_t writes_seen_by_early_task = 999;
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    writes_seen_by_early_task = erdp_write_count();
+    return fpromise::ok();
+  }));
+  Interrupt();
+  ASSERT_EQ(erdp_write_count() - before_large_batch, 2u);
+  EXPECT_EQ(writes_seen_by_early_task, before_large_batch);
+  EXPECT_EQ(erdp_writes()[before_large_batch].Pointer(), base_130 + (128 * sizeof(TRB)));
+  EXPECT_FALSE(erdp_writes()[before_large_batch].EHB());
+  EXPECT_EQ(erdp_writes()[before_large_batch + 1].Pointer(), base_130 + (130 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[before_large_batch + 1].EHB());
+}
+
+TEST_F(EventRingHarness, UpdatesErdpBatchCounterResetsAcrossAvoidYieldPasses) {
+  // Verify avoid_yield resets batch_trbs across loop passes: Pass 1 drains 5 TRBs and its
+  // executor_ task inserts 130 TRBs before Pass 1's trailing InvalidatePageCache/CurrentErdp
+  // check, triggering a second loop pass that still batches at 128 TRBs (at offset 133,
+  // staying within the 256-TRB 4 KiB single-segment capacity).
+  const size_t before_avoid_yield = erdp_write_count();
+  const uint64_t base_yield = erdp_paddr();
+  InsertHostControllerEvents(5);
+  size_t writes_seen_by_pass1_task = 999;
+  event_ring()->ScheduleTask(fpromise::make_promise([&] -> fpromise::result<void, zx_status_t> {
+    writes_seen_by_pass1_task = erdp_write_count();
+    InsertHostControllerEvents(130);
+    return fpromise::ok();
+  }));
+  Interrupt();
+  ASSERT_EQ(erdp_write_count() - before_avoid_yield, 3u);
+  EXPECT_EQ(writes_seen_by_pass1_task, before_avoid_yield);
+  EXPECT_EQ(erdp_writes()[before_avoid_yield].Pointer(), base_yield + (5 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[before_avoid_yield].EHB());
+  EXPECT_EQ(erdp_writes()[before_avoid_yield + 1].Pointer(), base_yield + (133 * sizeof(TRB)));
+  EXPECT_FALSE(erdp_writes()[before_avoid_yield + 1].EHB());
+  EXPECT_EQ(erdp_writes()[before_avoid_yield + 2].Pointer(), base_yield + (135 * sizeof(TRB)));
+  EXPECT_TRUE(erdp_writes()[before_avoid_yield + 2].EHB());
+}
+
+TEST_F(EventRingHarness, UpdatesErdpAtMultipleBatchBoundariesAcrossSegments) {
+  // 260-TRB burst spans a full 256-TRB 4 KiB segment plus 4 TRBs on segment 1, verifying ERDP is
+  // updated at 128 (DESI=0, EHB=0), 256 (after advancing to segment 1: DESI=1, EHB=0), and 260
+  // TRBs (DESI=1, EHB=1) in a single IRQ.
+  const size_t before_multi_batch = erdp_write_count();
+  auto* erst = ddk_fake::PhysToVirt<ERSTEntry*>(event_ring()->erst());
+  const uint64_t seg0 = (static_cast<uint64_t>(erst[0].address_high) << 32u) | erst[0].address_low;
+  const uint64_t seg1 = (static_cast<uint64_t>(erst[1].address_high) << 32u) | erst[1].address_low;
+  ASSERT_EQ(erdp_paddr(), seg0);
+  InsertHostControllerEvents(256, seg0);
+  InsertHostControllerEvents(4, seg1);
+  Interrupt();
+  ASSERT_EQ(erdp_write_count() - before_multi_batch, 3u);
+  EXPECT_EQ(erdp_writes()[before_multi_batch].Pointer(), seg0 + (128 * sizeof(TRB)));
+  EXPECT_EQ(erdp_writes()[before_multi_batch].DESI(), 0u);
+  EXPECT_FALSE(erdp_writes()[before_multi_batch].EHB());
+  EXPECT_EQ(erdp_writes()[before_multi_batch + 1].Pointer(), seg1);
+  EXPECT_EQ(erdp_writes()[before_multi_batch + 1].DESI(), 1u);
+  EXPECT_FALSE(erdp_writes()[before_multi_batch + 1].EHB());
+  EXPECT_EQ(erdp_writes()[before_multi_batch + 2].Pointer(), seg1 + (4 * sizeof(TRB)));
+  EXPECT_EQ(erdp_writes()[before_multi_batch + 2].DESI(), 1u);
+  EXPECT_TRUE(erdp_writes()[before_multi_batch + 2].EHB());
 }
 
 }  // namespace

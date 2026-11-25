@@ -143,7 +143,7 @@ class EventRing {
   //                usually expect), but the current TRB already evaluated.
   // Returns the next TRB pointed to by ERDP.
   void AdvanceErdp();
-  zx_paddr_t UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_count);
+  zx_paddr_t UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_count, bool clear_ehb);
 
   std::optional<Control> CurrentErdp();
 
