@@ -13,6 +13,7 @@ use packet::{
     PartialSerializer, SerializationContext, Serializer,
 };
 use packet_formats::TransportChecksumAction;
+use packet_formats::esp::{EspEnvelope, EspSerializationContext};
 use packet_formats::ethernet::{EthernetEnvelope, EthernetSerializationContext};
 use packet_formats::icmp::{IcmpEnvelope, IcmpSerializationContext};
 use packet_formats::ip::{IpEnvelope, IpExt, IpSerializationContext};
@@ -48,8 +49,15 @@ pub enum OffloadableProtocol {
     /// No protocol.
     #[default]
     None,
-    /// Protocol does not support checksum offloading.
-    NotOffloadable,
+    /// Protocol that prevents protocol-specific checksum offloading of the
+    /// protocols it encapsulates.
+    ///
+    /// The checksum of an encapsulated protocol may still be offloaded
+    /// generically.
+    ProtocolSpecificBarrier,
+    /// Protocol that prohibits all checksum offloading, generic or
+    /// protocol-specific, of the protocols it encapsulates.
+    FullBarrier,
     /// Transmission Control Protocol.
     Tcp,
     /// User Datagram Protocol.
@@ -66,8 +74,9 @@ bitflags! {
     /// Bitmask for networking protocols that support checksum offloading.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct OffloadableProtocols: u8 {
-        /// Not an offloadable protocol.
-        const NOT_OFFLOADABLE = 1 << 0;
+        /// A protocol that prevents protocol-specific checksum offloading of
+        /// the protocols it encapsulates.
+        const PROTOCOL_SPECIFIC_BARRIER = 1 << 0;
         /// Transmission Control Protocol.
         const TCP = 1 << 1;
         /// User Datagram Protocol.
@@ -78,6 +87,9 @@ bitflags! {
         const IPV6 = 1 << 4;
         /// Ethernet Frame.
         const ETHERNET = 1 << 5;
+        /// A protocol that prohibits all checksum offloading, generic or
+        /// protocol-specific, of the protocols it encapsulates.
+        const FULL_BARRIER = 1 << 6;
     }
 }
 
@@ -85,7 +97,8 @@ impl From<OffloadableProtocol> for OffloadableProtocols {
     fn from(p: OffloadableProtocol) -> Self {
         match p {
             OffloadableProtocol::None => Self::empty(),
-            OffloadableProtocol::NotOffloadable => Self::NOT_OFFLOADABLE,
+            OffloadableProtocol::ProtocolSpecificBarrier => Self::PROTOCOL_SPECIFIC_BARRIER,
+            OffloadableProtocol::FullBarrier => Self::FULL_BARRIER,
             OffloadableProtocol::Tcp => Self::TCP,
             OffloadableProtocol::Udp => Self::UDP,
             OffloadableProtocol::Ipv4 => Self::IPV4,
@@ -274,7 +287,7 @@ impl ChecksumOffloadState {
             // that protocol-specific offloading is not available from that
             // point on. Like a `header_offset` of `None`, this value will be
             // retained until an earlier state is `restore`d.
-            protocols.insert(OffloadableProtocol::NotOffloadable.into());
+            protocols.insert(OffloadableProtocol::ProtocolSpecificBarrier.into());
         } else {
             protocols.insert(protocol);
         }
@@ -289,6 +302,12 @@ impl ChecksumOffloadState {
 
     fn try_offload(&self, csum_offset: u16) -> Option<ChecksumOffloadResult> {
         let ProtocolStackInfo { header_offset, protocols } = self.stack_info;
+
+        // A full barrier in the protocol stack prohibits all checksum
+        // offloading for the protocols it encapsulates.
+        if protocols.contains(OffloadableProtocols::FULL_BARRIER) {
+            return None;
+        }
 
         // We prefer generic offloading over protocol-specific offloading where
         // both are available to be consistent with Linux, which has been trying
@@ -401,14 +420,14 @@ impl<I: IpExt> IpSerializationContext<I> for NetworkSerializationContext {
             IpInvariant(envelope),
             |IpInvariant(envelope)| {
                 if envelope.has_options {
-                    OffloadableProtocol::NotOffloadable
+                    OffloadableProtocol::ProtocolSpecificBarrier
                 } else {
                     OffloadableProtocol::Ipv4
                 }
             },
             |IpInvariant(envelope)| {
                 if envelope.has_options {
-                    OffloadableProtocol::NotOffloadable
+                    OffloadableProtocol::ProtocolSpecificBarrier
                 } else {
                     OffloadableProtocol::Ipv6
                 }
@@ -419,7 +438,15 @@ impl<I: IpExt> IpSerializationContext<I> for NetworkSerializationContext {
 
 impl IcmpSerializationContext for NetworkSerializationContext {
     fn envelope_to_state(_envelope: IcmpEnvelope) -> Self::ContextState {
-        OffloadableProtocol::NotOffloadable
+        OffloadableProtocol::ProtocolSpecificBarrier
+    }
+}
+
+impl EspSerializationContext for NetworkSerializationContext {
+    fn envelope_to_state(_envelope: EspEnvelope) -> Self::ContextState {
+        // The payload of an ESP packet may be encrypted, and is covered by the
+        // ICV, so no checksum of an encapsulated protocol may be offloaded.
+        OffloadableProtocol::FullBarrier
     }
 }
 
@@ -542,14 +569,16 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
     use assert_matches::assert_matches;
-    use core::num::NonZeroU16;
+    use core::num::{NonZeroU16, NonZeroU32};
     use net_types::ethernet::Mac;
     use net_types::ip::{IpAddress, IpVersionMarker, Ipv4, Ipv4Addr, Ipv6Addr};
     use packet::{
-        Buf, FragmentedBytesMut, FromRaw, NestablePacketBuilder, NestableSerializer, PacketBuilder,
-        PacketConstraints, ParseBuffer, SerializeTarget, Serializer,
+        Buf, FragmentedBytesMut, FromRaw, NestablePacketBuilder, NestableSerializer,
+        NoReuseBufferProvider, PacketBuilder, PacketConstraints, ParseBuffer, ParseBufferMut,
+        SerializeTarget, Serializer, new_buf_vec,
     };
     use packet_formats::error::ParseError;
+    use packet_formats::esp::{EspCiphertext, EspPlaintext, EspSealer, NullEncryption};
     use packet_formats::ethernet::{
         EtherType, EthernetFrame, EthernetFrameBuilder, EthernetFrameLengthCheck,
     };
@@ -560,7 +589,7 @@ mod tests {
         ExtensionHeaderOptionAction, HopByHopOption, HopByHopOptionData,
     };
     use packet_formats::ipv6::{Ipv6PacketBuilder, Ipv6PacketBuilderWithHbhOptions};
-    use packet_formats::tcp::TcpSegmentBuilder;
+    use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilder};
     use packet_formats::udp::{
         HEADER_BYTES as UDP_HEADER_BYTES, UdpPacket, UdpPacketBuilder, UdpPacketRaw, UdpParseArgs,
     };
@@ -574,6 +603,8 @@ mod tests {
     const DST_IP_V6: Ipv6Addr = Ipv6Addr::new([0, 0, 0, 0, 0, 0, 0, 2]);
     const SRC_PORT: u16 = 1234;
     const DST_PORT: u16 = 5678;
+    const ESP_SPI: NonZeroU32 = NonZeroU32::new(0x1234).unwrap();
+    const ESP_SEQ: u32 = 1;
 
     /// Returns a `UdpPacketBuilder` from `SRC_PORT` to `DST_PORT`.
     fn udp_builder<A: IpAddress>(src_ip: A, dst_ip: A) -> UdpPacketBuilder<A> {
@@ -774,7 +805,7 @@ mod tests {
     }
     impl PacketBuilder<NetworkSerializationContext> for TestPacketBuilder {
         fn context_state(&self) -> OffloadableProtocol {
-            OffloadableProtocol::NotOffloadable
+            OffloadableProtocol::ProtocolSpecificBarrier
         }
         fn serialize(
             &self,
@@ -1051,6 +1082,161 @@ mod tests {
             .err(),
             Some(ParseError::Checksum),
         );
+    }
+
+    #[test_case(
+        tcp_builder(SRC_IP_V4, DST_IP_V4),
+        IpProto::Tcp,
+        ChecksumOffloadSpec::generic() ; "tcp_generic"
+    )]
+    #[test_case(
+        udp_builder(SRC_IP_V4, DST_IP_V4),
+        IpProto::Udp,
+        ChecksumOffloadSpec::generic() ; "udp_generic"
+    )]
+    #[test_case(
+        tcp_builder(SRC_IP_V4, DST_IP_V4),
+        IpProto::Tcp,
+        ChecksumOffloadSpec::protocol_specific(
+            ProtocolSpecificOffloadSpec::tcp_or_udp_over_ipv4()
+        ) ; "tcp_protocol_specific"
+    )]
+    #[test_case(
+        udp_builder(SRC_IP_V4, DST_IP_V4),
+        IpProto::Udp,
+        ChecksumOffloadSpec::protocol_specific(
+            ProtocolSpecificOffloadSpec::tcp_or_udp_over_ipv4()
+        ) ; "udp_protocol_specific"
+    )]
+    fn csum_offload_disabled_inside_esp(
+        transport_builder: impl PacketBuilder<NetworkSerializationContext> + core::fmt::Debug,
+        ip_proto: IpProto,
+        spec: ChecksumOffloadSpec,
+    ) {
+        let mut payload = [0u8; 100];
+        let mut context = NetworkSerializationContext::new(spec);
+
+        // Seal the transport packet in ESP, then carry the ESP packet in IPv4
+        // over Ethernet, serializing both with the same context.
+        let esp = EspSealer::<Ipv4>::new(ESP_SPI, ESP_SEQ, Ipv4Proto::Proto(ip_proto))
+            .seal(
+                &NullEncryption,
+                &mut context,
+                Buf::new(&mut payload[..], ..).wrap_in(transport_builder),
+                NoReuseBufferProvider(new_buf_vec),
+            )
+            .map_err(|(err, _)| err)
+            .expect("sealing should succeed");
+        let ip = Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, 64, Ipv4Proto::Proto(IpProto::Esp));
+        let ethernet = EthernetFrameBuilder::new(SRC_MAC, DST_MAC, EtherType::Ipv4, 0);
+        let frame = esp
+            .wrap_in(ip)
+            .wrap_in(ethernet)
+            .serialize_vec_outer(&mut context)
+            .expect("serialization should succeed");
+
+        // No checksum may be offloaded inside ESP, because the ESP payload may
+        // be encrypted and is covered by the ICV.
+        assert_eq!(context.csum_offload_result(), None);
+
+        // Parse every layer in place from one buffer.
+        let mut buf = Buf::new(frame.as_ref().to_vec(), ..);
+        let _: EthernetFrame<_> =
+            buf.parse_with(EthernetFrameLengthCheck::Check).expect("ethernet parse should succeed");
+        let _: Ipv4Packet<_> = buf.parse().expect("ipv4 parse should succeed");
+        let mut ciphertext = buf
+            .parse_with_mut::<_, EspCiphertext<_>>(&NullEncryption)
+            .expect("esp parse should succeed");
+        ciphertext.decrypt_in_place(&NullEncryption).expect("esp decryption should succeed");
+        let plaintext =
+            buf.parse::<EspPlaintext<_, Ipv4>>().expect("esp plaintext parse should succeed");
+        assert_eq!(plaintext.next_header(), Ipv4Proto::Proto(ip_proto));
+
+        // The transport checksum should have been fully computed in software.
+        match ip_proto {
+            IpProto::Tcp => {
+                let _: TcpSegment<_> = buf
+                    .parse_with(TcpParseArgs::new(SRC_IP_V4, DST_IP_V4))
+                    .expect("tcp parse should succeed");
+            }
+            IpProto::Udp => {
+                let _: UdpPacket<_> = buf
+                    .parse_with(UdpParseArgs::new(SRC_IP_V4, DST_IP_V4))
+                    .expect("udp parse should succeed");
+            }
+            p => panic!("unexpected protocol: {p:?}"),
+        }
+    }
+
+    // The full barrier only applies to protocols encapsulated by ESP, so
+    // offload should apply to the outer UDP packet.
+    #[test_case(
+        ChecksumOffloadSpec::generic(),
+        // Ethernet header (14) + Ipv4 header (20) = 34.
+        ChecksumOffloadResult::Generic(PartialChecksum {
+            start: 34,
+            offset: UDP_CHECKSUM_OFFSET
+        }) ; "generic"
+    )]
+    #[test_case(
+        ChecksumOffloadSpec::protocol_specific(
+            ProtocolSpecificOffloadSpec::tcp_or_udp_over_ipv4()
+        ),
+        ChecksumOffloadResult::ProtocolSpecific(
+            OffloadableProtocols::ETHERNET
+                | OffloadableProtocols::IPV4
+                | OffloadableProtocols::UDP
+        ) ; "protocol_specific"
+    )]
+    fn csum_offload_outside_esp(spec: ChecksumOffloadSpec, expected: ChecksumOffloadResult) {
+        let mut payload = [0u8; 100];
+        let mut context = NetworkSerializationContext::new(spec);
+
+        // Seal an opaque payload in ESP, then carry the ESP packet in UDP over
+        // IPv4 over Ethernet (as in UDP encapsulation of ESP), serializing
+        // both with the same context. The payload is opaque, so use a protocol
+        // number reserved for experimentation (RFC 3692) as the Next Header.
+        let esp = EspSealer::<Ipv4>::new(ESP_SPI, ESP_SEQ, Ipv4Proto::Other(253))
+            .seal(
+                &NullEncryption,
+                &mut context,
+                Buf::new(&mut payload[..], ..),
+                NoReuseBufferProvider(new_buf_vec),
+            )
+            .map_err(|(err, _)| err)
+            .expect("sealing should succeed");
+        let udp = udp_builder(SRC_IP_V4, DST_IP_V4);
+        let ip = Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, 64, Ipv4Proto::Proto(IpProto::Udp));
+        let ethernet = EthernetFrameBuilder::new(SRC_MAC, DST_MAC, EtherType::Ipv4, 0);
+        let buf = esp
+            .wrap_in(udp)
+            .wrap_in(ip)
+            .wrap_in(ethernet)
+            .serialize_vec_outer(&mut context)
+            .expect("serialization should succeed");
+
+        let mut buf_ref = buf.as_ref();
+        let eth = buf_ref
+            .parse_with::<_, EthernetFrame<_>>(EthernetFrameLengthCheck::Check)
+            .expect("ethernet parse should succeed");
+        let mut body = eth.body();
+        let ip = body.parse::<Ipv4Packet<_>>().expect("ipv4 parse should succeed");
+
+        // Parse outer UDP as raw (succeeds since it doesn't validate checksum).
+        let mut udp_bytes = ip.body();
+        let udp_raw = udp_bytes
+            .parse_with::<_, UdpPacketRaw<_>>(IpVersionMarker::<Ipv4>::default())
+            .expect("udp parse should succeed");
+
+        // Try to validate outer UDP, which should fail checksum validation
+        // because the checksum was offloaded.
+        assert_eq!(
+            UdpPacket::try_from_raw_with(udp_raw, UdpParseArgs::new(ip.src_ip(), ip.dst_ip()))
+                .err(),
+            Some(ParseError::Checksum),
+        );
+
+        assert_eq!(context.csum_offload_result(), Some(expected));
     }
 
     fn build_udp_packet_invalid_csum<I: IpAddress>(

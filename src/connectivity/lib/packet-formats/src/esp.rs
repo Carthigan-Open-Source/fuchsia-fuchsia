@@ -42,7 +42,9 @@
 //! [`EspSealer::seal`] serializes payload data, lays out the header before it
 //! and the padding, trailer and ICV after it, and has the transform encrypt it
 //! and compute the ICV. ESP is always the outermost layer of that
-//! serialization.
+//! serialization. `seal` tells the serialization context that the payload
+//! data is inside ESP (see [`EspSerializationContext`]), so that the context
+//! doesn't, for example, offload checksums in the payload data.
 //!
 //! [RFC 4303]: https://datatracker.ietf.org/doc/html/rfc4303
 //! [RFC 2410]: https://datatracker.ietf.org/doc/html/rfc2410
@@ -55,7 +57,9 @@ use core::num::NonZeroU32;
 
 use packet::{
     BufferProvider, BufferView, BufferViewMut, ContiguousBufferMut, FragmentedBuffer,
-    GrowBufferMut, ParsablePacket, ParseMetadata, SerializationContext, SerializeError, Serializer,
+    FragmentedBytesMut, GrowBufferMut, NestablePacketBuilder, NoOpSerializationContext,
+    PacketBuilder, PacketConstraints, ParsablePacket, ParseMetadata, SerializationContext,
+    SerializeError, SerializeTarget, Serializer,
 };
 use zerocopy::byteorder::network_endian::U32;
 use zerocopy::{
@@ -433,6 +437,53 @@ impl<B: SplitByteSlice, I: IpProtoExt> EspPlaintext<B, I> {
     }
 }
 
+/// ESP packet context relevant to serialization.
+pub struct EspEnvelope;
+
+/// A trait for contexts in which the payload data of ESP packets is serialized.
+///
+/// [`EspSealer::seal`] serializes the payload data within the state returned by
+/// [`EspSerializationContext::envelope_to_state`]. The payload data may be
+/// encrypted, and is covered by the ICV, so implementations must not offload
+/// any checksum of a protocol encapsulated by ESP.
+pub trait EspSerializationContext: SerializationContext {
+    /// Converts an `EspEnvelope` into the serialization context's state.
+    fn envelope_to_state(envelope: EspEnvelope) -> Self::ContextState;
+}
+
+impl EspSerializationContext for NoOpSerializationContext {
+    fn envelope_to_state(_envelope: EspEnvelope) -> Self::ContextState {
+        ()
+    }
+}
+
+/// A [`PacketBuilder`] whose only purpose is to provide context state so that
+/// checksum offloading can be disabled.
+///
+/// It has no header or footer because `EspSealer::seal` lays out the ESP header
+/// and footer itself.
+struct EspMarker;
+
+impl NestablePacketBuilder for EspMarker {
+    fn constraints(&self) -> PacketConstraints {
+        PacketConstraints::UNCONSTRAINED
+    }
+}
+
+impl<C: EspSerializationContext> PacketBuilder<C> for EspMarker {
+    fn context_state(&self) -> C::ContextState {
+        C::envelope_to_state(EspEnvelope)
+    }
+
+    fn serialize(
+        &self,
+        _context: &mut C,
+        _target: &mut SerializeTarget<'_>,
+        _body: FragmentedBytesMut<'_, '_>,
+    ) {
+    }
+}
+
 /// Seals payload data into ESP packets.
 ///
 /// [`EspSealer::seal`] serializes payload data, lays out the ESP header before
@@ -476,7 +527,8 @@ impl<I: IpProtoExt> EspSealer<I> {
     /// packet; because its length is exact, size limits applied by outer
     /// packets (e.g. the MTU) are exact too.
     ///
-    /// `body` is serialized with `context`.
+    /// `body` is serialized with `context`, which is told that `body` is inside
+    /// ESP (see [`EspSerializationContext`]).
     pub fn seal<T, C, S, B, P>(
         &self,
         transform: &T,
@@ -486,7 +538,7 @@ impl<I: IpProtoExt> EspSealer<I> {
     ) -> Result<B, (SerializeError<P::Error>, S)>
     where
         T: EspTransform,
-        C: SerializationContext,
+        C: EspSerializationContext,
         S: Serializer<C, Buffer: FragmentedBuffer>,
         B: GrowBufferMut + ContiguousBufferMut,
         P: BufferProvider<S::Buffer, B>,
@@ -494,15 +546,17 @@ impl<I: IpProtoExt> EspSealer<I> {
         let ciphertext_alignment = transform.ciphertext_alignment().get();
         let icv_len = transform.icv_len();
         let provider = EspBufferProvider { provider, ciphertext_alignment, icv_len };
-        // TODO(https://fxbug.dev/567135187): Let `context` know that `body` is
-        // inside ESP, so that it doesn't offload checksums, which would be
-        // wrong since the ESP padding, trailer and ICV follow the payload and
-        // the payload is then encrypted.
 
         // Serialize the payload unconstrained, so that `provider` is asked for
         // exactly the payload's length, and reserves exactly the ESP header,
-        // padding, trailer and ICV around it.
-        let mut buffer = body.serialize_outer(context, provider)?;
+        // padding, trailer and ICV around it. Serialize it within the ESP
+        // context state, so that `context` knows that the payload is inside
+        // ESP.
+        let mut buffer = context.serialize_nested(
+            &EspMarker,
+            PacketConstraints::UNCONSTRAINED,
+            |context, _constraints| body.serialize_outer(context, provider),
+        )?;
 
         let payload_len = buffer.len();
         let pad_len = padding_len(payload_len, ciphertext_alignment);
