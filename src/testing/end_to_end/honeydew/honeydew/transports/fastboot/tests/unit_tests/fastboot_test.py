@@ -223,6 +223,281 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
 
         mock_boot_to_fastboot_mode_using_serial.assert_called()
 
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_ffx",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fuchsia_mode",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_with_timeout_without_serial(
+        self,
+        mock_wait_for_fuchsia_mode: mock.Mock,
+        mock_boot_to_fastboot_mode_using_ffx: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() budgeting timeout
+        across wait_for_fuchsia_mode, ffx reboot, and wait_for_fastboot_mode."""
+        mock_time.monotonic.side_effect = [0.0, 5.0, 12.0]
+
+        self.fastboot_obj.boot_to_fastboot_mode(use_serial=False, timeout=30)
+
+        mock_wait_for_fuchsia_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=30
+        )
+        mock_boot_to_fastboot_mode_using_ffx.assert_called_once_with(
+            self.fastboot_obj, timeout=25.0
+        )
+        mock_wait_for_fastboot_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=18.0
+        )
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_serial",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_with_timeout_with_serial(
+        self,
+        mock_boot_to_fastboot_mode_using_serial: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() budgeting timeout
+        when use_serial=True."""
+        mock_time.monotonic.side_effect = [0.0, 12.0]
+        serial_transport = mock.MagicMock(spec=serial_interface.Serial)
+        power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+
+        self.fastboot_obj.boot_to_fastboot_mode(
+            use_serial=True,
+            serial_transport=serial_transport,
+            power_switch=power_switch,
+            timeout=30,
+        )
+
+        mock_boot_to_fastboot_mode_using_serial.assert_called_once_with(
+            self.fastboot_obj,
+            serial_transport,
+            power_switch,
+            timeout=30,
+        )
+        mock_wait_for_fastboot_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=18.0
+        )
+
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "zero_without_serial",
+                    "use_serial": False,
+                    "timeout": 0,
+                },
+            ),
+            (
+                {
+                    "label": "negative_without_serial",
+                    "use_serial": False,
+                    "timeout": -0.5,
+                },
+            ),
+            ({"label": "zero_with_serial", "use_serial": True, "timeout": 0},),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_serial",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_ffx",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fuchsia_mode",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_with_no_time_left(
+        self,
+        parameterized_dict: dict[str, Any],
+        mock_wait_for_fuchsia_mode: mock.Mock,
+        mock_boot_to_fastboot_mode_using_ffx: mock.Mock,
+        mock_boot_to_fastboot_mode_using_serial: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() failing fast when
+        timeout <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.boot_to_fastboot_mode(
+                use_serial=parameterized_dict["use_serial"],
+                timeout=parameterized_dict["timeout"],
+            )
+
+        mock_wait_for_fuchsia_mode.assert_not_called()
+        mock_boot_to_fastboot_mode_using_ffx.assert_not_called()
+        mock_boot_to_fastboot_mode_using_serial.assert_not_called()
+        mock_wait_for_fastboot_mode.assert_not_called()
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_ffx",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fuchsia_mode",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_timeout_expired_before_ffx(
+        self,
+        mock_wait_for_fuchsia_mode: mock.Mock,
+        mock_boot_to_fastboot_mode_using_ffx: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() raising
+        HoneydewTimeoutError without calling ffx when wait_for_fuchsia_mode
+        exhausts the timeout."""
+        mock_time.monotonic.side_effect = [0.0, 30.0]
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.boot_to_fastboot_mode(
+                use_serial=False, timeout=30
+            )
+
+        mock_wait_for_fuchsia_mode.assert_called_once()
+        mock_boot_to_fastboot_mode_using_ffx.assert_not_called()
+        mock_wait_for_fastboot_mode.assert_not_called()
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_ffx",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fuchsia_mode",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_timeout_expired_before_wait_for_fastboot(
+        self,
+        mock_wait_for_fuchsia_mode: mock.Mock,
+        mock_boot_to_fastboot_mode_using_ffx: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() raising
+        HoneydewTimeoutError without calling wait_for_fastboot_mode when
+        rebooting exhausts the timeout."""
+        mock_time.monotonic.side_effect = [0.0, 5.0, 30.0]
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.boot_to_fastboot_mode(
+                use_serial=False, timeout=30
+            )
+
+        mock_wait_for_fuchsia_mode.assert_called_once()
+        mock_boot_to_fastboot_mode_using_ffx.assert_called_once()
+        mock_wait_for_fastboot_mode.assert_not_called()
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_ffx",
+        side_effect=ffx_errors.FfxTimeoutError("timeout"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fuchsia_mode",
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_ffx_timeout_propagates(
+        self,
+        mock_wait_for_fuchsia_mode: mock.Mock,
+        mock_boot_to_fastboot_mode_using_ffx: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() propagating
+        FfxTimeoutError unwrapped instead of raising FuchsiaDeviceError."""
+        mock_time.monotonic.side_effect = [0.0, 5.0]
+
+        with self.assertRaises(ffx_errors.FfxTimeoutError):
+            self.fastboot_obj.boot_to_fastboot_mode(
+                use_serial=False, timeout=30
+            )
+
+        mock_wait_for_fuchsia_mode.assert_called_once()
+        mock_boot_to_fastboot_mode_using_ffx.assert_called_once()
+        mock_wait_for_fastboot_mode.assert_not_called()
+
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "wait_for_fastboot_mode",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "_boot_to_fastboot_mode_using_serial",
+        side_effect=errors.HoneydewTimeoutError("timeout"),
+        autospec=True,
+    )
+    def test_boot_to_fastboot_mode_serial_timeout_propagates(
+        self,
+        mock_boot_to_fastboot_mode_using_serial: mock.Mock,
+        mock_wait_for_fastboot_mode: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.boot_to_fastboot_mode() propagating
+        HoneydewTimeoutError unwrapped when serial boot times out."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.boot_to_fastboot_mode(use_serial=True, timeout=30)
+
+        mock_boot_to_fastboot_mode_using_serial.assert_called_once()
+        mock_wait_for_fastboot_mode.assert_not_called()
+
     @mock.patch.object(
         fastboot.Fastboot,
         "is_in_fastboot_mode",
@@ -318,19 +593,41 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         [
             (
                 {
-                    "label": "when_device_is_in_fuchsia_mode",
+                    "label": "when_device_is_in_fuchsia_mode_default_timeout",
                     "fastboot_devices": _MOCK_ARGS[
                         "fastboot_devices_when_in_fuchsia_mode"
                     ],
+                    "timeout": None,
                     "expected": False,
                 },
             ),
             (
                 {
-                    "label": "when_device_is_in_fastboot_mode",
+                    "label": "when_device_is_in_fuchsia_mode_with_timeout",
+                    "fastboot_devices": _MOCK_ARGS[
+                        "fastboot_devices_when_in_fuchsia_mode"
+                    ],
+                    "timeout": 10,
+                    "expected": False,
+                },
+            ),
+            (
+                {
+                    "label": "when_device_is_in_fastboot_mode_default_timeout",
                     "fastboot_devices": _MOCK_ARGS[
                         "fastboot_devices_when_in_fastboot_mode"
                     ],
+                    "timeout": None,
+                    "expected": True,
+                },
+            ),
+            (
+                {
+                    "label": "when_device_is_in_fastboot_mode_with_timeout",
+                    "fastboot_devices": _MOCK_ARGS[
+                        "fastboot_devices_when_in_fastboot_mode"
+                    ],
+                    "timeout": 10,
                     "expected": True,
                 },
             ),
@@ -351,13 +648,18 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         mock_host_shell_run.return_value = parameterized_dict[
             "fastboot_devices"
         ]
+        timeout = parameterized_dict["timeout"]
 
-        self.assertEqual(
-            self.fastboot_obj.is_in_fastboot_mode(),
-            parameterized_dict["expected"],
+        if timeout is None:
+            result = self.fastboot_obj.is_in_fastboot_mode()
+        else:
+            result = self.fastboot_obj.is_in_fastboot_mode(timeout=timeout)
+
+        self.assertEqual(result, parameterized_dict["expected"])
+        mock_host_shell_run.assert_called_once_with(
+            cmd=[self.fastboot_obj._fastboot_binary, "devices"],
+            timeout=timeout,
         )
-
-        mock_host_shell_run.assert_called()
 
     @mock.patch.object(
         host_shell,
@@ -376,6 +678,48 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
             self.fastboot_obj.is_in_fastboot_mode()
 
         mock_host_shell_run.assert_called()
+
+    @mock.patch.object(
+        host_shell,
+        "run",
+        side_effect=errors.HoneydewTimeoutError("timeout"),
+        autospec=True,
+    )
+    def test_is_in_fastboot_mode_timeout_propagates(
+        self,
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.is_in_fastboot_mode() propagating
+        HoneydewTimeoutError unwrapped from host_shell.run."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.is_in_fastboot_mode(timeout=10)
+
+        mock_host_shell_run.assert_called_once_with(
+            cmd=[self.fastboot_obj._fastboot_binary, "devices"], timeout=10
+        )
+
+    @parameterized.expand(
+        [
+            ({"label": "zero", "timeout": 0},),
+            ({"label": "between_minus_one_and_zero", "timeout": -0.5},),
+            ({"label": "minus_one_or_less", "timeout": -1},),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    @mock.patch.object(host_shell, "run", autospec=True)
+    def test_is_in_fastboot_mode_with_no_time_left(
+        self,
+        parameterized_dict: dict[str, Any],
+        mock_host_shell_run: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.is_in_fastboot_mode() failing fast without
+        spawning fastboot when timeout <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.is_in_fastboot_mode(
+                timeout=parameterized_dict["timeout"]
+            )
+
+        mock_host_shell_run.assert_not_called()
 
     @mock.patch.object(
         fastboot.Fastboot,
@@ -443,6 +787,123 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         mock_is_in_fastboot_mode.assert_called()
         mock_host_shell_run.assert_called()
 
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        host_shell,
+        "run",
+        return_value=_MOCK_ARGS["fastboot_getvar_hw_revision"],
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "is_in_fastboot_mode",
+        return_value=True,
+        autospec=True,
+    )
+    def test_run_with_timeout(
+        self,
+        mock_is_in_fastboot_mode: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.run() with a timeout: the fastboot mode check
+        gets the full timeout and the command gets the time left."""
+        # The deadline is computed at t=0 and the command starts at t=3.
+        mock_time.monotonic.side_effect = [0.0, 3.0]
+
+        self.assertEqual(
+            self.fastboot_obj.run(cmd=_INPUT_ARGS["run_cmd"], timeout=10),
+            _EXPECTED_VALUES["fastboot_run_getvar_hw_revision"],
+        )
+
+        mock_is_in_fastboot_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=10
+        )
+        mock_host_shell_run.assert_called_once()
+        self.assertEqual(mock_host_shell_run.call_args.kwargs["timeout"], 7.0)
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        host_shell,
+        "run",
+        side_effect=errors.HoneydewTimeoutError("timeout"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "is_in_fastboot_mode",
+        return_value=True,
+        autospec=True,
+    )
+    def test_run_host_shell_timeout_propagates(
+        self,
+        mock_is_in_fastboot_mode: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.run() propagating HoneydewTimeoutError
+        unwrapped from host_shell.run."""
+        mock_time.monotonic.side_effect = [0.0, 3.0]
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.run(cmd=_INPUT_ARGS["run_cmd"], timeout=10)
+
+        mock_is_in_fastboot_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=10
+        )
+        mock_host_shell_run.assert_called_once()
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(host_shell, "run", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "is_in_fastboot_mode",
+        side_effect=errors.HoneydewTimeoutError("timeout"),
+        autospec=True,
+    )
+    def test_run_is_in_fastboot_mode_timeout_propagates(
+        self,
+        mock_is_in_fastboot_mode: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.run() propagating HoneydewTimeoutError
+        unwrapped from is_in_fastboot_mode without calling host_shell.run."""
+        mock_time.monotonic.return_value = 0.0
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.run(cmd=_INPUT_ARGS["run_cmd"], timeout=10)
+
+        mock_is_in_fastboot_mode.assert_called_once_with(
+            self.fastboot_obj, timeout=10
+        )
+        mock_host_shell_run.assert_not_called()
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(host_shell, "run", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "is_in_fastboot_mode",
+        return_value=True,
+        autospec=True,
+    )
+    def test_run_with_timeout_expired_before_command(
+        self,
+        mock_is_in_fastboot_mode: mock.Mock,
+        mock_host_shell_run: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.run() raising HoneydewTimeoutError without
+        starting the command when the fastboot mode check used up the
+        timeout."""
+        mock_time.monotonic.side_effect = [0.0, 10.0]
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.run(cmd=_INPUT_ARGS["run_cmd"], timeout=10)
+
+        mock_is_in_fastboot_mode.assert_called_once()
+        mock_host_shell_run.assert_not_called()
+
     @mock.patch.object(common, "wait_for_state_sync", autospec=True)
     def test_wait_for_fastboot_mode_success(
         self, mock_wait_for_state: mock.Mock
@@ -455,34 +916,213 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
             timeout=None,
         )
 
+    @mock.patch.object(fastboot, "time", autospec=True)
+    @mock.patch.object(
+        fastboot.Fastboot,
+        "is_in_fastboot_mode",
+        side_effect=[False, True],
+        autospec=True,
+    )
     @mock.patch.object(common, "wait_for_state_sync", autospec=True)
     def test_wait_for_fastboot_mode_with_timeout(
-        self, mock_wait_for_state: mock.Mock
+        self,
+        mock_wait_for_state: mock.Mock,
+        mock_is_in_fastboot_mode: mock.Mock,
+        mock_time: mock.Mock,
     ) -> None:
-        """Test case for Fastboot.wait_for_fastboot_mode() with timeout."""
+        """Test case for Fastboot.wait_for_fastboot_mode() passing remaining
+        timeout budget to each is_in_fastboot_mode poll."""
+        mock_time.monotonic.side_effect = [0.0, 5.0, 12.0, 30.0]
+
         self.fastboot_obj.wait_for_fastboot_mode(timeout=30)
-        mock_wait_for_state.assert_called_once_with(
-            state_fn=self.fastboot_obj.is_in_fastboot_mode,
-            expected_state=True,
-            timeout=30,
+
+        mock_wait_for_state.assert_called_once()
+        kwargs = mock_wait_for_state.call_args.kwargs
+        self.assertTrue(kwargs["expected_state"])
+        self.assertEqual(kwargs["timeout"], 30)
+
+        state_fn = kwargs["state_fn"]
+        self.assertFalse(state_fn())
+        self.assertTrue(state_fn())
+        self.assertFalse(state_fn())
+
+        self.assertEqual(
+            mock_is_in_fastboot_mode.call_args_list,
+            [
+                mock.call(self.fastboot_obj, timeout=25.0),
+                mock.call(self.fastboot_obj, timeout=18.0),
+            ],
         )
+
+    @parameterized.expand(
+        [
+            ({"label": "zero", "timeout": 0},),
+            ({"label": "between_minus_one_and_zero", "timeout": -0.5},),
+            ({"label": "minus_one_or_less", "timeout": -1},),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    @mock.patch.object(common, "wait_for_state_sync", autospec=True)
+    def test_wait_for_fastboot_mode_with_no_time_left(
+        self,
+        parameterized_dict: dict[str, Any],
+        mock_wait_for_state: mock.Mock,
+    ) -> None:
+        """Test case for Fastboot.wait_for_fastboot_mode() failing fast when
+        timeout <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.wait_for_fastboot_mode(
+                timeout=parameterized_dict["timeout"]
+            )
+
+        mock_wait_for_state.assert_not_called()
 
     def test_wait_for_fuchsia_mode_success(self) -> None:
         """Test case for Fastboot.wait_for_fuchsia_mode() success case."""
         self.fastboot_obj.wait_for_fuchsia_mode()
         self.ffx_obj.wait_for_rcs_connection.assert_called_once()
 
-    @mock.patch.object(common, "time_limit", autospec=True)
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "static_address_with_timeout",
+                    "is_static_address": True,
+                    "timeout": 30,
+                    "expected_include_target_name": False,
+                },
+            ),
+            (
+                {
+                    "label": "dynamic_address_with_timeout",
+                    "is_static_address": False,
+                    "timeout": 30,
+                    "expected_include_target_name": True,
+                },
+            ),
+            (
+                {
+                    "label": "static_address_explicit_none_timeout",
+                    "is_static_address": True,
+                    "timeout": None,
+                    "expected_include_target_name": False,
+                },
+            ),
+            (
+                {
+                    "label": "dynamic_address_explicit_none_timeout",
+                    "is_static_address": False,
+                    "timeout": None,
+                    "expected_include_target_name": True,
+                },
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
     def test_wait_for_fuchsia_mode_with_timeout(
-        self, mock_time_limit: mock.Mock
+        self, parameterized_dict: dict[str, Any]
     ) -> None:
-        """Test case for Fastboot.wait_for_fuchsia_mode() with timeout."""
-        self.fastboot_obj.wait_for_fuchsia_mode(timeout=30)
-        mock_time_limit.assert_called_once_with(
-            timeout=30,
-            exception_message=f"Timeout occurred while waiting for '{_INPUT_ARGS['device_name']}' to go to fuchsia mode",
+        """Test case for Fastboot.wait_for_fuchsia_mode() forwarding
+        include_target_name and timeout to FFX.wait_for_rcs_connection()."""
+        self.reboot_affordance_obj.is_static_address = parameterized_dict[
+            "is_static_address"
+        ]
+
+        self.fastboot_obj.wait_for_fuchsia_mode(
+            timeout=parameterized_dict["timeout"]
         )
-        self.ffx_obj.wait_for_rcs_connection.assert_called_once()
+
+        self.ffx_obj.wait_for_rcs_connection.assert_called_once_with(
+            include_target_name=parameterized_dict[
+                "expected_include_target_name"
+            ],
+            timeout=parameterized_dict["timeout"],
+        )
+
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "ffx_command_error",
+                    "error": ffx_errors.FfxCommandError("command failed"),
+                    "expected_error": ffx_errors.FfxCommandError,
+                },
+            ),
+            (
+                {
+                    "label": "ffx_timeout_error",
+                    "error": ffx_errors.FfxTimeoutError("timed out"),
+                    "expected_error": ffx_errors.FfxTimeoutError,
+                },
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_wait_for_fuchsia_mode_ffx_errors_propagate(
+        self, parameterized_dict: dict[str, Any]
+    ) -> None:
+        """Test case for Fastboot.wait_for_fuchsia_mode() propagating
+        FfxCommandError and FfxTimeoutError unchanged when timeout is set."""
+        self.ffx_obj.wait_for_rcs_connection.side_effect = parameterized_dict[
+            "error"
+        ]
+
+        with self.assertRaises(parameterized_dict["expected_error"]):
+            self.fastboot_obj.wait_for_fuchsia_mode(timeout=30)
+
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "with_timeout",
+                    "timeout": 30,
+                    "expected_error": errors.HoneydewTimeoutError,
+                },
+            ),
+            (
+                {
+                    "label": "without_timeout",
+                    "timeout": None,
+                    "expected_error": errors.DeviceNotConnectedError,
+                },
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_wait_for_fuchsia_mode_not_connected(
+        self, parameterized_dict: dict[str, Any]
+    ) -> None:
+        """Test case for Fastboot.wait_for_fuchsia_mode() when the device does
+        not connect: an expired timeout is reported as HoneydewTimeoutError,
+        and other errors propagate unchanged."""
+        self.ffx_obj.wait_for_rcs_connection.side_effect = (
+            errors.DeviceNotConnectedError("not connected")
+        )
+
+        with self.assertRaises(parameterized_dict["expected_error"]):
+            self.fastboot_obj.wait_for_fuchsia_mode(
+                timeout=parameterized_dict["timeout"]
+            )
+
+    @parameterized.expand(
+        [
+            ({"label": "zero", "timeout": 0},),
+            ({"label": "between_minus_one_and_zero", "timeout": -0.5},),
+            ({"label": "minus_one_or_less", "timeout": -1},),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_wait_for_fuchsia_mode_with_no_time_left(
+        self, parameterized_dict: dict[str, Any]
+    ) -> None:
+        """Test case for Fastboot.wait_for_fuchsia_mode() raising
+        HoneydewTimeoutError without calling FFX when timeout <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj.wait_for_fuchsia_mode(
+                timeout=parameterized_dict["timeout"]
+            )
+
+        self.ffx_obj.wait_for_rcs_connection.assert_not_called()
 
     @mock.patch("time.sleep", autospec=True)
     @mock.patch(
@@ -525,11 +1165,92 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
                 power_switch=None,
             )
 
-    def test_boot_to_fastboot_mode_using_ffx(self) -> None:
-        """Test case for Fastboot.boot_to_fastboot_mode_using_ffx() when device is not in
-        fuchsia mode"""
+    @parameterized.expand(
+        [
+            ({"label": "default_timeout", "timeout": None},),
+            ({"label": "with_timeout", "timeout": 15},),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    def test_boot_to_fastboot_mode_using_ffx(
+        self, parameterized_dict: dict[str, Any]
+    ) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_ffx() when
+        device is not in fuchsia mode"""
         self.ffx_obj.run.side_effect = ffx_errors.FfxCommandError("error")
 
-        self.fastboot_obj._boot_to_fastboot_mode_using_ffx()
+        timeout = parameterized_dict["timeout"]
+        if timeout is None:
+            self.fastboot_obj._boot_to_fastboot_mode_using_ffx()
+        else:
+            self.fastboot_obj._boot_to_fastboot_mode_using_ffx(timeout=timeout)
 
         self.ffx_obj.notify_intentional_disconnect.assert_called_once()
+        self.ffx_obj.run.assert_called_once_with(
+            cmd=fastboot._FFX_CMDS["BOOT_TO_FASTBOOT_MODE"], timeout=timeout
+        )
+
+    def test_boot_to_fastboot_mode_using_ffx_timeout(self) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_ffx()
+        propagating FfxTimeoutError."""
+        self.ffx_obj.run.side_effect = ffx_errors.FfxTimeoutError("timeout")
+
+        with self.assertRaises(ffx_errors.FfxTimeoutError):
+            self.fastboot_obj._boot_to_fastboot_mode_using_ffx(timeout=15)
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    def test_boot_to_fastboot_mode_using_serial_caps_send_duration(
+        self, mock_time: mock.Mock
+    ) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_serial() capping
+        the serial send loop to the remaining timeout."""
+        # Deadline is at t=5; power cycling finishes at t=2, leaving 3s (< 10s).
+        mock_time.monotonic.side_effect = [0.0, 2.0]
+        mock_time.time.side_effect = [100.0, 101.0, 102.0, 103.0]
+        serial_transport = mock.MagicMock(spec=serial_interface.Serial)
+        power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+
+        self.fastboot_obj._boot_to_fastboot_mode_using_serial(
+            serial_transport=serial_transport,
+            power_switch=power_switch,
+            timeout=5,
+        )
+
+        self.assertEqual(serial_transport.send.call_count, 2)
+        self.assertEqual(mock_time.sleep.call_count, 2)
+
+    @mock.patch.object(fastboot, "time", autospec=True)
+    def test_boot_to_fastboot_mode_using_serial_timeout_after_power_cycle(
+        self, mock_time: mock.Mock
+    ) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_serial() raising
+        HoneydewTimeoutError when power cycling exhausts the timeout."""
+        mock_time.monotonic.side_effect = [0.0, 5.0]
+        serial_transport = mock.MagicMock(spec=serial_interface.Serial)
+        power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj._boot_to_fastboot_mode_using_serial(
+                serial_transport=serial_transport,
+                power_switch=power_switch,
+                timeout=5,
+            )
+
+        serial_transport.send.assert_not_called()
+
+    def test_boot_to_fastboot_mode_using_serial_with_no_time_left(self) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_serial() failing
+        fast without power cycling when timeout <= 0."""
+        serial_transport = mock.MagicMock(spec=serial_interface.Serial)
+        power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj._boot_to_fastboot_mode_using_serial(
+                serial_transport=serial_transport,
+                power_switch=power_switch,
+                timeout=0,
+            )
+
+        power_switch.power_off.assert_not_called()
+        power_switch.power_on.assert_not_called()
+        serial_transport.send.assert_not_called()

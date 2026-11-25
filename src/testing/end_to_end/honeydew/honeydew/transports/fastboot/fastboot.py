@@ -74,6 +74,17 @@ def _get_fastboot_binary() -> str:
     return bin_path
 
 
+def _remaining_timeout(
+    deadline: float | None, timeout_message: str
+) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise errors.HoneydewTimeoutError(timeout_message)
+    return remaining
+
+
 class Fastboot(transport.Transport):
     """Provides methods for Host-(Fuchsia)Target interactions via Fastboot.
 
@@ -123,6 +134,7 @@ class Fastboot(transport.Transport):
         use_serial: bool = False,
         serial_transport: serial_interface.Serial | None = None,
         power_switch: power_switch_interface.PowerSwitch | None = None,
+        timeout: float | None = None,
     ) -> None:
         """Boot the device to fastboot mode from fuchsia mode.
 
@@ -132,17 +144,34 @@ class Fastboot(transport.Transport):
                 power_switch args so that device can be power cycled.
             serial_transport: Implementation of Serial interface.
             power_switch: Implementation of PowerSwitch interface.
+            timeout: Maximum time in seconds for the whole operation. If None
+                (default), no time limit is applied. Note that when `use_serial`
+                is True, `power_switch` and `serial_transport.send` calls are
+                not individually bounded by this timeout.
 
         Raises:
             FuchsiaStateError: Invalid state to perform this operation.
             FuchsiaDeviceError: Failed to boot the device to fastboot mode.
+            HoneydewTimeoutError: If timeout is set and the operation does not
+                finish in time.
         """
+        timeout_message = (
+            f"Timed out after {timeout} seconds while booting "
+            f"'{self._device_name}' into fastboot mode"
+        )
+        if timeout is not None and timeout <= 0:
+            raise errors.HoneydewTimeoutError(timeout_message)
+
+        deadline: float | None = (
+            None if timeout is None else time.monotonic() + timeout
+        )
+
         # Note: Rebooting the device into fastboot mode using serial is mostly used when device is
         # in bad state. So Do not check if device is in Fuchsia mode and directly perform the
         # operation.
         if use_serial is False:
             try:
-                self.wait_for_fuchsia_mode()
+                self.wait_for_fuchsia_mode(timeout=timeout)
             except errors.FuchsiaDeviceError as err:
                 raise errors.FuchsiaStateError(
                     f"'{self._device_name}' is not in fuchsia mode to perform "
@@ -154,15 +183,22 @@ class Fastboot(transport.Transport):
                 self._boot_to_fastboot_mode_using_serial(
                     serial_transport,
                     power_switch,
+                    timeout=timeout,
                 )
             else:
-                self._boot_to_fastboot_mode_using_ffx()
+                self._boot_to_fastboot_mode_using_ffx(
+                    timeout=_remaining_timeout(deadline, timeout_message)
+                )
+        except errors.HoneydewTimeoutError:
+            raise
         except errors.HoneydewError as err:
             raise errors.FuchsiaDeviceError(
                 f"Failed to boot {self._device_name} into fastboot mode"
             ) from err
 
-        self.wait_for_fastboot_mode()
+        self.wait_for_fastboot_mode(
+            timeout=_remaining_timeout(deadline, timeout_message)
+        )
 
     async def boot_to_fuchsia_mode(
         self,
@@ -202,18 +238,29 @@ class Fastboot(transport.Transport):
                 f"fastboot mode"
             ) from err
 
-    def is_in_fastboot_mode(self) -> bool:
+    def is_in_fastboot_mode(self, timeout: float | None = None) -> bool:
         """Checks if device is in fastboot mode or not.
+
+        Args:
+            timeout: Maximum time in seconds to wait for `fastboot devices` to
+                finish. If None (default), no time limit is applied.
 
         Returns:
             True if in fastboot mode, False otherwise.
 
         Raises:
             FastbootCommandError: Failed to check if device is in fastboot mode or not.
+            HoneydewTimeoutError: If timeout is set and `fastboot devices`
+                does not finish in time.
         """
         _LOGGER.debug(
             "Checking if '%s' is in fastboot mode or not", self._device_name
         )
+        if timeout is not None and timeout <= 0:
+            raise errors.HoneydewTimeoutError(
+                f"Timed out after {timeout} seconds while checking if "
+                f"'{self._device_name}' is in fastboot mode"
+            )
         try:
             output: str = (
                 host_shell.run(
@@ -221,6 +268,7 @@ class Fastboot(transport.Transport):
                         self._fastboot_binary,
                         "devices",
                     ],
+                    timeout=timeout,
                 )
                 or ""
             )
@@ -241,11 +289,15 @@ class Fastboot(transport.Transport):
     def run(
         self,
         cmd: list[str],
+        timeout: float | None = None,
     ) -> list[str]:
         """Executes and returns the output of `fastboot -s {node} {cmd}`.
 
         Args:
             cmd: Fastboot command to run.
+            timeout: Maximum time in seconds for the whole operation, which
+                first checks that the device is in fastboot mode and then runs
+                the command. If None (default), no time limit is applied.
 
         Returns:
             Output of `fastboot -s {node} {cmd}`.
@@ -253,12 +305,30 @@ class Fastboot(transport.Transport):
         Raises:
             FuchsiaStateError: Invalid state to perform this operation.
             FastbootCommandError: In case of failure.
+            HoneydewTimeoutError: If timeout is set and the operation does not
+                finish in time.
         """
-        if not self.is_in_fastboot_mode():
+        deadline: float | None = (
+            None if timeout is None else time.monotonic() + timeout
+        )
+        if not self.is_in_fastboot_mode(timeout=timeout):
             raise errors.FuchsiaStateError(
                 f"'{self._device_name}' is not in fastboot mode to perform "
                 f"this operation."
             )
+
+        cmd_timeout: float | None
+        if deadline is None:
+            cmd_timeout = None
+        else:
+            # Give the command only the time left after the fastboot mode
+            # check, and do not start it if there is none.
+            cmd_timeout = deadline - time.monotonic()
+            if cmd_timeout <= 0:
+                raise errors.HoneydewTimeoutError(
+                    f"Timed out after {timeout} seconds before running "
+                    f"fastboot command {cmd} on '{self._device_name}'"
+                )
 
         fastboot_cmd: list[str] = [
             self._fastboot_binary,
@@ -272,6 +342,7 @@ class Fastboot(transport.Transport):
                     cmd=fastboot_cmd,
                     # fastboot cmd output is coming in stderr instead of stdout
                     capture_error_in_output=True,
+                    timeout=cmd_timeout,
                 )
                 or ""
             )
@@ -293,8 +364,30 @@ class Fastboot(transport.Transport):
                 within specified timeout.
         """
         _LOGGER.info("Waiting for %s to go fastboot mode...", self._device_name)
+        if timeout is None:
+            common.wait_for_state_sync(
+                state_fn=self.is_in_fastboot_mode,
+                expected_state=True,
+                timeout=None,
+            )
+            return
+
+        if timeout <= 0:
+            raise errors.HoneydewTimeoutError(
+                f"Timeout occurred while waiting for '{self._device_name}' to "
+                f"go to fastboot mode"
+            )
+
+        deadline = time.monotonic() + timeout
+
+        def is_in_fastboot_mode() -> bool:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            return self.is_in_fastboot_mode(timeout=remaining)
+
         common.wait_for_state_sync(
-            state_fn=self.is_in_fastboot_mode,
+            state_fn=is_in_fastboot_mode,
             expected_state=True,
             timeout=timeout,
         )
@@ -308,35 +401,55 @@ class Fastboot(transport.Transport):
         Raises:
             errors.HoneydewTimeoutError: If device does not go to fuchsia mode
                 within specified timeout.
+            errors.DeviceNotConnectedError: If timeout is None and FFX fails to
+                reach the target.
+            ffx_errors.FfxCommandError: In case of other FFX command failure.
         """
         _LOGGER.info("Waiting for %s to go fuchsia mode...", self._device_name)
+        timeout_message = (
+            f"Timeout occurred while waiting for '{self._device_name}' to go "
+            f"to fuchsia mode"
+        )
+        # Fail fast on a timeout with no time left: wait_for_rcs_connection()
+        # would either wait without a limit (ffx treats `--timeout 0` as no
+        # timeout), reject a negative value, or probe once before checking
+        # its deadline.
+        if timeout is not None and timeout <= 0:
+            raise errors.HoneydewTimeoutError(timeout_message)
+
         include_target_name = not self._reboot_affordance.is_static_address
-        # TODO(b/519731814): Simplify by passing timeout directly to
-        # wait_for_rcs_connection() once it supports the timeout argument.
-        if timeout:
-            with common.time_limit(
-                timeout=int(timeout),
-                exception_message=f"Timeout occurred while waiting for '{self._device_name}' to go to fuchsia mode",
-            ):
-                self.ffx.wait_for_rcs_connection(
-                    include_target_name=include_target_name
-                )
-        else:
+        try:
             self.ffx.wait_for_rcs_connection(
-                include_target_name=include_target_name
+                include_target_name=include_target_name, timeout=timeout
             )
+        except errors.DeviceNotConnectedError as err:
+            # wait_for_rcs_connection() reports an expired timeout as
+            # DeviceNotConnectedError; keep raising HoneydewTimeoutError as
+            # documented above.
+            if timeout is None:
+                raise
+            raise errors.HoneydewTimeoutError(timeout_message) from err
         _LOGGER.info("%s is in fuchsia mode...", self._device_name)
 
     # List all the private methods
-    def _boot_to_fastboot_mode_using_ffx(self) -> None:
-        """Boot the device to fastboot mode using FFX."""
+    def _boot_to_fastboot_mode_using_ffx(
+        self, timeout: float | None = None
+    ) -> None:
+        """Boot the device to fastboot mode using FFX.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the FFX command. If
+                None (default), no time limit is applied.
+        """
         _LOGGER.info(
             "Lacewing is booting the following device to fastboot mode: %s",
             self._device_name,
         )
         self.ffx.notify_intentional_disconnect()
         try:
-            self.ffx.run(cmd=_FFX_CMDS["BOOT_TO_FASTBOOT_MODE"])
+            self.ffx.run(
+                cmd=_FFX_CMDS["BOOT_TO_FASTBOOT_MODE"], timeout=timeout
+            )
         except ffx_errors.FfxCommandError:
             # Command is expected to fail as device reboots immediately
             pass
@@ -346,21 +459,37 @@ class Fastboot(transport.Transport):
         self,
         serial_transport: serial_interface.Serial | None,
         power_switch: power_switch_interface.PowerSwitch | None,
+        timeout: float | None = None,
     ) -> None:
         """Boot the device to fastboot mode using serial.
 
         Args:
             serial_transport: Implementation of Serial interface.
             power_switch: Implementation of PowerSwitch interface.
+            timeout: Maximum time in seconds for booting into fastboot mode
+                using serial. If None (default), no time limit is applied.
 
         Raises:
             ValueError: Invalid args sent.
+            HoneydewTimeoutError: If timeout is set and expires before sending
+                the serial boot keystrokes.
         """
         if power_switch is None or serial_transport is None:
             raise ValueError(
                 f"'power_switch' and 'serial_transport' args need to be provided to reboot "
                 f"'{self._device_name}' into Fastboot using Serial"
             )
+
+        timeout_message = (
+            f"Timed out after {timeout} seconds while booting "
+            f"'{self._device_name}' into fastboot mode using serial"
+        )
+        if timeout is not None and timeout <= 0:
+            raise errors.HoneydewTimeoutError(timeout_message)
+
+        deadline: float | None = (
+            None if timeout is None else time.monotonic() + timeout
+        )
 
         # Note: Rebooting the device into fastboot mode using serial is mostly used when device is
         # in bad state. So Do not check if device is in Fuchsia mode and directly perform the operation
@@ -378,8 +507,14 @@ class Fastboot(transport.Transport):
             self._device_name,
         )
 
+        send_duration: float = 10
+        if deadline is not None:
+            remaining = _remaining_timeout(deadline, timeout_message)
+            assert remaining is not None
+            send_duration = min(send_duration, remaining)
+
         start_time: float = time.time()
-        end_time: float = start_time + 10
+        end_time: float = start_time + send_duration
 
         while time.time() < end_time:
             serial_transport.send(cmd="f")
