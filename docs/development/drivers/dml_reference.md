@@ -336,13 +336,14 @@ DML provides structured blocks for major hardware interconnects and discovery pr
 
 ### 4.1 Platform bus & devicetree
 
-Platform devices match on Vendor ID (VID), Product ID (PID), Device ID (DID), or Devicetree `compatible` strings:
+Platform devices match on Vendor ID (VID), Product ID (PID), Device ID (DID), Instance ID (`instance_id`), or Devicetree `compatible` strings:
 
 ```json5
 bind: {
   vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
   pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3",
   did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO",
+  instance_id: 0,
   compat: "fuchsia,gpio-buttons"
 }
 ```
@@ -353,6 +354,7 @@ Generated bind rules:
 fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS;
 fuchsia.BIND_PLATFORM_DEV_PID == fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3;
 fuchsia.BIND_PLATFORM_DEV_DID == fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO;
+fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;
 fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 ```
 
@@ -440,6 +442,49 @@ Generated bind rules:
 fuchsia.acpi.HID == "PNP0C0A";
 fuchsia.acpi.FIRST_CID == "PNP0C0B";
 fuchsia.BIND_ACPI_BUS_TYPE == fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI;
+```
+
+### 4.5 SDIO bus
+
+SDIO devices match on Vendor ID (`vid`), Product/Device ID (`pid`), and Function (`function`):
+
+```json5
+bind: {
+  sdio: {
+    vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
+    pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+    function: 1
+  }
+}
+```
+
+Generated bind rules:
+
+```bind
+fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;
+fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;
+fuchsia.BIND_SDIO_FUNCTION == 1;
+```
+
+### 4.6 Device ID and NAND class shorthands
+
+Additional high-frequency bind properties have first-class shorthands:
+
+* `id`: Emits `fuchsia.ID` (e.g. `id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO"`).
+* `nand`: Emits `fuchsia.BIND_NAND_CLASS` (e.g. `nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"`).
+
+```json5
+bind: {
+  id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+  nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP"
+}
+```
+
+Generated bind rules:
+
+```bind
+fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;
+fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;
 ```
 
 ---
@@ -567,7 +612,7 @@ accept fuchsia.BIND_PCI_DID {
 }
 ```
 
-Works for `compat`, `vid`, `pid`, `did`, PCI properties, USB properties, ACPI `hid`, and custom rules.
+Works for `protocol`, `compat`, `vid`, `pid`, `did`, `instance_id`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -611,9 +656,11 @@ Supported trigger properties in `one_of` include:
 * `compat` (`fuchsia.COMPATIBLE`)
 * `protocol` / `banjo` (`fuchsia.BIND_PROTOCOL`)
 * `service` (`fuchsia.Service`)
-* `vid`, `pid`, `did`
+* `vid`, `pid`, `did`, `instance_id`
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
+* `sdio.vid`, `sdio.pid`, `sdio.function`
+* `id` (`fuchsia.ID`) and `nand` (`fuchsia.BIND_NAND_CLASS`)
 * Custom `rules` keys (e.g. `fuchsia.BIND_AUTOBIND`)
 
 An alternative inside `one_of` may itself contain a nested `one_of` to emit a nested conditional inside that branch:
@@ -655,13 +702,14 @@ if fuchsia.BIND_PLATFORM_DEV_VID == fuchsia.platform.BIND_PLATFORM_DEV_VID.GENER
 
 ### 6.3 Inequality constraints
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` in `rules`. A non-empty list emits one `!=` constraint per value:
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `vid`, `pid`, `did`, `instance_id`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value:
 
 ```json5
 bind: {
+  protocol: { neq: "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+  pid: { neq: [ 1, 2 ] },
   rules: {
-    "fuchsia.BIND_COMPOSITE": { neq: 1 },
-    "fuchsia.BIND_PLATFORM_DEV_PID": { neq: [ 1, 2 ] }
+    "fuchsia.BIND_COMPOSITE": { neq: 1 }
   }
 }
 ```
@@ -669,9 +717,10 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_COMPOSITE != 1;
+fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;
 fuchsia.BIND_PLATFORM_DEV_PID != 1;
 fuchsia.BIND_PLATFORM_DEV_PID != 2;
+fuchsia.BIND_COMPOSITE != 1;
 ```
 
 ---

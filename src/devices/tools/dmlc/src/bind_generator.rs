@@ -5,6 +5,7 @@
 use crate::parser::DmlBind;
 use anyhow::anyhow;
 use serde_json::Value;
+use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
 pub struct AdditionalParentInfo {
@@ -37,24 +38,86 @@ fn format_bind_val(val: &Value) -> Result<String, anyhow::Error> {
     }
 }
 
-fn emit_property_rule(content: &mut String, key: &str, val: &Value) -> Result<(), anyhow::Error> {
+fn is_single_bind_value(val: &Value) -> bool {
+    !val.is_array() && !val.is_object()
+}
+
+fn format_quoted_string_val(val: &Value) -> Result<String, anyhow::Error> {
+    match val {
+        Value::String(s) => Ok(format!("\"{}\"", s)),
+        _ => Err(anyhow!("Invalid string bind value type: {} (expected string)", val)),
+    }
+}
+
+fn emit_property_rule_with<F>(
+    content: &mut String,
+    key: &str,
+    val: &Value,
+    format_val: F,
+) -> Result<(), anyhow::Error>
+where
+    F: Fn(&Value) -> Result<String, anyhow::Error>,
+{
     match val {
         Value::Array(arr) => {
             content.push_str(&format!("accept {} {{\n", key));
             for v in arr {
-                content.push_str(&format!("  {},\n", format_bind_val(v)?));
+                content.push_str(&format!("  {},\n", format_val(v)?));
             }
             content.push_str("}\n");
         }
+        Value::Object(map) => {
+            if map.len() != 1 || !map.contains_key("neq") {
+                return Err(anyhow!(
+                    "Unsupported rule object operator for '{}': {:?} (expected 'neq')",
+                    key,
+                    map
+                ));
+            }
+            match map.get("neq") {
+                // A list of values emits one inequality per value.
+                Some(Value::Array(neq_vals)) => {
+                    if neq_vals.is_empty() {
+                        return Err(anyhow!("Empty 'neq' list for rule '{}'", key));
+                    }
+                    for neq_val in neq_vals {
+                        content.push_str(&format!("{} != {};\n", key, format_val(neq_val)?));
+                    }
+                }
+                Some(neq_val) => {
+                    content.push_str(&format!("{} != {};\n", key, format_val(neq_val)?));
+                }
+                None => unreachable!(),
+            }
+        }
         _ => {
-            content.push_str(&format!("{} == {};\n", key, format_bind_val(val)?));
+            content.push_str(&format!("{} == {};\n", key, format_val(val)?));
         }
     }
     Ok(())
 }
 
-fn get_effective_protocol<'a>(bind: &'a DmlBind) -> Option<&'a str> {
-    bind.protocol.as_deref().or_else(|| bind.usb.as_ref().and_then(|u| u.bind_protocol.as_deref()))
+fn emit_property_rule(content: &mut String, key: &str, val: &Value) -> Result<(), anyhow::Error> {
+    emit_property_rule_with(content, key, val, format_bind_val)
+}
+
+fn emit_string_property_rule(
+    content: &mut String,
+    key: &str,
+    val: &Value,
+) -> Result<(), anyhow::Error> {
+    emit_property_rule_with(content, key, val, format_quoted_string_val)
+}
+
+fn get_effective_protocol(bind: &DmlBind) -> Option<Cow<'_, Value>> {
+    if let Some(proto) = &bind.protocol {
+        Some(Cow::Borrowed(proto))
+    } else {
+        bind.usb
+            .as_ref()
+            .and_then(|u| u.bind_protocol.as_ref())
+            .map(|bp| Cow::Owned(Value::String(bp.clone())))
+    }
 }
 
 fn generate_simple_bind_statements_excluding(
@@ -64,7 +127,7 @@ fn generate_simple_bind_statements_excluding(
     let mut content = String::new();
     if !matches!(trigger, Some(TriggerKind::Protocol(_))) {
         if let Some(proto) = get_effective_protocol(bind) {
-            content.push_str(&format!("fuchsia.BIND_PROTOCOL == {};\n", proto));
+            emit_property_rule(&mut content, "fuchsia.BIND_PROTOCOL", &proto)?;
         } else if let Some(banjo) = &bind.banjo {
             content.push_str(&format!("fuchsia.BIND_PROTOCOL == {};\n", banjo));
         }
@@ -89,23 +152,14 @@ fn generate_simple_bind_statements_excluding(
             emit_property_rule(&mut content, "fuchsia.BIND_PLATFORM_DEV_DID", did)?;
         }
     }
+    if !matches!(trigger, Some(TriggerKind::InstanceId(_))) {
+        if let Some(instance_id) = &bind.instance_id {
+            emit_property_rule(&mut content, "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID", instance_id)?;
+        }
+    }
     if !matches!(trigger, Some(TriggerKind::Compat(_))) {
         if let Some(compat) = &bind.compat {
-            match compat {
-                Value::Array(arr) => {
-                    content.push_str("accept fuchsia.COMPATIBLE {\n");
-                    for v in arr {
-                        if let Some(s) = v.as_str() {
-                            content.push_str(&format!("  \"{}\",\n", s));
-                        }
-                    }
-                    content.push_str("}\n");
-                }
-                Value::String(s) => {
-                    content.push_str(&format!("fuchsia.COMPATIBLE == \"{}\";\n", s));
-                }
-                _ => {}
-            }
+            emit_string_property_rule(&mut content, "fuchsia.COMPATIBLE", compat)?;
         }
     }
     if let Some(pci) = &bind.pci {
@@ -187,6 +241,33 @@ fn generate_simple_bind_statements_excluding(
             }
         }
     }
+    if let Some(sdio) = &bind.sdio {
+        if !matches!(trigger, Some(TriggerKind::SdioVid(_))) {
+            if let Some(vid) = &sdio.vid {
+                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_VID", vid)?;
+            }
+        }
+        if !matches!(trigger, Some(TriggerKind::SdioPid(_))) {
+            if let Some(pid) = &sdio.pid {
+                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_PID", pid)?;
+            }
+        }
+        if !matches!(trigger, Some(TriggerKind::SdioFunction(_))) {
+            if let Some(function) = &sdio.function {
+                emit_property_rule(&mut content, "fuchsia.BIND_SDIO_FUNCTION", function)?;
+            }
+        }
+    }
+    if !matches!(trigger, Some(TriggerKind::Id(_))) {
+        if let Some(id) = &bind.id {
+            emit_property_rule(&mut content, "fuchsia.ID", id)?;
+        }
+    }
+    if !matches!(trigger, Some(TriggerKind::Nand(_))) {
+        if let Some(nand) = &bind.nand {
+            emit_property_rule(&mut content, "fuchsia.BIND_NAND_CLASS", nand)?;
+        }
+    }
     if let Some(rules) = &bind.rules {
         let mut sorted_rules: Vec<_> = rules.iter().collect();
         sorted_rules.sort_unstable_by_key(|&(key, _)| key);
@@ -196,43 +277,7 @@ fn generate_simple_bind_statements_excluding(
                     continue;
                 }
             }
-            match val {
-                Value::Array(arr) => {
-                    content.push_str(&format!("accept {} {{\n", key));
-                    for v in arr {
-                        content.push_str(&format!("  {},\n", format_bind_val(v)?));
-                    }
-                    content.push_str("}\n");
-                }
-                Value::Object(map) => match map.get("neq") {
-                    // A list of values emits one inequality per value.
-                    Some(Value::Array(neq_vals)) => {
-                        if neq_vals.is_empty() {
-                            return Err(anyhow!("Empty 'neq' list for rule '{}'", key));
-                        }
-                        for neq_val in neq_vals {
-                            content.push_str(&format!(
-                                "{} != {};\n",
-                                key,
-                                format_bind_val(neq_val)?
-                            ));
-                        }
-                    }
-                    Some(neq_val) => {
-                        content.push_str(&format!("{} != {};\n", key, format_bind_val(neq_val)?));
-                    }
-                    None => {
-                        return Err(anyhow!(
-                            "Unsupported rule object operator for '{}': {:?} (expected 'neq')",
-                            key,
-                            map
-                        ));
-                    }
-                },
-                _ => {
-                    content.push_str(&format!("{} == {};\n", key, format_bind_val(val)?));
-                }
-            }
+            emit_property_rule(&mut content, key, val)?;
         }
     }
     Ok(content)
@@ -245,15 +290,21 @@ enum TriggerKind {
     Vid(String),
     Pid(String),
     Did(String),
+    InstanceId(String),
     PciVid(String),
     PciDid(String),
     PciClass(String),
     UsbVid(String),
     UsbPid(String),
     UsbClass(String),
+    SdioVid(String),
+    SdioPid(String),
+    SdioFunction(String),
     NodeName(String),
     AcpiHid(String),
     AcpiBusType(String),
+    Id(String),
+    Nand(String),
     Rule(String, Value, String),
 }
 
@@ -266,170 +317,228 @@ impl TriggerKind {
             | TriggerKind::Vid(s)
             | TriggerKind::Pid(s)
             | TriggerKind::Did(s)
+            | TriggerKind::InstanceId(s)
             | TriggerKind::PciVid(s)
             | TriggerKind::PciDid(s)
             | TriggerKind::PciClass(s)
             | TriggerKind::UsbVid(s)
             | TriggerKind::UsbPid(s)
             | TriggerKind::UsbClass(s)
+            | TriggerKind::SdioVid(s)
+            | TriggerKind::SdioPid(s)
+            | TriggerKind::SdioFunction(s)
             | TriggerKind::NodeName(s)
             | TriggerKind::AcpiHid(s)
             | TriggerKind::AcpiBusType(s)
+            | TriggerKind::Id(s)
+            | TriggerKind::Nand(s)
             | TriggerKind::Rule(_, _, s) => s,
         }
     }
 }
 
 fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
-    if let Some(node_name) = &alt.node_name {
-        if !node_name.is_array() {
-            return Ok(Some(TriggerKind::NodeName(format!(
-                "fuchsia.NAME == {}",
-                format_bind_val(node_name)?
+    if let Some(node_name) = &alt.node_name
+        && is_single_bind_value(node_name)
+    {
+        return Ok(Some(TriggerKind::NodeName(format!(
+            "fuchsia.NAME == {}",
+            format_bind_val(node_name)?
+        ))));
+    }
+    if let Some(acpi) = &alt.acpi {
+        if let Some(hid) = &acpi.hid
+            && is_single_bind_value(hid)
+        {
+            return Ok(Some(TriggerKind::AcpiHid(format!(
+                "fuchsia.acpi.HID == {}",
+                format_bind_val(hid)?
+            ))));
+        }
+        if let Some(bus) = &acpi.bus_type
+            && is_single_bind_value(bus)
+        {
+            return Ok(Some(TriggerKind::AcpiBusType(format!(
+                "fuchsia.BIND_ACPI_BUS_TYPE == {}",
+                format_bind_val(bus)?
             ))));
         }
     }
-    if let Some(acpi) = &alt.acpi {
-        if let Some(hid) = &acpi.hid {
-            if !hid.is_array() {
-                return Ok(Some(TriggerKind::AcpiHid(format!(
-                    "fuchsia.acpi.HID == {}",
-                    format_bind_val(hid)?
-                ))));
-            }
+    if let Some(rules) = &alt.rules {
+        if let Some(autobind_val) = rules.get("fuchsia.BIND_AUTOBIND")
+            && is_single_bind_value(autobind_val)
+        {
+            return Ok(Some(TriggerKind::Rule(
+                "fuchsia.BIND_AUTOBIND".to_string(),
+                autobind_val.clone(),
+                format!("fuchsia.BIND_AUTOBIND == {}", format_bind_val(autobind_val)?),
+            )));
         }
-        if let Some(bus) = &acpi.bus_type {
-            if !bus.is_array() {
-                return Ok(Some(TriggerKind::AcpiBusType(format!(
-                    "fuchsia.BIND_ACPI_BUS_TYPE == {}",
-                    format_bind_val(bus)?
-                ))));
-            }
+        if let Some(acpi_bus) = rules.get("fuchsia.BIND_ACPI_BUS_TYPE")
+            && is_single_bind_value(acpi_bus)
+        {
+            return Ok(Some(TriggerKind::Rule(
+                "fuchsia.BIND_ACPI_BUS_TYPE".to_string(),
+                acpi_bus.clone(),
+                format!("fuchsia.BIND_ACPI_BUS_TYPE == {}", format_bind_val(acpi_bus)?),
+            )));
         }
+    }
+    if let Some(Value::String(s)) = &alt.compat {
+        return Ok(Some(TriggerKind::Compat(format!("fuchsia.COMPATIBLE == \"{}\"", s))));
     }
     if let Some(rules) = &alt.rules {
-        if let Some(autobind_val) = rules.get("fuchsia.BIND_AUTOBIND") {
-            if !autobind_val.is_object() && !autobind_val.is_array() {
-                return Ok(Some(TriggerKind::Rule(
-                    "fuchsia.BIND_AUTOBIND".to_string(),
-                    autobind_val.clone(),
-                    format!("fuchsia.BIND_AUTOBIND == {}", format_bind_val(autobind_val)?),
-                )));
-            }
-        }
-        if let Some(acpi_bus) = rules.get("fuchsia.BIND_ACPI_BUS_TYPE") {
-            if !acpi_bus.is_object() && !acpi_bus.is_array() {
-                return Ok(Some(TriggerKind::Rule(
-                    "fuchsia.BIND_ACPI_BUS_TYPE".to_string(),
-                    acpi_bus.clone(),
-                    format!("fuchsia.BIND_ACPI_BUS_TYPE == {}", format_bind_val(acpi_bus)?),
-                )));
-            }
-        }
-    }
-    if let Some(compat) = &alt.compat
-        && !compat.is_array()
-    {
-        match compat {
-            Value::String(s) => {
-                return Ok(Some(TriggerKind::Compat(format!("fuchsia.COMPATIBLE == \"{}\"", s))));
-            }
-            _ => {}
-        }
-    }
-    if let Some(rules) = &alt.rules {
-        if let Some(hid) = rules.get("fuchsia.acpi.HID") {
-            if !hid.is_object() && !hid.is_array() {
-                return Ok(Some(TriggerKind::Rule(
-                    "fuchsia.acpi.HID".to_string(),
-                    hid.clone(),
-                    format!("fuchsia.acpi.HID == {}", format_bind_val(hid)?),
-                )));
-            }
+        if let Some(hid) = rules.get("fuchsia.acpi.HID")
+            && is_single_bind_value(hid)
+        {
+            return Ok(Some(TriggerKind::Rule(
+                "fuchsia.acpi.HID".to_string(),
+                hid.clone(),
+                format!("fuchsia.acpi.HID == {}", format_bind_val(hid)?),
+            )));
         }
     }
     if let Some(proto) = get_effective_protocol(alt) {
-        Ok(Some(TriggerKind::Protocol(format!("fuchsia.BIND_PROTOCOL == {}", proto))))
+        if is_single_bind_value(&proto) {
+            return Ok(Some(TriggerKind::Protocol(format!(
+                "fuchsia.BIND_PROTOCOL == {}",
+                format_bind_val(&proto)?
+            ))));
+        }
     } else if let Some(banjo) = &alt.banjo {
-        Ok(Some(TriggerKind::Protocol(format!("fuchsia.BIND_PROTOCOL == {}", banjo))))
-    } else if let Some(svc) = &alt.service {
-        Ok(Some(TriggerKind::Service(format!("fuchsia.Service == \"{}\"", svc))))
-    } else if let Some(vid) = &alt.vid
-        && !vid.is_array()
+        return Ok(Some(TriggerKind::Protocol(format!("fuchsia.BIND_PROTOCOL == {}", banjo))));
+    }
+    if let Some(svc) = &alt.service {
+        return Ok(Some(TriggerKind::Service(format!("fuchsia.Service == \"{}\"", svc))));
+    }
+    if let Some(vid) = &alt.vid
+        && is_single_bind_value(vid)
     {
-        Ok(Some(TriggerKind::Vid(format!(
+        return Ok(Some(TriggerKind::Vid(format!(
             "fuchsia.BIND_PLATFORM_DEV_VID == {}",
             format_bind_val(vid)?
-        ))))
-    } else if let Some(pid) = &alt.pid
-        && !pid.is_array()
+        ))));
+    }
+    if let Some(pid) = &alt.pid
+        && is_single_bind_value(pid)
     {
-        Ok(Some(TriggerKind::Pid(format!(
+        return Ok(Some(TriggerKind::Pid(format!(
             "fuchsia.BIND_PLATFORM_DEV_PID == {}",
             format_bind_val(pid)?
-        ))))
-    } else if let Some(did) = &alt.did
-        && !did.is_array()
+        ))));
+    }
+    if let Some(did) = &alt.did
+        && is_single_bind_value(did)
     {
-        Ok(Some(TriggerKind::Did(format!(
+        return Ok(Some(TriggerKind::Did(format!(
             "fuchsia.BIND_PLATFORM_DEV_DID == {}",
             format_bind_val(did)?
-        ))))
-    } else if let Some(pci) = &alt.pci {
+        ))));
+    }
+    if let Some(instance_id) = &alt.instance_id
+        && is_single_bind_value(instance_id)
+    {
+        return Ok(Some(TriggerKind::InstanceId(format!(
+            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == {}",
+            format_bind_val(instance_id)?
+        ))));
+    }
+    if let Some(pci) = &alt.pci {
         if let Some(vid) = &pci.vid
-            && !vid.is_array()
+            && is_single_bind_value(vid)
         {
-            Ok(Some(TriggerKind::PciVid(format!(
+            return Ok(Some(TriggerKind::PciVid(format!(
                 "fuchsia.BIND_PCI_VID == {}",
                 format_bind_val(vid)?
-            ))))
-        } else if let Some(did) = &pci.did
-            && !did.is_array()
+            ))));
+        }
+        if let Some(did) = &pci.did
+            && is_single_bind_value(did)
         {
-            Ok(Some(TriggerKind::PciDid(format!(
+            return Ok(Some(TriggerKind::PciDid(format!(
                 "fuchsia.BIND_PCI_DID == {}",
                 format_bind_val(did)?
-            ))))
-        } else if let Some(class) = &pci.class
-            && !class.is_array()
+            ))));
+        }
+        if let Some(class) = &pci.class
+            && is_single_bind_value(class)
         {
-            Ok(Some(TriggerKind::PciClass(format!(
+            return Ok(Some(TriggerKind::PciClass(format!(
                 "fuchsia.BIND_PCI_CLASS == {}",
                 format_bind_val(class)?
-            ))))
-        } else {
-            Ok(None)
+            ))));
         }
-    } else if let Some(usb) = &alt.usb {
+    }
+    if let Some(usb) = &alt.usb {
         if let Some(vid) = &usb.vid
-            && !vid.is_array()
+            && is_single_bind_value(vid)
         {
-            Ok(Some(TriggerKind::UsbVid(format!(
+            return Ok(Some(TriggerKind::UsbVid(format!(
                 "fuchsia.BIND_USB_VID == {}",
                 format_bind_val(vid)?
-            ))))
-        } else if let Some(pid) = &usb.pid
-            && !pid.is_array()
+            ))));
+        }
+        if let Some(pid) = &usb.pid
+            && is_single_bind_value(pid)
         {
-            Ok(Some(TriggerKind::UsbPid(format!(
+            return Ok(Some(TriggerKind::UsbPid(format!(
                 "fuchsia.BIND_USB_PID == {}",
                 format_bind_val(pid)?
-            ))))
-        } else if let Some(class) = &usb.class
-            && !class.is_array()
+            ))));
+        }
+        if let Some(class) = &usb.class
+            && is_single_bind_value(class)
         {
-            Ok(Some(TriggerKind::UsbClass(format!(
+            return Ok(Some(TriggerKind::UsbClass(format!(
                 "fuchsia.BIND_USB_CLASS == {}",
                 format_bind_val(class)?
-            ))))
-        } else {
-            Ok(None)
+            ))));
         }
-    } else if let Some(rules) = &alt.rules {
+    }
+    if let Some(sdio) = &alt.sdio {
+        if let Some(vid) = &sdio.vid
+            && is_single_bind_value(vid)
+        {
+            return Ok(Some(TriggerKind::SdioVid(format!(
+                "fuchsia.BIND_SDIO_VID == {}",
+                format_bind_val(vid)?
+            ))));
+        }
+        if let Some(pid) = &sdio.pid
+            && is_single_bind_value(pid)
+        {
+            return Ok(Some(TriggerKind::SdioPid(format!(
+                "fuchsia.BIND_SDIO_PID == {}",
+                format_bind_val(pid)?
+            ))));
+        }
+        if let Some(function) = &sdio.function
+            && is_single_bind_value(function)
+        {
+            return Ok(Some(TriggerKind::SdioFunction(format!(
+                "fuchsia.BIND_SDIO_FUNCTION == {}",
+                format_bind_val(function)?
+            ))));
+        }
+    }
+    if let Some(id) = &alt.id
+        && is_single_bind_value(id)
+    {
+        return Ok(Some(TriggerKind::Id(format!("fuchsia.ID == {}", format_bind_val(id)?))));
+    }
+    if let Some(nand) = &alt.nand
+        && is_single_bind_value(nand)
+    {
+        return Ok(Some(TriggerKind::Nand(format!(
+            "fuchsia.BIND_NAND_CLASS == {}",
+            format_bind_val(nand)?
+        ))));
+    }
+    if let Some(rules) = &alt.rules {
         let mut sorted_rules: Vec<_> = rules.iter().collect();
         sorted_rules.sort_unstable_by_key(|&(k, _)| k);
         for (k, v) in sorted_rules {
-            if !v.is_object() && !v.is_array() {
+            if is_single_bind_value(v) {
                 return Ok(Some(TriggerKind::Rule(
                     k.clone(),
                     v.clone(),
@@ -437,10 +546,8 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
                 )));
             }
         }
-        Ok(None)
-    } else {
-        Ok(None)
     }
+    Ok(None)
 }
 
 fn generate_simple_bind_rules(bind: &DmlBind) -> Result<String, anyhow::Error> {
@@ -550,10 +657,14 @@ pub fn generate_bind_file(
                 vid: primary.vid.clone(),
                 pid: primary.pid.clone(),
                 did: primary.did.clone(),
+                instance_id: primary.instance_id.clone(),
                 compat: primary.compat.clone(),
                 pci: primary.pci.clone(),
                 usb: primary.usb.clone(),
                 acpi: primary.acpi.clone(),
+                sdio: primary.sdio.clone(),
+                id: primary.id.clone(),
+                nand: primary.nand.clone(),
                 node_name: primary.node_name.clone(),
                 match_name: primary.match_name,
                 primary: None,
@@ -1235,5 +1346,222 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
         let bind = DmlBind { one_of: Some(vec![]), ..Default::default() };
         let err = generate_bind_file("empty", &bind, &[], "2026").unwrap_err().to_string();
         assert!(err.contains("at least one alternative"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_generate_bind_file_sdio_block_and_composite() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "sdio": {
+                "vid": "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
+                "pid": "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+                "function": 1,
+            }
+        }))
+        .unwrap();
+        let content = generate_bind_file("sdio_driver", &bind, &[], "2026").unwrap();
+        let expected = "fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\nfuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\nfuchsia.BIND_SDIO_FUNCTION == 1;\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+
+        let composite_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "primary": {
+                "node": "sdio-function-1",
+                "sdio": {
+                    "vid": "0x02d0",
+                    "pid": ["0x4345", "0x4359"],
+                    "function": 1,
+                }
+            }
+        }))
+        .unwrap();
+        let comp_content =
+            generate_bind_file("sdio_composite", &composite_bind, &[], "2026").unwrap();
+        let expected_comp = "primary parent \"sdio-function-1\" {\n  fuchsia.BIND_SDIO_VID == 0x02d0;\n  accept fuchsia.BIND_SDIO_PID {\n    0x4345,\n    0x4359,\n  }\n  fuchsia.BIND_SDIO_FUNCTION == 1;\n}\n\n";
+        assert!(
+            comp_content.contains(expected_comp),
+            "Expected:\n{expected_comp}\n\nGot:\n{comp_content}"
+        );
+    }
+
+    #[test]
+    fn test_generate_bind_file_one_of_sdio_triggers() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "sdio": { "vid": "0x02d0", "function": 1 },
+                },
+                {
+                    "sdio": { "pid": "0x4345", "function": 2 },
+                },
+                {
+                    "sdio": { "function": 3 },
+                },
+                {
+                    "sdio": { "vid": ["0x01", "0x02"] },
+                },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("sdio_one_of", &bind, &[], "2026").unwrap();
+        let expected = "if fuchsia.BIND_SDIO_VID == 0x02d0 {\n    fuchsia.BIND_SDIO_FUNCTION == 1;\n} else if fuchsia.BIND_SDIO_PID == 0x4345 {\n    fuchsia.BIND_SDIO_FUNCTION == 2;\n} else if fuchsia.BIND_SDIO_FUNCTION == 3 {\n    true;\n} else {\n    accept fuchsia.BIND_SDIO_VID {\n      0x01,\n      0x02,\n    }\n}\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+    }
+
+    #[test]
+    fn test_generate_bind_file_id_nand_instance_id_and_one_of() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "instance_id": 0,
+            "id": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+            "nand": "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
+        }))
+        .unwrap();
+        let content = generate_bind_file("shorthand_driver", &bind, &[], "2026").unwrap();
+        let expected = "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\nfuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;\nfuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n";
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+
+        let one_of_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "instance_id": 0, "vid": [1, 2] },
+                { "id": "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO" },
+                { "nand": "fuchsia.nand.BIND_NAND_CLASS.BBS" },
+                { "nand": ["fuchsia.nand.BIND_NAND_CLASS.FTL", "fuchsia.nand.BIND_NAND_CLASS.TEST"] },
+            ]
+        }))
+        .unwrap();
+        let one_of_content =
+            generate_bind_file("shorthand_one_of", &one_of_bind, &[], "2026").unwrap();
+        let expected_one_of = "if fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0 {\n    accept fuchsia.BIND_PLATFORM_DEV_VID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO {\n    true;\n} else if fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.BIND_NAND_CLASS {\n      fuchsia.nand.BIND_NAND_CLASS.FTL,\n      fuchsia.nand.BIND_NAND_CLASS.TEST,\n    }\n}\n";
+        assert!(
+            one_of_content.ends_with(expected_one_of),
+            "Expected:\n{expected_one_of}\n\nGot:\n{one_of_content}"
+        );
+    }
+
+    #[test]
+    fn test_generate_bind_file_numeric_and_array_protocol() {
+        let num_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "protocol": 1,
+        }))
+        .unwrap();
+        let num_content = generate_bind_file("num_proto", &num_bind, &[], "2026").unwrap();
+        assert!(num_content.ends_with("fuchsia.BIND_PROTOCOL == 1;\n"), "{num_content}");
+
+        let arr_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "protocol": [1, "fuchsia.serial.BIND_PROTOCOL.DEVICE"],
+        }))
+        .unwrap();
+        let arr_content = generate_bind_file("arr_proto", &arr_bind, &[], "2026").unwrap();
+        let expected =
+            "accept fuchsia.BIND_PROTOCOL {\n  1,\n  fuchsia.serial.BIND_PROTOCOL.DEVICE,\n}\n";
+        assert!(arr_content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{arr_content}");
+    }
+
+    #[test]
+    fn test_generate_bind_file_neq_on_first_class_fields() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "protocol": { "neq": "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+            "instance_id": { "neq": [0, 1] },
+            "compat": { "neq": ["vendor.a,dev", "vendor.b,dev"] },
+            "pci": {
+                "vid": "fuchsia.pci.BIND_PCI_VID.INTEL",
+                "did": { "neq": ["0x191b", "0x1912"] },
+            },
+            "node_name": { "neq": "excluded-node" },
+        }))
+        .unwrap();
+        let content = generate_bind_file("neq_fields", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 0;\n",
+            "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID != 1;\n",
+            "fuchsia.COMPATIBLE != \"vendor.a,dev\";\n",
+            "fuchsia.COMPATIBLE != \"vendor.b,dev\";\n",
+            "fuchsia.BIND_PCI_VID == fuchsia.pci.BIND_PCI_VID.INTEL;\n",
+            "fuchsia.BIND_PCI_DID != 0x191b;\n",
+            "fuchsia.BIND_PCI_DID != 0x1912;\n",
+            "fuchsia.NAME != \"excluded-node\";\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+
+        // Single neq on compat with dot stays quoted.
+        let compat_bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "compat": { "neq": "vendor.foo,bar" },
+        }))
+        .unwrap();
+        let compat_content = generate_bind_file("neq_compat", &compat_bind, &[], "2026").unwrap();
+        assert!(
+            compat_content.ends_with("fuchsia.COMPATIBLE != \"vendor.foo,bar\";\n"),
+            "{compat_content}"
+        );
+    }
+
+    #[test]
+    fn test_generate_bind_file_neq_inside_one_of_not_used_as_trigger() {
+        // `{ neq: ... }` on a higher-priority field (protocol, node_name, compat, pci.vid)
+        // must NOT be used as a `==` trigger; get_trigger must fall through to a scalar field.
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "node_name": { "neq": "skip" },
+                    "protocol": { "neq": "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+                    "compat": { "neq": "vendor.skip,dev" },
+                    "pci": { "vid": { "neq": "0x1234" } },
+                    "vid": 42,
+                },
+                {
+                    "protocol": 1,
+                },
+            ]
+        }))
+        .unwrap();
+        let content = generate_bind_file("neq_one_of", &bind, &[], "2026").unwrap();
+        let expected = concat!(
+            "if fuchsia.BIND_PLATFORM_DEV_VID == 42 {\n",
+            "    fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "    fuchsia.COMPATIBLE != \"vendor.skip,dev\";\n",
+            "    fuchsia.BIND_PCI_VID != 0x1234;\n",
+            "    fuchsia.NAME != \"skip\";\n",
+            "} else {\n",
+            "    fuchsia.BIND_PROTOCOL == 1;\n",
+            "}\n",
+        );
+        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
+
+        // A non-last alternative with ONLY `{ neq: ... }` has no single-valued trigger and errors.
+        let no_trigger: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                { "protocol": { "neq": 1 } },
+                { "protocol": 2 },
+            ]
+        }))
+        .unwrap();
+        let err = generate_bind_file("neq_only_one_of", &no_trigger, &[], "2026")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no single-valued property"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_generate_bind_file_invalid_rule_object_errors() {
+        let bind: DmlBind = serde_json::from_value(serde_json::json!({
+            "protocol": { "neq": 1, "extra": 2 },
+        }))
+        .unwrap();
+        let err = generate_bind_file("bad_obj", &bind, &[], "2026").unwrap_err().to_string();
+        assert!(err.contains("Unsupported rule object operator"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_deny_unknown_fields_on_bind_structs() {
+        for bad_json in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "pci": { "bogus": 1 } }),
+            serde_json::json!({ "usb": { "bogus": 1 } }),
+            serde_json::json!({ "acpi": { "bogus": 1 } }),
+            serde_json::json!({ "sdio": { "bogus": 1 } }),
+            serde_json::json!({ "primary": { "node": "pdev", "bogus": 1 } }),
+        ] {
+            let res: Result<DmlBind, _> = serde_json::from_value(bad_json.clone());
+            assert!(res.is_err(), "Expected unknown field rejection for {bad_json}");
+        }
     }
 }

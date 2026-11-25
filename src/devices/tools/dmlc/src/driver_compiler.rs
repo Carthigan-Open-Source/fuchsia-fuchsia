@@ -142,7 +142,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 if bind_config.protocol.is_none() {
                     if let Some(usb) = &bind_config.usb {
                         if let Some(bp) = &usb.bind_protocol {
-                            bind_config.protocol = Some(bp.clone());
+                            bind_config.protocol = Some(Value::String(bp.clone()));
                         }
                     }
                 }
@@ -296,7 +296,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                     (Some(sop), None)
                 }
             } else {
-                (None, Some(sop))
+                (None, Some(Value::String(sop)))
             }
         } else {
             (None, None)
@@ -308,6 +308,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             vid: None,
             pid: None,
             did: None,
+            instance_id: None,
             protocol,
             service,
             banjo: banjo_name,
@@ -315,6 +316,9 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             pci: None,
             usb: None,
             acpi: None,
+            sdio: None,
+            id: None,
+            nand: None,
             node_name: None,
             match_name: None,
             one_of: None,
@@ -329,20 +333,24 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             primary_bind.vid = b.vid;
             primary_bind.pid = b.pid;
             primary_bind.did = b.did;
+            primary_bind.instance_id = b.instance_id;
             primary_bind.pci = b.pci;
             primary_bind.usb = b.usb.clone();
-            if b.usb.as_ref().and_then(|u| u.bind_protocol.as_ref()).is_some()
-                && primary_bind.protocol.is_none()
-            {
-                primary_bind.protocol = b.usb.as_ref().and_then(|u| u.bind_protocol.clone());
-            }
             primary_bind.acpi = b.acpi;
+            primary_bind.sdio = b.sdio;
+            primary_bind.id = b.id;
+            primary_bind.nand = b.nand;
             primary_bind.node_name = b.node_name.clone();
             primary_bind.match_name = b.match_name;
             primary_bind.one_of = b.one_of;
             primary_bind.rules = b.rules;
             if primary_bind.protocol.is_none() {
                 primary_bind.protocol = b.protocol;
+            }
+            if primary_bind.protocol.is_none() {
+                if let Some(bp) = b.usb.as_ref().and_then(|u| u.bind_protocol.as_ref()) {
+                    primary_bind.protocol = Some(Value::String(bp.clone()));
+                }
             }
             if primary_bind.service.is_none() {
                 primary_bind.service = b.service;
@@ -1451,6 +1459,101 @@ mod tests {
             bind_content.contains("        fuchsia.NAME == \"gpio-a\";\n"),
             "Unexpected bind:\n{bind_content}"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_new_bind_shorthands_and_neq() {
+        let temp_dir = std::env::temp_dir().join("test_temp_new_bind_shorthands_and_neq");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let dml_content = r#"{
+            name: "sample_shorthands",
+            use: [
+                {
+                    service: "fuchsia.hardware.sdio.DriverService",
+                    name: "sdio-function-1",
+                    primary: true,
+                    bind: {
+                        protocol: { neq: "fuchsia.serial.BIND_PROTOCOL.DEVICE" },
+                        instance_id: 0,
+                        sdio: {
+                            vid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM",
+                            pid: "fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458",
+                            function: 1,
+                        },
+                        id: "fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO",
+                        nand: "fuchsia.nand.BIND_NAND_CLASS.PARTMAP",
+                    },
+                },
+            ],
+        }"#;
+
+        let dml_path = temp_dir.join("sample.dml");
+        std::fs::write(&dml_path, dml_content).unwrap();
+        let bind_path = temp_dir.join("sample.bind");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+        };
+
+        compile_driver(&args, "2026").unwrap();
+
+        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
+        let expected = concat!(
+            "primary parent \"sdio-function-1\" {\n",
+            "  fuchsia.BIND_PROTOCOL != fuchsia.serial.BIND_PROTOCOL.DEVICE;\n",
+            "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
+            "  fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID == 0;\n",
+            "  fuchsia.BIND_SDIO_VID == fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM;\n",
+            "  fuchsia.BIND_SDIO_PID == fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458;\n",
+            "  fuchsia.BIND_SDIO_FUNCTION == 1;\n",
+            "  fuchsia.ID == fuchsia.amlogic.platform.s905d3.ID.POWER_SENSOR_DOMAIN_AUDIO;\n",
+            "  fuchsia.BIND_NAND_CLASS == fuchsia.nand.BIND_NAND_CLASS.PARTMAP;\n",
+            "}\n",
+        );
+        assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_rejects_unknown_bind_fields() {
+        let temp_dir = std::env::temp_dir().join("test_temp_rejects_unknown_bind_fields");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: None,
+            bind_output: None,
+            namespace: None,
+        };
+
+        for bad_dml in [
+            r#"{ name: "bad", program: { bind: { bogus: 1 } } }"#,
+            r#"{ name: "bad", program: { bind: { pci: { bogus: 1 } } } }"#,
+            r#"{ name: "bad", program: { bind: { sdio: { bogus: 1 } } } }"#,
+            r#"{ name: "bad", use: [ { service: "fuchsia.sample.Service", name: "p", bind: { bogus: 1 } } ] }"#,
+        ] {
+            std::fs::write(&dml_path, bad_dml).unwrap();
+            let err = compile_driver(&args, "2026").unwrap_err();
+            let err_chain = format!("{err:#}");
+            assert!(
+                err_chain.contains("unknown field `bogus`"),
+                "Expected unknown field error for {bad_dml}, got: {err_chain}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -118,26 +118,6 @@
                 }
             ]
         },
-        "AcceptOrValue": {
-            "description": "A single property value or an array of values generating an 'accept <property> { ... }' bind block.",
-            "oneOf": [
-                {
-                    "type": "string"
-                },
-                {
-                    "type": "integer"
-                },
-                {
-                    "type": "boolean"
-                },
-                {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/PropertyValue"
-                    }
-                }
-            ]
-        },
         "RuleValue": {
             "description": "A bind rule match expression: exact value, accept array, or inequality constraint (e.g. {'neq': 1}).",
             "oneOf": [
@@ -187,31 +167,31 @@
             "description": "PCI bus bind rules matching vendor, device, class, subclass, interface, revision, and topology.",
             "properties": {
                 "vid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Vendor ID (e.g. '0x1234' or 'fuchsia.pci.BIND_PCI_VID.INTEL'). Matches fuchsia.BIND_PCI_VID."
                 },
                 "did": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Device ID (e.g. '0x0042'). Matches fuchsia.BIND_PCI_DID."
                 },
                 "class": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Base Class Code (e.g. 'fuchsia.pci.BIND_PCI_CLASS.GENERIC_SYSTEM_PERIPHERAL' or '0x01'). Matches fuchsia.BIND_PCI_CLASS."
                 },
                 "subclass": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Subclass Code (e.g. '0x05'). Matches fuchsia.BIND_PCI_SUBCLASS."
                 },
                 "interface": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.BIND_PCI_INTERFACE."
                 },
                 "revision": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Device Revision ID (e.g. '0x04'). Matches fuchsia.BIND_PCI_REVISION."
                 },
                 "topo": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "PCI Bus Topology (e.g. '0x05'). Matches fuchsia.BIND_PCI_TOPO."
                 }
             },
@@ -222,31 +202,31 @@
             "description": "USB bus bind rules matching vendor, product, class, subclass, protocol, and interface number.",
             "properties": {
                 "vid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Vendor ID (e.g. 'fuchsia.usb.BIND_USB_VID.GOOGLE' or '0x1234'). Matches fuchsia.BIND_USB_VID."
                 },
                 "pid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Product ID (e.g. '0x5678'). Matches fuchsia.BIND_USB_PID."
                 },
                 "class": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Device/Interface Class Code (e.g. 'fuchsia.usb.BIND_USB_CLASS.MASS_STORAGE' or '0x01'). Matches fuchsia.BIND_USB_CLASS."
                 },
                 "subclass": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Subclass Code (e.g. '0x02'). Matches fuchsia.BIND_USB_SUBCLASS."
                 },
                 "protocol": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Protocol Code (e.g. 0). Matches fuchsia.BIND_USB_PROTOCOL."
                 },
                 "interface_number": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "USB Interface Number (e.g. 1). Matches fuchsia.BIND_USB_INTERFACE_NUMBER."
                 },
                 "interface": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "Alias for interface_number."
                 },
                 "bind_protocol": {
@@ -261,16 +241,35 @@
             "description": "ACPI bus bind rules matching hardware ID (HID), compatible ID (first CID), and bus type.",
             "properties": {
                 "hid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "ACPI Hardware ID string (e.g. 'PNP0C0A'). Matches fuchsia.acpi.HID."
                 },
                 "first_cid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "ACPI First Compatible ID string (e.g. 'PNP0C0B'). Matches fuchsia.acpi.FIRST_CID."
                 },
                 "bus_type": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "ACPI Bus Type (e.g. 'fuchsia.acpi.BIND_ACPI_BUS_TYPE.PCI' or 'fuchsia.acpi.BIND_ACPI_BUS_TYPE.I2C'). Matches fuchsia.BIND_ACPI_BUS_TYPE."
+                }
+            },
+            "additionalProperties": false
+        },
+        "SdioBind": {
+            "type": "object",
+            "description": "SDIO bus bind rules matching vendor ID, product/device ID, and function number.",
+            "properties": {
+                "vid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "SDIO Vendor ID (e.g. 'fuchsia.broadcom.platform.sdio.BIND_SDIO_VID.BROADCOM'). Matches fuchsia.BIND_SDIO_VID."
+                },
+                "pid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "SDIO Product/Device ID (e.g. 'fuchsia.broadcom.platform.sdio.BIND_SDIO_PID.BCM43458'). Matches fuchsia.BIND_SDIO_PID."
+                },
+                "function": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "SDIO Function number (e.g. 1). Matches fuchsia.BIND_SDIO_FUNCTION."
                 }
             },
             "additionalProperties": false
@@ -280,8 +279,8 @@
             "description": "Hardware and service bind rules for non-composite drivers or specific parent nodes of composite drivers.",
             "properties": {
                 "protocol": {
-                    "type": "string",
-                    "description": "fuchsia.BIND_PROTOCOL match string (e.g. 'fuchsia.platform.BIND_PROTOCOL.DEVICE')."
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.platform.BIND_PROTOCOL.DEVICE', 1, an accept array, or {'neq': ...})."
                 },
                 "service": {
                     "type": "string",
@@ -296,28 +295,32 @@
                     "description": "Transport mechanism (e.g. 'Zircon', 'Driver', 'Banjo')."
                 },
                 "vid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "Platform device Vendor ID (fuchsia.BIND_PLATFORM_DEV_VID)."
                 },
                 "pid": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "Platform device Product ID (fuchsia.BIND_PLATFORM_DEV_PID)."
                 },
                 "did": {
-                    "$ref": "#/definitions/AcceptOrValue",
+                    "$ref": "#/definitions/RuleValue",
                     "description": "Platform device Device ID (fuchsia.BIND_PLATFORM_DEV_DID)."
                 },
+                "instance_id": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Platform device Instance ID (fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID)."
+                },
                 "compat": {
-                    "$ref": "#/definitions/AcceptOrValue",
-                    "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string or array for 'accept'."
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string, array for 'accept', or {'neq': ...}."
                 },
                 "match_name": {
                     "type": "boolean",
                     "description": "If true, automatically generates a 'fuchsia.NAME == <parent_name>' rule matching the parent node's name."
                 },
                 "node_name": {
-                    "$ref": "#/definitions/AcceptOrValue",
-                    "description": "Explicit node name rule (fuchsia.NAME). Supports string or array for 'accept'."
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Explicit node name rule (fuchsia.NAME). Supports string, array for 'accept', or {'neq': ...}."
                 },
                 "pci": {
                     "$ref": "#/definitions/PciBind"
@@ -327,6 +330,17 @@
                 },
                 "acpi": {
                     "$ref": "#/definitions/AcpiBind"
+                },
+                "sdio": {
+                    "$ref": "#/definitions/SdioBind"
+                },
+                "id": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Device identifier rule (fuchsia.ID)."
+                },
+                "nand": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "NAND class rule (fuchsia.BIND_NAND_CLASS)."
                 },
                 "one_of": {
                     "type": "array",
@@ -367,19 +381,22 @@
                     "description": "Name of the primary parent node."
                 },
                 "compat": {
-                    "$ref": "#/definitions/AcceptOrValue"
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "vid": {
-                    "$ref": "#/definitions/AcceptOrValue"
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "pid": {
-                    "$ref": "#/definitions/AcceptOrValue"
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "did": {
-                    "$ref": "#/definitions/AcceptOrValue"
+                    "$ref": "#/definitions/RuleValue"
+                },
+                "instance_id": {
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "protocol": {
-                    "type": "string"
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "service": {
                     "type": "string"
@@ -399,8 +416,17 @@
                 "acpi": {
                     "$ref": "#/definitions/AcpiBind"
                 },
+                "sdio": {
+                    "$ref": "#/definitions/SdioBind"
+                },
+                "id": {
+                    "$ref": "#/definitions/RuleValue"
+                },
+                "nand": {
+                    "$ref": "#/definitions/RuleValue"
+                },
                 "node_name": {
-                    "$ref": "#/definitions/AcceptOrValue"
+                    "$ref": "#/definitions/RuleValue"
                 },
                 "match_name": {
                     "type": "boolean"

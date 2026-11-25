@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub use crate::property_def::*;
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PciBind {
     pub vid: Option<Value>,
     pub did: Option<Value>,
@@ -23,6 +24,7 @@ pub struct PciBind {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct UsbBind {
     pub vid: Option<Value>,
     pub pid: Option<Value>,
@@ -35,6 +37,7 @@ pub struct UsbBind {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AcpiBind {
     pub hid: Option<Value>,
     pub first_cid: Option<Value>,
@@ -42,19 +45,32 @@ pub struct AcpiBind {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SdioBind {
+    pub vid: Option<Value>,
+    pub pid: Option<Value>,
+    pub function: Option<Value>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct BindPrimary {
     pub node: String,
     pub compat: Option<Value>,
     pub vid: Option<Value>,
     pub pid: Option<Value>,
     pub did: Option<Value>,
-    pub protocol: Option<String>,
+    pub instance_id: Option<Value>,
+    pub protocol: Option<Value>,
     pub service: Option<String>,
     pub banjo: Option<String>,
     pub transport: Option<String>,
     pub pci: Option<PciBind>,
     pub usb: Option<UsbBind>,
     pub acpi: Option<AcpiBind>,
+    pub sdio: Option<SdioBind>,
+    pub id: Option<Value>,
+    pub nand: Option<Value>,
     pub node_name: Option<Value>,
     pub match_name: Option<bool>,
     pub one_of: Option<Vec<DmlBind>>,
@@ -62,18 +78,23 @@ pub struct BindPrimary {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DmlBind {
-    pub protocol: Option<String>,
+    pub protocol: Option<Value>,
     pub service: Option<String>,
     pub banjo: Option<String>,
     pub transport: Option<String>,
     pub vid: Option<Value>,
     pub pid: Option<Value>,
     pub did: Option<Value>,
+    pub instance_id: Option<Value>,
     pub compat: Option<Value>,
     pub pci: Option<PciBind>,
     pub usb: Option<UsbBind>,
     pub acpi: Option<AcpiBind>,
+    pub sdio: Option<SdioBind>,
+    pub id: Option<Value>,
+    pub nand: Option<Value>,
     pub node_name: Option<Value>,
     pub match_name: Option<bool>,
     pub primary: Option<BindPrimary>,
@@ -974,7 +995,9 @@ mod tests {
             "PciBind",
             "UsbBind",
             "AcpiBind",
+            "SdioBind",
             "DmlBind",
+            "BindPrimary",
             "Program",
             "UseEntry",
             "BoardChild",
