@@ -63,7 +63,7 @@ class PrivacyTest : public zxtest::Test {
   void SetUp() override {
     EXPECT_EQ(ZX_OK, service->Connect(realm_factory.NewRequest()));
 
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
     fuchsia::settings::test::RealmOptions options;
     fuchsia::settings::test::RealmFactory_CreateRealm2_Result result1;
     fuchsia::component::sandbox::DictionarySyncPtr dictionary;
@@ -103,7 +103,7 @@ class PrivacyTest : public zxtest::Test {
   template <typename Interface>
   InstalledNamespace ExtendNamespace(
       fidl::InterfaceHandle<Interface> realm_factory,
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
       fidl::InterfaceHandle<::fuchsia::component::sandbox::Dictionary> dictionary) {
 #else
       zx::eventpair dictionary) {
@@ -111,7 +111,7 @@ class PrivacyTest : public zxtest::Test {
     std::string prefix = std::string("/dict-") + std::to_string(namespace_ctr++);
     fuchsia::component::NamespaceSyncPtr namespace_proxy;
     EXPECT_OK(service->Connect(namespace_proxy.NewRequest()));
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
     std::vector<fuchsia::component::NamespaceInputEntry> entries;
     entries.emplace_back(fuchsia::component::NamespaceInputEntry{
         .path = prefix,

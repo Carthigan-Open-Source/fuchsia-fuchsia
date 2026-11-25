@@ -38,7 +38,6 @@ fidl("test.example") {
     "//sdk/ctf/tests/examples/fidl/fuchsia.examples/testing/realm-factory:*",
   ]
   public_deps = [
-    "//sdk/fidl/fuchsia.component.sandbox",
     "//sdk/fidl/fuchsia.testing.harness",
     "//zircon/vdso/zx",
   ]

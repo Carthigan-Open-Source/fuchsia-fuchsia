@@ -4,5 +4,5 @@
 library fuchsia.component.sandbox;
 
 @discoverable(server="platform")
-@available(added=20, deprecated=HEAD)
+@available(added=20, removed=NEXT)
 open protocol Dictionary {};

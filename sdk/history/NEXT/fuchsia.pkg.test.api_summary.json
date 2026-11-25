@@ -1,12 +1,12 @@
 [
     {
         "kind": "protocol/member",
-        "name": "fuchsia.pkg.test/RealmFactory.CreateRealm",
+        "name": "fuchsia.pkg.test/RealmFactory.CreateRealm2",
         "strictness": "flexible",
-        "ordinal": "3021485116116660517",
+        "ordinal": "7295169923281373783",
         "direction": "two_way",
-        "request": "fuchsia.pkg.test/RealmFactoryCreateRealmRequest",
-        "response": "fuchsia.pkg.test/RealmFactory_CreateRealm_Response",
+        "request": "fuchsia.pkg.test/RealmFactoryCreateRealm2Request",
+        "response": "fuchsia.pkg.test/RealmFactory_CreateRealm2_Response",
         "error": "fuchsia.testing.harness/OperationError"
     },
     {
@@ -17,24 +17,24 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.pkg.test/RealmFactoryCreateRealmRequest.options",
+        "name": "fuchsia.pkg.test/RealmFactoryCreateRealm2Request.options",
         "ordinal": "1",
         "type": "fuchsia.pkg.test/RealmOptions"
     },
     {
         "kind": "struct",
-        "name": "fuchsia.pkg.test/RealmFactoryCreateRealmRequest",
+        "name": "fuchsia.pkg.test/RealmFactoryCreateRealm2Request",
         "resourceness": "resource"
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.pkg.test/RealmFactory_CreateRealm_Response.dictionary",
+        "name": "fuchsia.pkg.test/RealmFactory_CreateRealm2_Response.dictionary",
         "ordinal": "1",
-        "type": "fuchsia.component.sandbox/Dictionary"
+        "type": "zx/Handle:EVENTPAIR"
     },
     {
         "kind": "struct",
-        "name": "fuchsia.pkg.test/RealmFactory_CreateRealm_Response",
+        "name": "fuchsia.pkg.test/RealmFactory_CreateRealm2_Response",
         "resourceness": "resource"
     },
     {

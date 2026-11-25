@@ -4,10 +4,11 @@
 
 #![allow(clippy::let_unit_value)]
 
+use fidl_fuchsia_component as fcomponent;
+use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg_test::{RealmFactoryMarker, RealmOptions};
 use fio::DirectoryMarker;
 use fuchsia_component::client::connect_to_protocol;
-use {fidl_fuchsia_component as fcomponent, fidl_fuchsia_io as fio};
 
 mod directory;
 mod file;
@@ -24,14 +25,14 @@ async fn dirs_to_test() -> impl Iterator<Item = PackageSource> {
         connect_to_protocol::<RealmFactoryMarker>().expect("connect to realm_factory");
     let (directory, server_end) = fidl::endpoints::create_proxy::<DirectoryMarker>();
 
-    #[cfg(fuchsia_api_level_less_than = "HEAD")]
+    #[cfg(fuchsia_api_level_less_than = "NEXT")]
     realm_factory
         .create_realm(RealmOptions { pkg_directory_server: Some(server_end), ..Default::default() })
         .await
         .expect("create_realm fidl failed")
         .expect("create_realm failed");
 
-    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[cfg(fuchsia_api_level_at_least = "NEXT")]
     realm_factory
         .create_realm2(RealmOptions {
             pkg_directory_server: Some(server_end),

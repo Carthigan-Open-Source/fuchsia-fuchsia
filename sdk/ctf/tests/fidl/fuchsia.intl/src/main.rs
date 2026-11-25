@@ -3,13 +3,14 @@
 // found in the LICENSE file.
 
 use anyhow::{Context, Result, format_err};
+use fidl_fuchsia_intl as fintl;
 use fidl_fuchsia_intl_test::*;
+use fidl_fuchsia_settings as fsettings;
 use fuchsia_component::client::{connect_to_protocol, connect_to_protocol_at};
 use futures::StreamExt;
 use realm_client::{InstalledNamespace, extend_namespace};
-use {fidl_fuchsia_intl as fintl, fidl_fuchsia_settings as fsettings};
 
-#[cfg(fuchsia_api_level_at_least = "HEAD")]
+#[cfg(fuchsia_api_level_at_least = "NEXT")]
 async fn create_realm(options: RealmOptions) -> Result<InstalledNamespace> {
     let realm_factory = connect_to_protocol::<RealmFactoryMarker>()?;
     let (dictionary, dictionary_other_end) = fidl::EventPair::create();
@@ -23,7 +24,7 @@ async fn create_realm(options: RealmOptions) -> Result<InstalledNamespace> {
     Ok(ns)
 }
 
-#[cfg(fuchsia_api_level_less_than = "HEAD")]
+#[cfg(fuchsia_api_level_less_than = "NEXT")]
 async fn create_realm(options: RealmOptions) -> Result<InstalledNamespace> {
     let realm_factory = connect_to_protocol::<RealmFactoryMarker>()?;
     let (dict_client, dict_server) = fidl::endpoints::create_endpoints();

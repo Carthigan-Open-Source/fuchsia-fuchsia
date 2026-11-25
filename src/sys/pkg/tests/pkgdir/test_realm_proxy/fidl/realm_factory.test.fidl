@@ -17,7 +17,7 @@ type RealmOptions = resource table {
 @discoverable
 open protocol RealmFactory {
     /// Creates a new realm and returns a dictionary containing its exposed capabilities.
-    @available(deprecated=HEAD)
+    @available(removed=NEXT)
     flexible CreateRealm(resource struct {
         options RealmOptions;
     }) -> (resource struct {
@@ -25,7 +25,7 @@ open protocol RealmFactory {
     }) error fuchsia.testing.harness.OperationError;
 
     /// Creates a new realm and returns a dictionary containing its exposed capabilities.
-    @available(added=HEAD)
+    @available(added=NEXT)
     flexible CreateRealm2(resource struct {
         options RealmOptions;
     }) -> (resource struct {

@@ -7,13 +7,13 @@ library fuchsia.component;
 using fuchsia.component.sandbox;
 using zx;
 
-@available(added=20, deprecated=HEAD)
+@available(added=20, removed=NEXT)
 type NamespaceInputEntry = resource struct {
     path string:MAX_PATH_LENGTH;
     dictionary client_end:fuchsia.component.sandbox.Dictionary;
 };
 
-@available(added=HEAD)
+@available(added=NEXT)
 type NamespaceInputEntry2 = resource struct {
     /// The path at which the entry will exist in the namespace.
     path string:MAX_PATH_LENGTH;
@@ -46,14 +46,14 @@ type NamespaceError = flexible enum {
 @available(added=20)
 @discoverable(server="platform")
 open protocol Namespace {
-    @available(deprecated=HEAD, note="use Create2")
+    @available(removed=NEXT, note="use Create2")
     flexible Create(resource struct {
         entries vector<NamespaceInputEntry>:MAX;
     }) -> (resource struct {
         entries vector<NamespaceEntry>:MAX;
     }) error NamespaceError;
 
-    @available(added=HEAD)
+    @available(added=NEXT)
     flexible Create2(resource struct {
         entries vector<NamespaceInputEntry2>:MAX;
     }) -> (resource struct {

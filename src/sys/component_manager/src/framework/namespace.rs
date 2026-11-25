@@ -68,7 +68,7 @@ async fn handle_request(
             let res = create(namespace_scope, remote_capabilities, entries, target).await;
             responder.send(res)?;
         }
-        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
         fcomponent::NamespaceRequest::Create2 { entries, responder } => {
             let res = create2(namespace_scope, remote_capabilities, entries, target).await;
             responder.send(res)?;
@@ -206,7 +206,7 @@ mod tests {
         (proxy, task)
     }
 
-    #[cfg(fuchsia_api_level_less_than = "HEAD")]
+    #[cfg(fuchsia_api_level_less_than = "NEXT")]
     #[fuchsia::test]
     async fn namespace_create() {
         let tasks = fasync::Scope::new();
@@ -266,7 +266,7 @@ mod tests {
         assert_matches!(response, Some(m) if m == "second");
     }
 
-    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[cfg(fuchsia_api_level_at_least = "NEXT")]
     #[fuchsia::test]
     async fn namespace_create() {
         let tasks = fasync::Scope::new();
@@ -411,7 +411,7 @@ mod tests {
             );
             assert!(prev.is_none(), "dict entry already exists");
 
-            #[cfg(fuchsia_api_level_less_than = "HEAD")]
+            #[cfg(fuchsia_api_level_less_than = "NEXT")]
             {
                 let (client_end, server_end) = fidl::Channel::create();
                 root.context.remote_capabilities().store(server_end, dict).unwrap();
@@ -421,7 +421,7 @@ mod tests {
                     dictionary: client_end.into(),
                 });
             }
-            #[cfg(fuchsia_api_level_at_least = "HEAD")]
+            #[cfg(fuchsia_api_level_at_least = "NEXT")]
             {
                 let (dictionary_handle, dictionary_handle_other_end) = zx::EventPair::create();
                 root.context
@@ -436,9 +436,9 @@ mod tests {
         }
         // Try to convert the dictionaries to a namespace. Expect an error because one path
         // shadows another.
-        #[cfg(fuchsia_api_level_less_than = "HEAD")]
+        #[cfg(fuchsia_api_level_less_than = "NEXT")]
         let res = namespace_proxy.create(namespace_pairs).await.unwrap();
-        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
         let res = namespace_proxy.create2(namespace_pairs).await.unwrap();
         assert_matches!(res, Err(fcomponent::NamespaceError::Shadow));
     }
@@ -449,7 +449,7 @@ mod tests {
         let (namespace_proxy, _task) = namespace(&root).await;
 
         // Create a dictionary and close the server end.
-        #[cfg(fuchsia_api_level_less_than = "HEAD")]
+        #[cfg(fuchsia_api_level_less_than = "NEXT")]
         let res = {
             let (client_end, _server_end) = fidl::Channel::create();
             let namespace_pairs = vec![fcomponent::NamespaceInputEntry {
@@ -458,7 +458,7 @@ mod tests {
             }];
             namespace_proxy.create(namespace_pairs).await.unwrap()
         };
-        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[cfg(fuchsia_api_level_at_least = "NEXT")]
         let res = {
             let (e1, _e2) = zx::EventPair::create();
             let namespace_pairs =

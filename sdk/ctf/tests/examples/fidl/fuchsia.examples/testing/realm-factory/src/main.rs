@@ -34,14 +34,6 @@ async fn serve_realm_factory(mut stream: RealmFactoryRequestStream) {
                     realms.push(realm);
                     responder.send(Ok(()))?;
                 }
-                RealmFactoryRequest::CreateRealm { options, dictionary, responder } => {
-                    let realm = create_realm(options).await?;
-                    let handle = realm.root.controller().get_output_dictionary().await?.unwrap();
-                    let output_dictionary = Dictionary::from(handle);
-                    output_dictionary.legacy_export(dictionary.into_channel()).await;
-                    realms.push(realm);
-                    responder.send(Ok(()))?;
-                }
             }
         }
         Ok(())

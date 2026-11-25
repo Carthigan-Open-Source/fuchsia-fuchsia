@@ -575,12 +575,12 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.component/Namespace.Create",
+        "name": "fuchsia.component/Namespace.Create2",
         "strictness": "flexible",
-        "ordinal": "4839678630846501113",
+        "ordinal": "7375388463768777553",
         "direction": "two_way",
-        "request": "fuchsia.component/NamespaceCreateRequest",
-        "response": "fuchsia.component/Namespace_Create_Response",
+        "request": "fuchsia.component/NamespaceCreate2Request",
+        "response": "fuchsia.component/Namespace_Create2_Response",
         "error": "fuchsia.component/NamespaceError"
     },
     {
@@ -591,13 +591,13 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.component/NamespaceCreateRequest.entries",
+        "name": "fuchsia.component/NamespaceCreate2Request.entries",
         "ordinal": "1",
-        "type": "vector<fuchsia.component/NamespaceInputEntry>"
+        "type": "vector<fuchsia.component/NamespaceInputEntry2>"
     },
     {
         "kind": "struct",
-        "name": "fuchsia.component/NamespaceCreateRequest",
+        "name": "fuchsia.component/NamespaceCreate2Request",
         "resourceness": "resource"
     },
     {
@@ -650,30 +650,30 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.component/NamespaceInputEntry.dictionary",
+        "name": "fuchsia.component/NamespaceInputEntry2.capability",
         "ordinal": "2",
-        "type": "fuchsia.component.sandbox/Dictionary"
+        "type": "zx/Handle:EVENTPAIR"
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.component/NamespaceInputEntry.path",
+        "name": "fuchsia.component/NamespaceInputEntry2.path",
         "ordinal": "1",
         "type": "string:4095"
     },
     {
         "kind": "struct",
-        "name": "fuchsia.component/NamespaceInputEntry",
+        "name": "fuchsia.component/NamespaceInputEntry2",
         "resourceness": "resource"
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.component/Namespace_Create_Response.entries",
+        "name": "fuchsia.component/Namespace_Create2_Response.entries",
         "ordinal": "1",
         "type": "vector<fuchsia.component/NamespaceEntry>"
     },
     {
         "kind": "struct",
-        "name": "fuchsia.component/Namespace_Create_Response",
+        "name": "fuchsia.component/Namespace_Create2_Response",
         "resourceness": "resource"
     },
     {

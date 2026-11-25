@@ -9,9 +9,9 @@ use fuchsia_component::client::connect_to_protocol;
 use std::fmt::Debug;
 use uuid::Uuid;
 
-#[cfg(fuchsia_api_level_at_least = "HEAD")]
+#[cfg(fuchsia_api_level_at_least = "NEXT")]
 use fidl_fuchsia_component_sandbox as _;
-#[cfg(fuchsia_api_level_less_than = "HEAD")]
+#[cfg(fuchsia_api_level_less_than = "NEXT")]
 use {fidl::endpoints::ClientEnd, fidl_fuchsia_component_sandbox as fsandbox};
 
 mod error;
@@ -71,8 +71,8 @@ impl AsRef<str> for &InstalledNamespace {
 /// needs to connect to the capabilities or needs activity performed on their behalf.
 pub async fn extend_namespace<T>(
     realm_factory: T,
-    #[cfg(fuchsia_api_level_at_least = "HEAD")] capability: zx::EventPair,
-    #[cfg(fuchsia_api_level_less_than = "HEAD")] dictionary: ClientEnd<fsandbox::DictionaryMarker>,
+    #[cfg(fuchsia_api_level_at_least = "NEXT")] capability: zx::EventPair,
+    #[cfg(fuchsia_api_level_less_than = "NEXT")] dictionary: ClientEnd<fsandbox::DictionaryMarker>,
 ) -> Result<InstalledNamespace, error::Error>
 where
     T: Proxy + Debug,
@@ -83,13 +83,13 @@ where
     // the namespace's unique id? Could also consider an atomic counter,
     // or the name of the test.
     let prefix = format!("/dict-{}", Uuid::new_v4());
-    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[cfg(fuchsia_api_level_at_least = "NEXT")]
     let mut namespace_entries = {
         let dicts =
             vec![fcomponent::NamespaceInputEntry2 { path: prefix.clone().into(), capability }];
         namespace_proxy.create2(dicts).await?.map_err(error::Error::NamespaceCreation)?
     };
-    #[cfg(fuchsia_api_level_less_than = "HEAD")]
+    #[cfg(fuchsia_api_level_less_than = "NEXT")]
     let mut namespace_entries = {
         let dicts =
             vec![fcomponent::NamespaceInputEntry { path: prefix.clone().into(), dictionary }];

@@ -29,14 +29,14 @@ open protocol RealmFactory {
     }) -> () error fuchsia.testing.harness.OperationError;
 
     /// Creates a new realm and returns a dictionary containing its exposed capabilities.
-    @available(deprecated=HEAD)
+    @available(removed=NEXT)
     flexible CreateRealm2(resource struct {
         options RealmOptions;
         dictionary server_end:fuchsia.component.sandbox.Dictionary;
     }) -> () error fuchsia.testing.harness.OperationError;
 
     /// Creates a new realm and returns a dictionary containing its exposed capabilities.
-    @available(added=HEAD)
+    @available(added=NEXT)
     flexible CreateRealm3(resource struct {
         options RealmOptions;
         dictionary zx.Handle:EVENTPAIR;

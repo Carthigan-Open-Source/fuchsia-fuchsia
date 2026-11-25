@@ -55,7 +55,7 @@ std::atomic_int32_t namespace_ctr{1};
 template <typename Interface>
 InstalledNamespace ExtendNamespace(
     sys::ComponentContext* context, fidl::InterfaceHandle<Interface> realm_factory,
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
     fidl::InterfaceHandle<::fuchsia::component::sandbox::Dictionary> dictionary) {
 #else
     zx::eventpair dictionary) {
@@ -63,7 +63,7 @@ InstalledNamespace ExtendNamespace(
   std::string prefix = std::string("/dict-") + std::to_string(namespace_ctr++);
   fuchsia::component::NamespaceSyncPtr namespace_proxy;
   EXPECT_OK(context->svc()->Connect(namespace_proxy.NewRequest()));
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
   std::vector<fuchsia::component::NamespaceInputEntry> entries;
   entries.emplace_back(fuchsia::component::NamespaceInputEntry{
       .path = prefix,
@@ -106,7 +106,7 @@ TEST_F(ElementManagerTest, ProposeElement) {
   fuchsia::element::test::RealmFactorySyncPtr realm_factory;
   EXPECT_EQ(ZX_OK, context->svc()->Connect(realm_factory.NewRequest()));
 
-#if FUCHSIA_API_LEVEL_LESS_THAN(HEAD)
+#if FUCHSIA_API_LEVEL_LESS_THAN(NEXT)
   fuchsia::component::sandbox::DictionarySyncPtr dictionary;
   fuchsia::element::test::RealmFactory_CreateRealm2_Result result;
   fuchsia::element::test::RealmOptions options;
