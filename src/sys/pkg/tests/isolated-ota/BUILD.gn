@@ -20,7 +20,7 @@ fuchsia_test_package("isolated-ota-integration-tests") {
   deps = [
     "//src/storage/testing:storage_driver_test_realm",
     "//src/storage/tools/blobfs-compression",
-    "//src/sys/pkg/bin/fake-system-update-committer",
+    "//src/sys/pkg/bin/null-update-committer",
     "//src/sys/pkg/bin/pkg-cache:component",
     "//src/sys/pkg/bin/pkg-resolver:component",
     "//src/sys/pkg/lib/fuchsia-pkg-testing/certs",

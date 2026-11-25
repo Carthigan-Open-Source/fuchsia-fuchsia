@@ -5,7 +5,7 @@
     include: [ "syslog/client.shard.cml" ],
     program: {
         runner: "elf",
-        binary: "bin/fake-system-update-committer",
+        binary: "bin/null-update-committer",
     },
     capabilities: [
         {

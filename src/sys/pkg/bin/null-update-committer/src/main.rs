@@ -58,7 +58,7 @@ mod tests {
     use fuchsia_async as fasync;
 
     #[fuchsia::test]
-    async fn fake_system_update_committer() {
+    async fn null_update_committer() {
         let (proxy, stream) =
             fidl::endpoints::create_proxy_and_stream::<CommitStatusProviderMarker>();
 

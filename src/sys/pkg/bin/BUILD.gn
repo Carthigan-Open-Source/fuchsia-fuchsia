@@ -17,9 +17,9 @@ if (is_fuchsia) {
   group("hermetic_tests") {
     testonly = true
     public_deps = [
-      "fake-system-update-committer:hermetic_tests",
       "grand-swd-binary:hermetic_tests",
       "multi-universal-tool:hermetic_tests",
+      "null-update-committer:hermetic_tests",
       "omaha-client:hermetic_tests",
       "pkg-cache:hermetic_tests",
       "pkgctl:hermetic_tests",

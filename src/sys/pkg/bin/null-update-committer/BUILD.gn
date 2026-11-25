@@ -5,14 +5,15 @@
 import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
-  target_tests = [ "//src/sys/pkg/bin/fake-system-update-committer:fake-system-update-committer-tests" ]
+  target_tests =
+      [ "//src/sys/pkg/bin/null-update-committer:null-update-committer-tests" ]
 }
 
 group("hermetic_tests") {
   testonly = true
   deps = [
     ":bazel_tests",
-    ":fake-system-update-committer-tests",
+    ":null-update-committer-tests",
   ]
 }
 
@@ -41,9 +42,9 @@ group("hermetic_tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-rustc_binary("fake-system-update-committer-bin") {
+rustc_binary("null-update-committer-bin") {
   sources = [ "src/main.rs" ]
-  output_name = "fake-system-update-committer"
+  output_name = "null-update-committer"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   visibility = [ ":*" ]
@@ -58,21 +59,21 @@ rustc_binary("fake-system-update-committer-bin") {
 }
 
 fuchsia_component_manifest("manifest") {
-  component_name = "fake-system-update-committer"
-  manifest = "meta/fake-system-update-committer.cml"
+  component_name = "null-update-committer"
+  manifest = "meta/null-update-committer.cml"
 }
 
-fuchsia_component("fake-system-update-committer") {
+fuchsia_component("null-update-committer") {
   cm_label = ":manifest"
   visibility = [
     ":*",
     "//src/sys/pkg/lib/isolated-swd:*",
     "//src/sys/pkg/tests/isolated-ota:*",
   ]
-  deps = [ ":fake-system-update-committer-bin" ]
+  deps = [ ":null-update-committer-bin" ]
 }
 
-rustc_test("fake-system-update-committer-bin_test") {
+rustc_test("null-update-committer-bin_test") {
   sources = [ "src/main.rs" ]
   edition = "2024"
   deps = [
@@ -91,8 +92,8 @@ rustc_test("fake-system-update-committer-bin_test") {
   lint_config = "//build/config/rust/lints:clippy_warn_all"
 }
 
-fuchsia_unittest_package("fake-system-update-committer-tests") {
-  package_name = "fake-system-update-committer-tests-gn"
-  component_name = "fake-system-update-committer-tests"
-  deps = [ ":fake-system-update-committer-bin_test" ]
+fuchsia_unittest_package("null-update-committer-tests") {
+  package_name = "null-update-committer-tests-gn"
+  component_name = "null-update-committer-tests"
+  deps = [ ":null-update-committer-bin_test" ]
 }

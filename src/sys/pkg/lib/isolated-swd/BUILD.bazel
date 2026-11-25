@@ -14,7 +14,7 @@ package(default_applicable_licenses = ["//:license"])
 # `//src/storage/testing:storage_driver_test_realm`,
 # `//src/storage/tools/blobfs-compression`,
 # `//src/sys/pkg/bin/system-updater:component`,
-# `//src/sys/pkg/bin/fake-system-update-committer`, and
+# `//src/sys/pkg/bin/null-update-committer`, and
 # `//src/sys/pkg/tests/pkg-resolver:empty-repo`).
 rustc_library(
     name = "isolated-swd",

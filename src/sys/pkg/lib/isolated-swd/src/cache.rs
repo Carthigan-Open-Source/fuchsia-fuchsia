@@ -154,7 +154,7 @@ pub(crate) mod for_tests {
             let system_update_committer = realm_builder
                 .add_child(
                     "system-update-committer",
-                    "#meta/fake-system-update-committer.cm",
+                    "#meta/null-update-committer.cm",
                     ChildOptions::new(),
                 )
                 .await
