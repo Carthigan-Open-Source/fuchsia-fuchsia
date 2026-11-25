@@ -10,6 +10,7 @@ test_suite(
         "//src/devices/adc/drivers/adc:host_tests",
         "//src/devices/adc/drivers/aml-saradc:host_tests",
         "//src/devices/block/drivers/nvme:host_tests",
+        "//src/devices/board/drivers/nelson/post-init:host_tests",
         "//src/devices/board/lib/dml-config:host_tests",
         "//src/devices/misc/drivers/test:host_tests",
         "//src/devices/rtc/drivers/pl031-rtc:host_tests",

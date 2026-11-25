@@ -1,0 +1,89 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":post-init-bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "post-init-dml",
+    component_name = "nelson-post-init",
+    dml = "meta/post-init.dml",
+    driver_name = "post-init",
+)
+
+driver_bind_bytecode(
+    name = "post-init-bind",
+    dml = ":post-init-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.amlogic.platform.s905d3",
+        "//src/devices/bind/fuchsia.google.platform",
+        "//src/devices/bind/fuchsia.gpio",
+        "//src/devices/bind/fuchsia.platform",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "post-init-bind_test",
+    bytecode = ":post-init-bind",
+    test_specification = "meta/post-init-bind-test.json",
+)
+
+cc_driver(
+    name = "post-init-driver",
+    srcs = [
+        "backlight.cc",
+        "display.cc",
+        "post-init.cc",
+        "post-init.h",
+        "touch.cc",
+        "//src/devices/board/drivers/nelson:nelson-btis.h",
+    ],
+    output_name = "post-init",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/bind/fuchsia.amlogic.platform.s905d3:fuchsia.amlogic.platform.s905d3_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.gpio:fuchsia.gpio_cpp",
+        "//src/devices/bind/fuchsia.infineon.platform:fuchsia.infineon.platform_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/display/lib/device-protocol-display",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/inspect",
+    ],
+)
+
+driver_component(
+    name = "post-init",
+    component_name = "nelson-post-init",
+    dml = ":post-init-dml",
+    visibility = ["//src/devices/board:__subpackages__"],
+    deps = [
+        ":post-init-bind",
+        ":post-init-driver",
+    ],
+)

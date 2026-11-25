@@ -9,6 +9,11 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+exports_files(
+    ["nelson-btis.h"],
+    visibility = ["//src/devices/board/drivers/nelson/post-init:__pkg__"],
+)
+
 fuchsia_prebuilt_package(
     name = "nelson",
     archive = "@gn_targets//src/devices/board/drivers/nelson:package",
