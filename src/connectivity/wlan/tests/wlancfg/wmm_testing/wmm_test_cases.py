@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
-#
 # Copyright 2025 The Fuchsia Authors
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
 # Internal Traffic Differentiation
-test_internal_traffic_diff_VO_VI = {
+test_internal_traffic_diff_staut_VO_VI = {
     "phase_1": {
         "stream_VO": dict(
             transmitter_str="staut",
@@ -30,7 +28,7 @@ test_internal_traffic_diff_VO_VI = {
     }
 }
 
-test_internal_traffic_diff_VO_BE = {
+test_internal_traffic_diff_staut_VO_BE = {
     "phase_1": {
         "stream_VO": dict(
             transmitter_str="staut",
@@ -55,7 +53,7 @@ test_internal_traffic_diff_VO_BE = {
     }
 }
 
-test_internal_traffic_diff_VO_BK = {
+test_internal_traffic_diff_staut_VO_BK = {
     "phase_1": {
         "stream_VO": dict(
             transmitter_str="staut",
@@ -80,7 +78,7 @@ test_internal_traffic_diff_VO_BK = {
     }
 }
 
-test_internal_traffic_diff_VI_BE = {
+test_internal_traffic_diff_staut_VI_BE = {
     "phase_1": {
         "stream_VI": dict(
             transmitter_str="staut",
@@ -105,7 +103,7 @@ test_internal_traffic_diff_VI_BE = {
     }
 }
 
-test_internal_traffic_diff_VI_BK = {
+test_internal_traffic_diff_staut_VI_BK = {
     "phase_1": {
         "stream_VI": dict(
             transmitter_str="staut",
@@ -130,7 +128,7 @@ test_internal_traffic_diff_VI_BK = {
     }
 }
 
-test_internal_traffic_diff_BE_BK = {
+test_internal_traffic_diff_staut_BE_BK = {
     "phase_1": {
         "stream_BE": dict(
             transmitter_str="staut",
@@ -157,7 +155,7 @@ test_internal_traffic_diff_BE_BK = {
 # External Traffic Differentiation
 
 # Single station, STAUT transmits high priority
-test_external_traffic_diff_staut_VO_ap_VI = {
+test_single_station_external_staut_VO_ap_VI = {
     "phase_1": {
         "stream_VO_staut_to_ap": dict(
             transmitter_str="staut",
@@ -186,7 +184,7 @@ test_external_traffic_diff_staut_VO_ap_VI = {
     }
 }
 
-test_external_traffic_diff_staut_VO_ap_BE = {
+test_single_station_external_staut_VO_ap_BE = {
     "phase_1": {
         "stream_VO_staut_to_ap": dict(
             transmitter_str="staut",
@@ -215,7 +213,7 @@ test_external_traffic_diff_staut_VO_ap_BE = {
     }
 }
 
-test_external_traffic_diff_staut_VO_ap_BK = {
+test_single_station_external_staut_VO_ap_BK = {
     "phase_1": {
         "stream_VO_staut_to_ap": dict(
             transmitter_str="staut",
@@ -244,7 +242,7 @@ test_external_traffic_diff_staut_VO_ap_BK = {
     }
 }
 
-test_external_traffic_diff_staut_VI_ap_BE = {
+test_single_station_external_staut_VI_ap_BE = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -273,7 +271,7 @@ test_external_traffic_diff_staut_VI_ap_BE = {
     }
 }
 
-test_external_traffic_diff_staut_VI_ap_BK = {
+test_single_station_external_staut_VI_ap_BK = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -302,7 +300,7 @@ test_external_traffic_diff_staut_VI_ap_BK = {
     }
 }
 
-test_external_traffic_diff_staut_BE_ap_BK = {
+test_single_station_external_staut_BE_ap_BK = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -332,7 +330,7 @@ test_external_traffic_diff_staut_BE_ap_BK = {
 }
 
 # Single station, STAUT transmits low priority
-test_external_traffic_diff_staut_VI_ap_VO = {
+test_single_station_external_staut_VI_ap_VO = {
     "phase_1": {
         "stream_VO_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -361,7 +359,7 @@ test_external_traffic_diff_staut_VI_ap_VO = {
     }
 }
 
-test_external_traffic_diff_staut_BE_ap_VO = {
+test_single_station_external_staut_BE_ap_VO = {
     "phase_1": {
         "stream_VO_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -390,7 +388,7 @@ test_external_traffic_diff_staut_BE_ap_VO = {
     }
 }
 
-test_external_traffic_diff_staut_BK_ap_VO = {
+test_single_station_external_staut_BK_ap_VO = {
     "phase_1": {
         "stream_VO_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -419,7 +417,7 @@ test_external_traffic_diff_staut_BK_ap_VO = {
     }
 }
 
-test_external_traffic_diff_staut_BE_ap_VI = {
+test_single_station_external_staut_BE_ap_VI = {
     "phase_1": {
         "stream_VI_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -448,7 +446,7 @@ test_external_traffic_diff_staut_BE_ap_VI = {
     }
 }
 
-test_external_traffic_diff_staut_BK_ap_VI = {
+test_single_station_external_staut_BK_ap_VI = {
     "phase_1": {
         "stream_VI_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -477,7 +475,7 @@ test_external_traffic_diff_staut_BK_ap_VI = {
     }
 }
 
-test_external_traffic_diff_staut_BK_ap_BE = {
+test_single_station_external_staut_BK_ap_BE = {
     "phase_1": {
         "stream_BE_ap_to_staut": dict(
             transmitter_str="access_point",
@@ -508,7 +506,7 @@ test_external_traffic_diff_staut_BK_ap_BE = {
 
 # Dual Internal/External Traffic Differetiation
 
-test_dual_traffic_diff_staut_VO_VI_ap_VI = {
+test_internal_traffic_diff_dual_staut_VO_VI_ap_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -544,7 +542,7 @@ test_dual_traffic_diff_staut_VO_VI_ap_VI = {
     }
 }
 
-test_dual_traffic_diff_staut_VO_BE_ap_BE = {
+test_internal_traffic_diff_dual_staut_VO_BE_ap_BE = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -580,7 +578,7 @@ test_dual_traffic_diff_staut_VO_BE_ap_BE = {
     }
 }
 
-test_dual_traffic_diff_staut_VO_BK_ap_BK = {
+test_internal_traffic_diff_dual_staut_VO_BK_ap_BK = {
     "phase_1": {
         "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
@@ -616,7 +614,7 @@ test_dual_traffic_diff_staut_VO_BK_ap_BK = {
     }
 }
 
-test_dual_traffic_diff_staut_VI_BE_ap_BE = {
+test_internal_traffic_diff_dual_staut_VI_BE_ap_BE = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -652,7 +650,7 @@ test_dual_traffic_diff_staut_VI_BE_ap_BE = {
     }
 }
 
-test_dual_traffic_diff_staut_VI_BK_ap_BK = {
+test_internal_traffic_diff_dual_staut_VI_BK_ap_BK = {
     "phase_1": {
         "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
@@ -688,7 +686,7 @@ test_dual_traffic_diff_staut_VI_BK_ap_BK = {
     }
 }
 
-test_dual_traffic_diff_staut_BE_BK_ap_BK = {
+test_internal_traffic_diff_dual_staut_BE_BK_ap_BK = {
     "phase_1": {
         "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
@@ -725,7 +723,7 @@ test_dual_traffic_diff_staut_BE_BK_ap_BK = {
 }
 
 # ACM Bit Conformance Tests (Single station, as WFA test below uses two)
-test_acm_bit_on_VI = {
+test_single_station_acm_bit_on_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -766,7 +764,7 @@ test_acm_bit_on_VI = {
 }
 
 # AC Parameter Modificiation Tests (Single station, as WFA test below uses two)
-test_ac_param_degrade_VI = {
+test_single_station_ac_param_degrade_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -806,7 +804,7 @@ test_ac_param_degrade_VI = {
     }
 }
 
-test_ac_param_degrade_VO = {
+test_single_station_ac_param_degrade_VO = {
     "phase_1": {
         "stream_VO_staut_to_ap": dict(
             transmitter_str="staut",
@@ -846,7 +844,7 @@ test_ac_param_degrade_VO = {
     }
 }
 
-test_ac_param_improve_BE = {
+test_single_station_ac_param_improve_BE = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -886,7 +884,7 @@ test_ac_param_improve_BE = {
     }
 }
 
-test_ac_param_improve_BK = {
+test_single_station_ac_param_improve_BK = {
     "phase_1": {
         "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
@@ -928,9 +926,9 @@ test_ac_param_improve_BK = {
 # WFA Test Plan Cases
 
 # Traffic Differentiation in Single BSS (Single Station)
-test_wfa_traffic_diff_single_station_staut_BE_ap_VI_BE = {
+test_single_station_wfa_staut_BE_ap_VI_BE = {
     "phase_1": {
-        "steam_BE_ap_to_staut": dict(
+        "stream_BE_ap_to_staut": dict(
             transmitter_str="access_point",
             receiver_str="staut",
             access_category="AC_BE",
@@ -944,7 +942,7 @@ test_wfa_traffic_diff_single_station_staut_BE_ap_VI_BE = {
         ),
     },
     "phase_2": {
-        "steam_BE_ap_to_staut": dict(
+        "stream_BE_ap_to_staut": dict(
             transmitter_str="access_point",
             receiver_str="staut",
             access_category="AC_BE",
@@ -974,7 +972,7 @@ test_wfa_traffic_diff_single_station_staut_BE_ap_VI_BE = {
     },
 }
 
-test_wfa_traffic_diff_single_station_staut_VI_BE = {
+test_internal_traffic_diff_wfa_staut_VI_BE = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -1020,7 +1018,7 @@ test_wfa_traffic_diff_single_station_staut_VI_BE = {
     },
 }
 
-test_wfa_traffic_diff_single_station_staut_VI_BE_ap_BE = {
+test_internal_traffic_diff_wfa_staut_VI_BE_ap_BE = {
     "phase_1": {
         "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
@@ -1066,7 +1064,7 @@ test_wfa_traffic_diff_single_station_staut_VI_BE_ap_BE = {
     },
 }
 
-test_wfa_traffic_diff_single_station_staut_BE_BK_ap_BK = {
+test_internal_traffic_diff_wfa_staut_BE_BK_ap_BK = {
     "phase_1": {
         "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
@@ -1112,7 +1110,7 @@ test_wfa_traffic_diff_single_station_staut_BE_BK_ap_BK = {
     },
 }
 
-test_wfa_traffic_diff_single_station_staut_VO_VI_ap_VI = {
+test_internal_traffic_diff_wfa_staut_VO_VI_ap_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -1159,9 +1157,9 @@ test_wfa_traffic_diff_single_station_staut_VO_VI_ap_VI = {
 }
 
 # Traffic Differentiation in Single BSS (Two Stations)
-test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE = {
+test_two_station_wfa_staut_BE_secondary_VI_BE = {
     "phase_1": {
-        "steam_BE_staut_to_ap": dict(
+        "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_BE",
@@ -1175,7 +1173,7 @@ test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE = {
         ),
     },
     "phase_2": {
-        "steam_BE_staut_to_ap": dict(
+        "stream_BE_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_BE",
@@ -1205,9 +1203,9 @@ test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE = {
     },
 }
 
-test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE = {
+test_two_station_wfa_staut_VI_secondary_BE = {
     "phase_1": {
-        "steam_VI_staut_to_ap": dict(
+        "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_VI",
@@ -1221,16 +1219,16 @@ test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE = {
         ),
     },
     "phase_2": {
-        "steam_VI_staut_to_ap": dict(
+        "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
-            access_category="AC_BE",
+            access_category="AC_VI",
             max_bandwidth_percentage=0.45,
             validation=[
                 dict(
                     operator=">=",
                     phase="phase_1",
-                    stream="steam_VI_staut_to_ap",
+                    stream="stream_VI_staut_to_ap",
                     bandwidth_percentage=0.88,
                     rel_tolerance=0.01,
                 )
@@ -1251,9 +1249,9 @@ test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE = {
     },
 }
 
-test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK = {
+test_two_station_wfa_staut_BK_secondary_BE_BK = {
     "phase_1": {
-        "steam_BK_staut_to_ap": dict(
+        "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_BK",
@@ -1267,7 +1265,7 @@ test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK = {
         ),
     },
     "phase_2": {
-        "steam_BK_staut_to_ap": dict(
+        "stream_BK_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_BK",
@@ -1297,9 +1295,9 @@ test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK = {
     },
 }
 
-test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI = {
+test_two_station_wfa_staut_VI_secondary_VO_VI = {
     "phase_1": {
-        "steam_VI_staut_to_ap": dict(
+        "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_VI",
@@ -1313,7 +1311,7 @@ test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI = {
         ),
     },
     "phase_2": {
-        "steam_VI_staut_to_ap": dict(
+        "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
             receiver_str="access_point",
             access_category="AC_VI",
@@ -1343,7 +1341,7 @@ test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI = {
     },
 }
 
-test_wfa_acm_bit_on_VI = {
+test_two_station_wfa_acm_bit_on_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",
@@ -1383,7 +1381,7 @@ test_wfa_acm_bit_on_VI = {
     }
 }
 
-test_wfa_ac_param_degrade_VI = {
+test_two_station_wfa_ac_param_degrade_VI = {
     "phase_1": {
         "stream_VI_staut_to_ap": dict(
             transmitter_str="staut",

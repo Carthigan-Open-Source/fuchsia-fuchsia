@@ -15,8 +15,6 @@ python_library("wmm_testing") {
     "//src/testing/end_to_end/honeydew",
     "//src/testing/end_to_end/libs",
     "//src/testing/end_to_end/mobly_controller/iperf",
-    "//src/testing/end_to_end/mobly_controller/legacy_access_point",
-    "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
     "//third_party/mobly",
   ]
 }

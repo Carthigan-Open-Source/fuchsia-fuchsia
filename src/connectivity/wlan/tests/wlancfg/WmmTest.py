@@ -5,78 +5,253 @@
 # found in the LICENSE file.
 
 import asyncio
+import dataclasses
 import logging
 import operator
 import time
+import types
+from collections.abc import Mapping
 from typing import Any
 
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.types import (
-    KNOWN_COUNTRY_CODES,
-)
-from legacy_access_point.access_point import AccessPoint, setup_ap
+from honeydew.affordances.connectivity.wlan.utils import types as wlan_types
+from iperf import iperf_server
+from legacy_access_point import access_point as legacy_ap
 from legacy_access_point.ap_lib import hostapd_constants
-from legacy_access_point.ap_lib.hostapd_security import (
-    Security as DeprecatedSecurity,
-)
-from mobly import asserts, test_runner
-from openwrt_access_point import OpenWrtAP
-from openwrt_access_point.lib import capabilities
-from openwrt_access_point.lib.access_point_config import (
-    AccessPointConfig,
-    Band,
-    BssChannel,
-    BssSettings,
-    CapabilitySelection,
-    HtMode,
-    PhyMode,
-    RadioConfig,
-    SecurityOpen,
-    VhtMode,
-)
-from openwrt_access_point.lib.access_point_config_mapper import (
-    AccessPointConfigMapper as ConfigMapper,
-)
-from openwrt_access_point.lib.hostapd_options import (
-    HostapdOptions,
-    WmmAcm,
-    WmmParams,
+from mobly import asserts, signals, test_runner
+from openwrt_access_point.lib import (
+    access_point_config,
+    access_point_config_mapper,
+    capabilities,
+    hostapd_options,
 )
 from wmm_testing import wmm_test_cases, wmm_transceiver
 
-DEFAULT_N_CAPABILITIES_20_MHZ = [
+_DEFAULT_N_CAPABILITIES_20_MHZ = (
     capabilities.N_CAPABILITY_LDPC,
     capabilities.N_CAPABILITY_SHORT_GI_20,
     capabilities.N_CAPABILITY_TX_STBC,
     capabilities.N_CAPABILITY_RX_STBC1,
     capabilities.N_CAPABILITY_HT20,
-]
+)
 
-DEFAULT_AP_PARAMS = {
-    "profile_name": "whirlwind",
-    "channel": hostapd_constants.AP_DEFAULT_CHANNEL_2G,
-    "n_capabilities": DEFAULT_N_CAPABILITIES_20_MHZ,
-    "ac_capabilities": None,
-}
+_DEFAULT_BW_PERCENTAGE = 1.0
+_DEFAULT_STREAM_TIMEOUT = 60.0
+_DEFAULT_STREAM_TIME = 10
+_STREAM_START_DELAY_SEC = 1.0
 
-DEFAULT_BW_PERCENTAGE = 1
-DEFAULT_STREAM_TIMEOUT = 60
-DEFAULT_STREAM_TIME = 10
+_OPERATORS = types.MappingProxyType(
+    {
+        ">": operator.gt,
+        ">=": operator.ge,
+        "<": operator.lt,
+        "<=": operator.le,
+        "==": operator.eq,
+    }
+)
 
-OPERATORS = {
-    ">": operator.gt,
-    ">=": operator.ge,
-    "<": operator.lt,
-    "<=": operator.le,
-    "==": operator.eq,
-}
-
-GRAPH_COLOR_LEN = 10
-GRAPH_DEFAULT_LINE_WIDTH = 2
-GRAPH_DEFAULT_CIRCLE_SIZE = 10
+_DEFAULT_WMM_PARAMS = (
+    hostapd_options.WmmParams.DEFAULT_PHYS_11A_11G_11N_11AC_DEFAULT_PARAMS
+)
+_VI_ACM_WMM_PARAMS = _DEFAULT_WMM_PARAMS | hostapd_options.WmmAcm.VI
 
 
-def eval_operator(
+@dataclasses.dataclass(frozen=True)
+class _WmmTestCase:
+    name: str
+    phases: Mapping[str, Mapping[str, Mapping[str, Any]]]
+    wmm_parameters: hostapd_options.HostapdOptions = dataclasses.field(
+        default_factory=_DEFAULT_WMM_PARAMS.copy
+    )
+    requires_secondary_sta: bool = False
+
+
+_TEST_CASES = (
+    # Single-station external traffic differentiation (STAUT high priority).
+    _WmmTestCase(
+        "test_single_station_external_staut_VO_ap_VI",
+        wmm_test_cases.test_single_station_external_staut_VO_ap_VI,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_VO_ap_BE",
+        wmm_test_cases.test_single_station_external_staut_VO_ap_BE,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_VO_ap_BK",
+        wmm_test_cases.test_single_station_external_staut_VO_ap_BK,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_VI_ap_BE",
+        wmm_test_cases.test_single_station_external_staut_VI_ap_BE,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_VI_ap_BK",
+        wmm_test_cases.test_single_station_external_staut_VI_ap_BK,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BE_ap_BK",
+        wmm_test_cases.test_single_station_external_staut_BE_ap_BK,
+    ),
+    # Single-station external traffic differentiation (STAUT low priority).
+    _WmmTestCase(
+        "test_single_station_external_staut_VI_ap_VO",
+        wmm_test_cases.test_single_station_external_staut_VI_ap_VO,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BE_ap_VO",
+        wmm_test_cases.test_single_station_external_staut_BE_ap_VO,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BK_ap_VO",
+        wmm_test_cases.test_single_station_external_staut_BK_ap_VO,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BE_ap_VI",
+        wmm_test_cases.test_single_station_external_staut_BE_ap_VI,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BK_ap_VI",
+        wmm_test_cases.test_single_station_external_staut_BK_ap_VI,
+    ),
+    _WmmTestCase(
+        "test_single_station_external_staut_BK_ap_BE",
+        wmm_test_cases.test_single_station_external_staut_BK_ap_BE,
+    ),
+    # Single-station WFA external traffic differentiation.
+    _WmmTestCase(
+        "test_single_station_wfa_staut_BE_ap_VI_BE",
+        wmm_test_cases.test_single_station_wfa_staut_BE_ap_VI_BE,
+    ),
+    # Single-station ACM bit conformance and AC parameter modification.
+    _WmmTestCase(
+        "test_single_station_acm_bit_on_VI",
+        wmm_test_cases.test_single_station_acm_bit_on_VI,
+        wmm_parameters=_VI_ACM_WMM_PARAMS,
+    ),
+    _WmmTestCase(
+        "test_single_station_ac_param_degrade_VO",
+        wmm_test_cases.test_single_station_ac_param_degrade_VO,
+        wmm_parameters=hostapd_options.WmmParams.DEGRADED_VO,
+    ),
+    _WmmTestCase(
+        "test_single_station_ac_param_degrade_VI",
+        wmm_test_cases.test_single_station_ac_param_degrade_VI,
+        wmm_parameters=hostapd_options.WmmParams.DEGRADED_VI,
+    ),
+    _WmmTestCase(
+        "test_single_station_ac_param_improve_BE",
+        wmm_test_cases.test_single_station_ac_param_improve_BE,
+        wmm_parameters=hostapd_options.WmmParams.IMPROVE_BE,
+    ),
+    _WmmTestCase(
+        "test_single_station_ac_param_improve_BK",
+        wmm_test_cases.test_single_station_ac_param_improve_BK,
+        wmm_parameters=hostapd_options.WmmParams.IMPROVE_BK,
+    ),
+    # Single-station internal traffic differentiation (STAUT concurrent ACs).
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_VO_VI",
+        wmm_test_cases.test_internal_traffic_diff_staut_VO_VI,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_VO_BE",
+        wmm_test_cases.test_internal_traffic_diff_staut_VO_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_VO_BK",
+        wmm_test_cases.test_internal_traffic_diff_staut_VO_BK,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_VI_BE",
+        wmm_test_cases.test_internal_traffic_diff_staut_VI_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_VI_BK",
+        wmm_test_cases.test_internal_traffic_diff_staut_VI_BK,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_staut_BE_BK",
+        wmm_test_cases.test_internal_traffic_diff_staut_BE_BK,
+    ),
+    # Single-station dual internal/external traffic differentiation.
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_VO_VI_ap_VI",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_VO_VI_ap_VI,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_VO_BE_ap_BE",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_VO_BE_ap_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_VO_BK_ap_BK",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_VO_BK_ap_BK,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_VI_BE_ap_BE",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_VI_BE_ap_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_VI_BK_ap_BK",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_VI_BK_ap_BK,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_dual_staut_BE_BK_ap_BK",
+        wmm_test_cases.test_internal_traffic_diff_dual_staut_BE_BK_ap_BK,
+    ),
+    # Single-station WFA internal traffic differentiation.
+    _WmmTestCase(
+        "test_internal_traffic_diff_wfa_staut_VI_BE",
+        wmm_test_cases.test_internal_traffic_diff_wfa_staut_VI_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_wfa_staut_VI_BE_ap_BE",
+        wmm_test_cases.test_internal_traffic_diff_wfa_staut_VI_BE_ap_BE,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_wfa_staut_BE_BK_ap_BK",
+        wmm_test_cases.test_internal_traffic_diff_wfa_staut_BE_BK_ap_BK,
+    ),
+    _WmmTestCase(
+        "test_internal_traffic_diff_wfa_staut_VO_VI_ap_VI",
+        wmm_test_cases.test_internal_traffic_diff_wfa_staut_VO_VI_ap_VI,
+    ),
+    # Two-station WFA cases.
+    _WmmTestCase(
+        "test_two_station_wfa_staut_BE_secondary_VI_BE",
+        wmm_test_cases.test_two_station_wfa_staut_BE_secondary_VI_BE,
+        requires_secondary_sta=True,
+    ),
+    _WmmTestCase(
+        "test_two_station_wfa_staut_VI_secondary_BE",
+        wmm_test_cases.test_two_station_wfa_staut_VI_secondary_BE,
+        requires_secondary_sta=True,
+    ),
+    _WmmTestCase(
+        "test_two_station_wfa_staut_BK_secondary_BE_BK",
+        wmm_test_cases.test_two_station_wfa_staut_BK_secondary_BE_BK,
+        requires_secondary_sta=True,
+    ),
+    _WmmTestCase(
+        "test_two_station_wfa_staut_VI_secondary_VO_VI",
+        wmm_test_cases.test_two_station_wfa_staut_VI_secondary_VO_VI,
+        requires_secondary_sta=True,
+    ),
+    _WmmTestCase(
+        "test_two_station_wfa_acm_bit_on_VI",
+        wmm_test_cases.test_two_station_wfa_acm_bit_on_VI,
+        wmm_parameters=_VI_ACM_WMM_PARAMS,
+        requires_secondary_sta=True,
+    ),
+    _WmmTestCase(
+        "test_two_station_wfa_ac_param_degrade_VI",
+        wmm_test_cases.test_two_station_wfa_ac_param_degrade_VI,
+        wmm_parameters=hostapd_options.WmmParams.DEGRADED_VI,
+        requires_secondary_sta=True,
+    ),
+)
+
+
+def _eval_operator(
     operator_string: str,
     actual_value: float,
     expected_value: float,
@@ -85,113 +260,96 @@ def eval_operator(
     abs_tolerance: float = 0,
     max_bw_rel_tolerance: float = 0,
 ) -> bool:
-    """
-    Determines if an inequality evaluates to True, given relative and absolute
-    tolerance.
-
-    Args:
-        operator_string: string, the operator to use for the comparison
-        actual_value: the value to compare to some expected value
-        expected_value: the value the actual value is compared to
-        rel_tolerance: decimal representing the percent tolerance, relative to
-            the expected value. E.g. (101 <= 100) w/ rel_tol=0.01 is True
-        abs_tolerance: the lowest actual (not percent) tolerance for error.
-            E.g. (101 == 100) w/ rel_tol=0.005 is False, but
-            (101 == 100) w/ rel_tol=0.005 and abs_tol=1 is True
-        max_bw_rel_tolerance: decimal representing the percent tolerance,
-            relative to the maximimum allowed bandwidth.
-            E.g. (101 <= max bw of 100) w/ max_bw_rel_tol=0.01 is True
-
-
-    Returns:
-        True, if inequality evaluates to True within tolerances
-        False, otherwise
-    """
-    op = OPERATORS[operator_string]
-    if op(actual_value, expected_value):
+    """Evaluates a bandwidth inequality within relative and absolute tolerances."""
+    if _OPERATORS[operator_string](actual_value, expected_value):
         return True
-
-    error = abs(actual_value - expected_value)
     accepted_error = max(
         expected_value * rel_tolerance,
         abs_tolerance,
         max_bw * max_bw_rel_tolerance,
     )
-    return error <= accepted_error
+    return abs(actual_value - expected_value) <= accepted_error
+
+
+def _get_received_rate_mbps(
+    iperf_result: iperf_server.IPerfResult,
+) -> float | None:
+    """Returns received throughput in Mibit/s for a stream.
+
+    iperf3 UDP client JSON sets end.sum.bits_per_second from bytes sent rather
+    than bytes received (esnet/iperf#754); scale it by the delivered packet
+    fraction reported by the server in end.sum.
+    """
+    if iperf_result.error is not None:
+        logging.warning("iperf3 stream reported error: %s", iperf_result.error)
+        return None
+    if (receive_rate := iperf_result.avg_receive_rate) is not None:
+        return receive_rate
+    avg_rate = iperf_result.avg_rate
+    udp_sum = iperf_result.get_json().get("end", {}).get("sum")
+    if avg_rate is None or not udp_sum:
+        return avg_rate
+    packets = int(udp_sum.get("packets", 0))
+    lost_packets = int(udp_sum.get("lost_packets", 0))
+    if packets > 0:
+        return avg_rate * max(0, packets - lost_packets) / packets
+    return avg_rate
 
 
 class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
-    """Tests WMM QoS Functionality (Station only)
+    """Tests WMM QoS functionality on Fuchsia WLAN client stations."""
 
-    Testbed Requirements:
-    * One Fuchsia device (staut)
-    * One Access Point
-    * For some tests, One additional Fuchsia device (secondary_sta)
-
-    For accurate results, must be performed in an RF isolated environment.
-    """
+    async def pre_run(self) -> None:
+        self.generate_tests(
+            test_logic=self._run_wmm_test,
+            name_func=lambda case: case.name,
+            arg_sets=tuple((case,) for case in _TEST_CASES),
+        )
 
     async def setup_class(self) -> None:
+        self.wmm_transceivers: list[wmm_transceiver.WmmTransceiver] = []
         await super().setup_class()
         self.log = logging.getLogger()
 
-        try:
-            self.wmm_test_params = self.user_params["wmm_test_params"]
-            self._wmm_transceiver_configs = self.wmm_test_params[
-                "wmm_transceivers"
-            ]
-        except KeyError:
-            raise AttributeError(
-                "Must provide at least 2 WmmTransceivers in "
-                '"wmm_test_params" field of ACTS config.'
+        if self.openwrt_ap is not None:
+            self.iperf_server = self.openwrt_ap.iperf_server
+        elif self.access_point is not None:
+            iperf_servers: list[iperf_server.IPerfServerOverSsh] = (
+                await self.register_controller(iperf_server, required=False)
+                or []
+            )
+            if not iperf_servers:
+                raise signals.TestError(
+                    "WmmTest with a legacy AccessPoint requires an "
+                    "IPerfServer controller."
+                )
+            self.iperf_server = iperf_servers[0]
+        else:
+            raise signals.TestError(
+                "WmmTest requires an OpenWrtAP or AccessPoint controller."
             )
 
-        if len(self._wmm_transceiver_configs) < 2:
-            raise AttributeError("At least 2 WmmTransceivers must be provided.")
-
-        # Create STAUT transceiver
-        if "staut" not in self._wmm_transceiver_configs:
-            raise AttributeError(
-                'Must provide a WmmTransceiver labeled "staut" with a '
-                "wlan_device."
-            )
-        self.staut = wmm_transceiver.create(
-            self._wmm_transceiver_configs["staut"],
-            identifier="staut",
-            wlan_devices=self.fuchsia_devices,
+        self.staut = wmm_transceiver.WmmTransceiver(
+            "staut", wlan_device=self.dut
         )
-
-        # Create AP transceiver
-        if "access_point" not in self._wmm_transceiver_configs:
-            raise AttributeError(
-                'Must provide a WmmTransceiver labeled "access_point" with a '
-                "access_point."
-            )
-        self.access_point_transceiver = wmm_transceiver.create(
-            self._wmm_transceiver_configs["access_point"],
-            identifier="access_point",
-            access_points=self.openwrt_aps
-            if self.openwrt_aps
-            else self.access_points,
+        self.access_point_transceiver = wmm_transceiver.WmmTransceiver(
+            "access_point", ssh_server=self.iperf_server
         )
-
         self.wmm_transceivers = [self.staut, self.access_point_transceiver]
 
-        # Create secondary station transceiver, if present
         self.secondary_sta: wmm_transceiver.WmmTransceiver | None = None
-        if "secondary_sta" in self._wmm_transceiver_configs:
-            self.secondary_sta = wmm_transceiver.create(
-                self._wmm_transceiver_configs["secondary_sta"],
-                identifier="secondary_sta",
-                wlan_devices=self.fuchsia_devices,
+        if len(self.fuchsia_devices) >= 2:
+            self.secondary_sta = wmm_transceiver.WmmTransceiver(
+                "secondary_sta", wlan_device=self.fuchsia_devices[1]
             )
             self.wmm_transceivers.append(self.secondary_sta)
 
         for tc in self.wmm_transceivers:
-            if tc.wlan_device:
+            if tc.wlan_device is not None:
                 await tc.wlan_device.wlan_policy.set_country_code(
-                    KNOWN_COUNTRY_CODES["UNITED_STATES_OF_AMERICA"]
+                    wlan_types.KNOWN_COUNTRY_CODES["UNITED_STATES_OF_AMERICA"]
                 )
+            await tc.cleanup(force_sweep=True)
 
         self.wmm_transceiver_map = {
             tc.identifier: tc for tc in self.wmm_transceivers
@@ -200,612 +358,291 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     async def setup_test(self) -> None:
         await super().setup_test()
         for tc in self.wmm_transceivers:
-            if tc.wlan_device:
+            if tc.wlan_device is not None:
                 await tc.wlan_device.wlan_policy.ensure_clean_state()
-            if isinstance(tc.access_point, AccessPoint):
-                tc.access_point.stop_all_aps()
+        if self.access_point is not None:
+            self.access_point.stop_all_aps()
 
     async def teardown_test(self) -> None:
         for tc in self.wmm_transceivers:
-            tc.cleanup_asynchronous_streams()
-            if tc.wlan_device:
+            await tc.cleanup()
+            if tc.wlan_device is not None:
                 await tc.wlan_device.wlan_policy.ensure_clean_state()
-            if isinstance(tc.access_point, AccessPoint):
-                tc.access_point.stop_all_aps()
+        if self.access_point is not None:
+            self.access_point.stop_all_aps()
         await super().teardown_test()
 
-    async def teardown_class(self) -> None:
-        for tc in self.wmm_transceivers:
-            tc.destroy_resources()
-        await super().teardown_class()
+    def _start_ap_with_wmm_params(
+        self, wmm_parameters: hostapd_options.HostapdOptions
+    ) -> tuple[str, str]:
+        """Configures an open 2.4 GHz HT20 WMM network and returns (ssid, subnet)."""
+        ssid = access_point_config.AccessPointConfig.random_string(
+            hostapd_constants.AP_SSID_LENGTH_2G
+        )
+        channel = hostapd_constants.AP_DEFAULT_CHANNEL_2G
 
-    def start_ap_with_wmm_params(
-        self,
-        ap_parameters: dict[str, Any],
-        wmm_parameters: HostapdOptions,
-    ) -> str:
-        """Sets up WMM network on AP.
-
-        Args:
-            ap_parameters: a dictionary of kwargs to set up on ap
-            wmm_parameters: a dictionary of wmm_params to set up on ap
-
-        Returns:
-            String, subnet of the network setup (e.g. '192.168.1.0/24')
-        """
-        # Defaults for required parameters
-        ap_parameters["force_wmm"] = True
-        if "ssid" not in ap_parameters:
-            ap_parameters["ssid"] = AccessPointConfig.random_string(
-                hostapd_constants.AP_SSID_LENGTH_2G
-            )
-
-        if "profile_name" not in ap_parameters:
-            ap_parameters["profile_name"] = "whirlwind"
-
-        if "channel" not in ap_parameters:
-            ap_parameters["channel"] = 6
-
-        if "n_capabilities" not in ap_parameters:
-            ap_parameters["n_capabilities"] = DEFAULT_N_CAPABILITIES_20_MHZ
-        if "additional_ap_parameters" in ap_parameters:
-            ap_parameters["additional_ap_parameters"].update(wmm_parameters)
-        else:
-            ap_parameters["additional_ap_parameters"] = wmm_parameters
-
-        ap = self.access_point_transceiver.access_point
-        if isinstance(ap, OpenWrtAP):
-            channel_num = ap_parameters["channel"]
-            phy_mode: PhyMode
-            if channel_num < hostapd_constants.LOWEST_5G_CHANNEL:
-                band = Band.BAND_2G
-                phy_mode = HtMode(bw=20)
-            else:
-                band = Band.BAND_5G
-                phy_mode = VhtMode(bw=80)
-
-            n_caps = ap_parameters.get("n_capabilities", [])
-            ac_caps = ap_parameters.get("ac_capabilities", [])
-
-            security = ap_parameters.get("security", SecurityOpen())
-            password = ap_parameters.get("password", None)
-
-            config = AccessPointConfig(
-                radios=[
-                    RadioConfig(
-                        channel=BssChannel(
-                            band=band, number=channel_num, phy_mode=phy_mode
-                        ),
-                        bss_settings=[
-                            BssSettings(
-                                ssid=ap_parameters["ssid"],
-                                security=security,
-                                password=password,
-                            )
-                        ],
-                        n_capabilities=CapabilitySelection.CUSTOM(n_caps)
-                        if n_caps
-                        else CapabilitySelection.DEFAULT(),
-                        ac_capabilities=CapabilitySelection.CUSTOM(ac_caps)
-                        if ac_caps
-                        else CapabilitySelection.DEFAULT(),
-                        custom_hostapd_options=wmm_parameters,
-                    )
-                ]
-            )
-            ap.configure_wifi(config)
-            self.log.info(f"OpenWRT Network ({ap_parameters['ssid']}) is up.")
-            return ap.default_subnet
-        elif isinstance(ap, AccessPoint):
-            security = ap_parameters.get("security")
-            if security:
-                ap_parameters["security"] = DeprecatedSecurity(
-                    security_mode=ConfigMapper.to_hostapd_security(security),
-                    password=ap_parameters.get("password", None),
+        radio_config = access_point_config.RadioConfig(
+            channel=access_point_config.BssChannel(
+                band=access_point_config.Band.BAND_2G,
+                number=channel,
+                phy_mode=access_point_config.HtMode(bw=20),
+            ),
+            bss_settings=[
+                access_point_config.BssSettings(
+                    ssid=ssid,
+                    security=access_point_config.SecurityOpen(),
                 )
+            ],
+            n_capabilities=access_point_config.CapabilitySelection.CUSTOM(
+                list(_DEFAULT_N_CAPABILITIES_20_MHZ)
+            ),
+            ac_capabilities=access_point_config.CapabilitySelection.DEFAULT(),
+            custom_hostapd_options=wmm_parameters,
+        )
 
-            # Map capabilities
-            if ap_parameters.get("n_capabilities") is not None:
-                ap_parameters["n_capabilities"] = [
-                    ConfigMapper.to_hostapd_n_cap(cap)
-                    for cap in ap_parameters["n_capabilities"]
-                ]
-            if ap_parameters.get("ac_capabilities") is not None:
-                ap_parameters["ac_capabilities"] = [
-                    ConfigMapper.to_hostapd_ac_cap(cap)
-                    for cap in ap_parameters["ac_capabilities"]
-                ]
+        if self.openwrt_ap is not None:
+            self.openwrt_ap.configure_wifi(
+                access_point_config.AccessPointConfig(radios=[radio_config])
+            )
+            self.log.info("OpenWrt WMM network (%s) is up.", ssid)
+            return ssid, self.openwrt_ap.default_subnet
 
-            # Start AP with kwargs
-            self.log.info(f"Setting up WMM network: {ap_parameters['ssid']}")
-            setup_ap(ap, **ap_parameters)
-            self.log.info(f"Network ({ap_parameters['ssid']}) is up.")
+        assert self.access_point is not None
+        assert self.iperf_server is not None
+        mapper = access_point_config_mapper.AccessPointConfigMapper
+        self.log.info("Setting up WMM network: %s", ssid)
+        legacy_ap.setup_ap(
+            self.access_point,
+            profile_name="whirlwind",
+            channel=channel,
+            ssid=ssid,
+            n_capabilities=[
+                mapper.to_hostapd_n_cap(cap)
+                for cap in _DEFAULT_N_CAPABILITIES_20_MHZ
+            ],
+            ac_capabilities=None,
+            additional_ap_parameters=mapper.to_legacy_params(radio_config),
+            force_wmm=True,
+            setup_bridge=True,
+        )
+        self.iperf_server.renew_test_interface_ip_address()
+        self.log.info("WMM network (%s) is up.", ssid)
+        return ssid, self.access_point._AP_2G_SUBNET_STR
 
-            # Return subnet
-            if ap_parameters["channel"] < hostapd_constants.LOWEST_5G_CHANNEL:
-                return ap._AP_2G_SUBNET_STR
-            else:
-                return ap._AP_5G_SUBNET_STR
-        else:
-            raise TypeError("Unsupported access point type.")
-
-    async def associate_transceiver(
+    async def _associate_transceiver(
         self,
         transceiver: wmm_transceiver.WmmTransceiver,
-        ap_params: dict[str, Any],
+        ssid: str,
     ) -> None:
-        """Associates a WmmTransceiver that has a wlan_device.
-
-        Args:
-            transceiver: transceiver to associate
-            ap_params: dict, contains ssid and password, if any, for network
-        """
-        if not transceiver.wlan_device:
-            raise AttributeError(
-                "Cannot associate a WmmTransceiver that does not have a WLAN device."
-            )
-        ssid = ap_params["ssid"]
-        security = ap_params.get("security", SecurityOpen())
-        password = ap_params.get("password", None)
-        security_type = security.to_fidl_wlan_policy()
+        assert transceiver.wlan_device is not None
+        security_type = access_point_config.SecurityOpen().to_fidl_wlan_policy()
         await transceiver.wlan_device.wlan_policy.save_network(
-            ssid,
-            security_type,
-            target_pwd=password,
+            ssid, security_type
         )
-        await transceiver.wlan_device.wlan_policy.connect(
-            ssid,
-            security_type,
-        )
-        self.log.info(f"WmmTransceiver {transceiver.identifier} associated.")
+        await transceiver.wlan_device.wlan_policy.connect(ssid, security_type)
+        self.log.info("WmmTransceiver %s associated.", transceiver.identifier)
 
-    def validate_streams_in_phase(
-        self, phase_id: str, phases: dict[str, Any], max_bw: float
+    def _validate_streams_in_phase(
+        self,
+        phase_id: str,
+        phase: Mapping[str, Mapping[str, Any]],
+        phase_rates: Mapping[tuple[str, str], float | None],
+        max_bw: float,
     ) -> bool:
-        """Validates any stream in a phase that has validation criteria.
+        passed = True
+        for stream_id, stream in phase.items():
+            checks = stream.get("validation")
+            if checks is None:
+                continue
+            actual_bw = phase_rates[(phase_id, stream_id)]
+            if actual_bw is None:
+                raise ConnectionError(
+                    f"(Phase: {phase_id}, Stream: {stream_id}) - "
+                    "Stream results show bandwidth: None"
+                )
+            for check in checks:
+                operator_str = check["operator"]
+                rel_tolerance = check.get("rel_tolerance", 0)
+                abs_tolerance = check.get("abs_tolerance", 0)
+                max_bw_rel_tolerance = check.get("max_bw_rel_tolerance", 0)
+                bw_pct = check.get(
+                    "bandwidth_percentage", _DEFAULT_BW_PERCENTAGE
+                )
 
-        Args:
-            phase_id: identifier of the phase to check
-            phases: dictionary containing phases for retrieving stream
-                transmitters, expected bandwidths, etc.
-            max_bw: the max link bandwidth, measured in the test
-
-        Returns:
-            True, if ALL validation criteria for ALL streams in phase pass
-            False, otherwise
-        """
-        pass_val = True
-        for stream_id, stream in phases[phase_id].items():
-            if "validation" in stream:
-                transmitter = stream["transmitter"]
-                uuid = stream["uuid"]
-                actual_bw = transmitter.get_results(uuid).avg_rate
-                if not actual_bw:
-                    raise ConnectionError(
-                        "(Phase: %s, Stream: %s) - Stream results show "
-                        "bandwidth: None" % (phase_id, stream_id)
+                if "bandwidth" in check:
+                    comp_bw = check["bandwidth"]
+                    expected_desc = (
+                        f"explicit [{comp_bw}] x percentage [{bw_pct}]"
                     )
-                for check in stream["validation"]:
-                    operator_str = check["operator"]
-                    rel_tolerance = check.get("rel_tolerance", 0)
-                    abs_tolerance = check.get("abs_tolerance", 0)
-                    max_bw_rel_tolerance = check.get("max_bw_rel_tolerance", 0)
-                    expected_bw_percentage = check.get(
-                        "bandwidth_percentage", DEFAULT_BW_PERCENTAGE
+                elif "phase" in check and "stream" in check:
+                    comp_phase_id = check["phase"]
+                    comp_stream_id = check["stream"]
+                    comp_bw = phase_rates[(comp_phase_id, comp_stream_id)]
+                    if comp_bw is None:
+                        raise ConnectionError(
+                            f"(Phase: {comp_phase_id}, Stream: "
+                            f"{comp_stream_id}) - Comparison stream results "
+                            "show bandwidth: None"
+                        )
+                    expected_desc = (
+                        f"{comp_phase_id}/{comp_stream_id} [{comp_bw:.2f}] "
+                        f"x percentage [{bw_pct}]"
                     )
-                    # Explicit Bandwidth Validation
-                    if "bandwidth" in check:
-                        comp_bw = check["bandwidth"]
-                        log_msg = (
-                            "Expected Bandwidth: %s (explicit validation "
-                            "bandwidth [%s] x expected bandwidth "
-                            "percentage [%s])"
-                            % (
-                                expected_bw_percentage * comp_bw,
-                                comp_bw,
-                                expected_bw_percentage,
-                            )
-                        )
+                elif "bandwidth" in stream:
+                    comp_bw = stream["bandwidth"]
+                    expected_desc = (
+                        f"stream [{comp_bw}] x percentage [{bw_pct}]"
+                    )
+                else:
+                    max_bw_pct = stream.get(
+                        "max_bandwidth_percentage", _DEFAULT_BW_PERCENTAGE
+                    )
+                    comp_bw = max_bw * max_bw_pct
+                    expected_desc = (
+                        f"max [{max_bw:.2f}] x stream [{max_bw_pct}] "
+                        f"x percentage [{bw_pct}]"
+                    )
 
-                    # Stream Comparison Validation
-                    elif "phase" in check and "stream" in check:
-                        comp_phase_id = check["phase"]
-                        comp_stream_id = check["stream"]
-                        comp_stream = phases[comp_phase_id][comp_stream_id]
-                        comp_transmitter = comp_stream["transmitter"]
-                        comp_uuid = comp_stream["uuid"]
-                        comp_bw = comp_transmitter.get_results(
-                            comp_uuid
-                        ).avg_rate
-                        log_msg = (
-                            "Expected Bandwidth: %s (bandwidth for phase: %s, "
-                            "stream: %s [%s] x expected bandwidth percentage "
-                            "[%s])"
-                            % (
-                                expected_bw_percentage * comp_bw,
-                                comp_phase_id,
-                                comp_stream_id,
-                                comp_bw,
-                                expected_bw_percentage,
-                            )
-                        )
-
-                    # Expected Bandwidth Validation
-                    else:
-                        if "bandwidth" in stream:
-                            comp_bw = stream["bandwidth"]
-                            log_msg = (
-                                "Expected Bandwidth: %s (expected stream "
-                                "bandwidth [%s] x expected bandwidth "
-                                "percentage [%s])"
-                                % (
-                                    expected_bw_percentage * comp_bw,
-                                    comp_bw,
-                                    expected_bw_percentage,
-                                )
-                            )
-                        else:
-                            max_bw_percentage = stream.get(
-                                "max_bandwidth_percentage",
-                                DEFAULT_BW_PERCENTAGE,
-                            )
-                            comp_bw = max_bw * max_bw_percentage
-                            log_msg = (
-                                "Expected Bandwidth: %s (max bandwidth [%s] x "
-                                "stream bandwidth percentage [%s] x expected "
-                                "bandwidth percentage [%s])"
-                                % (
-                                    expected_bw_percentage * comp_bw,
-                                    max_bw,
-                                    max_bw_percentage,
-                                    expected_bw_percentage,
-                                )
-                            )
-
+                expected_bw = comp_bw * bw_pct
+                self.log.info(
+                    "Validation - Stream: %s, Actual: %.2f, Operator: %s, "
+                    "Expected: %.2f (%s), RelTol: %s, AbsTol: %s, MaxBwTol: %s",
+                    stream_id,
+                    actual_bw,
+                    operator_str,
+                    expected_bw,
+                    expected_desc,
+                    rel_tolerance,
+                    abs_tolerance,
+                    max_bw_rel_tolerance,
+                )
+                if _eval_operator(
+                    operator_str,
+                    actual_bw,
+                    expected_bw,
+                    max_bw,
+                    rel_tolerance=rel_tolerance,
+                    abs_tolerance=abs_tolerance,
+                    max_bw_rel_tolerance=max_bw_rel_tolerance,
+                ):
                     self.log.info(
-                        "Validation criteria - Stream: %s, "
-                        "Actual Bandwidth: %s, Operator: %s, %s, "
-                        "Relative Tolerance: %s, Absolute Tolerance: %s, Max "
-                        "Bandwidth Relative Tolerance: %s"
-                        % (
-                            stream_id,
-                            actual_bw,
-                            operator_str,
-                            log_msg,
-                            rel_tolerance,
-                            abs_tolerance,
-                            max_bw_rel_tolerance,
-                        )
+                        "(Phase: %s, Stream: %s) - PASSES validation check.",
+                        phase_id,
+                        stream_id,
                     )
+                else:
+                    self.log.info(
+                        "(Phase: %s, Stream: %s) - FAILS validation check.",
+                        phase_id,
+                        stream_id,
+                    )
+                    passed = False
 
-                    if eval_operator(
-                        operator_str,
-                        actual_bw,
-                        comp_bw * expected_bw_percentage,
-                        max_bw,
-                        rel_tolerance=rel_tolerance,
-                        abs_tolerance=abs_tolerance,
-                        max_bw_rel_tolerance=max_bw_rel_tolerance,
-                    ):
-                        self.log.info(
-                            "(Phase: %s, Stream: %s) - PASSES validation check!"
-                            % (phase_id, stream_id)
-                        )
-                    else:
-                        self.log.info(
-                            "(Phase: %s, Stream: %s) - Stream FAILS validation "
-                            "check." % (phase_id, stream_id)
-                        )
-                        pass_val = False
-        if pass_val:
+        if passed:
             self.log.info(
-                f"(Phase {phase_id}) - All streams' validation criteria were met."
+                "(Phase %s) - All streams' validation criteria were met.",
+                phase_id,
             )
-            return True
         else:
             self.log.error(
-                "(Phase %s) - At least one stream validation criterion was not "
-                "met." % phase_id
+                "(Phase %s) - At least one stream validation criterion was "
+                "not met.",
+                phase_id,
             )
-            return False
+        return passed
 
-    def graph_test(self, phases: dict[str, Any], max_bw: float) -> None:
-        """Outputs a bokeh html graph of the streams. Saves to ACTS log
-        directory.
-
-        Args:
-            phases: dictionary containing phases for retrieving stream
-                transmitters, expected bandwidths, etc.
-            max_bw: the max link bandwidth, measured in the test
-
-        """
-
-        try:
-            # bokeh is an optional dependency that is not vendored in-tree, so
-            # mypy cannot resolve it; without it, the ImportError below skips
-            # graph creation. `unused-ignore` is needed while //pyproject.toml
-            # still sets the global ignore_missing_imports.
-            from bokeh.models import (  # type: ignore[import-not-found, unused-ignore]
-                Label,
-                Span,
+    async def _run_wmm_test(self, test_case: _WmmTestCase) -> None:
+        if test_case.requires_secondary_sta:
+            asserts.assert_is_not_none(
+                self.secondary_sta, "No secondary station."
             )
-            from bokeh.palettes import (  # type: ignore[import-not-found, unused-ignore]
-                Category10,
-            )
-            from bokeh.plotting import (  # type: ignore[import-not-found, unused-ignore]
-                ColumnDataSource,
-                figure,
-                output_file,
-                save,
-            )
-        except ImportError:
-            self.log.warn(
-                "bokeh is not installed: skipping creation of graphs. "
-                "Note CSV files are still available. If graphs are "
-                'desired, install antlion with the "bokeh" feature.'
-            )
-            return
 
-        output_path = self.log_path
-        output_file_name = "%s/WmmTest/%s.html" % (
-            output_path,
-            self.current_test_info.name,
-        )
-        output_file(output_file_name)
+        ssid, subnet = self._start_ap_with_wmm_params(test_case.wmm_parameters)
 
-        start_time = 0
-        graph_lines = []
+        used_ids = {
+            endpoint
+            for phase in test_case.phases.values()
+            for stream in phase.values()
+            for endpoint in (stream["transmitter_str"], stream["receiver_str"])
+        }
+        for tc in self.wmm_transceivers:
+            if tc.identifier in used_ids and tc.wlan_device is not None:
+                await self._associate_transceiver(tc, ssid)
 
-        # Used for scaling
-        highest_stream_bw = 0
-        lowest_stream_bw = 100000
-
-        for phase_id, phase in phases.items():
-            longest_stream_time = 0
-            for stream_id, stream in phase.items():
-                transmitter = stream["transmitter"]
-                uuid = stream["uuid"]
-
-                if "bandwidth" in stream:
-                    stream_bw = f"{stream['bandwidth']:.3f}"
-                    stream_bw_formula_str = f"{stream_bw}Mb/s"
-                elif "max_bandwidth_percentage" in stream:
-                    max_bw_percentage = stream["max_bandwidth_percentage"]
-                    stream_bw = f"{max_bw * max_bw_percentage:.3f}"
-                    stream_bw_formula_str = "%sMb/s (%s%% of max bandwidth)" % (
-                        stream_bw,
-                        str(max_bw_percentage * 100),
-                    )
-                else:
-                    raise AttributeError(
-                        "Stream %s must have either a bandwidth or "
-                        "max_bandwidth_percentage parameter." % stream_id
-                    )
-
-                stream_time = stream.get("time", DEFAULT_STREAM_TIME)
-                longest_stream_time = max(longest_stream_time, stream_time)
-
-                avg_rate = transmitter.get_results(uuid).avg_rate
-
-                instantaneous_rates = transmitter.get_results(
-                    uuid
-                ).instantaneous_rates
-                highest_stream_bw = max(
-                    highest_stream_bw, max(instantaneous_rates)
-                )
-                lowest_stream_bw = min(
-                    lowest_stream_bw, min(instantaneous_rates)
-                )
-
-                stream_data = ColumnDataSource(
-                    dict(
-                        time=[
-                            x
-                            for x in range(start_time, start_time + stream_time)
-                        ],
-                        instantaneous_bws=instantaneous_rates,
-                        avg_bw=[avg_rate for _ in range(stream_time)],
-                        stream_id=[stream_id for _ in range(stream_time)],
-                        attempted_bw=[
-                            stream_bw_formula_str for _ in range(stream_time)
-                        ],
-                    )
-                )
-                line = {
-                    "x_axis": "time",
-                    "y_axis": "instantaneous_bws",
-                    "source": stream_data,
-                    "line_width": GRAPH_DEFAULT_LINE_WIDTH,
-                    "legend_label": f"{phase_id}:{stream_id}",
-                }
-                graph_lines.append(line)
-
-            start_time = start_time + longest_stream_time
-        TOOLTIPS = [
-            ("Time", "@time"),
-            ("Attempted Bandwidth", "@attempted_bw"),
-            ("Instantaneous Bandwidth", "@instantaneous_bws"),
-            ("Stream Average Bandwidth", "@avg_bw"),
-            ("Stream", "@stream_id"),
-        ]
-
-        # Create and scale graph appropriately
-        time_vs_bandwidth_graph = figure(
-            title=f"Bandwidth for {self.current_test_info.name}",
-            x_axis_label="Time",
-            y_axis_label="Bandwidth",
-            tooltips=TOOLTIPS,
-            y_range=(
-                lowest_stream_bw
-                - (0.5 * (highest_stream_bw - lowest_stream_bw)),
-                1.05 * max_bw,
-            ),
-        )
-        time_vs_bandwidth_graph.sizing_mode = "stretch_both"
-        time_vs_bandwidth_graph.title.align = "center"
-        colors = Category10[GRAPH_COLOR_LEN]
-        color_ind = 0
-
-        # Draw max bandwidth line
-        max_bw_span = Span(
-            location=max_bw,
-            dimension="width",
-            line_color="black",
-            line_dash="dashed",
-            line_width=GRAPH_DEFAULT_LINE_WIDTH,
-        )
-        max_bw_label = Label(
-            x=(0.5 * start_time),
-            y=max_bw,
-            text=f"Max Bandwidth: {max_bw}Mb/s",
-            text_align="center",
-        )
-        time_vs_bandwidth_graph.add_layout(max_bw_span)
-        time_vs_bandwidth_graph.add_layout(max_bw_label)
-
-        # Draw stream lines
-        for line in graph_lines:
-            time_vs_bandwidth_graph.line(
-                line["x_axis"],
-                line["y_axis"],
-                source=line["source"],
-                line_width=line["line_width"],
-                legend_label=line["legend_label"],
-                color=colors[color_ind],
-            )
-            time_vs_bandwidth_graph.circle(
-                line["x_axis"],
-                line["y_axis"],
-                source=line["source"],
-                size=GRAPH_DEFAULT_CIRCLE_SIZE,
-                legend_label=line["legend_label"],
-                color=colors[color_ind],
-            )
-            color_ind = (color_ind + 1) % GRAPH_COLOR_LEN
-        time_vs_bandwidth_graph.legend.location = "top_left"
-        time_vs_bandwidth_graph.legend.click_policy = "hide"
-        graph_file = save([time_vs_bandwidth_graph])
-        self.log.info(f"Saved graph to {graph_file}")
-
-    async def run_wmm_test(
-        self,
-        phases: dict[str, Any],
-        ap_parameters: dict[str, Any] = DEFAULT_AP_PARAMS,
-        wmm_parameters: HostapdOptions = WmmParams.DEFAULT_PHYS_11A_11G_11N_11AC_DEFAULT_PARAMS,
-        stream_timeout: int = DEFAULT_STREAM_TIMEOUT,
-    ) -> None:
-        """Runs a WMM test case.
-
-        Args:
-            phases: dictionary of phases of streams to run in parallel,
-                including any validation critera (see example below).
-            ap_parameters: dictionary of custom kwargs to setup on AP (see
-                start_ap_with_wmm_parameters)
-            wmm_parameters: dictionary of WMM AC parameters
-            stream_timeout: int, time in seconds to wait before force joining
-                parallel streams
-
-        Asserts:
-            PASS, if all validation criteria for all phases are met
-            FAIL, otherwise
-        """
-        # Setup AP
-        subnet_str = self.start_ap_with_wmm_params(
-            ap_parameters, wmm_parameters
-        )
-        # Determine transmitters and receivers used in test case
-        transmitters = set()
-        receivers = set()
-        for phase in phases.values():
-            for stream in phase.values():
-                transmitter = self.wmm_transceiver_map[
-                    stream["transmitter_str"]
-                ]
-                transmitters.add(transmitter)
-                stream["transmitter"] = transmitter
-                receiver = self.wmm_transceiver_map[stream["receiver_str"]]
-                receivers.add(receiver)
-                stream["receiver"] = receiver
-        transceivers = transmitters.union(receivers)
-
-        # Associate all transceivers with wlan_devices
-        for tc in transceivers:
-            if tc.wlan_device:
-                await self.associate_transceiver(tc, ap_parameters)
-
-        # Determine link max bandwidth
         self.log.info("Determining link maximum bandwidth.")
-        uuid = await self.staut.run_synchronous_traffic_stream(
-            {"receiver": self.access_point_transceiver}, subnet_str
+        max_bw_stream = await self.staut.prepare_stream(
+            receiver=self.access_point_transceiver,
+            subnet=subnet,
+            tag=f"{test_case.name}_max_bw",
         )
-        max_bw_result = self.staut.get_results(uuid)
-        if max_bw_result is None or max_bw_result.avg_send_rate is None:
+        try:
+            max_bw_result = await max_bw_stream.run()
+        finally:
+            await max_bw_stream.close()
+        max_bw = _get_received_rate_mbps(max_bw_result)
+        if max_bw is None or max_bw <= 0:
             raise ConnectionError("Failed to determine link maximum bandwidth.")
-        max_bw = max_bw_result.avg_send_rate
-        self.log.info(f"Link maximum bandwidth: {max_bw} Mb/s")
+        self.log.info("Link maximum bandwidth: %.2f Mb/s", max_bw)
 
-        # Run parallel phases
-        pass_test = True
-        for phase_id, phase in phases.items():
-            self.log.info(f"Setting up phase: {phase_id}")
-
-            for stream_id, stream in phase.items():
-                transmitter = stream["transmitter"]
-                receiver = stream["receiver"]
-                access_category = stream.get("access_category", None)
-                stream_time = stream.get("time", DEFAULT_STREAM_TIME)
-
-                # Determine stream type
-                if "bandwidth" in stream:
-                    bw = stream["bandwidth"]
-                elif "max_bandwidth_percentage" in stream:
-                    max_bw_percentage = stream["max_bandwidth_percentage"]
-                    bw = max_bw * max_bw_percentage
-                else:
-                    raise AttributeError(
-                        "Stream %s must have either a bandwidth or "
-                        "max_bandwidth_percentage parameter." % stream_id
-                    )
-
-                stream_params = {
-                    "receiver": receiver,
-                    "access_category": access_category,
-                    "bandwidth": bw,
-                    "time": stream_time,
-                }
-
-                uuid = await transmitter.prepare_asynchronous_stream(
-                    stream_params, subnet_str
-                )
-                stream["uuid"] = uuid
-
-            # Start all streams in phase
-            start_time = time.time() + 5
-            for transmitter in transmitters:
-                transmitter.start_asynchronous_streams(start_time=start_time)
-
-            # Wait for streams to join
-            for transmitter in transmitters:
-                end_time = time.time() + stream_timeout
-                while transmitter.has_active_streams:
-                    if time.time() > end_time:
-                        raise ConnectionError(
-                            "Transmitter's (%s) active streams are not finishing."
-                            % transmitter.identifier
+        phase_rates: dict[tuple[str, str], float | None] = {}
+        all_passed = True
+        for phase_id, phase in test_case.phases.items():
+            self.log.info("Setting up phase: %s", phase_id)
+            prepared_streams: list[
+                tuple[str, wmm_transceiver.PreparedStream]
+            ] = []
+            try:
+                for stream_id, stream in phase.items():
+                    transmitter = self.wmm_transceiver_map[
+                        stream["transmitter_str"]
+                    ]
+                    receiver = self.wmm_transceiver_map[stream["receiver_str"]]
+                    if "bandwidth" in stream:
+                        bw = float(stream["bandwidth"])
+                    elif "max_bandwidth_percentage" in stream:
+                        bw = max_bw * float(stream["max_bandwidth_percentage"])
+                    else:
+                        raise ValueError(
+                            f"Stream {stream_id} must specify bandwidth or "
+                            "max_bandwidth_percentage."
                         )
-                    await asyncio.sleep(1)
+                    prepared = await transmitter.prepare_stream(
+                        receiver=receiver,
+                        subnet=subnet,
+                        tag=f"{test_case.name}_{phase_id}_{stream_id}",
+                        access_category=stream.get("access_category"),
+                        bandwidth=bw,
+                        stream_time=stream.get("time", _DEFAULT_STREAM_TIME),
+                    )
+                    prepared_streams.append((stream_id, prepared))
 
-            # Cleanup all streams
-            for transmitter in transmitters:
-                transmitter.cleanup_asynchronous_streams()
+                start_time = time.time() + _STREAM_START_DELAY_SEC
+                stream_results = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            prepared.run(start_time=start_time)
+                            for _, prepared in prepared_streams
+                        )
+                    ),
+                    timeout=_DEFAULT_STREAM_TIMEOUT,
+                )
+            finally:
+                for _, prepared in prepared_streams:
+                    await prepared.close()
 
-            # Validate streams
-            pass_test = pass_test and self.validate_streams_in_phase(
-                phase_id, phases, max_bw
+            for (stream_id, _), stream_result in zip(
+                prepared_streams, stream_results, strict=True
+            ):
+                phase_rates[(phase_id, stream_id)] = _get_received_rate_mbps(
+                    stream_result
+                )
+
+            phase_passed = self._validate_streams_in_phase(
+                phase_id, phase, phase_rates, max_bw
             )
+            all_passed = all_passed and phase_passed
 
-        self.graph_test(phases, max_bw)
-        if pass_test:
+        if all_passed:
             asserts.explicit_pass(
                 "Validation criteria met for all streams in all phases."
             )
@@ -813,254 +650,6 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             asserts.fail(
                 "At least one stream failed to meet validation criteria."
             )
-
-    # Test Cases
-
-    # Internal Traffic Differentiation
-
-    async def test_internal_traffic_diff_VO_VI(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_VO_VI)
-
-    async def test_internal_traffic_diff_VO_BE(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_VO_BE)
-
-    async def test_internal_traffic_diff_VO_BK(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_VO_BK)
-
-    async def test_internal_traffic_diff_VI_BE(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_VI_BE)
-
-    async def test_internal_traffic_diff_VI_BK(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_VI_BK)
-
-    async def test_internal_traffic_diff_BE_BK(self) -> None:
-        await self.run_wmm_test(wmm_test_cases.test_internal_traffic_diff_BE_BK)
-
-    # External Traffic Differentiation
-
-    """Single station, STAUT transmits high priority"""
-
-    async def test_external_traffic_diff_staut_VO_ap_VI(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VO_ap_VI
-        )
-
-    async def test_external_traffic_diff_staut_VO_ap_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VO_ap_BE
-        )
-
-    async def test_external_traffic_diff_staut_VO_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VO_ap_BK
-        )
-
-    async def test_external_traffic_diff_staut_VI_ap_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VI_ap_BE
-        )
-
-    async def test_external_traffic_diff_staut_VI_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VI_ap_BK
-        )
-
-    async def test_external_traffic_diff_staut_BE_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BE_ap_BK
-        )
-
-    """Single station, STAUT transmits low priority"""
-
-    async def test_external_traffic_diff_staut_VI_ap_VO(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_VI_ap_VO
-        )
-
-    async def test_external_traffic_diff_staut_BE_ap_VO(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BE_ap_VO
-        )
-
-    async def test_external_traffic_diff_staut_BK_ap_VO(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BK_ap_VO
-        )
-
-    async def test_external_traffic_diff_staut_BE_ap_VI(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BE_ap_VI
-        )
-
-    async def test_external_traffic_diff_staut_BK_ap_VI(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BK_ap_VI
-        )
-
-    async def test_external_traffic_diff_staut_BK_ap_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_external_traffic_diff_staut_BK_ap_BE
-        )
-
-    # # Dual Internal/External Traffic Differentiation (Single station)
-
-    async def test_dual_traffic_diff_staut_VO_VI_ap_VI(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_VO_VI_ap_VI
-        )
-
-    async def test_dual_traffic_diff_staut_VO_BE_ap_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_VO_BE_ap_BE
-        )
-
-    async def test_dual_traffic_diff_staut_VO_BK_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_VO_BK_ap_BK
-        )
-
-    async def test_dual_traffic_diff_staut_VI_BE_ap_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_VI_BE_ap_BE
-        )
-
-    async def test_dual_traffic_diff_staut_VI_BK_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_VI_BK_ap_BK
-        )
-
-    async def test_dual_traffic_diff_staut_BE_BK_ap_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_dual_traffic_diff_staut_BE_BK_ap_BK
-        )
-
-    # ACM Bit Conformance Tests (Single station, as WFA test below uses two)
-
-    async def test_acm_bit_on_VI(self) -> None:
-        wmm_params_VI_ACM = (
-            WmmParams.DEFAULT_PHYS_11A_11G_11N_11AC_DEFAULT_PARAMS | WmmAcm.VI
-        )
-        await self.run_wmm_test(
-            wmm_test_cases.test_acm_bit_on_VI, wmm_parameters=wmm_params_VI_ACM
-        )
-
-    # AC Parameter Modificiation Tests (Single station, as WFA test below uses two)
-
-    async def test_ac_param_degrade_VO(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_ac_param_degrade_VO,
-            wmm_parameters=WmmParams.DEGRADED_VO,
-        )
-
-    async def test_ac_param_degrade_VI(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_ac_param_degrade_VI,
-            wmm_parameters=WmmParams.DEGRADED_VI,
-        )
-
-    async def test_ac_param_improve_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_ac_param_improve_BE,
-            wmm_parameters=WmmParams.IMPROVE_BE,
-        )
-
-    async def test_ac_param_improve_BK(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_ac_param_improve_BK,
-            wmm_parameters=WmmParams.IMPROVE_BK,
-        )
-
-    # WFA Test Plan Tests
-
-    """Traffic Differentiation in Single BSS (Single Station)"""
-
-    async def test_wfa_traffic_diff_single_station_staut_BE_ap_VI_BE(
-        self,
-    ) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_single_station_staut_BE_ap_VI_BE
-        )
-
-    async def test_wfa_traffic_diff_single_station_staut_VI_BE(self) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_single_station_staut_VI_BE
-        )
-
-    async def test_wfa_traffic_diff_single_station_staut_VI_BE_ap_BE(
-        self,
-    ) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_single_station_staut_VI_BE_ap_BE
-        )
-
-    async def test_wfa_traffic_diff_single_station_staut_BE_BK_ap_BK(
-        self,
-    ) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_single_station_staut_BE_BK_ap_BK
-        )
-
-    async def test_wfa_traffic_diff_single_station_staut_VO_VI_ap_VI(
-        self,
-    ) -> None:
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_single_station_staut_VO_VI_ap_VI
-        )
-
-    """Traffic Differentiation in Single BSS (Two Stations)"""
-
-    async def test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE(
-        self,
-    ) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE
-        )
-
-    async def test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE(
-        self,
-    ) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE
-        )
-
-    async def test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK(
-        self,
-    ) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK
-        )
-
-    async def test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI(
-        self,
-    ) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI
-        )
-
-    """Test ACM Bit Conformance (Two Stations)"""
-
-    async def test_wfa_acm_bit_on_VI(self) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        wmm_params_VI_ACM = (
-            WmmParams.DEFAULT_PHYS_11A_11G_11N_11AC_DEFAULT_PARAMS | WmmAcm.VI
-        )
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_acm_bit_on_VI,
-            wmm_parameters=wmm_params_VI_ACM,
-        )
-
-    """Test the AC Parameter Modification"""
-
-    async def test_wfa_ac_param_degrade_VI(self) -> None:
-        asserts.assert_is_not_none(self.secondary_sta, "No secondary station.")
-        await self.run_wmm_test(
-            wmm_test_cases.test_wfa_ac_param_degrade_VI,
-            wmm_parameters=WmmParams.DEGRADED_VI,
-        )
 
 
 if __name__ == "__main__":

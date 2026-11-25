@@ -61,6 +61,12 @@ wlancfg_tests_for_fyi = [
   "//src/connectivity/wlan/tests/wlancfg:suspend_resume_test",
 ]
 
+# FYI Tests that require an iperf server
+wlancfg_tests_for_fyi_iperf = [
+  "//src/connectivity/wlan/tests/wlancfg:wmm_internal_traffic_diff_test",
+  "//src/connectivity/wlan/tests/wlancfg:wmm_single_station_test",
+]
+
 # Tests longer than ~20 minutes consume significant resources and significantly
 # lengthen the cadence of the test runs. Split these tests out so we can run
 # them at reduced frequency.

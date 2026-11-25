@@ -227,21 +227,21 @@ _wmm_common_libraries = [
   "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
 ]
 
-_wmm_two_station_test_cases = [
-  "test_wfa_traffic_diff_two_stations_staut_BE_secondary_VI_BE",
-  "test_wfa_traffic_diff_two_stations_staut_VI_secondary_BE",
-  "test_wfa_traffic_diff_two_stations_staut_BK_secondary_BE_BK",
-  "test_wfa_traffic_diff_two_stations_staut_VI_secondary_VO_VI",
-  "test_wfa_acm_bit_on_VI",
-  "test_wfa_ac_param_degrade_VI",
-]
-
 python_mobly_test("wmm_single_station_test") {
   main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
   libraries = _wmm_common_libraries
-  test_cases =
-      [ "re:(?!(" + string_join("|", _wmm_two_station_test_cases) + ")\$).*" ]
+  test_cases = [ "re:test_single_station_.*" ]
+}
+
+# Single-station cases that transmit concurrent streams across multiple WMM
+# access categories from the DUT; currently blocked on Netstack3 multi-queue QoS
+# egress support (https://fxbug.dev/590520337).
+python_mobly_test("wmm_internal_traffic_diff_test") {
+  main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
+  package_deps = [ "//third_party/iperf:iperf3_pkg" ]
+  libraries = _wmm_common_libraries
+  test_cases = [ "re:test_internal_traffic_diff_.*" ]
 }
 
 # Requires a second station and custom configuration. There are no available
@@ -249,9 +249,10 @@ python_mobly_test("wmm_single_station_test") {
 # infra-hosted testbed matching this topology is supported.
 python_mobly_test("wmm_two_station_test") {
   main_source = "//src/connectivity/wlan/tests/wlancfg/WmmTest.py"
+  multi_fuchsia_device = true
   package_deps = [ "//third_party/iperf:iperf3_pkg" ]
   libraries = _wmm_common_libraries
-  test_cases = _wmm_two_station_test_cases
+  test_cases = [ "re:test_two_station_.*" ]
 }
 
 python_mobly_test("security_type_test") {
@@ -273,6 +274,7 @@ group("tests_host") {
   testonly = true
   public_deps = [
     ":tests_for_fyi",
+    ":tests_for_fyi_iperf",
     ":tests_for_fyi_long",
     ":tests_for_postsubmit",
     ":tests_for_presubmit",
@@ -308,6 +310,11 @@ group("tests_for_fyi") {
   public_deps = wlancfg_tests_for_fyi  # Edit in test_lists.gni
 }
 
+group("tests_for_fyi_iperf") {
+  testonly = true
+  public_deps = wlancfg_tests_for_fyi_iperf  # Edit in test_lists.gni
+}
+
 group("tests_for_fyi_long") {
   testonly = true
   public_deps = wlancfg_tests_for_fyi_long  # Edit in test_lists.gni
@@ -330,9 +337,7 @@ group("tests_for_release_testing") {
     # See b/540853000 for details.
     ":policy_initiated_roam_test",
 
-    # WmmTest requires manual wmm_test_params configuration, and
-    # wmm_two_station_test additionally requires two DUTs.
-    ":wmm_single_station_test",
+    # The wmm_two_station_test requires two DUTs.
     ":wmm_two_station_test",
   ]
 }
