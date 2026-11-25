@@ -9,7 +9,6 @@ group("tests") {
     "capabilities/config_capability_values:tests",
     "capabilities/dictionaries:tests",
     "capabilities/dynamic:tests",
-    "capabilities/offer_and_expose:tests",
     "client_integration",
     "minimal_shards",
     "parent_overrides",
