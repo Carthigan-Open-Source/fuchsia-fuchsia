@@ -52,7 +52,7 @@ def _failure_test(name, target_under_test, expected_message):
     )
     return ":" + name
 
-def fx_test_validation_tests(name, package, **kwargs):
+def fx_test_validation_tests(name, *, package, other_dir_package, **kwargs):
     """Defines an `analysis_failure_test()` for each invalid test or environment.
 
     Args:
@@ -60,6 +60,8 @@ def fx_test_validation_tests(name, package, **kwargs):
         package: An `fx_package()` target with test components, used by every
             `fx_test()` under test so that only the argument being tested is
             invalid.
+        other_dir_package: An `fx_package()` target with test components in
+            another directory.
         **kwargs: Common attributes for the `test_suite()` (e.g. `visibility`).
     """
     tests = []
@@ -149,6 +151,34 @@ def fx_test_validation_tests(name, package, **kwargs):
         name = name + "_non_environment",
         target_under_test = ":{}_non_environment_fx_test".format(name),
         expected_message = "is not an `fx_test_environment()`.",
+    ))
+
+    # The package must be in the same directory, even through an `alias()`.
+    fx_test(
+        name = name + "_other_dir_package_fx_test",
+        package = other_dir_package,
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_other_dir_package",
+        target_under_test = ":{}_other_dir_package_fx_test".format(name),
+        expected_message = "must be defined in the same BUILD.bazel file",
+    ))
+    native.alias(
+        name = name + "_other_dir_package_alias",
+        actual = other_dir_package,
+        tags = ["manual"],
+        testonly = True,
+    )
+    fx_test(
+        name = name + "_aliased_other_dir_package_fx_test",
+        package = ":{}_other_dir_package_alias".format(name),
+        tags = ["manual"],
+    )
+    tests.append(_failure_test(
+        name = name + "_aliased_other_dir_package",
+        target_under_test = ":{}_aliased_other_dir_package_fx_test".format(name),
+        expected_message = "must be defined in the same BUILD.bazel file",
     ))
 
     native.test_suite(

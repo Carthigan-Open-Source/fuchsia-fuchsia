@@ -94,6 +94,7 @@ fx_component_manifest(
 fx_test_component(
     name = "example_test_component",
     compiled_manifest = ":example_test_manifest",
+    visibility = ["//build/bazel/rules/packages/tests/other_dir:__pkg__"],
     deps = [
         ":example_test_packaged_bin",
     ],
@@ -144,6 +145,14 @@ verify_fx_test_environments(
     test = ":example_test",
 )
 
+# Each `fx_test()` needs its own `fx_package()`, so the `fx_test()`
+# targets below that check how `fx_test()` attributes are handled each
+# wrap a package of `:example_test_component`.
+fx_package(
+    name = "example_test_with_environments_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_test_with_environments",
     environments = [
@@ -151,7 +160,7 @@ fx_test(
         "//build/testing/environments:nuc11_env",
         "//build/testing/environments:sherlock_env",
     ],
-    package = ":example_test_package",
+    package = ":example_test_with_environments_package",
 )
 
 verify_fx_test_environments(
@@ -208,6 +217,11 @@ fx_test_environment_variant(
     service_account = "variant@fuchsia.iam.gserviceaccount.com",
 )
 
+fx_package(
+    name = "example_test_with_custom_environments_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_test_with_custom_environments",
     environments = [
@@ -215,7 +229,7 @@ fx_test(
         ":example_tagged_variant_env",
         ":example_custom_copy_env",
     ],
-    package = ":example_test_package",
+    package = ":example_test_with_custom_environments_package",
 )
 
 verify_fx_test_environments(
@@ -252,10 +266,15 @@ fx_test_environment(
     emulator = {"name": "internet"},
 )
 
+fx_package(
+    name = "example_test_with_internet_environment_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_test_with_internet_environment",
     environments = [":example_internet_env"],
-    package = ":example_test_package",
+    package = ":example_test_with_internet_environment_package",
 )
 
 verify_fx_test_environments(
@@ -274,12 +293,17 @@ verify_fx_test_environments(
 )
 
 # Environments are labels, so they can be chosen with `select()`.
+fx_package(
+    name = "example_test_with_selected_environments_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_test_with_selected_environments",
     environments = select({
         "//conditions:default": ["//build/testing/environments:vim3_env"],
     }),
-    package = ":example_test_package",
+    package = ":example_test_with_selected_environments_package",
 )
 
 verify_fx_test_environments(
@@ -289,10 +313,15 @@ verify_fx_test_environments(
     test = ":example_test_with_selected_environments",
 )
 
+fx_package(
+    name = "example_build_only_test_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_build_only_test",
     build_only = True,
-    package = ":example_test_package",
+    package = ":example_build_only_test_package",
 )
 
 verify_fx_test_environments(
@@ -406,9 +435,14 @@ verify_fx_test_subpackage_files(
     test = ":example_test_with_subpackage",
 )
 
+fx_package(
+    name = "example_test_with_test_type_package",
+    test_components = [":example_test_component"],
+)
+
 fx_test(
     name = "example_test_with_test_type",
-    package = ":example_test_package",
+    package = ":example_test_with_test_type_package",
     test_type = "system",
 )
 
@@ -466,6 +500,7 @@ verify_fx_test_realms(
 # Checks that invalid `fx_test()` arguments fail analysis with a helpful error.
 fx_test_validation_tests(
     name = "fx_test_validation_tests",
+    other_dir_package = "//build/bazel/rules/packages/tests/other_dir:other_dir_package",
     package = ":example_test_package",
 )
 

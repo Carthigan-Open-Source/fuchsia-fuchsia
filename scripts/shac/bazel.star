@@ -473,6 +473,13 @@ _bazel_fuchsia_wrappers = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+# Reports an error when several `fx_test()` targets wrap the same
+# `fx_package()`.
+_bazel_fx_test_unique_package = _make_bazel_lint_check(
+    "bazel_fx_test_unique_package",
+    applies_to_globs = _BUILD_FILES,
+)
+
 # Reports an error when `HOST_CONSTRAINTS` is loaded from
 # `@platforms//host:constraints.bzl` or used in `target_compatible_with`.
 _bazel_host_constraints = _make_bazel_lint_check(
@@ -547,6 +554,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_bzl_require_load_visibility)
     shac.register_check(_bazel_disallowed_workspace_root_package_labels)
     shac.register_check(_bazel_fuchsia_wrappers)
+    shac.register_check(_bazel_fx_test_unique_package)
     shac.register_check(_bazel_host_constraints)
     shac.register_check(_bazel_load_visibility)
     shac.register_check(_bazel_migration_bazel2gn_overwrites)

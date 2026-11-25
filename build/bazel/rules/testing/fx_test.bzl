@@ -125,6 +125,21 @@ def _fx_test_impl(ctx):
     if not ctx.attr.testonly:
         fail("`fx_test()` targets are always testonly.")
 
+    # Requiring the package to be in the same `BUILD.bazel` file lets the
+    # `bazel_fx_test_unique_package` shac check see every `fx_test()` that
+    # wraps it.
+    package_label = ctx.attr.package.label
+    if (package_label.repo_name, package_label.package) != (
+        ctx.label.repo_name,
+        ctx.label.package,
+    ):
+        fail(
+            "`package` ({}) must be defined in the same BUILD.bazel file as ".format(
+                package_label,
+            ) + "the `fx_test()`, since each `fx_package()` can only be " +
+            "wrapped by one `fx_test()`.",
+        )
+
     if ctx.attr.parallel < 0:
         fail("`parallel` must be non-negative, got {}.".format(ctx.attr.parallel))
 
@@ -234,6 +249,8 @@ fx_test = rule(
     Every component in the `package`'s `test_components` becomes a separate
     test, which is run on a Fuchsia device or emulator as
     `fuchsia-pkg://fuchsia.com/<package_name>#meta/<component_name>.cm`.
+    Since tests are named after that URL, each package can only be wrapped by
+    one `fx_test()`.
 
     Defining this target is not enough to make the tests visible to `fx test`
     and infra builders: the target must also be listed in a GN
@@ -269,7 +286,8 @@ fx_test = rule(
     test = True,
     attrs = {
         "package": attr.label(
-            doc = "The `fx_package()` target containing the test components.",
+            doc = "The `fx_package()` target containing the test components, " +
+                  "defined in the same BUILD.bazel file.",
             providers = [
                 FuchsiaPackageInfo,
                 FuchsiaDebugSymbolInfo,

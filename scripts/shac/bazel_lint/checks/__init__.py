@@ -10,6 +10,7 @@
 from . import (
     bzl_require_load_visibility,
     fuchsia_wrappers,
+    fx_test_unique_package,
     host_constraints,
     load_visibility,
     migration_bazel2gn_overwrites,

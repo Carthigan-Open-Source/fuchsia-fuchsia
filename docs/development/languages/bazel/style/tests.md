@@ -115,6 +115,22 @@ group("tests") {
   targets must only be referenced by `test_suite()` targets (in their `tests`
   attribute). Do NOT put them in a `filegroup()` or similar.
 
+### Give each fx_test() its own fx_package() {:#one-fx-test-per-fx-package}
+
+Only one `fx_test()` can wrap each `fx_package()`, which the
+`bazel_fx_test_unique_package` `shac` check enforces (`fx_test()` requires its
+`package` to be in the same `BUILD.bazel` file, so that the check sees every
+`fx_test()` that wraps it). A device test is named after the URL of its
+component, which comes from the `fx_package()` rather than from the `fx_test()`
+target, so two `fx_test()` targets that wrap the same package produce tests
+with the same name. `fx test` and infra builders need
+test names to be unique.
+
+To run the same test component with different `fx_test()` attributes (for
+example, different `environments`), give each `fx_test()` its own
+`fx_package()` of the component. The packages get different URLs as long as
+they don't set the same `package_name` (which defaults to the target name).
+
 ### Platform and CPU architecture compatibility {:#platform-compatibility}
 
 #### Target platform compatibility (target_compatible_with)

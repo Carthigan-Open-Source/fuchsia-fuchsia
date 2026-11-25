@@ -17,6 +17,7 @@ filegroup(
         # LINT.IfChange(all_check_files)
         "bzl_require_load_visibility.py",
         "fuchsia_wrappers.py",
+        "fx_test_unique_package.py",
         "host_constraints.py",
         "load_visibility.py",
         "migration_bazel2gn_overwrites.py",
