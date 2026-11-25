@@ -3419,7 +3419,10 @@ TEST_F(FlatlandTest, ReleaseViewportViaFidlClient) {
     EXPECT_EQ(ZX_OK, zx::channel::create(0, &parent_token.value(), &child_token.value()));
     auto child_view_watcher_endpoints = fidl::Endpoints<ChildViewWatcher>::Create();
 
-    libsync::Completion completion;
+    libsync::Completion present_scheduled;
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _))
+        .WillOnce([&](auto&&...) { present_scheduled.Signal(); });
+
     async::PostTask(client_server.server_loop().dispatcher(), [&]() {
       fidl::Arena arena;
       auto properties = fuchsia_ui_composition::wire::ViewportProperties::Builder(arena)
@@ -3428,10 +3431,14 @@ TEST_F(FlatlandTest, ReleaseViewportViaFidlClient) {
       client_server.server()->CreateViewport(viewport_id, ToWire(std::move(parent_token)),
                                              properties,
                                              std::move(child_view_watcher_endpoints.server));
-      Present(client_server.server(), true);
-      completion.Signal();
+      auto present_args = fuchsia_ui_composition::wire::PresentArgs::Builder(arena).Build();
+      client_server.server()->Present(present_args);
+      client_server.server()->OnNextFrameBegin(/*additional_present_credits=*/1, {});
     });
-    completion.Wait();
+    // Wait for `Present()`'s queued `FenceQueue` task to actually execute on `server_loop_`
+    // before the caller sends `ReleaseViewport()` over FIDL (otherwise an illegal
+    // `ReleaseViewport()` can close the connection before the queued `Present()` runs).
+    present_scheduled.Wait();
 
     return std::move(child_view_watcher_endpoints.client);
   };
@@ -3497,7 +3504,9 @@ TEST_F(FlatlandTest, ReleaseViewportViaFidlClient) {
 
     // Now present.  We do this via the FIDL client to ensure correct sequencing (i.e. this way the
     // `Present()` is guaranteed to follow the `ReleaseViewport()`).
-    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+    libsync::Completion present_scheduled;
+    EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _))
+        .WillOnce([&](auto&&...) { present_scheduled.Signal(); });
     async::PostTask(client_server->client_loop().dispatcher(), [&]() {
       fuchsia_ui_composition::PresentArgs present_args;
       present_args.requested_presentation_time(0)
@@ -3509,6 +3518,7 @@ TEST_F(FlatlandTest, ReleaseViewportViaFidlClient) {
     });
 
     completion.Wait();
+    present_scheduled.Wait();
   }
 }
 
