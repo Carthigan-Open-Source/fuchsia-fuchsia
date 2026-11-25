@@ -3,8 +3,15 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":diagnostics-hierarchy-test"],
+    visibility = ["//src/lib/diagnostics:__pkg__"],
+)
 
 rustc_library(
     name = "diagnostics-hierarchy",
@@ -52,4 +59,10 @@ rustc_library(
         "//build/bazel/platforms:is_host_os": ["//third_party/rust_crates/vendor:schemars"],
         "//conditions:default": [],
     }),
+)
+
+fx_unittest_package(
+    name = "diagnostics-hierarchy-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":diagnostics-hierarchy_test"],
 )

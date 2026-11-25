@@ -250,7 +250,7 @@ mod tests {
                 array_uint16: vec![0u16,9],
                 array_uint32: vec![1u32,3, 5],
                 array_uint64: vec![7u64, 9],
-                string_list: string_list.clone(),
+                string_list: string_list,
             }
         };
 

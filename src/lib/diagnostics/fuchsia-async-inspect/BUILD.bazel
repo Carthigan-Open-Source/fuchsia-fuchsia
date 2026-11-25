@@ -3,8 +3,15 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":fuchsia-async-inspect-tests"],
+    visibility = ["//src/lib/diagnostics:__pkg__"],
+)
 
 rustc_library(
     name = "fuchsia-async-inspect",
@@ -24,4 +31,9 @@ rustc_library(
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-sync",
     ],
+)
+
+fx_unittest_package(
+    name = "fuchsia-async-inspect-tests",
+    unit_tests = [":fuchsia-async-inspect_test"],
 )
