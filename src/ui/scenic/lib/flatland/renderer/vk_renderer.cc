@@ -8,6 +8,7 @@
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
 #include <lib/fit/defer.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
@@ -126,8 +127,6 @@ std::string GetImageName(const BufferCollectionUsage usage) {
       return "FlatlandRenderTargetMemory";
     case BufferCollectionUsage::kReadback:
       return "FlatlandReadbackMemory";
-    case BufferCollectionUsage::kClientImage:
-      return "FlatlandImageMemory";
     default:
       FX_NOTREACHED();
       return "";
@@ -141,6 +140,7 @@ vk::ImageUsageFlags GetImageUsageFlags(const BufferCollectionUsage usage) {
              vk::ImageUsageFlagBits::eTransferSrc;
     case BufferCollectionUsage::kReadback:
       return vk::ImageUsageFlagBits::eTransferDst;
+    // Reached via `CreateGpuCollection()` -> `SetConstraintsAndCreateVulkanBufferCollection()`.
     case BufferCollectionUsage::kClientImage:
       return escher::RectangleCompositor::kTextureUsageFlags;
     default:
@@ -318,19 +318,16 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
         return escher_->vk_physical_device().getMemoryProperties();
       }()),
       compositor_(escher::RectangleCompositor(escher_)),
-      texture_collections_(16, &pool_resource_),
       render_target_collections_(4, &pool_resource_),
       readback_collections_(4, &pool_resource_),
-      texture_map_(64, &pool_resource_),
       render_target_map_(8, &pool_resource_),
       readback_image_map_(4, &pool_resource_),
-      pending_textures_(&pool_resource_),
       pending_render_targets_(&pool_resource_),
       main_dispatcher_(async_get_default_dispatcher()) {
   auto gpu_uploader = escher::BatchGpuUploader::New(escher_, /*frame_trace_number*/ 0);
   FX_DCHECK(gpu_uploader);
 
-  texture_map_[allocation::kInvalidImageId] = CreateWhiteTexture(escher_.get(), gpu_uploader.get());
+  white_texture_ = CreateWhiteTexture(escher_.get(), gpu_uploader.get());
   gpu_uploader->Submit();
 
   {
@@ -342,8 +339,7 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
 VkRenderer::~VkRenderer() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  for (const auto* collections :
-       {&texture_collections_, &render_target_collections_, &readback_collections_}) {
+  for (const auto* collections : {&render_target_collections_, &readback_collections_}) {
     for (const auto& [collection_id, collection] : *collections) {
       DestroyVulkanBufferCollection(collection_id, collection.vk_collection);
     }
@@ -469,11 +465,6 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   {
     TRACE_DURATION("gfx", "vkGetImageMemoryRequirements", "image_id", metadata.identifier.value());
     memory_requirements = vk_device_.getImageMemoryRequirements(image);
-  }
-  if (memory_requirements.size > per_buffer_bytes) {
-    FX_LOGS(ERROR) << "Image memory requirements (" << memory_requirements.size
-                   << ") exceed buffer VMO size (" << per_buffer_bytes << ").";
-    return fit::error(ImportImageError::kImageTooLarge);
   }
 
   const uint32_t candidate_memory_types =
@@ -674,6 +665,7 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> buffer_collection_token,
     BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   FX_DCHECK(collection_id != allocation::kInvalidId);
   FX_DCHECK(buffer_collection_token.is_valid());
   const trace_flow_id_t flow_id = TRACE_NONCE();
@@ -759,6 +751,7 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
 void VkRenderer::ReleaseBufferCollection(GlobalBufferCollectionId collection_id,
                                          BufferCollectionUsage usage) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   TRACE_DURATION("gfx", "flatland::VkRenderer::ReleaseBufferCollection");
 
   // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
@@ -793,8 +786,6 @@ bool VkRenderer::ImageIsAlreadyRegisteredForUsage(const allocation::GlobalImageI
       return render_target_map_.find(image_id) != render_target_map_.end();
     case BufferCollectionUsage::kReadback:
       return readback_image_map_.find(image_id) != readback_image_map_.end();
-    case BufferCollectionUsage::kClientImage:
-      return texture_map_.find(image_id) != texture_map_.end();
     default:
       FX_NOTREACHED();
       return false;
@@ -863,23 +854,11 @@ bool VkRenderer::ImportReadbackImage(const allocation::ImageMetadata& metadata,
   return true;
 }
 
-bool VkRenderer::ImportClientImage(const allocation::ImageMetadata& metadata,
-                                   const vk::BufferCollectionFUCHSIA vk_collection) {
-  const auto texture = ExtractTexture(metadata, vk_collection);
-  if (!texture) {
-    FX_LOGS(ERROR) << "Could not extract client texture image.";
-    return false;
-  }
-
-  std::scoped_lock lock(lock_);
-  texture_map_[metadata.identifier] = texture;
-  pending_textures_.insert(metadata.identifier);
-  return true;
-}
-
 fpromise::promise<> VkRenderer::ImportBufferImage(const allocation::ImageMetadata& metadata,
                                                   const BufferCollectionUsage usage) {
   TRACE_DURATION("gfx", "flatland::VkRenderer::ImportBufferImage");
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
 
   if (!IsValidImage(metadata)) {
     return fpromise::make_error_promise();
@@ -908,27 +887,20 @@ fpromise::promise<> VkRenderer::ImportBufferImage(const allocation::ImageMetadat
       import_result = ImportReadbackImage(metadata, vk_collection);
       break;
     }
-    case BufferCollectionUsage::kClientImage: {
-      import_result = ImportClientImage(metadata, vk_collection);
-      break;
-    }
     default:
-      FX_NOTREACHED();
+      ZX_PANIC("Unexpected BufferCollectionUsage");
   }
   return import_result ? fpromise::make_ok_promise() : fpromise::make_error_promise();
 }
 
 void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
-  // Called from main thread or Flatland threads.
+  // Only called from the main thread.
   TRACE_DURATION("gfx", "flatland::VkRenderer::ReleaseBufferImage");
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(image_id != allocation::kInvalidImageId);
 
   std::scoped_lock lock(lock_);
-
-  if (texture_map_.find(image_id) != texture_map_.end()) {
-    texture_map_.erase(image_id);
-    pending_textures_.erase(image_id);
-  } else if (render_target_map_.find(image_id) != render_target_map_.end()) {
+  if (render_target_map_.contains(image_id)) {
     render_target_map_.erase(image_id);
     readback_image_map_.erase(image_id);
     pending_render_targets_.erase(image_id);
@@ -940,11 +912,9 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
                                           const vk::BufferCollectionFUCHSIA collection,
                                           const vk::ImageUsageFlags image_usage,
                                           const bool readback) {
-  // Legacy image-extraction path; `CreateGpuImage()` is the authoritative copy
-  // for `kClientImage` imports, and the `kClientImage` branch of `ExtractImage()`
-  // (together with `ExtractTexture()` and `ImportClientImage()`) goes away with
-  // the legacy client-image maps (image_import/DESIGN.md#pending).
-  // Called from main thread or Flatland threads.
+  // Render-target and readback image-extraction path; `CreateGpuImage()` is the
+  // authoritative client-image copy (image_import/DESIGN.md#renderer-contract).
+  // Only called from the main thread.
   TRACE_DURATION("gfx", "VkRenderer::ExtractImage");
   const uint64_t image_id = metadata.identifier.value();
 
@@ -1063,25 +1033,6 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
                                                 create_info.initialLayout);
 }
 
-escher::TexturePtr VkRenderer::ExtractTexture(const allocation::ImageMetadata& metadata,
-                                              vk::BufferCollectionFUCHSIA collection) {
-  // Called from main thread or Flatland threads.
-  const auto image = ExtractImage(metadata, BufferCollectionUsage::kClientImage, collection,
-                                  escher::RectangleCompositor::kTextureUsageFlags);
-  if (!image) {
-    FX_LOGS(ERROR) << "Image for texture was nullptr.";
-    return nullptr;
-  }
-
-  escher::SamplerPtr sampler = escher::image_utils::IsYuvFormat(image->format())
-                                   ? escher_->sampler_cache()->ObtainYuvSampler(
-                                         image->format(), kDefaultFilter, image->color_space())
-                                   : escher_->sampler_cache()->ObtainSampler(kDefaultFilter);
-  FX_DCHECK(escher::image_utils::IsYuvFormat(image->format()) ? sampler->is_immutable()
-                                                              : !sampler->is_immutable());
-  return fxl::MakeRefCounted<escher::Texture>(escher_->resource_recycler(), sampler, image);
-}
-
 void VkRenderer::Render(const ImageMetadata& render_target, std::span<const ResolvedLayer> layers,
                         const RenderArgs& render_args) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
@@ -1090,11 +1041,9 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   // Minimize time that `lock_` is held by making local copies of collections.
   utils::PmrStackArena<8192> arena;
 
-  std::pmr::unordered_map<GlobalImageId, escher::TexturePtr> local_texture_map(arena.resource());
   std::pmr::unordered_map<GlobalImageId, RenderTarget> local_render_target_map(arena.resource());
   std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> local_readback_image_map(
       arena.resource());
-  std::pmr::set<GlobalImageId> local_pending_textures(arena.resource());
   std::pmr::set<GlobalImageId> local_pending_render_targets(arena.resource());
   {
     TRACE_DURATION("gfx", "LockAndCopyDataStructs");
@@ -1123,19 +1072,15 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
       }
     }
 
-    local_texture_map.reserve(texture_map_.size());
     local_render_target_map.reserve(render_target_map_.size());
     local_readback_image_map.reserve(readback_image_map_.size());
 
-    local_texture_map.insert(texture_map_.begin(), texture_map_.end());
     local_render_target_map.insert(render_target_map_.begin(), render_target_map_.end());
     local_readback_image_map.insert(readback_image_map_.begin(), readback_image_map_.end());
 
     // `reserve()` is only necessary for unordered containers (like above), not these ordered sets.
-    local_pending_textures.insert(pending_textures_.begin(), pending_textures_.end());
     local_pending_render_targets.insert(pending_render_targets_.begin(),
                                         pending_render_targets_.end());
-    pending_textures_.clear();
     pending_render_targets_.clear();
   }
 
@@ -1156,16 +1101,10 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
     command_buffer->DisableLazyPipelineCreation();
   }
 
-  // Transition pending images to their correct layout
+  // Transition pending render targets to their correct layout.
   // TODO(https://fxbug.dev/42129471): The way we are transitioning image layouts here and in the
   // rest of Scenic is incorrect for "external" images. It just happens to be working by luck on our
   // current hardware.
-  for (auto texture_id : local_pending_textures) {
-    FX_DCHECK(local_texture_map.find(texture_id) != local_texture_map.end());
-    const auto texture = local_texture_map.at(texture_id);
-    command_buffer->impl()->TransitionImageLayout(texture->image(), vk::ImageLayout::eUndefined,
-                                                  vk::ImageLayout::eShaderReadOnlyOptimal);
-  }
   for (auto target_id : local_pending_render_targets) {
     FX_DCHECK(local_render_target_map.find(target_id) != local_render_target_map.end());
     const auto& target = local_render_target_map.at(target_id);
@@ -1182,71 +1121,52 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   normalized_rects.reserve(layers.size());
   textures.reserve(layers.size());
   color_data.reserve(layers.size());
+  slots_to_transition.reserve(layers.size());
   for (const auto& layer : layers) {
     escher::TexturePtr texture_ptr;
-    bool is_protected_texture = false;
 
     if (std::holds_alternative<ResolvedLayer::ImageContent>(layer.content)) {
       const auto& img_content = std::get<ResolvedLayer::ImageContent>(layer.content);
-      // Non-null `image` serves `ImageImporter` layers; `else` serves the legacy
-      // `BufferCollectionImporter` path.
-      if (img_content.image != nullptr) {
-        const ImportWord word = img_content.image->word();
-        FX_DCHECK(IsReadyForGpuComposition(word));
-        // Both `word.released` (`ReleaseImage()` called, main-thread cleanup pending)
-        // and `word.gpu == ImportState::kReleased` (main-thread cleanup or
-        // `StopOnMain()` destroyed the GPU slot) mean the image must not be sampled.
-        if (word.released || word.gpu == ImportState::kReleased) {
-          continue;
-        }
-        if (word.gpu == ImportState::kFailed) {
-          if (render_args.omitted_layer_counts != nullptr) {
-            ++(*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
-                OmittedLayerReason::kGpuImportFailed)];
-          }
-          continue;
-        }
-
-        auto* slot = static_cast<VkGpuImage*>(img_content.image->gpu_image());
-        FX_CHECK(slot != nullptr);
-        is_protected_texture = slot->is_protected;
-        // An unprotected frame must not touch protected memory: emit black
-        // without wrapping or layout-transitioning the slot.
-        if (render_in_protected_mode || !slot->is_protected) {
-          if (!slot->texture) {
-            WrapGpuImage(*slot, img_content.image->id());
-          }
-          if (!slot->layout_transitioned) {
-            slots_to_transition.push_back(slot);
-          }
-          texture_ptr = slot->texture;
-        }
-      } else {
-        const auto texture_it = local_texture_map.find(img_content.image_id);
-        if (texture_it == local_texture_map.end()) {
-          // TODO(https://fxbug.dev/496160334): the image wasn't found, probably (hopefully) because
-          // it was removed by `TrustedFlatland.ReleaseImageImmediately()`, otherwise for unknown
-          // reasons. Either way, there's nothing we can do but ignore it.
-          FX_LOGS(WARNING) << "VkRenderer::Render missing image: " << img_content.image_id;
-          continue;
-        }
-        texture_ptr = texture_it->second;
-        is_protected_texture = texture_ptr->image()->use_protected_memory();
+      FX_CHECK(img_content.image != nullptr);
+      const ImportWord word = img_content.image->word();
+      FX_DCHECK(IsReadyForGpuComposition(word));
+      // Both `word.released` (`ReleaseImage()` called, main-thread cleanup pending)
+      // and `word.gpu == ImportState::kReleased` (main-thread cleanup or
+      // `StopOnMain()` destroyed the GPU slot) mean the image must not be sampled.
+      if (word.released || word.gpu == ImportState::kReleased) {
+        continue;
       }
+      if (word.gpu == ImportState::kFailed) {
+        if (render_args.omitted_layer_counts != nullptr) {
+          ++(*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
+              OmittedLayerReason::kGpuImportFailed)];
+        }
+        continue;
+      }
+
+      auto* slot = static_cast<VkGpuImage*>(img_content.image->gpu_image());
+      FX_CHECK(slot != nullptr);
+      // An unprotected frame must not touch protected memory: emit black
+      // without wrapping or layout-transitioning the slot.
+      if (!render_in_protected_mode && slot->is_protected) {
+        normalized_rects.push_back(GetNormalizedUvRect(layer));
+        textures.emplace_back(white_texture_);
+        color_data.emplace_back(kProtectedReplacementColorInRGBA,
+                                escher::RectangleCompositor::Opacity::Opaque);
+        continue;
+      }
+      if (!slot->texture) {
+        WrapGpuImage(*slot, img_content.image->id());
+      }
+      if (!slot->layout_transitioned) {
+        slots_to_transition.push_back(slot);
+      }
+      texture_ptr = slot->texture;
     } else {
-      texture_ptr = local_texture_map.at(allocation::kInvalidImageId);
+      texture_ptr = white_texture_;
     }
 
     normalized_rects.push_back(GetNormalizedUvRect(layer));
-
-    // When we are not in protected mode, replace any protected content with black solid color.
-    if (!render_in_protected_mode && is_protected_texture) {
-      textures.emplace_back(local_texture_map.at(allocation::kInvalidImageId));
-      color_data.emplace_back(kProtectedReplacementColorInRGBA,
-                              escher::RectangleCompositor::Opacity::Opaque);
-      continue;
-    }
-
     textures.push_back(std::move(texture_ptr));
 
     glm::vec4 multiply(layer.multiply_color[0], layer.multiply_color[1], layer.multiply_color[2],
@@ -1430,35 +1350,20 @@ bool VkRenderer::SupportsRenderInProtected() const {
 
 bool VkRenderer::RequiresRenderInProtected(std::span<const ResolvedLayer> layers) const {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  std::scoped_lock lock(lock_);
 
   for (const auto& layer : layers) {
     if (std::holds_alternative<ResolvedLayer::SolidColorContent>(layer.content)) {
       continue;
     }
     const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
-    if (image.image != nullptr) {
-      const ImportWord word = image.image->word();
-      FX_DCHECK(IsReadyForGpuComposition(word));
-      if (!word.released && word.gpu == ImportState::kReady) {
-        const auto* slot = static_cast<const VkGpuImage*>(image.image->gpu_image());
-        FX_DCHECK(slot != nullptr);
-        if (slot->is_protected) {
-          return true;
-        }
-      }
-      continue;
-    }
-    auto it = texture_map_.find(image.image_id);
-    if (it != texture_map_.end()) {
-      if (it->second->image()->use_protected_memory()) {
+    FX_CHECK(image.image != nullptr);
+    const ImportWord word = image.image->word();
+    FX_DCHECK(IsReadyForGpuComposition(word));
+    if (!word.released && word.gpu == ImportState::kReady) {
+      const auto* slot = static_cast<const VkGpuImage*>(image.image->gpu_image());
+      if (slot != nullptr && slot->is_protected) {
         return true;
       }
-    } else {
-      // TODO(https://fxbug.dev/496160334): the image wasn't found, probably (hopefully) because it
-      // was removed by `TrustedFlatland.ReleaseImageImmediately()`, otherwise for unknown reasons.
-      // Either way, it doesn't require protected render so we can safely ignore it.
-      FX_LOGS(WARNING) << "VkRenderer::RequiresRenderInProtected missing image: " << image.image_id;
     }
   }
   return false;
@@ -1528,16 +1433,14 @@ void VkRenderer::BlitRenderTarget(escher::CommandBuffer* command_buffer,
 
 std::pmr::unordered_map<GlobalBufferCollectionId, VkRenderer::CollectionData>&
 VkRenderer::GetBufferCollectionsFor(const BufferCollectionUsage usage) {
-  // Called from main thread or Flatland threads.
+  // Only called from the main thread.
   switch (usage) {
     case BufferCollectionUsage::kRenderTarget:
       return render_target_collections_;
     case BufferCollectionUsage::kReadback:
       return readback_collections_;
-    case BufferCollectionUsage::kClientImage:
-      return texture_collections_;
     default:
-      FX_NOTREACHED();
+      ZX_PANIC("Unexpected BufferCollectionUsage");
   }
 }
 

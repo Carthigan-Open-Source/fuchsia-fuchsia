@@ -37,7 +37,7 @@ void ScreenCaptureManager::CreateClient(
           return flatland::Renderables();
         }
 
-        return engine_->GetRenderables(*display);
+        return engine_->PrepareRenderablesForGpuComposition(*display);
       });
   screen_capture::ScreenCapture* impl_ptr = impl.get();
   auto close_handler = [impl = std::move(impl)](fidl::UnbindInfo info) {

@@ -19,6 +19,8 @@
 #include "src/ui/scenic/lib/display/fidl_id_types.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/global_matrix_data.h"
+#include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
+#include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 #include <glm/gtc/constants.hpp>
@@ -2102,6 +2104,135 @@ TEST(LayerStageTest, PmrMonotonicArenaZeroHeapAllocation) {
   EXPECT_EQ(upstream.allocation_count(), 0u);
   EXPECT_EQ(pmr_layers.size(), kNumLayers - kOccluderIndex);
   EXPECT_THAT(pmr_layers, ::testing::ElementsAreArray(std_layers));
+}
+
+TEST(GlobalResolvedLayersTest, PropagatesImportedImagePointer) {
+  const TransformHandle kRoot = {1, 0};
+  GlobalTopologyData topology;
+  topology.topology_vector = {kRoot};
+  topology.parent_indices = {0};
+
+  auto imported = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(42),
+          .vmo_index = 0,
+          .width = 64,
+          .height = 64,
+      },
+      ImageReadinessPolicy::kWaitForImports, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+
+  auto uber_struct = std::make_shared<UberStruct>();
+  uber_struct->local_topology = {{kRoot, 0}};
+  const LayerHandle kLayer(1, 1);
+  uber_struct->layer_stacks[kRoot].push_back(kLayer);
+  uber_struct->layers[kLayer] = UberStructLayer{
+      .content =
+          UberStructLayer::ImageModeProperties{
+              .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 64.f, .height = 64.f}),
+              .transform = RotateFlip::kIdentity(),
+              .image_id = display::ImageId(42),
+              .image_width = 64,
+              .image_height = 64,
+              .image = imported,
+          },
+      .common =
+          {
+              .display_rect = Rectangle({.x = 0, .y = 0, .width = 64, .height = 64}),
+          },
+  };
+  UberStruct::InstanceMap snapshot{{1, uber_struct}};
+
+  const auto layers =
+      ComputeGlobalResolvedLayers(topology, snapshot, {glm::mat3(1.f)}, {kUnclippedRegion});
+  ASSERT_EQ(layers.size(), 1u);
+  ASSERT_TRUE(std::holds_alternative<ResolvedLayer::ImageContent>(layers[0].content));
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[0].content).image, imported.get());
+}
+
+TEST(GlobalResolvedLayersTest, FailedOrReleasedImageLayerDoesNotCullUnderlyingLayer) {
+  const TransformHandle kRoot = {1, 0};
+  GlobalTopologyData topology;
+  topology.topology_vector = {kRoot};
+  topology.parent_indices = {0};
+
+  auto live_bg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(10),
+          .vmo_index = 0,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  auto failed_fg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(11),
+          .vmo_index = 1,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  ImageImportTestPeer::SetGpuFailed(*failed_fg);
+
+  auto released_fg = std::make_shared<ImportedImage>(
+      allocation::ImageMetadata{
+          .collection_id = 1,
+          .identifier = display::ImageId(12),
+          .vmo_index = 2,
+          .width = 1024,
+          .height = 768,
+      },
+      ImageReadinessPolicy::kOptimistic, /*reply_dispatcher=*/nullptr,
+      ImageImporter::FailureCallback{});
+  ImportWord released_word = released_fg->word();
+  released_word.released = true;
+  ImageImportTestPeer::SetWord(*released_fg, released_word);
+
+  auto uber_struct = std::make_shared<UberStruct>();
+  uber_struct->local_topology = {{kRoot, 0}};
+  const LayerHandle kBgLayer(1, 1);
+  const LayerHandle kFailedLayer(1, 2);
+  const LayerHandle kReleasedLayer(1, 3);
+  uber_struct->layer_stacks[kRoot] = {kBgLayer, kFailedLayer, kReleasedLayer};
+
+  auto make_fullscreen_replace = [](display::ImageId id, std::shared_ptr<ImportedImage> img) {
+    return UberStructLayer{
+        .content =
+            UberStructLayer::ImageModeProperties{
+                .sample_rect = RectangleF({.x = 0.f, .y = 0.f, .width = 1024.f, .height = 768.f}),
+                .transform = RotateFlip::kIdentity(),
+                .image_id = id,
+                .image_width = 1024,
+                .image_height = 768,
+                .image = std::move(img),
+            },
+        .common =
+            {
+                .display_rect = Rectangle({.x = 0, .y = 0, .width = 1024, .height = 768}),
+                .opacity = 1.f,
+                .blend_mode = BlendMode::kReplace(),
+            },
+    };
+  };
+  uber_struct->layers[kBgLayer] = make_fullscreen_replace(display::ImageId(10), live_bg);
+  uber_struct->layers[kFailedLayer] = make_fullscreen_replace(display::ImageId(11), failed_fg);
+  uber_struct->layers[kReleasedLayer] = make_fullscreen_replace(display::ImageId(12), released_fg);
+
+  UberStruct::InstanceMap snapshot{{1, uber_struct}};
+  auto layers =
+      ComputeGlobalResolvedLayers(topology, snapshot, {glm::mat3(1.f)}, {kUnclippedRegion});
+  // Released layer is filtered out by `ComputeGlobalResolvedLayers()`.
+  ASSERT_EQ(layers.size(), 2u);
+  CullLayersInPlace(&layers, 1024, 768);
+  // Full-screen `kFailed` layer must NOT cull the live background layer underneath it.
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[0].content).image, live_bg.get());
+  EXPECT_EQ(std::get<ResolvedLayer::ImageContent>(layers[1].content).image, failed_fg.get());
 }
 
 }  // namespace

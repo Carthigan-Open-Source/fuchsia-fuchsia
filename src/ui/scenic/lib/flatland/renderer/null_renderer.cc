@@ -64,6 +64,7 @@ fpromise::promise<> NullRenderer::ImportBufferCollection(
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
     std::optional<fuchsia_math::SizeU> size) {
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   FX_DCHECK(collection_id != allocation::kInvalidId);
   FX_DCHECK(token.is_valid());
 
@@ -101,6 +102,7 @@ fpromise::promise<> NullRenderer::ImportBufferCollection(
 
 void NullRenderer::ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
                                            BufferCollectionUsage usage) {
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   // Multiple threads may be attempting to read/write from the various maps,
   // lock this function here.
   // TODO(https://fxbug.dev/42120738): Convert this to a lock-free structure.
@@ -120,6 +122,7 @@ void NullRenderer::ReleaseBufferCollection(allocation::GlobalBufferCollectionId 
 
 fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetadata& metadata,
                                                     BufferCollectionUsage usage) {
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
   // The metadata can't have an invalid collection id.
   if (metadata.collection_id == allocation::kInvalidId) {
     FX_LOGS(WARNING) << "Image has invalid collection id.";
@@ -175,27 +178,20 @@ fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetad
     return fpromise::make_error_promise();
   }
 
-  if (usage == BufferCollectionUsage::kClientImage) {
-    image_map_[metadata.identifier] = image_constraints;
-  }
   return fpromise::make_ok_promise();
 }
 
 void NullRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
   FX_DCHECK(image_id != display::kInvalidImageId);
-  std::scoped_lock lock(lock_);
-  image_map_.erase(image_id);
 }
 
 void NullRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
                                             const fidl::Array<float, 3>& preoffsets,
                                             const fidl::Array<float, 3>& postoffsets) {}
 
-// Check that the buffer collections for each of the images passed in have been validated.
-// DCHECK if they have not.
+// Check that the client images passed in have reached a terminal GPU state.
 void NullRenderer::Render(const allocation::ImageMetadata& render_target,
                           std::span<const ResolvedLayer> layers, const RenderArgs& render_args) {
-  std::scoped_lock lock(lock_);
   for (const auto& layer : layers) {
     if (std::holds_alternative<ResolvedLayer::SolidColorContent>(layer.content)) {
       // Solid color layer.
@@ -203,29 +199,23 @@ void NullRenderer::Render(const allocation::ImageMetadata& render_target,
     }
 
     const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
-    if (image.image != nullptr) {
-      const ImportWord word = image.image->word();
-      FX_DCHECK(IsReadyForGpuComposition(word));
-      if (!word.released) {
-        if (word.gpu == ImportState::kFailed && render_args.omitted_layer_counts != nullptr) {
-          ++(*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
-              OmittedLayerReason::kGpuImportFailed)];
-        } else if (word.gpu == ImportState::kReady) {
-          auto* slot = static_cast<NullGpuImage*>(image.image->gpu_image());
-          FX_CHECK(slot != nullptr);
-          slot->sampled = true;
-        }
+    FX_CHECK(image.image != nullptr);
+    const ImportWord word = image.image->word();
+    FX_DCHECK(IsReadyForGpuComposition(word));
+    if (word.released || word.gpu == ImportState::kReleased) {
+      continue;
+    }
+    if (word.gpu == ImportState::kFailed) {
+      if (render_args.omitted_layer_counts != nullptr) {
+        ++(*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
+            OmittedLayerReason::kGpuImportFailed)];
       }
       continue;
     }
-
-    const auto& image_map_itr_ = image_map_.find(image.image_id);
-    FX_DCHECK(image_map_itr_ != image_map_.end());
-    const auto& image_constraints = image_map_itr_->second;
-
-    // Make sure the image conforms to the constraints of the collection.
-    FX_DCHECK(image.width <= image_constraints.max_size().value().width());
-    FX_DCHECK(image.height <= image_constraints.max_size().value().height());
+    FX_DCHECK(word.gpu == ImportState::kReady);
+    auto* slot = static_cast<NullGpuImage*>(image.image->gpu_image());
+    FX_CHECK(slot != nullptr);
+    slot->sampled = true;
   }
 
   // Fire all of the release fences.
@@ -249,8 +239,8 @@ bool NullRenderer::SupportsRenderInProtected() const { return false; }
 
 bool NullRenderer::RequiresRenderInProtected(std::span<const ResolvedLayer> layers) const {
   for (const auto& layer : layers) {
-    if (const auto* image = std::get_if<ResolvedLayer::ImageContent>(&layer.content);
-        image != nullptr && image->image != nullptr) {
+    if (const auto* image = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+      FX_CHECK(image->image != nullptr);
       const ImportWord word = image->image->word();
       FX_DCHECK(IsReadyForGpuComposition(word));
     }
@@ -265,8 +255,6 @@ NullRenderer::GetBufferCollectionInfosFor(BufferCollectionUsage usage) {
       return render_target_map_;
     case BufferCollectionUsage::kReadback:
       return readback_map_;
-    case BufferCollectionUsage::kClientImage:
-      return client_image_map_;
     default:
       FX_NOTREACHED();
       return render_target_map_;

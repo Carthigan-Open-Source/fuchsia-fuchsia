@@ -36,6 +36,10 @@ escher::Rectangle2D GetNormalizedUvRect(const ResolvedLayer& layer);
 
 // Implementation of the Flatland Renderer interface that relies on Escher and
 // by extension the Vulkan API.
+//
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class VkRenderer final : public Renderer {
  public:
   explicit VkRenderer(escher::EscherWeakPtr escher);
@@ -65,12 +69,12 @@ class VkRenderer final : public Renderer {
                                BufferCollectionUsage usage) override;
 
   // |BufferCollectionImporter|
-  // Called from main thread or Flatland threads.
+  // Only called from the main thread.
   fpromise::promise<> ImportBufferImage(const ImageMetadata& metadata,
                                         BufferCollectionUsage usage) override;
 
   // |BufferCollectionImporter|
-  // Called from main thread or Flatland threads.
+  // Only called from the main thread.
   void ReleaseBufferImage(GlobalImageId image_id) override;
 
   // |Renderer|.
@@ -142,18 +146,11 @@ class VkRenderer final : public Renderer {
                                vk::BufferCollectionFUCHSIA vk_collection);
   bool ImportReadbackImage(const allocation::ImageMetadata& metadata,
                            vk::BufferCollectionFUCHSIA vk_collection);
-  bool ImportClientImage(const allocation::ImageMetadata& metadata,
-                         vk::BufferCollectionFUCHSIA vk_collection);
 
   // The function ExtractImage() creates an escher Image from a sysmem collection vmo.
   escher::ImagePtr ExtractImage(const ImageMetadata& metadata, BufferCollectionUsage bc_usage,
                                 vk::BufferCollectionFUCHSIA collection,
                                 vk::ImageUsageFlags image_usage, bool readback = false)
-      FXL_LOCKS_EXCLUDED(lock_);
-
-  // ExtractTexture() is a wrapper function to ExtractImage().
-  escher::TexturePtr ExtractTexture(const ImageMetadata& metadata,
-                                    vk::BufferCollectionFUCHSIA collection)
       FXL_LOCKS_EXCLUDED(lock_);
 
   // Copies |source_image| into |dest_image|.
@@ -191,17 +188,15 @@ class VkRenderer final : public Renderer {
   // Vulkan rendering component.
   escher::RectangleCompositor compositor_;
 
-  // This mutex protects access to class members that are accessed on main thread and the Flatland
-  // threads.
+  // Retained only until the single-threaded renderer cleanup (https://fxbug.dev/42120738);
+  // all render-target and readback accesses run on the main thread.
   mutable std::mutex lock_;
 
   // Pool resource to back the polymorphic memory resource containers below. Since all access to
-  // the containers and this resource is serialized via |lock_|, using an unsynchronized pool is
+  // the containers and this resource is serialized via `lock_`, using an unsynchronized pool is
   // completely safe.
   std::pmr::unsynchronized_pool_resource pool_resource_;
 
-  std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> texture_collections_
-      FXL_GUARDED_BY(lock_);
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> render_target_collections_
       FXL_GUARDED_BY(lock_);
   std::pmr::unordered_map<GlobalBufferCollectionId, CollectionData> readback_collections_
@@ -212,12 +207,14 @@ class VkRenderer final : public Renderer {
     escher::impl::FramebufferPtr color_conversion_framebuffer;
   };
 
-  std::pmr::unordered_map<GlobalImageId, escher::TexturePtr> texture_map_ FXL_GUARDED_BY(lock_);
   std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_ FXL_GUARDED_BY(lock_);
   std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> readback_image_map_
       FXL_GUARDED_BY(lock_);
-  std::pmr::set<GlobalImageId> pending_textures_ FXL_GUARDED_BY(lock_);
   std::pmr::set<GlobalImageId> pending_render_targets_ FXL_GUARDED_BY(lock_);
+
+  // 1x1 white texture used on the main thread for solid-color layers and
+  // protected-content replacement.
+  escher::TexturePtr white_texture_;
 
   std::unique_ptr<escher::DebugFont> debug_font_;
 

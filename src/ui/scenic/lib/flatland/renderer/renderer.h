@@ -34,6 +34,10 @@ using Rectangle2D = escher::Rectangle2D;
 // This is the main renderer interface used by the Flatland System. Since Flatland is
 // agnostic to the implementation of the renderer, it is declared here as a virtual
 // interface, whose concrete implementation is to be injected into Flatland.
+//
+// The `BufferCollectionImporter` overrides accept only `kRenderTarget` and `kReadback`;
+// `kClientImage` aborts via `FX_CHECK` and is imported through `CreateGpuCollection()` /
+// `CreateGpuImage()` via `ImageImporterImpl` (image_import/DESIGN.md#renderer-contract).
 class Renderer : public allocation::BufferCollectionImporter {
  public:
   using GpuImage = ImportedImage::GpuImage;
@@ -51,10 +55,10 @@ class Renderer : public allocation::BufferCollectionImporter {
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) = 0;
 
   // Safe from any thread. Creates and memory-binds a client GPU image without
-  // touching main-thread Escher state, rejecting images whose Vulkan memory
-  // requirements exceed `per_buffer_bytes` before allocation. `per_buffer_bytes`
-  // is the size of each buffer's VMO (`ImportedCollection::VmoBytesPerBuffer()`),
-  // not sysmem's `size_bytes`.
+  // touching main-thread Escher state, relying on `vkAllocateMemory()` /
+  // `vkBindImageMemory()` to validate against the imported buffer VMO.
+  // `per_buffer_bytes` is the size of each buffer's VMO
+  // (`ImportedCollection::VmoBytesPerBuffer()`), not sysmem's `size_bytes`.
   //
   // Preconditions: `collection` must come from this `Renderer`, sysmem
   // allocation for `collection` must be complete, `metadata.collection_id` must
@@ -68,9 +72,9 @@ class Renderer : public allocation::BufferCollectionImporter {
   // (image_import/DESIGN.md#renderer-contract).
   //
   // Failure codes: `kInvalidVmoIndex` when `metadata.vmo_index` is out of
-  // bounds, `kImageTooLarge` when `per_buffer_bytes == 0` or the image's memory
-  // requirements exceed `per_buffer_bytes`, and `kGpuImportFailed` for invalid
-  // metadata or any other Vulkan or driver import failure.
+  // bounds, `kImageTooLarge` when `per_buffer_bytes == 0`, and
+  // `kGpuImportFailed` for invalid metadata or any other Vulkan or driver
+  // import failure.
   virtual fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
       const allocation::ImageMetadata& metadata, GpuCollection& collection,
       uint64_t per_buffer_bytes) = 0;
@@ -94,25 +98,15 @@ class Renderer : public allocation::BufferCollectionImporter {
     OmittedLayerTracker::ReasonCounts* omitted_layer_counts = nullptr;
   };
 
-  // This function is responsible for rendering a single batch of Flatland rectangles into a
-  // render target. This function is designed to be called on the render thread, not on any
-  // Flatland instance thread. The specific behavior may differ depending on the specific subclass
-  // implementation, which may also be a null renderer.
+  // Renders `layers` into `render_target`. Main thread only. Behavior may differ across subclass
+  // implementations, including `NullRenderer`.
   //
-  // This function assumes that clients have already validated their input data by comparing it
-  // against the BufferCollectionMetadata received from calling |Validate| above. This function
-  // will abort if invalid data has been passed in or if |Validate| has never been called.
+  // `render_args` contains optional arguments that affect rendering; see `struct RenderArgs`.
   //
-  // The size of the arrays |rectangles| and |images| must match or else this function will CHECK.
-  // Entries in each array with the same index will be used together in rendering.
+  // If any image layer in `layers` uses protected memory while `render_target` does not, the
+  // renderer replaces the protected content with solid black.
   //
-  // The final argument |render_args| contains optional arguments that affect rendering.  See the
-  // doc comments on each field of |struct RenderArgs|.
-  //
-  // If any of the |images| use protected memory but the |render_target| is not using protected
-  // memory, the renderer replaces protected content with black solid color.
-  //
-  // Every non-null `ResolvedLayer::ImageContent::image` must already have
+  // Every `ResolvedLayer::ImageContent::image` must be non-null and must already have
   // `released` set, or GPU state `kReady`, `kFailed`, or `kReleased`
   // (`EngineImageImporter::PrepareForGpuComposition()` must run first), and any
   // `kReady` `ImportedImage` in `layers` must hold a `GpuImage` created by this
@@ -135,7 +129,7 @@ class Renderer : public allocation::BufferCollectionImporter {
 
   // Returns true if the renderer has to switch to protected mode to render the given |images|. If
   // true, the caller is responsible for providing a render target using the protected memory when
-  // calling Render(). Every non-null `ResolvedLayer::ImageContent::image` must
+  // calling Render(). Every `ResolvedLayer::ImageContent::image` must be non-null and must
   // already have `released` set, or GPU state `kReady`, `kFailed`, or
   // `kReleased` (`EngineImageImporter::PrepareForGpuComposition()` must run
   // first), and any `kReady` `ImportedImage` in `layers` must hold a `GpuImage`

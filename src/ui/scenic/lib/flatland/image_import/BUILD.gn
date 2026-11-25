@@ -63,3 +63,14 @@ source_set("testing") {
 
   public_deps = [ ":image_import" ]
 }
+
+source_set("impl_testing") {
+  testonly = true
+  public = [ "testing/image_importer_impl_test_peer.h" ]
+
+  public_deps = [
+    ":impl",
+    "//src/lib/fxl",
+    "//zircon/system/ulib/zx",
+  ]
+}

@@ -6,6 +6,8 @@
 #include <fidl/fuchsia.hardware.display/cpp/fidl.h>
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/async/default.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
 #include <lib/fdio/directory.h>
@@ -36,11 +38,14 @@
 #include "src/ui/scenic/lib/display/util.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/engine/display_compositor.h"
+#include "src/ui/scenic/lib/flatland/engine/tests/client_image_test_util.h"
 #include "src/ui/scenic/lib/flatland/engine/tests/pixeltests/test_board.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
+#include "src/ui/scenic/lib/flatland/image_import/image_importer_impl.h"
 #include "src/ui/scenic/lib/flatland/renderer/null_renderer.h"
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 #include "src/ui/scenic/lib/flatland/testing/build_display_realm.h"
+#include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
@@ -273,6 +278,7 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
   void SetUp() override {
     gtest::RealLoopFixture::SetUp();
     async_set_default_dispatcher(dispatcher());
+    dispatcher_setter_.emplace(dispatcher(), dispatcher());
 
 #ifdef FAKE_DISPLAY
     realm_root_ = testing::BuildFakeDisplayRealm(dispatcher(), testing::DisplayRealmConfig{});
@@ -280,7 +286,6 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     realm_root_ = std::nullopt;
 #endif  // FAKE_DISPLAY
 
-    // Create the `SysmemAllocator`.
     // Create the `SysmemAllocator`.
     auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::Allocator>::Create();
     zx_status_t status =
@@ -316,7 +321,7 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
                                                << zx_status_get_string(client_channels.error());
           auto [coordinator_client, listener_server] = std::move(client_channels.value());
           display_manager_->BindDefaultDisplayCoordinator(
-              dispatcher(), std::move(coordinator_client), std::move(listener_server));
+              reply_loop_.dispatcher(), std::move(coordinator_client), std::move(listener_server));
         }));
 
     RunLoopUntil([this] { return display_manager_->default_display() != nullptr; });
@@ -326,13 +331,19 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     RunLoopUntilIdle();
     executor_.reset();
     display_manager_.reset();
+    reply_loop_.RunUntilIdle();
+    dispatcher_setter_.reset();
     gtest::RealLoopFixture::TearDown();
   }
 
-  bool IsDisplaySupported(DisplayCompositor* display_compositor,
-                          allocation::GlobalBufferCollectionId id) {
-    std::scoped_lock lock(display_compositor->lock_);
-    return display_compositor->buffer_collection_supports_display_[id];
+  using CompositorBundle = flatland::test::CompositorBundle;
+
+  CompositorBundle CreateCompositor(const std::shared_ptr<Renderer>& renderer,
+                                    ImageImporterImpl::Config importer_config = {},
+                                    DisplayCompositorConfig compositor_config = {}) {
+    return flatland::test::CreateCompositorBundle(
+        dispatcher(), display_manager_->coordinator_proxy(), reply_loop_, renderer,
+        "display_compositor_pixeltest", importer_config, compositor_config);
   }
 
   fidl::WireSharedClient<fuchsia_hardware_display::Coordinator>& raw_display_coordinator() {
@@ -346,9 +357,11 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
   static constexpr fuchsia_images2::PixelFormat kDisplayPixelFormat =
       fuchsia_images2::PixelFormat::kB8G8R8A8;
 
+  std::optional<utils::ScopedThreadDispatcherSetter> dispatcher_setter_;
   std::optional<component_testing::RealmRoot> realm_root_;
   fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
   std::unique_ptr<async::Executor> executor_;
+  async::Loop reply_loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::unique_ptr<display::DisplayManager> display_manager_;
   display::Display::VsyncCallbackId vsync_callback_id_{};
 
@@ -546,13 +559,13 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
   // Sets up the buffer collection information for collections that will be imported
   // into the engine.
   fidl::SyncClient<fuchsia_sysmem2::BufferCollection> SetupClientTextures(
-      DisplayCompositor* display_compositor, allocation::GlobalBufferCollectionId collection_id,
+      ImageImporterImpl* image_importer, allocation::GlobalBufferCollectionId collection_id,
       fuchsia_images2::PixelFormat pixel_format, uint32_t width, uint32_t height, uint32_t num_vmos,
       fuchsia_sysmem2::BufferCollectionInfo* collection_info) {
     // Setup the buffer collection that will be used for the flatland rectangle's texture.
     auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator_);
 
-    auto import_promise = display_compositor->ImportBufferCollection(
+    auto import_promise = image_importer->ImportBufferCollection(
         collection_id, sysmem_allocator_, std::move(dup_token), BufferCollectionUsage::kClientImage,
         std::nullopt);
     EXPECT_TRUE(RunPromise(std::move(import_promise)));
@@ -571,8 +584,22 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     if (wait_result.is_ok()) {
       *collection_info = std::move(wait_result->buffer_collection_info().value());
     }
+    RunLoopUntilIdle();
 
     return texture_collection;
+  }
+
+  std::shared_ptr<ImportedImage> ImportClientImage(
+      const std::shared_ptr<ImageImporterImpl>& image_importer, ImageMetadata& metadata) {
+    auto imported_image = flatland::test::ImportClientImage(image_importer, metadata, dispatcher(),
+                                                            [this](fit::function<bool()> cond) {
+                                                              RunLoopUntil([this, &cond] {
+                                                                reply_loop_.RunUntilIdle();
+                                                                return cond();
+                                                              });
+                                                            });
+    RunLoopUntilIdle();
+    return imported_image;
   }
 
   void ReleaseCaptureBufferCollection(allocation::GlobalBufferCollectionId collection_id) {
@@ -588,8 +615,8 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
   }
 
   static void ReleaseClientTextureBufferCollection(
-      DisplayCompositor* display_compositor, allocation::GlobalBufferCollectionId collection_id) {
-    display_compositor->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kClientImage);
+      ImageImporterImpl* image_importer, allocation::GlobalBufferCollectionId collection_id) {
+    image_importer->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kClientImage);
   }
 
   // Captures the pixel values on the display and reads them into `read_values`.
@@ -793,32 +820,27 @@ For example, when using display capture:
 And when importing textures to the display compositor:
 
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId, GetParam(), kTextureWidth,
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, GetParam(), kTextureWidth,
                           kTextureHeight, 1, &texture_collection_info);
   if (!texture_collection.is_valid()) {
     GTEST_SKIP();
   }
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor.get(), kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
 If you are developing a test specifically for the DisplayCoordinator that does NOT need the
 Vulkan Renderer, try creating a DisplayCompositor with the NullRenderer
 
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
 
 Lastly, if you are specifically testing the Vulkan Renderer and do not need Display Compositing, try
-creating a DisplayCompositor with enable_direct_to_display=false:
+creating a compositor bundle with `ImageImporterImpl::Config::enable_direct_to_display = false`:
 
-   auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{.enable_direct_to_display = false});
+  auto bundle = CreateCompositor(renderer, ImageImporterImpl::Config{.enable_direct_to_display =
+false});
 
 When uploading a CL that makes changes to these tests, also make sure that they run on NUC
 environments with basic envs. This should happen automatically because this is specified in
@@ -836,10 +858,9 @@ class DisplayCompositorParameterizedPixelTest
 // only handles full screen rects.
 VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   auto display = display_manager_->default_display();
   auto& display_coordinator = raw_display_coordinator();
@@ -868,18 +889,15 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
   const uint32_t kRectHeight = display->height_in_px(), kTextureHeight = display->height_in_px();
   fuchsia_sysmem2::BufferCollectionInfo texture_collection_info;
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId, GetParam(), kTextureWidth,
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, GetParam(), kTextureWidth,
                           kTextureHeight, 1, &texture_collection_info);
   if (!texture_collection.is_valid()) {
     GTEST_SKIP();
   }
 
-  const uint32_t texture_bytes_per_row =
-      utils::GetBytesPerRow(texture_collection_info.settings().value(), kTextureWidth);
-
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   // Get a raw pointer for the texture's vmo and make it blue.
@@ -895,11 +913,13 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
                                       .vmo_index = 0,
                                       .width = kTextureWidth,
                                       .height = kTextureHeight};
-  EXPECT_TRUE(RunPromise(
-      display_compositor->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  auto imported_image = ImportClientImage(image_importer, image_metadata);
+  ASSERT_NE(imported_image, nullptr);
+  auto release_image = fit::defer(
+      [image_importer, imported_image] { image_importer->ReleaseImage(imported_image); });
 
   // We cannot send to display because it is not supported in allocations.
-  if (!IsDisplaySupported(display_compositor.get(), kTextureCollectionId)) {
+  if (imported_image->collection()->state() != ImportedCollection::State::kDisplayCapable) {
     GTEST_SKIP();
   }
 
@@ -926,7 +946,8 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = image_metadata.identifier,
                                              .width = image_metadata.width,
-                                             .height = image_metadata.height},
+                                             .height = image_metadata.height,
+                                             .image = imported_image.get()},
   };
   RenderData render_data = {.display_id = display->display_id(),
                             .layers = std::span<const ResolvedLayer>(&layer, 1)};
@@ -974,10 +995,9 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
 // fully supports the features required by the test.
 VK_TEST_P(DisplayCompositorParameterizedPixelTest, ColorConversionTest) {
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   auto display = display_manager_->default_display();
 
@@ -1005,14 +1025,14 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, ColorConversionTest) {
   const uint32_t kRectHeight = display->height_in_px(), kTextureHeight = display->height_in_px();
   fuchsia_sysmem2::BufferCollectionInfo compare_collection_info;
   auto compare_collection =
-      SetupClientTextures(display_compositor.get(), kCompareCollectionId, GetParam(), kTextureWidth,
+      SetupClientTextures(image_importer.get(), kCompareCollectionId, GetParam(), kTextureWidth,
                           kTextureHeight, 1, &compare_collection_info);
   if (!compare_collection) {
     GTEST_SKIP();
   }
   auto release_compare_collection =
-      fit::defer([display_compositor = display_compositor.get(), kCompareCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kCompareCollectionId);
+      fit::defer([image_importer = image_importer.get(), kCompareCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kCompareCollectionId);
       });
 
   // Set up the values that will be used to test against the display capture. We are making
@@ -1022,10 +1042,9 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, ColorConversionTest) {
       FillVmoWithColor(compare_collection_info, /*vmo_index=*/0, /*pixel_format=*/GetParam(),
                        kTextureWidth, kTextureHeight, /*rgba=*/{0U, 51U, 0U, 255U});
 
-  // We cannot send to display because it is not supported in allocations.
-  if (!IsDisplaySupported(display_compositor.get(), kCompareCollectionId)) {
-    GTEST_SKIP();
-  }
+  // TODO(https://fxbug.dev/42076344): Skipped until display drivers support the features required
+  // by this test.
+  GTEST_SKIP();
 
   DisplayInfo display_info{
       .dimensions = glm::uvec2(display->width_in_px(), display->height_in_px()),
@@ -1078,10 +1097,9 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, ColorConversionTest) {
 // fully supports the features required by the test.
 VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenSolidColorRectangleTest) {
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   auto display = display_manager_->default_display();
 
@@ -1109,24 +1127,23 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenSolidColorRectangle
   const uint32_t kRectHeight = display->height_in_px(), kTextureHeight = display->height_in_px();
   fuchsia_sysmem2::BufferCollectionInfo compare_collection_info;
   auto compare_collection =
-      SetupClientTextures(display_compositor.get(), kCompareCollectionId, GetParam(), kTextureWidth,
+      SetupClientTextures(image_importer.get(), kCompareCollectionId, GetParam(), kTextureWidth,
                           kTextureHeight, 1, &compare_collection_info);
   if (!compare_collection) {
     GTEST_SKIP();
   }
   auto release_compare_collection =
-      fit::defer([display_compositor = display_compositor.get(), kCompareCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kCompareCollectionId);
+      fit::defer([image_importer = image_importer.get(), kCompareCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kCompareCollectionId);
       });
 
   std::vector<uint8_t> write_bytes =
       FillVmoWithColor(compare_collection_info, /*vmo_index=*/0, /*pixel_format=*/GetParam(),
                        kTextureWidth, kTextureHeight, /*rgba=*/{0U, 0U, 51U, 255U});
 
-  // We cannot send to display because it is not supported in allocations.
-  if (!IsDisplaySupported(display_compositor.get(), kCompareCollectionId)) {
-    GTEST_SKIP();
-  }
+  // TODO(https://fxbug.dev/42076344): Skipped until display drivers support the features required
+  // by this test.
+  GTEST_SKIP();
 
   DisplayInfo display_info{
       .dimensions = glm::uvec2(display->width_in_px(), display->height_in_px()),
@@ -1168,10 +1185,9 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenSolidColorRectangle
 // fully supports the features required by the test.
 VK_TEST_P(DisplayCompositorParameterizedPixelTest, SetMinimumRGBTest) {
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   auto display = display_manager_->default_display();
 
@@ -1199,14 +1215,14 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, SetMinimumRGBTest) {
   const uint32_t kRectHeight = display->height_in_px(), kTextureHeight = display->height_in_px();
   fuchsia_sysmem2::BufferCollectionInfo compare_collection_info;
   auto compare_collection =
-      SetupClientTextures(display_compositor.get(), kCompareCollectionId, GetParam(), kTextureWidth,
+      SetupClientTextures(image_importer.get(), kCompareCollectionId, GetParam(), kTextureWidth,
                           kTextureHeight, 1, &compare_collection_info);
   if (!compare_collection) {
     GTEST_SKIP();
   }
   auto release_compare_collection =
-      fit::defer([display_compositor = display_compositor.get(), kCompareCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kCompareCollectionId);
+      fit::defer([image_importer = image_importer.get(), kCompareCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kCompareCollectionId);
       });
 
   const uint8_t kMinimum = 10U;
@@ -1230,10 +1246,9 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, SetMinimumRGBTest) {
       FX_NOTREACHED();
   }
 
-  // We cannot send to display because it is not supported in allocations.
-  if (!IsDisplaySupported(display_compositor.get(), kCompareCollectionId)) {
-    GTEST_SKIP();
-  }
+  // TODO(https://fxbug.dev/42076344): Skipped until display drivers support the features required
+  // by this test.
+  GTEST_SKIP();
 
   DisplayInfo display_info{
       .dimensions = glm::uvec2(display->width_in_px(), display->height_in_px()),
@@ -1329,17 +1344,16 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
 
   // Use the VK renderer here so we can make use of software rendering.
   auto [escher, renderer] = NewVkRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
-  auto texture_collection = SetupClientTextures(display_compositor.get(), kTextureCollectionId,
+  auto texture_collection = SetupClientTextures(image_importer.get(), kTextureCollectionId,
                                                 GetParam(), kTextureWidth, kTextureHeight,
                                                 /*num_vmos*/ 2, &texture_collection_info);
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   // Write to the two textures. Make the first blue and the second red.
@@ -1396,10 +1410,18 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
   }
 
   // We now have to import the textures to the engine and the renderer.
+  std::shared_ptr<ImportedImage> imported_images[2];
   for (uint32_t i = 0; i < 2; i++) {
-    EXPECT_TRUE(RunPromise(display_compositor->ImportBufferImage(
-        image_metadatas[i], BufferCollectionUsage::kClientImage)));
+    imported_images[i] = ImportClientImage(image_importer, image_metadatas[i]);
+    ASSERT_NE(imported_images[i], nullptr);
   }
+  auto release_images = fit::defer([image_importer, &imported_images] {
+    for (auto& img : imported_images) {
+      if (img) {
+        image_importer->ReleaseImage(img);
+      }
+    }
+  });
 
   fuchsia_sysmem2::BufferCollectionInfo render_target_info;
   DisplayInfo display_info{
@@ -1429,6 +1451,7 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
               .image_id = image_metadatas[0].identifier,
               .width = image_metadatas[0].width,
               .height = image_metadatas[0].height,
+              .image = imported_images[0].get(),
           },
   };
   ResolvedLayer layer2 = {
@@ -1446,6 +1469,7 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
               .image_id = image_metadatas[1].identifier,
               .width = image_metadatas[1].width,
               .height = image_metadatas[1].height,
+              .image = imported_images[1].get(),
           },
   };
   std::array layers{layer1, layer2};
@@ -1552,21 +1576,18 @@ VK_TEST_P(DisplayCompositorTransparencyPixelTest, OverlappingTransparencyTest) {
 
   // Use the VK renderer here so we can make use of software rendering.
   auto [escher, renderer] = NewVkRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{
-          // Force GPU composition for this test.
-          .enable_direct_to_display = false,
-      });
+  auto bundle =
+      CreateCompositor(renderer, ImageImporterImpl::Config{.enable_direct_to_display = false});
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId,
+      SetupClientTextures(image_importer.get(), kTextureCollectionId,
                           fuchsia_images2::PixelFormat::kB8G8R8A8, kTextureWidth, kTextureHeight,
                           /*num_vmos*/ 2, &texture_collection_info);
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   // Write to the two textures. Make the first blue and opaque and the second red and
@@ -1589,10 +1610,18 @@ VK_TEST_P(DisplayCompositorTransparencyPixelTest, OverlappingTransparencyTest) {
   }
 
   // We now have to import the textures to the engine and the renderer.
+  std::shared_ptr<ImportedImage> imported_images[2];
   for (uint32_t i = 0; i < 2; i++) {
-    EXPECT_TRUE(RunPromise(display_compositor->ImportBufferImage(
-        image_metadatas[i], BufferCollectionUsage::kClientImage)));
+    imported_images[i] = ImportClientImage(image_importer, image_metadatas[i]);
+    ASSERT_NE(imported_images[i], nullptr);
   }
+  auto release_images = fit::defer([image_importer, &imported_images] {
+    for (auto& img : imported_images) {
+      if (img) {
+        image_importer->ReleaseImage(img);
+      }
+    }
+  });
 
   fuchsia_sysmem2::BufferCollectionInfo render_target_info;
   DisplayInfo display_info{
@@ -1624,6 +1653,7 @@ VK_TEST_P(DisplayCompositorTransparencyPixelTest, OverlappingTransparencyTest) {
               .image_id = image_metadatas[0].identifier,
               .width = image_metadatas[0].width,
               .height = image_metadatas[0].height,
+              .image = imported_images[0].get(),
           },
   };
   ResolvedLayer layer2 = {
@@ -1643,6 +1673,7 @@ VK_TEST_P(DisplayCompositorTransparencyPixelTest, OverlappingTransparencyTest) {
               .image_id = image_metadatas[1].identifier,
               .width = image_metadatas[1].width,
               .height = image_metadatas[1].height,
+              .image = imported_images[1].get(),
           },
   };
   std::array layers{layer1, layer2};
@@ -1769,10 +1800,10 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
 
   // Use the VK renderer here so we can make use of software rendering.
   auto [escher, renderer] = NewVkRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{.enable_direct_to_display = false});
+  auto bundle =
+      CreateCompositor(renderer, ImageImporterImpl::Config{.enable_direct_to_display = false});
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   const uint64_t kTextureCollectionId = allocation::GenerateUniqueBufferCollectionId();
   const uint64_t kCaptureCollectionId = allocation::GenerateUniqueBufferCollectionId();
@@ -1805,11 +1836,11 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
                                   .height = kTextureHeight};
 
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId, GetParam(), 60, 40,
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, GetParam(), 60, 40,
                           /*num_vmos*/ 1, &texture_collection_info);
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   switch (GetParam()) {
@@ -1832,8 +1863,10 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
       FX_NOTREACHED();
   }
 
-  EXPECT_TRUE(RunPromise(
-      display_compositor->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  auto imported_image = ImportClientImage(image_importer, image_metadata);
+  ASSERT_NE(imported_image, nullptr);
+  auto release_image = fit::defer(
+      [image_importer, imported_image] { image_importer->ReleaseImage(imported_image); });
 
   fuchsia_sysmem2::BufferCollectionInfo render_target_info;
   DisplayInfo display_info{
@@ -1855,7 +1888,8 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = image_metadata.identifier,
                                              .width = image_metadata.width,
-                                             .height = image_metadata.height},
+                                             .height = image_metadata.height,
+                                             .image = imported_image.get()},
   };
   ResolvedLayer layer2 = {
       .geometry = SrcToDest(types::RectangleF({.x = 0,
@@ -1868,7 +1902,8 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = image_metadata.identifier,
                                              .width = image_metadata.width,
-                                             .height = image_metadata.height},
+                                             .height = image_metadata.height,
+                                             .image = imported_image.get()},
   };
   std::array layers{layer1, layer2};
   RenderData render_data = {.display_id = display->display_id(), .layers = layers};
@@ -1876,8 +1911,9 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
 
   auto render_frame_result = display_compositor->RenderFrame(
       1, zx::time(1), render_data_list, {}, {}, {}, [](const scheduling::Timestamps&) {},
-      // NOTE: this is somewhat redundant, since we also pass `enable_direct_to_display=false` into
-      // the `DisplayCompositor` constructor.  But, no harm is done.
+      // NOTE: this is somewhat redundant, since we also pass
+      // `ImageImporterImpl::Config{.enable_direct_to_display = false}` when creating the
+      // compositor bundle.  But, no harm is done.
       DisplayCompositor::RenderFrameTestArgs{.force_gpu_composition = true});
   EXPECT_EQ(render_frame_result, DisplayCompositor::RenderFrameResult::kGpuComposition);
   renderer->WaitIdle();
@@ -2020,10 +2056,10 @@ VK_TEST_P(DisplayCompositorParameterizedTest, ImageFlipRotate180DegreesPixelTest
 
   // Use the VK renderer here so we can make use of software rendering.
   auto [escher, renderer] = NewVkRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{.enable_direct_to_display = false});
+  auto bundle =
+      CreateCompositor(renderer, ImageImporterImpl::Config{.enable_direct_to_display = false});
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   const uint64_t kTextureCollectionId = allocation::GenerateUniqueBufferCollectionId();
   const uint64_t kCaptureCollectionId = allocation::GenerateUniqueBufferCollectionId();
@@ -2056,11 +2092,11 @@ VK_TEST_P(DisplayCompositorParameterizedTest, ImageFlipRotate180DegreesPixelTest
                                   .height = kTextureHeight};
 
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId, GetParam(), 60, 40,
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, GetParam(), 60, 40,
                           /*num_vmos*/ 1, &texture_collection_info);
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   switch (GetParam()) {
@@ -2083,8 +2119,10 @@ VK_TEST_P(DisplayCompositorParameterizedTest, ImageFlipRotate180DegreesPixelTest
       FX_NOTREACHED();
   }
 
-  EXPECT_TRUE(RunPromise(
-      display_compositor->ImportBufferImage(image_metadata, BufferCollectionUsage::kClientImage)));
+  auto imported_image = ImportClientImage(image_importer, image_metadata);
+  ASSERT_NE(imported_image, nullptr);
+  auto release_image = fit::defer(
+      [image_importer, imported_image] { image_importer->ReleaseImage(imported_image); });
 
   fuchsia_sysmem2::BufferCollectionInfo render_target_info;
   DisplayInfo display_info{
@@ -2108,7 +2146,8 @@ VK_TEST_P(DisplayCompositorParameterizedTest, ImageFlipRotate180DegreesPixelTest
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = image_metadata.identifier,
                                              .width = image_metadata.width,
-                                             .height = image_metadata.height},
+                                             .height = image_metadata.height,
+                                             .image = imported_image.get()},
   };
   RenderData render_data = {.display_id = display->display_id(),
                             .layers = std::span<const ResolvedLayer>(&layer, 1)};
@@ -2208,10 +2247,9 @@ VK_TEST_F(DisplayCompositorPixelTest, SwitchDisplayMode) {
   const auto kPixelFormat = fuchsia_images2::PixelFormat::kB8G8R8A8;
 
   auto [escher, renderer] = NewVkRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& image_importer = bundle.image_importer;
+  auto& display_compositor = bundle.display_compositor;
 
   const uint64_t kTextureCollectionId = allocation::GenerateUniqueBufferCollectionId();
   const uint64_t kCaptureCollectionId = allocation::GenerateUniqueBufferCollectionId();
@@ -2238,14 +2276,14 @@ VK_TEST_F(DisplayCompositorPixelTest, SwitchDisplayMode) {
 
   fuchsia_sysmem2::BufferCollectionInfo texture_collection_info;
   auto texture_collection =
-      SetupClientTextures(display_compositor.get(), kTextureCollectionId, kPixelFormat,
-                          kTextureWidth, kTextureHeight, 2, &texture_collection_info);
+      SetupClientTextures(image_importer.get(), kTextureCollectionId, kPixelFormat, kTextureWidth,
+                          kTextureHeight, 2, &texture_collection_info);
   if (!texture_collection.is_valid()) {
     GTEST_SKIP();
   }
   auto release_texture_collection =
-      fit::defer([display_compositor = display_compositor.get(), kTextureCollectionId] {
-        ReleaseClientTextureBufferCollection(display_compositor, kTextureCollectionId);
+      fit::defer([image_importer = image_importer.get(), kTextureCollectionId] {
+        ReleaseClientTextureBufferCollection(image_importer, kTextureCollectionId);
       });
 
   std::vector<uint8_t> blue_write_values =
@@ -2269,12 +2307,14 @@ VK_TEST_F(DisplayCompositorPixelTest, SwitchDisplayMode) {
   auto& blue_image_metadata = image_metadatas[0];
   auto& green_image_metadata = image_metadatas[1];
 
-  {
-    EXPECT_TRUE(RunPromise(display_compositor->ImportBufferImage(
-        blue_image_metadata, BufferCollectionUsage::kClientImage)));
-    EXPECT_TRUE(RunPromise(display_compositor->ImportBufferImage(
-        green_image_metadata, BufferCollectionUsage::kClientImage)));
-  }
+  auto blue_imported_image = ImportClientImage(image_importer, blue_image_metadata);
+  auto green_imported_image = ImportClientImage(image_importer, green_image_metadata);
+  ASSERT_NE(blue_imported_image, nullptr);
+  ASSERT_NE(green_imported_image, nullptr);
+  auto release_images = fit::defer([image_importer, blue_imported_image, green_imported_image] {
+    image_importer->ReleaseImage(blue_imported_image);
+    image_importer->ReleaseImage(green_imported_image);
+  });
 
   // Set up display render targets.
   //
@@ -2305,7 +2345,8 @@ VK_TEST_F(DisplayCompositorPixelTest, SwitchDisplayMode) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = blue_image_metadata.identifier,
                                              .width = blue_image_metadata.width,
-                                             .height = blue_image_metadata.height},
+                                             .height = blue_image_metadata.height,
+                                             .image = blue_imported_image.get()},
   };
   const RenderData blue_render_data = {.display_id = display->display_id(),
                                        .layers = std::span<const ResolvedLayer>(&blue_layer, 1)};
@@ -2326,7 +2367,8 @@ VK_TEST_F(DisplayCompositorPixelTest, SwitchDisplayMode) {
       .blend_mode = BlendMode::kReplace(),
       .content = ResolvedLayer::ImageContent{.image_id = green_image_metadata.identifier,
                                              .width = green_image_metadata.width,
-                                             .height = green_image_metadata.height},
+                                             .height = green_image_metadata.height,
+                                             .image = green_imported_image.get()},
   };
   const RenderData green_render_data = {.display_id = display->display_id(),
                                         .layers = std::span<const ResolvedLayer>(&green_layer, 1)};
@@ -2437,10 +2479,8 @@ VK_TEST_F(DisplayCompositorPixelTest, EmptySceneLayerTest) {
 
   // Create a display realm and `DisplayCompositor`.
   auto renderer = NewNullRenderer();
-  auto display_compositor = std::make_shared<flatland::DisplayCompositor>(
-      dispatcher(), display_manager_->coordinator_proxy(), renderer,
-      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_pixeltest"),
-      flatland::DisplayCompositorConfig{});
+  auto bundle = CreateCompositor(renderer);
+  auto& display_compositor = bundle.display_compositor;
 
   auto display = display_manager_->default_display();
   const auto kPixelFormat = fuchsia_images2::PixelFormat::kB8G8R8A8;

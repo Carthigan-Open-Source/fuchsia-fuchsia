@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
+#include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/executor.h>
 #include <lib/async_patterns/cpp/dispatcher_bound.h>
 
@@ -114,11 +115,12 @@ class App {
   scheduling::DefaultFrameScheduler frame_scheduler_;
 
   RendererType renderer_type_;
-  // Parsed in `App::App()` so a malformed policy fails fast at Scenic startup,
-  // and logged by `LogConfig()`.
-  // TODO(https://fxbug.dev/580156981): Pass to `ImageImporterImpl` in
-  // `InitializeGraphics()`.
   const flatland::ImageImporterImpl::Config image_importer_config_;
+  // Declared before `display_manager_` and `flatland_compositor_` so the
+  // display-reply dispatcher outlives `CoordinatorProxy`'s `WireSharedClient`
+  // during reverse-order member destruction
+  // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher).
+  async::Loop reply_loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::optional<display::DisplayManager> display_manager_;
   // Callbacks registered in `singleton_display_service_` and `view_tree_snapshotter_`
   // invoke member functions on `input_ownership_evaluator_`, so it must be declared
@@ -133,6 +135,7 @@ class App {
 
   std::unique_ptr<fsl::DeviceWatcher> device_watcher_;
 
+  std::shared_ptr<flatland::ImageImporterImpl> image_importer_;
   std::shared_ptr<allocation::Allocator> allocator_;
 
   std::shared_ptr<flatland::UberStructSystem> uber_struct_system_;

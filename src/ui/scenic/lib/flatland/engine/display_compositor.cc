@@ -9,20 +9,19 @@
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.math/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
-#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
-#include <lib/async/cpp/task.h>
 #include <lib/async/default.h>
 #include <lib/async/time.h>
-#include <lib/fdio/directory.h>
 #include <lib/fidl/cpp/wire/status.h>
 #include <lib/fpromise/promise.h>
-#include <lib/fpromise/single_threaded_executor.h>
-#include <lib/sysmem-version/sysmem-version.h>
 #include <lib/trace/event.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <format>
+#include <memory_resource>
+#include <utility>
 #include <vector>
 
 #include "src/lib/fsl/handles/object_info.h"
@@ -32,851 +31,127 @@
 #include "src/ui/scenic/lib/utils/fidl_array_cast.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/lib/utils/logging.h"
+#include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 namespace flatland {
+
+using allocation::BufferCollectionUsage;
 
 namespace {
 
 // Debugging color used to highlight images that have gone through the GPU rendering path.
 const std::array<float, 4> kGpuRenderingDebugColor = {0.9f, 0.5f, 0.5f, 1.f};
 
-// Creates a duplicate of `token` in `duplicate`.
-// Returns an error string if it fails, otherwise `std::nullopt`.
-std::optional<std::string> DuplicateToken(
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken>& token,
-    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>& duplicate) {
-  fuchsia_sysmem2::BufferCollectionTokenDuplicateSyncRequest dup_sync_request;
-  dup_sync_request.rights_attenuation_masks(std::vector{ZX_RIGHT_SAME_RIGHTS});
-  auto dup_sync_result = token->DuplicateSync(std::move(dup_sync_request));
-  if (dup_sync_result.is_error()) {
-    return std::string("Could not duplicate token - error: ") +
-           dup_sync_result.error_value().FormatDescription();
+bool IsReleasedImageLayer(const ResolvedLayer& layer) {
+  if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+    FX_CHECK(img->image != nullptr);
+    return img->image->released();
   }
-  FX_DCHECK(dup_sync_result.value().tokens().value().size() == 1);
-  duplicate = std::move(dup_sync_result.value().tokens().value()[0]);
-  return std::nullopt;
+  return false;
 }
 
-// Returns a prunable subtree of `token` with `num_new_tokens` children.
-// Returns `std::nullopt` on failure.
-std::optional<std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>>
-CreatePrunableChildren(fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-                       fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-                       const size_t num_new_tokens) {
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollectionTokenGroup> token_group;
-  {
-    auto [client_end, server_end] =
-        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionTokenGroup>::Create();
-    fidl::Arena arena;
-    fidl::OneWayStatus result = fidl::WireCall(token)->CreateBufferCollectionTokenGroup(
-        fuchsia_sysmem2::wire::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest::
-            Builder(arena)
-                .group_request(std::move(server_end))
-                .Build());
-    if (!result.ok()) {
-      FX_LOGS(ERROR) << "Could not create buffer collection token group: "
-                     << result.status_string();
-      return std::nullopt;
-    }
-    token_group.Bind(std::move(client_end));
-  }
-
-  // Create the requested children, then mark all children created and close out `token_group`.
-  {
-    std::vector<zx_rights_t> children_request_rights(num_new_tokens, ZX_RIGHT_SAME_RIGHTS);
-    fuchsia_sysmem2::BufferCollectionTokenGroupCreateChildrenSyncRequest create_children_request;
-    create_children_request.rights_attenuation_masks(std::move(children_request_rights));
-
-    auto create_children_result =
-        token_group->CreateChildrenSync(std::move(create_children_request));
-    if (create_children_result.is_error()) {
-      FX_LOGS(ERROR) << "Could not create buffer collection token group children: "
-                     << create_children_result.error_value().FormatDescription();
-      return std::nullopt;
-    }
-    if (const auto status = token_group->AllChildrenPresent(); status.is_error()) {
-      FX_LOGS(ERROR) << "Could not call AllChildrenPresent: "
-                     << status.error_value().FormatDescription();
-      return std::nullopt;
-    }
-    if (const auto status = token_group->Release(); status.is_error()) {
-      FX_LOGS(ERROR) << "Could not release token group: "
-                     << status.error_value().FormatDescription();
-      return std::nullopt;
-    }
-
-    auto out_tokens = std::move(create_children_result.value().tokens().value());
-    FX_DCHECK(out_tokens.size() == num_new_tokens);
-    return out_tokens;
-  }
-}
-
-// Returns a `BufferCollection` duplicate of `token` with empty constraints set.
-// Since it has the same failure domain as `token`, it can be used to check the status of
-// allocations made from that collection.
-std::optional<fidl::SyncClient<fuchsia_sysmem2::BufferCollection>>
-CreateDuplicateBufferCollectionPtrWithEmptyConstraints(
-    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken>& token) {
-  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token_dup;
-  if (auto error = DuplicateToken(token, token_dup)) {
-    FX_LOGS(ERROR) << *error;
-    return std::nullopt;
-  }
-
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> buffer_collection;
-  {
-    auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
-    fidl::Arena arena;
-    fidl::OneWayStatus result = sysmem_allocator->BindSharedCollection(
-        fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
-            .token(std::move(token_dup))
-            .buffer_collection_request(std::move(server_end))
-            .Build());
-    FX_DCHECK(result.ok());
-    buffer_collection.Bind(std::move(client_end));
-  }
-
-  if (const auto status = buffer_collection->SetConstraints(
-          fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{});
-      status.is_error()) {
-    FX_LOGS(ERROR) << "Could not set constraints: " << status.error_value().FormatDescription();
-    return std::nullopt;
-  }
-
-  return buffer_collection;
-}
-
-// Returns whether `metadata` describes a valid image.
-bool IsValidBufferImage(const allocation::ImageMetadata& metadata) {
-  if (metadata.identifier == display::kInvalidImageId) {
-    FX_LOGS(ERROR) << "ImageMetadata identifier is invalid.";
-    return false;
-  }
-
-  if (metadata.collection_id == allocation::kInvalidId) {
-    FX_LOGS(ERROR) << "ImageMetadata collection ID is invalid.";
-    return false;
-  }
-
-  if (metadata.width == 0 || metadata.height == 0) {
-    FX_LOGS(ERROR) << "ImageMetadata has a null dimension: "
-                   << "(" << metadata.width << ", " << metadata.height << ").";
-    return false;
-  }
-
-  return true;
-}
-
-}  // anonymous namespace
+}  // namespace
 
 DisplayCompositor::DisplayCompositor(async_dispatcher_t* main_dispatcher,
                                      std::shared_ptr<display::CoordinatorProxy> coordinator_proxy,
                                      const std::shared_ptr<Renderer>& renderer,
                                      fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator,
-                                     const DisplayCompositorConfig& config,
-                                     inspect::Node inspect_node)
+                                     std::shared_ptr<EngineImageImporter> image_importer,
+                                     const DisplayCompositorConfig& config)
     : display_coordinator_shared_ptr_(std::move(coordinator_proxy)),
-      display_coordinator_(*display_coordinator_shared_ptr_),
+      display_coordinator_(
+          (FX_CHECK(display_coordinator_shared_ptr_), *display_coordinator_shared_ptr_)),
       renderer_(renderer),
+      image_importer_(std::move(image_importer)),
       release_fence_manager_(main_dispatcher),
       sysmem_allocator_(std::move(sysmem_allocator)),
       main_dispatcher_(main_dispatcher),
-      config_(config),
-      inspect_node_(std::move(inspect_node)) {
+      config_(config) {
   FX_CHECK(main_dispatcher_);
-  FX_DCHECK(renderer_);
-  FX_DCHECK(sysmem_allocator_);
-  FX_DCHECK(display_coordinator_shared_ptr_);
-
-  // Classifies client images (`kClientImage`) by their backend import state (`imported_to_display`
-  // and `imported_to_gpu`).
-  inspect_client_image_usage_node_ =
-      inspect_node_.CreateLazyNode("Client image usage counts", [this] {
-        uint64_t active = 0;
-        ClientImageUsageCounts counts;
-        {
-          std::scoped_lock lock(lock_);
-          counts = released_client_image_counts_;
-          for (const auto& [_, data] : image_import_map_) {
-            if (!data.is_client_image) {
-              continue;
-            }
-            ++active;
-            counts.Add(data);
-          }
-        }
-
-        inspect::Inspector inspector;
-        auto& root = inspector.GetRoot();
-        root.CreateUint("Total imported",
-                        counts.d2d_only + counts.gpu_only + counts.both + counts.unused,
-                        &inspector);
-        root.CreateUint("Active", active, &inspector);
-        root.CreateUint("Direct to display only", counts.d2d_only, &inspector);
-        root.CreateUint("GPU composition (total)", counts.gpu_only + counts.both, &inspector);
-        root.CreateUint("GPU composition only", counts.gpu_only, &inspector);
-        root.CreateUint("Both direct to display and GPU", counts.both, &inspector);
-        root.CreateUint("Unused", counts.unused, &inspector);
-        return fpromise::make_ok_promise(std::move(inspector));
-      });
+  FX_CHECK(renderer_);
+  FX_CHECK(image_importer_);
+  FX_CHECK(sysmem_allocator_.is_valid());
 }
 
 DisplayCompositor::~DisplayCompositor() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  // Release any buffer collections whose release `ReleaseBufferCollection()` deferred while lazy
-  // image imports were still pending.
-  std::vector<allocation::GlobalBufferCollectionId> collections_to_release_from_gpu;
-  {
-    // Acquire `lock_` to access `FXL_GUARDED_BY(lock_)` members and `display_coordinator_`.
-    std::scoped_lock lock(lock_);
-    for (const auto& [collection_id, pending] : pending_collection_releases_) {
-      if (pending.pending_display_imports > 0) {
-        ReleaseDisplayBufferCollection(collection_id);
-      }
-      if (pending.pending_gpu_imports > 0) {
-        collections_to_release_from_gpu.push_back(collection_id);
-      }
-    }
-    pending_collection_releases_.clear();
-    image_import_map_.clear();
-
-    // Destroy all of the display layers.
-    //
-    // TODO(https://fxbug.dev/447261550): this is really bad.  Luckily it doesn't impact production.
-    const fidl::OneWayStatus result = display_coordinator_.raw().sync()->DiscardConfig();
+  // Destroy all of the display layers.
+  //
+  // TODO(https://fxbug.dev/447261550): this is really bad. Luckily it doesn't impact production.
+  const fidl::OneWayStatus discard_result = display_coordinator_.raw().sync()->DiscardConfig();
+  if (!discard_result.ok()) {
+    FX_LOGS(ERROR) << "Failed to call FIDL DiscardConfig method: "
+                   << discard_result.status_string();
+  }
+  for (const auto& [_, data] : display_engine_data_map_) {
+    fidl::OneWayStatus result =
+        display_coordinator_.raw()->DestroyLayer(data.empty_scene_layer.ToFidl());
     if (!result.ok()) {
-      FX_LOGS(ERROR) << "Failed to call FIDL DiscardConfig method: " << result.status_string();
+      FX_LOGS(ERROR) << "Failed to call FIDL DestroyLayer method: " << result.status_string();
     }
-    for (const auto& [_, data] : display_engine_data_map_) {
-      fidl::OneWayStatus result =
-          display_coordinator_.raw()->DestroyLayer(data.empty_scene_layer.ToFidl());
+    for (const display::LayerId& layer : data.layers) {
+      result = display_coordinator_.raw()->DestroyLayer(layer.ToFidl());
       if (!result.ok()) {
         FX_LOGS(ERROR) << "Failed to call FIDL DestroyLayer method: " << result.status_string();
       }
-      for (const display::LayerId& layer : data.layers) {
-        result = display_coordinator_.raw()->DestroyLayer(layer.ToFidl());
-        if (!result.ok()) {
-          FX_LOGS(ERROR) << "Failed to call FIDL DestroyLayer method: " << result.status_string();
-        }
-      }
-      for (const auto& event_data : data.frame_event_datas) {
-        result = display_coordinator_.raw()->ReleaseEvent(event_data.wait_id.ToFidl());
-        if (!result.ok()) {
-          FX_LOGS(ERROR) << "Failed to call FIDL ReleaseEvent on wait event ("
-                         << event_data.wait_id.value() << "): " << result.status_string();
-        }
+    }
+    for (const auto& event_data : data.frame_event_datas) {
+      result = display_coordinator_.raw()->ReleaseEvent(event_data.wait_id.ToFidl());
+      if (!result.ok()) {
+        FX_LOGS(ERROR) << "Failed to call FIDL ReleaseEvent on wait event ("
+                       << event_data.wait_id.value() << "): " << result.status_string();
       }
     }
-  }
-  for (const allocation::GlobalBufferCollectionId collection_id : collections_to_release_from_gpu) {
-    renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kClientImage);
   }
 
   // TODO(https://fxbug.dev/42063495): Release `render_targets` and `protected_render_targets`
   // collections and images.
 }
 
-fpromise::promise<> DisplayCompositor::ImportBufferCollection(
-    allocation::GlobalBufferCollectionId collection_id,
-    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
-    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> renderer_token,
-    BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) {
+void DisplayCompositor::PrepareLayersForGpuComposition(std::vector<ResolvedLayer>& layers) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ImportBufferCollection");
-  FX_DCHECK(usage == BufferCollectionUsage::kClientImage)
-      << "Expected default buffer collection usage";
 
-  // We want to achieve one of two outcomes:
-  // 1. Allocate buffer that is compatible with both the renderer and the display
-  // or, if that fails,
-  // 2. Allocate a buffer that is only compatible with the renderer.
-  // To do this we create two prunable children of the renderer token, one with display constraints
-  // and one with no constraints. Only one of these children will be chosen during sysmem
-  // negotiations.
-  // Resulting tokens:
-  // * `renderer_token`
-  // . * `token_group`
-  // . . * `display_token` (+ duplicate with no constraints to check allocation with, created below)
-  // . . * Empty token
-  fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> display_token;
-  if (auto prunable_tokens = CreatePrunableChildren(sysmem_allocator, renderer_token,
-                                                    /*num_new_tokens*/ 2)) {
-    // Display+Renderer should have higher priority than Renderer only.
-    display_token.Bind(std::move(prunable_tokens->at(0)));
+  // Drop layers whose image was released by `ReleaseImageImmediately()` or
+  // `ReleaseImageImmediately2()`. One read on the main thread suffices; see the class comment on
+  // `EngineImageImporter` (image_import/DESIGN.md#frame,
+  // image_import/DESIGN.md#trusted-on-main).
+  const uint64_t dropped_released_layers = std::erase_if(layers, IsReleasedImageLayer);
+  TRACE_COUNTER("gfx", "Scenic dropped released layers", 0, "count",
+                TA_UINT64(dropped_released_layers));
 
-    // We close the second token without setting any constraints. If this gets chosen during sysmem
-    // negotiations then the allocated buffers are display-incompatible and we don't need to keep a
-    // reference to them here.
-    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> empty_token(
-        std::move(prunable_tokens->at(1)));
-    if (const auto status = empty_token->Release(); status.is_error()) {
-      FX_LOGS(ERROR) << "Could not close token: " << status.error_value().FormatDescription();
-    }
-  } else {
-    return fpromise::make_error_promise();
-  }
-
-  // Set renderer constraints.
-  // TODO(https://fxbug.dev/488038340): Parallelise setting the renderer and display constraints.
-  return renderer_
-      ->ImportBufferCollection(collection_id, sysmem_allocator, std::move(renderer_token), usage,
-                               size)
-      .or_else([] {
-        FX_LOGS(ERROR) << "Renderer could not import buffer collection";
-        return fpromise::error();
-      })
-      // This `and_then` handles the case where the renderer successfully imported the buffer
-      // collection. It attempts to import the buffer collection into the display coordinator.
-      .and_then([this, collection_id,
-                 display_token = std::move(display_token)]() mutable -> fpromise::result<> {
-        if (!config_.enable_direct_to_display) {
-          // Forced fallback to using the renderer; don't attempt direct-to-display.
-          // Close `display_token` without importing it to the display coordinator.
-          if (const auto status = display_token->Release(); status.is_error()) {
-            FX_LOGS(ERROR) << "Could not close token: " << status.error_value().FormatDescription();
-          }
-          return fpromise::ok();
-        }
-
-        // Create a `BufferCollectionPtr` from a duplicate of `display_token` with which to later
-        // check if buffers allocated from the `BufferCollection` are display-compatible.
-        auto collection_ptr = CreateDuplicateBufferCollectionPtrWithEmptyConstraints(
-            sysmem_allocator_, display_token);
-        if (!collection_ptr.has_value()) {
-          return fpromise::error();
-        }
-
-        std::scoped_lock lock(lock_);
-        {
-          const auto [_, success] =
-              display_buffer_collection_ptrs_.emplace(collection_id, std::move(*collection_ptr));
-          FX_DCHECK(success);
-        }
-
-        // Import the buffer collection into the display coordinator, setting display constraints.
-        fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> natural_display_token =
-            display_token.TakeClientEnd();
-        bool import_success = ImportBufferCollectionToDisplayCoordinator(
-            collection_id, std::move(natural_display_token),
-            fuchsia_hardware_display_types::wire::ImageBufferUsage{
-                .tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear,
-            });
-        if (!import_success) {
-          return fpromise::error();
-        }
-        return fpromise::ok();
-      });
-}
-
-void DisplayCompositor::ReleaseDisplayBufferCollection(
-    const allocation::GlobalBufferCollectionId collection_id) {
-  FX_DCHECK(display_coordinator_.is_valid());
-  const display::WireBufferCollectionId display_collection_id =
-      display::ToDisplayFidlBufferCollectionId(collection_id);
-  const fidl::OneWayStatus result =
-      display_coordinator_.raw().sync()->ReleaseBufferCollection(display_collection_id);
-  if (!result.ok()) {
-    FX_LOGS(ERROR) << "Failed to call FIDL ReleaseBufferCollection method: "
-                   << result.status_string();
-  }
-  display_buffer_collection_ptrs_.erase(collection_id);
-  buffer_collection_supports_display_.erase(collection_id);
-  buffer_collection_tiling_type_map_.erase(collection_id);
-  buffer_collection_metadata_map_.erase(collection_id);
-}
-
-void DisplayCompositor::OnPendingDisplayImportResolved(
-    const allocation::GlobalBufferCollectionId collection_id) {
-  auto it = pending_collection_releases_.find(collection_id);
-  if (it == pending_collection_releases_.end()) {
-    return;
-  }
-  FX_DCHECK(it->second.pending_display_imports > 0);
-  if (--it->second.pending_display_imports == 0) {
-    ReleaseDisplayBufferCollection(collection_id);
-    if (it->second.pending_gpu_imports == 0) {
-      pending_collection_releases_.erase(it);
-    }
-  }
-}
-
-bool DisplayCompositor::OnPendingGpuImportResolved(
-    const allocation::GlobalBufferCollectionId collection_id) {
-  auto it = pending_collection_releases_.find(collection_id);
-  if (it == pending_collection_releases_.end()) {
-    return false;
-  }
-  FX_DCHECK(it->second.pending_gpu_imports > 0);
-  if (--it->second.pending_gpu_imports == 0) {
-    if (it->second.pending_display_imports == 0) {
-      pending_collection_releases_.erase(it);
-    }
-    return true;
-  }
-  return false;
-}
-
-void DisplayCompositor::ReleaseBufferCollection(
-    const allocation::GlobalBufferCollectionId collection_id, const BufferCollectionUsage usage) {
-  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ReleaseBufferCollection");
-  FX_DCHECK(usage == BufferCollectionUsage::kClientImage);
-
-  // If any images belonging to this collection still have pending lazy imports, defer releasing the
-  // collection from the display coordinator and/or GPU renderer until those pending imports are
-  // either executed or dropped in `ReleaseBufferImage()`.
-  bool release_from_gpu_now = false;
-  {
-    std::scoped_lock lock(lock_);
-    size_t pending_display_imports = 0;
-    size_t pending_gpu_imports = 0;
-    for (const auto& [_, data] : image_import_map_) {
-      if (data.metadata.collection_id == collection_id) {
-        if (data.pending_display_import) {
-          ++pending_display_imports;
-        }
-        if (data.pending_gpu_import) {
-          ++pending_gpu_imports;
-        }
-      }
-    }
-
-    if (pending_display_imports == 0) {
-      ReleaseDisplayBufferCollection(collection_id);
-    }
-    release_from_gpu_now = (pending_gpu_imports == 0);
-
-    if (pending_display_imports > 0 || pending_gpu_imports > 0) {
-      pending_collection_releases_[collection_id] = PendingCollectionRelease{
-          .pending_display_imports = pending_display_imports,
-          .pending_gpu_imports = pending_gpu_imports,
-      };
-    }
-  }
-
-  if (release_from_gpu_now) {
-    renderer_->ReleaseBufferCollection(collection_id, usage);
-  }
-}
-
-bool DisplayCompositor::IsDisplaySupported(
-    const allocation::GlobalBufferCollectionId collection_id) const {
-  const auto it = buffer_collection_supports_display_.find(collection_id);
-  return it != buffer_collection_supports_display_.end() && it->second;
-}
-
-fpromise::result<> DisplayCompositor::EnsureCollectionDisplaySupportDetermined(
-    const allocation::GlobalBufferCollectionId collection_id) {
-  const bool display_support_already_set =
-      buffer_collection_supports_display_.contains(collection_id);
-
-  // When display composition is disabled, the only images that should be imported by the
-  // display are the framebuffers, and their display support is already set in `AddDisplay()`
-  // (instead of below). For every other image with display composition off mode we can early
-  // exit without inserting an entry into `buffer_collection_supports_display_`.
-  if (!config_.enable_direct_to_display && !IsDisplaySupported(collection_id)) {
-    return fpromise::ok();
-  }
-
-  if (!display_support_already_set) {
-    // TODO(https://fxbug.dev/386263977): this makes blocking FIDL calls while `lock_` is
-    // held. This isn't great, because means that a Flatland session thread can block the
-    // render thread.
-    const auto token_it = display_buffer_collection_ptrs_.find(collection_id);
-    if (token_it == display_buffer_collection_ptrs_.end()) {
-      FX_LOGS(ERROR) << "Display buffer collection token not found for collection ID "
-                     << collection_id;
-      return fpromise::error();
-    }
-
-    const auto check_status = token_it->second->CheckAllBuffersAllocated();
-    if (check_status.is_error()) {
-      // If sysmem has not finished allocating the collection yet (`Error::kPending`), fail this
-      // `ImportBufferImage()` call without consuming the token or caching `false` so a subsequent
-      // call after allocation completes can still use the display.
-      if (check_status.error_value().is_domain_error() &&
-          check_status.error_value().domain_error() == fuchsia_sysmem2::Error::kPending) {
-        FX_LOGS(ERROR) << "Buffers have not been allocated yet for collection ID " << collection_id;
-        return fpromise::error();
-      }
-
-      // Otherwise the display token was pruned during sysmem negotiation, meaning the collection
-      // is not display-compatible.
-      auto token = std::move(token_it->second);
-      display_buffer_collection_ptrs_.erase(token_it);
-      auto release_status = token->Release();
-      (void)release_status;
-      buffer_collection_supports_display_[collection_id] = false;
-      return fpromise::ok();
-    }
-
-    auto token = std::move(token_it->second);
-    display_buffer_collection_ptrs_.erase(token_it);
-
-    auto wait_result = token->WaitForAllBuffersAllocated();
-    auto release_status = token->Release();
-    (void)release_status;
-    FX_DCHECK(wait_result.is_ok())
-        << "WaitForAllBuffersAllocated failed: " << wait_result.error_value().FormatDescription();
-
-    const auto& collection_info = wait_result.value().buffer_collection_info().value();
-    const auto& image_constraints =
-        collection_info.settings().value().image_format_constraints().value();
-    buffer_collection_supports_display_[collection_id] = true;
-    buffer_collection_tiling_type_map_[collection_id] =
-        display::BufferCollectionPixelFormatToImageTilingType(
-            image_constraints.pixel_format_modifier().value());
-
-    DisplayBufferCollectionMetadata metadata_info{
-        .vmo_count = collection_info.buffers().has_value()
-                         ? static_cast<uint32_t>(collection_info.buffers()->size())
-                         : 0u,
-    };
-    if (image_constraints.min_size().has_value()) {
-      metadata_info.min_size = image_constraints.min_size().value();
-    }
-    if (image_constraints.max_size().has_value()) {
-      metadata_info.max_size = image_constraints.max_size().value();
-    }
-    buffer_collection_metadata_map_[collection_id] = metadata_info;
-  }
-
-  return fpromise::ok();
-}
-
-std::optional<uint32_t> DisplayCompositor::ImportBufferImageToDisplayCoordinator(
-    const allocation::ImageMetadata& metadata) {
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ImportBufferImageToDisplayCoordinator");
-  FX_DCHECK(display_coordinator_.is_valid());
-
-  const allocation::GlobalBufferCollectionId collection_id = metadata.collection_id;
-  if (EnsureCollectionDisplaySupportDetermined(collection_id).is_error()) {
-    return std::nullopt;
-  }
-
-  if (!IsDisplaySupported(collection_id)) {
-    return std::nullopt;
-  }
-
-  // TODO(https://fxbug.dev/42150686): Pixel format (and hence tiling type) should be ignored
-  // when using sysmem. We do not want to have to deal with this default image format. Work
-  // was in progress to address this, but is currently stalled: see fxr/716543.
-  FX_DCHECK(buffer_collection_tiling_type_map_.contains(collection_id));
-  const uint32_t image_tiling_type = buffer_collection_tiling_type_map_.at(collection_id);
-
-  const auto image_extent = types::Extent2({.width = static_cast<int32_t>(metadata.width),
-                                            .height = static_cast<int32_t>(metadata.height)});
-  const display::WireBufferCollectionId display_collection_id =
-      display::ToDisplayFidlBufferCollectionId(collection_id);
-
-  zx::result<> result =
-      display_coordinator_.ImportImage(image_extent, image_tiling_type, display_collection_id,
-                                       metadata.vmo_index, metadata.identifier);
-  if (result.is_ok()) {
-    return image_tiling_type;
-  }
-
-  FX_LOGS(WARNING) << "Display coordinator could not import image " << metadata.identifier << ": "
-                   << result.status_string();
-  return std::nullopt;
-}
-
-fpromise::promise<> DisplayCompositor::ImportBufferImageToRenderer(
-    const allocation::ImageMetadata& metadata, const BufferCollectionUsage usage) {
-  return renderer_->ImportBufferImage(metadata, usage).or_else([] {
-    FX_LOGS(ERROR) << "Renderer could not import image.";
-    return fpromise::error();
-  });
-}
-
-void DisplayCompositor::EnsureGpuImagesImported(std::span<const ResolvedLayer> layers) {
-  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  std::scoped_lock lock(lock_);
-  EnsureGpuImagesImportedLocked(layers);
-}
-
-void DisplayCompositor::EnsureGpuImagesImportedLocked(std::span<const ResolvedLayer> layers) {
-  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  // Runs on the main thread only (`main_dispatcher_`). Calling `ImportBufferImageToRenderer()` and
-  // `renderer_->ReleaseBufferCollection()` while holding `lock_` is safe against lock-order
-  // inversion because `Renderer` implementations never acquire `DisplayCompositor::lock_`. Hold
-  // time is bounded because each image's lazy GPU import runs at most once.
+  utils::PmrStackArena<8192> arena;
+  std::pmr::vector<ImportedImage*> raw_images(arena.resource());
+  raw_images.reserve(layers.size());
   for (const auto& layer : layers) {
-    if (std::holds_alternative<ResolvedLayer::ImageContent>(layer.content)) {
-      const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
-      if (auto it = image_import_map_.find(image.image_id);
-          it != image_import_map_.end() && it->second.pending_gpu_import) {
-        it->second.pending_gpu_import = false;
-        auto result = fpromise::run_single_threaded(
-            ImportBufferImageToRenderer(it->second.metadata, BufferCollectionUsage::kClientImage));
-        it->second.imported_to_gpu = result.is_ok();
-        if (OnPendingGpuImportResolved(it->second.metadata.collection_id)) {
-          renderer_->ReleaseBufferCollection(it->second.metadata.collection_id,
-                                             BufferCollectionUsage::kClientImage);
-        }
-      }
+    if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+      raw_images.push_back(img->image);
     }
   }
-}
-
-fpromise::promise<> DisplayCompositor::ImportBufferImage(const allocation::ImageMetadata& metadata,
-                                                         const BufferCollectionUsage usage) {
-  // Called from main thread or Flatland threads.
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ImportBufferImage");
-
-  if (!IsValidBufferImage(metadata)) {
-    return fpromise::make_error_promise();
-  }
-
-  // Non-client images are compositor render targets (`kRenderTarget`), allocated in
-  // `AllocateDisplayRenderTargets()` and used on every GPU-composited frame by both the renderer
-  // and the display coordinator, so they are imported eagerly.
-  if (usage != BufferCollectionUsage::kClientImage) {
-    return ImportBufferImageToRenderer(metadata, usage)
-        .and_then([this, metadata]() -> fpromise::result<> {
-          bool display_import_failed = false;
-          {
-            std::scoped_lock lock(lock_);
-            if (const auto tiling_type = ImportBufferImageToDisplayCoordinator(metadata)) {
-              image_import_map_[metadata.identifier] = ImageImportData{
-                  .metadata = metadata,
-                  .imported_to_display = true,
-                  .imported_to_gpu = true,
-                  .tiling_type = *tiling_type,
-              };
-            } else {
-              display_import_failed = true;
-            }
-          }
-          if (display_import_failed) {
-            renderer_->ReleaseBufferImage(metadata.identifier);
-            return fpromise::error();
-          }
-          return fpromise::ok();
-        });
-  }
-
-  {
-    std::scoped_lock lock(lock_);
-    if (EnsureCollectionDisplaySupportDetermined(metadata.collection_id).is_error()) {
-      return fpromise::make_error_promise();
-    }
-
-    if (IsDisplaySupported(metadata.collection_id)) {
-      if (const auto metadata_it = buffer_collection_metadata_map_.find(metadata.collection_id);
-          metadata_it != buffer_collection_metadata_map_.end()) {
-        const DisplayBufferCollectionMetadata& collection_metadata = metadata_it->second;
-        if (metadata.vmo_index >= collection_metadata.vmo_count) {
-          FX_LOGS(ERROR) << "ImportBufferImage vmo_index " << metadata.vmo_index
-                         << " is out of bounds (vmo_count=" << collection_metadata.vmo_count
-                         << ").";
-          return fpromise::make_error_promise();
-        }
-        if (metadata.width < collection_metadata.min_size.width() ||
-            metadata.height < collection_metadata.min_size.height() ||
-            metadata.width > collection_metadata.max_size.width() ||
-            metadata.height > collection_metadata.max_size.height()) {
-          FX_LOGS(ERROR) << "ImportBufferImage dimensions (" << metadata.width << ", "
-                         << metadata.height << ") are outside allocated bounds [("
-                         << collection_metadata.min_size.width() << ", "
-                         << collection_metadata.min_size.height() << "), ("
-                         << collection_metadata.max_size.width() << ", "
-                         << collection_metadata.max_size.height() << ")].";
-          return fpromise::make_error_promise();
-        }
-      }
-
-      image_import_map_[metadata.identifier] = ImageImportData{
-          .metadata = metadata,
-          .pending_display_import = true,
-          .pending_gpu_import = true,
-          .imported_to_gpu = false,
-          .is_client_image = true,
-      };
-      return fpromise::make_ok_promise();
-    }
-
-    // If direct-to-display is disabled or the buffer collection does not support display
-    // composition, the image will always be composited on the GPU, so import it on the GPU
-    // immediately. Record the entry before calling `ImportBufferImageToRenderer()` so that a
-    // `ReleaseBufferImage()` call before the returned promise's continuation runs can release the
-    // image and erase the entry instead of leaving a stale entry behind.
-    image_import_map_[metadata.identifier] = ImageImportData{
-        .metadata = metadata,
-        .imported_to_gpu = true,
-        .is_client_image = true,
-    };
-  }
-
-  return ImportBufferImageToRenderer(metadata, usage).or_else([this, id = metadata.identifier] {
-    std::scoped_lock lock(lock_);
-    image_import_map_.erase(id);
-    return fpromise::error();
-  });
-}
-
-void DisplayCompositor::ReleaseBufferImage(const allocation::GlobalImageId image_id) {
-  // Called from main thread or Flatland threads.
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ReleaseBufferImage");
-  FX_DCHECK(image_id != allocation::kInvalidImageId);
-
-  bool should_release_from_gpu = false;
-  std::optional<allocation::GlobalBufferCollectionId> collection_to_release_from_gpu;
-  {
-    std::scoped_lock lock(lock_);
-    if (auto it = image_import_map_.find(image_id); it != image_import_map_.end()) {
-      const allocation::GlobalBufferCollectionId collection_id = it->second.metadata.collection_id;
-      const bool had_pending_display_import = it->second.pending_display_import;
-      const bool had_pending_gpu_import = it->second.pending_gpu_import;
-
-      if (it->second.is_client_image) {
-        released_client_image_counts_.Add(it->second);
-      }
-
-      should_release_from_gpu = it->second.imported_to_gpu;
-      if (it->second.imported_to_display) {
-        FX_DCHECK(display_coordinator_.is_valid());
-        display_coordinator_.ReleaseImage(display::ImageId(image_id));
-      }
-      image_import_map_.erase(it);
-
-      if (had_pending_display_import) {
-        OnPendingDisplayImportResolved(collection_id);
-      }
-      if (had_pending_gpu_import && OnPendingGpuImportResolved(collection_id)) {
-        collection_to_release_from_gpu = collection_id;
-      }
-    }
-  }
-
-  if (should_release_from_gpu) {
-    renderer_->ReleaseBufferImage(image_id);
-  }
-  if (collection_to_release_from_gpu) {
-    // `ReleaseBufferImage()` may be called from a Flatland session thread, whereas
-    // `Renderer::ReleaseBufferCollection()` must run on `main_dispatcher_` (`VkRenderer`
-    // DCHECKs this).
-    if (main_dispatcher_ == async_get_default_dispatcher()) {
-      renderer_->ReleaseBufferCollection(*collection_to_release_from_gpu,
-                                         BufferCollectionUsage::kClientImage);
-    } else {
-      async::PostTask(main_dispatcher_, [renderer = renderer_,
-                                         collection_id = *collection_to_release_from_gpu]() {
-        renderer->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kClientImage);
-      });
-    }
-  }
+  std::pmr::vector<ImportedImage*> unique_images(arena.resource());
+  DeduplicateImages(raw_images, unique_images);
+  image_importer_->PrepareForGpuComposition(unique_images);
 }
 
 void DisplayCompositor::SetDisplayLayers(const display::DisplayId display_id,
-                                         const std::span<display::LayerId>& layers) {
+                                         std::span<const display::LayerId> layers) {
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::SetDisplayLayers");
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(display_coordinator_.is_valid());
 
-  // Set all of the layers for each of the images on the display.
   display_coordinator_.SetDisplayLayers(display_id, layers);
 }
 
 void DisplayCompositor::SetEmptySceneDisplayLayers(const display::DisplayId display_id,
                                                    DisplayEngineData& data) {
   // The color config is set every time the layer is shown, not only once when the display is
-  // added: if the config that shows it fails, the proxy discards the layer's draft config.  Setting
+  // added: if the config that shows it fails, the proxy discards the layer's draft config. Setting
   // an unchanged config sends no FIDL call.
   display_coordinator_.SetLayerColorConfig(
       data.empty_scene_layer,
       {.format = fuchsia_images2::PixelFormat::kB8G8R8A8, .bytes = {0, 0, 0, 255, 0, 0, 0, 0}},
       data.empty_scene_destination);
-  SetDisplayLayers(display_id, std::span(&data.empty_scene_layer, 1));
-}
-
-bool DisplayCompositor::SetRenderDataOnDisplay(const RenderData& data) {
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::SetRenderDataOnDisplay", "display_id",
-                 data.display_id.value(), "rectangle_count", data.layers.size());
-
-  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  const uint32_t num_layers = static_cast<uint32_t>(data.layers.size());
-
-  DisplayEngineData& display_engine_data = display_engine_data_map_.at(data.display_id);
-
-  // If the display doesn't support any layers, we cannot composite anything to it,
-  // not even an empty scene or GPU fallback image.
-  if (display_engine_data.max_layer_count == 0) {
-    TRACE_INSTANT("gfx", "scenic_d2d_failed: no hardware layers available", TRACE_SCOPE_THREAD);
-    FLATLAND_VERBOSE_LOG << "SetRenderDataOnDisplay() failed: display " << data.display_id.value()
-                         << " supports 0 layers.";
-    return false;
-  }
-
-  // Proactively fallback to GPU composition if the number of layers exceeds the hardware limit.
-  if (num_layers > display_engine_data.max_layer_count) {
-    TRACE_INSTANT("gfx", "scenic_d2d_failed: too few hardware layers available",
-                  TRACE_SCOPE_THREAD);
-    FLATLAND_VERBOSE_LOG << "SetRenderDataOnDisplay() falling back to GPU: "
-                         << "requested layers (" << num_layers << ") exceeds limit ("
-                         << display_engine_data.max_layer_count << ") for display "
-                         << data.display_id.value();
-    return false;
-  }
-
-  if (num_layers == 0) {
-    SetEmptySceneDisplayLayers(data.display_id, display_engine_data);
-    return true;
-  }
-
-  // Since we map 1 image to 1 layer, if there are more images than layers available for
-  // the given display, then they cannot be directly composited to the display in hardware.
-  std::vector<display::LayerId>& layers = display_engine_data.layers;
-  if (layers.size() < num_layers) {
-    TRACE_INSTANT("gfx", "scenic_d2d_failed: insufficient layers available", TRACE_SCOPE_THREAD);
-    FLATLAND_VERBOSE_LOG << "SetRenderDataOnDisplay() failed: insufficient layers available.";
-    return false;
-  }
-
-  // We only set as many layers as needed for the images we have.
-  SetDisplayLayers(data.display_id, std::span{layers.data(), num_layers});
-
-  for (uint32_t i = 0; i < num_layers; i++) {
-    const auto& layer = data.layers[i];
-    if (std::holds_alternative<ResolvedLayer::ImageContent>(layer.content)) {
-      const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
-      const allocation::GlobalImageId image_id = image.image_id;
-      const auto it = image_import_map_.find(image_id);
-      if (it != image_import_map_.end() && it->second.pending_display_import) {
-        it->second.pending_display_import = false;
-        if (const auto tiling_type = ImportBufferImageToDisplayCoordinator(it->second.metadata)) {
-          it->second.imported_to_display = true;
-          it->second.tiling_type = *tiling_type;
-        }
-        OnPendingDisplayImportResolved(it->second.metadata.collection_id);
-      }
-      if (it != image_import_map_.end() && it->second.imported_to_display) {
-        ApplyLayerImage(layers[i], layer, /*wait_id=*/display::kInvalidEventId);
-      } else {
-        // TODO(https://fxbug.dev/496160334): Previously, the only way this could happen is if the
-        // image couldn't be displayed directly by the display driver (e.g. for formats that Vulkan
-        // can handle, but not the display driver).
-        TRACE_INSTANT("gfx", "scenic_d2d_failed: image not imported for direct-display",
-                      TRACE_SCOPE_THREAD);
-        FLATLAND_VERBOSE_LOG
-            << "SetRenderDataOnDisplay() failed: image not imported for direct-display.";
-        return false;
-      }
-    } else {
-      const auto& solid_color = std::get<ResolvedLayer::SolidColorContent>(layer.content);
-      const std::array<float, 4> final_color = {
-          solid_color.color[0] * layer.multiply_color[0],
-          solid_color.color[1] * layer.multiply_color[1],
-          solid_color.color[2] * layer.multiply_color[2],
-          solid_color.color[3] * layer.multiply_color[3],
-      };
-      ApplyLayerColor(layers[i], layer.geometry, final_color, layer.blend_mode);
-    }
-  }
-
-  return true;
+  SetDisplayLayers(display_id, std::span<const display::LayerId>(&data.empty_scene_layer, 1));
 }
 
 void DisplayCompositor::ApplyLayerColor(const display::LayerId& layer_id, const SrcToDest& geometry,
@@ -885,9 +160,8 @@ void DisplayCompositor::ApplyLayerColor(const display::LayerId& layer_id, const 
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(display_coordinator_.is_valid());
 
-  // We have to convert `color`, the solid color already multiplied by the layer's multiply color,
-  // from an array of normalized floating point values to an unnormalized array of `uint8_t`s in
-  // the range 0-255.
+  // Convert `color`, the solid color already multiplied by the layer's multiply color, from
+  // normalized floats to `uint8_t`s in [0, 255].
   //
   // A `kReplace` fill writes its premultiplied RGB without blending, so nothing below it shows
   // through, and the alpha it leaves in the output is not displayed. Sending alpha 0xff therefore
@@ -916,92 +190,82 @@ void DisplayCompositor::ApplyLayerColor(const display::LayerId& layer_id, const 
   display_coordinator_.SetLayerColorConfig(
       layer_id, {.format = fuchsia_images2::PixelFormat::kB8G8R8A8, .bytes = color_bytes},
       display_destination);
-
-// TODO(https://fxbug.dev/42056054): Currently, not all display hardware supports the ability to
-// set either the position or the alpha on a color layer, as color layers are not primary
-// layers. There exist hardware that require a color layer to be the backmost layer and to be
-// the size of the entire display. This means that for the time being, we must rely on GPU
-// composition for solid color rects.
-//
-// There is the option of assigning a 1x1 image with the desired color to a standard image layer,
-// as a way of mimicking color layers (and this is what is done in the GPU path as well) --
-// however, not all hardware supports images with sizes that differ from the destination size of
-// the rect. So implementing that solution on the display path as well is problematic.
-#if 0
-  const auto [src, dst] = DisplaySrcDstFrames::New(geometry);
-
-  display_coordinator_.SetLayerPrimaryPosition(
-      layer_id, geometry.transform, src, dst);
-
-  const fuchsia_hardware_display_types::AlphaMode alpha_mode =
-      image.blend_mode.ToDisplayAlphaMode();
-  display_coordinator_.SetLayerPrimaryAlpha(layer_id, image.blend_mode, image.multiply_color[3]);
-#endif
 }
 
-void DisplayCompositor::ApplyLayerImage(const display::LayerId& layer_id,
-                                        const ResolvedLayer& layer,
-                                        const display::EventId& wait_id) {
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyLayerImage");
+void DisplayCompositor::StageLayerPrimaryLayout(const display::LayerId& layer_id,
+                                                const ResolvedLayer& layer,
+                                                const uint32_t tiling_type) {
+  TRACE_DURATION("gfx", "flatland::DisplayCompositor::StageLayerPrimaryLayout");
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(display_coordinator_.is_valid());
   FX_DCHECK(std::holds_alternative<ResolvedLayer::ImageContent>(layer.content));
 
   const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
-
   const auto [src, dst] = DisplaySrcDstFrames::New(layer.geometry);
   FX_DCHECK(src.width() && src.height()) << "Source frame cannot be empty.";
   FX_DCHECK(dst.width() && dst.height()) << "Destination frame cannot be empty.";
 
-  const auto it = image_import_map_.find(image.image_id);
-  FX_DCHECK(it != image_import_map_.end() && it->second.imported_to_display);
-  const uint32_t image_tiling_type = it->second.tiling_type;
   const types::Extent2 image_extent(
       {.width = static_cast<int32_t>(image.width), .height = static_cast<int32_t>(image.height)});
-  display_coordinator_.SetLayerPrimaryConfig(layer_id, image_extent, image_tiling_type);
-
+  display_coordinator_.SetLayerPrimaryConfig(layer_id, image_extent, tiling_type);
   display_coordinator_.SetLayerPrimaryPosition(layer_id, layer.geometry.transform, src, dst);
-
   display_coordinator_.SetLayerPrimaryAlpha(layer_id, layer.blend_mode, layer.multiply_color[3]);
+}
 
-  // Set the imported image on the layer.
+void DisplayCompositor::ApplyLayerImage(const display::LayerId& layer_id,
+                                        const ResolvedLayer& layer, const uint32_t tiling_type,
+                                        const display::EventId& wait_id) {
+  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyLayerImage");
+  StageLayerPrimaryLayout(layer_id, layer, tiling_type);
+  const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
   display_coordinator_.SetLayerImage(layer_id, display::ImageId(image.image_id), wait_id);
 }
 
-zx::result<> DisplayCompositor::ApplyConfig(uint64_t frame_number, uint64_t trace_flow_id) {
-  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  FX_DCHECK(display_coordinator_.is_valid());
-
-  display::WireConfigStamp config_stamp = next_config_stamp_;
+display::WireConfigStamp DisplayCompositor::NextConfigStamp() {
+  const display::WireConfigStamp config_stamp = next_config_stamp_;
   next_config_stamp_ = display::WireConfigStamp(next_config_stamp_.value + 1);
+  return config_stamp;
+}
 
-  FLATLAND_VERBOSE_LOG << "DisplayCompositor::ApplyConfig() config_stamp=" << config_stamp.value;
-
-  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyConfig");
-  fidl::Arena arena;
-
-  auto result = display_coordinator_.ApplyConfig(config_stamp);
-  if (result.is_error()) {
-    return result;
-  }
-
+void DisplayCompositor::RecordPendingConfig(const display::WireConfigStamp config_stamp,
+                                            const uint64_t frame_number,
+                                            const uint64_t trace_flow_id) {
   pending_apply_configs_.push_back({
       .config_stamp = config_stamp,
       .frame_number = frame_number,
       .trace_flow_id = trace_flow_id,
   });
-  return fit::ok();
 }
 
-bool DisplayCompositor::PerformGpuComposition(
+zx::result<display::WireConfigStamp> DisplayCompositor::ApplyConfig(uint64_t frame_number,
+                                                                    uint64_t trace_flow_id) {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  FX_DCHECK(display_coordinator_.is_valid());
+
+  const display::WireConfigStamp config_stamp = NextConfigStamp();
+
+  FLATLAND_VERBOSE_LOG << "DisplayCompositor::ApplyConfig() config_stamp=" << config_stamp.value;
+
+  TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyConfig");
+  auto result = display_coordinator_.ApplyConfig(config_stamp);
+  if (result.is_error()) {
+    return result.take_error();
+  }
+
+  RecordPendingConfig(config_stamp, frame_number, trace_flow_id);
+  return zx::ok(config_stamp);
+}
+
+std::optional<display::WireConfigStamp> DisplayCompositor::PerformGpuComposition(
     const uint64_t frame_number, const uint64_t trace_flow_id,
     const zx::time_monotonic presentation_time, std::span<const RenderData> render_data_list,
     std::vector<zx::event> release_fences, std::vector<zx::counter> release_counters,
-    std::vector<zx::counter> present_fences, scheduling::FramePresentedCallback callback) {
+    std::vector<zx::counter> present_fences, scheduling::FramePresentedCallback callback,
+    OmittedLayerTracker::ReasonCounts* out_omitted_counts) {
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::PerformGpuComposition");
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   // Create an event that will be signaled when the final display's content has finished
-  // rendering; it will be passed into `release_fence_manager_.OnGpuCompositedFrame()`.  If there
+  // rendering; it will be passed into `release_fence_manager_.OnGpuCompositedFrame()`. If there
   // are multiple displays which require GPU-composited content, we pass this event to be signaled
   // when the final display's content has finished rendering (thus guaranteeing that all previous
   // content has also finished rendering).
@@ -1024,7 +288,7 @@ bool DisplayCompositor::PerformGpuComposition(
           render_data.display_id, kDefaultColorConversionOffsets,
           kDefaultColorConversionCoefficients, kDefaultColorConversionOffsets);
       // TODO(https://fxbug.dev/449801667): investigate whether making this call here can cause
-      // problems when GPU composition fails.  This is not a high priority issue, because we
+      // problems when GPU composition fails. This is not a high priority issue, because we
       // generally rely on GPU composition succeeding.
       cc_state_machine_.DisplayCleared();
     }
@@ -1032,30 +296,28 @@ bool DisplayCompositor::PerformGpuComposition(
     if (display_engine_data.vmo_count == 0) {
       FX_LOGS(WARNING) << "No VMOs were created when creating display "
                        << render_data.display_id.value() << ".";
-      return false;
+      return std::nullopt;
     }
-
-    EnsureGpuImagesImportedLocked(render_data.layers);
 
     const uint32_t curr_vmo = display_engine_data.curr_vmo;
     display_engine_data.curr_vmo =
         (display_engine_data.curr_vmo + 1) % display_engine_data.vmo_count;
-    const auto& render_targets = renderer_->RequiresRenderInProtected(render_data.layers)
-                                     ? display_engine_data.protected_render_targets
-                                     : display_engine_data.render_targets;
+    const bool render_in_protected = renderer_->RequiresRenderInProtected(render_data.layers);
+    const auto& render_targets = render_in_protected ? display_engine_data.protected_render_targets
+                                                     : display_engine_data.render_targets;
+    const uint32_t render_target_tiling_type =
+        render_in_protected ? display_engine_data.protected_render_target_tiling_type
+                            : display_engine_data.render_target_tiling_type;
     FX_DCHECK(curr_vmo < render_targets.size()) << curr_vmo << "/" << render_targets.size();
     FX_DCHECK(curr_vmo < display_engine_data.frame_event_datas.size())
         << curr_vmo << "/" << display_engine_data.frame_event_datas.size();
     const auto& render_target = render_targets[curr_vmo];
 
-    // Reset the event data.
     auto& event_data = display_engine_data.frame_event_datas[curr_vmo];
     event_data.wait_event.signal(ZX_EVENT_SIGNALED, 0);
 
-    // Apply the debugging color to the images.
     std::vector<ResolvedLayer> tinted_layers;
     if (config_.tint_gpu_fallback_images) {
-      // Unfortunately we copy the list here due to constness.
       tinted_layers.assign(render_data.layers.begin(), render_data.layers.end());
       for (auto& layer : tinted_layers) {
         layer.multiply_color[0] *= kGpuRenderingDebugColor[0];
@@ -1066,7 +328,6 @@ bool DisplayCompositor::PerformGpuComposition(
     }
     const std::span layers = config_.tint_gpu_fallback_images ? tinted_layers : render_data.layers;
 
-    // Prepare semaphores for this render pass.
     std::array<zx::event, 2> render_fences;
     size_t num_render_fences = 1;
     render_fences[0] = std::move(event_data.wait_event);
@@ -1074,15 +335,21 @@ bool DisplayCompositor::PerformGpuComposition(
       render_fences[num_render_fences++] = std::move(render_finished_fence);
     }
 
+    OmittedLayerTracker::ReasonCounts display_omitted_counts{};
     Renderer::RenderArgs render_args{
         .release_fences = std::span<zx::event>(render_fences.data(), num_render_fences),
         .apply_color_conversion = cc_state_machine_.GetDataToApply().has_value(),
+        .omitted_layer_counts = &display_omitted_counts,
     };
     if (config_.enable_frame_counter_overlay) {
       render_args.display_frame_number = frame_number;
     }
-    // const `render_args` allows us to retrieve the fences after the render call.
     renderer_->Render(render_target, layers, render_args);
+    if (out_omitted_counts != nullptr) {
+      for (size_t r = 0; r < out_omitted_counts->size(); ++r) {
+        (*out_omitted_counts)[r] += display_omitted_counts[r];
+      }
+    }
 
     event_data.wait_event = std::move(render_args.release_fences[0]);
     if (is_final_display) {
@@ -1092,11 +359,11 @@ bool DisplayCompositor::PerformGpuComposition(
     if (display_engine_data.layers.empty()) {
       FLATLAND_VERBOSE_LOG << "PerformGpuComposition() failed: no layers available for display "
                            << render_data.display_id.value();
-      return false;
+      return std::nullopt;
     }
 
-    /* const*/ display::LayerId layer_id = display_engine_data.layers[0];
-    SetDisplayLayers(render_data.display_id, std::span<display::LayerId>{&layer_id, 1});
+    const display::LayerId layer_id = display_engine_data.layers[0];
+    SetDisplayLayers(render_data.display_id, std::span<const display::LayerId>{&layer_id, 1});
 
     ResolvedLayer gpu_layer = {
         .geometry =
@@ -1118,34 +385,30 @@ bool DisplayCompositor::PerformGpuComposition(
             },
     };
 
-    ApplyLayerImage(layer_id, gpu_layer, event_data.wait_id);
+    ApplyLayerImage(layer_id, gpu_layer, render_target_tiling_type, event_data.wait_id);
 
     applied_display_mode =
         applied_display_mode || MaybeSetPendingDisplayMode(render_data.display_id);
   }
 
-  {
-    // We expect this to succeed, or else something is very wrong.
-    auto result = ApplyConfig(frame_number, trace_flow_id);
-    if (result.is_error()) {
-      FX_LOGS(ERROR) << "Both display hardware composition and GPU rendering have failed:"
-                     << result.status_string();
-      return false;
-    }
+  auto result = ApplyConfig(frame_number, trace_flow_id);
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "Both display hardware composition and GPU rendering have failed: "
+                   << result.status_string();
+    return std::nullopt;
   }
 
   if (applied_display_mode) {
-    // We set one or more display modes, and they passed `CheckConfig()` so we won't need to apply
+    // We set one or more display modes, and they passed `ApplyConfig()` so we won't need to apply
     // them again.
     ClearAllPendingDisplayModes(render_data_list);
   }
 
-  // See `ReleaseFenceManager` comments for details.
   FX_DCHECK(render_finished_fence);
   release_fence_manager_.OnGpuCompositedFrame(
       frame_number, std::move(render_finished_fence), std::move(release_fences),
       std::move(release_counters), std::move(present_fences), std::move(callback));
-  return true;
+  return result.value();
 }
 
 DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
@@ -1155,39 +418,120 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     scheduling::FramePresentedCallback callback, RenderFrameTestArgs test_args) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::RenderFrame");
-  std::scoped_lock lock(lock_);
+
+  // Reset wait accumulators at the entry of the frame. Clearing accumulators here ensures
+  // accurate per-frame stats gathering despite prior off-frame
+  // `PrepareRenderablesForGpuComposition()` calls (e.g. from screen capture or screenshots)
+  // or prior failed `RenderFrame()` attempts. An explicit frame boundary reset remains
+  // necessary even if frame display and screen capture are unified in the future.
+  image_importer_->BeginFrame();
 
   if (last_frame_number_) {
     FX_CHECK(frame_number > *last_frame_number_);
   }
   last_frame_number_ = frame_number;
 
-  uint64_t trace_flow_id = TRACE_NONCE();
+  const uint64_t trace_flow_id = TRACE_NONCE();
   TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
 
-  // Determine whether we need to fall back to GPU composition. Avoid calling `CheckConfig()` if we
-  // don't need to, because this requires a round-trip to the display coordinator.
-  // Notes:
-  //   - failing `TryDirectToDisplay()` means that the display driver is unable to directly display
-  //     this frame's list of client images.
-  //   - `enable_frame_counter_overlay` currently requires GPU composition because we use
-  //     `escher::DebugFont` to blit the overlay directly into the displayed framebuffer.
-  const bool should_try_direct_to_display = config_.enable_direct_to_display &&
+  // Drop layers whose image was released by `ReleaseImageImmediately()` or
+  // `ReleaseImageImmediately2()` before choosing between direct-to-display and GPU composition so
+  // a released image neither forces GPU fallback nor makes the frame wait on its imports. One read
+  // at the start of the frame suffices; see the class comment on `EngineImageImporter`
+  // (image_import/DESIGN.md#frame, image_import/DESIGN.md#trusted-on-main).
+  uint64_t dropped_released_layers = 0;
+  bool any_released = false;
+  size_t total_layer_count = 0;
+  for (const auto& data : render_data_list) {
+    total_layer_count += data.layers.size();
+    for (const auto& layer : data.layers) {
+      if (IsReleasedImageLayer(layer)) {
+        any_released = true;
+      }
+    }
+  }
+
+  std::vector<std::vector<ResolvedLayer>> filtered_layer_storage;
+  std::vector<RenderData> active_render_data_storage;
+  if (any_released) {
+    filtered_layer_storage.reserve(render_data_list.size());
+    active_render_data_storage.reserve(render_data_list.size());
+    for (const auto& data : render_data_list) {
+      std::vector<ResolvedLayer> kept;
+      kept.reserve(data.layers.size());
+      for (const auto& layer : data.layers) {
+        if (IsReleasedImageLayer(layer)) {
+          ++dropped_released_layers;
+          continue;
+        }
+        kept.push_back(layer);
+      }
+      filtered_layer_storage.push_back(std::move(kept));
+      active_render_data_storage.push_back(RenderData{
+          .display_id = data.display_id,
+          .layers = filtered_layer_storage.back(),
+      });
+    }
+  }
+  TRACE_COUNTER("gfx", "Scenic dropped released layers", 0, "count",
+                TA_UINT64(dropped_released_layers));
+
+  const std::span<const RenderData> active_render_data =
+      any_released ? std::span<const RenderData>(active_render_data_storage) : render_data_list;
+
+  // `RenderFrame()` is the single per-frame deduplication point: the importer's frame methods
+  // require unique images so per-image checks and `FrameReport` usage counters run at most once
+  // per image (image_import/DESIGN.md#frame).
+  utils::PmrStackArena<8192> arena;
+  std::pmr::vector<ImportedImage*> raw_images(arena.resource());
+  raw_images.reserve(total_layer_count);
+  for (const auto& data : active_render_data) {
+    for (const auto& layer : data.layers) {
+      if (const auto* img = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+        raw_images.push_back(img->image);
+      }
+    }
+  }
+  std::pmr::vector<ImportedImage*> unique_images(arena.resource());
+  DeduplicateImages(raw_images, unique_images);
+
+  zx::duration vsync_interval{0};
+  if (!active_render_data.empty()) {
+    if (auto it = display_engine_data_map_.find(active_render_data.front().display_id);
+        it != display_engine_data_map_.end() && it->second.vsync_timing) {
+      vsync_interval = it->second.vsync_timing->vsync_interval();
+    }
+  }
+
+  // Determine whether to attempt direct-to-display scanout. Note that
+  // `enable_frame_counter_overlay` requires GPU composition because `escher::DebugFont`
+  // blits the overlay directly into the displayed framebuffer.
+  const bool should_try_direct_to_display = image_importer_->SupportsDirectToDisplay() &&
                                             !test_args.force_gpu_composition &&
                                             !config_.enable_frame_counter_overlay;
+  FrameOutcome outcome = FrameOutcome::kGpuForced;
   if (should_try_direct_to_display) {
-    if (TryDirectToDisplay(render_data_list, frame_number, trace_flow_id)) {
-      for (const auto& data : render_data_list) {
+    const DirectToDisplayResult d2d_result =
+        TryDirectToDisplay(active_render_data, unique_images, frame_number, trace_flow_id);
+    outcome = d2d_result.outcome;
+    if (outcome == FrameOutcome::kDirect) {
+      for (const auto& data : active_render_data) {
         const int32_t num_render_data = static_cast<int32_t>(data.layers.size());
         const uint64_t display_id = data.display_id.value();
         TRACE_COUNTER("gfx", "Scenic D2D images", display_id, "count", TA_INT32(num_render_data));
         TRACE_COUNTER("gfx", "Scenic GPU images", display_id, "count", TA_INT32(0));
       }
 
-      // CC was successfully applied to the config so we update the state machine.
-      cc_state_machine_.SetApplyConfigSucceeded();
+      omitted_layer_tracker_.RecordCleanFrame();
+      image_importer_->OnFrameCommitted(FrameReport{
+          .outcome = FrameOutcome::kDirect,
+          .images = unique_images,
+          .config_stamp = d2d_result.config_stamp,
+          .target_presentation_time = presentation_time,
+          .vsync_interval = vsync_interval,
+      });
 
-      // See `ReleaseFenceManager` comments for details.
+      cc_state_machine_.SetApplyConfigSucceeded();
       release_fence_manager_.OnDirectScanoutFrame(frame_number, std::move(release_fences),
                                                   std::move(release_counters),
                                                   std::move(present_fences), std::move(callback));
@@ -1195,22 +539,33 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     }
   }
 
-  if (PerformGpuComposition(frame_number, trace_flow_id, presentation_time, render_data_list,
-                            std::move(release_fences), std::move(release_counters),
-                            std::move(present_fences), std::move(callback))) {
-    for (const auto& data : render_data_list) {
+  image_importer_->PrepareForGpuComposition(unique_images);
+
+  OmittedLayerTracker::ReasonCounts omitted_counts{};
+  if (const auto config_stamp =
+          PerformGpuComposition(frame_number, trace_flow_id, presentation_time, active_render_data,
+                                std::move(release_fences), std::move(release_counters),
+                                std::move(present_fences), std::move(callback), &omitted_counts)) {
+    for (const auto& data : active_render_data) {
       const int32_t num_render_data = static_cast<int32_t>(data.layers.size());
       const uint64_t display_id = data.display_id.value();
       TRACE_COUNTER("gfx", "Scenic D2D images", display_id, "count", TA_INT32(0));
       TRACE_COUNTER("gfx", "Scenic GPU images", display_id, "count", TA_INT32(num_render_data));
     }
 
+    omitted_layer_tracker_.RecordFrame(omitted_counts,
+                                       zx::time_monotonic(async_now(main_dispatcher_)));
+    image_importer_->OnFrameCommitted(FrameReport{
+        .outcome = outcome,
+        .images = unique_images,
+        .config_stamp = *config_stamp,
+        .target_presentation_time = presentation_time,
+        .vsync_interval = vsync_interval,
+    });
     return RenderFrameResult::kGpuComposition;
   }
 
-  // Clear counters to indicate that rendering didn't happen.
-  for (const auto& data : render_data_list) {
-    const int32_t num_render_data = static_cast<int32_t>(data.layers.size());
+  for (const auto& data : active_render_data) {
     const uint64_t display_id = data.display_id.value();
     TRACE_COUNTER("gfx", "Scenic D2D images", display_id, "count", TA_INT32(0));
     TRACE_COUNTER("gfx", "Scenic GPU images", display_id, "count", TA_INT32(0));
@@ -1236,53 +591,149 @@ void DisplayCompositor::SkipFrame(uint64_t frame_number, std::vector<zx::event> 
                                         std::move(callback));
 }
 
-bool DisplayCompositor::TryDirectToDisplay(std::span<const RenderData> render_data_list,
-                                           uint64_t frame_number, uint64_t trace_flow_id) {
+DisplayCompositor::DirectToDisplayResult DisplayCompositor::TryDirectToDisplay(
+    std::span<const RenderData> render_data_list, std::span<ImportedImage* const> unique_images,
+    uint64_t frame_number, uint64_t trace_flow_id) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  FX_DCHECK(config_.enable_direct_to_display);
+  FX_DCHECK(image_importer_->SupportsDirectToDisplay());
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::TryDirectToDisplay");
 
+  // Check every display's hardware layer capacity before touching coordinator draft state or
+  // waiting on display imports (image_import/DESIGN.md#frame).
+  // TODO(https://fxbug.dev/42157429): just because one display exceeds its hardware layer limit,
+  // that doesn't mean that all displays need to use GPU-composition. Some day we might want to use
+  // GPU-composition for some client images, and direct-scanout for others.
+  for (const auto& data : render_data_list) {
+    const uint32_t num_layers = static_cast<uint32_t>(data.layers.size());
+    const DisplayEngineData& display_engine_data = display_engine_data_map_.at(data.display_id);
+    // If the display doesn't support any layers, we cannot composite anything to it,
+    // not even an empty scene or GPU fallback image.
+    if (display_engine_data.max_layer_count == 0) {
+      TRACE_INSTANT("gfx", "scenic_d2d_failed: no hardware layers available", TRACE_SCOPE_THREAD);
+      FLATLAND_VERBOSE_LOG << "TryDirectToDisplay() failed: display " << data.display_id.value()
+                           << " supports 0 layers.";
+      return {.outcome = FrameOutcome::kTooManyLayers};
+    }
+    // Proactively fallback to GPU composition if the number of layers exceeds the hardware limit.
+    if (num_layers > display_engine_data.max_layer_count) {
+      TRACE_INSTANT("gfx", "scenic_d2d_failed: too few hardware layers available",
+                    TRACE_SCOPE_THREAD);
+      FLATLAND_VERBOSE_LOG << "TryDirectToDisplay() falling back to GPU: requested layers ("
+                           << num_layers << ") exceeds limit ("
+                           << display_engine_data.max_layer_count << ") for display "
+                           << data.display_id.value();
+      return {.outcome = FrameOutcome::kTooManyLayers};
+    }
+    // Since we map 1 image to 1 layer, if there are more images than layers available for
+    // the given display, then they cannot be directly composited to the display in hardware.
+    if (num_layers > 0 && display_engine_data.layers.size() < num_layers) {
+      TRACE_INSTANT("gfx", "scenic_d2d_failed: insufficient layers available", TRACE_SCOPE_THREAD);
+      FLATLAND_VERBOSE_LOG << "TryDirectToDisplay() failed: insufficient layers available.";
+      return {.outcome = FrameOutcome::kTooManyLayers};
+    }
+  }
+
+  // Reject GPU-only or failed display images before running layout validation or waiting on
+  // imports.
+  const FrameOutcome state_check = image_importer_->CheckDisplayStates(unique_images);
+  if (state_check != FrameOutcome::kDirect) {
+    TRACE_INSTANT("gfx", "scenic_d2d_failed: image not imported for direct-display",
+                  TRACE_SCOPE_THREAD);
+    return {.outcome = state_check};
+  }
+
+  // Stage layout state without binding images so `CoordinatorProxy::ValidateDraftLayout()` can
+  // reject unsupported layouts before waiting for display imports.
   bool applied_display_mode = false;
   for (const auto& data : render_data_list) {
     const display::DisplayId& display_id = data.display_id;
-    if (!SetRenderDataOnDisplay(data)) {
-      // TODO(https://fxbug.dev/42157429): just because setting the data on one display fails (e.g.
-      // due to too many layers), that doesn't mean that all displays need to use GPU-composition.
-      // Some day we might want to use GPU-composition for some client images, and direct-scanout
-      // for others.
-      FLATLAND_VERBOSE_LOG
-          << "DisplayCompositor::TryDirectToDisplay() failed SetRenderDataOnDisplay()";
-      return false;
+    DisplayEngineData& display_engine_data = display_engine_data_map_.at(display_id);
+    const uint32_t num_layers = static_cast<uint32_t>(data.layers.size());
+    if (num_layers == 0) {
+      SetEmptySceneDisplayLayers(display_id, display_engine_data);
+    } else {
+      SetDisplayLayers(display_id, std::span<const display::LayerId>{
+                                       display_engine_data.layers.data(), num_layers});
+      for (uint32_t i = 0; i < num_layers; ++i) {
+        const auto& layer = data.layers[i];
+        if (const auto* image = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+          FX_CHECK(image->image != nullptr);
+          FX_CHECK(image->image->collection() != nullptr);
+          StageLayerPrimaryLayout(display_engine_data.layers[i], layer,
+                                  image->image->collection()->tiling_type());
+        } else {
+          const auto& solid_color = std::get<ResolvedLayer::SolidColorContent>(layer.content);
+          const std::array<float, 4> final_color = {
+              solid_color.color[0] * layer.multiply_color[0],
+              solid_color.color[1] * layer.multiply_color[1],
+              solid_color.color[2] * layer.multiply_color[2],
+              solid_color.color[3] * layer.multiply_color[3],
+          };
+          ApplyLayerColor(display_engine_data.layers[i], layer.geometry, final_color,
+                          layer.blend_mode);
+        }
+      }
     }
 
-    // Check the state machine to see if there's any CC data to apply.
     if (const auto cc_data = cc_state_machine_.GetDataToApply()) {
-      display_coordinator_.SetDisplayColorConversion(
-          display_id, (*cc_data).preoffsets, (*cc_data).coefficients, (*cc_data).postoffsets);
+      display_coordinator_.SetDisplayColorConversion(display_id, cc_data->preoffsets,
+                                                     cc_data->coefficients, cc_data->postoffsets);
     }
 
     applied_display_mode = applied_display_mode || MaybeSetPendingDisplayMode(display_id);
   }
 
-  auto result = ApplyConfig(frame_number, trace_flow_id);
-  if (result.is_error()) {
-    // No `TRACE_INSTANT("gfx", "scenic_d2d_failed:")` here: `ApplyConfig()` has info to generate a
-    // more specific event.
-    return false;
+  if (display_coordinator_.ValidateDraftLayout().is_error()) {
+    return {.outcome = FrameOutcome::kConfigRejected};
   }
 
+  const FrameOutcome import_outcome = image_importer_->PrepareForDirectToDisplay(unique_images);
+  if (import_outcome != FrameOutcome::kDirect) {
+    display_coordinator_.DiscardValidatedLayout();
+    TRACE_INSTANT("gfx", "scenic_d2d_failed: image not imported for direct-display",
+                  TRACE_SCOPE_THREAD);
+    return {.outcome = import_outcome};
+  }
+
+  for (const auto& data : render_data_list) {
+    DisplayEngineData& display_engine_data = display_engine_data_map_.at(data.display_id);
+    for (size_t i = 0; i < data.layers.size(); ++i) {
+      if (const auto* image = std::get_if<ResolvedLayer::ImageContent>(&data.layers[i].content)) {
+        display_coordinator_.SetLayerImage(display_engine_data.layers[i],
+                                           display::ImageId(image->image->id()),
+                                           /*wait_event_id=*/display::kInvalidEventId);
+      }
+    }
+  }
+
+  const display::WireConfigStamp config_stamp = NextConfigStamp();
+  FLATLAND_VERBOSE_LOG << "DisplayCompositor::TryDirectToDisplay() config_stamp="
+                       << config_stamp.value;
+  {
+    // Match `ApplyConfig()`'s slice name so trace processors still find the `Display::CommitConfig`
+    // flow initiated inside `CommitValidatedConfig()`.
+    TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyConfig");
+    display_coordinator_.CommitValidatedConfig(config_stamp);
+  }
+
+  RecordPendingConfig(config_stamp, frame_number, trace_flow_id);
+
   if (applied_display_mode) {
-    // We set one or more display modes, and they passed `CheckConfig()` so we won't need to apply
-    // them again.
+    // We set one or more display modes, and they passed `ValidateDraftLayout()` so we won't need
+    // to apply them again.
     ClearAllPendingDisplayModes(render_data_list);
   }
-  return true;
+  return {.outcome = FrameOutcome::kDirect, .config_stamp = config_stamp};
 }
 
 void DisplayCompositor::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                                 display::WireConfigStamp displayed_config_stamp) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "Flatland::DisplayCompositor::OnVsync");
+
+  // Forward every vsync before the repeated-stamp early return so `EngineImageImporter` observes
+  // idle time when the scene stops changing (image_import/DESIGN.md#config).
+  image_importer_->OnVsync(displayed_config_stamp, timestamp);
 
   // We might receive multiple `OnVsync()` callbacks with the same `displayed_config_stamp` if the
   // scene doesn't change. Early exit for these cases.
@@ -1316,7 +767,8 @@ void DisplayCompositor::OnVsync(display::DisplayId display_id, zx::time_monotoni
   FLATLAND_VERBOSE_LOG << "DisplayCompositor::OnVsync() config_stamp="
                        << displayed_config_stamp.value << "  timestamp=" << timestamp.get();
 
-  // Handle the presented `ApplyConfig()` call, as well as the skipped ones.
+  // Handle the presented committed configuration (`CommitValidatedConfig()` / `ApplyConfig()`), as
+  // well as the skipped ones.
   auto it = pending_apply_configs_.begin();
   auto end = std::next(vsync_frame_it);
   while (it != end) {
@@ -1365,36 +817,35 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
 
   DisplayEngineData& display_engine_data = display_engine_data_map_[display_id];
   display_engine_data.max_layer_count = info.max_layer_count;
+  display_engine_data.vsync_timing = display->vsync_timing();
 
-  // Used to set mode before the next `ApplyConfig()`.
+  // Used to set mode before the next committed configuration (`CommitValidatedConfig()` /
+  // `ApplyConfig()`).
   display_engine_data.updated_display_mode.emplace(display->mode());
 
-  {
-    std::scoped_lock lock(lock_);
+  // Prepare the black layer to render an empty scene to the display. Its color config is set each
+  // time it is shown, by `SetEmptySceneDisplayLayers()`.
+  display_engine_data.empty_scene_layer = display_coordinator_.CreateLayer();
+  display_engine_data.empty_scene_destination =
+      display::Rectangle({.x = 0,
+                          .y = 0,
+                          .width = static_cast<int32_t>(size.width()),
+                          .height = static_cast<int32_t>(size.height())});
 
-    // Prepare the black layer to render an empty scene to the display.  Its color config is set
-    // each time it is shown, by `SetEmptySceneDisplayLayers()`.
-    display_engine_data.empty_scene_layer = display_coordinator_.CreateLayer();
-    display_engine_data.empty_scene_destination =
-        display::Rectangle({.x = 0,
-                            .y = 0,
-                            .width = static_cast<int32_t>(size.width()),
-                            .height = static_cast<int32_t>(size.height())});
-
-    // When we add in a new display, we create a couple of layers for that display upfront to be
-    // used when we directly composite render data in hardware via the display coordinator.
-    // TODO(https://fxbug.dev/42157936): per-display layer lists are probably a bad idea; this
-    // approach doesn't reflect the constraints of the underlying display hardware.
-    for (uint32_t i = 0; i < display->max_layer_count(); i++) {
-      display_engine_data.layers.push_back(display_coordinator_.CreateLayer());
-    }
+  // When we add in a new display, we create a couple of layers for that display upfront to be
+  // used when we directly composite render data in hardware via the display coordinator.
+  // TODO(https://fxbug.dev/42157936): per-display layer lists are probably a bad idea; this
+  // approach doesn't reflect the constraints of the underlying display hardware.
+  for (uint32_t i = 0; i < display->max_layer_count(); i++) {
+    display_engine_data.layers.push_back(display_coordinator_.CreateLayer());
   }
 
   display->AddVsyncCallback(
       [weak_ref = weak_from_this()](display::DisplayId display_id, zx::time timestamp,
                                     display::WireConfigStamp displayed_config_stamp) {
-        if (auto ref = weak_ref.lock())
+        if (auto ref = weak_ref.lock()) {
           ref->OnVsync(display_id, timestamp, displayed_config_stamp);
+        }
       });
 
   // Exit early if there are no vmos to create.
@@ -1402,21 +853,17 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
     return fpromise::make_ok_promise();
   }
 
-  // If we are creating vmos, we need a non-null buffer collection pointer to return back
-  // to the caller.
+  // Allocate render target buffers (`out_collection_info` is populated when non-null).
   fpromise::promise<> render_targets_promise =
       AllocateDisplayRenderTargets(
           /*use_protected_memory=*/false, num_render_targets, size, pixel_format,
           out_collection_info)
-          .and_then([this, num_render_targets, &display_engine_data](
-                        std::vector<allocation::ImageMetadata>& render_targets) mutable {
-            display_engine_data.render_targets = std::move(render_targets);
-
-            {
-              std::scoped_lock lock(lock_);
-              for (uint32_t i = 0; i < num_render_targets; i++) {
-                display_engine_data.frame_event_datas.push_back(NewFrameEventData());
-              }
+          .and_then([this, num_render_targets,
+                     &display_engine_data](AllocatedRenderTargets& allocated) mutable {
+            display_engine_data.render_targets = std::move(allocated.targets);
+            display_engine_data.render_target_tiling_type = allocated.tiling_type;
+            for (uint32_t i = 0; i < num_render_targets; i++) {
+              display_engine_data.frame_event_datas.push_back(NewFrameEventData());
             }
             display_engine_data.vmo_count = num_render_targets;
             display_engine_data.curr_vmo = 0;
@@ -1429,11 +876,11 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
     fpromise::promise<> protected_render_targets_promise =
         AllocateDisplayRenderTargets(
             /*use_protected_memory=*/true, num_render_targets, size, pixel_format)
-            .and_then([&display_engine_data](
-                          std::vector<allocation::ImageMetadata>& render_targets) mutable {
-              display_engine_data.protected_render_targets = std::move(render_targets);
+            .and_then([&display_engine_data](AllocatedRenderTargets& allocated) mutable {
+              display_engine_data.protected_render_targets = std::move(allocated.targets);
+              display_engine_data.protected_render_target_tiling_type = allocated.tiling_type;
             });
-    fpromise::promise<> join_promise =
+    render_targets_promise =
         fpromise::join_promises(std::move(render_targets_promise),
                                 std::move(protected_render_targets_promise))
             .and_then([](std::tuple<fpromise::result<>, fpromise::result<>>& results)
@@ -1443,11 +890,11 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
                 return fpromise::error();
               }
               return fpromise::ok();
-            });
-    render_targets_promise = std::move(join_promise);
+            })
+            .box();
   }
 
-  return render_targets_promise.then([](fpromise::result<>& result) {
+  return render_targets_promise.inspect([](const fpromise::result<>&) {
     TRACE_DURATION_END("gfx", "Flatland::DisplayCompositor::AddDisplay");
   });
 }
@@ -1466,7 +913,6 @@ void DisplayCompositor::SetColorConversionValues(const fidl::Array<float, 9>& co
 
 bool DisplayCompositor::SetMinimumRgb(const uint8_t minimum_rgb) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  std::scoped_lock lock(lock_);
   FX_DCHECK(display_coordinator_.is_valid());
 
   const auto result = display_coordinator_.raw().sync()->SetMinimumRgb(minimum_rgb);
@@ -1486,68 +932,63 @@ zx_status_t DisplayCompositor::SetDisplayPowerMode(
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::SetDisplayPowerMode");
 
-  {
-    std::scoped_lock lock(lock_);
-    auto it = display_engine_data_map_.find(display_id);
-    if (it == display_engine_data_map_.end()) {
-      FX_LOGS(WARNING) << "SetDisplayPowerMode: unknown display " << display_id.value();
-      return ZX_ERR_NOT_FOUND;
-    }
-    DisplayEngineData& data = it->second;
+  auto it = display_engine_data_map_.find(display_id);
+  if (it == display_engine_data_map_.end()) {
+    FX_LOGS(WARNING) << "SetDisplayPowerMode: unknown display " << display_id.value();
+    return ZX_ERR_NOT_FOUND;
+  }
+  DisplayEngineData& data = it->second;
 
-    const auto result =
-        display_coordinator_.raw().sync()->SetDisplayPowerMode(display_id.ToFidl(), mode);
-    if (!result.ok()) {
-      FX_LOGS(ERROR) << "SetDisplayPowerMode transport error: " << result.status_string();
-      return ZX_ERR_INTERNAL;
+  const auto result =
+      display_coordinator_.raw().sync()->SetDisplayPowerMode(display_id.ToFidl(), mode);
+  if (!result.ok()) {
+    FX_LOGS(ERROR) << "SetDisplayPowerMode transport error: " << result.status_string();
+    return ZX_ERR_INTERNAL;
+  }
+  if (result->is_error()) {
+    FX_LOGS(ERROR) << "SetDisplayPowerMode method error: "
+                   << zx_status_get_string(result->error_value());
+    // The coordinator documents `ZX_ERR_NOT_FOUND` (it no longer has the display) and
+    // `ZX_ERR_NOT_SUPPORTED` (the driver or hardware cannot do `mode`).
+    const zx_status_t status = result->error_value();
+    if (status == ZX_ERR_NOT_FOUND || status == ZX_ERR_NOT_SUPPORTED) {
+      return status;
     }
-    if (result->is_error()) {
-      FX_LOGS(ERROR) << "SetDisplayPowerMode method error: "
-                     << zx_status_get_string(result->error_value());
-      // The coordinator documents `ZX_ERR_NOT_FOUND` (it no longer has the display) and
-      // `ZX_ERR_NOT_SUPPORTED` (the driver or hardware cannot do `mode`).
-      const zx_status_t status = result->error_value();
-      if (status == ZX_ERR_NOT_FOUND || status == ZX_ERR_NOT_SUPPORTED) {
-        return status;
-      }
-      return ZX_ERR_INTERNAL;
-    }
-
-    // Only `kOff` darkens the panel and stops VSync events; the doze modes keep showing
-    // an image (see `fuchsia.hardware.display.types/PowerMode`).
-    const bool going_dark = (mode == fuchsia_hardware_display_types::PowerMode::kOff);
-    if (going_dark == data.is_dark) {
-      return ZX_OK;
-    }
-    data.is_dark = going_dark;
-    if (!going_dark) {
-      return ZX_OK;
-    }
-
-    // These configs will never be acknowledged by a vsync.
-    for (const auto& entry : pending_apply_configs_) {
-      TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
-    }
-    pending_apply_configs_.clear();
-
-    SetEmptySceneDisplayLayers(display_id, data);
-    const bool applied_display_mode = MaybeSetPendingDisplayMode(display_id);
-
-    const uint64_t trace_flow_id = TRACE_NONCE();
-    TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
-
-    auto apply_result = ApplyConfig(last_frame_number_.value_or(0), trace_flow_id);
-    if (apply_result.is_error()) {
-      // The power mode did change; the black config only affects what power-on shows.
-      FX_LOGS(ERROR) << "DisplayCompositor::SetDisplayPowerMode() failed to commit the black "
-                        "config: "
-                     << apply_result.status_string();
-    } else if (applied_display_mode) {
-      data.updated_display_mode.reset();
-    }
+    return ZX_ERR_INTERNAL;
   }
 
-  // Not under `lock_`: this invokes the frame-presented callbacks.
+  // Only `kOff` darkens the panel and stops VSync events; the doze modes keep showing
+  // an image (see `fuchsia.hardware.display.types/PowerMode`).
+  const bool going_dark = (mode == fuchsia_hardware_display_types::PowerMode::kOff);
+  if (going_dark == data.is_dark) {
+    return ZX_OK;
+  }
+  data.is_dark = going_dark;
+  if (!going_dark) {
+    return ZX_OK;
+  }
+
+  // These configs will never be acknowledged by a vsync.
+  for (const auto& entry : pending_apply_configs_) {
+    TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+  }
+  pending_apply_configs_.clear();
+
+  SetEmptySceneDisplayLayers(display_id, data);
+  const bool applied_display_mode = MaybeSetPendingDisplayMode(display_id);
+
+  const uint64_t trace_flow_id = TRACE_NONCE();
+  TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
+
+  auto apply_result = ApplyConfig(last_frame_number_.value_or(0), trace_flow_id);
+  if (apply_result.is_error()) {
+    // The power mode did change; the black config only affects what power-on shows.
+    FX_LOGS(ERROR) << "DisplayCompositor::SetDisplayPowerMode() failed to commit the black config: "
+                   << apply_result.status_string();
+  } else if (applied_display_mode) {
+    data.updated_display_mode.reset();
+  }
+
   release_fence_manager_.MarkAllFramesPresented(
       zx::time_monotonic(async_now(async_get_default_dispatcher())));
   return ZX_OK;
@@ -1559,14 +1000,41 @@ bool DisplayCompositor::IsDisplayDark(const display::DisplayId display_id) const
   return it != display_engine_data_map_.end() && it->second.is_dark;
 }
 
-fpromise::promise<std::vector<allocation::ImageMetadata>>
+fpromise::promise<> DisplayCompositor::ImportRenderTargetImage(
+    const allocation::ImageMetadata& metadata, const uint32_t tiling_type) {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget)
+      .or_else([] {
+        FX_LOGS(ERROR) << "Renderer could not import render target image.";
+        return fpromise::error();
+      })
+      .and_then([this, metadata, tiling_type]() -> fpromise::result<> {
+        const auto image_extent = types::Extent2({
+            .width = static_cast<int32_t>(metadata.width),
+            .height = static_cast<int32_t>(metadata.height),
+        });
+        const display::WireBufferCollectionId display_collection_id =
+            display::ToDisplayFidlBufferCollectionId(metadata.collection_id);
+        zx::result<> result =
+            display_coordinator_.ImportImage(image_extent, tiling_type, display_collection_id,
+                                             metadata.vmo_index, metadata.identifier);
+        if (result.is_error()) {
+          FX_LOGS(ERROR) << "Display coordinator could not import render target image "
+                         << metadata.identifier << ": " << result.status_string();
+          renderer_->ReleaseBufferImage(metadata.identifier);
+          return fpromise::error();
+        }
+        return fpromise::ok();
+      });
+}
+
+fpromise::promise<DisplayCompositor::AllocatedRenderTargets>
 DisplayCompositor::AllocateDisplayRenderTargets(
     const bool use_protected_memory, const uint32_t num_render_targets,
     const fuchsia_math::SizeU& size, const fuchsia_images2::PixelFormat pixel_format,
     fuchsia_sysmem2::BufferCollectionInfo* out_collection_info) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   fidl::Arena arena;
-  // Create the buffer collection token to be used for frame buffers.
   auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
   {
     fidl::OneWayStatus result = sysmem_allocator_->AllocateSharedCollection(
@@ -1576,7 +1044,6 @@ DisplayCompositor::AllocateDisplayRenderTargets(
     FX_DCHECK(result.ok()) << "status: " << result.status_string();
   }
 
-  // Duplicate the token for the display and for the renderer.
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> compositor_token{std::move(client_end)};
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> renderer_token;
   fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> display_token;
@@ -1597,7 +1064,6 @@ DisplayCompositor::AllocateDisplayRenderTargets(
     display_token = std::move(result->tokens()[1]);
 
     constexpr size_t kMaxSysmem1DebugNameLength = 64;
-
     auto set_debug_name = [&arena](
                               fidl::UnownedClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
                               const char* const name) {
@@ -1606,7 +1072,6 @@ DisplayCompositor::AllocateDisplayRenderTargets(
       if (client_name.size() > kMaxSysmem1DebugNameLength) {
         client_name.resize(kMaxSysmem1DebugNameLength);
       }
-      // set debug info for `renderer_token` in case it fails unexpectedly or similar
       auto result = fidl::WireCall(token)->SetDebugClientInfo(
           fuchsia_sysmem2::wire::NodeSetDebugClientInfoRequest::Builder(arena)
               .name(std::move(client_name))
@@ -1617,14 +1082,8 @@ DisplayCompositor::AllocateDisplayRenderTargets(
 
     set_debug_name(renderer_token, "renderer_token");
     set_debug_name(display_token, "display_token");
-
-    // The `compositor_token` inherited it's debug info from `sysmem_allocator_`, so is still set to
-    // "scenic flatland::DisplayCompositor" at this point, which is fine; just need to be able to
-    // tell which token is potentially failing below - at this point each token (`compositor_token`,
-    // `renderer_token`, `display_token`) has distinguishable debug info.
   }
 
-  // Set renderer constraints.
   const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
   return renderer_
       ->ImportBufferCollection(collection_id, sysmem_allocator_, std::move(renderer_token),
@@ -1635,17 +1094,13 @@ DisplayCompositor::AllocateDisplayRenderTargets(
                  compositor_token = std::move(compositor_token),
                  display_token = std::move(display_token), collection_id,
                  out_collection_info]() mutable {
-        {  // Set display constraints.
-          std::scoped_lock lock(lock_);
-          const bool result = ImportBufferCollectionToDisplayCoordinator(
-              collection_id, std::move(display_token),
-              fuchsia_hardware_display_types::wire::ImageBufferUsage{
-                  .tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear,
-              });
-          FX_DCHECK(result);
-        }
+        const bool result = ImportBufferCollectionToDisplayCoordinator(
+            collection_id, std::move(display_token),
+            fuchsia_hardware_display_types::wire::ImageBufferUsage{
+                .tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear,
+            });
+        FX_DCHECK(result);
 
-// Set local constraints.
 #ifdef CPU_ACCESSIBLE_VMO
         const bool make_cpu_accessible = true;
 #else
@@ -1678,12 +1133,12 @@ DisplayCompositor::AllocateDisplayRenderTargets(
             auto [client_end, server_end] =
                 fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
             fidl::Arena arena;
-            fidl::OneWayStatus result = sysmem_allocator_->BindSharedCollection(
+            fidl::OneWayStatus bind_result = sysmem_allocator_->BindSharedCollection(
                 fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
                     .token(std::move(compositor_token))
                     .buffer_collection_request(std::move(server_end))
                     .Build());
-            FX_DCHECK(result.ok());
+            FX_DCHECK(bind_result.ok());
             collection_ptr.Bind(std::move(client_end));
           }
 
@@ -1700,7 +1155,6 @@ DisplayCompositor::AllocateDisplayRenderTargets(
           FX_DCHECK(status.is_ok()) << "status: " << status.error_value().FormatDescription();
         }
 
-        // Wait for buffers allocated so it can populate its information struct with the vmo data.
         fuchsia_sysmem2::BufferCollectionInfo collection_info;
         {
           auto wait_result = collection_ptr->WaitForAllBuffersAllocated();
@@ -1714,21 +1168,14 @@ DisplayCompositor::AllocateDisplayRenderTargets(
           FX_DCHECK(status.is_ok()) << "status: " << status.error_value().FormatDescription();
         }
 
-        // We know that this collection is supported by display because we collected constraints
-        // from display in `display::ImportBufferCollection()` and waited for successful allocation.
-        {
-          std::scoped_lock lock(lock_);
-          buffer_collection_supports_display_[collection_id] = true;
-          buffer_collection_tiling_type_map_[collection_id] =
-              display::BufferCollectionPixelFormatToImageTilingType(collection_info.settings()
-                                                                        .value()
-                                                                        .image_format_constraints()
-                                                                        .value()
-                                                                        .pixel_format_modifier()
-                                                                        .value());
-        }
+        const uint32_t tiling_type =
+            display::BufferCollectionPixelFormatToImageTilingType(collection_info.settings()
+                                                                      .value()
+                                                                      .image_format_constraints()
+                                                                      .value()
+                                                                      .pixel_format_modifier()
+                                                                      .value());
 
-        // The collection info is no longer needed, so move it to `out_collection_info` if provided.
         if (out_collection_info) {
           *out_collection_info = std::move(collection_info);
         }
@@ -1743,27 +1190,27 @@ DisplayCompositor::AllocateDisplayRenderTargets(
               .width = size.width(),
               .height = size.height(),
           };
-          auto promise = ImportBufferImage(target, BufferCollectionUsage::kRenderTarget)
+          auto promise = ImportRenderTargetImage(target, tiling_type)
                              .and_then([target]() -> fpromise::result<allocation::ImageMetadata> {
                                return fpromise::ok(target);
                              });
           promises.push_back(std::move(promise));
         }
-        return fpromise::join_promise_vector(std::move(promises));
-      })
-      .and_then([](const std::vector<fpromise::result<allocation::ImageMetadata>>& results)
-                    -> fpromise::result<std::vector<allocation::ImageMetadata>> {
-        std::vector<allocation::ImageMetadata> render_targets;
-        render_targets.reserve(results.size());
-        for (auto& result : results) {
-          if (result.is_ok()) {
-            render_targets.push_back(result.value());
-          } else {
-            FX_LOGS(ERROR) << "Failed to import buffer image";
-            return fpromise::error();
-          }
-        }
-        return fpromise::ok(std::move(render_targets));
+        return fpromise::join_promise_vector(std::move(promises))
+            .and_then([tiling_type](
+                          const std::vector<fpromise::result<allocation::ImageMetadata>>& results)
+                          -> fpromise::result<AllocatedRenderTargets> {
+              AllocatedRenderTargets allocated{.tiling_type = tiling_type};
+              allocated.targets.reserve(results.size());
+              for (const auto& result : results) {
+                if (!result.is_ok()) {
+                  FX_LOGS(ERROR) << "Failed to import render target image.";
+                  return fpromise::error();
+                }
+                allocated.targets.push_back(result.value());
+              }
+              return fpromise::ok(std::move(allocated));
+            });
       });
 }
 
@@ -1791,7 +1238,7 @@ bool DisplayCompositor::MaybeSetPendingDisplayMode(const display::DisplayId& dis
 }
 
 void DisplayCompositor::ClearAllPendingDisplayModes(std::span<const RenderData> render_data_list) {
-  for (auto& render_data : render_data_list) {
+  for (const auto& render_data : render_data_list) {
     auto it = display_engine_data_map_.find(render_data.display_id);
     if (it == display_engine_data_map_.end()) {
       FX_LOGS(WARNING) << "No display engine data found for display_id="

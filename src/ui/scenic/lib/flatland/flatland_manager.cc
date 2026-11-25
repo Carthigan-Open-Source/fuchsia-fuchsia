@@ -25,7 +25,7 @@ FlatlandManager::FlatlandManager(
     async_dispatcher_t* dispatcher, const std::shared_ptr<FlatlandPresenter>& flatland_presenter,
     const std::shared_ptr<UberStructSystem>& uber_struct_system,
     const std::shared_ptr<LinkSystem>& link_system, std::shared_ptr<display::Display> display,
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers,
+    std::shared_ptr<ImageImporter> image_importer,
     std::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
         register_view_focuser,
     std::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -41,7 +41,7 @@ FlatlandManager::FlatlandManager(
     : flatland_presenter_(flatland_presenter),
       uber_struct_system_(uber_struct_system),
       link_system_(link_system),
-      buffer_collection_importers_(std::move(buffer_collection_importers)),
+      image_importer_(std::move(image_importer)),
       primary_display_(std::move(display)),
       register_view_focuser_(std::move(register_view_focuser)),
       register_view_ref_focused_(std::move(register_view_ref_focused)),
@@ -55,17 +55,13 @@ FlatlandManager::FlatlandManager(
   FX_DCHECK(flatland_presenter_);
   FX_DCHECK(uber_struct_system_);
   FX_DCHECK(link_system_);
+  FX_CHECK(image_importer_);
   FX_DCHECK(register_view_focuser_);
   FX_DCHECK(register_view_ref_focused_);
   FX_DCHECK(register_touch_source_);
   FX_DCHECK(register_mouse_source_);
   FX_DCHECK(register_touch_source_v2_);
   FX_DCHECK(register_mouse_source_v2_);
-#ifndef NDEBUG
-  for (auto& buffer_collection_importer : buffer_collection_importers_) {
-    FX_DCHECK(buffer_collection_importer);
-  }
-#endif
 
   cleanup_loop_.StartThread("FlatlandManager Cleanup");
 }
@@ -115,7 +111,7 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateTrustedFlatland(
   instance->impl = NewFlatland(
       instance->loop, std::move(request), id, [this, id] { DestroyInstanceFunction(id); },
       flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(id),
-      buffer_collection_importers_, config);
+      image_importer_, config);
 
   alive_sessions_++;
   return id;
@@ -172,7 +168,7 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateUntrustedFlatland(
   instance->impl = NewFlatland(
       instance->loop, std::move(request), id, [this, id] { DestroyInstanceFunction(id); },
       flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(id),
-      buffer_collection_importers_, config);
+      image_importer_, config);
 
   zx_status_t status = loop_holder->loop().StartThread(name.c_str());
   if (status != ZX_OK) {
@@ -191,13 +187,11 @@ std::shared_ptr<Flatland> FlatlandManager::NewFlatland(
     std::function<void()> destroy_instance_function,
     std::shared_ptr<FlatlandPresenter> flatland_presenter, std::shared_ptr<LinkSystem> link_system,
     std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-    const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
-        buffer_collection_importers,
-    const FlatlandConfig& config) const {
+    std::shared_ptr<ImageImporter> image_importer, const FlatlandConfig& config) const {
   return Flatland::New(std::move(dispatcher_holder), std::move(request), session_id,
                        std::move(destroy_instance_function), std::move(flatland_presenter),
                        std::move(link_system), std::move(uber_struct_queue),
-                       std::move(buffer_collection_importers),
+                       std::move(image_importer),
                        /*register_view_focuser*/ register_view_focuser_,
                        /*register_view_ref_focused*/ register_view_ref_focused_,
                        /*register_touch_source*/ register_touch_source_,

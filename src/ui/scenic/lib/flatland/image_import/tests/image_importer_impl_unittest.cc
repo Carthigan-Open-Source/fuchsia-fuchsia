@@ -52,62 +52,13 @@
 #include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
 #include "src/ui/scenic/lib/display/tests/mock_display_coordinator.h"
 #include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
+#include "src/ui/scenic/lib/flatland/image_import/testing/image_importer_impl_test_peer.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 
 namespace flatland {
-
-class ImageImporterImplTestPeer {
- public:
-  static void SetPostDisplayDecrementHook(ImageImporterImpl& importer, std::function<void()> hook) {
-    std::scoped_lock lock(importer.pending_signal_mutex_);
-    importer.post_display_decrement_hook_for_test_ = std::move(hook);
-  }
-
-  static void SetStopDrainEnteredHook(ImageImporterImpl& importer, std::function<void()> hook) {
-    importer.stop_drain_entered_hook_for_test_ = std::move(hook);
-  }
-
-  static size_t LiveImagesCount(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.collections_mutex_);
-    return importer.live_images_by_id_.size();
-  }
-
-  static bool GpuJobsDeferred(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.gpu_jobs_deferred_;
-  }
-
-  static zx::duration DisplayImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.display_import_duration_.GetPrediction();
-  }
-
-  static zx::duration FirstGpuImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.first_gpu_import_duration_.GetPrediction();
-  }
-
-  static zx::duration LaterGpuImportDurationPrediction(ImageImporterImpl& importer) {
-    std::scoped_lock lock(importer.queue_mutex_);
-    return importer.later_gpu_import_duration_.GetPrediction();
-  }
-
-  static bool PredictedNextKindIsGpu(const ImageImporterImpl& importer) {
-    return importer.PredictedNextKind() == ImageImporterImpl::JobKind::kGpu;
-  }
-
-  static std::unique_lock<std::mutex> LockQueueMutex(ImageImporterImpl& importer)
-      FXL_NO_THREAD_SAFETY_ANALYSIS {
-    return std::unique_lock<std::mutex>(importer.queue_mutex_);
-  }
-
-  static uint64_t ReplyChannelReadableCalls(const ImageImporterImpl& importer) {
-    return importer.reply_channel_readable_calls_for_test_;
-  }
-};
 
 namespace {
 

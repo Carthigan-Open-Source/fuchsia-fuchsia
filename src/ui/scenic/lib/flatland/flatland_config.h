@@ -15,6 +15,7 @@ struct FlatlandConfig {
   bool skips_present_credits = false;
   bool skips_on_frame_presented = false;
   bool use_flatland2 = false;
+  // When true, the session's `dispatcher_holder` must run on Scenic's main thread.
   bool use_trusted_flatland_api = false;
 };
 

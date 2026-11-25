@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <ranges>
 #include <span>
 #include <sstream>
 #include <string>
@@ -29,8 +28,10 @@
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/scheduling/id.h"
+#include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/lib/utils/logging.h"
+#include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 #include "src/ui/scenic/lib/utils/validate_eventpair.h"
 
 #include <glm/gtc/constants.hpp>
@@ -74,18 +75,6 @@ std::optional<std::string> ValidateViewportProperties(
   return std::nullopt;
 }
 
-std::pair<zx::event, zx::event> CreateEventAndDup() {
-  zx::event event1;
-  zx_status_t status = zx::event::create(0, &event1);
-  FX_DCHECK(status == ZX_OK);
-
-  zx::event event2;
-  status = event1.duplicate(ZX_RIGHT_SAME_RIGHTS, &event2);
-  FX_DCHECK(status == ZX_OK);
-
-  return {std::move(event1), std::move(event2)};
-}
-
 }  // namespace
 
 namespace flatland {
@@ -96,8 +85,7 @@ std::shared_ptr<Flatland> Flatland::New(
     std::function<void()> destroy_instance_function,
     std::shared_ptr<FlatlandPresenter> flatland_presenter, std::shared_ptr<LinkSystem> link_system,
     std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-    const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
-        buffer_collection_importers,
+    std::shared_ptr<ImageImporter> image_importer,
     fit::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
         register_view_focuser,
     fit::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -118,7 +106,7 @@ std::shared_ptr<Flatland> Flatland::New(
       std::move(flatland_presenter),
       std::move(link_system),
       std::move(uber_struct_queue),
-      buffer_collection_importers,
+      std::move(image_importer),
       std::move(register_view_focuser),
       std::move(register_view_ref_focused),
       std::move(register_touch_source),
@@ -142,8 +130,7 @@ Flatland::Flatland(
     std::shared_ptr<utils::DispatcherHolder> dispatcher_holder, scheduling::SessionId session_id,
     std::shared_ptr<FlatlandPresenter> flatland_presenter, std::shared_ptr<LinkSystem> link_system,
     std::shared_ptr<UberStructSystem::UberStructQueue> uber_struct_queue,
-    const std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>&
-        buffer_collection_importers,
+    std::shared_ptr<ImageImporter> image_importer,
     fit::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)>
         register_view_focuser,
     fit::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>
@@ -174,7 +161,7 @@ Flatland::Flatland(
       flatland_presenter_(std::move(flatland_presenter)),
       link_system_(std::move(link_system)),
       uber_struct_queue_(std::move(uber_struct_queue)),
-      buffer_collection_importers_(buffer_collection_importers),
+      image_importer_(std::move(image_importer)),
       transforms_(&pool_),
       transform_graph_(session_id_),
       local_root_(transform_graph_.CreateTransform()),
@@ -199,18 +186,22 @@ Flatland::Flatland(
       register_mouse_source_(std::move(register_mouse_source)),
       register_touch_source_v2_(std::move(register_touch_source_v2)),
       register_mouse_source_v2_(std::move(register_mouse_source_v2)),
-      config_(config),
-      executor_(dispatcher_holder_->dispatcher()) {
+      config_(config) {
   FX_DCHECK(flatland_presenter_);
+  FX_CHECK(image_importer_);
 
   FX_LOGS(INFO) << "Flatland NEW session_id=" << session_id_;
-
-  // Pre-allocate space to avoid initial heap allocations.
-  pending_create_image_fences_.reserve(8);
 }
 
 void Flatland::Bind(fidl::ServerEnd<fuchsia_ui_composition::Flatland> server_end,
                     std::function<void()> destroy_instance_function) {
+  if (config_.use_trusted_flatland_api) {
+    // A trusted session must run on the main thread. This is a correctness requirement, not an
+    // optimization: `ReleaseImageImmediately()`, which only trusted sessions have, depends on it
+    // in its interaction with `ImageImporterImpl` (image_import/DESIGN.md#trusted-on-main).
+    FX_CHECK(utils::IsOnMainThread());
+  }
+
   // Only called once, by the constructor.
   FX_DCHECK(!binding_data_);
   binding_data_ =
@@ -304,10 +295,14 @@ Flatland::~Flatland() {
 
   // Gather all unreleased images; if any exist they will be released by a closure that outlives
   // this Flatland session, hence the heap-allocated vector.
-  std::vector<allocation::GlobalImageId> images_to_release(images_to_release_on_present_.begin(),
-                                                           images_to_release_on_present_.end());
-  for (const auto& pending : pending_image_releases_) {
-    images_to_release.insert(images_to_release.end(), pending.ids.begin(), pending.ids.end());
+  std::vector<std::shared_ptr<ImportedImage>> images_to_release(
+      std::make_move_iterator(images_to_release_on_present_.begin()),
+      std::make_move_iterator(images_to_release_on_present_.end()));
+  images_to_release_on_present_.clear();
+  for (auto& pending : pending_image_releases_) {
+    images_to_release.insert(images_to_release.end(),
+                             std::make_move_iterator(pending.images.begin()),
+                             std::make_move_iterator(pending.images.end()));
   }
   pending_image_releases_.clear();  // cancels every pending wait, on this thread
 
@@ -320,9 +315,18 @@ Flatland::~Flatland() {
     image_release_fence = utils::CopyZxHandle(evt);
 
     auto wait = std::make_shared<async::WaitOnce>(evt.get(), ZX_EVENT_SIGNALED);
+    // `weak_importer` avoids holding a strong `ImageImporterImpl` reference on an untrusted
+    // session's worker thread and guards against `ZX_ERR_CANCELED` wait callbacks running during
+    // `render_loop` shutdown after `App` has destroyed `image_importer_`.
+    //
+    // TODO(https://fxbug.dev/584248069): If an untrusted session is torn down during Scenic
+    // shutdown with unreleased images, `~FlatlandManager()` busy-waits on `alive_sessions_ == 0`
+    // while `render_loop` has already stopped. Because `RemoveSession()` is posted to
+    // `render_loop`, `image_release_fence` is never signaled, `keepalive_dispatcher` is never
+    // released, and teardown deadlocks until watchdog kills it.
     zx_status_t status = wait->Begin(
         dispatcher(),
-        [importer_refs = buffer_collection_importers_,
+        [weak_importer = std::weak_ptr<ImageImporter>(image_importer_),
          images_to_release = std::move(images_to_release), import_tokens = import_tokens_,
          // We keep several objects alive in the closure:
          //   - the dispatcher, which is about to be released by the Flatland and FlatlandManager.
@@ -332,10 +336,17 @@ Flatland::~Flatland() {
          keepalive_dispatcher = dispatcher_holder_, keepalive_wait = wait,
          keepalive_evt = std::move(evt)](async_dispatcher_t*, async::WaitOnce*, zx_status_t status,
                                          const zx_packet_signal_t* /*signal*/) mutable {
-          for (auto& image_id : images_to_release) {
-            import_tokens->erase(image_id);
-            for (auto& importer : importer_refs) {
-              importer->ReleaseBufferImage(image_id);
+          if (status != ZX_OK) {
+            return;
+          }
+          TRACE_DURATION("gfx", "Flatland::ReleaseImagesOnTeardown", "count",
+                         images_to_release.size());
+          auto importer = weak_importer.lock();
+          for (const auto& image : images_to_release) {
+            FX_DCHECK(image);
+            import_tokens->erase(image->id());
+            if (importer) {
+              importer->ReleaseImage(image);
             }
           }
         });
@@ -388,6 +399,10 @@ void Flatland::Present(PresentRequestView request, PresentCompleter::Sync& compl
 }
 
 void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
+  if (connection_closed_) {
+    return;
+  }
+
   // In Flatland unit tests, we invoke methods directly on this object, rather than using a FIDL
   // client over a Zircon channel.  In production situations, the channel is torn down at or before
   // the time that `binding_data_` is destroyed, and therefore there will be no subsequent method
@@ -519,7 +534,7 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
           // Cancellation never reaches this handler: the wait is cancelled by
           // its own destructor, on this thread, before the dispatcher dies.
           FX_DCHECK(status == ZX_OK) << "status is: " << zx_status_get_string(status);
-          ReleaseImages(it->ids);
+          ReleaseImages(it->images);
           pending_image_releases_.erase(it);
         });
     FX_DCHECK(status == ZX_OK) << "status is: " << status;
@@ -527,6 +542,9 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
     release_fences.push_back(std::move(fence_for_presenter));
   }
 
+  utils::PmrStackArena<32 * sizeof(ImportedImage*)> present_images_arena;
+  std::pmr::vector<ImportedImage*> present_images(present_images_arena.resource());
+  present_images.reserve(32);
   {
     TRACE_DURATION("gfx", "Flatland::Present[populate_uberstruct]");
 
@@ -587,6 +605,9 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
                 break;
               case LayerObject::Mode::kImage:
                 us_layer.content = layer_obj.image_mode;
+                if (layer_obj.image_mode.image) {
+                  present_images.push_back(layer_obj.image_mode.image.get());
+                }
                 if (layer_obj.pending_acquire_fence.is_valid()) {
                   acquire_fences.push_back(layer_obj.pending_acquire_fence.TakeHandle());
                 }
@@ -663,54 +684,69 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
   // Flatland is non-movable and FenceQueue does not fire closures after destruction.
   // TODO(https://fxbug.dev/42156567): make the fences be the first arg, and the closure be the
   // second.
-  auto task =
-      [this, present_id, requested_presentation_time, unsquashable,
-       uber_struct = std::move(uber_struct), link_operations = std::move(pending_link_operations_),
-       release_fences = std::move(release_fences), release_counters = std::move(release_counters),
-       present_fences = std::move(present_fences), trace_enabled, kLoadBearingTraceNonce,
-       recompute_view_tree, recompute_scene_state]() mutable {
-        // NOTE: this name is important for benchmarking.  Do not remove or modify it
-        // without also updating the "process_gfx_trace.go" script.
-        TRACE_DURATION("gfx", "scenic_impl::Session::ScheduleNextPresent", "session_id",
-                       session_id_, "requested_presentation_time", requested_presentation_time);
-
-        // Micro-optimize tracing.
-        if (trace_enabled) {
-          // TODO(https://fxbug.dev/414450649): Load-bearing.  See discussion at flow start.
-          TRACE_FLOW_END("gfx", "wait_for_fences", kLoadBearingTraceNonce);
-
-          TRACE_INSTAFLOW_STEP("gfx", "scenic_session_present", "acquire_fences_signaled",
-                               SESSION_TRACE_ID(session_id_, present_id), "session_id",
-                               TA_UINT64(session_id_), "present_id", TA_UINT64(present_id));
+  auto task = [this, present_id, requested_presentation_time, unsquashable,
+               uber_struct = std::move(uber_struct),
+               link_operations = std::move(pending_link_operations_),
+               release_fences = std::move(release_fences),
+               release_counters = std::move(release_counters),
+               present_fences = std::move(present_fences), trace_enabled, kLoadBearingTraceNonce,
+               recompute_view_tree, recompute_scene_state]() mutable {
+    if (connection_closed_) {
+      return;
+    }
+    if (!config_.use_trusted_flatland_api) {
+      for (const auto& [handle, layer] : uber_struct->layers) {
+        if (const auto* img = std::get_if<UberStructLayer::ImageModeProperties>(&layer.content)) {
+          if (img->image && img->image->gpu_state() == ImportState::kFailed) {
+            // Close now rather than waiting for the posted `OnImageImportFailed()`, so that later
+            // pipelined presents (which check `connection_closed_`) never publish.
+            CloseConnection(FlatlandError::kBadOperation);
+            return;
+          }
         }
+      }
+    }
+    // NOTE: this name is important for benchmarking.  Do not remove or modify it
+    // without also updating the "process_gfx_trace.go" script.
+    TRACE_DURATION("gfx", "scenic_impl::Session::ScheduleNextPresent", "session_id", session_id_,
+                   "requested_presentation_time", requested_presentation_time);
 
-        // Push the UberStruct, then finalize Link destruction operations before scheduling the
-        // associated Present on the main thread.
-        //
-        // Finalizing Link destruction after pushing the new UberStruct ensures that any local
-        // Transforms referenced by the to-be-deleted Links are already removed from the pushed
-        // UberStruct. Doing so before `ScheduleUpdateForSession()` ensures `LinkSystem` state
-        // is updated before the frame renders.
-        uber_struct_queue_->Push(present_id, std::move(uber_struct), recompute_view_tree,
-                                 recompute_scene_state);
-        for (auto& operation : link_operations) {
-          operation();
-        }
-        flatland_presenter_->ScheduleUpdateForSession(
-            zx::time(requested_presentation_time), {session_id_, present_id}, unsquashable,
-            std::move(release_fences), std::move(release_counters), std::move(present_fences),
-            config_.schedule_asap);
-      };
+    // Micro-optimize tracing.
+    if (trace_enabled) {
+      // TODO(https://fxbug.dev/414450649): Load-bearing.  See discussion at flow start.
+      TRACE_FLOW_END("gfx", "wait_for_fences", kLoadBearingTraceNonce);
 
-  // Append pending creation fences to acquire fences to ensure `CreateImage()` completes
-  // before this `Present()` takes effect.
-  // TODO(https://fxbug.dev/505749054): This is overly eager, and may unnecessarily delay the
-  // current Present when the new image isn't referenced in the current UberStruct.
-  if (!pending_create_image_fences_.empty()) {
-    acquire_fences.insert(acquire_fences.end(),
-                          std::make_move_iterator(pending_create_image_fences_.begin()),
-                          std::make_move_iterator(pending_create_image_fences_.end()));
-    pending_create_image_fences_.clear();
+      TRACE_INSTAFLOW_STEP("gfx", "scenic_session_present", "acquire_fences_signaled",
+                           SESSION_TRACE_ID(session_id_, present_id), "session_id",
+                           TA_UINT64(session_id_), "present_id", TA_UINT64(present_id));
+    }
+
+    // Push the UberStruct, then finalize Link destruction operations before scheduling the
+    // associated Present on the main thread.
+    //
+    // Finalizing Link destruction after pushing the new UberStruct ensures that any local
+    // Transforms referenced by the to-be-deleted Links are already removed from the pushed
+    // UberStruct. Doing so before `ScheduleUpdateForSession()` ensures `LinkSystem` state
+    // is updated before the frame renders.
+    uber_struct_queue_->Push(present_id, std::move(uber_struct), recompute_view_tree,
+                             recompute_scene_state);
+    for (auto& operation : link_operations) {
+      operation();
+    }
+    flatland_presenter_->ScheduleUpdateForSession(
+        zx::time(requested_presentation_time), {session_id_, present_id}, unsquashable,
+        std::move(release_fences), std::move(release_counters), std::move(present_fences),
+        config_.schedule_asap);
+  };
+
+  // Pass every bound image of this present, ready or not, so `ImageImporter` refreshes
+  // `last_referenced_frame` and prediction hints at `Present()` time regardless of how `FenceQueue`
+  // orders queued presents (image_import/DESIGN.md#priority).
+  if (!present_images.empty()) {
+    if (zx::event readiness_fence = image_importer_->SignalWhenReady(present_images);
+        readiness_fence.is_valid()) {
+      acquire_fences.push_back(std::move(readiness_fence));
+    }
   }
 
   // TODO(https://fxbug.dev/474444799): If |config_.pass_acquire_fences| is true, these fences
@@ -1629,94 +1665,94 @@ void Flatland::CreateViewport2(
   viewport_handles_[viewport_id] = *parent_transform_handle;
 }
 
-std::optional<allocation::ImageMetadata> Flatland::ImportImage(
+std::shared_ptr<ImportedImage> Flatland::ImportImage(
     fuchsia_ui_composition::wire::BufferCollectionImportToken import_token, uint32_t vmo_index,
     const fuchsia_ui_composition::wire::ImageProperties& properties) {
   const BufferCollectionId global_collection_id = fsl::GetRelatedKoid(import_token.value.get());
 
+  const char* kErrorPrefix = config_.use_flatland2 ? "CreateImage2" : "CreateImage";
+
   // Check if there is a valid peer.
   if (global_collection_id == ZX_KOID_INVALID) {
-    error_reporter_->ERROR() << "ImportImage called with no valid export token";
+    error_reporter_->ERROR() << kErrorPrefix << " called with no valid export token";
     CloseConnection(FlatlandError::kBadOperation);
-    return std::nullopt;
+    return nullptr;
   }
 
   if (!properties.has_size()) {
-    error_reporter_->ERROR() << "ImportImage failed, ImageProperties did not specify size";
+    error_reporter_->ERROR() << kErrorPrefix << " failed, ImageProperties did not specify size";
     CloseConnection(FlatlandError::kBadOperation);
-    return std::nullopt;
+    return nullptr;
   }
 
   if (!properties.size().width) {
-    error_reporter_->ERROR() << "ImportImage failed, ImageProperties did not specify a width";
+    error_reporter_->ERROR() << kErrorPrefix << " failed, ImageProperties did not specify a width";
     CloseConnection(FlatlandError::kBadOperation);
-    return std::nullopt;
+    return nullptr;
   }
 
   if (!properties.size().height) {
-    error_reporter_->ERROR() << "ImportImage failed, ImageProperties did not specify a height";
+    error_reporter_->ERROR() << kErrorPrefix << " failed, ImageProperties did not specify a height";
     CloseConnection(FlatlandError::kBadOperation);
-    return std::nullopt;
+    return nullptr;
   }
 
-  allocation::ImageMetadata metadata;
-  metadata.identifier = allocation::GenerateUniqueImageId();
-  metadata.collection_id = global_collection_id;
-  metadata.vmo_index = vmo_index;
-  metadata.width = properties.size().width;
-  metadata.height = properties.size().height;
-
-  import_tokens_->emplace(metadata.identifier, std::move(import_token));
-
-  // This fence is used to bridge promise resolution (see below) to the existing `fence_queue_`
-  // mechanism, to guarantee that the image has been created by the time the corresponding
-  // `Present()`'s UberStruct is applied to the global scene graph.
-  auto [create_image_fence, create_image_fence_dup] = CreateEventAndDup();
-  pending_create_image_fences_.push_back(std::move(create_image_fence));
-
-  std::vector<fpromise::promise<>> promises;
-  promises.reserve(buffer_collection_importers_.size());
-  for (auto& importer : buffer_collection_importers_) {
-    auto promise =
-        importer->ImportBufferImage(metadata, allocation::BufferCollectionUsage::kClientImage);
-    promises.push_back(std::move(promise));
+  if (properties.size().width > INT32_MAX || properties.size().height > INT32_MAX) {
+    error_reporter_->ERROR() << kErrorPrefix
+                             << " failed, ImageProperties dimensions exceed INT32_MAX ("
+                             << properties.size().width << "x" << properties.size().height << ")";
+    CloseConnection(FlatlandError::kBadOperation);
+    return nullptr;
   }
-  auto join_promise =
-      fpromise::join_promise_vector(std::move(promises))
-          .and_then([this, id = metadata.identifier, fence = std::move(create_image_fence_dup)](
-                        std::vector<fpromise::result<>>& results) mutable -> fpromise::result<> {
-            bool ok = std::ranges::all_of(results, [](auto& result) { return result.is_ok(); });
 
-            if (ok) {
-              // Signal the fence to unblock `Present()` via `fence_queue_` (see above).
-              fence.signal(0, ZX_EVENT_SIGNALED);
-              return fpromise::ok();
-            }
+  const allocation::ImageMetadata metadata{
+      .collection_id = global_collection_id,
+      .identifier = allocation::kInvalidImageId,
+      .vmo_index = vmo_index,
+      .width = properties.size().width,
+      .height = properties.size().height,
+  };
+  const ImageReadinessPolicy readiness_policy = ReadinessPolicy();
 
-            // Drop the reference(s).
-            // Unbind from any layers that still reference this image.
-            for (auto& [handle, layer] : layer_objects_) {
-              if (layer.image_mode.image_id == id) {
-                UnbindLayerImage(layer);
-              }
-            }
-            // For Flatland2, if the client ImageId is still alive in images2_, erase it and
-            // release its reference.
-            for (auto it = images2_.begin(); it != images2_.end(); ++it) {
-              if (it->second == id) {
-                images2_.erase(it);
-                ReleaseImageObject(id);
-                break;
-              }
-            }
-            FX_CHECK(!image_objects_.contains(id));
+  // `ImportImage()` never returns null, and posts `on_failure` to `dispatcher_holder_` (this
+  // session thread) rather than running it inline.
+  std::shared_ptr<ImportedImage> imported = image_importer_->ImportImage(
+      metadata, readiness_policy, dispatcher_holder_,
+      [weak_self = weak_from_this()](allocation::GlobalImageId id, ImportImageError error) {
+        if (auto self = weak_self.lock()) {
+          self->OnImageImportFailed(id, error);
+        }
+      });
+  FX_DCHECK(imported);
 
-            error_reporter_->ERROR() << "Importer could not import image.";
-            CloseConnection(FlatlandError::kBadOperation);
-            return fpromise::error();
-          });
-  executor_.schedule_task(std::move(join_promise));
-  return metadata;
+  import_tokens_->emplace(imported->id(), std::move(import_token));
+  return imported;
+}
+
+void Flatland::OnImageImportFailed(allocation::GlobalImageId id, ImportImageError error) {
+  if (id != allocation::kInvalidImageId) {
+    for (auto& [handle, layer] : layer_objects_) {
+      if (layer.image_mode.image_id == id) {
+        UnbindLayerImage(layer);
+      }
+    }
+    for (auto it = images2_.begin(); it != images2_.end(); ++it) {
+      if (it->second == id) {
+        images2_.erase(it);
+        ReleaseImageObject(id);
+        break;
+      }
+    }
+    FX_CHECK(!image_objects_.contains(id));
+  }
+  error_reporter_->ERROR() << "Importer could not import image (" << ImportImageErrorString(error)
+                           << ").";
+  CloseConnection(FlatlandError::kBadOperation);
+}
+
+ImageReadinessPolicy Flatland::ReadinessPolicy() const {
+  return config_.use_trusted_flatland_api ? ImageReadinessPolicy::kOptimistic
+                                          : ImageReadinessPolicy::kWaitForImports;
 }
 
 void Flatland::CreateImage(CreateImageRequestView request, CreateImageCompleter::Sync& completer) {
@@ -1748,10 +1784,11 @@ void Flatland::CreateImage(ContentId image_id,
     return;
   }
 
-  auto metadata = ImportImage(std::move(import_token), vmo_index, properties);
-  if (!metadata) {
+  auto imported = ImportImage(std::move(import_token), vmo_index, properties);
+  if (!imported) {
     return;
   }
+  const allocation::ImageMetadata metadata = imported->metadata();
 
   LayerHandle layer_handle = CreateLayerObject();
   UberStructLayer::ImageModeProperties content{
@@ -1760,8 +1797,8 @@ void Flatland::CreateImage(ContentId image_id,
       .sample_rect = {{
           .x = 0.f,
           .y = 0.f,
-          .width = static_cast<float>(metadata->width),
-          .height = static_cast<float>(metadata->height),
+          .width = static_cast<float>(metadata.width),
+          .height = static_cast<float>(metadata.height),
       }},
   };
   auto& layer_object = layer_objects_[layer_handle];
@@ -1770,25 +1807,27 @@ void Flatland::CreateImage(ContentId image_id,
   layer_object.common.display_rect = {{
       .x = 0,
       .y = 0,
-      .width = static_cast<int32_t>(metadata->width),
-      .height = static_cast<int32_t>(metadata->height),
+      .width = static_cast<int32_t>(metadata.width),
+      .height = static_cast<int32_t>(metadata.height),
   }};
 
-  image_objects_.try_emplace(metadata->identifier,
-                             ImageObject{.metadata = *metadata, .ref_count = 0});
-  BindLayerImage(layer_object, metadata->identifier);  // Increments image ref-count.
+  image_objects_.try_emplace(metadata.identifier,
+                             ImageObject{.image = std::move(imported), .ref_count = 0});
+  BindLayerImage(layer_object, metadata.identifier);  // Increments image ref-count.
 
   TransformHandle stack_handle = CreateLayerStackData();
   SetLayerStackData(stack_handle, {layer_handle});
   content_handles_[image_id] = stack_handle;
 
   FLATLAND_VERBOSE_LOG << "Flatland::CreateImage() session_id=" << session_id_
-                       << "  image_id=" << image_id << "  size=" << metadata->width << "x"
-                       << metadata->height << "  handle=" << stack_handle;
+                       << "  image_id=" << image_id << "  size=" << metadata.width << "x"
+                       << metadata.height << "  handle=" << stack_handle;
 }
 
 void Flatland::CreateImage2(CreateImage2RequestView request,
                             CreateImage2Completer::Sync& completer) {
+  TRACE_DURATION("gfx", "Flatland::CreateImage2", "debug_name", TA_STRING(debug_name_.c_str()));
+
   CreateImage2(ImageId(request->image_id.value), std::move(request->import_token),
                request->vmo_index, request->properties);
 }
@@ -1815,19 +1854,20 @@ void Flatland::CreateImage2(ImageId image_id,
     return;
   }
 
-  auto metadata = ImportImage(std::move(import_token), vmo_index, properties);
-  if (!metadata) {
+  auto imported = ImportImage(std::move(import_token), vmo_index, properties);
+  if (!imported) {
     return;
   }
+  const allocation::ImageMetadata metadata = imported->metadata();
 
-  images2_[image_id] = metadata->identifier;
+  images2_[image_id] = metadata.identifier;
   auto [it, success] = image_objects_.try_emplace(
-      metadata->identifier, ImageObject{.metadata = *metadata, .ref_count = 1});
-  FX_CHECK(success) << "image object already exists: " << metadata->identifier;
+      metadata.identifier, ImageObject{.image = std::move(imported), .ref_count = 1});
+  FX_CHECK(success) << "image object already exists: " << metadata.identifier;
 
   FLATLAND_VERBOSE_LOG << "Flatland::CreateImage2() session_id=" << session_id_
-                       << "  image_id=" << image_id << "  global_id=" << metadata->identifier
-                       << "  size=" << metadata->width << "x" << metadata->height;
+                       << "  image_id=" << image_id << "  global_id=" << metadata.identifier
+                       << "  size=" << metadata.width << "x" << metadata.height;
 }
 
 void Flatland::SetImageSampleRegion(SetImageSampleRegionRequestView request,
@@ -2922,6 +2962,7 @@ void Flatland::ReleaseImageImmediately(ContentId image_id) {
   image_content->image_id = allocation::kInvalidImageId;  // revert to invisible
   image_content->image_width = 0;
   image_content->image_height = 0;
+  image_content->image.reset();
 
   FLATLAND_VERBOSE_LOG << "Flatland::ReleaseImageImmediately() session_id=" << session_id_
                        << "  client_image_id=" << image_id
@@ -2934,14 +2975,16 @@ void Flatland::ReleaseImageImmediately(ContentId image_id) {
   // Immediate release bypasses the ImageObject ref count on purpose: this is
   // the trusted, synchronous path, and on the Flatland1 facade the binding
   // cleared above is the image's only ref.
+  std::shared_ptr<ImportedImage> image;
   {
     auto image_it = image_objects_.find(identifier);
     FX_CHECK(image_it != image_objects_.end() && image_it->second.ref_count == 1);
+    image = std::move(image_it->second.image);
     image_objects_.erase(image_it);
   }
 
-  // Release the image from all importers immediately, and drop its import token.
-  ReleaseImages({&identifier, 1});
+  // Release the image from the importer immediately, and drop its import token.
+  ReleaseImages({&image, 1});
 }
 
 void Flatland::ReleaseImageImmediately2(ReleaseImageImmediately2RequestView request,
@@ -2993,14 +3036,16 @@ void Flatland::ReleaseImageImmediately2(ImageId image_id) {
   // Immediate release bypasses the deferred release in `ReleaseImageObject()` on purpose: this is
   // the trusted, synchronous path. With every binding gone, the only remaining ref is the one held
   // by the `images2_` entry erased above.
+  std::shared_ptr<ImportedImage> image;
   {
     auto image_it = image_objects_.find(global_id);
     FX_CHECK(image_it != image_objects_.end() && image_it->second.ref_count == 1);
+    image = std::move(image_it->second.image);
     image_objects_.erase(image_it);
   }
 
-  // Release the image from all importers immediately, and drop its import token.
-  ReleaseImages({&global_id, 1});
+  // Release the image from the importer immediately, and drop its import token.
+  ReleaseImages({&image, 1});
 
   FLATLAND_VERBOSE_LOG << "Flatland::ReleaseImageImmediately2() session_id=" << session_id_
                        << "  client_image_id=" << image_id << "  global_image_id=" << global_id;
@@ -3602,6 +3647,7 @@ void Flatland::ReportLinkProtocolError(const std::string& error_log) {
 }
 
 void Flatland::CloseConnection(FlatlandError error) {
+  connection_closed_ = true;
   if (binding_data_) {
     FX_LOGS(INFO) << "Flatland::CloseConnection() session_id=" << session_id_
                   << "  error: " << error;
@@ -3690,8 +3736,8 @@ void Flatland::ReleaseImageObject(allocation::GlobalImageId id) {
   if (--it->second.ref_count > 0) {
     return;
   }
+  images_to_release_on_present_.push_back(std::move(it->second.image));
   image_objects_.erase(it);
-  images_to_release_on_present_.push_back(id);
 }
 
 void Flatland::UnbindLayerImage(LayerObject& layer) {
@@ -3710,6 +3756,7 @@ void Flatland::UnbindLayerImage(LayerObject& layer) {
   if (layer.sample_rect_is_full_image) {
     image_mode.sample_rect = types::RectangleF();
   }
+  image_mode.image.reset();
   ReleaseImageObject(id);
 }
 
@@ -3726,10 +3773,13 @@ void Flatland::BindLayerImage(LayerObject& layer, allocation::GlobalImageId id) 
 
   UnbindLayerImage(layer);
 
+  FX_DCHECK(it->second.image);
+  const allocation::ImageMetadata& metadata = it->second.image->metadata();
   auto& image_mode = layer.image_mode;
   image_mode.image_id = id;
-  image_mode.image_width = it->second.metadata.width;
-  image_mode.image_height = it->second.metadata.height;
+  image_mode.image_width = metadata.width;
+  image_mode.image_height = metadata.height;
+  image_mode.image = it->second.image;
 
   if (layer.sample_rect_is_full_image) {
     image_mode.sample_rect = types::RectangleF({
@@ -3741,12 +3791,12 @@ void Flatland::BindLayerImage(LayerObject& layer, allocation::GlobalImageId id) 
   }
 }
 
-void Flatland::ReleaseImages(std::span<const allocation::GlobalImageId> ids) {
-  for (const auto& image_id : ids) {
-    import_tokens_->erase(image_id);
-    for (auto& importer : buffer_collection_importers_) {
-      importer->ReleaseBufferImage(image_id);
-    }
+void Flatland::ReleaseImages(std::span<const std::shared_ptr<ImportedImage>> images) {
+  TRACE_DURATION("gfx", "Flatland::ReleaseImages", "count", images.size());
+  for (const auto& image : images) {
+    FX_DCHECK(image);
+    import_tokens_->erase(image->id());
+    image_importer_->ReleaseImage(image);
   }
 }
 
@@ -3806,8 +3856,12 @@ std::vector<allocation::GlobalImageId> Flatland::CleanupFlatland2StateForTest(
     }
   }
 
-  return std::vector<allocation::GlobalImageId>(
-      images_to_release_on_present_.begin() + initial_size, images_to_release_on_present_.end());
+  std::vector<allocation::GlobalImageId> released_ids;
+  released_ids.reserve(images_to_release_on_present_.size() - initial_size);
+  for (size_t i = initial_size; i < images_to_release_on_present_.size(); ++i) {
+    released_ids.push_back(images_to_release_on_present_[i]->id());
+  }
+  return released_ids;
 }
 
 void Flatland::SetLayerImageForTest(LayerHandle handle, allocation::GlobalImageId image) {
@@ -3819,7 +3873,12 @@ void Flatland::SetLayerImageForTest(LayerHandle handle, allocation::GlobalImageI
     return;
   }
   // Tests bind ids that were never imported; give them an ImageObject.
-  image_objects_.try_emplace(image, ImageObject{.ref_count = 0});
+  auto [img_it, inserted] = image_objects_.try_emplace(image, ImageObject{.ref_count = 0});
+  if (inserted) {
+    img_it->second.image = std::make_shared<ImportedImage>(
+        allocation::ImageMetadata{.identifier = image}, ReadinessPolicy(),
+        /*reply_dispatcher=*/nullptr, /*on_failure=*/nullptr);
+  }
   BindLayerImage(it->second, image);
 }
 

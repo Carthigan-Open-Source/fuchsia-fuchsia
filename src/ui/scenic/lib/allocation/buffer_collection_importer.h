@@ -29,7 +29,8 @@ enum class BufferCollectionUsage { kClientImage, kRenderTarget, kReadback };
 // interface allows Flatland to remain agnostic as to the implementation details of a buffer
 // collection consumer.
 //
-// NOTE: Implementations of BufferCollectionImporter must be thread-safe.
+// NOTE: `BufferCollectionImporter` methods are called exclusively on Scenic's main thread (matching
+// `Allocator`).
 class BufferCollectionImporter {
  public:
   // Allows the service to set its own constraints on the buffer collection. Must be set before

@@ -56,7 +56,8 @@ rules that no single header can express.
   only trusted sessions may add that work to main's frame budget.
 - Importing does not add to system-wide CPU over-subscription: by default
   display and GPU imports do not run concurrently, and main runs a GPU import
-  only for a frame that needs it or in its idle window (`#dispatcher`).
+  only for a frame that needs it or in its idle window (`#dispatcher`,
+  `#trusted-on-main`).
 - Scheduling policies are configurable, and the metrics needed to tune their
   defaults from real workloads exist without a code change (`#config`,
   `#metrics`).
@@ -67,7 +68,7 @@ rules that no single header can express.
 ## Every image is GPU-readable {#gpu-readable}
 
 Scenic must be able to composite any client image on the GPU, because any
-frame can fall back to GPU composition: too many layers, an image
+frame can fall back to GPU composition (`#frame`): too many layers, an image
 the display cannot scan out, a layout the coordinator rejects, or a failed
 display import. So `ImportBufferCollection()` binds the renderer's Vulkan
 constraints to a plain duplicate of the client's token, and sysmem must
@@ -99,6 +100,14 @@ provides `ImageImporterImpl`, which only `App` (and tests) name.
   the pointer, so no per-frame or per-present path looks an image up by ID. It
   holds the session's reply dispatcher weakly, so unreleased images do not
   keep a destroyed session's dispatcher alive.
+- **`UberStruct` ownership exception:** `UberStructLayer::ImageModeProperties`
+  holds a `std::shared_ptr<ImportedImage>` as the single exception to
+  `UberStruct`'s no-external-resources rule. The engine reads only atomics and
+  once-written results through it, and the frame's `UberStruct` snapshot keeps
+  the image alive, so resolved layers borrow raw `ImportedImage*` for the
+  frame. Resolved layers that outlive their snapshot, as in screen capture,
+  stay valid only until the caller yields the main loop, because image cleanup
+  runs only in main-loop tasks.
 - **`ImportedCollection`** (one per client buffer collection, shared by the
   importer and each live image of it): the renderer's collection slot, the
   sysmem allocation result, and a count of live images.
@@ -128,11 +137,11 @@ and `ImportedImage` hold:
 - **`CreateGpuImage()`** (any thread, so GPU imports can run on workers) must
   not touch single-threaded Escher state (`EscherWeakPtr`,
   `ResourceRecycler`); an implementation copies what it needs from Escher on
-  main at construction. It checks the image's Vulkan memory requirements
-  against the size of the collection's buffer VMOs (sysmem's `size_bytes`
-  rounded up to whole pages, because small images can need more than
-  `size_bytes`) and returns an image with memory already bound, so everything
-  that can fail happens here.
+  main at construction. It returns an image with memory already bound (relying
+  on `vkAllocateMemory()` / `vkBindImageMemory()` rather than comparing
+  `vkGetImageMemoryRequirements().size` against sysmem's `size_bytes`, which
+  can be smaller than Lavapipe's tile-padded memory requirements on linear
+  client buffers), so everything that can fail happens here.
 - **Lazy texture wrap** (main thread only): the first `Render()` that samples
   a `kReady` image wraps it in an Escher texture. Wrapping cannot fail, so GPU
   `kReady` is terminal.
@@ -291,6 +300,65 @@ Escher's single-threaded state is touched only on main.
   outlive the buffer collection they came from, as sampled slots already do
   through Escher's recycler.
 
+### Trusted sessions on the main thread {#trusted-on-main}
+
+- **Main-thread binding requirement:** Trusted sessions run on the main thread,
+  and binding a trusted session elsewhere is fatal (`Flatland::Bind()`). This
+  requirement exists specifically for `ReleaseImageImmediately()` and
+  `ReleaseImageImmediately2()`: because those two trusted calls are not
+  fence-gated, an already-published `UberStruct` may still name an image they
+  release, and keeping trusted sessions on main guarantees no immediate release
+  can set `released` while `RenderFrame()` is executing on main. Running
+  trusted sessions on main is also why main runs GPU jobs only for frames that
+  need them, or one at a time in its idle window when there are no workers: an
+  inline GPU job would delay incoming `schedule_asap` presents.
+- **If `ReleaseImageImmediately()` and `ReleaseImageImmediately2()` are
+  removed:** Removing them makes every release fence-gated, so the frame's
+  released-layer drop can become an `FX_CHECK`, the trusted-session main-thread
+  check and the code comments that depend on it can go, and the Composer HAL's
+  session can move to its own thread. `released` stays, for release during an
+  in-flight import.
+
+## Frame protocol {#frame}
+
+`DisplayCompositor` runs only on the main thread, without locks. Its
+decisions, in order:
+
+- **Drop released layers once, at the start.** At the start of `RenderFrame()`
+  (and when preparing layers for screen capture), the compositor drops every
+  layer whose image is `released()`, before choosing a composition path. One
+  read suffices because trusted sessions run on main (`#trusted-on-main`),
+  every other release is fence-gated, and nothing inside `RenderFrame()` runs
+  main-loop tasks (it pumps the reply loop instead, and reply-triggered
+  cleanup is posted to main).
+- **Deduplicate once.** `RenderFrame()` deduplicates images across the
+  remaining layers once. The importer's frame methods require unique images,
+  so a shared image is checked, waited on, and counted once per frame.
+- **Try direct to display, cheapest checks first:**
+  1. Skip it when configuration forces GPU composition.
+  2. Check hardware layer capacity before touching coordinator draft state or
+     waiting on imports.
+  3. Check display import states (`CheckDisplayStates()`) without sending
+     imports. Fall back if any image is GPU-only or failed, or if its
+     collection is not yet known to be display-capable, so every collection's
+     tiling is known in the next step.
+  4. Validate the layout without images
+     (`CoordinatorProxy::ValidateDraftLayout()`, usually from cache:
+     `src/ui/scenic/lib/display/coordinator_proxy/DESIGN.md#cache`) before
+     waiting on any display import, so a rejected layout costs no import wait.
+  5. Send missing display imports and wait, with no deadline, until every
+     image's display import finishes (a display import does not depend on the
+     client). On failure, discard the validated layout and fall back to GPU;
+     on success, bind images and commit.
+- **GPU fallback.** Main waits for a GPU import only through its
+  `gpu_run_mutex_` (`#lock-order`) and runs unclaimed jobs itself. The renderer
+  omits and counts layers whose GPU import failed, and never samples a released
+  image, even one still GPU `kReady`.
+- **Report every frame and vsync.** Every committed frame reports its outcome
+  and images to `OnFrameCommitted()`, which drives priority and prediction.
+  Every vsync is forwarded to `OnVsync()`, even one repeating the last config
+  stamp, so idle detection sees steady-scene vsyncs.
+
 ## Priority {#priority}
 
 Each image carries a frame stamp: zero until a present names it, then the
@@ -329,13 +397,18 @@ Ties break by creation order.
   an unallocated collection, while frames finish any remaining import on
   demand.
 - **Failure:** terminal failures (`kFailed`, `kReleased`) satisfy the wait
-  like success, so a failed import never stalls a session's `FenceQueue`.
+  like success, so a failed import never stalls a session's `FenceQueue`. An
+  untrusted present that reaches a GPU `kFailed` image closes the session
+  itself, without waiting for the posted `on_failure`, so presents queued
+  behind it never publish.
 
 ## Dispatcher and configuration {#dispatcher}
 
 - **Reply loop:** `CoordinatorProxy` calls are made on main, but its FIDL
-  client is bound to `reply_loop`, which the owner keeps running through all
-  frame methods and `StopOnMain()`. Main can then wait for display replies
+  client is bound to `reply_loop`. The owner's `reply_loop` outlives the
+  proxy's FIDL client, because the client's teardown and any canceled reply run
+  on it, and keeps running through all frame methods and `StopOnMain()`
+  (`#cleanup-on-main`). Main can then wait for display replies
   inside a frame without running unrelated main-loop tasks, which is why
   reply-triggered cleanup is posted to main. Replies run either on main, which
   pumps `reply_loop` whenever the coordinator channel is readable, or, with
@@ -433,16 +506,3 @@ formatter tests (`ui.rs`) use the same policy strings, kept in sync with
 - New functionality that adds a frame-path wait or scheduling decision adds a
   trace signal; a new queue or resource lifetime adds an Inspect count; a new
   policy knob adds a metric that shows whether its setting helps.
-
-## Not yet in the tree {#pending}
-
-The following parts land with the session and engine cutover:
-- Session, engine, and app cutover: `Flatland` session wiring (`kOptimistic`
-  for trusted sessions, `FX_CHECK`ed to run on main, `kWaitForImports` for
-  untrusted), `DisplayCompositor::RenderFrame()` direct-to-display and
-  released-layer integration, passing the structured config parsed at `App`
-  startup to `ImageImporterImpl` in `App::InitializeGraphics()`, and removal of
-  `DisplayCompositor::lock_` and legacy client-image maps.
-
-This section is deleted by the CL that lands the last of these parts
-([fxb/580156981](https://fxbug.dev/580156981)).
