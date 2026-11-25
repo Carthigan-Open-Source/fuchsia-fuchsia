@@ -34,6 +34,7 @@ ffx_plugin(
         "//sdk/rust/zx-types",
         "//src/developer/ffx/lib/errors:lib",
         "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/assembly/assembled_system",

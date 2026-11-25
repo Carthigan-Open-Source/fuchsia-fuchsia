@@ -10,6 +10,7 @@ use attribution_processing::summary::{
 };
 use fdomain_fuchsia_memory_attribution_plugin as fplugin;
 use prettytable::{Table, row, table};
+use safe_string::TermSafe;
 use std::cmp::Reverse;
 
 pub fn write_summary(
@@ -55,7 +56,7 @@ fn write_digest(w: &mut dyn std::io::Write, mut digest: digest::Digest) -> std::
         writeln!(
             w,
             "Bucket {}: {}",
-            bucket.name,
+            TermSafe::from_str_escaped(&bucket.name),
             if bucket.populated_size == bucket.committed_size {
                 format!("{}", format_bytes(bucket.populated_size as f64))
             } else {
@@ -72,8 +73,8 @@ fn write_digest(w: &mut dyn std::io::Write, mut digest: digest::Digest) -> std::
                 writeln!(
                     w,
                     "    Vmo {}({}): {}",
-                    vmo.name,
-                    vmo.principals.join(", "),
+                    TermSafe::from_str_escaped(vmo.name.to_string()),
+                    TermSafe::from_str_escaped(vmo.principals.join(", ")),
                     if vmo.populated_size == vmo.committed_size {
                         format_bytes(vmo.populated_size as f64)
                     } else {
@@ -96,24 +97,24 @@ fn write_summary_principal(
 ) -> std::io::Result<()> {
     let format = prettytable::format::FormatBuilder::new().padding(1, 1).build();
     let mut tbl = table!(
-        ["Principal name:", &value.name],
+        ["Principal name:", TermSafe::from_str_escaped(&value.name)],
         ["Principal id:", &value.id.to_string()],
         [
             "Principal type:",
-            match value.principal_type.as_str() {
+            TermSafe::from_str_escaped(match value.principal_type.as_str() {
                 "R" => "Runnable",
                 "P" => "Part",
                 o => o,
-            }
+            })
         ]
     );
 
     if let Some(parent) = &value.attributor {
-        tbl.add_row(row!["Attributor:", parent]);
+        tbl.add_row(row!["Attributor:", TermSafe::from_str_escaped(parent)]);
     }
 
     if !value.processes.is_empty() {
-        tbl.add_row(row!["Processes:", value.processes.join(", ")]);
+        tbl.add_row(row!["Processes:", TermSafe::from_str_escaped(value.processes.join(", "))]);
     }
     tbl.set_format(format);
     tbl.print(f)?;
@@ -138,7 +139,7 @@ fn write_summary_principal(
     tbl.add_row(row![]);
     for (name, vmo) in vmos {
         tbl.add_row(row![
-            name,
+            TermSafe::from_str_escaped(name.to_string()),
             r->vmo.count,
             r->format_bytes(vmo.committed_private as f64),
             r->format_bytes(vmo.populated_private as f64),
@@ -236,32 +237,35 @@ fn write_summary_principal_csv<W: std::io::Write>(
     csv_writer: &mut csv::Writer<W>,
     value: &PrincipalSummary,
 ) -> std::io::Result<()> {
+    let attributor =
+        value.attributor.as_deref().map(TermSafe::from_str_escaped).unwrap_or_default();
+    let principal_name = TermSafe::from_str_escaped(&value.name);
     let mut vmos: Vec<(&ZXName, &VmoSummary)> = value.vmos.iter().collect();
     vmos.sort_by_key(|(_, v)| -(v.populated_total as i64));
     for (name, vmo) in vmos {
         csv_writer.write_record(&[
-            value.attributor.clone().unwrap_or_default(),
-            value.name.to_string(),
-            name.to_string(),
-            vmo.committed_private.to_string(),
-            vmo.populated_private.to_string(),
-            vmo.committed_scaled.to_string(),
-            vmo.populated_scaled.to_string(),
-            vmo.committed_total.to_string(),
-            vmo.populated_total.to_string(),
+            attributor.as_str(),
+            principal_name.as_str(),
+            TermSafe::from_str_escaped(name.to_string()).as_str(),
+            &vmo.committed_private.to_string(),
+            &vmo.populated_private.to_string(),
+            &vmo.committed_scaled.to_string(),
+            &vmo.populated_scaled.to_string(),
+            &vmo.committed_total.to_string(),
+            &vmo.populated_total.to_string(),
         ])?;
     }
 
     csv_writer.write_record(&[
-        value.attributor.clone().unwrap_or_default(),
-        value.name.to_string(),
-        "Total".to_string(),
-        value.committed_private.to_string(),
-        value.populated_private.to_string(),
-        value.committed_scaled.to_string(),
-        value.populated_scaled.to_string(),
-        value.committed_total.to_string(),
-        value.populated_total.to_string(),
+        attributor.as_str(),
+        principal_name.as_str(),
+        "Total",
+        &value.committed_private.to_string(),
+        &value.populated_private.to_string(),
+        &value.committed_scaled.to_string(),
+        &value.populated_scaled.to_string(),
+        &value.committed_total.to_string(),
+        &value.populated_total.to_string(),
     ])?;
     Ok(())
 }
@@ -293,6 +297,63 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::BufWriter;
+
+    const KERNEL_STATISTICS: KernelStatistics = KernelStatistics {
+        memory_statistics: fdomain_fuchsia_kernel::MemoryStats {
+            total_bytes: Some(42 * 1024 * 1024),
+            free_bytes: Some(1024),
+            wired_bytes: Some(2 * 1024),
+            total_heap_bytes: Some(3 * 1024),
+            free_heap_bytes: Some(4 * 1024),
+            vmo_bytes: Some(5 * 1024),
+            mmu_overhead_bytes: Some(6 * 1024),
+            ipc_bytes: Some(7 * 1024),
+            other_bytes: Some(8 * 1024),
+            free_loaned_bytes: Some(9 * 1024),
+            cache_bytes: Some(10 * 1024),
+            slab_bytes: Some(11 * 1024),
+            zram_bytes: Some(12 * 1024),
+            vmo_reclaim_total_bytes: Some(13 * 1024),
+            vmo_reclaim_newest_bytes: Some(14 * 1024),
+            vmo_reclaim_oldest_bytes: Some(15 * 1024),
+            vmo_reclaim_disabled_bytes: Some(16 * 1024),
+            vmo_discardable_locked_bytes: Some(17 * 1024),
+            vmo_discardable_unlocked_bytes: Some(18 * 1024),
+            __source_breaking: fidl::marker::SourceBreaking,
+        },
+        compression_statistics: fdomain_fuchsia_kernel::MemoryStatsCompression {
+            uncompressed_storage_bytes: None,
+            compressed_storage_bytes: None,
+            compressed_fragmentation_bytes: None,
+            compression_time: None,
+            decompression_time: None,
+            total_page_compression_attempts: None,
+            failed_page_compression_attempts: None,
+            total_page_decompressions: None,
+            compressed_page_evictions: None,
+            eager_page_compressions: None,
+            memory_pressure_page_compressions: None,
+            critical_memory_page_compressions: None,
+            pages_decompressed_unit_ns: None,
+            pages_decompressed_within_log_time: None,
+            __source_breaking: fidl::marker::SourceBreaking,
+        },
+    };
+
+    const PERFORMANCE_METRICS: fplugin::PerformanceImpactMetrics =
+        fplugin::PerformanceImpactMetrics {
+            some_memory_stalls_ns: Some(1000 * 1000 * 2048),
+            full_memory_stalls_ns: Some(1000 * 1000 * 512),
+            page_refaults: Some(256),
+            __source_breaking: fidl::marker::SourceBreaking,
+        };
+
+    fn assert_no_raw_control_chars(output: &str) {
+        assert!(
+            !output.chars().any(|c| c != '\n' && c.is_control()),
+            "output contained raw control character: {output:?}"
+        );
+    }
 
     #[test]
     fn principal_output_string() {
@@ -433,43 +494,9 @@ mod tests {
 
     #[test]
     fn kernel_stats_output_string() {
-        let kernel_statistics: KernelStatistics = KernelStatistics {
-            memory_statistics: fdomain_fuchsia_kernel::MemoryStats {
-                total_bytes: Some(42 * 1024 * 1024),
-                free_bytes: Some(1024),
-                wired_bytes: Some(2 * 1024),
-                total_heap_bytes: Some(3 * 1024),
-                free_heap_bytes: Some(4 * 1024),
-                vmo_bytes: Some(5 * 1024),
-                mmu_overhead_bytes: Some(6 * 1024),
-                ipc_bytes: Some(7 * 1024),
-                other_bytes: Some(8 * 1024),
-                free_loaned_bytes: Some(9 * 1024),
-                cache_bytes: Some(10 * 1024),
-                slab_bytes: Some(11 * 1024),
-                zram_bytes: Some(12 * 1024),
-                vmo_reclaim_total_bytes: Some(13 * 1024),
-                vmo_reclaim_newest_bytes: Some(14 * 1024),
-                vmo_reclaim_oldest_bytes: Some(15 * 1024),
-                vmo_reclaim_disabled_bytes: Some(16 * 1024),
-                vmo_discardable_locked_bytes: Some(17 * 1024),
-                vmo_discardable_unlocked_bytes: Some(18 * 1024),
-                ..Default::default()
-            },
-            compression_statistics: fdomain_fuchsia_kernel::MemoryStatsCompression::default(),
-            ..Default::default()
-        };
-        let performance_metrics = fplugin::PerformanceImpactMetrics {
-            some_memory_stalls_ns: Some(1000 * 1000 * 2048),
-            full_memory_stalls_ns: Some(1000 * 1000 * 512),
-            page_refaults: Some(256),
-            ..Default::default()
-        };
-
         let actual_output = {
             let mut buf = BufWriter::new(Vec::new());
-            write_summary_kernel_stats(&mut buf, &(kernel_statistics.into()), &performance_metrics)
-                .unwrap();
+            write_summary_kernel_stats(&mut buf, &KERNEL_STATISTICS, &PERFORMANCE_METRICS).unwrap();
 
             let bytes = buf.into_inner().unwrap();
             String::from_utf8(bytes).unwrap()
@@ -499,5 +526,141 @@ Kernel:    47.00 KiB
   Page refaults: 256
 "#;
         pretty_assertions::assert_eq!(actual_output, expected_output);
+    }
+
+    #[test]
+    fn write_summary_escapes_control_sequences_human_and_digest() {
+        let malicious_vmo_name = ZXName::from_bytes_lossy(b"\x1b[31m\n\r\xc2\x9b\xff");
+        let digest = digest::Digest {
+            buckets: vec![digest::Bucket {
+                name: "bkt\x1b[2J\n\0".to_string(),
+                populated_size: 100,
+                committed_size: 100,
+                vmos: Some(vec![digest::NamedVmo {
+                    name: malicious_vmo_name.clone(),
+                    populated_size: 50,
+                    committed_size: 50,
+                    principals: vec!["p1\x1b]0;title\x07".to_string()],
+                }]),
+            }],
+        };
+        let principal = PrincipalSummary {
+            id: 7,
+            name: "app\x1b[31m\nfake".to_string(),
+            principal_type: "X\x1b[1m".to_string(),
+            committed_private: 10,
+            committed_scaled: 10.0,
+            committed_total: 10,
+            populated_private: 10,
+            populated_scaled: 10.0,
+            populated_total: 10,
+            attributor: Some("parent\r\x1b[K".to_string()),
+            processes: vec!["proc\x1b[2J (99)".to_string()],
+            vmos: HashMap::from([(
+                malicious_vmo_name,
+                VmoSummary {
+                    count: 1,
+                    committed_private: 10,
+                    committed_scaled: 10.0,
+                    committed_total: 10,
+                    populated_private: 10,
+                    populated_scaled: 10.0,
+                    populated_total: 10,
+                },
+            )]),
+        };
+
+        let mut buf = Vec::new();
+        write_summary(
+            &mut buf,
+            false,
+            ComponentSummaryProfileResult {
+                kernel: KERNEL_STATISTICS,
+                principals: vec![principal],
+                unclaimed: 0,
+                performance: PERFORMANCE_METRICS,
+                digest: Some(digest),
+            },
+        )
+        .unwrap();
+        let actual_output = String::from_utf8(buf).unwrap();
+        assert_no_raw_control_chars(&actual_output);
+        for expected in [
+            r"Bucket bkt\u{1b}[2J\n\u{0}: 100.00 B",
+            r"Vmo \u{1b}[31m\n\r\u{9b}",
+            "\u{fffd}",
+            r"(p1\u{1b}]0;title\u{7}): 50.00 B",
+            r"app\u{1b}[31m\nfake",
+            r"X\u{1b}[1m",
+            r"parent\r\u{1b}[K",
+            r"proc\u{1b}[2J (99)",
+        ] {
+            assert!(actual_output.contains(expected), "missing {expected} in:\n{actual_output}");
+        }
+        // Injected newlines must not split the digest, principal, or VMO rows.
+        assert_eq!(
+            actual_output.lines().filter(|l| l.starts_with("Bucket ")).collect::<Vec<_>>(),
+            vec![r"Bucket bkt\u{1b}[2J\n\u{0}: 100.00 B"]
+        );
+        assert_eq!(actual_output.lines().filter(|l| l.contains("fake")).count(), 1);
+        assert_eq!(
+            actual_output
+                .lines()
+                .filter(|l| l.contains(concat!(r"\u{1b}[31m\n\r\u{9b}", "\u{fffd}")))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn write_summary_escapes_control_sequences_csv() {
+        let malicious_vmo_name = ZXName::from_bytes_lossy(b"vmo\x1b[31m\n\xc2\x9b");
+        let principal = PrincipalSummary {
+            id: 7,
+            name: "app\x1b[31m\nfake".to_string(),
+            principal_type: "R".to_string(),
+            committed_private: 1,
+            committed_scaled: 2.0,
+            committed_total: 3,
+            populated_private: 4,
+            populated_scaled: 5.0,
+            populated_total: 6,
+            attributor: Some("parent\r\0".to_string()),
+            processes: vec![],
+            vmos: HashMap::from([(
+                malicious_vmo_name,
+                VmoSummary {
+                    count: 1,
+                    committed_private: 10,
+                    committed_scaled: 20.0,
+                    committed_total: 30,
+                    populated_private: 40,
+                    populated_scaled: 50.0,
+                    populated_total: 60,
+                },
+            )]),
+        };
+
+        let mut buf = Vec::new();
+        write_summary(
+            &mut buf,
+            true,
+            ComponentSummaryProfileResult {
+                principals: vec![principal],
+                unclaimed: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let actual_output = String::from_utf8(buf).unwrap();
+        assert_no_raw_control_chars(&actual_output);
+        let expected = concat!(
+            "attributor,principal,vmo,committed_private,populated_private,committed_scaled,populated_scaled,committed_total,populated_total\n",
+            r"parent\r\u{0},app\u{1b}[31m\nfake,vmo\u{1b}[31m\n\u{9b},10,40,20,50,30,60",
+            "\n",
+            r"parent\r\u{0},app\u{1b}[31m\nfake,Total,1,4,2,5,3,6",
+            "\n",
+        );
+        pretty_assertions::assert_eq!(actual_output, expected);
     }
 }
