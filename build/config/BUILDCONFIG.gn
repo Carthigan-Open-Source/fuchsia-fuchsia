@@ -1623,11 +1623,14 @@ if (zircon_toolchain == false) {
 
 default_common_source_deps =
     [ "//build/config/rust:source_deps" ] + toolchain_variant.source_deps
+default_common_link_deps = toolchain_variant.link_deps
 foreach(config,
         toolchain_variant.configs + toolchain_variant.remove_common_configs -
             toolchain_variant.remove_common_configs) {
+  # Expand the label so it always has a `:name` part.
   config = get_label_info(config, "label_no_toolchain")
   default_common_source_deps += [ "${config}_source_deps" ]
+  default_common_link_deps += [ "${config}_link_deps" ]
 }
 
 # Rust proc macros don't support (Thin)LTO, so always remove it.
@@ -2717,16 +2720,7 @@ template("_fuchsia_binary") {
     deps += default_common_source_deps
 
     # This is implicitly added to every kind of linking target.
-    deps += toolchain_variant.link_deps
-
-    foreach(
-        config,
-        toolchain_variant.configs + toolchain_variant.remove_common_configs -
-            toolchain_variant.remove_common_configs) {
-      # Expand the label so it always has a `:name` part.
-      config = get_label_info(config, "label_no_toolchain")
-      deps += [ "${config}_link_deps" ]
-    }
+    deps += default_common_link_deps
 
     if (is_fuchsia && zircon_toolchain == false) {
       if (target_type == "shared_library") {

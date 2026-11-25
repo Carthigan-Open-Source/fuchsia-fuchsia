@@ -182,6 +182,7 @@ template("hermetic_source_set") {
                            ])
 
     deps += default_common_source_deps
+    deps += default_common_link_deps
 
     output_dir = target_out_dir
     output_name = link_output_name
