@@ -6296,18 +6296,18 @@ rustc_library("concurrent-queue-v2_5_0") {
   applicable_licenses = [ ":concurrent-queue-v2_5_0.license" ]
 }
 
-license("const-oid-v0_10_2.license") {
+license("const-oid-v0_10_3.license") {
   public_package_name = "const_oid"
   license_files = [
-    "//third_party/rust_crates/vendor/const-oid-0.10.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/const-oid-0.10.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/const-oid-0.10.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/const-oid-0.10.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("const-oid-v0_10_2") {
+rustc_library("const-oid-v0_10_3") {
   crate_name = "const_oid"
-  source_root = "//third_party/rust_crates/vendor/const-oid-0.10.2/src/lib.rs"
-  output_name = "const_oid-c30a96ec7c78b05d"
+  source_root = "//third_party/rust_crates/vendor/const-oid-0.10.3/src/lib.rs"
+  output_name = "const_oid-27bbcdd873e2a155"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -6319,14 +6319,14 @@ rustc_library("const-oid-v0_10_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=c30a96ec7c78b05d",
-    "-Cextra-filename=-c30a96ec7c78b05d",
+    "-Cmetadata=27bbcdd873e2a155",
+    "-Cextra-filename=-27bbcdd873e2a155",
     "--cfg=feature=\"db\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":const-oid-v0_10_2.license" ]
+  applicable_licenses = [ ":const-oid-v0_10_3.license" ]
 }
 
 license("const-oid-v0_9_6.license") {
@@ -7698,7 +7698,7 @@ rustc_library("der-v0_8_3") {
 
   deps = []
   deps += [ ":zeroize-v1_9_1" ]
-  deps += [ ":const-oid-v0_10_2" ]
+  deps += [ ":const-oid-v0_10_3" ]
   deps += [ ":der_derive-v0_8_0($host_toolchain)" ]
   deps += [ ":flagset-v0_4_7" ]
   deps += [ ":pem-rfc7468-v1_0_0" ]
@@ -8135,7 +8135,7 @@ rustc_library("digest-v0_11_3") {
 
   deps = []
   deps += [ ":block-buffer-v0_12_1" ]
-  deps += [ ":const-oid-v0_10_2" ]
+  deps += [ ":const-oid-v0_10_3" ]
   deps += [ ":crypto-common-v0_2_2" ]
   deps += [ ":ctutils-v0_4_8" ]
 
@@ -26005,7 +26005,7 @@ rustc_library("x509-cert-v0_3_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":const-oid-v0_10_2" ]
+  deps += [ ":const-oid-v0_10_3" ]
   deps += [ ":der-v0_8_3" ]
   deps += [ ":spki-v0_8_1" ]
   deps += [ ":tls_codec-v0_4_2" ]
