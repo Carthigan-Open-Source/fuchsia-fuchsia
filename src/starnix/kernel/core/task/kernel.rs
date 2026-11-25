@@ -1224,7 +1224,7 @@ impl Kernel {
                 errno!(ENOENT)
             })?;
 
-        check_ns_dir_path(path, purpose)?;
+        check_ns_dir_path(ns_root, remaining_subdir, purpose)?;
         security::check_container_namespace_access(current_task, path, purpose)?;
 
         let root_channel =
@@ -1455,7 +1455,9 @@ impl HwCaps {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::testing::spawn_kernel_and_run;
     use fidl::endpoints::Proxy;
+    use fidl_fuchsia_component_runner::ComponentNamespaceEntry;
 
     #[test]
     fn test_parse_cmdline() {
@@ -1660,36 +1662,51 @@ mod test {
         }
     }
 
-    #[::fuchsia::test]
-    async fn open_ns_dir_validates_before_cloning() {
-        crate::testing::spawn_kernel_and_run(async move |current_task| {
+    struct OpenNsDirTestHarness {
+        kernel: Arc<Kernel>,
+        pkg_server: zx::Channel,
+        svc_server: zx::Channel,
+        lifecycle_server: zx::Channel,
+        data_server: zx::Channel,
+        persist_server: zx::Channel,
+        nested_server: zx::Channel,
+    }
+
+    impl OpenNsDirTestHarness {
+        fn new() -> Self {
             let (pkg_client, pkg_server) = zx::Channel::create();
             let (svc_client, svc_server) = zx::Channel::create();
             let (lifecycle_client, lifecycle_server) = zx::Channel::create();
             let (data_client, data_server) = zx::Channel::create();
+            let (persist_client, persist_server) = zx::Channel::create();
             let (nested_client, nested_server) = zx::Channel::create();
             let container_namespace = ContainerNamespace::from(vec![
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                ComponentNamespaceEntry {
                     path: Some("/pkg".to_string()),
                     directory: Some(ClientEnd::new(pkg_client)),
                     ..Default::default()
                 },
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                ComponentNamespaceEntry {
                     path: Some("/svc".to_string()),
                     directory: Some(ClientEnd::new(svc_client)),
                     ..Default::default()
                 },
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                ComponentNamespaceEntry {
                     path: Some("/tmp_lifecycle".to_string()),
                     directory: Some(ClientEnd::new(lifecycle_client)),
                     ..Default::default()
                 },
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                ComponentNamespaceEntry {
                     path: Some("/data".to_string()),
                     directory: Some(ClientEnd::new(data_client)),
                     ..Default::default()
                 },
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
+                ComponentNamespaceEntry {
+                    path: Some("/persist".to_string()),
+                    directory: Some(ClientEnd::new(persist_client)),
+                    ..Default::default()
+                },
+                ComponentNamespaceEntry {
                     path: Some("/foo/bar".to_string()),
                     directory: Some(ClientEnd::new(nested_client)),
                     ..Default::default()
@@ -1711,6 +1728,36 @@ mod test {
                 /* device_tree = */ None,
             )
             .expect("failed to create test kernel");
+            Self {
+                kernel,
+                pkg_server,
+                svc_server,
+                lifecycle_server,
+                data_server,
+                persist_server,
+                nested_server,
+            }
+        }
+
+        fn assert_no_clone_requests(&self) {
+            let mut buf = zx::MessageBuf::new();
+            for server in [
+                &self.pkg_server,
+                &self.svc_server,
+                &self.lifecycle_server,
+                &self.data_server,
+                &self.persist_server,
+                &self.nested_server,
+            ] {
+                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn open_ns_dir_rejects_invalid_and_disallowed_without_cloning() {
+        spawn_kernel_and_run(async move |current_task| {
+            let harness = OpenNsDirTestHarness::new();
 
             for missing_path in [
                 "/missing",
@@ -1727,7 +1774,8 @@ mod test {
                     NamespaceNodePurpose::VolumeKeys,
                 ] {
                     assert_eq!(
-                        kernel
+                        harness
+                            .kernel
                             .open_ns_dir(
                                 current_task,
                                 missing_path,
@@ -1746,11 +1794,21 @@ mod test {
                 ("/pkg/data", NamespaceNodePurpose::DirectoryMount { read_only: true }),
                 ("/pkg/meta", NamespaceNodePurpose::DirectoryMount { read_only: true }),
                 ("/pkg/data/system", NamespaceNodePurpose::DirectoryMount { read_only: false }),
+                ("/data", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/data", NamespaceNodePurpose::DirectoryMount { read_only: false }),
+                ("/data/fbe_keys", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/data/fbe_keys", NamespaceNodePurpose::DirectoryMount { read_only: false }),
+                ("/foo/bar/fbe_keys", NamespaceNodePurpose::DirectoryMount { read_only: true }),
+                ("/foo/bar/fbe_keys", NamespaceNodePurpose::DirectoryMount { read_only: false }),
                 ("/pkg", NamespaceNodePurpose::VolumeKeys),
                 ("/pkg/data/system", NamespaceNodePurpose::VolumeKeys),
+                ("/data", NamespaceNodePurpose::VolumeKeys),
+                ("/data/sub", NamespaceNodePurpose::VolumeKeys),
+                ("/data/fbe_keys/sub", NamespaceNodePurpose::VolumeKeys),
             ] {
                 assert_eq!(
-                    kernel
+                    harness
+                        .kernel
                         .open_ns_dir(
                             current_task,
                             denied_path,
@@ -1763,34 +1821,32 @@ mod test {
                 );
             }
 
-            // Rejected calls must not have sent any `Cloneable.Clone` messages on namespace
-            // channels.
-            let mut buf = zx::MessageBuf::new();
-            for server in
-                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
-            {
-                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
-            }
+            harness.assert_no_clone_requests();
+        })
+        .await;
+    }
 
-            // Allowed exact-root lookups clone only the closest matching namespace channel and
-            // return an empty `remaining_subdir` without invoking `directory_open_directory_sync`.
-            let (_proxy, subdir) = kernel
+    #[::fuchsia::test]
+    async fn open_ns_dir_clones_closest_channel_for_exact_root() {
+        spawn_kernel_and_run(async move |current_task| {
+            let harness = OpenNsDirTestHarness::new();
+            let mut buf = zx::MessageBuf::new();
+
+            let (_proxy, subdir) = harness
+                .kernel
                 .open_ns_dir(
                     current_task,
-                    "/data",
+                    "/persist",
                     fio::Flags::PROTOCOL_DIRECTORY,
                     NamespaceNodePurpose::DirectoryMount { read_only: false },
                 )
-                .expect("expected /data lookup to succeed");
+                .expect("expected /persist lookup to succeed");
             assert_eq!(subdir, "");
-            assert_eq!(data_server.read(&mut buf), Ok(()));
-            for server in
-                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
-            {
-                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
-            }
+            assert_eq!(harness.persist_server.read(&mut buf), Ok(()));
+            harness.assert_no_clone_requests();
 
-            let (_proxy, subdir) = kernel
+            let (_proxy, subdir) = harness
+                .kernel
                 .open_ns_dir(
                     current_task,
                     "/foo/bar",
@@ -1799,15 +1855,15 @@ mod test {
                 )
                 .expect("expected /foo/bar lookup to succeed");
             assert_eq!(subdir, "");
-            assert_eq!(nested_server.read(&mut buf), Ok(()));
-            for server in
-                [&pkg_server, &svc_server, &lifecycle_server, &data_server, &nested_server]
-            {
-                assert_eq!(server.read(&mut buf), Err(zx::Status::SHOULD_WAIT));
-            }
+            assert_eq!(harness.nested_server.read(&mut buf), Ok(()));
+            harness.assert_no_clone_requests();
+        })
+        .await;
+    }
 
-            // Non-empty `remaining_subdir` lookups initialize the subdirectory against the cloned
-            // root channel.
+    #[::fuchsia::test]
+    async fn open_ns_dir_opens_remaining_subdir() {
+        spawn_kernel_and_run(async move |current_task| {
             let real_pkg_channel: zx::Channel = fuchsia_fs::directory::open_in_namespace(
                 "/pkg",
                 fio::PERM_READABLE | fio::PERM_EXECUTABLE,
@@ -1816,13 +1872,11 @@ mod test {
             .into_channel()
             .expect("into_channel")
             .into();
-            let real_ns = ContainerNamespace::from(vec![
-                fidl_fuchsia_component_runner::ComponentNamespaceEntry {
-                    path: Some("/data".to_string()),
-                    directory: Some(ClientEnd::new(real_pkg_channel)),
-                    ..Default::default()
-                },
-            ]);
+            let real_ns = ContainerNamespace::from(vec![ComponentNamespaceEntry {
+                path: Some("/data".to_string()),
+                directory: Some(ClientEnd::new(real_pkg_channel)),
+                ..Default::default()
+            }]);
             let real_inspect_node = fuchsia_inspect::Node::default();
             let real_security_state = security::kernel_init_security(
                 false,

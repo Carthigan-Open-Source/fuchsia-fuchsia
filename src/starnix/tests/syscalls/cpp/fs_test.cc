@@ -1990,7 +1990,9 @@ class FsCasefoldTest : public ::testing::TestWithParam<std::string_view> {
     std::string mount_fs_type(fs_type);
     const char *data = nullptr;
     if (fs_type == "fxfs") {
-      source = "/data";
+      // Mount a per-test subdirectory under `/data` rather than bare `/data` so each test stays
+      // isolated from bare storage roots and concurrent parallel test batches.
+      source = "/data/fs_casefold_" + files::GetBaseName(temp_dir_->path());
       mount_fs_type = "remotefs";
       data = "casefold";
     } else if (fs_type == "tmpfs") {

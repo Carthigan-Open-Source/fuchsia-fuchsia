@@ -40,21 +40,54 @@ fn is_disallowed_ns_dir_path(path: &str) -> bool {
         || path.starts_with("/tmp_lifecycle/")
 }
 
-/// Validates that `path` is a canonical container namespace path allowed for `purpose`.
-pub fn check_ns_dir_path(path: &str, purpose: NamespaceNodePurpose) -> Result<(), Errno> {
-    if !is_canonical_ns_path(path) || is_disallowed_ns_dir_path(path) {
+/// Returns whether canonical `path` refers to `/pkg` or a descendant under `/pkg/`.
+fn is_pkg_ns_path(path: &str) -> bool {
+    path == "/pkg" || path.starts_with("/pkg/")
+}
+
+/// Returns whether canonical `path` contains an `"fbe_keys"` segment.
+fn has_fbe_keys_segment(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| rest.split('/').any(|segment| segment == "fbe_keys"))
+}
+
+/// Validates that opening `remaining_subdir` relative to namespace capability root `ns_root`
+/// is allowed for `purpose`.
+pub fn check_ns_dir_path(
+    ns_root: &str,
+    remaining_subdir: &str,
+    purpose: NamespaceNodePurpose,
+) -> Result<(), Errno> {
+    if !is_canonical_ns_path(ns_root) {
+        return Err(errno!(ENOENT));
+    }
+    let full_path;
+    let resolved_path = if remaining_subdir.is_empty() {
+        ns_root
+    } else {
+        full_path = format!("{ns_root}/{remaining_subdir}");
+        if !is_canonical_ns_path(&full_path) {
+            return Err(errno!(ENOENT));
+        }
+        &full_path
+    };
+    if is_disallowed_ns_dir_path(resolved_path) {
         return Err(errno!(ENOENT));
     }
 
-    if path == "/pkg" || path.starts_with("/pkg/") {
-        match purpose {
-            NamespaceNodePurpose::DirectoryMount { read_only } => {
-                if !read_only || !path.strip_prefix("/pkg/data/").is_some_and(|sub| !sub.is_empty())
-                {
+    match purpose {
+        NamespaceNodePurpose::DirectoryMount { read_only } => {
+            if is_pkg_ns_path(ns_root) {
+                if !read_only || !resolved_path.starts_with("/pkg/data/") {
                     return Err(errno!(EACCES));
                 }
+            } else if (remaining_subdir.is_empty() && matches!(ns_root, "/data" | "/userdata"))
+                || has_fbe_keys_segment(resolved_path)
+            {
+                return Err(errno!(EACCES));
             }
-            NamespaceNodePurpose::VolumeKeys => {
+        }
+        NamespaceNodePurpose::VolumeKeys => {
+            if !matches!(resolved_path, "/data/fbe_keys" | "/userdata/fbe_keys" | "/fbe_keys") {
                 return Err(errno!(EACCES));
             }
         }
@@ -457,11 +490,23 @@ mod test {
                 NamespaceNodePurpose::VolumeKeys,
             ] {
                 assert_eq!(
-                    check_ns_dir_path(invalid, purpose),
+                    check_ns_dir_path(invalid, "", purpose),
                     Err(errno!(ENOENT)),
-                    "expected check_ns_dir_path({invalid:?}, {purpose:?}) to fail with ENOENT"
+                    "expected check_ns_dir_path({invalid:?}, \"\", {purpose:?}) to fail with ENOENT"
                 );
             }
+        }
+
+        for invalid_subdir in ["/sub", "a//b", "a/./b", "a/../b", "a/"] {
+            assert_eq!(
+                check_ns_dir_path(
+                    "/data",
+                    invalid_subdir,
+                    NamespaceNodePurpose::DirectoryMount { read_only: true },
+                ),
+                Err(errno!(ENOENT)),
+                "expected invalid subdir {invalid_subdir:?} to fail with ENOENT"
+            );
         }
     }
 
@@ -518,49 +563,161 @@ mod test {
     }
 
     #[::fuchsia::test]
-    fn checks_ns_dir_path_by_purpose() {
-        for denied_pkg_path in ["/pkg", "/pkg/data", "/pkg/meta", "/pkg/bin/starnix_kernel"] {
+    fn check_ns_dir_path_pkg_rules() {
+        for (ns_root, subdir) in [
+            ("/pkg", ""),
+            ("/pkg", "data"),
+            ("/pkg", "meta"),
+            ("/pkg", "bin/starnix_kernel"),
+            ("/pkg/data", ""),
+            ("/pkg/meta", "sub"),
+        ] {
             for purpose in [
                 NamespaceNodePurpose::DirectoryMount { read_only: true },
                 NamespaceNodePurpose::DirectoryMount { read_only: false },
                 NamespaceNodePurpose::VolumeKeys,
             ] {
                 assert_eq!(
-                    check_ns_dir_path(denied_pkg_path, purpose),
+                    check_ns_dir_path(ns_root, subdir, purpose),
                     Err(errno!(EACCES)),
-                    "expected check_ns_dir_path({denied_pkg_path:?}, {purpose:?}) to fail with EACCES"
+                    "expected check_ns_dir_path({ns_root:?}, {subdir:?}, {purpose:?}) to fail with EACCES"
                 );
             }
         }
 
-        for allowed_pkg_data_path in ["/pkg/data/system", "/pkg/data/system/subdir"] {
+        for (ns_root, subdir) in [
+            ("/pkg", "data/system"),
+            ("/pkg", "data/system/subdir"),
+            ("/pkg/data", "system"),
+            ("/pkg/data/system", ""),
+        ] {
             assert_eq!(
                 check_ns_dir_path(
-                    allowed_pkg_data_path,
+                    ns_root,
+                    subdir,
                     NamespaceNodePurpose::DirectoryMount { read_only: true },
                 ),
                 Ok(())
             );
             assert_eq!(
                 check_ns_dir_path(
-                    allowed_pkg_data_path,
+                    ns_root,
+                    subdir,
                     NamespaceNodePurpose::DirectoryMount { read_only: false },
                 ),
                 Err(errno!(EACCES))
             );
             assert_eq!(
-                check_ns_dir_path(allowed_pkg_data_path, NamespaceNodePurpose::VolumeKeys),
+                check_ns_dir_path(ns_root, subdir, NamespaceNodePurpose::VolumeKeys),
                 Err(errno!(EACCES))
             );
         }
+    }
 
-        for data_path in ["/data", "/data/subdir"] {
+    #[::fuchsia::test]
+    fn check_ns_dir_path_storage_and_bare_root_rules() {
+        // Bare storage roots that may contain volume keys cannot be mounted directly or used as
+        // volume key directories.
+        for bare_root in ["/data", "/userdata"] {
             for purpose in [
                 NamespaceNodePurpose::DirectoryMount { read_only: true },
                 NamespaceNodePurpose::DirectoryMount { read_only: false },
                 NamespaceNodePurpose::VolumeKeys,
             ] {
-                assert_eq!(check_ns_dir_path(data_path, purpose), Ok(()));
+                assert_eq!(
+                    check_ns_dir_path(bare_root, "", purpose),
+                    Err(errno!(EACCES)),
+                    "expected check_ns_dir_path({bare_root:?}, \"\", {purpose:?}) to fail with EACCES"
+                );
+            }
+        }
+
+        // Non-fbe_keys bare roots (such as `/persist`) and subdirectories under storage roots are
+        // allowed for directory mounts (both read-only and read-write), but rejected for volume
+        // keys.
+        for (ns_root, subdir) in [
+            ("/persist", ""),
+            ("/erofs_blobs", ""),
+            ("/custom_root", ""),
+            ("/foo/bar", ""),
+            ("/data", "subdir"),
+            ("/userdata", "metadata"),
+            ("/userdata", "data"),
+            ("/persist", "sensors"),
+            ("/erofs_blobs", "bundle"),
+            ("/foo/bar", "subdir"),
+        ] {
+            for read_only in [true, false] {
+                assert_eq!(
+                    check_ns_dir_path(
+                        ns_root,
+                        subdir,
+                        NamespaceNodePurpose::DirectoryMount { read_only },
+                    ),
+                    Ok(()),
+                    "expected check_ns_dir_path({ns_root:?}, {subdir:?}, DirectoryMount) to succeed"
+                );
+            }
+            assert_eq!(
+                check_ns_dir_path(ns_root, subdir, NamespaceNodePurpose::VolumeKeys),
+                Err(errno!(EACCES)),
+                "expected check_ns_dir_path({ns_root:?}, {subdir:?}, VolumeKeys) to fail with EACCES"
+            );
+        }
+    }
+
+    #[::fuchsia::test]
+    fn check_ns_dir_path_fbe_keys_rules() {
+        // Dedicated fbe_keys paths are allowed only for VolumeKeys (whether nested inside a shared
+        // storage root or supplied as their own capability), and rejected for directory mounts.
+        for (ns_root, subdir) in [
+            ("/data", "fbe_keys"),
+            ("/userdata", "fbe_keys"),
+            ("/data/fbe_keys", ""),
+            ("/userdata/fbe_keys", ""),
+            ("/fbe_keys", ""),
+        ] {
+            assert_eq!(
+                check_ns_dir_path(ns_root, subdir, NamespaceNodePurpose::VolumeKeys),
+                Ok(()),
+                "expected check_ns_dir_path({ns_root:?}, {subdir:?}, VolumeKeys) to succeed"
+            );
+            for read_only in [true, false] {
+                assert_eq!(
+                    check_ns_dir_path(
+                        ns_root,
+                        subdir,
+                        NamespaceNodePurpose::DirectoryMount { read_only },
+                    ),
+                    Err(errno!(EACCES)),
+                    "expected check_ns_dir_path({ns_root:?}, {subdir:?}, DirectoryMount) to fail with EACCES"
+                );
+            }
+        }
+
+        // Subpaths containing an `fbe_keys` segment or `fbe_keys` under non-key roots (including
+        // multi-segment roots) are rejected for both DirectoryMount and VolumeKeys.
+        for (ns_root, subdir) in [
+            ("/data", "subdir/fbe_keys"),
+            ("/data", "fbe_keys/key_file"),
+            ("/userdata", "fbe_keys/key_file"),
+            ("/data/fbe_keys", "key_file"),
+            ("/fbe_keys", "key_file"),
+            ("/persist", "fbe_keys"),
+            ("/foo/bar", "fbe_keys"),
+            ("/foo/bar", "subdir/fbe_keys"),
+            ("/foo/bar", "fbe_keys/sub"),
+        ] {
+            for purpose in [
+                NamespaceNodePurpose::DirectoryMount { read_only: true },
+                NamespaceNodePurpose::DirectoryMount { read_only: false },
+                NamespaceNodePurpose::VolumeKeys,
+            ] {
+                assert_eq!(
+                    check_ns_dir_path(ns_root, subdir, purpose),
+                    Err(errno!(EACCES)),
+                    "expected check_ns_dir_path({ns_root:?}, {subdir:?}, {purpose:?}) to fail with EACCES"
+                );
             }
         }
     }

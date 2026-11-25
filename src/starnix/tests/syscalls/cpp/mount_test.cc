@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 
@@ -942,6 +943,8 @@ TEST_F(MountTest, RemotefsRelativePath) {
               SyscallFailsWithErrno(ENOENT));
   ASSERT_THAT(mount("/data/../pkg", dir.c_str(), "remotefs", MS_RDONLY, nullptr),
               SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(mount("/data/foo/../fbe_keys", dir.c_str(), "remotefs", 0, nullptr),
+              SyscallFailsWithErrno(ENOENT));
 }
 
 TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
@@ -962,7 +965,30 @@ TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
     ASSERT_THAT(mount("/tmp_lifecycle/sub", dir.c_str(), fs_type, MS_RDONLY, nullptr),
                 SyscallFailsWithErrno(ENOENT));
 
-    // Package paths outside read-only `/pkg/data/<subdir>` mounts are denied.
+    // Bare storage roots and volume encryption key directories cannot be mounted as directory
+    // trees (neither read-write nor read-only).
+    for (uint32_t flags : {uint32_t{0}, uint32_t{MS_RDONLY}}) {
+      ASSERT_THAT(mount("/data", dir.c_str(), fs_type, flags, nullptr),
+                  SyscallFailsWithErrno(EACCES));
+      ASSERT_THAT(mount("/data/fbe_keys", dir.c_str(), fs_type, flags, nullptr),
+                  SyscallFailsWithErrno(EACCES));
+      ASSERT_THAT(mount("/data/fbe_keys/sub", dir.c_str(), fs_type, flags, nullptr),
+                  SyscallFailsWithErrno(EACCES));
+      ASSERT_THAT(mount("/data/foo/fbe_keys", dir.c_str(), fs_type, flags, nullptr),
+                  SyscallFailsWithErrno(EACCES));
+    }
+  }
+}
+
+TEST_F(MountTest, RemotefsPkgNamespacePaths) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotefsPkgNamespacePaths cannot be run on Linux, skipping.";
+  }
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+
+  // Package paths outside read-only `/pkg/data/<subdir>` mounts are denied.
+  for (const char *fs_type : {"remotefs", "remote_bundle"}) {
     ASSERT_THAT(mount("/pkg", dir.c_str(), fs_type, MS_RDONLY, nullptr),
                 SyscallFailsWithErrno(EACCES));
     ASSERT_THAT(mount("/pkg/data", dir.c_str(), fs_type, MS_RDONLY, nullptr),
@@ -975,9 +1001,18 @@ TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
   }
   ASSERT_THAT(mount("/pkg/data/system", dir.c_str(), "remotefs", 0, nullptr),
               SyscallFailsWithErrno(EACCES));
+}
 
-  // `remotevol` `keylocation=` rejects non-canonical, disallowed, and `/pkg` paths (including
-  // `/pkg/data/<subdir>`, which is only valid for read-only directory mounts).
+TEST_F(MountTest, RemotevolRestrictedKeylocation) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "MountTest.RemotevolRestrictedKeylocation cannot be run on Linux, skipping.";
+  }
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+
+  // `remotevol` requires `keylocation=` and rejects non-canonical, disallowed, `/pkg`, bare storage
+  // root, and non-`fbe_keys` paths.
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, nullptr), SyscallFailsWithErrno(EINVAL));
   ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/svc"),
               SyscallFailsWithErrno(ENOENT));
   ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/svc/fuchsia.logger.LogSink"),
@@ -991,6 +1026,14 @@ TEST_F(MountTest, RemotefsRestrictedNamespacePaths) {
   ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/pkg"),
               SyscallFailsWithErrno(EACCES));
   ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/pkg/data/foo"),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/data"),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/data/foo"),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/data/fbe_keys/sub"),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(mount("none", dir.c_str(), "remotevol", 0, "keylocation=/data/foo/fbe_keys"),
               SyscallFailsWithErrno(EACCES));
 }
 
@@ -1020,7 +1063,8 @@ TEST_F(MountTest, RemotefsCasefoldInvalidMountOptions) {
   ASSERT_SUCCESS(MakeDir("casefold_opt_mount"));
 
   // Invalid `casefold=<value>` and `casefold` on non-Fxfs `/pkg` mounts fail with `EINVAL`.
-  EXPECT_THAT(test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold=1"),
+  EXPECT_THAT(test_helper::ScopedMount::Mount("/data/casefold_invalid_opt", mount_dir, "remotefs",
+                                              0, "casefold=1"),
               SyscallResultIsErrno(EINVAL));
   EXPECT_THAT(test_helper::ScopedMount::Mount("/pkg/data/system", mount_dir, "remotefs", MS_RDONLY,
                                               "casefold"),
@@ -1032,8 +1076,8 @@ TEST_F(MountTest, RemotefsCasefoldDisabledByDefault) {
     GTEST_SKIP() << "MountTest.RemotefsCasefoldDisabledByDefault is Starnix-specific.";
   }
   auto mount_dir = TestPath("casefold_opt_mount");
-  auto default_mount =
-      test_helper::ScopedMount::CreateDirAndMount("/data", mount_dir, "remotefs", 0, nullptr);
+  auto default_mount = test_helper::ScopedMount::CreateDirAndMount(
+      "/data/casefold_disabled", mount_dir, "remotefs", 0, nullptr);
   ASSERT_THAT(default_mount, SyscallResultIsOk());
   test_helper::ScopedTempDir subdir(mount_dir);
   ASSERT_FALSE(subdir.path().empty());
@@ -1047,17 +1091,19 @@ TEST_F(MountTest, RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory) {
         << "MountTest.RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory is Starnix-specific.";
   }
 
+  const std::string base_remote_dir = "/data/casefold_preexisting";
   auto mount_dir = TestPath("preexisting_mount");
   ASSERT_SUCCESS(MakeDir("preexisting_mount"));
   std::string work_dirname;
 
-  // Unwinds only after inner `ScopedMount` blocks unmount `mount_dir`, so `/data` is never
-  // mounted concurrently under multiple writable `remotefs` mounts.
+  // Unwinds only after inner `ScopedMount` blocks unmount `mount_dir`, so `base_remote_dir` is
+  // never mounted concurrently under multiple writable `remotefs` mounts.
   auto cleanup = fit::defer([&] {
     if (work_dirname.empty()) {
       return;
     }
-    auto cf_mount = test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold");
+    auto cf_mount =
+        test_helper::ScopedMount::Mount(base_remote_dir, mount_dir, "remotefs", 0, "casefold");
     if (cf_mount.is_ok()) {
       files::DeletePath(mount_dir + "/" + work_dirname, /* recursive = */ true);
     }
@@ -1065,7 +1111,8 @@ TEST_F(MountTest, RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory) {
 
   // Populate a `+F` directory and a normal directory via a `casefold`-enabled mount.
   {
-    auto cf_mount = test_helper::ScopedMount::Mount("/data", mount_dir, "remotefs", 0, "casefold");
+    auto cf_mount =
+        test_helper::ScopedMount::Mount(base_remote_dir, mount_dir, "remotefs", 0, "casefold");
     ASSERT_THAT(cf_mount, SyscallResultIsOk());
     std::string work_path = mount_dir + "/casefold_preexisting_XXXXXX";
     ASSERT_NE(mkdtemp(work_path.data()), nullptr) << strerror(errno);
@@ -1077,7 +1124,7 @@ TEST_F(MountTest, RemotefsWithoutCasefoldRejectsPreexistingCasefoldDirectory) {
     ASSERT_THAT(mkdir((work_path + "/normal_dir").c_str(), 0755), SyscallSucceeds());
   }
 
-  std::string remote_work_dir = "/data/" + work_dirname;
+  std::string remote_work_dir = base_remote_dir + "/" + work_dirname;
 
   // Mounting the `+F` directory directly as root without `casefold` fails with `EUCLEAN`.
   EXPECT_THAT(test_helper::ScopedMount::Mount(remote_work_dir + "/cf_dir", mount_dir, "remotefs", 0,
