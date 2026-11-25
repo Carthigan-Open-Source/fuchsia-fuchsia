@@ -99,7 +99,7 @@ def command(args: argparse.Namespace) -> None:
         build_matches = build_file_matcher.find_matches(
             args.match_string, matcher
         )
-    remote_tests_matches = []
+    remote_tests_matches: list[Suggestion] = []
     with TimingTracker("Find matches in remote tests file"):
         for remote_tests_json_matcher in remote_tests_json_matchers:
             remote_tests_matches += remote_tests_json_matcher.find_matches(
@@ -139,18 +139,27 @@ def command(args: argparse.Namespace) -> None:
 
     for suggestion in all_matches[: args.max_results]:
         styled_name = color_output(
-            [Fore.WHITE, Style.BRIGHT], suggestion.matched_name, args.color
+            # colorama declares its ANSI codes as int class attributes and turns
+            # them into str at runtime, so Pyrefly sees int here.
+            # pyrefly: ignore[bad-argument-type]
+            [Fore.WHITE, Style.BRIGHT],
+            suggestion.matched_name,
+            args.color,
         )
         similarity_color = (
             Fore.GREEN if suggestion.similarity > 0.85 else Fore.YELLOW
         )
         styled_similarity = color_output(
+            # pyrefly: ignore[bad-argument-type]
             [similarity_color, Style.BRIGHT],
             f"{100*suggestion.similarity:.2f}%",
             args.color,
         )
         styled_suggestion = color_output(
-            [Style.DIM], suggestion.full_suggestion, args.color
+            # pyrefly: ignore[bad-argument-type]
+            [Style.DIM],
+            suggestion.full_suggestion,
+            args.color,
         )
         print(
             f"{styled_name} ({styled_similarity} similar)"
@@ -161,6 +170,7 @@ def command(args: argparse.Namespace) -> None:
         remaining_matches_line = (
             f"({len(all_matches) - args.max_results} more matches not shown)"
         )
+        # pyrefly: ignore[bad-argument-type]
         print(f"{color_output(Style.DIM, remaining_matches_line, args.color)}")
 
     if args.debug:

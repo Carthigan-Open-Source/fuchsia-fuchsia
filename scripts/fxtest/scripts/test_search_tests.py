@@ -9,6 +9,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from typing import Any
 from unittest import mock
 
 import search_tests
@@ -134,7 +135,7 @@ class TestTestsFileMatcher(unittest.TestCase):
     def _write_names(self, dir: str, names: list[str | tuple[str, str]]) -> str:
         path = os.path.join(dir, "tests.json")
         with open(path, "w") as f:
-            l = []
+            l: list[dict[str, Any]] = []
             if names and isinstance(names[0], str):
                 l = [{"test": {"name": name}} for name in names]
             elif names and isinstance(names[0], tuple):

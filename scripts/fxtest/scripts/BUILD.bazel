@@ -28,7 +28,6 @@ py_zipapp_binary(
     ],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
 host_py_test(
     name = "test_search_tests",
     srcs = [
@@ -37,7 +36,6 @@ host_py_test(
     ],
     imports = ["."],
     main = "test_search_tests.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//third_party/colorama",
