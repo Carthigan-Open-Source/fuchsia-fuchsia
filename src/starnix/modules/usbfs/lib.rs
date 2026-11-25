@@ -272,10 +272,54 @@ async fn watch_usb_devices_from_service(
             }
         };
 
+        // TODO(https://fxbug.dev/590132985): Replace this endpoint-0 probe with a dedicated
+        // usb-bus-only service so usbfs does not rely on `EnableEndpoint` error codes to
+        // distinguish whole devices from composite interfaces.
+        //
+        // Probe `EnableEndpoint` on endpoint 0 to skip `usb-composite` child interface nodes
+        // regardless of service enumeration order:
+        // - `UsbInterface::EnableEndpoint` always returns `ZX_ERR_NOT_SUPPORTED`.
+        // - `UsbDevice::EnableEndpoint` rejects endpoint 0 with `ZX_ERR_INVALID_ARGS` before
+        //   touching the host controller.
+        // - Test fakes that implement `EnableEndpoint` may return `Ok(())`.
+        // Checking `GetConfigurationDescriptor` alone is insufficient because `UsbInterface`
+        // forwards it to the parent `UsbDevice`.
+        let probe_ep = fusb_descriptor::UsbEndpointDescriptor {
+            b_length: 0,
+            b_descriptor_type: 0,
+            b_endpoint_address: 0,
+            bm_attributes: 0,
+            w_max_packet_size: 0,
+            b_interval: 0,
+        };
+        let probe_ss = fusb_descriptor::UsbSsEpCompDescriptor {
+            b_length: 0,
+            b_descriptor_type: 0,
+            b_max_burst: 0,
+            bm_attributes: 0,
+            w_bytes_per_interval: 0,
+        };
+        match device_proxy.enable_endpoint(&probe_ep, &probe_ss, false).await {
+            Err(fidl::Error::ClientChannelClosed { .. })
+            | Ok(Err(zx::sys::ZX_ERR_NOT_SUPPORTED)) => continue,
+            Ok(Err(zx::sys::ZX_ERR_INVALID_ARGS)) | Ok(Ok(())) => {}
+            Ok(Err(status)) => {
+                log_error!(
+                    "Unexpected status probing USB service instance: {:?}",
+                    zx::Status::err_from_raw(status)
+                );
+                continue;
+            }
+            Err(e) => {
+                log_error!("Failed to probe USB service instance: {:?}", e);
+                continue;
+            }
+        }
+
         let first_config_desc = match device_proxy.get_configuration_descriptor(1).await {
             Err(fidl::Error::ClientChannelClosed { .. }) => continue,
             Ok(Err(zx::sys::ZX_ERR_NOT_SUPPORTED)) => {
-                // Child interface node from usb-composite, not parent UsbDevice; skip it.
+                // Non-device USB service node that does not expose configuration descriptors.
                 continue;
             }
             Ok(Ok(desc)) if !desc.is_empty() => Some(desc),
@@ -412,9 +456,10 @@ mod tests {
     use fidl_fuchsia_hardware_usb_request as fusb_request;
     use fidl_fuchsia_hardware_usb_virtual_bus as fusb_vbus;
     use fidl_fuchsia_hardware_usb_virtualbustest as fvirtualbustest;
-    use fuchsia_component_test::{Capability, RealmBuilder};
+    use fuchsia_component::server::ServiceFs;
+    use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, Ref, Route};
     use fuchsia_driver_test::{DriverTestRealmBuilder2, DriverTestRealmInstance2, Options2};
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use starnix_core::device::DeviceListener;
     use starnix_core::device::kobject::{UEventAction, UEventContext};
     use starnix_core::fs::devtmpfs::DevTmpFs;
@@ -5113,6 +5158,20 @@ mod tests {
         .connect_to_device()
         .unwrap();
 
+        // Wait until both `usb-bus` (`000`) and `usb-composite` (`ifc-000`) have published their
+        // `UsbService` instances before starting `watch_usb_devices_from_service`, ensuring the
+        // watcher skips the composite interface child regardless of enumeration order.
+        let mut pre_watcher =
+            Service::open_from_dir(realm.root.get_exposed_dir(), fhardware_usb::UsbServiceMarker)
+                .unwrap()
+                .watch()
+                .await
+                .unwrap();
+        for _ in 0..2 {
+            let _ = pre_watcher.try_next().await.unwrap().unwrap();
+        }
+        drop(pre_watcher);
+
         let usb_service =
             Service::open_from_dir(realm.root.get_exposed_dir(), fhardware_usb::UsbServiceMarker)
                 .unwrap();
@@ -5507,6 +5566,224 @@ mod tests {
 
                 assert_eq!(virtual_bus.disable().await.unwrap(), zx::sys::ZX_OK);
                 realm.destroy().await.expect("Failed to destroy the test realm");
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+    }
+
+    // Verifies that `watch_usb_devices_from_service` skips a composite interface node that
+    // exposes `GetConfigurationDescriptor` and the same `hw_device_id` as the parent `UsbDevice`
+    // (returning `ZX_ERR_NOT_SUPPORTED` from `EnableEndpoint`), even when enumerated first.
+    #[::fuchsia::test]
+    async fn test_watch_usb_devices_skips_composite_interface_before_device() {
+        let (device_desc, config_bytes) = create_mock_hid_descriptors();
+        let fidl_device_desc = fusb_descriptor::UsbDeviceDescriptor {
+            b_length: device_desc.bLength,
+            b_descriptor_type: device_desc.bDescriptorType,
+            bcd_usb: u16::from_le(device_desc.bcdUSB),
+            b_device_class: device_desc.bDeviceClass,
+            b_device_sub_class: device_desc.bDeviceSubClass,
+            b_device_protocol: device_desc.bDeviceProtocol,
+            b_max_packet_size0: device_desc.bMaxPacketSize0,
+            id_vendor: u16::from_le(device_desc.idVendor),
+            id_product: u16::from_le(device_desc.idProduct),
+            bcd_device: u16::from_le(device_desc.bcdDevice),
+            i_manufacturer: device_desc.iManufacturer,
+            i_product: device_desc.iProduct,
+            i_serial_number: device_desc.iSerialNumber,
+            b_num_configurations: device_desc.bNumConfigurations,
+        };
+        let config_bytes = Arc::new(config_bytes);
+        let ifc_seen = Arc::new(AtomicUsize::new(0));
+        let dev_set_config_calls = Arc::new(AtomicUsize::new(0));
+        let ifc_set_config_calls = Arc::new(AtomicUsize::new(0));
+
+        let builder = RealmBuilder::new().await.unwrap();
+        let config_for_child = Arc::clone(&config_bytes);
+        let ifc_seen_for_child = Arc::clone(&ifc_seen);
+        let dev_set_config_for_child = Arc::clone(&dev_set_config_calls);
+        let ifc_set_config_for_child = Arc::clone(&ifc_set_config_calls);
+        let provider = builder
+            .add_local_child(
+                "mock_usb_service",
+                move |handles| {
+                    let config_bytes = Arc::clone(&config_for_child);
+                    let ifc_seen = Arc::clone(&ifc_seen_for_child);
+                    let dev_set_config_calls = Arc::clone(&dev_set_config_for_child);
+                    let ifc_set_config_calls = Arc::clone(&ifc_set_config_for_child);
+                    async move {
+                        let scope = fuchsia_async::Scope::new();
+                        let mut fs = ServiceFs::new();
+                        fs.dir("svc")
+                            .add_fidl_service_instance(
+                                "000_ifc",
+                                |req: fhardware_usb::UsbServiceRequest| (true, req),
+                            )
+                            .add_fidl_service_instance(
+                                "001_dev",
+                                |req: fhardware_usb::UsbServiceRequest| (false, req),
+                            );
+                        fs.serve_connection(handles.outgoing_dir).unwrap();
+                        fs.for_each(|(is_ifc, fhardware_usb::UsbServiceRequest::Device(mut stream))| {
+                            let config_bytes = Arc::clone(&config_bytes);
+                            let ifc_seen = Arc::clone(&ifc_seen);
+                            let dev_set_config_calls = Arc::clone(&dev_set_config_calls);
+                            let ifc_set_config_calls = Arc::clone(&ifc_set_config_calls);
+                            scope.spawn(async move {
+                                if is_ifc {
+                                    ifc_seen.fetch_add(1, Ordering::SeqCst);
+                                }
+                                while let Some(Ok(req)) = stream.next().await {
+                                    match req {
+                                        fhardware_usb::UsbRequest::GetDeviceId { responder } => {
+                                            let _ = responder.send(0);
+                                        }
+                                        fhardware_usb::UsbRequest::GetDeviceSpeed { responder } => {
+                                            let _ = responder.send(fusb_descriptor::UsbSpeed::High);
+                                        }
+                                        fhardware_usb::UsbRequest::GetDeviceDescriptor {
+                                            responder,
+                                        } => {
+                                            let _ = responder.send(&fidl_device_desc);
+                                        }
+                                        fhardware_usb::UsbRequest::GetConfigurationDescriptor {
+                                            config,
+                                            responder,
+                                        } => {
+                                            if config == 1 {
+                                                let _ = responder.send(Ok(&config_bytes));
+                                            } else {
+                                                let _ =
+                                                    responder.send(Err(zx::sys::ZX_ERR_INVALID_ARGS));
+                                            }
+                                        }
+                                        fhardware_usb::UsbRequest::GetConfiguration {
+                                            responder,
+                                        } => {
+                                            let _ = responder.send(1);
+                                        }
+                                        fhardware_usb::UsbRequest::SetConfiguration {
+                                            responder,
+                                            ..
+                                        } => {
+                                            if is_ifc {
+                                                ifc_set_config_calls
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                                let _ = responder
+                                                    .send(Err(zx::sys::ZX_ERR_NOT_SUPPORTED));
+                                            } else {
+                                                dev_set_config_calls
+                                                    .fetch_add(1, Ordering::SeqCst);
+                                                let _ = responder.send(Ok(()));
+                                            }
+                                        }
+                                        fhardware_usb::UsbRequest::EnableEndpoint {
+                                            ep_desc,
+                                            responder,
+                                            ..
+                                        } => {
+                                            if is_ifc {
+                                                let _ = responder
+                                                    .send(Err(zx::sys::ZX_ERR_NOT_SUPPORTED));
+                                            } else if (ep_desc.b_endpoint_address & 0x7f) == 0 {
+                                                let _ = responder
+                                                    .send(Err(zx::sys::ZX_ERR_INVALID_ARGS));
+                                            } else {
+                                                let _ = responder.send(Ok(()));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            });
+                            futures::future::ready(())
+                        })
+                        .await;
+                        scope.await;
+                        Ok(())
+                    }
+                    .boxed()
+                },
+                ChildOptions::new(),
+            )
+            .await
+            .unwrap();
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::service::<fhardware_usb::UsbServiceMarker>())
+                    .from(&provider)
+                    .to(Ref::parent()),
+            )
+            .await
+            .unwrap();
+
+        let realm = builder.build().await.unwrap();
+        let usb_service =
+            Service::open_from_dir(realm.root.get_exposed_dir(), fhardware_usb::UsbServiceMarker)
+                .unwrap();
+
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+                let manager = usbfs_init(kernel).expect("usbfs_init failed");
+
+                let (dev_added_tx, dev_added_rx) = futures::channel::oneshot::channel::<()>();
+                let dev_added_tx = Mutex::new(Some(dev_added_tx));
+                let listener_key = kernel.device_registry.register_listener(
+                    move |action: UEventAction, device: Device, _context: UEventContext| {
+                        if action == UEventAction::Add
+                            && device.metadata().is_some_and(|metadata| {
+                                metadata.devname.as_slice() == b"bus/usb/001/002"
+                            })
+                        {
+                            if let Some(tx) = dev_added_tx.lock().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    },
+                );
+
+                let kernel_for_watcher = Arc::clone(kernel);
+                let manager_for_watcher = manager.clone();
+                let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+                let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+                kernel.kthreads.spawn_future(
+                    move || async move {
+                        let _ = futures::future::Abortable::new(
+                            watch_usb_devices_from_service(
+                                kernel_for_watcher,
+                                manager_for_watcher,
+                                usb_service,
+                            ),
+                            abort_registration,
+                        )
+                        .await;
+                        let _ = done_tx.send(());
+                    },
+                    "test_usbfs_composite_skip_watcher",
+                );
+
+                dev_added_rx.await.expect("device add signal dropped");
+                kernel.device_registry.unregister_listener(&listener_key);
+                let file =
+                    open_dev_node(current_task, "bus/usb/001/002".into(), OpenFlags::RDWR).unwrap();
+                let (arg, _) = map_test_buffers(current_task);
+
+                // `000_ifc` must have been seen and skipped so device-wide operations go to `001_dev`.
+                assert!(
+                    ifc_seen.load(Ordering::SeqCst) > 0,
+                    "Expected composite interface node to be enumerated"
+                );
+                assert_eq!(set_configuration(current_task, &file, arg, 1), Ok(SUCCESS));
+                assert_eq!(dev_set_config_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(ifc_set_config_calls.load(Ordering::SeqCst), 0);
+
+                drop(file);
+                abort_handle.abort();
+                let _ = done_rx.await;
+                realm.destroy().await.expect("Failed to destroy test realm");
             },
             KernelFeatures { devtmpfs: true, ..Default::default() },
         )

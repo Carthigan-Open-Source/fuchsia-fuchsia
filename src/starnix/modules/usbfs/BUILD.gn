@@ -21,6 +21,7 @@ fuchsia_unittest_package("starnix-usbfs-tests") {
     "//src/devices/board/drivers/integration-test",
     "//src/devices/bus/drivers/platform",
     "//src/devices/usb/drivers/usb-bus",
+    "//src/devices/usb/drivers/usb-composite",
     "//src/devices/usb/drivers/usb-peripheral",
     "//src/devices/usb/drivers/usb-virtual-bus",
     "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester-function",
