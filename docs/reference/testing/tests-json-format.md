@@ -197,6 +197,11 @@ list expected metric names. This is intended to be used to change the
 retry behavior for failures and flakes in these tests (retrying the
 whole test shard rather than retrying the test within the shard), and to
 determine which tests are run multiple times in perfcompare builds.
+- `timeout_secs` - (Optional) Positive integer specifying a per-test execution
+timeout in seconds, overriding the default timeout enforced by `fx test` and
+`botanist`. Omitted unless set by the test's build rule; overriding the default
+timeout requires allowlist approval in
+[`//build/testing/timeouts`](/build/testing/timeouts/OWNERS).
 
 **Host tests only**
 
@@ -212,6 +217,12 @@ individual test cases within the test suite. This is used by `fx test --list`
 to discover specific test cases for reporting and selection. Currently, this
 is supported for **host tests only**, specifically for Mobly tests and Python
 unit tests.
+- `skipped_test_exit_code` - (Optional) Positive integer exit code indicating
+that a host test was skipped (for example, `77` per Autotools/Meson convention).
+When set to a value greater than `0`, `fx test` and `testrunner` map a matching
+non-timeout exit code to a skipped test status instead of a failure. Omitted
+when unset or `0`. Note that running a Bazel host test directly with
+`fx bazel test` still treats any non-zero exit code as a failure.
 
 **Device tests only**
 

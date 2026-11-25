@@ -30,6 +30,20 @@ DEFAULT_TIMEOUT = 5 * 60
 _DEVICE_PROBE_TIMEOUT_SECONDS: float = 30.0
 
 
+def _format_skip_message(
+    output: command.CommandOutput, skipped_exit_code: int
+) -> str:
+    """Format a human-readable skip reason from a skipped host test's output."""
+    output_parts = tuple(
+        stripped
+        for stream in (output.stdout, output.stderr)
+        if (stripped := stream.strip())
+    )
+    if output_parts:
+        return "\n".join(output_parts)
+    return f"Test exited with skip status (exit code {skipped_exit_code})."
+
+
 def _format_target_address(address: str, port: str) -> str:
     """Format a device address and port as an ffx --target TargetAddr string."""
     stripped_address = address.strip()
@@ -660,7 +674,7 @@ class TestExecution:
         Raises:
             TestFailed: If the test reported failure.
             TestTimeout: If the test timed out.
-            TestSkipped: If the test should not run.
+            TestSkipped: If the test should not run or exited with skip status.
 
         Returns:
             command.CommandOutput: The output of executing this command.
@@ -751,6 +765,25 @@ class TestExecution:
 
         if not output:
             raise TestFailed("Failed to run the test command")
+        elif (
+            self.is_host_test()
+            and not output.was_timeout
+            and (
+                skipped_exit_code := self._test.build.test.skipped_test_exit_code
+            )
+            is not None
+            and skipped_exit_code > 0
+            and output.return_code == skipped_exit_code
+        ):
+            skip_message = (
+                f"Test exited with skip status (exit code {skipped_exit_code})."
+                if flags.output
+                else _format_skip_message(output, skipped_exit_code)
+            )
+            raise TestSkipped(
+                skip_message,
+                command_output=output,
+            )
         elif output.return_code != 0 or output.was_timeout:
             if not flags.output:
                 # If output wasn't streamed live, print the header for the failure.

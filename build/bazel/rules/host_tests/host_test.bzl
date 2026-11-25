@@ -5,9 +5,15 @@
 """Macro for host tests."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-load(":host_test_impl.bzl", _host_test = "host_test")
+load(
+    ":host_test_impl.bzl",
+    _FuchsiaHostTestInfo = "FuchsiaHostTestInfo",
+    _host_test = "host_test",
+)
 
 visibility(["//..."])
+
+FuchsiaHostTestInfo = _FuchsiaHostTestInfo
 
 def _host_test_impl(name, visibility, target_compatible_with, **kwargs):
     if target_compatible_with == None:

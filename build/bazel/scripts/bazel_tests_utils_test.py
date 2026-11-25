@@ -297,6 +297,102 @@ class BazelTestsUtilsTest(unittest.TestCase):
             },
         )
 
+    def test_generate_tests_json_timeout_secs(self) -> None:
+        mock_runner = MockCommandRunner()
+        unset_timeout = {
+            "label": "//src/host:unset_timeout_test",
+            "launcher_execroot_path": "bin/unset_timeout_test",
+            "runtime_deps_json_execroot_path": "bin/unset_timeout_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+        }
+        zero_timeout = {
+            "label": "//src/host:zero_timeout_test",
+            "launcher_execroot_path": "bin/zero_timeout_test",
+            "runtime_deps_json_execroot_path": "bin/zero_timeout_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+            "timeout_secs": 0,
+        }
+        explicit_timeout = {
+            "label": "//src/host:explicit_timeout_test",
+            "launcher_execroot_path": "bin/explicit_timeout_test",
+            "runtime_deps_json_execroot_path": "bin/explicit_timeout_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+            "timeout_secs": 900,
+        }
+
+        mock_runner.push_result(
+            stdout="\n".join(
+                (
+                    json.dumps(unset_timeout),
+                    json.dumps(zero_timeout),
+                    json.dumps(explicit_timeout),
+                )
+            )
+        )
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        self.assertEqual(len(tests_json), 3)
+        self.assertNotIn("timeout_secs", tests_json[0]["test"])
+        self.assertNotIn("timeout_secs", tests_json[1]["test"])
+        self.assertEqual(tests_json[2]["test"]["timeout_secs"], 900)
+
+    def test_generate_tests_json_skipped_test_exit_code(self) -> None:
+        mock_runner = MockCommandRunner()
+        unset_skip_code = {
+            "label": "//src/host:unset_skip_code_test",
+            "launcher_execroot_path": "bin/unset_skip_code_test",
+            "runtime_deps_json_execroot_path": "bin/unset_skip_code_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+        }
+        zero_skip_code = {
+            "label": "//src/host:zero_skip_code_test",
+            "launcher_execroot_path": "bin/zero_skip_code_test",
+            "runtime_deps_json_execroot_path": "bin/zero_skip_code_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+            "skipped_test_exit_code": 0,
+        }
+        explicit_skip_code = {
+            "label": "//src/host:explicit_skip_code_test",
+            "launcher_execroot_path": "bin/explicit_skip_code_test",
+            "runtime_deps_json_execroot_path": "bin/explicit_skip_code_test.runtime_deps.json",
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+            "skipped_test_exit_code": 77,
+        }
+
+        mock_runner.push_result(
+            stdout="\n".join(
+                (
+                    json.dumps(unset_skip_code),
+                    json.dumps(zero_skip_code),
+                    json.dumps(explicit_skip_code),
+                )
+            )
+        )
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        self.assertEqual(len(tests_json), 3)
+        self.assertNotIn("skipped_test_exit_code", tests_json[0]["test"])
+        self.assertNotIn("skipped_test_exit_code", tests_json[1]["test"])
+        self.assertEqual(tests_json[2]["test"]["skipped_test_exit_code"], 77)
+
     def test_generate_tests_json_failure(self) -> None:
         mock_runner = MockCommandRunner()
         mock_runner.push_result(returncode=1, stderr="Bazel error")

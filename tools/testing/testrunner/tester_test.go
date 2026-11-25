@@ -137,20 +137,25 @@ func TestSubprocessTester(t *testing.T) {
 		return "/newtmp", nil
 	}
 
+	exit77Err := exec.Command("sh", "-c", "exit 77").Run()
+	exit1Err := exec.Command("sh", "-c", "exit 1").Run()
+
 	cases := []struct {
-		name           string
-		test           build.Test
-		runErrs        []error
-		expectedStatus runtests.TestStatus
-		useSandboxing  bool
-		env            map[string]string
-		wantCmd        []string
-		wantDataSinks  runtests.DataSinkMap
+		name              string
+		test              build.Test
+		runErrs           []error
+		expectedStatus    runtests.TestStatus
+		wantFailureReason bool
+		useSandboxing     bool
+		env               map[string]string
+		wantCmd           []string
+		wantDataSinks     runtests.DataSinkMap
 	}{
 		{
-			name:           "no path",
-			test:           build.Test{},
-			expectedStatus: runtests.TestFailure,
+			name:              "no path",
+			test:              build.Test{},
+			expectedStatus:    runtests.TestFailure,
+			wantFailureReason: true,
 		},
 		{
 			name:           "test passes with profile",
@@ -289,11 +294,12 @@ func TestSubprocessTester(t *testing.T) {
 			wantDataSinks:  nil,
 		},
 		{
-			name:           "test fails",
-			test:           build.Test{Path: failingTest},
-			runErrs:        []error{fmt.Errorf("test failed")},
-			expectedStatus: runtests.TestFailure,
-			wantCmd:        []string{"./" + failingTest},
+			name:              "test fails",
+			test:              build.Test{Path: failingTest},
+			runErrs:           []error{fmt.Errorf("test failed")},
+			expectedStatus:    runtests.TestFailure,
+			wantFailureReason: true,
+			wantCmd:           []string{"./" + failingTest},
 			wantDataSinks: runtests.DataSinkMap{
 				"llvm-profile": []runtests.DataSink{
 					{
@@ -302,6 +308,36 @@ func TestSubprocessTester(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name:           "test skipped when exit code matches skipped_test_exit_code",
+			test:           build.Test{Path: "uninstrumented_test", SkippedTestExitCode: 77},
+			runErrs:        []error{exit77Err},
+			expectedStatus: runtests.TestSkipped,
+			wantCmd:        []string{"./uninstrumented_test"},
+		},
+		{
+			name:              "test fails when exit code does not match skipped_test_exit_code",
+			test:              build.Test{Path: "uninstrumented_test", SkippedTestExitCode: 77},
+			runErrs:           []error{exit1Err},
+			expectedStatus:    runtests.TestFailure,
+			wantFailureReason: true,
+			wantCmd:           []string{"./uninstrumented_test"},
+		},
+		{
+			name:              "test fails on exit 77 when skipped_test_exit_code is unset",
+			test:              build.Test{Path: "uninstrumented_test"},
+			runErrs:           []error{exit77Err},
+			expectedStatus:    runtests.TestFailure,
+			wantFailureReason: true,
+			wantCmd:           []string{"./uninstrumented_test"},
+		},
+		{
+			name:           "timeout takes precedence over skipped_test_exit_code",
+			test:           build.Test{Path: "uninstrumented_test", SkippedTestExitCode: 77},
+			runErrs:        []error{context.DeadlineExceeded},
+			expectedStatus: runtests.TestAborted,
+			wantCmd:        []string{"./uninstrumented_test"},
 		},
 	}
 
@@ -356,6 +392,11 @@ func TestSubprocessTester(t *testing.T) {
 			}
 			if c.expectedStatus != testResult.Status {
 				t.Errorf("tester.Test got result: %s, want: %s", testResult.Status, c.expectedStatus)
+			}
+			if c.wantFailureReason && testResult.FailureReason == nil {
+				t.Errorf("tester.Test got nil FailureReason, want non-nil")
+			} else if !c.wantFailureReason && testResult.FailureReason != nil {
+				t.Errorf("tester.Test got FailureReason %v, want nil", testResult.FailureReason)
 			}
 			if _, statErr := os.Stat(outDir); statErr != nil {
 				t.Error("tester.Test did not create a readable outDir:", statErr)

@@ -60,6 +60,25 @@ func TestUnmarshalTest(t *testing.T) {
 			  "path": "",
 			  "produces_perf_results": true
 			}
+		  },
+		  {
+			"environments": [
+			  {
+				"dimensions": {
+				  "cpu": "x64",
+				  "os": "Linux"
+				}
+			  }
+			],
+			"test": {
+			  "cpu": "x64",
+			  "label": "//src/foo:bar_test(//build/toolchain:host_x64)",
+			  "name": "host_x64/bar_test",
+			  "os": "linux",
+			  "path": "host_x64/bar_test",
+			  "skipped_test_exit_code": 77,
+			  "timeout_secs": 300
+			}
 		  }
 	]`
 	expected := []TestSpec{
@@ -110,6 +129,25 @@ func TestUnmarshalTest(t *testing.T) {
 				{
 					Dimensions: DimensionSet{
 						"device_type": "QEMU",
+					},
+				},
+			},
+		},
+		{
+			Test: Test{
+				Name:                "host_x64/bar_test",
+				Path:                "host_x64/bar_test",
+				Label:               "//src/foo:bar_test(//build/toolchain:host_x64)",
+				OS:                  "linux",
+				CPU:                 "x64",
+				TimeoutSecs:         300,
+				SkippedTestExitCode: 77,
+			},
+			Envs: []Environment{
+				{
+					Dimensions: DimensionSet{
+						"cpu": "x64",
+						"os":  "Linux",
 					},
 				},
 			},

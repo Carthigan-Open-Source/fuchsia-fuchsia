@@ -523,6 +523,8 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 		testResult.Status = runtests.TestSuccess
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		testResult.Status = runtests.TestAborted
+	} else if test.SkippedTestExitCode > 0 && errors.As(err, &exitErr) && exitErr.ExitCode() == test.SkippedTestExitCode {
+		testResult.Status = runtests.TestSkipped
 	} else {
 		testResult.Status = runtests.TestFailure
 		testResult.FailureReason = runtests.FailureReasonFromMessage(err.Error())

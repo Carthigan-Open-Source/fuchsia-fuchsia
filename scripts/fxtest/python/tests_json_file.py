@@ -70,6 +70,10 @@ class TestSection:
     # The argument to pass to the test binary to list test cases.
     list_cases_argument: str | None = None
 
+    # Optional non-zero exit code indicating that a host test was skipped.
+    # None or <= 0 disables exit-code-based skip detection.
+    skipped_test_exit_code: int | None = None
+
 
 @dataparse
 @dataclass

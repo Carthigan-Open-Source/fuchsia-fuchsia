@@ -564,6 +564,11 @@ def _parse_host_cquery_output(
                 "list_cases_argument"
             ]
 
+        for field in ("timeout_secs", "skipped_test_exit_code"):
+            if (value := cquery_test.get(field)) is not None and value > 0:
+                assert isinstance(test_spec["test"], dict)  # make mypy happy
+                test_spec["test"][field] = value
+
         if cquery_test.get("unstripped_binary_execroot_path"):
             host_test_debug_manifests.append(
                 _debug_manifest_entry(

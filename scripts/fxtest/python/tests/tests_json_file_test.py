@@ -187,3 +187,40 @@ class TestFileTest(unittest.TestCase):
                 "fuchsia-pkg://fuchsia.com/pkg#meta/test.cm",
             )
             self.assertEqual(entries[0].test.path, "pkg_test_test.sh")
+
+    def test_skipped_test_exit_code_parsing(self) -> None:
+        """Ensure skipped_test_exit_code field is parsed correctly from tests.json."""
+        contents = (
+            {
+                "test": {
+                    "name": "test_explicit",
+                    "label": "//src:test_explicit",
+                    "os": "linux",
+                    "skipped_test_exit_code": 77,
+                },
+            },
+            {
+                "test": {
+                    "name": "test_zero",
+                    "label": "//src:test_zero",
+                    "os": "linux",
+                    "skipped_test_exit_code": 0,
+                },
+            },
+            {
+                "test": {
+                    "name": "test_unset",
+                    "label": "//src:test_unset",
+                    "os": "linux",
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "tests.json")
+            with open(path, "w") as f:
+                json.dump(contents, f)
+
+            entries = TestEntry.from_file(path)
+            self.assertEqual(entries[0].test.skipped_test_exit_code, 77)
+            self.assertEqual(entries[1].test.skipped_test_exit_code, 0)
+            self.assertIsNone(entries[2].test.skipped_test_exit_code)

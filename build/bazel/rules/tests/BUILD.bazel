@@ -162,6 +162,8 @@ filegroup(
         "//build/bazel/rules/build_flags/tests/cc/analysis_tests",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
+        "//build/bazel/rules/host_tests/tests/timeout_allowlist:analysis_tests",
+        "//build/bazel/rules/host_tests/tests/timeout_allowlist/disallowed:analysis_tests",
         "//build/bazel/rules/python/tests:analysis_tests",
         "//build/bazel/rules/rust/tests",
         "//build/bazel/rules/rust/tests:build_only_tests",

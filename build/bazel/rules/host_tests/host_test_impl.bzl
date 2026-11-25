@@ -44,6 +44,8 @@ FuchsiaHostTestInfo = provider(
         "os": "The OS of the test, using Fuchsia conventions",
         "cpu": "The CPU of the test, using Fuchsia conventions.",
         "list_cases_argument": "Optional command line argument to list test cases.",
+        "timeout_secs": "Optional test timeout in seconds for Fuchsia test runners (0 means use runner default).",
+        "skipped_test_exit_code": "Optional non-zero exit code indicating the test was skipped (0 disables exit-code-based skip detection).",
     },
 )
 
@@ -204,6 +206,27 @@ def _host_test_impl(ctx):
         else:
             unstripped_file = entry_point
 
+    if ctx.attr.timeout_secs < 0:
+        fail("timeout_secs must be non-negative, got: {}".format(ctx.attr.timeout_secs))
+
+    if ctx.attr.timeout_secs > 0:
+        allowlist = ctx.attr._per_test_timeout_allowlist[PackageSpecificationInfo]
+        if not allowlist.contains(ctx.label):
+            fail(
+                (
+                    "Target {} sets timeout_secs = {}, but its package is not in " +
+                    "//build/testing/timeouts:per_test_timeout_allowlist. " +
+                    "Per-test timeout overrides require infrastructure owner approval; " +
+                    "see //build/testing/timeouts/BUILD.gn for details."
+                ).format(
+                    ctx.label,
+                    ctx.attr.timeout_secs,
+                ),
+            )
+
+    if ctx.attr.skipped_test_exit_code < 0:
+        fail("skipped_test_exit_code must be non-negative, got: {}".format(ctx.attr.skipped_test_exit_code))
+
     return [
         DefaultInfo(
             files = depset(outputs),
@@ -219,6 +242,8 @@ def _host_test_impl(ctx):
             os = current_platform.os,
             cpu = current_platform.cpu,
             list_cases_argument = ctx.attr.list_cases_argument,
+            timeout_secs = ctx.attr.timeout_secs,
+            skipped_test_exit_code = ctx.attr.skipped_test_exit_code,
         ),
     ]
 
@@ -297,6 +322,27 @@ host_test = rule(
         "list_cases_argument": attr.string(
             doc = "Optional command argument to list test cases. Only used by host_py_test()",
             default = "",
+        ),
+        "timeout_secs": attr.int(
+            doc = """Optional test timeout in seconds for Fuchsia test runners (`fx test` and `botanist`).
+            When 0 (the default), `timeout_secs` is omitted from `tests.json` and the runner's
+            default timeout applies. Setting a positive value requires the target's package to be
+            listed in `//build/testing/timeouts:per_test_timeout_allowlist`.
+            """,
+            default = 0,
+        ),
+        "skipped_test_exit_code": attr.int(
+            doc = """Optional non-zero exit code indicating that this host test was skipped (for example,
+            77 per Autotools/Meson convention). When 0 (the default), exit-code-based skip
+            detection is disabled and `skipped_test_exit_code` is omitted from `tests.json`.
+            Note that `fx bazel test` treats any non-zero exit code as a failure; `fx test` and
+            `testrunner` map a matching non-timeout exit code to skipped.
+            """,
+            default = 0,
+        ),
+        "_per_test_timeout_allowlist": attr.label(
+            default = "//build/testing/timeouts:per_test_timeout_allowlist",
+            providers = [PackageSpecificationInfo],
         ),
         "_generate_host_test_wrapper": attr.label(
             doc = "Internal script used to generate the final test wrapper script.",

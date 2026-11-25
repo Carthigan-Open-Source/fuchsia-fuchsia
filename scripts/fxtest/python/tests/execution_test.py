@@ -1299,6 +1299,268 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
             gemini_call.kwargs.get("env", {}).get("GEMINI_API_KEY"), secret_key
         )
 
+    @parameterized.expand(
+        (
+            (
+                "stdout_reason",
+                77,
+                "SKIP: LEAN_BIN_DIR is not set\n",
+                "",
+                "SKIP: LEAN_BIN_DIR is not set",
+            ),
+            (
+                "stderr_reason",
+                77,
+                "",
+                "missing verification toolchains\n",
+                "missing verification toolchains",
+            ),
+            (
+                "stdout_and_stderr_reason",
+                77,
+                "skipping verification\n",
+                "set LEAN_BIN_DIR to enable\n",
+                "skipping verification\nset LEAN_BIN_DIR to enable",
+            ),
+            (
+                "empty_output_fallback",
+                77,
+                "  \n",
+                "",
+                "Test exited with skip status (exit code 77).",
+            ),
+            (
+                "custom_exit_code_fallback",
+                42,
+                "",
+                "",
+                "Test exited with skip status (exit code 42).",
+            ),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_host_test_skipped_exit_code_raises_test_skipped(
+        self,
+        _name: str,
+        skipped_exit_code: int,
+        stdout: str,
+        stderr: str,
+        expected_message: str,
+        command_mock: mock.AsyncMock,
+    ) -> None:
+        """Test that a host test exiting with its configured skipped_test_exit_code maps to TestSkipped."""
+        exec_env = _make_exec_env(
+            "/fuchsia", "/out/fuchsia", gemini_api_key="fake_key"
+        )
+        flags = args.parse_args(["--gemini-analysis=2"])
+
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo",
+                        skipped_test_exit_code=skipped_exit_code,
+                    )
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertTrue(test.is_host_test())
+
+        skipped_output = command.CommandOutput(
+            stdout, stderr, skipped_exit_code, 0.2, None
+        )
+        command_mock.return_value = skipped_output
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        with self.assertRaises(execution.TestSkipped) as cm:
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+
+        self.assertEqual(str(cm.exception), expected_message)
+        self.assertIs(cm.exception.command_output, skipped_output)
+        # Skip must not trigger failure analysis.
+        command_mock.assert_called_once()
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_host_test_skipped_exit_code_with_output_flag_uses_concise_message(
+        self, command_mock: mock.AsyncMock
+    ) -> None:
+        """Test that -o/--output uses a concise skip reason instead of duplicating live output."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--output"])
+        self.assertTrue(flags.output)
+
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo",
+                        skipped_test_exit_code=77,
+                    )
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertTrue(test.is_host_test())
+
+        skipped_output = command.CommandOutput(
+            "SKIP: LEAN_BIN_DIR is not set\n",
+            "missing verification toolchains\n",
+            77,
+            0.2,
+            None,
+        )
+        command_mock.return_value = skipped_output
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        with self.assertRaises(execution.TestSkipped) as cm:
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+
+        self.assertEqual(
+            str(cm.exception),
+            "Test exited with skip status (exit code 77).",
+        )
+        self.assertIs(cm.exception.command_output, skipped_output)
+        command_mock.assert_called_once()
+
+    @parameterized.expand(
+        (
+            ("unset_exit_77", None, 77),
+            ("zero_exit_77", 0, 77),
+            ("mismatched_exit_code", 77, 1),
+        )
+    )
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_host_test_without_matching_skipped_exit_code_raises_test_failed(
+        self,
+        _name: str,
+        skipped_exit_code: int | None,
+        return_code: int,
+        command_mock: mock.AsyncMock,
+    ) -> None:
+        """Test that exit code 77 fails when skipped_test_exit_code is unset, 0, or different."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args([])
+
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo",
+                        skipped_test_exit_code=skipped_exit_code,
+                    )
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertTrue(test.is_host_test())
+
+        command_mock.return_value = command.CommandOutput(
+            "", "permission denied", return_code, 0.2, None
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        with self.assertRaises(execution.TestFailed):
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_host_test_skipped_exit_code_with_timeout_raises_test_timeout(
+        self, command_mock: mock.AsyncMock
+    ) -> None:
+        """Test that a timed-out host test still raises TestTimeout even with matching skip code."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args([])
+
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo",
+                        skipped_test_exit_code=77,
+                    )
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertTrue(test.is_host_test())
+
+        command_mock.return_value = command.CommandOutput(
+            "", "", 77, 300.0, None, was_timeout=True
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        with self.assertRaises(execution.TestTimeout):
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+
+    @mock.patch.object(execution, "run_command", autospec=True)
+    async def test_non_host_test_skipped_exit_code_raises_test_failed(
+        self, command_mock: mock.AsyncMock
+    ) -> None:
+        """Test that skipped_test_exit_code is only mapped to TestSkipped for host tests."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        flags = args.parse_args(["--no-use-package-hash"])
+
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "fuchsia",
+                        skipped_test_exit_code=77,
+                    )
+                ),
+                test_list_file.TestListEntry(
+                    "foo",
+                    [],
+                    test_list_file.TestListExecutionEntry(
+                        "fuchsia-pkg://fuchsia.com/foo#meta/foo_test.cm",
+                    ),
+                ),
+            ),
+            exec_env,
+            flags,
+        )
+        self.assertFalse(test.is_host_test())
+
+        command_mock.return_value = command.CommandOutput(
+            "component error", "", 77, 0.2, None
+        )
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+
+        with self.assertRaises(execution.TestFailed):
+            await test.run(recorder, flags, event.GLOBAL_RUN_ID)
+
 
 class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
     def _make_command_output(
