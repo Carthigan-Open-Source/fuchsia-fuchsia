@@ -11,12 +11,32 @@ cml_shard(
     name = "context_provider_create_base.shard",
     includes = ["//sdk/lib/syslog:client.shard"],
     shard = "context_provider_create_base.shard.cml",
+    visibility = ["//src/testing/system-validation/web/apps:__pkg__"],
+)
+
+cml_shard(
+    name = "context_provider_create_with_audio.shard",
+    shard = "context_provider_create_with_audio.shard.cml",
+    visibility = ["//src/testing/system-validation/web/apps:__pkg__"],
+)
+
+cml_shard(
+    name = "context_provider_create_with_network.shard",
+    shard = "context_provider_create_with_network.shard.cml",
+    visibility = ["//src/testing/system-validation/web/apps:__pkg__"],
+)
+
+cml_shard(
+    name = "context_provider_create_with_view.shard",
+    shard = "context_provider_create_with_view.shard.cml",
+    visibility = ["//src/testing/system-validation/web/apps:__pkg__"],
 )
 
 cml_shard(
     name = "context_provider_create_with_vulkan.shard",
     includes = ["//sdk/lib/vulkan:client.shard"],
     shard = "context_provider_create_with_vulkan.shard.cml",
+    visibility = ["//src/testing/system-validation/web/apps:__pkg__"],
 )
 
 # `fuchsia.web.ContextProvider.Create` may be used.
