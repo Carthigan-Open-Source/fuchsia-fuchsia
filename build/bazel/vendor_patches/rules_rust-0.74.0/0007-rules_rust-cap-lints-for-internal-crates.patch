@@ -1,0 +1,31 @@
+Subject: [rules_rust] Cap lints for internal rules_rust crates
+
+Fuchsia's Rust toolchain passes lint flags and `-Dwarnings` across both
+target and exec compilations. Internal `@rules_rust` crates (such as
+`process_wrapper`, `cargo_build_script_runner`, `rust/runfiles`, and the
+`rules_rust_tinyjson` sub-repository) do not set `--cap-lints=allow` on
+their targets and fail whenever upstream code emits warnings.
+
+Append `--cap-lints=allow` in `collect_extra_rustc_flags()` for crates
+whose `workspace_root` starts with `"external/rules_rust"` so internal
+`@rules_rust` targets ignore warning-as-error lints while first-party
+exec-configured targets keep enforcing them.
+---
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+@@ -1695,6 +1695,14 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
+     if hasattr(ctx.attr, "_extra_exec_rustc_flag") and is_exec:
+         flags.extend(ctx.attr._extra_exec_rustc_flag[ExtraExecRustcFlagsInfo].extra_exec_rustc_flags)
+ 
++    # Fuchsia: Internal @rules_rust crates (e.g. process_wrapper,
++    # cargo_build_script_runner, rust/runfiles, and the rules_rust_tinyjson
++    # sub-repository) do not pass --cap-lints=allow on their targets, so cap
++    # lints here to prevent toolchain-wide -Dwarnings and lint flags from
++    # failing upstream @rules_rust builds.
++    if ctx.label.workspace_root.startswith("external/rules_rust"):
++        flags.append("--cap-lints=allow")
++
+     return flags
+ 
+ def setup_zself_profile(ctx, crate_info):

@@ -1695,6 +1695,14 @@ def collect_extra_rustc_flags(ctx, toolchain, crate_root, crate_type, disable_ex
     if hasattr(ctx.attr, "_extra_exec_rustc_flag") and is_exec:
         flags.extend(ctx.attr._extra_exec_rustc_flag[ExtraExecRustcFlagsInfo].extra_exec_rustc_flags)
 
+    # Fuchsia: Internal @rules_rust crates (e.g. process_wrapper,
+    # cargo_build_script_runner, rust/runfiles, and the rules_rust_tinyjson
+    # sub-repository) do not pass --cap-lints=allow on their targets, so cap
+    # lints here to prevent toolchain-wide -Dwarnings and lint flags from
+    # failing upstream @rules_rust builds.
+    if ctx.label.workspace_root.startswith("external/rules_rust"):
+        flags.append("--cap-lints=allow")
+
     return flags
 
 def setup_zself_profile(ctx, crate_info):

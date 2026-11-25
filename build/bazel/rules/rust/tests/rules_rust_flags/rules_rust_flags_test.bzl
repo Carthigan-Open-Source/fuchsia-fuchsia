@@ -86,6 +86,11 @@ def _exec_proc_macro_crate_type_flags_test_impl(ctx):
             "--cfg=non_exec_proc_macro_flag" in pm_argv,
             "Did not expect non-exec proc-macro flag in exec proc-macro argv: {}".format(pm_argv),
         )
+        asserts.false(
+            env,
+            "--cap-lints=allow" in pm_argv,
+            "Did not expect --cap-lints=allow in root-workspace exec proc-macro argv: {}".format(pm_argv),
+        )
 
     # When built directly for the target/host configuration, the consumer rlib
     # must receive non-exec crate-type and extra flags. Under `build_for_host`,
@@ -110,6 +115,11 @@ def _exec_proc_macro_crate_type_flags_test_impl(ctx):
                 "--cfg=exec_proc_macro_flag" in lib_argv,
                 "Did not expect exec proc-macro flag in rlib argv: {}".format(lib_argv),
             )
+            asserts.false(
+                env,
+                "--cap-lints=allow" in lib_argv,
+                "Did not expect --cap-lints=allow in root-workspace rlib argv: {}".format(lib_argv),
+            )
 
     if env.failures:
         fail("\n".join(env.failures))
@@ -119,6 +129,68 @@ _exec_proc_macro_crate_type_flags_test = analysistest.make(
     _exec_proc_macro_crate_type_flags_test_impl,
     config_settings = _MOCK_TOOLCHAIN_CONFIG_SETTINGS,
     extra_target_under_test_aspects = [_proc_macro_actions_aspect],
+)
+
+_DepRustcActionsInfo = provider(
+    doc = "Captures (label, Rustc action argv list) pairs for a target and its deps.",
+    fields = ["target_argvs", "dep_argvs"],
+)
+
+def _dep_rustc_actions_aspect_impl(target, ctx):
+    own_argvs = [a.argv for a in target.actions if a.mnemonic == "Rustc"]
+    dep_entries = []
+    for dep in getattr(ctx.rule.attr, "deps", []):
+        if _DepRustcActionsInfo in dep:
+            dep_entries.extend(dep[_DepRustcActionsInfo].target_argvs)
+            dep_entries.extend(dep[_DepRustcActionsInfo].dep_argvs)
+    return [
+        _DepRustcActionsInfo(
+            target_argvs = [(str(target.label), own_argvs)],
+            dep_argvs = dep_entries,
+        ),
+    ]
+
+_dep_rustc_actions_aspect = aspect(
+    implementation = _dep_rustc_actions_aspect_impl,
+    attr_aspects = ["deps"],
+    provides = [_DepRustcActionsInfo],
+)
+
+def _external_rules_rust_cap_lints_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    info = target[_DepRustcActionsInfo]
+    own_argvs = [a.argv for a in target.actions if a.mnemonic == "Rustc"]
+    asserts.equals(env, 1, len(own_argvs), "Expected 1 Rustc action on process_wrapper.")
+    if own_argvs:
+        asserts.true(
+            env,
+            "--cap-lints=allow" in own_argvs[0],
+            "Expected '--cap-lints=allow' in @rules_rust//util/process_wrapper argv: {}".format(own_argvs[0]),
+        )
+
+    dep_rustc_entries = [(label, argv) for label, argvs in info.dep_argvs for argv in argvs]
+    asserts.true(
+        env,
+        len(dep_rustc_entries) >= 1,
+        "Expected at least 1 transitive Rustc dependency under @rules_rust//util/process_wrapper.",
+    )
+    for label, dep_argv in dep_rustc_entries:
+        asserts.true(
+            env,
+            "--cap-lints=allow" in dep_argv,
+            "Expected '--cap-lints=allow' in {} argv: {}".format(label, dep_argv),
+        )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_external_rules_rust_cap_lints_test = analysistest.make(
+    _external_rules_rust_cap_lints_test_impl,
+    config_settings = _MOCK_TOOLCHAIN_CONFIG_SETTINGS,
+    extra_target_under_test_aspects = [_dep_rustc_actions_aspect],
 )
 
 def _assert_arg_contains(env, items, substring, label):
@@ -283,6 +355,12 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
     _exec_proc_macro_crate_type_flags_test(
         name = "exec_proc_macro_crate_type_flags_test",
         target_under_test = ":exec_proc_macro_consumer_fixture",
+        visibility = ["//visibility:private"],
+    )
+
+    _external_rules_rust_cap_lints_test(
+        name = "external_rules_rust_cap_lints_test",
+        target_under_test = "@rules_rust//util/process_wrapper",
         visibility = ["//visibility:private"],
     )
 
@@ -517,6 +595,7 @@ def rules_rust_flags_analysis_test_suite(name, *, visibility = None):
             ":clippy_default_dwarnings_precedence_test",
             ":clippy_lint_config_precedence_test",
             ":exec_proc_macro_crate_type_flags_test",
+            ":external_rules_rust_cap_lints_test",
             ":wrapped_test_preserves_crate_files_by_default_test",
             ":wrapped_test_replace_crate_files_opt_in_test",
         ],
