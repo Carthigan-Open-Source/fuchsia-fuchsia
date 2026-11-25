@@ -1765,8 +1765,8 @@ mod tests {
         let response = proxy.get_target_list().await.unwrap();
 
         assert_eq!(2, response.len());
-        assert!(response.contains(&"some-channel".to_string()));
-        assert!(response.contains(&"some-other-channel".to_string()));
+        assert!(response.iter().any(|c| c == "some-channel"));
+        assert!(response.iter().any(|c| c == "some-other-channel"));
     }
 
     #[fuchsia::test]
