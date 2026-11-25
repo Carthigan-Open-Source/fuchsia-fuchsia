@@ -15,6 +15,7 @@ test_suite(
         "//src/devices/misc/drivers/test:host_tests",
         "//src/devices/rtc/drivers/pl031-rtc:host_tests",
         "//src/devices/serial/drivers/serial:host_tests",
+        "//src/devices/temperature/drivers/aml-trip:host_tests",
         "//src/devices/tests/fhcp:host_tests",
         "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
         "//src/devices/tools/fidlgen_banjo/tests:host_tests",

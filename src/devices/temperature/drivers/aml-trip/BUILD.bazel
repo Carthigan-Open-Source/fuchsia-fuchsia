@@ -1,0 +1,110 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":aml-trip-bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "aml-trip-dml",
+    dml = "meta/aml-trip.dml",
+    driver_name = "aml-trip",
+)
+
+dml_parser_cc_library(
+    name = "aml-trip-metadata",
+    dml = ":aml-trip-dml",
+)
+
+driver_bind_bytecode(
+    name = "aml-trip-bind",
+    bind_output = "aml-trip.bindbc",
+    dml = ":aml-trip-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.amlogic.platform",
+        "//src/devices/bind/fuchsia.clock",
+        "//src/devices/bind/fuchsia.platform",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "aml-trip-bind_test",
+    bytecode = ":aml-trip-bind",
+    test_specification = "meta/aml-trip-bind-test.json",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-trip.cc",
+        "aml-trip-device.cc",
+        "util.cc",
+    ],
+    hdrs = [
+        "aml-trip.h",
+        "aml-trip-device.h",
+        "aml-tsensor-regs.h",
+        "util.h",
+    ],
+    # Sources use angled workspace-root #include <src/...> paths (including generated DML parser).
+    copts = [
+        "-I.",
+        "-I$(BINDIR)",
+    ],  # @bazel2gn:skip
+    implementation_deps = [
+        ":aml-trip-metadata",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/devices/temperature/drivers/aml-trip/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-trip-driver",
+    output_name = "aml-trip",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "aml-trip",
+    component_name = "aml-trip",
+    dml = ":aml-trip-dml",
+    visibility = ["//src/devices/temperature:__pkg__"],
+    deps = [
+        ":aml-trip-bind",
+        ":aml-trip-driver",
+    ],
+)
