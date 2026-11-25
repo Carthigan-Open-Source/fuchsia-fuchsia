@@ -35,3 +35,10 @@ rustc_macro("kstring-macro") {
     "//src/lib/kstring:*",
   ]
 }
+if (is_host) {
+  rustc_test("kstring-macro_test") {
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    configs += [ "//build/config/rust:proc_macro_test" ]
+  }
+}

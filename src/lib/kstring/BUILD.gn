@@ -8,6 +8,7 @@ group("tests") {
     ":kstring-cpp-integration-test-package",
     ":kstring-test-package",
     ":kstring_test($host_toolchain)",
+    "//src/lib/kstring/macro:kstring-macro_test($host_toolchain)",
   ]
 }
 

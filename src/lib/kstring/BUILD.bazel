@@ -23,7 +23,10 @@ test_suite(
 
 test_suite(
     name = "host_tests",
-    tests = [":kstring_host_test"],
+    tests = [
+        ":kstring_host_test",
+        "//src/lib/kstring/macro:kstring-macro_host_test",
+    ],
     visibility = ["//src/lib:__pkg__"],
 )
 

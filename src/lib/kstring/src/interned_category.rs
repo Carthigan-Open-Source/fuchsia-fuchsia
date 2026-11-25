@@ -69,24 +69,48 @@ impl InternedCategory {
     }
 }
 
-/// Statically declares a new `InternedCategory`.
+/// Internal sealing trait ensuring `define_interned_category!` and `import_category!` can only
+/// reference a genuine [`InternedCategory`] even when `$crate` is passed across `macro_rules!`
+/// hygiene boundaries.
 ///
-/// By default, this macro allocates the category inside the special
-/// `__fxt_interned_category_table` linker section.
+/// # Safety
 ///
-/// If the `extern` parameter is provided, the macro instead references an external
-/// symbol (e.g. C++ template-allocated) with the C++ mangled name for the category,
-/// preventing duplicate physical allocation in the linker section.
+/// Implementors must ensure this trait is only implemented for [`InternedCategory`] (and
+/// uninhabited local compile-time check types emitted by `define_interned_category!` and
+/// `import_category!`).
+#[doc(hidden)]
+pub unsafe trait __SealedInternedCategory: Sized {
+    /// Crate-unique associated item preventing auto-traits (e.g., `Send`/`Sync`) from spoofing
+    /// this sealing trait.
+    const __KSTRING_INTERNED_CATEGORY_SEAL: () = ();
+}
+
+// SAFETY: `InternedCategory` is the canonical `#[repr(C)]` FXT category entry type.
+unsafe impl __SealedInternedCategory for InternedCategory {}
+
+/// Statically declares a new [`InternedCategory`].
+///
+/// By default, this macro defines a strong exported Rust symbol in
+/// `__fxt_interned_category_table` (along with its backing [`InternedString`] in
+/// `__fxt_interned_string_table`). This merges with weak C++ COMDAT `operator""_category`
+/// definitions, while duplicate Rust definitions for the same literal fail at link time; share a
+/// category across Rust modules via `use` or the `, extern` form. `$str_lit` must be an unescaped
+/// printable ASCII string literal (`0x20..=0x7e`, excluding `\` and `"`) of length `<=`
+/// [`InternedString::MAX_STRING_LENGTH`].
+///
+/// If the `, extern` parameter is provided, the macro instead references an external symbol (e.g.,
+/// C++ template-allocated) with the C++ mangled name for the category, preventing duplicate
+/// definitions.
 ///
 /// # Examples
 ///
 /// Local allocation:
-/// ```rust
+/// ```rust,ignore
 /// declare_interned_category!(MY_CATEGORY, "kernel:sched");
 /// ```
 ///
 /// External reference (references C++ symbol, avoids physical duplicates):
-/// ```rust
+/// ```rust,ignore
 /// declare_interned_category!(MY_CATEGORY, "kernel:meta", extern);
 /// ```
 #[macro_export]
@@ -94,13 +118,7 @@ macro_rules! declare_interned_category {
     ($var_name:ident, $str_lit:literal) => {
         #[allow(non_snake_case)]
         mod $var_name {
-            $crate::declare_interned_string!(STRING, $str_lit);
-
-            #[$crate::interned_category_export_name($str_lit)]
-            #[unsafe(link_section = "__fxt_interned_category_table")]
-            #[used]
-            pub static CATEGORY: $crate::interned_category::InternedCategory =
-                $crate::interned_category::InternedCategory::new(&STRING);
+            $crate::define_interned_category!($crate, $str_lit);
         }
 
         pub static $var_name: &$crate::interned_category::InternedCategory = &$var_name::CATEGORY;
@@ -109,17 +127,39 @@ macro_rules! declare_interned_category {
     ($var_name:ident, $str_lit:literal, extern) => {
         #[allow(non_snake_case)]
         mod $var_name {
-            $crate::import_category!(CATEGORY, $str_lit);
+            const _: &::core::ffi::CStr =
+                $crate::interned_string::InternedString::validate_literal_c_str(
+                    $str_lit,
+                    ::core::concat!($str_lit, "\0").as_bytes(),
+                );
+
+            $crate::import_category!($crate, CATEGORY, $str_lit);
         }
 
-        pub static $var_name: &$crate::interned_category::InternedCategory =
-            unsafe { &$var_name::CATEGORY };
+        pub static $var_name: &$crate::interned_category::InternedCategory = {
+            // SAFETY: `import_category!` validates that `$str_lit` is an unescaped printable
+            // ASCII literal (`0x20..=0x7e`, excluding `\` and `"`, `<= MAX_STRING_LENGTH`),
+            // seals `$crate` via `__SealedInternedCategory`, and imports the Itanium-mangled
+            // symbol `_ZN3fxt8internal23InternedCategoryStorage...`. Safe Rust cannot forge an
+            // arbitrary item under this symbol (`export_name` and `no_mangle` are `unsafe`
+            // attributes, and `define_interned_category!` is sealed via
+            // `__SealedInternedCategory` and `__SealedInternedString` so it only exports valid
+            // `'static` `InternedCategory` statics backed by valid `'static` `InternedString`s).
+            // Provided no `unsafe` Rust, assembly, or non-`fxt` foreign object defines a
+            // conflicting symbol of this mangled name, link resolution binds `$var_name::CATEGORY`
+            // to either `define_interned_category!` or C++ `operator""_category`, both of which
+            // statically initialize an aligned `'static` `InternedCategory` (`#[repr(C)]` layout
+            // matching `fxt::InternedCategory`, with `AtomicU32` matching
+            // `mutable std::atomic<uint32_t>` for sound interior mutability).
+            unsafe { &$var_name::CATEGORY }
+        };
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ptr;
 
     declare_interned_category!(TEST_CAT_1, "foo");
     declare_interned_category!(TEST_CAT_2, "bar");
@@ -144,52 +184,61 @@ mod tests {
         assert_eq!(TEST_CAT_1.index(), 42);
     }
 
-    // This linker section bound test is only valid on ELF targets (Fuchsia/Linux)
-    // where the linker generates __start and __stop symbols for orphan sections.
+    /// Verifies that `TEST_CAT_1` and `TEST_CAT_2` lie within the ELF linker section bounds.
+    ///
+    /// Only valid on ELF targets (Fuchsia/Linux) where the linker synthesizes `__start` and
+    /// `__stop` symbols for orphan sections.
     #[cfg(any(target_os = "fuchsia", target_os = "linux"))]
     #[test]
     fn test_linker_section_allocation() {
+        // SAFETY: On ELF targets, LLD synthesizes `__start___fxt_interned_category_table` and
+        // `__stop___fxt_interned_category_table` for the `__fxt_interned_category_table` section
+        // populated by `TEST_CAT_1` and `TEST_CAT_2`. Declaring both markers as `[u8; 0]` avoids
+        // non-zero size or alignment assumptions at `__stop_` and prevents LLVM from assuming
+        // distinct non-ZST globals cannot share an address with offset-0 entries.
         unsafe extern "C" {
             #[link_name = "__start___fxt_interned_category_table"]
-            static START: InternedCategory;
+            static START: [u8; 0];
             #[link_name = "__stop___fxt_interned_category_table"]
-            static STOP: InternedCategory;
+            static STOP: [u8; 0];
         }
 
-        let start_ptr = unsafe { &START as *const InternedCategory };
-        let stop_ptr = unsafe { &STOP as *const InternedCategory };
+        let start_addr = core::hint::black_box((&raw const START).addr());
+        let stop_addr = core::hint::black_box((&raw const STOP).addr());
 
-        // Ensure the boundary is valid and holds our entries
-        assert!(start_ptr <= stop_ptr);
-        let diff =
-            (stop_ptr as usize - start_ptr as usize) / core::mem::size_of::<InternedCategory>();
+        // Ensure the boundary is valid and holds our entries.
+        assert!(start_addr <= stop_addr);
+        let diff = (stop_addr - start_addr) / core::mem::size_of::<InternedCategory>();
         assert!(diff >= 2, "Expected at least 2 entries in the table, found {diff}");
 
-        // Verify our static variables reside strictly within the linker bounds
-        let p1 = TEST_CAT_1 as *const InternedCategory;
-        let p2 = TEST_CAT_2 as *const InternedCategory;
+        // Verify our static variables reside strictly within the linker bounds.
+        let p1 = ptr::from_ref(TEST_CAT_1).addr();
+        let p2 = ptr::from_ref(TEST_CAT_2).addr();
 
         assert!(
-            p1 >= start_ptr && p1 < stop_ptr,
-            "TEST_CAT_1 pointer {p1:p} is outside bounds [{start_ptr:p}, {stop_ptr:p})"
+            p1 >= start_addr && p1 < stop_addr,
+            "TEST_CAT_1 address {p1:#x} is outside bounds [{start_addr:#x}, {stop_addr:#x})"
         );
         assert!(
-            p2 >= start_ptr && p2 < stop_ptr,
-            "TEST_CAT_2 pointer {p2:p} is outside bounds [{start_ptr:p}, {stop_ptr:p})"
+            p2 >= start_addr && p2 < stop_addr,
+            "TEST_CAT_2 address {p2:#x} is outside bounds [{start_addr:#x}, {stop_addr:#x})"
         );
     }
 
     #[test]
     fn test_symbol_name_matching() {
-        // "foo" should mangle to the exact C++ symbol name:
-        // _ZN3fxt8internal23InternedCategoryStorageIJLc102ELc111ELc111EEE17interned_categoryE
+        // SAFETY: `TEST_CAT_1` exports this exact Itanium C++ ABI symbol with type
+        // `InternedCategory` (`#[repr(C)]`) and `'static` storage, and only its address is read.
         unsafe extern "C" {
-            #[link_name = "_ZN3fxt8internal23InternedCategoryStorageIJLc102ELc111ELc111EEE17interned_categoryE"]
+            #[link_name = concat!(
+                "_ZN3fxt8internal23InternedCategoryStorageIJ",
+                "Lc102ELc111ELc111EEE17interned_categoryE"
+            )]
             static EXPECTED_SYMBOL: InternedCategory;
         }
 
-        let p_expected = unsafe { &EXPECTED_SYMBOL as *const InternedCategory };
-        let p_actual = TEST_CAT_1 as *const InternedCategory;
+        let p_expected = (&raw const EXPECTED_SYMBOL).addr();
+        let p_actual = ptr::from_ref(TEST_CAT_1).addr();
         assert_eq!(p_actual, p_expected);
     }
 }

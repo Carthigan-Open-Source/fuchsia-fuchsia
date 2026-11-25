@@ -11,10 +11,10 @@ pub mod interned_category;
 pub mod interned_string;
 
 #[doc(hidden)]
+pub use kstring_macro::define_interned_category;
+#[doc(hidden)]
+pub use kstring_macro::define_interned_string;
+#[doc(hidden)]
 pub use kstring_macro::import_category;
 #[doc(hidden)]
 pub use kstring_macro::import_string;
-#[doc(hidden)]
-pub use kstring_macro::interned_category_export_name;
-#[doc(hidden)]
-pub use kstring_macro::interned_string_export_name;
