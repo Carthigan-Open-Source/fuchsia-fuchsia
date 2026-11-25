@@ -51,7 +51,6 @@ idk_cc_shared_library(
     visibility = ["//:__subpackages__"],
     runtime_deps = [
         "//sdk/lib/fdio",
-        "//sdk/lib/svc",
         "//zircon/system/ulib/trace-engine",
     ],
 )
