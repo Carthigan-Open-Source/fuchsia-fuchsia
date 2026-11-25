@@ -425,7 +425,7 @@ def print_missing_source_inputs_error(
             print(f"    {path}", file=out)
     print("", file=out)
     print(
-        f"""The most common reasons to see this error are the following:
+        """The most common reasons to see this error are the following:
 
 - A C++ header that does not exist, for example due to a typographic error.
   These are neither detected by GN nor Ninja. Either remove them if they are
@@ -481,7 +481,7 @@ def print_implicit_source_inputs_error(
             print(f"    {source}", file=out)
     print("", file=out)
     print(
-        f"""The most common reasons to see this error are the following:
+        """The most common reasons to see this error are the following:
 
 - A C++ header that is not properly declared in the 'public' or 'sources' argument
   of its defining GN target. Just add the header in the target definition.

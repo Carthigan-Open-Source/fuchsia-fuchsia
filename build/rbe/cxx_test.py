@@ -652,7 +652,7 @@ class CxxActionTests(unittest.TestCase):
                 [
                     "clang++",
                     "--target=x86_x64-windows-msvc",
-                    f"-Wl,/debug:full",
+                    "-Wl,/debug:full",
                     source,
                     "-o",
                     output,
@@ -671,7 +671,7 @@ class CxxActionTests(unittest.TestCase):
                 [
                     "clang++",
                     "--target=x86_x64-unknown-uefi",
-                    f"-Wl,/debug:full",
+                    "-Wl,/debug:full",
                     source,
                     "-o",
                     output,

@@ -313,7 +313,7 @@ class BazelRepositoryContext(object):
 
     def resolve_workspace_path(self, path: str) -> str:
         """Convert a path string relative to the workspace root into a real path."""
-        assert path, f"Empty file path are not allowed"
+        assert path, "Empty file path are not allowed"
         assert not path.startswith(
             ("@", "//")
         ), f"Labels are not allowed here: {path}"

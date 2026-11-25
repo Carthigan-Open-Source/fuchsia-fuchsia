@@ -364,7 +364,7 @@ class BazelRbeSettings(object):
             )
         if enabled and not exec_strategy:
             raise ValueError(
-                f"A 'bazel_exec_strategy' must be set when 'bazel_rbe_enabled' is true."
+                "A 'bazel_exec_strategy' must be set when 'bazel_rbe_enabled' is true."
             )
 
         return BazelRbeSettings(

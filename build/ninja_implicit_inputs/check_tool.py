@@ -252,7 +252,7 @@ def main() -> int:
     debug_dir.log_lines("ninja_targets.txt", ninja_targets)
 
     # Retrieve known implicit input files and directories.
-    log(f"Loading implicit inputs manifest.")
+    log("Loading implicit inputs manifest.")
     implicit_inputs = nii.ImplicitInputs.create_from_build_dir(
         bazel_paths.ninja_build_dir
     )
@@ -263,7 +263,7 @@ def main() -> int:
     debug_dir.log_lines("known_files.txt", implicit_inputs.all_known_files)
     debug_dir.log_lines("known_directories.txt", implicit_inputs.all_known_dirs)
 
-    log(f"Finding unknown implicit source inputs from Ninja deps log.")
+    log("Finding unknown implicit source inputs from Ninja deps log.")
     unknown_source_inputs = nii.find_unknown_implicit_source_inputs(
         ninja_targets, implicit_inputs, ninja_runner
     )
@@ -292,7 +292,7 @@ def main() -> int:
 
     # First, check for missing files
     if args.check_missing_inputs:
-        log(f"Checking for missing input files.")
+        log("Checking for missing input files.")
         gn_labels_to_missing = implicit_inputs.check_for_missing_files(
             fuchsia_dir, build_dir
         )
@@ -316,7 +316,7 @@ def main() -> int:
                 )
 
     # Second, check for unlisted depfile inputs.
-    log(f"Checking for unknown depfile inputs.")
+    log("Checking for unknown depfile inputs.")
     gn_labels_to_sources = nii.map_implicit_source_inputs(
         unknown_inputs, bazel_paths.fuchsia_dir, ninja_runner, ninja_outputs
     )

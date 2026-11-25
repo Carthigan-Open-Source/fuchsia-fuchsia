@@ -113,7 +113,7 @@ class ActionDifferTests(unittest.TestCase):
             ) as mock_show_action:
                 root_causes = list(diff.trace_artifact(path))
 
-        check_message = f"have different remote commands"
+        check_message = "have different remote commands"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 1)
         self.assertTrue(
@@ -159,7 +159,7 @@ class ActionDifferTests(unittest.TestCase):
             ) as mock_show_action:
                 root_causes = list(diff.trace_artifact(path))
 
-        check_message = f"differences in remote action platform"
+        check_message = "differences in remote action platform"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 1)
         self.assertTrue(
@@ -205,7 +205,7 @@ class ActionDifferTests(unittest.TestCase):
             ) as mock_show_action:
                 root_causes = list(diff.trace_artifact(path))
 
-        check_message = f"Input sets are not identical"
+        check_message = "Input sets are not identical"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 1)
         self.assertTrue(
@@ -255,7 +255,7 @@ class ActionDifferTests(unittest.TestCase):
             ) as mock_show_action:
                 root_causes = list(diff.trace_artifact(path))
 
-        check_message = f"does not come from a remote action"
+        check_message = "does not come from a remote action"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 1)
         self.assertTrue(
@@ -473,7 +473,7 @@ class ActionDifferTests(unittest.TestCase):
                 diff.trace_actions(left_action_digest, right_action_digest)
             )
 
-        check_message = f"Unable to find log record"
+        check_message = "Unable to find log record"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 0)
 
@@ -515,7 +515,7 @@ class ActionDifferTests(unittest.TestCase):
                     diff.trace_actions(left_action_digest, right_action_digest)
                 )
 
-        check_message = f"have different remote commands"
+        check_message = "have different remote commands"
         self.assertIn(check_message, out.getvalue())
         self.assertEqual(len(root_causes), 1)
         self.assertTrue(

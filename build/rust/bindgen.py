@@ -133,7 +133,7 @@ class Bindgen:
     def run_bindgen(self, input_file: str, output_file: str) -> None:
         # Bindgen arguments.
         raw_lines = self.notice_header
-        raw_lines += f"// LINT.IfChange\n\n"
+        raw_lines += "// LINT.IfChange\n\n"
         if self.generate_allows:
             raw_lines += GENERATED_FILE_HEADER
         raw_lines += self.raw_lines

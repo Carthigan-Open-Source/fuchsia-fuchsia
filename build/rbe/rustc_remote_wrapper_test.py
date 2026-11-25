@@ -660,7 +660,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         rlib = Path("obj/foo.rlib")
         llvm_ir = Path("obj/foo.ll")
         sources = [source, Path("../foo/src/other.rs")]
-        command = _strs([compiler, source, "-o", rlib, f"--emit=llvm-ir"])
+        command = _strs([compiler, source, "-o", rlib, "--emit=llvm-ir"])
         r = rustc_remote_wrapper.RustRemoteAction(
             ["--", *command],
             env={},
@@ -705,7 +705,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
                 source,
                 "-o",
                 rlib,
-                f"--emit=llvm-ir",
+                "--emit=llvm-ir",
                 "--remote-flag=--download_outputs=false",
             ]
         )
@@ -857,7 +857,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
                 "bin",
                 f"-Clinker={linker}",
                 f"--target={target}",
-                f"-Clink-arg=-fuse-ld=lld",
+                "-Clink-arg=-fuse-ld=lld",
             ]
         )
         r = rustc_remote_wrapper.RustRemoteAction(
@@ -1205,7 +1205,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
                 f"--target={target}",
                 f"-Clinker={linker}",
                 f"-Clink-arg={libcxx}",
-                f"-Clink-arg=-fuse-ld=lld",
+                "-Clink-arg=-fuse-ld=lld",
             ]
         )
         r = rustc_remote_wrapper.RustRemoteAction(
@@ -1247,9 +1247,9 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
                     f"--target={target}",
                     f"-Clinker={remote_linker}",
                     f"-Clink-arg={libcxx_norm}",  # normalized
-                    f"-Clink-arg=-fuse-ld=lld",
+                    "-Clink-arg=-fuse-ld=lld",
                     f"-Clink-arg=--ld-path={remote_ld_path}",  # added by wrapper
-                    f"--sysroot=../some/random/sysroot",
+                    "--sysroot=../some/random/sysroot",
                 ]
             ),
         )

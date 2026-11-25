@@ -206,7 +206,7 @@ def _diagnose_endpoint(
 
 
 def _check_gcloud_auth() -> None:
-    print(f"\nChecking local gcloud credential latency...")
+    print("\nChecking local gcloud credential latency...")
     # Check if gcloud is on PATH
     gcloud_path = shutil.which("gcloud")
     if not gcloud_path:
@@ -273,21 +273,21 @@ def _check_bazel_cred_helper() -> None:
         # Silently return since we're in a non-corp environment or CitC is not used
         return
     except subprocess.TimeoutExpired:
-        print(f"\nChecking Bazel Credential Helper latency...")
+        print("\nChecking Bazel Credential Helper latency...")
         _print_status(
             Status.FAIL,
             f"Access to Bazel credential helper on CitC/SrcFS timed out (>{TIMEOUT_CRED_HELPER}s). CitC/SrcFS mount might be dead.",
         )
         return
     except OSError as e:
-        print(f"\nChecking Bazel Credential Helper latency...")
+        print("\nChecking Bazel Credential Helper latency...")
         _print_status(
             Status.FAIL, f"Failed to execute Bazel credential helper: {e}"
         )
         return
 
     # If it ran successfully, print the health metrics
-    print(f"\nChecking Bazel Credential Helper latency...")
+    print("\nChecking Bazel Credential Helper latency...")
     if helper_run.duration > WARN_THRESHOLD_CRED_HELPER:
         _print_status(
             Status.WARN,
@@ -320,7 +320,7 @@ def _check_loas_cert() -> bool:
     if not gcertstatus_path:
         return False
 
-    print(f"\nChecking LOAS certificate latency...")
+    print("\nChecking LOAS certificate latency...")
     try:
         with _measure_latency() as loas_check:
             subprocess.run(

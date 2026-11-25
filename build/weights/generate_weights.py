@@ -121,7 +121,7 @@ def setup_build_dir(outdir: Path, build_config: BuildConfig) -> None:
     """
     print(f"    preparing outdir: {outdir}")
 
-    print(f"      emptying...")
+    print("      emptying...")
     if outdir.exists():
         shutil.rmtree(outdir)
 

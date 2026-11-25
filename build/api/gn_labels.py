@@ -33,7 +33,7 @@ def split_gn_label(label: str) -> tuple[str, str]:
     assert label.startswith("//"), f"GN Label must start with //: {label}"
     tc_pos = label.find("(", 2)
     if tc_pos < 0:
-        assert label.find("//", 2) < 0, f"GN label cannot use // after start."
+        assert label.find("//", 2) < 0, "GN label cannot use // after start."
         return (label, "")
 
     assert (

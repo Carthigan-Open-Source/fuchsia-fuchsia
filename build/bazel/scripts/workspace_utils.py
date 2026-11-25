@@ -724,7 +724,7 @@ def generate_fuchsia_workspace(
     """
     # Find path of host git tool
     git_bin_path = build_utils.find_host_binary_path("git")
-    assert git_bin_path, f"Could not find 'git' in current PATH!"
+    assert git_bin_path, "Could not find 'git' in current PATH!"
 
     # # Extract target_cpu from args.json. This file is GN-generated
     # # and doesn't need to be added to input_files.

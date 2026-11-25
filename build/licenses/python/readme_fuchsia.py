@@ -141,6 +141,6 @@ class ReadmesDB:
             self.cache[target_label] = parent_result
             return parent_result
 
-        logging.debug(f"No readme found for %s", target_label)
+        logging.debug("No readme found for %s", target_label)
         self.cache[target_label] = None
         return None

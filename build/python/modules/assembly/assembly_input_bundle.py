@@ -593,8 +593,8 @@ class AIBCreator:
             list_attr[feature_set_level] = set()
         if self.testonly and "user" in build_types:
             raise ValueError(
-                f"AIB is marked as testonly, therefore it cannot be included in 'user' builds\n"
-                f"Use 'allowed_in' to restrict the AIB from 'user' builds."
+                "AIB is marked as testonly, therefore it cannot be included in 'user' builds\n"
+                "Use 'allowed_in' to restrict the AIB from 'user' builds."
             )
         list_attr[feature_set_level].update(build_types)
 

@@ -84,7 +84,7 @@ def parse_workflow_args() -> None:
     if args["manifest"]:
         args["manifest"] = Path(args["manifest"])
     else:
-        raise Exception(f"Expected argument --workflow-manifest")
+        raise Exception("Expected argument --workflow-manifest")
 
     ARGUMENTS = WorkflowArguments(global_arguments=workflow_arguments, **args)
 

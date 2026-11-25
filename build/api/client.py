@@ -604,7 +604,7 @@ class ExportLastBuildDebugSymbolsCommand(ScriptCommandBase):
                 if not dump_syms_tool.exists():
                     if args.host_tag != "linux_x64":
                         print(
-                            f"WARNING: Ignoring breakpad symbol generation (https://fxbug.dev/447331878).",
+                            "WARNING: Ignoring breakpad symbol generation (https://fxbug.dev/447331878).",
                             file=sys.stderr,
                         )
                         dump_syms_tool = None

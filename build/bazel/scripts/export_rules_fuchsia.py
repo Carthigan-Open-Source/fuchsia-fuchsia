@@ -170,7 +170,7 @@ def main() -> int:
         )
 
     if args.depfile:
-        assert args.stamp, f"--depfile requires --stamp path."
+        assert args.stamp, "--depfile requires --stamp path."
         args.depfile.parent.mkdir(parents=True, exist_ok=True)
         inputs = sorted([str(p) for p in depfile_inputs])
         args.depfile.write_text(f"{args.stamp}: {' '.join(inputs)}\n")

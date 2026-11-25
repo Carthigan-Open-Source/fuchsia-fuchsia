@@ -578,7 +578,7 @@ def _diagnose_rbe_permissions(line: str) -> None:
     ):
         print(line)
         msg(
-            f"""You might not have permssion to access the RBE instance.
+            """You might not have permssion to access the RBE instance.
 Contact fuchsia-build-team@google.com for support.
 """
         )

@@ -224,7 +224,7 @@ class Crate:
         extra_flags = " ".join(config.extra_flags)
         if config.examples is not None:
             c, p = config.examples
-            extra_flags += f" --scrape-examples-output-path"
+            extra_flags += " --scrape-examples-output-path"
             extra_flags += f" {p}"
             extra_flags += f" --scrape-examples-target-crate={c.name}"
         parts_out_dir = (
@@ -285,8 +285,8 @@ document-{self.name}: {self.name}/lib.rs {dep_meta} {dep_touch}
         if len(self.deps) > 0:
             header += "//@ build-aux-docs\n"
         if self.crate_type == "proc-macro":
-            header += f"//@ force-host\n"
-            header += f"//@ no-prefer-dynamic\n"
+            header += "//@ force-host\n"
+            header += "//@ no-prefer-dynamic\n"
         separate_out_dir = (
             ""
             if not configs[self].separate_out_dir
@@ -306,7 +306,7 @@ document-{self.name}: {self.name}/lib.rs {dep_meta} {dep_touch}
         if self.crate_type != "lib":
             flags.append(f"--crate-type={self.crate_type}")
         if self.crate_type == "proc-macro":
-            flags.append(f"--extern=proc_macro")
+            flags.append("--extern=proc_macro")
         examples = configs[self].examples
         if examples is not None:
             c, p = examples
@@ -347,7 +347,7 @@ document-{self.name}: {self.name}/lib.rs {dep_meta} {dep_touch}
         public_deps = [f'"{target_name(d)}", ' for d in self.deps]
         crate_merge = configs[self].merge
         merge = (
-            f""
+            ""
             if crate_merge is None
             else f'  rustdoc_merge = "{crate_merge.value}"\n'
         )
@@ -356,7 +356,7 @@ document-{self.name}: {self.name}/lib.rs {dep_meta} {dep_touch}
             f
             for c in configs[self].include_parts_dir
             for f in (
-                f'"--include-parts-dir", ',
+                '"--include-parts-dir", ',
                 f'rebase_path("$target_gen_dir/doc.parts/{c.name}", root_build_dir), ',
             )
         ]
@@ -375,7 +375,7 @@ document-{self.name}: {self.name}/lib.rs {dep_meta} {dep_touch}
         examples = configs[self].examples
         if examples is not None:
             c, p = examples
-            extra_flags += f'"--scrape-examples-output-path", '
+            extra_flags += '"--scrape-examples-output-path", '
             extra_flags += (
                 f'rebase_path("{rustdoc_out_dir}/{p}", root_build_dir), '
             )
@@ -573,14 +573,14 @@ bravo = Crate.new(
 
 march = Crate.new(
     contents=(
-        f'#![crate_type = "proc-macro"]\n'
-        f"extern crate charlie;\n"
-        f"extern crate proc_macro;\n"
-        f"use proc_macro::TokenStream;\n"
-        f"#[proc_macro]\n"
-        f"pub fn make_constant(_item: TokenStream) -> TokenStream {{\n"
-        f'    format!("pub {{}} NOVEMBER: () = ();", charlie::CHARLIE).parse().unwrap()\n'
-        f"}}"
+        '#![crate_type = "proc-macro"]\n'
+        "extern crate charlie;\n"
+        "extern crate proc_macro;\n"
+        "use proc_macro::TokenStream;\n"
+        "#[proc_macro]\n"
+        "pub fn make_constant(_item: TokenStream) -> TokenStream {\n"
+        '    format!("pub {} NOVEMBER: () = ();", charlie::CHARLIE).parse().unwrap()\n'
+        "}"
     ),
     name="march",
     crate_type="proc-macro",
@@ -595,8 +595,8 @@ november = Crate.new(
 )
 
 # want to be sure that when we find an item in the search index that it actually is the one we mean
-item_E = f"Echo"
-item_F = f"Foxtrot"
+item_E = "Echo"
+item_F = "Foxtrot"
 
 foxtrot = Crate.new(
     contents=f"pub trait {item_F} {{}}",
@@ -613,10 +613,10 @@ echo = Crate.new(
     deps={foxtrot},
 )
 
-item_Q = f"Quebec"
-item_T = f"Tango"
-item_S = f"Sierra"
-item_R = f"Romeo"
+item_Q = "Quebec"
+item_T = "Tango"
+item_S = "Sierra"
+item_R = "Romeo"
 
 quebec = Crate.new(
     contents=f"pub struct {item_Q};",
@@ -646,7 +646,7 @@ romeo = Crate.new(
 )
 
 indigo = Crate.new(
-    contents=f"",
+    contents="",
     name="indigo",
     deps={quebec, tango, sierra, romeo},
 )
@@ -670,7 +670,7 @@ def index_but_crate_absent(c: Crate, i: int | Crate) -> list[FileExists | Has]:
         ),
         Has(
             file="index.html",
-            xpath=f"//h1",
+            xpath="//h1",
             content="List of all crates",
             full=True,
             fail=False,
@@ -712,7 +712,7 @@ def test_index_has_crate(
         ),
         Has(
             file="index.html",
-            xpath=f"//h1",
+            xpath="//h1",
             content="List of all crates",
             full=True,
             fail=False,
@@ -785,7 +785,7 @@ def test_cross_crate_impl(c: Crate, name: str, implr: str, kind: str) -> HasRaw:
 def test_search_index(name: str, fail: bool) -> HasRaw:
     """check for the presence of the item in the search index"""
     return HasRaw(
-        file=f"search-index.js",
+        file="search-index.js",
         content=f"{name}",
         fail=fail,
         cci=True,

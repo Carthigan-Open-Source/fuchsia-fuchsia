@@ -195,7 +195,7 @@ def main() -> int:
     expected_files_exact = args.expected_files_exact
     if args.is_coverage:
         print(
-            f"Warning: Hash checks downgraded to presence-checks. See 'is-coverage' flag in `//build/packages/generate_sdk_package_content_checklist.py` for more.",
+            "Warning: Hash checks downgraded to presence-checks. See 'is-coverage' flag in `//build/packages/generate_sdk_package_content_checklist.py` for more.",
             file=sys.stdout,
         )
         expected_files_present += args.expected_files_exact

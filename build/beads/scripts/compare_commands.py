@@ -131,7 +131,7 @@ def main() -> int:
     with open(bazel_file, "w") as f:
         f.write("\n".join(result.normalized_bazel_args) + "\n")
 
-    debug(f"Comparing normalized args with command:")
+    debug("Comparing normalized args with command:")
     debug(f"diff -u {gn_file} {bazel_file}")
     ret = subprocess.run(["diff", "-u", gn_file, bazel_file])
 

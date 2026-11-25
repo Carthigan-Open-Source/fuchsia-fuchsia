@@ -129,7 +129,7 @@ def main() -> int:
         status = "ok: no fences found."
 
     elif existing_fences != current_fences_str:
-        print(f"new //build/force_clean/ fences found, clobbering build...")
+        print("new //build/force_clean/ fences found, clobbering build...")
         subprocess.run([args.gn_bin, "clean", args.build_dir])
         status = "clean: new fences found."
         _write_fences()

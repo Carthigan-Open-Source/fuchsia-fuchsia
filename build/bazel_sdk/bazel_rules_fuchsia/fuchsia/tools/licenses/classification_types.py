@@ -360,7 +360,7 @@ class IdentifiedSnippet:
                 )
             assert not verified_conditions.difference(
                 allowed_conditions
-            ), f"Verified conditions have disallowed conditions"
+            ), "Verified conditions have disallowed conditions"
         else:
             assert message != None
             suggested_override_rule = (

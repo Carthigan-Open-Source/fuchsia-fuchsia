@@ -54,7 +54,7 @@ class PrebuildInfoGenerator:
             check=True,
         )
         output = ret.stdout.strip()
-        assert output, f"Bazel command failed"
+        assert output, "Bazel command failed"
         return json.loads(output)
 
     def merge_bazel_prebuild_info(

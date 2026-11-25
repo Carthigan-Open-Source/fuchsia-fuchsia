@@ -271,9 +271,9 @@ class OutputIdk(object):
         package_info = self.get_package_info_for(package)
         package_info.add_export(name)
         if is_meta:
-            self._final_metas[f"//%s:%s" % (package, name)] = dst_path
+            self._final_metas["//%s:%s" % (package, name)] = dst_path
         else:
-            self._final_files[f"//%s:%s" % (package, name)] = dst_path
+            self._final_files["//%s:%s" % (package, name)] = dst_path
 
     def add_artifact_file(self, dst_path: str, target_label: str) -> None:
         self._final_files[target_label] = dst_path
@@ -595,7 +595,7 @@ def main() -> int:
         build_subdir = fx_build_dir.read_text().strip()
         if not build_subdir:
             parser.error(
-                f"Cannot detect build directory, use --ninja-output-dir=DIR"
+                "Cannot detect build directory, use --ninja-output-dir=DIR"
             )
 
         args.ninja_build_dir = args.fuchsia_dir / build_subdir

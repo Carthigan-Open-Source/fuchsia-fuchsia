@@ -99,7 +99,7 @@ class FuchsiaTaskRunTestComponent(FuchsiaTask):
             if e.returncode != 1:
                 raise e
             raise TaskExecutionException(
-                f"Test Failures!", is_caught_failure=True
+                "Test Failures!", is_caught_failure=True
             )
 
 

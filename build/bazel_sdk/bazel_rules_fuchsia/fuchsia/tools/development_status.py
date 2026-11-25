@@ -49,7 +49,7 @@ def run_checked(*command: str | Path) -> bool:
             stdout=subprocess.DEVNULL,
         ).check_returncode()
         return True
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         return False
 
 

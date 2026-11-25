@@ -467,7 +467,7 @@ bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "fuchsia_rules_common", version = "0.0")
 """
 
-        EXPECTED_DEFAULT_BUILD_FLAGS_BUILD_BAZEL = f"""\
+        EXPECTED_DEFAULT_BUILD_FLAGS_BUILD_BAZEL = """\
 # Default build_flags() definition for C++ and Rust toolchains.
 
 load("@fuchsia_rules_common//build_flags:toolchain.bzl", "build_flags_toolchain_instance")

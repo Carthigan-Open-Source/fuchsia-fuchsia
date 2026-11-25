@@ -388,7 +388,7 @@ class RustActionTests(unittest.TestCase):
         mock_default.assert_called_with()
 
     def test_target(self) -> None:
-        target = f"--target=powerpc32-apple-darwin8"
+        target = "--target=powerpc32-apple-darwin8"
         r = rustc.RustAction(
             [
                 "../tools/rustc",

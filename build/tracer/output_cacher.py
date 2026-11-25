@@ -259,7 +259,7 @@ class OutputSubstitution(object):
             tokens = spec.split(":")
             if len(tokens) != 3:
                 raise ValueError(
-                    f"Expecting a substitution specification FILENAME or "
+                    "Expecting a substitution specification FILENAME or "
                     + f"substitute_after:OPTION:FILENAME, but got {spec}."
                 )
             self._match_previous_option = tokens[1]

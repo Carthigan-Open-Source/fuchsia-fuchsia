@@ -305,7 +305,7 @@ up-to-date artifacts in the Ninja build directory.
         gn_targets_dest = actions_map.update_gn_targets_symlink(
             gn_action.gn_target, bazel_paths
         )
-        assert gn_targets_dest, f"Could update create @gn_targets symlink"
+        assert gn_targets_dest, "Could update create @gn_targets symlink"
 
         log(0, f"@gn_targets now points to {gn_targets_dest}")
         return 0

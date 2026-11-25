@@ -812,7 +812,7 @@ def query_build_flags_from_bazel(
         cquery_expr = f"set({' '.join(sorted(final_build_flags_labels))})"
         cquery_file = os.path.realpath(_EXPAND_BUILD_ARGS_JSON_CQUERY_PATH)
 
-        print(f"Running cquery for response files flags ...", file=sys.stderr)
+        print("Running cquery for response files flags ...", file=sys.stderr)
         cquery_args = [
             "--output=starlark",
             f"--starlark:file={cquery_file}",

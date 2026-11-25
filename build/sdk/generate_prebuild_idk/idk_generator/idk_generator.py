@@ -44,8 +44,6 @@ import yaml
 from cpp import check_for_missing_runtime_deps
 from sdk_common import MinimalAtom, Validator
 
-from . import generate_sdk_package_manifest
-
 # Information about an atom in the prebuild manifest.
 AtomInfo: T.TypeAlias = dict[str, T.Any]
 

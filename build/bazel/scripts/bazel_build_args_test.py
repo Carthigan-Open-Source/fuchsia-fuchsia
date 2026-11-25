@@ -564,7 +564,7 @@ class GetBazelExpandedActionsTest(unittest.TestCase):
                     args=[
                         "exec",
                         "clang",
-                        f"@bazel-out/bin/main.cpp_compile.build_flags",
+                        "@bazel-out/bin/main.cpp_compile.build_flags",
                     ],
                     env_vars={"FOO": "foo"},
                 )

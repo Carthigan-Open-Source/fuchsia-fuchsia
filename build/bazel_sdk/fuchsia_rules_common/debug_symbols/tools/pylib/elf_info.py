@@ -206,7 +206,7 @@ class ElfInput(object):
 
         pos = e_shoff + e_shstrndx * e_shentsize
         if pos + e_shentsize > self.size:
-            self._log(f"Malformed string table section entry")
+            self._log("Malformed string table section entry")
             return self._no_string_table_func
 
         sh_type = self._unpack_from("I", pos + 4)[0]

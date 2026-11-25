@@ -185,9 +185,9 @@ def main() -> int:
             if diff_lines:
                 max_diff_lines = 16
                 if len(diff_lines) > max_diff_lines:
-                    msg += f"\nDiff (-golden +actual, truncated):\n"
+                    msg += "\nDiff (-golden +actual, truncated):\n"
                 else:
-                    msg += f"\nDiff (-golden +actual):\n"
+                    msg += "\nDiff (-golden +actual):\n"
                 msg += "".join(diff_lines[:max_diff_lines])
 
             print(msg)

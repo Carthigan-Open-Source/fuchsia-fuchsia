@@ -140,7 +140,7 @@ def main() -> int:
 
     if args.check_missing and missing_symbols:
         print(
-            f"ERROR: Missing debug symbols for the following files:\n%s\n"
+            "ERROR: Missing debug symbols for the following files:\n%s\n"
             % "\n".join(
                 sorted(
                     f"{file}  (build_id: {build_id})"

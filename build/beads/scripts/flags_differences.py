@@ -338,7 +338,7 @@ class FlagsDifferences:
         lines = [
             f"### {title}",
             "",
-            f"| Metric | Count |",
+            "| Metric | Count |",
             "| :--- | :--- |",
             f"| Matching Flags | {len(self.common)} |",
             f"| GN Only (Missing in Bazel) | {len(self.gn_only)} |",
@@ -378,7 +378,7 @@ class FlagsDifferences:
             lines.append("")
 
         lines += [
-            f"### Unified Diff",
+            "### Unified Diff",
         ] + self._get_unified_diff()
 
         return "\n".join(lines)

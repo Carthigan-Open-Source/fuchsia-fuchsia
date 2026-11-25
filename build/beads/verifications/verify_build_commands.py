@@ -263,7 +263,7 @@ def main() -> int:
     debug(f"Fuchsia Dir: {paths.fuchsia_dir}")
     debug(f"Build Dir: {paths.build_dir}")
     debug(f"Manifest Path: {args.manifest}")
-    debug(f"Target queries:")
+    debug("Target queries:")
     for target_query in target_queries:
         debug(f"  {str(target_query)}")
 

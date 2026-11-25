@@ -132,7 +132,7 @@ def _main(
     paths.update(cl_utils.expand_paths_from_files(main_args.download_list))
 
     if main_args.undownload:
-        vmsg(main_args.verbose, f"Restoring download stubs.")
+        vmsg(main_args.verbose, "Restoring download stubs.")
         for p in paths:
             # Fast, no need to parallelize.
             remote_action.undownload(p)

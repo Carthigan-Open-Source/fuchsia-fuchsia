@@ -968,7 +968,7 @@ class MockCommandRunner(CommandRunner):
         """Pop one result value from the CommandResult FIFO."""
         assert (
             self._result_queue
-        ), f"Result queue is empty, did you forget to call MockCommandRunner.push_result()"
+        ), "Result queue is empty, did you forget to call MockCommandRunner.push_result()"
         result = self._result_queue[0]
         self._result_queue = self._result_queue[1:]
         return result

@@ -260,7 +260,7 @@ class LinkerScriptParseTests(unittest.TestCase):
                 "resolve_lib",
                 return_value=libdir / lib,
             ) as mock_resolve:
-                expanded = list(link.expand_linker_script(f"INPUT( -lbar )\n"))
+                expanded = list(link.expand_linker_script("INPUT( -lbar )\n"))
 
         mock_resolve.assert_called_with("bar")
         self.assertEqual(expanded, [libdir / lib])
@@ -393,7 +393,7 @@ class LinkerScriptParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             (tdp / libdir).mkdir(parents=True, exist_ok=True)
-            (tdp / libdir / lib).write_text(f"/* empty */\n")
+            (tdp / libdir / lib).write_text("/* empty */\n")
             link = linker.LinkerInvocation(
                 working_dir_abs=tdp, search_paths=[libdir]
             )

@@ -327,7 +327,7 @@ class RustRemoteAction(object):
             for path in self._rust_action.externs.values()
         ):
             self.vmsg(
-                f"Forcing local execution because one of the externs points to a .dylib, which does not work in the remote environment."
+                "Forcing local execution because one of the externs points to a .dylib, which does not work in the remote environment."
             )
             return True
 

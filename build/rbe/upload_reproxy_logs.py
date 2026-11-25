@@ -208,7 +208,7 @@ def main_upload_metrics(
     metrics_pb.created_at.GetCurrentTime()
 
     if verbose:
-        msg(f"Converting metrics format to JSON for BQ.")
+        msg("Converting metrics format to JSON for BQ.")
 
     metrics_dict = pb_message_util.proto_message_to_bq_dict(metrics_pb)
     # restructure to match the schema of the BQ table
@@ -257,7 +257,7 @@ def main_upload_logs(
         return 0
 
     if verbose:
-        msg(f"Converting log format to JSON for BQ.")
+        msg("Converting log format to JSON for BQ.")
     converted_log = pb_message_util.proto_message_to_bq_dict(log_dump)
 
     # LogRecord already contain an invocation_id.

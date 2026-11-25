@@ -242,7 +242,7 @@ def _parse_one_dep(toks: Iterable[Token]) -> Dep | None:
         return None
     elif state != _ParserState.DONE:
         raise ParseError(
-            f"Expecting a terminal line-break, but reached end of token stream."
+            "Expecting a terminal line-break, but reached end of token stream."
         )
 
     return Dep(targets=targets, colon=colon, deps=deps)

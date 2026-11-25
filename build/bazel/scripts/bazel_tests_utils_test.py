@@ -264,7 +264,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 ],
                 "expects_ssh": False,
                 "test": {
-                    "name": f"//t1",
+                    "name": "//t1",
                     "label": "//t1",
                     "source_label": "//t1",
                     "path": f"{execroot_path}/p1",
@@ -287,7 +287,7 @@ class BazelTestsUtilsTest(unittest.TestCase):
                 ],
                 "expects_ssh": False,
                 "test": {
-                    "name": f"//t2",
+                    "name": "//t2",
                     "label": "//t2",
                     "source_label": "//t2",
                     "path": f"{execroot_path}/p2",

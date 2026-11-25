@@ -157,9 +157,9 @@ class FuchsiaTaskTestEnumeratedComponents(FuchsiaTask):
                 text=True,
             )
             component_names = re.findall(r"\bmeta/(\S+)\.cm\b", contents)
-        except subprocess.CalledProcessError as e:
+        except subprocess.CalledProcessError:
             raise TaskExecutionException(
-                f"Failed to enumerate components for testing!"
+                "Failed to enumerate components for testing!"
             )
 
         test_component_names = []

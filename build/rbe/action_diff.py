@@ -286,7 +286,7 @@ class ActionDiffer(object):
         platform_diffs = list(diff.platform_diffs.report())
         if platform_diffs:
             yield root_cause(
-                [f"Found differences in remote action platform:"]
+                ["Found differences in remote action platform:"]
                 + platform_diffs
             )
             have_root_cause = True

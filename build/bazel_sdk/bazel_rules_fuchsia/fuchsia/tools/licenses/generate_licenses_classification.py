@@ -350,9 +350,9 @@ def _verification_error_message(
         verification_messages = verification_messages[0:max_verification_errors]
 
     for i in range(0, len(verification_messages)):
-        p(f"==========================")
+        p("==========================")
         p(f"VERIFICATION MESSAGE {i+1}/{message_count}:")
-        p(f"==========================")
+        p("==========================")
         p(verification_messages[i])
 
     if message_count > max_verification_errors:
