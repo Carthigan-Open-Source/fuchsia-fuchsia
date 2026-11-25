@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+# `deps` and `implementation_deps` must precede `fuchsia_deps` and
+# `fuchsia_implementation_deps` so bazel2gn initializes GN `public_deps` and
+# `deps` before appending to them inside `if (is_fuchsia)`.
+#
+# buildifier: leave-alone
+fx_cc_source_library_zx(
+    name = "gpt",
+    srcs = select({
+        "@platforms//os:fuchsia": [
+            "cros.cc",
+            "gpt.cc",
+            "gpt.h",
+            "guid.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "include/gpt/c/gpt.h",
+        "include/gpt/cros.h",
+        "include/gpt/gpt.h",
+        "include/gpt/guid.h",
+    ],
+    # include/gpt/guid.h and gpt.cc use workspace-root angled
+    # `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via default_include_dirs.
+    copts = ["-I."],  # @bazel2gn:skip
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/lib/uuid",
+        "//zircon/system/ulib/zx",
+    ],
+    fuchsia_deps = [
+        "//src/storage/lib/block_client/cpp:interface",
+    ],
+    implementation_deps = [],
+    fuchsia_implementation_deps = [
+        "//sdk/lib/fit",
+        "//src/lib/utf_conversion",
+        "//src/storage/lib/range",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/mbr",
+        "//zircon/third_party/ulib/cksum",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    friend = ["test:*"],
+    includes = ["include"],
+    visibility = [
+        "//src/devices:__subpackages__",
+        "//src/firmware:__subpackages__",
+        "//src/storage:__subpackages__",
+    ],
+)
+
+resource(
+    name = "golden_images",
+    srcs = [
+        "testdata/gpt.fuchsia.blk",
+        "testdata/gpt.linux.blk",
+    ],
+    outputs = ["data/gpt_golden/{{source_file_part}}"],
+    visibility = ["//src/storage/gpt:__subpackages__"],
+)
