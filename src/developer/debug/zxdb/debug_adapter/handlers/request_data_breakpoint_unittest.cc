@@ -526,7 +526,7 @@ TEST_F(RequestDataBreakpointTest, VariablesReferenceScopesAndShadowing) {
 }
 
 TEST_F(RequestDataBreakpointTest, ChildVariableStructAndReferenceMembers) {
-  InjectProcess(kProcessKoid);
+  InjectProcessWithModule(kProcessKoid);
   Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
   RunPendingClientCalls();
 

@@ -170,4 +170,17 @@ void MockRemoteAPI::Modules(const debug_ipc::ModulesRequest& request,
   debug::MessageLoop::Current()->PostTask(
       FROM_HERE, [cb = std::move(cb)] mutable { cb(Err(), debug_ipc::ModulesReply()); });
 }
+
+void MockRemoteAPI::Threads(const debug_ipc::ThreadsRequest& request,
+                            fit::callback<void(const Err&, debug_ipc::ThreadsReply)> cb) {
+  if (threads_reply_.has_value()) {
+    debug::MessageLoop::Current()->PostTask(
+        FROM_HERE,
+        [cb = std::move(cb), reply = *threads_reply_] mutable { cb(Err(), std::move(reply)); });
+  } else {
+    debug::MessageLoop::Current()->PostTask(FROM_HERE, [cb = std::move(cb)] mutable {
+      cb(Err("Threads not mocked"), debug_ipc::ThreadsReply());
+    });
+  }
+}
 }  // namespace zxdb

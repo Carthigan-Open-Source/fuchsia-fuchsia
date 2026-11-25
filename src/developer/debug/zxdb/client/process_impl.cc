@@ -159,15 +159,34 @@ std::vector<Thread*> ProcessImpl::GetThreads() const {
 Thread* ProcessImpl::GetThreadFromKoid(uint64_t koid) { return GetThreadImplFromKoid(koid); }
 
 void ProcessImpl::SyncThreads(fit::callback<void()> callback) {
+  if (callback) {
+    sync_threads_callbacks_.push_back(std::move(callback));
+  }
+  if (sync_threads_in_progress_) {
+    return;
+  }
+  sync_threads_in_progress_ = true;
+
   debug_ipc::ThreadsRequest request;
   request.process_koid = koid_;
   session()->remote_api()->Threads(
-      request, [callback = std::move(callback), process = weak_factory_.GetWeakPtr()](
-                   const Err& err, debug_ipc::ThreadsReply reply) mutable {
-        if (process) {
+      request,
+      [process = weak_factory_.GetWeakPtr()](const Err& err, const debug_ipc::ThreadsReply& reply) {
+        if (!process) {
+          return;
+        }
+
+        process->sync_threads_in_progress_ = false;
+        auto callbacks = std::move(process->sync_threads_callbacks_);
+        if (!err.has_error()) {
           process->UpdateThreads(reply.threads);
-          if (callback)
-            callback();
+        }
+
+        for (auto& cb : callbacks) {
+          if (!process) {
+            break;
+          }
+          cb();
         }
       });
 }

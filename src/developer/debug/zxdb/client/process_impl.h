@@ -176,6 +176,11 @@ class ProcessImpl : public Process, public ProcessSymbols::Notifications {
   // Memory cached from |FetchMemoryRanges|.
   std::vector<MemoryDump> cached_memory_;
 
+  // Coalesces concurrent SyncThreads requests while a Threads IPC request is in flight, similar to
+  // helper_waiters_ and System post-download callbacks.
+  bool sync_threads_in_progress_ = false;
+  std::vector<fit::callback<void()>> sync_threads_callbacks_;
+
   fxl::WeakPtrFactory<ProcessImpl> weak_factory_;
 
   FXL_DISALLOW_COPY_AND_ASSIGN(ProcessImpl);

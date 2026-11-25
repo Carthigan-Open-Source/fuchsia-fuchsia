@@ -86,6 +86,10 @@ class MockRemoteAPI : public RemoteAPI {
     address_space_reply_ = reply;
   }
 
+  // Sets Threads reply. When unset, Threads() invokes its callback with an error so
+  // SyncThreads() completes without overwriting threads added via InjectThread().
+  void set_threads_reply(const debug_ipc::ThreadsReply& reply) { threads_reply_ = reply; }
+
   // RemoteAPI implementation.
   void Attach(const debug_ipc::AttachRequest& request,
               fit::callback<void(const Err&, debug_ipc::AttachReply)> cb) override;
@@ -115,17 +119,13 @@ class MockRemoteAPI : public RemoteAPI {
             fit::callback<void(const Err&, debug_ipc::KillReply)> cb) override;
   void Modules(const debug_ipc::ModulesRequest& request,
                fit::callback<void(const Err&, debug_ipc::ModulesReply)> cb) override;
-
-  // No-op for now.
-  // TODO(donosoc): The client will detect underlying exceptions by analyzing the threads it
-  //                receives upon process attaching, so this will be filled then.
-  //                Currently we need this to not assert existing tests.
-  void Threads(const debug_ipc::ThreadsRequest& /*request*/,
-               fit::callback<void(const Err&, debug_ipc::ThreadsReply)> /*cb*/) override {}
+  void Threads(const debug_ipc::ThreadsRequest& request,
+               fit::callback<void(const Err&, debug_ipc::ThreadsReply)> cb) override;
 
  private:
   std::optional<debug_ipc::AttachRequest> last_attach_;
   std::optional<debug_ipc::ThreadStatusReply> thread_status_reply_ = std::nullopt;
+  std::optional<debug_ipc::ThreadsReply> threads_reply_ = std::nullopt;
   debug_ipc::PauseReply pause_reply_;
   debug_ipc::AddressSpaceReply address_space_reply_;
 
@@ -140,6 +140,7 @@ class MockRemoteAPI : public RemoteAPI {
   debug_ipc::WriteRegistersRequest last_write_registers_;
   std::vector<debug_ipc::ReadMemoryRequest> read_memory_requests_;
   uint64_t read_memory_total_bytes_ = 0;
+
   debug::MockMemory memory_;
 };
 

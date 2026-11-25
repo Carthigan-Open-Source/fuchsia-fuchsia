@@ -50,13 +50,37 @@ class ProcessSink : public MockRemoteAPI {
         [cb = std::move(cb), reply = modules_reply_]() mutable { cb(Err(), std::move(reply)); });
   }
 
-  // No-op.
+  // Dispatches thread request and retains completion callbacks.
   void Threads(const debug_ipc::ThreadsRequest& request,
                fit::callback<void(const Err&, debug_ipc::ThreadsReply)> cb) override {
     thread_request_made_ = true;
+    threads_requests_.push_back(request);
+    threads_callbacks_.push_back(std::move(cb));
   }
 
   bool thread_request_made() const { return thread_request_made_; }
+  const std::vector<debug_ipc::ThreadsRequest>& threads_requests() const {
+    return threads_requests_;
+  }
+  size_t threads_requests_count() const { return threads_requests_.size(); }
+
+  void CompletePendingThreadsRequest(const debug_ipc::ThreadsReply& reply) {
+    if (!threads_callbacks_.empty()) {
+      auto cb = std::move(threads_callbacks_.front());
+      threads_callbacks_.erase(threads_callbacks_.begin());
+      debug::MessageLoop::Current()->PostTask(
+          FROM_HERE, [cb = std::move(cb), reply] mutable { cb(Err(), reply); });
+    }
+  }
+
+  void CompletePendingThreadsRequestWithError(const Err& err) {
+    if (!threads_callbacks_.empty()) {
+      auto cb = std::move(threads_callbacks_.front());
+      threads_callbacks_.erase(threads_callbacks_.begin());
+      debug::MessageLoop::Current()->PostTask(
+          FROM_HERE, [cb = std::move(cb), err] mutable { cb(err, debug_ipc::ThreadsReply()); });
+    }
+  }
 
  private:
   debug_ipc::ResumeRequest resume_request_;
@@ -66,6 +90,8 @@ class ProcessSink : public MockRemoteAPI {
   int modules_count_ = 0;
 
   bool thread_request_made_ = false;
+  std::vector<debug_ipc::ThreadsRequest> threads_requests_;
+  std::vector<fit::callback<void(const Err&, debug_ipc::ThreadsReply)>> threads_callbacks_;
 };
 
 class ProcessImplTest : public RemoteAPITest {
@@ -713,6 +739,304 @@ TEST_F(ProcessImplTest, FetchMemoryRangesCoalescesOverlappingAndInvalidatesOnCon
   loop().RunUntilNoTasks();
 
   EXPECT_TRUE(process_impl->ReadBytes(0x2010, sizeof(val), &val).has_err());
+}
+
+// Verifies that multiple concurrent calls to SyncThreads coalesce onto a single
+// in-flight Threads IPC request and invoke all queued completion callbacks.
+TEST_F(ProcessImplTest, ConcurrentSyncThreadsCallsCoalesceOntoSingleRequestAndInvokeAllCallbacks) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  EXPECT_EQ(0UL, sink()->threads_requests_count());
+
+  int cb1_invoked = 0;
+  int cb2_invoked = 0;
+  int cb3_invoked = 0;
+
+  // Issue three concurrent thread synchronization requests.
+  process->SyncThreads([&cb1_invoked] { cb1_invoked++; });
+  process->SyncThreads([&cb2_invoked] { cb2_invoked++; });
+  process->SyncThreads([&cb3_invoked] { cb3_invoked++; });
+
+  // Only one ThreadsRequest RPC should have been sent to the target agent.
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+  EXPECT_EQ(0, cb1_invoked);
+  EXPECT_EQ(0, cb2_invoked);
+  EXPECT_EQ(0, cb3_invoked);
+
+  // Complete the in-flight request.
+  debug_ipc::ThreadsReply reply;
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  // All three queued callbacks must execute once the single request completes.
+  EXPECT_EQ(1, cb1_invoked);
+  EXPECT_EQ(1, cb2_invoked);
+  EXPECT_EQ(1, cb3_invoked);
+
+  // A subsequent request issued after completion must trigger a new RPC.
+  int cb4_invoked = 0;
+  process->SyncThreads([&cb4_invoked] { cb4_invoked++; });
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
+  EXPECT_EQ(0, cb4_invoked);
+
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+  EXPECT_EQ(1, cb4_invoked);
+}
+
+// Verifies that when an in-flight Threads RPC fails with an error, all queued
+// completion callbacks still execute and existing thread state is preserved.
+TEST_F(ProcessImplTest, ConcurrentSyncThreadsErrorInvokesAllCallbacksWithoutCorruptingThreads) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kThreadKoid = 5678;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+  ASSERT_TRUE(thread);
+
+  int cb1_invoked = 0;
+  int cb2_invoked = 0;
+
+  process->SyncThreads([&cb1_invoked] { cb1_invoked++; });
+  process->SyncThreads([&cb2_invoked] { cb2_invoked++; });
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+
+  // Fail the in-flight request.
+  sink()->CompletePendingThreadsRequestWithError(Err(ErrType::kGeneral, "Failed to get threads"));
+  loop().RunUntilNoTasks();
+
+  // Both queued callbacks must still be invoked despite the error.
+  EXPECT_EQ(1, cb1_invoked);
+  EXPECT_EQ(1, cb2_invoked);
+
+  // Existing thread should remain present.
+  EXPECT_NE(nullptr, process->GetThreadFromKoid(kThreadKoid));
+}
+
+// Verifies that calling SyncThreads with an empty callback initiates the Threads RPC,
+// and queuing a valid callback while that request is in flight invokes the valid callback
+// without crashing or corrupting state upon completion.
+TEST_F(ProcessImplTest,
+       SyncThreadsWithEmptyCallbackFollowedByValidCallbackDuringInFlightRpcInvokesValidCallback) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  EXPECT_EQ(0UL, sink()->threads_requests_count());
+
+  // Call SyncThreads with an empty (null) callback to initiate the RPC.
+  process->SyncThreads({});
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+
+  // While the Threads RPC is in flight, queue a valid callback.
+  int valid_cb_invoked = 0;
+  process->SyncThreads([&valid_cb_invoked] { valid_cb_invoked++; });
+
+  // No additional RPC should be issued while one is already pending.
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+  EXPECT_EQ(0, valid_cb_invoked);
+
+  // Complete the pending Threads request.
+  debug_ipc::ThreadsReply reply;
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  // The valid queued callback must be executed cleanly.
+  EXPECT_EQ(1, valid_cb_invoked);
+
+  // Subsequent SyncThreads calls should function normally.
+  int follow_up_cb_invoked = 0;
+  process->SyncThreads([&follow_up_cb_invoked] { follow_up_cb_invoked++; });
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
+
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+  EXPECT_EQ(1, follow_up_cb_invoked);
+}
+
+// Verifies that completing coalesced SyncThreads requests with a non-empty ThreadsReply updates
+// existing threads and creates newly reported threads before running all queued callbacks.
+TEST_F(ProcessImplTest, ConcurrentSyncThreadsUpdatesThreadsAndInvokesCallbacks) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kExistingThreadKoid = 5678;
+  constexpr uint64_t kNewThreadKoid = 5679;
+
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+  ASSERT_TRUE(InjectThread(kProcessKoid, kExistingThreadKoid));
+
+  int cb1_invoked = 0;
+  int cb2_invoked = 0;
+  process->SyncThreads([&] {
+    cb1_invoked++;
+    Thread* updated = process->GetThreadFromKoid(kExistingThreadKoid);
+    ASSERT_NE(nullptr, updated);
+    EXPECT_EQ("updated-thread", updated->GetName());
+    Thread* created = process->GetThreadFromKoid(kNewThreadKoid);
+    ASSERT_NE(nullptr, created);
+    EXPECT_EQ("new-thread", created->GetName());
+  });
+  process->SyncThreads([&cb2_invoked] { cb2_invoked++; });
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+
+  debug_ipc::ThreadsReply reply;
+  reply.threads.push_back({
+      .id = {.process = kProcessKoid, .thread = kExistingThreadKoid},
+      .name = "updated-thread",
+      .state = debug_ipc::ThreadRecord::State::kRunning,
+  });
+  reply.threads.push_back({
+      .id = {.process = kProcessKoid, .thread = kNewThreadKoid},
+      .name = "new-thread",
+      .state = debug_ipc::ThreadRecord::State::kRunning,
+  });
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, cb1_invoked);
+  EXPECT_EQ(1, cb2_invoked);
+  EXPECT_EQ(2UL, process->GetThreads().size());
+}
+
+// Verifies that destroying the ProcessImpl while a Threads RPC is in flight prevents queued
+// callbacks from being invoked when the RPC reply arrives.
+TEST_F(ProcessImplTest, SyncThreadsDoesNotInvokeCallbacksIfProcessDestroyedWhileInFlight) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  int cb1_invoked = 0;
+  int cb2_invoked = 0;
+  process->SyncThreads([&cb1_invoked] { cb1_invoked++; });
+  process->SyncThreads([&cb2_invoked] { cb2_invoked++; });
+  ASSERT_EQ(1UL, sink()->threads_requests_count());
+
+  session().DispatchNotifyProcessExiting({.process_koid = kProcessKoid});
+  ASSERT_EQ(nullptr, session().system().ProcessFromKoid(kProcessKoid));
+
+  sink()->CompletePendingThreadsRequest(debug_ipc::ThreadsReply{});
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(0, cb1_invoked);
+  EXPECT_EQ(0, cb2_invoked);
+}
+
+// Verifies that destroying ProcessImpl inside the first coalesced callback skips subsequent
+// queued callbacks.
+TEST_F(ProcessImplTest, SyncThreadsSkipsRemainingCallbacksIfProcessDestroyedInFirstCallback) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  int cb1_invoked = 0;
+  int cb2_invoked = 0;
+  process->SyncThreads([this, &cb1_invoked] {
+    cb1_invoked++;
+    session().DispatchNotifyProcessExiting({.process_koid = kProcessKoid});
+  });
+  process->SyncThreads([&cb2_invoked] { cb2_invoked++; });
+  ASSERT_EQ(1UL, sink()->threads_requests_count());
+
+  sink()->CompletePendingThreadsRequest(debug_ipc::ThreadsReply{});
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, cb1_invoked);
+  EXPECT_EQ(0, cb2_invoked);
+}
+
+// Verifies that calling SyncThreads reentrantly from a ThreadObserver during UpdateThreads()
+// starts a second Threads RPC and defers the reentrant callback until that second RPC completes.
+TEST_F(ProcessImplTest, SyncThreadsReentrantFromThreadObserverStartsNewRpc) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kThreadKoid = 5678;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  class ReentrantSyncObserver : public ThreadObserver {
+   public:
+    explicit ReentrantSyncObserver(int* invoked_count) : invoked_count_(invoked_count) {}
+
+    void DidCreateThread(Thread* thread) override {
+      if (triggered_)
+        return;
+      triggered_ = true;
+      thread->GetProcess()->SyncThreads([count = invoked_count_] { (*count)++; });
+    }
+
+   private:
+    bool triggered_ = false;
+    int* invoked_count_;
+  };
+
+  int observer_cb_invoked = 0;
+  ReentrantSyncObserver observer(&observer_cb_invoked);
+  session().thread_observers().AddObserver(&observer);
+
+  int first_cb_invoked = 0;
+  int coalesced_cb_invoked = 0;
+  process->SyncThreads([&] {
+    first_cb_invoked++;
+    EXPECT_EQ(0, observer_cb_invoked);
+    process->SyncThreads([&coalesced_cb_invoked] { coalesced_cb_invoked++; });
+  });
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+
+  debug_ipc::ThreadsReply reply;
+  reply.threads.push_back({
+      .id = {.process = kProcessKoid, .thread = kThreadKoid},
+      .name = "thread-1",
+      .state = debug_ipc::ThreadRecord::State::kRunning,
+  });
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, first_cb_invoked);
+  EXPECT_EQ(0, observer_cb_invoked);
+  EXPECT_EQ(0, coalesced_cb_invoked);
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
+
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, first_cb_invoked);
+  EXPECT_EQ(1, observer_cb_invoked);
+  EXPECT_EQ(1, coalesced_cb_invoked);
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
+
+  session().thread_observers().RemoveObserver(&observer);
+}
+
+// Verifies that calling SyncThreads reentrantly from a completion callback starts a new
+// Threads RPC and defers the reentrant callback until the new RPC completes.
+TEST_F(ProcessImplTest, SyncThreadsReentrantFromCallbackStartsNewRpc) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcess(kProcessKoid);
+  ASSERT_TRUE(process);
+
+  int first_cb_invoked = 0;
+  int reentrant_cb_invoked = 0;
+  process->SyncThreads([&] {
+    first_cb_invoked++;
+    process->SyncThreads([&reentrant_cb_invoked] { reentrant_cb_invoked++; });
+  });
+  EXPECT_EQ(1UL, sink()->threads_requests_count());
+
+  debug_ipc::ThreadsReply reply;
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, first_cb_invoked);
+  EXPECT_EQ(0, reentrant_cb_invoked);
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
+
+  sink()->CompletePendingThreadsRequest(reply);
+  loop().RunUntilNoTasks();
+
+  EXPECT_EQ(1, first_cb_invoked);
+  EXPECT_EQ(1, reentrant_cb_invoked);
+  EXPECT_EQ(2UL, sink()->threads_requests_count());
 }
 
 }  // namespace
