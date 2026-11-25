@@ -106,6 +106,17 @@ impl<'a, H: Borrow<A>, A: ?Sized + BufferAllocator> BufferImpl<'a, H, A> {
         Self { slice, range, allocator, _phantom: PhantomData }
     }
 
+    pub(super) fn into_raw_parts(self) -> (*mut u8, Range<usize>, H) {
+        let this = std::mem::ManuallyDrop::new(self);
+        let ptr = this.slice.as_mut_ptr();
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `BufferImpl::drop` will not run, and
+        // `range` and `allocator` are each read once to move ownership out without double-drop
+        // (`MutPtrByteSlice` has no `Drop` glue).
+        let range = unsafe { std::ptr::read(&this.range) };
+        let allocator = unsafe { std::ptr::read(&this.allocator) };
+        (ptr, range, allocator)
+    }
+
     /// Takes a read-only reference to this buffer.
     pub fn as_ref(&self) -> BufferRef<'_> {
         self.subslice(..)
