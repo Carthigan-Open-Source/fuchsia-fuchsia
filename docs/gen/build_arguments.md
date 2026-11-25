@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:796
+From //build/config/BUILDCONFIG.gn:797
 
 ### allowed_test_device_types
 
@@ -230,7 +230,7 @@ From //boards/arm64.gni:25
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:67
+From //build/images/args.gni:61
 
 **Current value for `target_cpu = "riscv64"`:** `"riscv64"`
 
@@ -238,7 +238,7 @@ From //boards/riscv64.gni:32
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:67
+From //build/images/args.gni:61
 
 **Current value for `target_cpu = "x64"`:** `"x64"`
 
@@ -246,7 +246,7 @@ From //boards/x64.gni:28
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:67
+From //build/images/args.gni:61
 
 ### bazel_product_bundle_full
 
@@ -275,7 +275,7 @@ The actual bazel_product_bundle used for Bazel assembly is:
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:64
+From //build/images/args.gni:58
 
 ### bazel_product_bundle_prefix
 
@@ -285,7 +285,7 @@ From //products/core.gni:26
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:66
+From //build/images/args.gni:60
 
 **Current value for `target_cpu = "riscv64"`:** `"//products/minimal:product_bundle"`
 
@@ -293,7 +293,7 @@ From //products/minimal.gni:34
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:66
+From //build/images/args.gni:60
 
 **Current value for `target_cpu = "x64"`:** `"//products/core:product_bundle"`
 
@@ -301,13 +301,13 @@ From //products/core.gni:26
 
 **Overridden from the default:** `false`
 
-From //build/images/args.gni:66
+From //build/images/args.gni:60
 
 ### bazel_product_bundle_root
 
 **Current value (from the default):** `"//"`
 
-From //build/images/args.gni:65
+From //build/images/args.gni:59
 
 ### bazel_rbe_download_outputs
 
@@ -2017,17 +2017,6 @@ test_durations_file.
 
 From //BUILD.gn:101
 
-### delivery_blob_type
-
-Controls what type of delivery blob pkg-resolver fetches and blobfs accepts.
-Supported types can be found in //src/storage/blobfs/delivery_blob.h
-Valid values are integers, for example: 1
-This arg is for local developer only, products should not set this arg.
-
-**Current value (from the default):** `1`
-
-From //build/images/args.gni:40
-
 ### deny_warnings
 
 Controls whether to promote Rust warnings to errors (-Dwarnings in
@@ -3612,7 +3601,7 @@ warning.
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:106
+From //build/images/args.gni:100
 
 ### enable_perfetto_android_java_sdk
 
@@ -4063,7 +4052,7 @@ graph without affecting gen times by default.
 
 **Current value (from the default):** `[]`
 
-From //build/testing/boot_tests/kernel_zbi_test.gni:32
+From //build/testing/boot_tests/kernel_zbi_test.gni:33
 
 ### extra_package_labels
 
@@ -4078,7 +4067,7 @@ This is just added to [`known_variants`](#known_variants).
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:556
+From //build/config/BUILDCONFIG.gn:557
 
 ### fat_lto_objects
 
@@ -4223,7 +4212,7 @@ exfiltrating instrumentation data from a target system.
 
 **Current value (from the default):** `false`
 
-From //build/testing/boot_tests/kernel_zbi_test.gni:19
+From //build/testing/boot_tests/kernel_zbi_test.gni:20
 
 ### generate_licenses_spdx_stubs
 
@@ -4680,7 +4669,7 @@ LINT.IfChange(in_default_toolchain)
 
 **Current value (from the default):** `true`
 
-From //build/config/BUILDCONFIG.gn:61
+From //build/config/BUILDCONFIG.gn:62
 
 ### include_clippy
 
@@ -4772,13 +4761,13 @@ and the analysis overhead turned off by default.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:34
+From //build/config/BUILDCONFIG.gn:35
 
 ### is_multi_product_build
 
 **Current value (from the default):** `false`
 
-From //build/images/args.gni:100
+From //build/images/args.gni:94
 
 ### is_perfetto_build_generator
 
@@ -5094,7 +5083,7 @@ Each element of the list is one variant, which is a scope defining:
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:311
+From //build/config/BUILDCONFIG.gn:312
 
 ### link_rbe_check
 
@@ -5248,7 +5237,7 @@ product in a multi-product build is not desired.
 
 **Current value (from the default):** `""`
 
-From //build/images/args.gni:71
+From //build/images/args.gni:65
 
 ### max_build_concurrency
 
@@ -5264,7 +5253,7 @@ An explicit -j on the command line is always honored as-is.
 
 **Current value (from the default):** `0`
 
-From //build/config/BUILDCONFIG.gn:51
+From //build/config/BUILDCONFIG.gn:52
 
 ### mbedtls_config_file
 
@@ -5354,16 +5343,6 @@ If empty, no firmware is included in the driver package.
 **Current value (from the default):** `""`
 
 From //src/graphics/drivers/msd-arm-mali-csf/BUILD.gn:13
-
-### netstack3_profile_rustc
-
-Adds compilation flags to emit rustc self-profiling when building netstack3
-targets. That helps us track down where time is spent and memory
-consumption to play nice with RBE.
-
-**Current value (from the default):** `false`
-
-From //src/connectivity/network/netstack3/BUILD.gn:9
 
 ### ninja_implicit_inputs_root_labels
 
@@ -5941,7 +5920,7 @@ Sets if we should output breakpad symbols for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:37
+From //build/config/BUILDCONFIG.gn:38
 
 ### output_gsym
 
@@ -5949,7 +5928,7 @@ Controls whether we should output GSYM files for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:40
+From //build/config/BUILDCONFIG.gn:41
 
 ### perfetto_amalgamated_sdk
 
@@ -8185,7 +8164,7 @@ Supported modes are:
 
 **Current value (from the default):** `"hard-link"`
 
-From //src/sys/pkg/bin/package-tool/package-tool.gni:141
+From //src/sys/pkg/bin/package-tool/package-tool.gni:140
 
 ### restat_cc
 
@@ -8691,7 +8670,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:786
+From //build/config/BUILDCONFIG.gn:787
 
 ### select_variant_canonical
 
@@ -8701,7 +8680,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:791
+From //build/config/BUILDCONFIG.gn:792
 
 ### select_variant_shortcuts
 
@@ -8778,7 +8757,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:563
+From //build/config/BUILDCONFIG.gn:564
 
 ### skip_buildtools_check
 
@@ -9063,7 +9042,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:973
+From //build/config/BUILDCONFIG.gn:984
 
 ### truncate_build_info_commit_date
 
@@ -9150,7 +9129,7 @@ extra_kernel_test_images.
 
 **Current value (from the default):** `false`
 
-From //build/testing/boot_tests/kernel_zbi_test.gni:24
+From //build/testing/boot_tests/kernel_zbi_test.gni:25
 
 ### use_direct_for_carnelian_examples
 
@@ -9233,19 +9212,6 @@ it only works when has_prebuilt_vulkan_runtime is set to true.
 **Current value (from the default):** `true`
 
 From //src/lib/vulkan/build/config.gni:27
-
-### use_test_pilot
-
-When enabled, changes tests.json entries for fuchsia_test_package tests so
-that botanist will use test-pilot to execute them. The tests.json changes
-include adding a "path" entry for the test and setting "os" to "linux". This
-is true by default, because we want to use test-pilot for
-fuchsia_test_package in all cases.
-TODO(https://fxbug.dev/555387345): remove this gn arg once it is no longer referenced.
-
-**Current value (from the default):** `true`
-
-From //build/components/fuchsia_test_package.gni:19
 
 ### use_vbmeta
 
@@ -9472,7 +9438,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:990
+From //build/config/BUILDCONFIG.gn:1001
 
 ### zx_assert_level
 
