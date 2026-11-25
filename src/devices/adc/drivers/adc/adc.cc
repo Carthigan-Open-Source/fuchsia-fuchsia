@@ -91,8 +91,10 @@ zx::result<std::unique_ptr<AdcDevice>> AdcDevice::Create(
     }
   }
 
-  auto dev = std::make_unique<AdcDevice>(std::move(adc_impl), *channel.idx(),
-                                         std::move(*channel.name()), resolution, adc);
+  std::string name =
+      channel.name().has_value() ? std::move(*channel.name()) : std::to_string(*channel.idx());
+  auto dev =
+      std::make_unique<AdcDevice>(std::move(adc_impl), *channel.idx(), name, resolution, adc);
 
   // Serve fuchsia_hardware_adc.
   {
@@ -140,16 +142,17 @@ zx::result<std::unique_ptr<AdcDevice>> AdcDevice::Create(
 }
 
 namespace {
-fuchsia_hardware_adcimpl::Metadata ConvertMetadata(const adc_metadata::AdcMetadata& generic) {
+fuchsia_hardware_adcimpl::Metadata ConvertMetadata(adc_metadata::Metadata generic) {
   std::vector<fuchsia_hardware_adcimpl::AdcChannel> channels;
-  for (const auto& c : generic.channels) {
+  channels.reserve(generic.channels.size());
+  for (auto& c : generic.channels) {
     fuchsia_hardware_adcimpl::AdcChannel channel;
     channel.idx(c.channel);
     if (c.id) {
       channel.id(*c.id);
     }
     if (c.name) {
-      channel.name(*c.name);
+      channel.name(std::move(*c.name));
     }
     channels.push_back(std::move(channel));
   }
@@ -166,11 +169,12 @@ zx::result<> Adc::Start(fdf::DriverContext context) {
         fdf_metadata::GetMetadataFromFidlServiceIfExists<fuchsia_driver_metadata::Dictionary>(
             context.svc(), "fuchsia.hardware.adcimpl.Metadata");
     if (generic_res.is_ok() && generic_res.value().has_value()) {
-      auto parsed = adc_metadata::AdcMetadata::Parse(*generic_res.value());
+      auto parsed = adc_metadata::Metadata::Parse(*generic_res.value());
       if (parsed) {
-        metadata = ConvertMetadata(*parsed);
+        metadata = ConvertMetadata(std::move(*parsed));
       } else {
         fdf::error("Failed to parse generic ADC metadata");
+        return zx::error(ZX_ERR_INTERNAL);
       }
     }
 

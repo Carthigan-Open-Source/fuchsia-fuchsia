@@ -140,6 +140,10 @@ class AdcTestEnvironment : fdf_testing::Environment {
     generic_metadata_ = fuchsia_driver_metadata::Dictionary({.entries = std::move(entries)});
   }
 
+  void InitGenericRaw(fuchsia_driver_metadata::Dictionary dict) {
+    generic_metadata_ = std::move(dict);
+  }
+
   FakeAdcImplServer& fake_adc_impl_server() { return fake_adc_impl_server_; }
 
  private:
@@ -172,6 +176,14 @@ class AdcTest : public ::testing::Test {
   zx::result<> InitGeneric(const std::vector<fidl_metadata::adc::Channel>& kAdcChannels) {
     driver_test().RunInEnvironmentTypeContext(
         [kAdcChannels](AdcTestEnvironment& env) { env.InitGeneric(kAdcChannels); });
+    return driver_test().StartDriver();
+  }
+
+  zx::result<> InitGenericRaw(fuchsia_driver_metadata::Dictionary dict) {
+    driver_test().RunInEnvironmentTypeContext(
+        [dict = std::move(dict)](AdcTestEnvironment& env) mutable {
+          env.InitGenericRaw(std::move(dict));
+        });
     return driver_test().StartDriver();
   }
   fidl::ClientEnd<fuchsia_hardware_adc::Device> GetClient(uint32_t channel) {
@@ -263,6 +275,28 @@ TEST_F(AdcTest, GenericMetadataTest) {
     EXPECT_NE(node.children().find("1"), node.children().end());
     EXPECT_NE(node.children().find("4"), node.children().end());
   });
+}
+
+TEST_F(AdcTest, GenericMetadataOptionalFieldsTest) {
+  std::vector<fuchsia_driver_metadata::DictionaryEntry> entries;
+  entries.emplace_back("channels._count", fuchsia_driver_metadata::DictionaryValue::WithInt64(1));
+  entries.emplace_back("channels.0.channel",
+                       fuchsia_driver_metadata::DictionaryValue::WithInt64(2));
+  entries.emplace_back("channels.0.id", fuchsia_driver_metadata::DictionaryValue::WithInt64(42));
+  auto result =
+      InitGenericRaw(fuchsia_driver_metadata::Dictionary({.entries = std::move(entries)}));
+  ASSERT_TRUE(result.is_ok());
+
+  driver_test().RunInNodeContext([](fdf_testing::TestNode& node) {
+    ASSERT_EQ(node.children().size(), 1ul);
+    EXPECT_NE(node.children().find("2"), node.children().end());
+  });
+}
+
+TEST_F(AdcTest, GenericMetadataParseErrorTest) {
+  auto result = InitGenericRaw(fuchsia_driver_metadata::Dictionary());
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.error_value(), ZX_ERR_INTERNAL);
 }
 
 }  // namespace adc
