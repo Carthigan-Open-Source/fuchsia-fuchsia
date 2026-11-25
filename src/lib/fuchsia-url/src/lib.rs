@@ -139,38 +139,46 @@ impl UrlParts {
         // characters, and accepts `<scheme>:/<path>` and `<scheme>:<path>` as well as
         // `<scheme>://`.
         match split_scheme_prefix(before_query)? {
-            Some((scheme, _)) => {
-                Self::from_scheme_and_url(Some(scheme), &url::Url::parse(input)?, query, fragment)
+            Some((scheme, after_scheme)) => {
+                // Likewise, parse and validate the raw authority, since the `url` crate strips
+                // empty ports and userinfo and ASCII tab and newline characters from it, and
+                // reports some invalid hosts and ports with its own errors.
+                let (authority, _) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
+                let host = parse_authority(authority)?;
+                Self::from_scheme_host_and_url(
+                    Some(scheme),
+                    host,
+                    &url::Url::parse(input)?,
+                    query,
+                    fragment,
+                )
             }
-            None => Self::from_scheme_and_url(None, &RELATIVE_BASE.join(input)?, query, fragment),
+            None => {
+                let url = RELATIVE_BASE.join(input)?;
+                if url.port().is_some() {
+                    return Err(ParseError::CannotContainPort);
+                }
+                if !url.username().is_empty() {
+                    return Err(ParseError::CannotContainUsername);
+                }
+                if url.password().is_some() {
+                    return Err(ParseError::CannotContainPassword);
+                }
+                let host =
+                    url.host_str().filter(|s| !s.is_empty()).map(Host::parse_str).transpose()?;
+                Self::from_scheme_host_and_url(None, host, &url, query, fragment)
+            }
         }
     }
     /// `query` and `fragment` are the raw (not yet percent-decoded) `?<query>` and `#<fragment>`
     /// of the URL that `url` was parsed from.
-    fn from_scheme_and_url(
+    fn from_scheme_host_and_url(
         scheme: Option<Scheme>,
+        host: Option<Host>,
         url: &url::Url,
         query: Option<&str>,
         fragment: Option<&str>,
     ) -> Result<Self, ParseError> {
-        if url.port().is_some() {
-            return Err(ParseError::CannotContainPort);
-        }
-
-        if !url.username().is_empty() {
-            return Err(ParseError::CannotContainUsername);
-        }
-
-        if url.password().is_some() {
-            return Err(ParseError::CannotContainPassword);
-        }
-
-        let host = url
-            .host_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| Host::parse(s.to_string()))
-            .transpose()?;
-
         // When parsing URLs, there are three kinds of scheme that affect the parsed host and path:
         //   * File: file
         //   * SpecialNotFile: http, https, ws, wss, ftp
@@ -251,6 +259,33 @@ fn split_scheme_prefix(before_query: &str) -> Result<Option<(Scheme, &str)>, Par
         _ => return Err(ParseError::InvalidScheme),
     };
     Ok(Some((scheme, after_slashes)))
+}
+
+/// Parses and validates the raw (not yet normalized) `authority` of a URL: it must contain neither
+/// userinfo (including empty userinfo, such as in `//@host`) nor a port (including an empty port,
+/// such as in `//host:`), and if non-empty, it must be a valid [`Host`].
+fn parse_authority(authority: &str) -> Result<Option<Host>, ParseError> {
+    if authority.is_empty() {
+        return Ok(None);
+    }
+    // Per the WHATWG URL Standard (authority state), the last `@` in the authority separates
+    // `userinfo` from `host[:port]` (RFC 3986 §3.2.1 only permits a single `@`, so this is a
+    // superset of its behavior).
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        return Err(if userinfo.len() > 1 && userinfo.starts_with(':') {
+            ParseError::CannotContainPassword
+        } else {
+            ParseError::CannotContainUsername
+        });
+    }
+    if let Some((_, port)) = authority.split_once(':') {
+        return Err(if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            ParseError::CannotContainPort
+        } else {
+            ParseError::InvalidHost
+        });
+    }
+    Ok(Some(Host::parse_str(authority)?))
 }
 
 /// Returns the first character of the raw (not yet percent-decoded) `fragment` that must be
@@ -511,8 +546,32 @@ mod test_url_parts {
             url = "fuchsia-pkg://example.org:1",
             err = ParseError::CannotContainPort,
         }
+        err_out_of_range_port => {
+            url = "fuchsia-pkg://example.org:99999",
+            err = ParseError::CannotContainPort,
+        }
+        err_empty_port => {
+            url = "fuchsia-pkg://example.org:",
+            err = ParseError::InvalidHost,
+        }
+        err_non_numeric_port => {
+            url = "fuchsia-pkg://example.org:port",
+            err = ParseError::InvalidHost,
+        }
         err_username => {
             url = "fuchsia-pkg://user@example.org",
+            err = ParseError::CannotContainUsername,
+        }
+        err_username_and_password => {
+            url = "fuchsia-pkg://user:password@example.org",
+            err = ParseError::CannotContainUsername,
+        }
+        err_empty_username => {
+            url = "fuchsia-pkg://@example.org",
+            err = ParseError::CannotContainUsername,
+        }
+        err_empty_username_and_password => {
+            url = "fuchsia-pkg://:@example.org",
             err = ParseError::CannotContainUsername,
         }
         err_password => {
@@ -521,6 +580,14 @@ mod test_url_parts {
         }
         err_invalid_host => {
             url = "fuchsia-pkg://exa$mple.org",
+            err = ParseError::InvalidHost,
+        }
+        err_host_tab => {
+            url = "fuchsia-pkg://exa\tmple.org",
+            err = ParseError::InvalidHost,
+        }
+        err_host_trailing_space => {
+            url = "fuchsia-pkg://example.org ",
             err = ParseError::InvalidHost,
         }
         // Path validation covered by test_validate_path, this just checks that the path is
@@ -1024,6 +1091,65 @@ mod test_scheme {
         }
         assert_matches!(
             FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://xn--/name"),
+            Err(ParseError::InvalidHost)
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_authority {
+    use super::*;
+    use assert_matches::assert_matches;
+
+    #[test]
+    fn rejects_authority_ports_userinfo_and_non_ascii_host() {
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org:/name"),
+            Err(ParseError::InvalidHost)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://@example.org/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://:@example.org/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://user:password@example.org/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://:@pa@ss/name"),
+            Err(ParseError::CannotContainPassword)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://user@pa@ss/name"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            boot::AbsoluteComponentUrl::parse("fuchsia-boot://:/pkg#meta/a.cm"),
+            Err(ParseError::InvalidHost)
+        );
+        assert_matches!(
+            boot::AbsoluteComponentUrl::parse("fuchsia-boot://@/pkg#meta/a.cm"),
+            Err(ParseError::CannotContainUsername)
+        );
+        assert_matches!(
+            boot::AbsoluteComponentUrl::parse("fuchsia-boot://\t/pkg#meta/a.cm"),
+            Err(ParseError::InvalidHost)
+        );
+        assert_matches!(
+            builtin_url::BuiltinUrl::parse("fuchsia-builtin:// "),
+            Err(ParseError::InvalidHost)
+        );
+
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://hö/name"),
+            Err(ParseError::InvalidHost)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://exa\tmple.org/name"),
             Err(ParseError::InvalidHost)
         );
     }

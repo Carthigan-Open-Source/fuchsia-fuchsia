@@ -19,6 +19,18 @@ impl Host {
     /// labels, each of 1 to 63 characters from `0`..=`9`, `a`..=`z`, and `-`, neither starting nor
     /// ending with `-`.
     pub fn parse(host: String) -> Result<Self, ParseError> {
+        let () = Self::validate(&host)?;
+        Ok(Self(host))
+    }
+
+    /// Parses a borrowed hostname, allocating only if it complies with the package URL spec (as
+    /// described in [`Host::parse`]).
+    pub(crate) fn parse_str(host: &str) -> Result<Self, ParseError> {
+        let () = Self::validate(host)?;
+        Ok(Self(host.to_owned()))
+    }
+
+    fn validate(host: &str) -> Result<(), ParseError> {
         if host.is_empty() {
             return Err(ParseError::EmptyHost);
         }
@@ -37,7 +49,7 @@ impl Host {
                 return Err(ParseError::InvalidHost);
             }
         }
-        Ok(Self(host))
+        Ok(())
     }
 }
 
