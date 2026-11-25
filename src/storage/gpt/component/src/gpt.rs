@@ -37,12 +37,14 @@ fn partition_directory_entry_name(index: u32) -> String {
 // needing to proxy requests through this component.  As such, the idea is that we only pass through
 // "hot" partitions.
 // This list should stay small.
-fn should_passthrough_partition(info: &block_server::PartitionInfo) -> bool {
+fn should_passthrough_partition(info: &block_server::PartitionInfo, config: &Config) -> bool {
     // Partition contains the main filesystem
     ALL_SYSTEM_PARTITION_LABELS.contains(&info.name.as_str())
     // Partitions are used for benchmarks which should replicate the performance
     // of the main filesystem
     || ALL_BENCHMARK_PARTITION_LABELS.contains(&info.name.as_str())
+    // Partitions explicitly configured for passthrough via StartOptions
+    || config.passthrough_partition_labels.iter().any(|label| label == &info.name)
     // We always pass through composite partitions, since the mechanism we use for passthrough is to
     // open sessions with an OffsetMap.  We could locally resolve the offsets, but there's no reason
     // to implement that right now.
@@ -276,7 +278,7 @@ impl Inner {
             composite_indexes.is_empty() == composite_mappings.is_empty(),
             "Composite partitions must provide mappings"
         );
-        let passthrough = should_passthrough_partition(&info);
+        let passthrough = should_passthrough_partition(&info, &parent.config);
         let mappings = if passthrough && composite_mappings.is_empty() {
             // Synthesize a mapping for a non-composite passthrough partition.
             single_partition_mapping(&info)?
@@ -924,7 +926,7 @@ impl Drop for GptManager {
 
 #[cfg(test)]
 mod tests {
-    use super::GptManager;
+    use super::{ALL_SYSTEM_PARTITION_LABELS, Config, GptManager, should_passthrough_partition};
     use block_client::{
         BlockClient as _, BlockDeviceFlag, BufferSlice, MutableBufferSlice, RemoteBlockClient,
         WriteFlags,
@@ -2160,11 +2162,10 @@ mod tests {
         runner.shutdown().await;
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_should_passthrough_partition() {
-        use super::{ALL_SYSTEM_PARTITION_LABELS, should_passthrough_partition};
-
         let system_label = ALL_SYSTEM_PARTITION_LABELS[0].to_string();
+        let default_config = Config::default();
 
         // Single mapping on a system label partition -> should passthrough.
         let single_config = block_server::PartitionInfo {
@@ -2176,7 +2177,7 @@ mod tests {
             block_count: 100,
             ..Default::default()
         };
-        assert!(should_passthrough_partition(&single_config));
+        assert!(should_passthrough_partition(&single_config, &default_config));
 
         // Multiple mappings on the exact same system label partition -> should passthrough.
         let multi_config = block_server::PartitionInfo {
@@ -2188,7 +2189,20 @@ mod tests {
             block_count: 200,
             ..Default::default()
         };
-        assert!(should_passthrough_partition(&multi_config));
+        assert!(should_passthrough_partition(&multi_config, &default_config));
+
+        // Explicitly configured passthrough labels -> should passthrough only when listed.
+        let custom_partition =
+            block_server::PartitionInfo { name: "custom-passthrough".to_string(), ..single_config };
+        assert!(!should_passthrough_partition(&custom_partition, &default_config));
+        let custom_config = Config {
+            passthrough_partition_labels: vec![
+                "other-partition".to_string(),
+                "custom-passthrough".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(should_passthrough_partition(&custom_partition, &custom_config));
     }
 
     #[fuchsia::test]

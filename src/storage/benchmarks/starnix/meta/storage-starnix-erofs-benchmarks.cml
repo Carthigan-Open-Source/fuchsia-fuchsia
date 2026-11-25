@@ -95,6 +95,13 @@
             source_availability: "unknown",
             availability: "optional",
         },
+        {
+            directory: "block-benchmark",
+            from: "parent",
+            to: "#test_fxblob",
+            source_availability: "unknown",
+            availability: "optional",
+        },
     ],
     environments: [
         {

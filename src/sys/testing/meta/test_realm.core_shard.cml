@@ -759,6 +759,15 @@
             to: "#testing",
         },
         {
+            directory: "block",
+            from: "parent",
+            as: "block-benchmark",
+            to: "#testing",
+            subdir: "benchmark",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
             service: [ "fuchsia.storage.partitions.PartitionService" ],
             from: "parent",
             to: "#testing",

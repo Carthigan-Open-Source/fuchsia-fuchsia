@@ -82,3 +82,6 @@ pub const PAD_RW_PARTITION_LABEL: &str = "pad_rw";
 /// The set of partition labels which might be used to run benchmarks out of.
 pub const ALL_BENCHMARK_PARTITION_LABELS: [&str; 2] =
     [BENCHMARK_FVM_VOLUME_NAME, PAD_RW_PARTITION_LABEL];
+
+/// Semantic device name under `/block` used to route a board-configured benchmark GPT partition.
+pub const BENCHMARK_BLOCK_DEVICE_NAME: &str = "benchmark";

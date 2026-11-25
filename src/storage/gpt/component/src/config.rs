@@ -14,10 +14,15 @@ pub struct Config {
     /// partitions.  This is mainly for simplicity, because it's not something we expect to happen
     /// anyways.
     pub merge_super_and_userdata: bool,
+    /// Additional partition labels for which block passthrough should be enabled.
+    pub passthrough_partition_labels: Vec<String>,
 }
 
 impl From<StartOptions> for Config {
     fn from(options: StartOptions) -> Self {
-        Config { merge_super_and_userdata: options.merge_super_and_userdata.unwrap_or(false) }
+        Config {
+            merge_super_and_userdata: options.merge_super_and_userdata.unwrap_or(false),
+            passthrough_partition_labels: options.passthrough_partition_labels.unwrap_or_default(),
+        }
     }
 }

@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 use anyhow::{Context, Result};
-use fidl_fuchsia_storage_block::BlockProxy;
+use fidl::endpoints::DiscoverableProtocolMarker as _;
+use fidl_fuchsia_io as fio;
+use fidl_fuchsia_storage_block::{BlockMarker, BlockProxy};
 use fidl_fuchsia_storage_partitions as fpartitions;
-use fs_management::filesystem::BlockConnector;
+use fs_management::filesystem::{BlockConnector, DirBasedBlockConnector};
 use fs_management::format::{DiskFormat, detect_disk_format};
 use fuchsia_component::client::ServiceInstanceStream;
 use futures::TryStreamExt;
@@ -126,6 +128,46 @@ where
 }
 
 pub const DEFAULT_BENCHMARK_FVM_SIZE_BYTES: u64 = 160 * 1024 * 1024;
+
+/// Connects to `fuchsia.storage.block.Block` inside `dir` (such as `/block/benchmark`) if the
+/// directory is backed by a published benchmark partition.
+///
+/// Returns `Ok(None)` when `dir` is unrouted or the board does not configure a semantic
+/// `benchmark` block device (in which case `fshost` closes the directory with `NOT_FOUND`).
+pub async fn try_connect_benchmark_block_dir(
+    dir: fio::DirectoryProxy,
+) -> Result<Option<DirBasedBlockConnector>> {
+    let connector = DirBasedBlockConnector::new(dir, BlockMarker::PROTOCOL_NAME.to_string());
+    let block = match connector.connect_block() {
+        Ok(client_end) => client_end.into_proxy(),
+        Err(_) => return Ok(None),
+    };
+    log::debug!("Checking for semantic benchmark block device");
+    match block.get_info().await {
+        Ok(Ok(info)) => {
+            log::info!(
+                block_count = info.block_count,
+                block_size = info.block_size;
+                "Using semantic benchmark block device"
+            );
+            Ok(Some(connector))
+        }
+        Ok(Err(status)) => Err(zx::Status::err_from_raw(status))
+            .context("get_info failed on benchmark block device"),
+        Err(fidl::Error::ClientChannelClosed { .. }) => Ok(None),
+        Err(err) => Err(err).context("FIDL error on benchmark block device get_info"),
+    }
+}
+
+/// Opens `path` from the component's incoming namespace and returns a [`DirBasedBlockConnector`]
+/// if a semantic `benchmark` block device is published there.
+pub async fn try_connect_benchmark_block(path: &str) -> Result<Option<DirBasedBlockConnector>> {
+    let dir = match fuchsia_fs::directory::open_in_namespace(path, fio::PERM_READABLE) {
+        Ok(dir) => dir,
+        Err(_) => return Ok(None),
+    };
+    try_connect_benchmark_block_dir(dir).await
+}
 
 /// Finds a partition reserved for testing/benchmarks in GPT, or creates it if absent.
 pub async fn find_or_create_test_partition(
