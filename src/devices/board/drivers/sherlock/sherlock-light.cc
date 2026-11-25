@@ -62,6 +62,10 @@ zx_status_t Sherlock::LightInit() {
                   .data = std::move(persisted_light_sensor_metadata.value()),
               }},
           },
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ams,tcs3400"),
+          },
   });
 
   const auto kI2cBindRules = std::vector{
@@ -153,6 +157,9 @@ zx_status_t Sherlock::LightInit() {
           .id = fuchsia_hardware_light::Metadata::kSerializableName,
           .data = std::move(metadata.value()),
       }},
+  };
+  light_node.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,aml-light"),
   };
 
   // Enable the Amber LED so it will be controlled by PWM.

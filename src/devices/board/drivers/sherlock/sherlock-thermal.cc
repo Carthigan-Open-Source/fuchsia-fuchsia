@@ -266,6 +266,10 @@ zx::result<> CreateThermalPllNode(
       .mmio = thermal_mmios_pll,
       .irq = thermal_irqs_pll,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-thermal-pll"),
+          },
   }};
 
   // The PLL sensor is controlled by a legacy thermal device, which performs DVFS.
@@ -360,6 +364,10 @@ zx::result<> CreateThermalDdrNode(
       .mmio = thermal_mmios_ddr,
       .irq = thermal_irqs_ddr,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-thermal"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

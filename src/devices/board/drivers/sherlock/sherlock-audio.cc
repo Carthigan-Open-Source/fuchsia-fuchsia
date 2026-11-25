@@ -45,6 +45,9 @@ zx_status_t AddTas5720Device(fdf::WireSyncClient<fuchsia_hardware_platform_bus::
   dev.vid() = PDEV_VID_TI;
   dev.did() = PDEV_DID_TI_TAS5720;
   dev.instance_id() = device_instance_id;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas5720"),
+  };
   dev.metadata() = std::vector<fpbus::Metadata>{
       {{
           .id = std::to_string(DEVICE_METADATA_PRIVATE),
@@ -403,6 +406,9 @@ zx_status_t Sherlock::AudioInit() {
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
     tdm_dev.metadata() = tdm_metadata;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
 
     {
       auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
@@ -542,6 +548,9 @@ zx_status_t Sherlock::AudioInit() {
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;
     tdm_dev.metadata() = tdm_metadata;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
 
     {
       auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{

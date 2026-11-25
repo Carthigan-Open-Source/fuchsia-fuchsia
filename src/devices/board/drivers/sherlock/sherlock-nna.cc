@@ -77,6 +77,9 @@ static const fpbus::Node nna_dev = []() {
   dev.bti() = nna_btis;
   dev.irq() = nna_irqs;
   dev.metadata() = nna_metadata;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,nna"),
+  };
   return dev;
 }();
 

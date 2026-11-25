@@ -96,7 +96,10 @@ zx_status_t Sherlock::ButtonsInit() {
                    .metadata = std::vector<fpbus::Metadata>{{{
                        .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
                        .data = std::move(persisted_metadata.value()),
-                   }}}});
+                   }}},
+                   .properties = std::vector{
+                       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,gpio-buttons"),
+                   }});
 
   const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::INIT_STEP, bind_fuchsia_gpio::BIND_INIT_STEP_GPIO),

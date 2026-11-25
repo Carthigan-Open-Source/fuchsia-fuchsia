@@ -12,6 +12,7 @@
 #include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
+#include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-t931/t931-hw.h>
@@ -55,6 +56,9 @@ zx::result<> Sherlock::AdcInit() {
   node.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_ADC;
   node.mmio() = saradc_mmios;
   node.irq() = saradc_irqs;
+  node.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-saradc"),
+  };
 
   auto metadata_bytes = fidl_metadata::adc::AdcChannelsToFidl(kAdcChannels);
   if (metadata_bytes.is_error()) {

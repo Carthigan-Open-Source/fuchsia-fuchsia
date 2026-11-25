@@ -148,6 +148,9 @@ zx_status_t Sherlock::EmmcInit() {
   emmc_dev.bti() = emmc_btis;
   emmc_dev.metadata() = sherlock_emmc_metadata;
   emmc_dev.boot_metadata() = emmc_boot_metadata;
+  emmc_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-axg-mmc"),
+  };
 
   std::vector<fuchsia_driver_framework::ParentSpec2> kEmmcParents = {
       fuchsia_driver_framework::ParentSpec2{{kGpioResetRules, kGpioResetProperties}},

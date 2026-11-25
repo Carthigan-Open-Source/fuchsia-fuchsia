@@ -73,6 +73,9 @@ zx_status_t Sherlock::OtRadioInit() {
   dev.vid() = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC;
   dev.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_SHERLOCK;
   dev.did() = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_OT_RADIO;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "nordic,nrf52840"),
+  };
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parents = {
       fuchsia_driver_framework::ParentSpec2{{kSpiRules, kSpiProperties}},

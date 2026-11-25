@@ -107,6 +107,9 @@ zx_status_t Sherlock::ThermistorInit() {
 
   thermistor.pid() = PDEV_PID_SHERLOCK;
   thermistor.metadata() = std::move(therm_metadata);
+  thermistor.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,sherlock-thermistor"),
+  };
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('THER');
 

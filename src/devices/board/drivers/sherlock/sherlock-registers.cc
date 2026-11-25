@@ -12,6 +12,7 @@
 #include <lib/ddk/platform-defs.h>
 
 #include <bind/fuchsia/amlogic/platform/cpp/bind.h>
+#include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-common/aml-registers.h>
@@ -172,6 +173,9 @@ zx_status_t Sherlock::RegistersInit() {
   registers_dev.did() = PDEV_DID_REGISTERS;
   registers_dev.mmio() = registers_mmios;
   registers_dev.metadata() = registers_metadata;
+  registers_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,registers"),
+  };
 
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('REGI');

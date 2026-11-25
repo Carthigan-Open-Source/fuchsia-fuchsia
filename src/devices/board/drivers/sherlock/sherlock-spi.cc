@@ -147,6 +147,9 @@ zx_status_t Sherlock::SpiInit() {
   spi_dev.mmio() = spi_mmios;
   spi_dev.irq() = spi_irqs;
   spi_dev.metadata() = std::move(spi_metadata);
+  spi_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-spi"),
+  };
 
   // TODO(https://fxbug.dev/42109271): fix this clock enable block when the clock driver can handle
   // the dividers

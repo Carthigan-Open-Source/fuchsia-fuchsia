@@ -119,6 +119,9 @@ zx::result<> PostInit::InitDisplay() {
     dev.mmio() = display_mmios;
     dev.irq() = display_irqs;
     dev.bti() = display_btis;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,display"),
+    };
     return dev;
   }();
 

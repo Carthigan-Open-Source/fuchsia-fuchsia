@@ -105,6 +105,10 @@ zx_status_t Sherlock::TeeInit() {
       .bti = sherlock_tee_btis,
       .smc = sherlock_tee_smcs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

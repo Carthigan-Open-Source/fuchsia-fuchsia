@@ -68,6 +68,9 @@ static const fpbus::Node ge2d_dev = []() {
   dev.mmio() = ge2d_mmios;
   dev.bti() = ge2d_btis;
   dev.irq() = ge2d_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,ge2d"),
+  };
   return dev;
 }();
 
@@ -107,6 +110,9 @@ static const fpbus::Node gdc_dev = []() {
   dev.mmio() = gdc_mmios;
   dev.bti() = gdc_btis;
   dev.irq() = gdc_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "arm,mali-gdc"),
+  };
   return dev;
 }();
 
@@ -154,6 +160,9 @@ static const fpbus::Node isp_dev = []() {
   dev.mmio() = isp_mmios;
   dev.bti() = isp_btis;
   dev.irq() = isp_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "arm,mali-isp"),
+  };
   return dev;
 }();
 
@@ -205,6 +214,9 @@ static const fpbus::Node mipi_dev = []() {
   dev.mmio() = mipi_mmios;
   dev.bti() = mipi_btis;
   dev.irq() = mipi_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,mipi-csi2"),
+  };
   return dev;
 }();
 
@@ -215,6 +227,9 @@ static const fpbus::Node sensor_dev_sherlock = []() {
   dev.vid() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_VID_SONY;
   dev.pid() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_PID_IMX227;
   dev.did() = bind_fuchsia_sony_platform::BIND_PLATFORM_DEV_DID_CAMERA_SENSOR;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "sony,imx227"),
+  };
   return dev;
 }();
 

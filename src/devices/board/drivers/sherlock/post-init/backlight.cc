@@ -99,6 +99,9 @@ zx::result<> PostInit::InitBacklight() {
   backlight_dev.did() = PDEV_DID_TI_BACKLIGHT;
   backlight_dev.metadata() = backlight_metadata;
   backlight_dev.mmio() = backlight_mmios;
+  backlight_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,lp8556"),
+  };
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('BACK');
 

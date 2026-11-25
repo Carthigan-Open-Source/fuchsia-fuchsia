@@ -76,17 +76,21 @@ zx::result<> PostInit::InitTouch() {
        .vid = PDEV_VID_GENERIC,
        .pid = PDEV_PID_GENERIC,
        .did = PDEV_DID_FOCALTOUCH,
-       .metadata = std::vector<fpbus::Metadata>{
-           {{
-               .id = fuchsia_hardware_input_focaltech::Metadata::kSerializableName,
-               .data = std::move(persisted_metadata.value()),
-           }},
-           {{
-               .id = std::to_string(DEVICE_METADATA_DISPLAY_PANEL_TYPE),
-               .data = std::vector<uint8_t>(
-                   reinterpret_cast<const uint8_t*>(&panel_type_),
-                   reinterpret_cast<const uint8_t*>(&panel_type_) + sizeof(panel_type_)),
-           }},
+       .metadata =
+           std::vector<fpbus::Metadata>{
+               {{
+                   .id = fuchsia_hardware_input_focaltech::Metadata::kSerializableName,
+                   .data = std::move(persisted_metadata.value()),
+               }},
+               {{
+                   .id = std::to_string(DEVICE_METADATA_DISPLAY_PANEL_TYPE),
+                   .data = std::vector<uint8_t>(
+                       reinterpret_cast<const uint8_t*>(&panel_type_),
+                       reinterpret_cast<const uint8_t*>(&panel_type_) + sizeof(panel_type_)),
+               }},
+           },
+       .properties = std::vector{
+           fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "focaltech,ft5726"),
        }});
 
   auto parents = std::vector{

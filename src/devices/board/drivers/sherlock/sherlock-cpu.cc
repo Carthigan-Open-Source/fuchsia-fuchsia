@@ -56,6 +56,9 @@ const fpbus::Node cpu_dev = []() {
   result.did() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_DID_GOOGLE_AMLOGIC_CPU;
   result.metadata() = cpu_metadata;
   result.mmio() = cpu_mmios;
+  result.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,amlogic-cpu"),
+  };
   return result;
 }();
 

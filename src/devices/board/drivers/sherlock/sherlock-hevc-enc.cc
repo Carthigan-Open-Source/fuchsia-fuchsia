@@ -87,6 +87,9 @@ static const fpbus::Node hevc_enc_dev = []() {
   dev.mmio() = sherlock_hevc_enc_mmios;
   dev.bti() = sherlock_hevc_enc_btis;
   dev.irq() = sherlock_hevc_enc_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,hevc-enc"),
+  };
   return dev;
 }();
 
