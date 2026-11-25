@@ -21,7 +21,7 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
-        "//src/lib/diagnostics/inspect/runtime/rust:lib",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/runtime/rust
+        "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:clap",

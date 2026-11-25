@@ -51,11 +51,7 @@ rustc_library("lib") {
   crate_name = "inspect_runtime"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics/inspect/rust/testing:*",
-    "//src/sys/pkg/bin/system-update-configurator:*",
-  ]
+  visibility = [ ":*" ]
   deps = []
   deps += [
     "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",

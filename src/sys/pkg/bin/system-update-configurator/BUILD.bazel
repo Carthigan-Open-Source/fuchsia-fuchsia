@@ -55,7 +55,7 @@ rustc_library(
     visibility = ["//src/sys/pkg/bin/grand-swd-binary:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.update.config:fuchsia.update.config_rust",
-        "//src/lib/diagnostics/inspect/runtime/rust:lib",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/runtime/rust
+        "//src/lib/diagnostics/inspect/runtime/rust",
         "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",

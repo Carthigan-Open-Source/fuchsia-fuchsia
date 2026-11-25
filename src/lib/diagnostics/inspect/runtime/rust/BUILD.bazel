@@ -17,6 +17,7 @@ load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library_group.bzl", "rustc_library_group")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
@@ -40,10 +41,8 @@ rustc_library(
     crate_name = "inspect_runtime",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
-    visibility = [
-        "//src/lib/diagnostics/inspect/rust/testing:__pkg__",
-        "//src/sys/pkg/bin/system-update-configurator:__pkg__",
-    ],
+    # Keep intra-package visibility explicit so bazel2gn emits `visibility = [ ":*" ]`.
+    visibility = [":__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
@@ -63,18 +62,19 @@ rustc_library(
     ] if current_build_target_api_level == "PLATFORM" or current_build_target_api_level == "HEAD" else []),
 )
 
-# The GN build uses `group("rust")` above the bazel2gn sentinel in BUILD.gn so
-# that GN dependents also get `//sdk/lib/inspect:client_includes`.
+# Mirrors GN `group("rust")` above the bazel2gn sentinel in BUILD.gn,
+# forwarding `:lib` together with `//sdk/lib/inspect:client_includes`.
 # `visibility = ["//:__subpackages__"]` matches `find_rdeps.sh`
 # `per_target_recommended_visibility` for a globally-used library (107 callers
 # across 21 areas) while satisfying `visibility_audit` (which forbids
 # `"//visibility:public"` outside `//build/bazel_sdk` and top-level area
 # wildcards).
 # @bazel2gn:skip
-alias(
+rustc_library_group(
     name = "rust",
-    actual = ":lib",
+    aspect_hints = ["//sdk/lib/inspect:client_includes"],
     visibility = ["//:__subpackages__"],
+    deps = [":lib"],
 )
 
 # Exposes `:lib` without `//sdk/lib/inspect:client_includes`, matching
@@ -176,7 +176,7 @@ rustc_binary(
     deps = [
         ":inspect_test_component_config_bindings",
         # GN depends on the default `//src/lib/diagnostics/inspect/runtime/rust`
-        # (:rust) group; Bazel uses the same-package `:rust` alias.
+        # (:rust) group; Bazel uses the same-package `:rust` rustc_library_group.
         ":rust",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/runtime/rust
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fuchsia",
