@@ -27,7 +27,6 @@ group("tests") {
     "//src/developer/remote-control/fdomain-uart-driver:tests",
     "//src/developer/remote-control/identify-host:tests",
     "//src/developer/remote-control/runner:tests",
-    "//src/developer/remote-control/test:fdomain-connection-test",
   ]
 }
 

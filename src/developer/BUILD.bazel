@@ -33,5 +33,7 @@ test_suite(
     tests = [
         "//src/developer/forensics/crasher/cpp:tests",
         "//src/developer/forensics/crasher/rust:rust_crasher_tests",
+        "//src/developer/remote-control/fdomain-uart-driver:tests",
+        "//src/developer/remote-control/test:tests",
     ],
 )
