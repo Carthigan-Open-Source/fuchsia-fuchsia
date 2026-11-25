@@ -54,6 +54,7 @@ test_suite(
         "//src/sys/test_manager/tests/test_data:debug-data-test_test",
         "//src/sys/test_runners:test-runner-test-lib-unit-tests",
         "//src/sys/test_runners:test-runner-unit-tests",
+        "//src/sys/test_runners/gtest:tests",
         "//src/sys/test_runners/gunit:tests",
         "//src/sys/test_runners/gunit/tests",
         "//src/sys/test_runners/lib_loader_cache:lib_loader_runner_cache_unit_tests",

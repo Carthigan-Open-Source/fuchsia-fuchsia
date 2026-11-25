@@ -8,7 +8,9 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -16,8 +18,15 @@ load(
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":gtest-runner-tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
 
 exports_files(
     [
@@ -116,6 +125,7 @@ rustc_test(
     crate_features = ["gtest"],
     # Sets GN output_name via bazel2gn to match the original with_unit_tests binary name.
     crate_name = "gtest_runner_bin_test",
+    tags = ["manual"],
     deps = [
         "//src/sys/test_runners:test_lib",
         "//third_party/rust_crates/vendor:assert_matches",
@@ -231,4 +241,45 @@ fx_component(
     compiled_manifest = ":zxtest-runner-component_manifest",
     visibility = ["//src/sys/test_manager:__pkg__"],
     deps = [":gtest_packaged_bin"],
+)
+
+fx_packaged_binary(
+    name = "gtest_bin_test_packaged_bin",
+    testonly = True,
+    binary = ":gtest_bin_test",
+    binary_name = "gtest_runner_bin_test",
+)
+
+fx_component_manifest(
+    name = "gtest-runner-tests_manifest",
+    testonly = True,
+    component_name = "gtest-runner-tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/gtest_runner_bin_test.cml",
+)
+
+fx_test_component(
+    name = "gtest-runner-tests_component",
+    compiled_manifest = ":gtest-runner-tests_manifest",
+    deps = [
+        ":gtest_bin_test_packaged_bin",
+        "//src/sys/test_runners/gtest/test_data:gtest_all_bins",
+    ],
+)
+
+fx_package(
+    name = "gtest-runner-tests_package",
+    package_name = "gtest-runner-tests",
+    components = ["//src/sys/test_runners/lib_loader_cache:lib_loader_runner_cache_cmp"],
+    test_components = [":gtest-runner-tests_component"],
+)
+
+fx_test(
+    name = "gtest-runner-tests",
+    package = ":gtest-runner-tests_package",
 )

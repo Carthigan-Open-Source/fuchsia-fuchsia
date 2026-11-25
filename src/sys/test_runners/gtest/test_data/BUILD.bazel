@@ -210,6 +210,75 @@ fx_cc_test_binary(
 )
 
 fx_packaged_binary(
+    name = "death_gtest_packaged_bin",
+    testonly = True,
+    binary = ":death_gtest",
+    binary_name = "death_gtest",
+)
+
+fx_packaged_binary(
+    name = "echo_gtest_client_packaged_bin",
+    testonly = True,
+    binary = ":echo_gtest_client",
+    binary_name = "echo_gtest_client",
+)
+
+fx_packaged_binary(
+    name = "gtest_huge_runner_example_packaged_bin",
+    testonly = True,
+    binary = ":gtest_huge_runner_example",
+    binary_name = "gtest_huge_runner_example",
+)
+
+fx_packaged_binary(
+    name = "gtest_runner_no_tests_packaged_bin",
+    testonly = True,
+    binary = ":gtest_runner_no_tests",
+    binary_name = "gtest_runner_no_tests",
+)
+
+fx_packaged_binary(
+    name = "gtest_runner_sample_tests_packaged_bin",
+    testonly = True,
+    binary = ":gtest_runner_sample_tests",
+    binary_name = "gtest_runner_sample_tests",
+)
+
+fx_packaged_binary(
+    name = "gtest_runner_test_with_custom_args_packaged_bin",
+    testonly = True,
+    binary = ":gtest_runner_test_with_custom_args",
+    binary_name = "gtest_runner_test_with_custom_args",
+)
+
+fx_packaged_binary(
+    name = "gtest_runner_test_with_environ_packaged_bin",
+    testonly = True,
+    binary = ":gtest_runner_test_with_environ",
+    binary_name = "gtest_runner_test_with_environ",
+)
+
+# Synced manually with GN `group("gtest_all_bins")` in BUILD.gn (`bazel2gn`
+# does not translate `filegroup` or `fx_packaged_binary`).
+# LINT.IfChange(gtest_all_bins)
+# @bazel2gn:skip
+filegroup(
+    name = "gtest_all_bins",
+    testonly = True,
+    srcs = [
+        ":death_gtest_packaged_bin",
+        ":echo_gtest_client_packaged_bin",
+        ":gtest_huge_runner_example_packaged_bin",
+        ":gtest_runner_no_tests_packaged_bin",
+        ":gtest_runner_sample_tests_packaged_bin",
+        ":gtest_runner_test_with_custom_args_packaged_bin",
+        ":gtest_runner_test_with_environ_packaged_bin",
+    ],
+    visibility = ["//src/sys/test_runners/gtest:__pkg__"],
+)
+# LINT.ThenChange(BUILD.gn:gtest_all_bins)
+
+fx_packaged_binary(
     name = "gunit_huge_runner_example_packaged_bin",
     testonly = True,
     binary = ":gunit_huge_runner_example",

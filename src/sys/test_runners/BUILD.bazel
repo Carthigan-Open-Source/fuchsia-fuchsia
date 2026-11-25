@@ -74,6 +74,7 @@ exports_files(
         "//src/sys/pkg/tests/system-update-committer:__pkg__",
         "//src/sys/run_test_suite:__subpackages__",
         "//src/sys/test_manager/debug_data_processor:__pkg__",
+        "//src/sys/test_runners/gtest:__pkg__",
         "//src/sys/test_runners/gunit:__pkg__",
         "//src/virtualization/bin/vmm/device:__pkg__",
         "//zircon/system/ulib/debugdata/test:__pkg__",

@@ -85,8 +85,15 @@ fuchsia_unittest_component("zxtest_env_setup_failure_component") {
   deps = [ ":zxtest_env_setup_failure" ]
 }
 
+# Retained in BUILD.gn for `//src/sys/test_runners/gtest:gtest-runner-tests`
+# (`bazel2gn` does not translate `filegroup`).
+# LINT.IfChange(gtest_all_bins)
 group("gtest_all_bins") {
   testonly = true
+  visibility = [
+    ":*",
+    "//src/sys/test_runners/gtest:*",
+  ]
   deps = [
     ":death_gtest",
     ":echo_gtest_client",
@@ -97,6 +104,8 @@ group("gtest_all_bins") {
     ":gtest_runner_test_with_environ",
   ]
 }
+
+# LINT.ThenChange(BUILD.bazel:gtest_all_bins)
 
 # Retained in BUILD.gn for `//src/sys/test_runners/gunit:gunit-runner-tests`
 # (`bazel2gn` does not translate `filegroup`).

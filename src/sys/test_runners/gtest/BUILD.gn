@@ -35,20 +35,10 @@ fuchsia_package("zxtest-runner") {
   deps = [ ":zxtest-runner-component" ]
 }
 
-# Retained in BUILD.gn because it depends on GN-only `test_data:gtest_all_bins`.
-fuchsia_unittest_package("gtest-runner-tests") {
-  deps = [
-    ":gtest_bin_test",
-    "test_data:gtest_all_bins",
-    "//src/sys/test_runners/lib_loader_cache:lib_loader_runner_cache_cmp",
-  ]
-  manifest = "meta/gtest_runner_bin_test.cml"
-}
-
 group("tests") {
   testonly = true
   deps = [
-    ":gtest-runner-tests",
+    ":gtest-runner-tests_package",
     "tests",
   ]
 }
@@ -323,4 +313,25 @@ fuchsia_component("zxtest-runner-component") {
     "//src/sys/test_manager:*",
   ]
   deps = [ ":gtest_bin" ]
+}
+
+fuchsia_component_manifest("gtest-runner-tests_manifest") {
+  testonly = true
+  component_name = "gtest-runner-tests"
+  manifest = "meta/gtest_runner_bin_test.cml"
+}
+
+fuchsia_test_component("gtest-runner-tests_component") {
+  cm_label = ":gtest-runner-tests_manifest"
+  deps = [
+    ":gtest_bin_test",
+    "//src/sys/test_runners/gtest/test_data:gtest_all_bins",
+  ]
+}
+
+fuchsia_test_package("gtest-runner-tests_package") {
+  package_name = "gtest-runner-tests-gn"
+  test_components = [ ":gtest-runner-tests_component" ]
+  deps =
+      [ "//src/sys/test_runners/lib_loader_cache:lib_loader_runner_cache_cmp" ]
 }
