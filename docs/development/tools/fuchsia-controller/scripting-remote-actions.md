@@ -36,13 +36,34 @@ The `Context` object is the main entry point for all Fuchsia controller
 interactions. It is responsible for creating and managing connections to Fuchsia
 devices and is the primary method for getting access to FIDL handles.
 
-When constructed, the `Context` object can take a dictionary of configuration
-key/value pairs, similar to the usage of [`ffx config`][ffx-config].
+When constructed directly, `Context` runs in `ffx --strict` mode and uses only
+the provided dictionary of [`ffx config`][ffx-config] key/value pairs. Pass
+`shared_data` (or `target.registered_targets`) for symbolic targets resolved
+from the registry, and `ssh.priv` for **any** SSH-backed target (required at
+construction time for IP address targets, and at connection time for symbolic
+targets resolved to an IP address):
+
+```python
+config = {
+    "shared_data": "/path/to/shared_data",
+    "ssh.priv": ["/path/to/fuchsia_ed25519"],
+    "log.dir": "/path/to/logs",
+    "log.level": "trace",
+}
+ctx = Context(config=config, target="nodename")
+```
+
+For non-strict contexts that use target discovery with a temporary isolate
+directory, use `Context.isolated(...)`:
 
 ```python
 config = { "log.dir": "/path/to/logs", "log.level": "trace" }
-ctx = Context(target="nodename", config=config)
+ctx = Context.isolated(target="nodename", config=config)
 ```
+
+To instead auto-detect the ambient `ffx` environment (in-tree `.fx-root` /
+`.fx-build-dir`, `fuchsia_env` config domain, or user/global `ffx` config), use
+`Context.detect(target="nodename", config=config)`.
 
 In most cases, a user must specify a target, which is the nodename of a Fuchsia
 device.

@@ -103,13 +103,13 @@ class InitTests(unittest.TestCase):
         autospec=True,
     )
     @mock.patch.object(
-        fuchsia_controller_py.Context,
-        "strict",
+        fuchsia_controller_py,
+        "Context",
         autospec=True,
     )
     def test_create_device_return(
         self,
-        mock_fc_context_strict: mock.Mock,
+        mock_fc_context: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_get_device_class: mock.Mock,
@@ -129,7 +129,7 @@ class InitTests(unittest.TestCase):
         )
 
         mock_get_device_class.assert_called_once()
-        mock_fc_context_strict.assert_called_once_with(
+        mock_fc_context.assert_called_once_with(
             config={
                 "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
@@ -156,13 +156,13 @@ class InitTests(unittest.TestCase):
         autospec=True,
     )
     @mock.patch.object(
-        fuchsia_controller_py.Context,
-        "strict",
+        fuchsia_controller_py,
+        "Context",
         autospec=True,
     )
     def test_create_device_using_device_ip_port(
         self,
-        mock_fc_context_strict: mock.Mock,
+        mock_fc_context: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_get_device_class: mock.Mock,
@@ -183,7 +183,7 @@ class InitTests(unittest.TestCase):
         )
 
         mock_get_device_class.assert_called_once()
-        mock_fc_context_strict.assert_called_once_with(
+        mock_fc_context.assert_called_once_with(
             config={
                 "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
@@ -216,13 +216,13 @@ class InitTests(unittest.TestCase):
         autospec=True,
     )
     @mock.patch.object(
-        fuchsia_controller_py.Context,
-        "strict",
+        fuchsia_controller_py,
+        "Context",
         autospec=True,
     )
     def test_create_device_using_device_usb(
         self,
-        mock_fc_context_strict: mock.Mock,
+        mock_fc_context: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_ffx_check_connection: mock.Mock,
         mock_ffx_run: mock.Mock,
@@ -246,7 +246,7 @@ class InitTests(unittest.TestCase):
 
         mock_get_device_class.assert_called_once()
         mock_ffx_run.assert_called_once()
-        mock_fc_context_strict.assert_called_once_with(
+        mock_fc_context.assert_called_once_with(
             config={
                 "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,

@@ -7,8 +7,10 @@
 import argparse
 import asyncio
 import json
+import os
 import pathlib
 import subprocess
+import sys
 from typing import Any
 
 import fidl_fuchsia_buildinfo as f_buildinfo
@@ -16,12 +18,25 @@ import fidl_fuchsia_developer_remotecontrol as f_remotecontrol
 from fuchsia_controller_py import Context
 
 
+def _user_ffx_config_path() -> pathlib.Path:
+    if sys.platform == "darwin":
+        base = pathlib.Path.home() / "Library/Preferences"
+    else:
+        base = pathlib.Path(
+            os.environ.get("XDG_CONFIG_HOME")
+            or pathlib.Path.home() / ".local/share"
+        )
+    return base / "Fuchsia/ffx/config/.ffx_user_config.json"
+
+
 def create_device_context(target: str | None = None) -> Context:
-    """Creates a Fuchsia Controller Context preserving user ffx connectivity config."""
-    user_cfg_path = (
-        pathlib.Path.home()
-        / ".local/share/Fuchsia/ffx/config/.ffx_user_config.json"
-    )
+    """Creates an isolated Context with explicit user ffx connectivity config.
+
+    Uses `Context.isolated()` instead of `Context.detect()` so standalone repro
+    scripts stay isolated from ambient build/workspace config while still
+    forwarding user connectivity settings from `.ffx_user_config.json`.
+    """
+    user_cfg_path = _user_ffx_config_path()
     config: dict[str, Any] = (
         json.loads(user_cfg_path.read_text()) if user_cfg_path.exists() else {}
     )
@@ -44,7 +59,7 @@ def create_device_context(target: str | None = None) -> Context:
             raise RuntimeError("No Fuchsia target found via `ffx target list`")
         target = chosen["nodename"]
 
-    return Context(target=target, config=config)
+    return Context.isolated(target=target, config=config)
 
 
 async def run_reproduction(target: str | None) -> None:

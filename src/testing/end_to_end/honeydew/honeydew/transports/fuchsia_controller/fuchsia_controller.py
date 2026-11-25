@@ -103,7 +103,7 @@ class FuchsiaController(transport.Transport):
                 self._target,
                 config,
             )
-            self.ctx = fuchsia_controller.Context.strict(
+            self.ctx = fuchsia_controller.Context(
                 config=config, target=self._target
             )
         except _CONTROLLER_ERRORS as err:

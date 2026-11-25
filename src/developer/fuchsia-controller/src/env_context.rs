@@ -108,6 +108,7 @@ pub struct EnvContext {
     lib_ctx: Weak<LibContext>,
     target_spec: TargetInfoQuery,
     device_connection: Mutex<Option<Arc<Connection>>>,
+    log_path: Option<PathBuf>,
     pub(crate) context: EnvironmentContext,
 }
 
@@ -238,8 +239,19 @@ impl EnvContext {
             }
             EnvMode::Detect => {
                 let current_dir = std::env::current_dir()?;
+                // Use `Subtool` instead of `Test` because `Test` refuses unisolated
+                // user/cache/shared_data paths and suppresses ambient environment
+                // variables, which defeats auto-detection. Note that `Subtool` also:
+                // - Honors `FFX_BIN` in `SdkRoot::from_paths(None)` before falling back to
+                //   searching from `invoked_exe_path()`.
+                // - Enables `get_analytics_path()` and may create missing ambient config/cache
+                //   directories via `create_dir_all`.
+                // - Loads build config (`<build_dir>/ffx-config.json` in-tree, or a
+                //   `fuchsia_env` domain's `build_config_path`) unsanitized, and may spawn
+                //   `ffx usb-driver --background` on connection when
+                //   `connectivity.usb_driver_autostart` defaults to `true`.
                 EnvironmentContext::detect(
-                    ExecutableKind::Test,
+                    ExecutableKind::Subtool,
                     runtime_args,
                     &current_dir,
                     env_path,
@@ -252,11 +264,23 @@ impl EnvContext {
             TargetInfoQuery::try_from(ffx_target::get_target_specifier(&context)?)?;
         if is_strict {
             check_strict_config(&context, &target_spec)?;
+        } else {
+            // Ensure the cache directory exists before registering `LOG_SINK` so a failure here
+            // cannot leak a logger subscription. A strict context has no cache directory because
+            // `$CACHE` cannot be resolved in strict mode.
+            let cache_path = context.get_cache_path()?;
+            std::fs::create_dir_all(&cache_path)?;
         }
+
         logging::init_logging(&context);
-        logging::LOG_SINK.add_log_output(&context)?;
+        let log_path = logging::LOG_SINK.add_log_output(&context)?;
         log::info!("Logging setup for EnvContext instance: {}", logging::log_id(&context));
 
+        // Note: `local_client_empty()` does not return `Err`, so constructing `device_connection`
+        // after `add_log_output` avoids spawning an FDomain client on invalid `log.dir`.
+        // Precondition: when `target_spec` is `TargetInfoQuery::First`, callers must run inside
+        // an active `fuchsia_async` / Tokio runtime (`local_client_empty` spawns a task and
+        // panics without one).
         let device_connection = if matches!(target_spec, TargetInfoQuery::First) {
             log::info!("No target specified. Creating local/testing FDomain.");
             Mutex::new(Some(Arc::new(Connection::from_fdomain_client(
@@ -265,13 +289,8 @@ impl EnvContext {
         } else {
             Mutex::new(None)
         };
-        // A strict context has no cache directory: `get_cache_path()` fails on a
-        // strict Test-kind context because `$CACHE` can't be resolved.
-        if !is_strict {
-            let cache_path = context.get_cache_path()?;
-            std::fs::create_dir_all(&cache_path)?;
-        }
-        Ok(Self { context, device_connection, target_spec, lib_ctx })
+
+        Ok(Self { context, device_connection, target_spec, lib_ctx, log_path })
     }
 
     async fn invariant_check(&self) -> Result<Arc<Connection>> {
@@ -463,7 +482,11 @@ impl EnvContext {
 impl Drop for EnvContext {
     fn drop(&mut self) {
         log::info!("Dropping EnvContext {}", logging::log_id(&self.context));
-        logging::LOG_SINK.remove_log_output(&self.context).expect("remove logger safely");
+        if let Some(log_path) = self.log_path.take()
+            && let Err(e) = logging::LOG_SINK.remove_log_output(&log_path)
+        {
+            log::warn!("Failed to remove logger for {}: {e}", log_path.display());
+        }
     }
 }
 
@@ -615,6 +638,17 @@ mod tests {
     }
 
     #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_strict_context_without_config() {
+        for config_json in [None, Some(String::new())] {
+            let env_ctx = EnvContext::new(Weak::new(), config_json, EnvMode::Strict).unwrap();
+            assert!(env_ctx.context.is_strict());
+            assert_eq!(env_ctx.target_spec, TargetInfoQuery::First);
+            assert!(env_ctx.log_path.is_none());
+            assert!(env_ctx.device_connection.lock().await.is_some());
+        }
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
     async fn test_strict_context_accepts_valid_configs() {
         let shared_data = tempfile::tempdir().unwrap();
         let shared_data_str = shared_data.path().to_str().unwrap();
@@ -723,5 +757,51 @@ mod tests {
                 .unwrap();
 
         assert_eq!(resolution.addr().unwrap().to_string(), "127.0.0.1:8022");
+    }
+
+    #[test]
+    fn test_env_context_drop_removes_log_output_and_ignores_missing_entry() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let config = json!({
+            "log.dir": log_dir.path().to_str().unwrap(),
+            "target.default": "usb:cid:42",
+        });
+        let expected_log_path = log_dir.path().join("fuchsia-controller.log");
+
+        let env_ctx =
+            EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict).unwrap();
+        assert_eq!(env_ctx.log_path.as_deref(), Some(expected_log_path.as_path()));
+        assert!(logging::LOG_SINK.contains_path(&expected_log_path));
+        drop(env_ctx);
+        assert!(!logging::LOG_SINK.contains_path(&expected_log_path));
+
+        // Dropping an `EnvContext` whose entry was already removed must not panic.
+        let env_ctx =
+            EnvContext::new(Weak::new(), Some(config.to_string()), EnvMode::Strict).unwrap();
+        logging::LOG_SINK.remove_log_output(&expected_log_path).unwrap();
+        drop(env_ctx);
+        assert!(!logging::LOG_SINK.contains_path(&expected_log_path));
+    }
+
+    #[test]
+    fn test_isolated_context_cache_failure_does_not_leak_log_output() {
+        let isolate_dir = tempfile::tempdir().unwrap();
+        // Place a regular file at `<isolate_dir>/cache` so `create_dir_all` fails.
+        std::fs::write(isolate_dir.path().join("cache"), b"not a dir").unwrap();
+        let log_dir = tempfile::tempdir().unwrap();
+        let config = json!({
+            "log.dir": log_dir.path().to_str().unwrap(),
+            "target.default": "usb:cid:42",
+        });
+        let expected_log_path = log_dir.path().join("fuchsia-controller.log");
+
+        let res = EnvContext::new(
+            Weak::new(),
+            Some(config.to_string()),
+            EnvMode::Isolated(isolate_dir.path().to_path_buf()),
+        );
+        assert!(res.is_err());
+        assert!(!logging::LOG_SINK.contains_path(&expected_log_path));
+        assert!(!expected_log_path.exists());
     }
 }

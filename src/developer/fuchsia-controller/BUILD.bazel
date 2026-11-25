@@ -98,6 +98,7 @@ rustc_staticlib(
         "//third_party/rust_crates/vendor:async-lock",
         "//third_party/rust_crates/vendor:camino",
         "//third_party/rust_crates/vendor:futures-lite",
+        "//third_party/rust_crates/vendor:libc",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:signal-hook",

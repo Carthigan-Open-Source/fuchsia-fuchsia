@@ -75,17 +75,23 @@ fuchsia-vendored-python -m venv /tmp/fc_venv
 
 ## Interactive & Standalone Script Example
 
-By default, `Context()` creates a temporary isolated `IsolateDir()`, which does
-not load `~/.local/share/Fuchsia/ffx/config/.ffx_user_config.json` and creates a
-local testing FDomain if `target=None`. When connecting to a live target (such
-as an emulator, SSH target, or USB/Cadmium device), pass an explicit `target`
-nodename/address and load `.ffx_user_config.json`:
+By default, `Context()` runs in ffx strict mode (`ffx --strict`): it uses only
+the explicitly provided `config` with no isolate directory or ambient
+environment lookups, and creates a local testing FDomain when `target=None`
+without `target.default` in `config`. For non-strict discovery with a temporary
+`IsolateDir`, use `Context.isolated()` (or `Context.detect()` to auto-detect the
+ambient `ffx` environment, though note `Context.detect()` reads ambient build
+and user config from the current working directory). The example below uses
+`Context.isolated()` so standalone scripts stay isolated from ambient build/repo
+state while explicitly forwarding `.ffx_user_config.json` settings:
 
 ```python
 import asyncio
 import json
+import os
 import pathlib
 import subprocess
+import sys
 from typing import Any
 
 from fuchsia_controller_py import Context
@@ -93,12 +99,20 @@ import fidl_fuchsia_buildinfo as f_buildinfo
 import fidl_fuchsia_developer_remotecontrol as f_remotecontrol
 
 
+def _user_ffx_config_path() -> pathlib.Path:
+    if sys.platform == "darwin":
+        base = pathlib.Path.home() / "Library/Preferences"
+    else:
+        base = pathlib.Path(
+            os.environ.get("XDG_CONFIG_HOME")
+            or pathlib.Path.home() / ".local/share"
+        )
+    return base / "Fuchsia/ffx/config/.ffx_user_config.json"
+
+
 def create_device_context(target: str | None = None) -> Context:
     """Creates a Context preserving user-level ffx connectivity settings."""
-    user_cfg_path = (
-        pathlib.Path.home()
-        / ".local/share/Fuchsia/ffx/config/.ffx_user_config.json"
-    )
+    user_cfg_path = _user_ffx_config_path()
     config: dict[str, Any] = (
         json.loads(user_cfg_path.read_text()) if user_cfg_path.exists() else {}
     )
@@ -121,7 +135,7 @@ def create_device_context(target: str | None = None) -> Context:
             raise RuntimeError("No Fuchsia target found via `ffx target list`")
         target = chosen["nodename"]
 
-    return Context(target=target, config=config)
+    return Context.isolated(target=target, config=config)
 
 
 async def main() -> None:

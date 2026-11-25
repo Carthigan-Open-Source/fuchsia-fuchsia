@@ -44,6 +44,27 @@ unsafe fn get_arc<T>(ptr: *const T) -> Arc<T> {
     unsafe { Arc::from_raw(ptr) }
 }
 
+/// Creates an environment context from optional UTF-8 JSON configuration `config_json`
+/// (may be null). `env_ctx` and `lib_ctx` must be non-null.
+///
+/// The `(strict, isolate_dir)` arguments select the [`EnvMode`]:
+///   - `(true, null)`: strict mode (`ffx --strict`), using only `config_json`.
+///   - `(false, non-null)`: isolated mode rooted at `isolate_dir` (must be non-empty UTF-8).
+///   - `(false, null)`: auto-detected ambient ffx environment mode.
+///   - `(true, non-null)`: invalid; returns `FcTransportStatus::INVALID_ARGS`.
+///
+/// Ownership and lifetime: on `FcTransportStatus::OK`, `*env_ctx` receives a newly created
+/// context that must be freed with [`destroy_ffx_env_context`]. `lib_ctx` must outlive the
+/// returned `EnvContext`.
+///
+/// Returns:
+///   - `FcTransportStatus::OK` on success (`*env_ctx` written).
+///   - `FcTransportStatus::INVALID_ARGS` if `env_ctx` or `lib_ctx` is null, `config_json` or
+///     `isolate_dir` is invalid UTF-8, `isolate_dir` is empty, or `strict` is `true` with a
+///     non-null `isolate_dir` (detail via [`ffx_get_last_error`] when `lib_ctx` is non-null).
+///   - `FcTransportStatus::INTERNAL` if constructing the `EnvContext` fails (detail via
+///     [`ffx_get_last_error`]).
+///   - `FcTransportStatus::INTERRUPTED` if interrupted before creation completes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn create_ffx_env_context(
     env_ctx: *mut *const EnvContext,
@@ -59,6 +80,10 @@ pub unsafe extern "C" fn create_ffx_env_context(
     let calling_thread = std::thread::current().id();
     let isolate_dir = match unsafe { isolate_dir.as_ref() } {
         Some(i) => match unsafe { CStr::from_ptr(i) }.to_str() {
+            Ok("") => {
+                lib.write_err(calling_thread, "isolate_dir must not be empty");
+                return FcTransportStatus::INVALID_ARGS;
+            }
             Ok(s) => Some(PathBuf::from(s)),
             Err(e) => {
                 lib.write_err(calling_thread, e);
@@ -901,6 +926,41 @@ mod test {
             destroy_ffx_env_context(env);
             destroy_ffx_lib_context(lib_ctx);
         }
+    }
+
+    #[test]
+    fn create_env_context_strict_null_config() {
+        let lib_ctx = testing_lib_context();
+        let mut env: *const EnvContext = std::ptr::null_mut();
+        // SAFETY: `env` is a valid out-pointer, `lib_ctx` is a valid context pointer allocated by
+        // `testing_lib_context`, and `config_json` and `isolate_dir` are null.
+        let status = unsafe {
+            create_ffx_env_context(&mut env, lib_ctx, std::ptr::null(), std::ptr::null(), true)
+        };
+        assert_eq!(status, FcTransportStatus::OK);
+        assert!(!env.is_null());
+        // SAFETY: `env` was allocated by `create_ffx_env_context` and `lib_ctx` by
+        // `testing_lib_context`; neither is used after destruction.
+        unsafe {
+            destroy_ffx_env_context(env);
+            destroy_ffx_lib_context(lib_ctx);
+        }
+    }
+
+    #[test]
+    fn create_env_context_rejects_empty_isolate_dir() {
+        let lib_ctx = testing_lib_context();
+        let empty_cstr = CString::new("").unwrap();
+        let mut env: *const EnvContext = std::ptr::null_mut();
+        // SAFETY: `env` is a valid out-pointer, `lib_ctx` is a valid context pointer allocated by
+        // `testing_lib_context`, and `empty_cstr` is a valid NUL-terminated C string.
+        let status = unsafe {
+            create_ffx_env_context(&mut env, lib_ctx, std::ptr::null(), empty_cstr.as_ptr(), false)
+        };
+        assert_eq!(status, FcTransportStatus::INVALID_ARGS);
+        assert!(env.is_null());
+        // SAFETY: `lib_ctx` was allocated by `testing_lib_context` and is not used after this.
+        unsafe { destroy_ffx_lib_context(lib_ctx) };
     }
 
     #[test]

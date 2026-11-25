@@ -55,8 +55,21 @@ _Static_assert(sizeof(long) >= sizeof(fc_status_t));  // NOLINT
 
 extern void create_ffx_lib_context(ffx_lib_context_t** ctx);
 
-// Creates an environment context from `config_json`. If `strict` is true, the context runs in
-// ffx strict mode, as `ffx --strict` does, and `isolate_dir` must be null.
+// Creates an environment context from optional UTF-8 JSON configuration `config_json`
+// (may be NULL). `env_ctx` and `lib_ctx` must be non-NULL.
+//
+// The `(strict, isolate_dir)` arguments select the environment mode:
+//   - `(true, NULL)`: strict mode (`ffx --strict`), using only `config_json`.
+//   - `(false, non-NULL)`: isolated mode rooted at `isolate_dir` (must be non-empty UTF-8).
+//   - `(false, NULL)`: auto-detected ambient ffx environment mode.
+//   - `(true, non-NULL)`: invalid; returns `FC_ERR_INVALID_ARGS`.
+//
+// Ownership and lifetime: on `FC_OK`, `*env_ctx` receives a newly created context that must be
+// destroyed with `destroy_ffx_env_context`. `lib_ctx` must outlive the returned context.
+//
+// Returns `FC_OK` on success, `FC_ERR_INVALID_ARGS` on null required pointers / invalid UTF-8 /
+// empty `isolate_dir` / invalid mode arguments, `FC_ERR_INTERNAL` on context initialization
+// failure (details via `ffx_get_last_error`), or `FC_ERR_INTERRUPTED` if interrupted.
 extern fc_status_t create_ffx_env_context(ffx_env_context_t** env_ctx, ffx_lib_context_t* lib_ctx,
                                           const char* config_json, const char* isolate_dir,
                                           bool strict);

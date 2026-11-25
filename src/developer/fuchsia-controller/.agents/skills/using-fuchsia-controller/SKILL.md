@@ -126,12 +126,18 @@ Before connecting to a protocol, identify the component moniker exposing it.
     `Context(target=None)` initializes an empty local testing FDomain and causes
     `connect_remote_control_proxy()` / `connect_device_proxy()` to fail with
     `RuntimeError: no device has been specified for this Context`.
-2.  **Preserve `~/.local/share/Fuchsia/ffx/config/.ffx_user_config.json`**:
-    `Context()` defaults to an isolated `IsolateDir()`, which ignores user-level
-    `ffx` settings such as USB/Cadmium connectivity (`connectivity.enable_usb`,
-    `connectivity.usb_socket_path`) or manual targets (`targets.manual`). Always
-    load `.ffx_user_config.json` (stripping any conflicting `target.default`
-    key) into `Context(target=target, config=config)`.
+2.  **Choose the right `Context` mode**: `Context()` runs in ffx strict mode by
+    default, so symbolic targets require `shared_data` or
+    `target.registered_targets`, and `ssh.priv` is required for any SSH-backed
+    target (at creation time for IP targets, and at connection time for symbolic
+    targets resolving to an IP address). For standalone scripting with
+    discovery, `Context.isolated()` creates a temporary `IsolateDir()`, which
+    ignores user-level `ffx` settings such as USB/Cadmium connectivity
+    (`connectivity.enable_usb`, `connectivity.usb_socket_path`) or manual
+    targets (`targets.manual`). Load `.ffx_user_config.json` (stripping any
+    conflicting `target.default` key) into `Context.isolated(target=target,
+    config=config)`, or use `Context.detect(target=target)` to auto-detect the
+    ambient `ffx` environment.
 
 ### Template
 

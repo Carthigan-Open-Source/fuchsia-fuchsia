@@ -191,9 +191,9 @@ class Socket(BaseHandle):
 class IsolateDir:
     """Fuchsia controller Isolate Directory.
 
-    Represents an Isolate Directory path to be used by the fuchsia controller
-    Context object. This object cleans up the Isolate Directory (if it exists)
-    once it goes out of scope.
+    Represents an Isolate Directory path to be used with `Context.isolated()`.
+    This object cleans up the Isolate Directory (if it exists) once it goes out
+    of scope.
     """
 
     def __init__(self, dir: str | None = None) -> None:
@@ -205,6 +205,40 @@ class IsolateDir:
         The IsolateDir will create it upon initialization.
         """
         return fuchsia_controller_internal.isolate_dir_get_path(self._handle)
+
+
+def _serialize_context_config(
+    config: dict[str, Any] | None, target: str | None
+) -> str | None:
+    """Validates `config` and `target` and serializes runtime config to JSON."""
+    if config is not None and not isinstance(config, dict):
+        raise TypeError(
+            f"`config` must be a dict or None, got {type(config).__name__}"
+        )
+    if target is not None:
+        if not isinstance(target, str):
+            raise TypeError(
+                f"`target` must be a str or None, got {type(target).__name__}"
+            )
+        if config is not None:
+            maybe_target = None
+            if "target.default" in config:
+                maybe_target = config["target.default"]
+            if maybe_target is None and "target" in config:
+                if isinstance(config["target"], dict):
+                    if "default" in config["target"]:
+                        maybe_target = config["target"]["default"]
+                else:
+                    maybe_target = config["target"]
+            if maybe_target is not None:
+                raise RuntimeError(
+                    f"Context `target` parameter set to '{target}', but "
+                    f"config also contains 'target' / 'target.default' value set to '{maybe_target}'. You must only specify one"
+                )
+        config = {
+            k: v for k, v in (config or {}).items() if k != "target.default"
+        } | {"target.default": target}
+    return json.dumps(config, allow_nan=False) if config is not None else None
 
 
 class Context:
@@ -219,76 +253,188 @@ class Context:
     def __init__(
         self,
         config: dict[str, Any] | None = None,
-        isolate_dir: IsolateDir | None = None,
+        *,
         target: str | None = None,
     ) -> None:
-        if isolate_dir is None:
-            isolate_dir = IsolateDir()
-        self._create(config, isolate_dir, target, strict=False)
-
-    @classmethod
-    def strict(
-        cls,
-        config: dict[str, Any],
-        target: str | None = None,
-    ) -> Self:
-        """Creates a context that runs in ffx strict mode, as `ffx --strict` does.
+        """Creates a context in ffx strict mode, as `ffx --strict` does.
 
         The context uses only `config`, with no isolate directory, and resolves
         target names and serial numbers (`id:<serial>`) from the target
-        registry instead of discovering them. Environment variable and
-        disallowed macro expansions (e.g. `$HOME`) in `config` values are
-        rejected.
+        registry instead of discovering them. Environment variable expansions
+        and disallowed built-in macros (e.g. `$HOME`, `$CACHE`) in `config`
+        values are rejected. In strict mode, only `$SHARED_DATA` expands (when
+        `shared_data` is set in `config`); `$BUILD_DIR` and
+        `$FIND_WORKSPACE_ROOT` pass validation without error but evaluate as
+        unset (`None`).
+
+        For non-strict contexts, use `Context.isolated` (backed by an
+        `IsolateDir`) or `Context.detect` (auto-detecting the ambient ffx
+        environment). Call `close()` when finished to release the underlying
+        handle promptly.
 
         Args:
-            config: ffx configuration as a dictionary of dotted keys and/or
-                nested dictionaries. Must set `shared_data` or
+            config: Optional ffx configuration as a dictionary of dotted keys
+                and/or nested dictionaries. Must set `shared_data` or
                 `target.registered_targets` when connecting to a symbolic target
-                (nodename or `id:<serial>`), and must set a non-empty `ssh.priv`
-                when connecting to an IP address target. Must not also specify
-                `target` / `target.default` if `target` is provided.
-            target: The target to connect to. If `None`, uses `target.default`
-                from `config`, or creates a local/testing context if unset.
+                (nodename or `id:<serial>`). Must set a non-empty `ssh.priv` at
+                construction time when connecting to an IP address target, and
+                at connection time for *any* SSH-backed target (including a
+                symbolic target resolved from the registry to an IP address).
+                Values must be finite, JSON-serializable objects. Must not also
+                specify `target` / `target.default` if `target` is provided.
+            target: Optional keyword-only target specifier to connect to. If
+                `None`, uses `target.default` from `config`, or creates a
+                local/testing context with no connected target if unset.
+                Passing `""` also creates a local/testing context.
 
         Raises:
-            TypeError: `config` is missing or not a dictionary.
+            TypeError: `config` is not a dict or `None`, `config` contains
+                non-JSON-serializable values, or `target` is not a `str` or
+                `None`.
+            ValueError: `config` contains `NaN`, `Infinity`, or circular
+                references.
             RuntimeError: `config` is missing required settings, contains
                 invalid or conflicting values, uses disallowed variable
                 expansions, or specifies a target when `target` is also given.
+            FcTransportStatus: Transport-layer context initialization error.
+            KeyboardInterrupt: Context initialization was interrupted.
         """
+        config_json = _serialize_context_config(config, target)
+        self._create(config_json, None, strict=True)
+
+    @classmethod
+    def isolated(
+        cls,
+        config: dict[str, Any] | None = None,
+        *,
+        isolate_dir: IsolateDir | None = None,
+        target: str | None = None,
+    ) -> Self:
+        """Creates a non-strict context rooted in an `IsolateDir`.
+
+        Unlike strict mode, an isolated context resolves targets using discovery
+        and expands built-in directory macros (`$CACHE`, `$DATA`, `$CONFIG`,
+        `$RUNTIME`, `$SHARED_DATA`) rooted under `isolate_dir`. Note that
+        process environment variables (e.g. `$FUCHSIA_SSH_KEY`, `$HOME` when
+        set) still come from the host environment, and ancestor `fuchsia_env`
+        config domains still supply both default overrides and build-level
+        configuration (`ConfigLevel::Build`, loaded without sanitization from
+        the domain's `build_config_path`). This method creates a cache
+        directory inside `isolate_dir` and may open a log file there.
+
+        Args:
+            config: Optional ffx configuration as a dictionary of dotted keys
+                and/or nested dictionaries. Values must be finite,
+                JSON-serializable objects. Must not also specify `target` /
+                `target.default` if `target` is provided.
+            isolate_dir: Optional keyword-only isolate directory to use. If
+                `None`, a new temporary `IsolateDir` is created on disk and
+                cleaned up when `close()` is called or the context is
+                garbage-collected.
+            target: Optional keyword-only target specifier to connect to. If
+                `None`, uses `target.default` from `config` or falls back to
+                `$FUCHSIA_DEVICE_ADDR` / `$FUCHSIA_NODENAME`; if those are also
+                unset, creates a local/testing context with no connected target.
+                Passing `""` forces a local/testing context without consulting
+                environment variables.
+
+        Returns:
+            A new isolated `Context` holding a reference to `isolate_dir`. Call
+            `close()` when finished to release the underlying handle and
+            `IsolateDir` reference promptly.
+
+        Raises:
+            TypeError: `config` is not a dict or `None`, `config` contains
+                non-JSON-serializable values, `target` is not a `str` or
+                `None`, or `isolate_dir` is not an `IsolateDir` or `None`.
+            ValueError: `config` contains `NaN`, `Infinity`, or circular
+                references.
+            OSError: Creating the default temporary `IsolateDir` fails.
+            RuntimeError: `config` contains invalid or conflicting values, or
+                specifies a target when `target` is also given.
+            FcTransportStatus: Transport-layer context initialization error.
+            KeyboardInterrupt: Context initialization was interrupted.
+        """
+        if isolate_dir is not None and not isinstance(isolate_dir, IsolateDir):
+            raise TypeError(
+                f"`isolate_dir` must be an IsolateDir or None, got {type(isolate_dir).__name__}"
+            )
+        config_json = _serialize_context_config(config, target)
+        if isolate_dir is None:
+            isolate_dir = IsolateDir()
         context = cls.__new__(cls)
-        context._create(config, None, target, strict=True)
+        context._create(config_json, isolate_dir, strict=False)
+        return context
+
+    @classmethod
+    def detect(
+        cls,
+        config: dict[str, Any] | None = None,
+        *,
+        target: str | None = None,
+    ) -> Self:
+        """Creates a non-strict context by auto-detecting the ffx environment.
+
+        Searches upward from the current working directory for `fuchsia_env`
+        config domains or in-tree `.fx-root` / `.fx-build-dir` files and loads
+        ambient user/build/global ffx configuration and process environment
+        variables, matching how `ffx` runs without `--strict` or
+        `--isolate-dir`.
+
+        Security & side effects: This call may create missing ambient config,
+        cache, and log directories under the user's XDG/home paths. Build config
+        (`<build_dir>/ffx-config.json` in-tree, or a `fuchsia_env` domain's
+        `build_config_path`) is loaded without sanitization and can override any
+        key, including `sdk.root`, `sdk.overrides`, `log.dir`, `ssh.priv`, and
+        `ssh.auth-sock`. In addition, when target connections use discovery with
+        `connectivity.usb_driver_autostart` enabled (the default), `ffx` may
+        launch `ffx usb-driver --background` using `$FFX_BIN` or the detected
+        build directory binary. Pass
+        `config={"connectivity.usb_driver_autostart": False}` to disable
+        autostart, and avoid `Context.detect()` from untrusted working
+        directories or in hermetic CI/test environments (prefer strict
+        `Context()` there).
+
+        Args:
+            config: Optional ffx configuration overrides as a dictionary of
+                dotted keys and/or nested dictionaries. Values must be finite,
+                JSON-serializable objects. Must not also specify `target` /
+                `target.default` if `target` is provided.
+            target: Optional keyword-only target specifier to connect to. If
+                `None`, checks runtime `config` (`target.default`) and then the
+                default `$FUCHSIA_DEVICE_ADDR` / `$FUCHSIA_NODENAME` environment
+                variables; stateful `target.default` entries in user
+                (`.ffx_user_config.json`), build, or global config files are
+                *not* consulted. Passing `""` forces a local/testing context
+                with no connected target.
+
+        Returns:
+            A new auto-detected `Context`. Call `close()` when finished to
+            release the underlying handle promptly.
+
+        Raises:
+            TypeError: `config` is not a dict or `None`, `config` contains
+                non-JSON-serializable values, or `target` is not a `str` or
+                `None`.
+            ValueError: `config` contains `NaN`, `Infinity`, or circular
+                references.
+            RuntimeError: `config` contains invalid or conflicting values, the
+                ambient environment fails to initialize, or `config` specifies a
+                target when `target` is also given.
+            FcTransportStatus: Transport-layer context initialization error.
+            KeyboardInterrupt: Context initialization was interrupted.
+        """
+        config_json = _serialize_context_config(config, target)
+        context = cls.__new__(cls)
+        context._create(config_json, None, strict=False)
         return context
 
     def _create(
         self,
-        config: dict[str, Any] | None,
+        config_json: str | None,
         isolate_dir: IsolateDir | None,
-        target: str | None,
         strict: bool,
     ) -> None:
-        if strict and config is None:
-            raise TypeError("`config` is required for a strict context")
-        if config is not None and not isinstance(config, dict):
-            raise TypeError("`config` must be a dictionary")
-        if target is not None:
-            if config is not None:
-                maybe_target = None
-                if "target.default" in config:
-                    maybe_target = config["target.default"]
-                elif "target" in config:
-                    if isinstance(config["target"], dict):
-                        if "default" in config["target"]:
-                            maybe_target = config["target"]["default"]
-                    else:
-                        maybe_target = config["target"]
-                if maybe_target is not None:
-                    raise RuntimeError(
-                        f"Context `target` parameter set to '{target}', but "
-                        f"config also contains 'target' / 'target.default' value set to '{maybe_target}'. You must only specify one"
-                    )
-            config = (config or {}) | {"target.default": target}
-        config_json = json.dumps(config) if config is not None else None
         self._handle = fuchsia_controller_internal.context_create(
             config_json,
             isolate_dir.directory() if isolate_dir is not None else None,
@@ -318,11 +464,14 @@ class Context:
     def config_get_string(self, key: str) -> str | None:
         """Looks up a string from the context's config environment.
 
-        This is the same config that ffx uses. For a strict context, only the
-        explicit config passed to `Context.strict` (plus ffx defaults without
-        variable expansion) is consulted. Otherwise, if there is an IsolateDir
-        in use, the config is derived from there, else it is autodetected using
-        the same mechanism as ffx.
+        This is the same config that ffx uses. For a default (strict) context,
+        only the explicit config passed to `Context` (plus ffx defaults without
+        environment-variable expansion; only `$SHARED_DATA` expands when
+        `shared_data` is set in `config`, while `$BUILD_DIR` and
+        `$FIND_WORKSPACE_ROOT` pass validation as unset) is consulted. For
+        `Context.isolated`, the config is derived from the `IsolateDir`. For
+        `Context.detect`, the config is autodetected using the same mechanism as
+        ffx.
 
         Returns:
             The string value iff the key points to an existing value in the
@@ -438,8 +587,12 @@ class Context:
         return (Socket(left), Socket(right))
 
     def close(self) -> None:
-        """Releases the underlying handle."""
+        """Releases the underlying handle and any owned isolate directory reference."""
+        # Release `_handle` before `_directory` so the Rust `EnvContext` (and
+        # any log file handle opened inside the isolate directory) is dropped
+        # before `IsolateDir` cleans up the directory on disk.
         self._handle = None
+        self._directory = None
 
 
 class Channel(BaseHandle):

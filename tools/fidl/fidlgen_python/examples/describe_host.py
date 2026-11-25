@@ -27,7 +27,7 @@ async def main() -> None:
     # [START describe_host_function]
     # Return information about a Fuchsia target.
     async def describe_host(target_ip: str) -> str:
-        ctx = Context(
+        ctx = Context.isolated(
             target=target_ip,
         )
         remote_control_proxy = f_remote_control.RemoteControlClient(

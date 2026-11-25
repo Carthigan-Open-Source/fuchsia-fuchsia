@@ -89,7 +89,7 @@ class FfxConfigData:
 
         Returns:
             Nested configuration dictionary suitable for `ffx --strict -c`
-            and `fuchsia_controller.Context.strict`.
+            and `fuchsia_controller.Context`.
         """
 
         def set_nested(d: dict[str, Any], key_path: str, value: Any) -> None:

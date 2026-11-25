@@ -445,7 +445,7 @@ def connect_discovery(
     """Connects to the driver development manager on a Fuchsia target."""
     from fuchsia_controller_py import Context
 
-    context = Context(config=config, target=target)
+    context = Context.isolated(config=config, target=target)
     channel = context.connect_device_proxy(moniker, capability)
     return FidlNodeDiscovery(fdd.ManagerClient(channel), context.channel_create)
 

@@ -8,7 +8,9 @@ use logging::{FfxLog, FfxLogSink, FormatOpts, LogSinkTrait, TargetsFilter};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Once, RwLock};
 
 static INIT_LOGGER: Once = Once::new();
@@ -112,36 +114,39 @@ impl MultiFileLogger {
         Self { sinks: Arc::default() }
     }
 
-    pub fn add_log_output(&self, ctx: &EnvironmentContext) -> Result<()> {
+    pub fn add_log_output(&self, ctx: &EnvironmentContext) -> Result<Option<PathBuf>> {
         // DO NOT RUN THIS AFTER GETTING THE LOCK.
         let log_dir = if ctx.is_strict() {
             match strict_log_dir(ctx)? {
                 Some(l) => l,
                 // In strict mode, omitting `log.dir` is expected when file logging is unused.
-                None => return Ok(()),
+                None => return Ok(None),
             }
         } else {
             match log_dir(ctx) {
+                Ok(l) if l.as_os_str().is_empty() => {
+                    anyhow::bail!("`{LOG_DIR}` path must not be empty");
+                }
                 Ok(l) => l,
                 // If no log dir has been set then no logging will happen.
                 Err(e) => {
                     eprintln!(">>> WARNING <<< logging is not enabled for this context: {e:?}");
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         };
         let log_path = log_path_for_dir(log_dir.clone());
         // The above code queries the config, which logs, so do not use the config after acquiring
         // the lock, else it will deadlock.
-        let mut sinks = self.sinks.write().unwrap();
+        let mut sinks = self.sinks.write().unwrap_or_else(|e| e.into_inner());
         match sinks.entry(log_path.clone()) {
             Entry::Vacant(e) => {
                 std::fs::create_dir_all(&log_dir)?;
-                let log_file = OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(log_path)
-                    .context("opening log file")?;
+                let mut options = OpenOptions::new();
+                options.append(true).create(true);
+                #[cfg(unix)]
+                options.custom_flags(libc::O_NOFOLLOW);
+                let log_file = options.open(&log_path).context("opening log file")?;
                 let logger_impl = FfxLogSink::new(Arc::new(Mutex::new(log_file))).boxed();
                 let logger = LogSinkSubscription::new(logger_impl, ctx);
                 e.insert(logger);
@@ -150,51 +155,34 @@ impl MultiFileLogger {
                 e.get_mut().subscribe();
             }
         }
-        Ok(())
+        Ok(Some(log_path))
     }
 
-    pub fn remove_log_output(&self, ctx: &EnvironmentContext) -> Result<()> {
-        // DO NOT RUN THIS AFTER GETTING THE LOCK.
-        let log_dir = if ctx.is_strict() {
-            match strict_log_dir(ctx) {
-                Ok(Some(l)) => l,
-                Ok(None) | Err(_) => return Ok(()),
-            }
-        } else {
-            match log_dir(ctx) {
-                Ok(l) => l,
-                Err(_) => return Ok(()),
-            }
-        };
-        let log_path = log_path_for_dir(log_dir);
-        let mut sinks = self.sinks.write().unwrap();
-        // The above code queries the config, which logs, so do not use the config after acquiring
-        // the lock, else it will deadlock.
-        match sinks.entry(log_path.clone()) {
-            Entry::Vacant(_) => Err(anyhow::anyhow!(
+    pub fn remove_log_output(&self, log_path: &Path) -> Result<()> {
+        let mut sinks = self.sinks.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = sinks.get_mut(log_path) else {
+            return Err(anyhow::anyhow!(
                 "Attempted to remove non-existent logger for path {}",
                 log_path.display()
-            )),
-            Entry::Occupied(mut e) => {
-                if e.get_mut().unsubscribe() == 0 {
-                    e.remove();
-                }
-                Ok(())
-            }
+            ));
+        };
+        if entry.unsubscribe() == 0 {
+            sinks.remove(log_path);
         }
+        Ok(())
     }
 }
 
 impl LogSinkTrait for MultiFileLogger {
     fn write_record(&self, opts: &FormatOpts, record: &log::Record<'_>) {
-        let sinks = self.sinks.read().unwrap();
+        let sinks = self.sinks.read().unwrap_or_else(|e| e.into_inner());
         for (_, sink) in sinks.iter() {
             sink.write_record(opts, record)
         }
     }
 
     fn flush(&self) {
-        let sinks = self.sinks.read().unwrap();
+        let sinks = self.sinks.read().unwrap_or_else(|e| e.into_inner());
         for (_, sink) in sinks.iter() {
             sink.flush()
         }
@@ -207,6 +195,12 @@ mod tests {
     use ffx_config::ConfigMap;
     use ffx_config::environment::ExecutableKind;
     use tempfile;
+
+    impl MultiFileLogger {
+        pub(crate) fn contains_path(&self, log_path: &Path) -> bool {
+            self.sinks.read().unwrap_or_else(|e| e.into_inner()).contains_key(log_path)
+        }
+    }
 
     struct NothingLogger;
 
@@ -235,14 +229,16 @@ mod tests {
         );
         let ctx = EnvironmentContext::strict(ExecutableKind::Test, config).unwrap();
         let logger = MultiFileLogger::new();
-        logger.add_log_output(&ctx).unwrap();
+        let log_path = logger.add_log_output(&ctx).unwrap().unwrap();
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 1);
         let mut expect = PathBuf::from(log_dir.path());
         expect.push("fuchsia-controller");
         expect.set_extension("log");
+        assert_eq!(log_path, expect);
         assert_eq!(logger.sinks.read().unwrap().keys().next().unwrap(), &expect);
         // Adding to the same path shouldn't add additional elements, only additional subscribers.
-        logger.add_log_output(&ctx).unwrap();
+        let dup_log_path = logger.add_log_output(&ctx).unwrap().unwrap();
+        assert_eq!(dup_log_path, expect);
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 1);
         assert_eq!(logger.sinks.read().unwrap().keys().next().unwrap(), &expect);
 
@@ -253,19 +249,20 @@ mod tests {
             serde_json::json!({"dir": other_log_dir.path().display().to_string()}),
         );
         let other_ctx = EnvironmentContext::strict(ExecutableKind::Test, config).unwrap();
-        logger.add_log_output(&other_ctx).unwrap();
+        let other_log_path = logger.add_log_output(&other_ctx).unwrap().unwrap();
         let mut expect = PathBuf::from(other_log_dir.path());
         expect.push("fuchsia-controller");
         expect.set_extension("log");
+        assert_eq!(other_log_path, expect);
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 2);
         assert_eq!(logger.sinks.read().unwrap().get_key_value(&expect).unwrap().0, &expect);
-        logger.remove_log_output(&other_ctx).unwrap();
+        logger.remove_log_output(&other_log_path).unwrap();
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 1);
-        assert!(logger.remove_log_output(&other_ctx).is_err());
+        assert!(logger.remove_log_output(&other_log_path).is_err());
         // Multiple removals necessary as there are multiple subscribers.
-        logger.remove_log_output(&ctx).unwrap();
+        logger.remove_log_output(&log_path).unwrap();
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 1);
-        logger.remove_log_output(&ctx).unwrap();
+        logger.remove_log_output(&log_path).unwrap();
         assert_eq!(logger.sinks.read().unwrap().keys().len(), 0);
     }
 
@@ -273,9 +270,8 @@ mod tests {
     fn test_strict_context_without_log_dir_is_noop() {
         let ctx = EnvironmentContext::strict(ExecutableKind::Test, ConfigMap::new()).unwrap();
         let logger = MultiFileLogger::new();
-        logger.add_log_output(&ctx).unwrap();
+        assert!(logger.add_log_output(&ctx).unwrap().is_none());
         assert!(logger.sinks.read().unwrap().is_empty());
-        logger.remove_log_output(&ctx).unwrap();
     }
 
     #[test]
@@ -291,5 +287,47 @@ mod tests {
             assert!(err.to_string().contains(LOG_DIR), "{invalid}: {err}");
             assert!(logger.sinks.read().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn test_non_strict_context_rejects_empty_log_dir() {
+        let isolate_dir = tempfile::tempdir().unwrap();
+        let mut config = ConfigMap::new();
+        config.insert("log".to_string(), serde_json::json!({"dir": ""}));
+        let ctx = EnvironmentContext::isolated(
+            ExecutableKind::Test,
+            isolate_dir.path().to_path_buf(),
+            Default::default(),
+            config,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let logger = MultiFileLogger::new();
+        let err = logger.add_log_output(&ctx).unwrap_err();
+        assert!(err.to_string().contains(LOG_DIR), "{err}");
+        assert!(logger.sinks.read().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_log_file_rejects_symlink() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_file = target_dir.path().join("outside.log");
+        std::fs::write(&target_file, b"").unwrap();
+        std::os::unix::fs::symlink(&target_file, log_dir.path().join("fuchsia-controller.log"))
+            .unwrap();
+
+        let mut config = ConfigMap::new();
+        config.insert(
+            "log".to_string(),
+            serde_json::json!({"dir": log_dir.path().display().to_string()}),
+        );
+        let ctx = EnvironmentContext::strict(ExecutableKind::Test, config).unwrap();
+        let logger = MultiFileLogger::new();
+        assert!(logger.add_log_output(&ctx).is_err());
+        assert!(logger.sinks.read().unwrap().is_empty());
     }
 }

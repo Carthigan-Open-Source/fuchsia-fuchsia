@@ -191,12 +191,12 @@ class FuchsiaControllerTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        fuchsia_controller.Context,
-        "strict",
+        fuchsia_controller,
+        "Context",
         autospec=True,
     )
     def test_create_context_with_ssh_auth_sock(
-        self, mock_fc_context_strict: mock.Mock
+        self, mock_fc_context: mock.Mock
     ) -> None:
         """Test case for fuchsia_controller_transport.create_context() with ssh_auth_sock."""
         ssh_auth_sock = "/tmp/ssh_auth_sock"
@@ -220,7 +220,7 @@ class FuchsiaControllerTests(unittest.TestCase):
             ffx_config_data=ffx_config_data,
         )
 
-        mock_fc_context_strict.assert_called_with(
+        mock_fc_context.assert_called_with(
             config={
                 "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
@@ -234,13 +234,13 @@ class FuchsiaControllerTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        fuchsia_controller.Context,
-        "strict",
+        fuchsia_controller,
+        "Context",
         autospec=True,
     )
     def test_create_context_with_identities_only(
         self,
-        mock_fc_context_strict: mock.Mock,
+        mock_fc_context: mock.Mock,
     ) -> None:
         """Verify create_context() with identities_only and SSH keys passed in ffx_config_data."""
         ffx_config_data = ffx_config.FfxConfigData(
@@ -263,7 +263,7 @@ class FuchsiaControllerTests(unittest.TestCase):
             ffx_config_data=ffx_config_data,
         )
 
-        mock_fc_context_strict.assert_called_with(
+        mock_fc_context.assert_called_with(
             config={
                 "log": {"dir": "/tmp/logs", "level": "debug"},
                 "shared_data": _SHARED_DATA,
@@ -283,22 +283,22 @@ class FuchsiaControllerTests(unittest.TestCase):
         )
 
     @mock.patch.object(
-        fuchsia_controller.Context,
-        "strict",
+        fuchsia_controller,
+        "Context",
         side_effect=fuchsia_controller.FcTransportStatus(
             fuchsia_controller.FcTransportStatus.FC_ERR_INVALID_ARGS
         ),
         autospec=True,
     )
     def test_create_context_creation_error(
-        self, mock_fc_context_strict: mock.Mock
+        self, mock_fc_context: mock.Mock
     ) -> None:
         """Verify create_context() when the fuchsia controller Context creation
         raises an error."""
         with self.assertRaises(fc_errors.FuchsiaControllerError):
             self.fuchsia_controller_obj_with_device_ip.create_context()
 
-        mock_fc_context_strict.assert_called()
+        mock_fc_context.assert_called()
 
     @mock.patch.object(
         fuchsia_controller.Context,
@@ -407,31 +407,31 @@ class FuchsiaControllerTests(unittest.TestCase):
         mock_target_wait.assert_called()
 
     @mock.patch.object(
-        fuchsia_controller.Context,
-        "strict",
+        fuchsia_controller,
+        "Context",
         side_effect=RuntimeError("internal error"),
         autospec=True,
     )
     def test_create_context_raises_on_runtime_error(
-        self, mock_fc_context_strict: mock.Mock
+        self, mock_fc_context: mock.Mock
     ) -> None:
         """Test create_context() wraps RuntimeError"""
         with self.assertRaises(fc_errors.FuchsiaControllerError):
             self.fuchsia_controller_obj_with_device_ip.create_context()
 
-        mock_fc_context_strict.assert_called()
+        mock_fc_context.assert_called()
 
     @mock.patch.object(
-        fuchsia_controller.Context,
-        "strict",
+        fuchsia_controller,
+        "Context",
         side_effect=signals.TestAbortAll("abort"),
         autospec=True,
     )
     def test_create_context_propagates_unexpected_exceptions(
-        self, mock_fc_context_strict: mock.Mock
+        self, mock_fc_context: mock.Mock
     ) -> None:
         """Test create_context() propagates non-FC exceptions"""
         with self.assertRaises(signals.TestAbortAll):
             self.fuchsia_controller_obj_with_device_ip.create_context()
 
-        mock_fc_context_strict.assert_called()
+        mock_fc_context.assert_called()

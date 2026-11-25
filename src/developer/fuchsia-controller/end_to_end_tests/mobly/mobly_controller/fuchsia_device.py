@@ -71,7 +71,7 @@ class FuchsiaDevice(object):
             # properly. This, for the time being, is the same as what
             # Lacewing does.
             ctx_config["discovery.mdns.enabled"] = "true"
-        self.ctx = Context(
+        self.ctx = Context.isolated(
             isolate_dir=self.isolate, target=self.target, config=ctx_config
         )
 
