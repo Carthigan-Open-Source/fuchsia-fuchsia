@@ -103,7 +103,7 @@ _TARGET_STRIP_LEVEL = {
 # the Rust toolchain is not supported in out-of-tree SDK workspaces. If Rust is
 # ever officially supported out of tree, flags that only come from default
 # build_flags() today will need such a fallback.
-_DEFAULT_COMMON_EXEC_RUST_FLAGS = [
+_DEFAULT_COMMON_RUST_FLAGS = [
     # GN: //build/config:stack-size-section
     "-Zemit-stack-sizes",
     "-Clink-arg=-Wl,-mllvm=--stack-size-section",
@@ -115,14 +115,7 @@ _DEFAULT_COMMON_EXEC_RUST_FLAGS = [
     # GN only applies it on Linux, while Bazel also applies it to Fuchsia
     # targets.
     "-Cdefault-linker-libraries",
-]
 
-# -Dwarnings is excluded from _DEFAULT_COMMON_EXEC_RUST_FLAGS because
-# @rules_rust builds internal exec tools (e.g. process_wrapper) without
-# --cap-lints=allow, and they do not build cleanly with warnings as errors.
-# Lint levels such as -Wrust-2018-idioms still reach exec flags through
-# build_flags().
-_DEFAULT_COMMON_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS + [
     # GN: //build/config:werror
     "-Dwarnings",
 ]
@@ -134,8 +127,6 @@ _DEFAULT_COMMON_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS + [
 # necessary in the future, rust_toolchain_with_build_flags will need to populate
 # extra_rustc_flags_for_crate_types.
 _EXTRA_HOST_RUST_FLAGS = _DEFAULT_COMMON_RUST_FLAGS
-
-_EXTRA_HOST_EXEC_RUST_FLAGS = _DEFAULT_COMMON_EXEC_RUST_FLAGS
 
 # LINT.IfChange(relative_paths)
 # Omit `--remap-path-prefix==../..` (from `//build/config:relative_paths`) in
@@ -190,7 +181,7 @@ rust_toolchain(
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
     exec_triple = "x86_64-unknown-linux-gnu",
-    extra_exec_rustc_flags = _EXTRA_HOST_EXEC_RUST_FLAGS,
+    extra_exec_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     extra_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
     llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
@@ -243,7 +234,7 @@ rust_toolchain(
     clippy_driver = "//:bin/clippy-driver",
     dylib_ext = ".so",
     exec_triple = "aarch64-unknown-linux-gnu",
-    extra_exec_rustc_flags = _EXTRA_HOST_EXEC_RUST_FLAGS,
+    extra_exec_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     extra_rustc_flags = _EXTRA_HOST_RUST_FLAGS,
     llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
     llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",

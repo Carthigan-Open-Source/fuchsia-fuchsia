@@ -94,7 +94,6 @@ single_version_override(
 # - add the riscv64gc-unknown-fuchsia triple.
 # - pass toolchain-wide `-Zallow-features=` through to rustc.
 # - fail instead of warning when a C++ library is listed in Rust `deps`.
-# - fix elided_lifetimes_in_paths warnings when building process_wrapper.
 # - support default toolchain build flags and response files without breaking RBE path mapping.
 # - temporarily exempt .rust_compile.build_flags in transform_sources.
 # - cap lints for internal @rules_rust crates.
@@ -106,7 +105,6 @@ single_version_override(
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0001-rules_rust-add-riscv64gc-unknown-fuchsia-triple.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0002-rules_rust-pass-through-toolchain-allow-features.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0003-rules_rust-fail-on-cc-library-in-deps.patch",
-        "//build/bazel:vendor_patches/rules_rust-0.74.0/0004-rules_rust-fix-elided-lifetimes-in-process-wrapper.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0005-rules_rust-toolchain-build-flags.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0006-rules_rust-exempt-build-flags.patch",
         "//build/bazel:vendor_patches/rules_rust-0.74.0/0007-rules_rust-cap-lints-for-internal-crates.patch",
