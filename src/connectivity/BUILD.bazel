@@ -10,6 +10,7 @@ test_suite(
         "//src/connectivity/ethernet/drivers/gvnic:target_tests",
         "//src/connectivity/ethernet/drivers/usb-ncm-function:tests",
         "//src/connectivity/lib/network-device/cpp:tests",
+        "//src/connectivity/lib/network-device/rust:tests",
         "//src/connectivity/location:target_tests",
         "//src/connectivity/overnet/tests/fidl:tests",
         "//src/connectivity/overnet/tests/integration:tests",

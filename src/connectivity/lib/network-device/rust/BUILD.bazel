@@ -2,9 +2,31 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":netdev-rust-client-tests"],
+    visibility = ["//src/connectivity:__pkg__"],
+)
 
 rustc_library(
     name = "rust",
@@ -54,4 +76,90 @@ rustc_library(
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+rustc_test(
+    name = "rust_test",
+    build_flags = [
+        "//build/config/rust/lints:deny_unused_results",
+        "//src/connectivity/network:performance_critical_rust_crate",
+    ],
+    crate = ":rust",
+    # Only used by bazel2gn, to keep the GN output_name of the test binary.
+    crate_name = "netdevice_client_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_unittest_component(
+    name = "netdev-rust-client-unittest-component",
+    binary = ":rust_test",
+)
+
+rustc_test(
+    name = "tun-test",
+    srcs = ["tests/tun.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "tests/tun.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":rust",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
+        "//sdk/fidl/fuchsia.net.tun:fuchsia.net.tun_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tun-test_packaged",
+    testonly = True,
+    binary = ":tun-test",
+    binary_name = "tun_test",
+)
+
+fx_component_manifest(
+    name = "tun-test-component_manifest",
+    testonly = True,
+    component_name = "tun-test-component",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network/tun/network-tun:meta/network-tun-test.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "tests/meta/tun-test.cml",
+)
+
+fx_test_component(
+    name = "tun-test-component",
+    compiled_manifest = ":tun-test-component_manifest",
+    deps = [":tun-test_packaged"],
+)
+
+fx_package(
+    name = "netdev-rust-client-tests-package",
+    package_name = "netdev-rust-client-tests",
+    testonly = True,
+    subpackages = ["//src/connectivity/network/tun/network-tun"],
+    test_components = [
+        ":netdev-rust-client-unittest-component",
+        ":tun-test-component",
+    ],
+)
+
+fx_test(
+    name = "netdev-rust-client-tests",
+    package = ":netdev-rust-client-tests-package",
 )
