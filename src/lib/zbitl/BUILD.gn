@@ -116,6 +116,7 @@ rustc_library("zbitl-rs") {
     "src/storage/slice.rs",
     "src/storage/std.rs",
     "src/storage/vmo.rs",
+    "src/view_mut.rs",
   ]
 
   deps = [

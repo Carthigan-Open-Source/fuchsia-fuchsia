@@ -10,9 +10,11 @@ compile_error!("tests require the `std` feature");
 mod crc32;
 mod decompress;
 mod storage;
+mod view_mut;
 
 pub use decompress::*;
 pub use storage::*;
+pub use view_mut::*;
 
 use crc32::ItemCrc32;
 
@@ -91,8 +93,37 @@ pub enum CopyError<ReadError, WriteError> {
     /// Destination storage capacity is insufficient.
     InsufficientCapacity { required: u32, actual: u32 },
 
+    /// Source storage does not hold a valid ZBI to copy from.
+    InvalidSource(Error<ReadError>),
+
+    /// Destination storage does not hold a valid ZBI to append to.
+    InvalidDestination(Error<WriteError>),
+
     /// Offset arithmetic overflowed.
     OffsetOverflow,
+}
+
+impl<ReadError, WriteError> CopyError<ReadError, WriteError> {
+    /// Converts an error from operating on the source view.
+    fn from_source(error: Error<ReadError>) -> Self {
+        match error {
+            Error::Storage { offset, error } => Self::Read { offset, error },
+            Error::OffsetOverflow => Self::OffsetOverflow,
+            error => Self::InvalidSource(error),
+        }
+    }
+
+    /// Converts an error from operating on the destination view.
+    fn from_destination(error: Error<WriteError>) -> Self {
+        match error {
+            Error::Storage { offset, error } => Self::Write { offset, error },
+            Error::InsufficientCapacity { required, actual } => {
+                Self::InsufficientCapacity { required, actual }
+            }
+            Error::OffsetOverflow => Self::OffsetOverflow,
+            error => Self::InvalidDestination(error),
+        }
+    }
 }
 
 impl<ReadError, WriteError> fmt::Display for CopyError<ReadError, WriteError> {
@@ -114,6 +145,12 @@ impl<ReadError, WriteError> fmt::Display for CopyError<ReadError, WriteError> {
                      available {actual} bytes"
                 )
             }
+            Self::InvalidSource(error) => {
+                write!(f, "source is not a valid ZBI: {error}")
+            }
+            Self::InvalidDestination(error) => {
+                write!(f, "destination is not a valid ZBI: {error}")
+            }
             Self::OffsetOverflow => {
                 write!(f, "arithmetic overflow computing copy offset")
             }
@@ -129,6 +166,8 @@ impl<ReadError: error::Error + 'static, WriteError: error::Error + 'static> erro
             Self::Read { error, .. } => Some(error),
             Self::Write { error, .. } => Some(error),
             Self::Decompress { error, .. } => Some(error),
+            Self::InvalidSource(error) => Some(error),
+            Self::InvalidDestination(error) => Some(error),
             _ => None,
         }
     }
@@ -215,6 +254,9 @@ pub enum Error<StorageError> {
     /// Item payload extends beyond container length.
     TruncatedItemPayload { offset: u32, length: u32 },
 
+    /// Storage capacity is insufficient to hold the container.
+    InsufficientCapacity { required: u32, actual: u32 },
+
     /// Offset arithmetic overflowed.
     OffsetOverflow,
 }
@@ -271,6 +313,13 @@ impl<StorageError> fmt::Display for Error<StorageError> {
                 write!(
                     f,
                     "item payload of {length} bytes at offset {offset} exceeds container bounds"
+                )
+            }
+            Self::InsufficientCapacity { required, actual } => {
+                write!(
+                    f,
+                    "insufficient storage capacity: required {required} bytes, \
+                     available {actual} bytes"
                 )
             }
             Self::OffsetOverflow => {
@@ -532,12 +581,21 @@ fn ensure_dest_capacity<Dest: StorageMut, R>(
     length: u32,
 ) -> Result<(), CopyError<R, Dest::Error>> {
     let required = dest_offset.checked_add(length).ok_or(CopyError::OffsetOverflow)?;
-    dest.ensure_capacity(required)
-        .map_err(|error| CopyError::Write { offset: dest_offset, error })?;
-    let actual =
-        dest.capacity().map_err(|error| CopyError::Write { offset: dest_offset, error })?;
+    ensure_capacity(dest, required).map_err(CopyError::from_destination)
+}
+
+/// Ensures that `storage` can hold `required` bytes, growing it if it is able
+/// to.
+///
+/// [`StorageMut::ensure_capacity`] is best-effort (storage that cannot grow
+/// does nothing), so the capacity is re-checked afterwards.
+fn ensure_capacity<S: StorageMut>(storage: &mut S, required: u32) -> Result<(), Error<S::Error>> {
+    storage
+        .ensure_capacity(required)
+        .map_err(|error| Error::Storage { offset: required, error })?;
+    let actual = storage.capacity().map_err(|error| Error::Storage { offset: 0, error })?;
     if actual < required {
-        return Err(CopyError::InsufficientCapacity { required, actual });
+        return Err(Error::InsufficientCapacity { required, actual });
     }
     Ok(())
 }
@@ -554,8 +612,14 @@ impl<'storage, S: Storage> IntoIterator for &'storage View<S> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IterState {
     Uninitialized,
-    Iterating { offset: u32, limit: u32 },
-    Finished,
+    Iterating {
+        offset: u32,
+        limit: u32,
+    },
+    /// All items were yielded.
+    Exhausted,
+    /// An error was yielded; nothing further will be.
+    Failed,
 }
 
 /// A fallible iterator over the items in a ZBI, borrowing the storage for
@@ -591,21 +655,21 @@ impl<'storage, S: Storage> Iterator for Iter<'storage, S> {
                 // `container_header()` already validated that this does not overflow.
                 Ok(header) => (HEADER_SIZE, HEADER_SIZE + header.length),
                 Err(err) => {
-                    self.state = IterState::Finished;
+                    self.state = IterState::Failed;
                     return Some(Err(err));
                 }
             },
             IterState::Iterating { offset, limit } => (offset, limit),
-            IterState::Finished => return None,
+            IterState::Exhausted | IterState::Failed => return None,
         };
 
         if offset == limit {
-            self.state = IterState::Finished;
+            self.state = IterState::Exhausted;
             return None;
         }
 
         let mut error = |err| {
-            self.state = IterState::Finished;
+            self.state = IterState::Failed;
             Some(Err(err))
         };
 
@@ -728,6 +792,21 @@ mod tests {
     /// A scratch allocator that always fails.
     fn no_scratch(_layout: Layout) -> Option<HeapScratch> {
         None
+    }
+
+    /// An otherwise-blank item header of the given type, as a caller would
+    /// pass to `append`.
+    fn header(r#type: zbi::Type) -> zbi::Header {
+        zbi::Header {
+            r#type,
+            length: 0,
+            extra: 0,
+            flags: zbi::Flags::empty(),
+            reserved0: 0,
+            reserved1: 0,
+            magic: 0,
+            crc32: 0,
+        }
     }
 
     trait StorageContext {
@@ -1326,6 +1405,330 @@ mod tests {
         };
     }
 
+    /// Tests exercising in-place mutation of `$context_type` storage.
+    macro_rules! generate_view_mut_tests {
+        ($context_type:ident) => {
+            #[test]
+            fn clear_yields_empty_zbi() {
+                let mut ctx = $context_type::new(&[0xffu8; 64]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    assert_eq!(image.size_bytes().expect("size valid"), HEADER_SIZE);
+                    assert_eq!(image.iter().next(), None);
+                }
+                let contents = $context_type::contents(&storage);
+                assert_eq!(&contents[..EMPTY_ZBI.len()], EMPTY_ZBI);
+            }
+
+            #[test]
+            fn append_to_non_zbi_fails() {
+                let mut ctx = $context_type::new(&[0u8; 64]);
+                let mut storage = ctx.storage();
+                let mut image = View::new(&mut storage);
+                assert_eq!(
+                    image.append(header(zbi::Type::CMDLINE), b"x"),
+                    Err(Error::InvalidHeaderMagic { offset: 0, magic: 0 })
+                );
+
+                let src = View::new(ONE_ITEM_ZBI.as_slice());
+                assert_eq!(
+                    image.extend(src.iter()),
+                    Err(CopyError::InvalidDestination(Error::InvalidHeaderMagic {
+                        offset: 0,
+                        magic: 0
+                    }))
+                );
+            }
+
+            #[test]
+            fn append_items() {
+                // Non-zero fill, so that zeroed padding is actually verified.
+                let mut ctx = $context_type::new(&[0xffu8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    image.append(header(zbi::Type::CMDLINE), b"hello").expect("append");
+                    image.append(header(zbi::Type::DISCARD), b"").expect("append");
+                    image.append(header(zbi::Type::CMDLINE), b"12345678").expect("append");
+                    assert_eq!(image.size_bytes().expect("size valid"), 4 * HEADER_SIZE + 16);
+                }
+
+                let view = View::new(&storage);
+                let items =
+                    view.iter().collect::<Result<Vec<_>, _>>().expect("iteration succeeded");
+                assert_eq!(items.len(), 3);
+
+                let first = &items[0];
+                assert_eq!(first.header.r#type, zbi::Type::CMDLINE);
+                assert_eq!(first.header.length, 5);
+                assert_eq!(first.header.magic, zbi::ITEM_MAGIC);
+                assert!(first.header.flags.contains(zbi::Flags::VERSION));
+                assert_eq!(first.header.crc32, zbi::ITEM_NO_CRC32);
+                assert_eq!(first.item_offset(), HEADER_SIZE);
+                assert_eq!($context_type::payload_bytes(&storage, first.payload, 5), b"hello");
+
+                let second = &items[1];
+                assert_eq!(second.header.r#type, zbi::Type::DISCARD);
+                assert_eq!(second.header.length, 0);
+                assert_eq!(second.item_offset(), 2 * HEADER_SIZE + 8);
+
+                let third = &items[2];
+                assert_eq!(third.header.r#type, zbi::Type::CMDLINE);
+                assert_eq!(third.header.length, 8);
+                assert_eq!($context_type::payload_bytes(&storage, third.payload, 8), b"12345678");
+
+                // Alignment padding after the first payload is zeroed.
+                let contents = $context_type::contents(&storage);
+                let padding = first.payload_offset() as usize + 5;
+                assert_eq!(&contents[padding..padding + 3], &[0, 0, 0]);
+            }
+
+            #[test]
+            fn append_computes_crc32() {
+                // Appending the golden item (an IMAGE_ARGS item with a CRC32)
+                // into a non-zero-filled buffer must reproduce the golden ZBI
+                // byte for byte.
+                let mut ctx = $context_type::new(&[0xffu8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    let mut hdr = header(zbi::Type::IMAGE_ARGS);
+                    hdr.flags = zbi::Flags::CRC32;
+                    image.append(hdr, b"hello world").expect("append");
+                }
+                let contents = $context_type::contents(&storage);
+                assert_eq!(&contents[..ONE_ITEM_ZBI.len()], ONE_ITEM_ZBI);
+
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(item.header.flags.contains(zbi::Flags::CRC32));
+                let mut expected = ItemCrc32::new(&item.header);
+                expected.update(b"hello world");
+                assert_eq!(item.header.crc32, expected.finish());
+                assert_eq!(view.check_crc32(&item), Ok(()));
+            }
+
+            #[test]
+            fn append_uninit_then_fill() {
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    let mut hdr = header(zbi::Type::CMDLINE);
+                    hdr.length = 5;
+                    let mut item = image.append_uninit(hdr).expect("append_uninit");
+                    assert_eq!(item.header().length, 5);
+                    assert_eq!(item.header().magic, zbi::ITEM_MAGIC);
+                    assert_eq!(item.item_offset(), HEADER_SIZE);
+                    assert_eq!(item.payload_offset(), 2 * HEADER_SIZE);
+                    item.write_payload(0, b"ab").expect("write");
+                    item.write_payload(2, b"cde").expect("write");
+                }
+
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert_eq!(item.header.length, 5);
+                assert_eq!($context_type::payload_bytes(&storage, item.payload, 5), b"abcde");
+            }
+
+            #[test]
+            fn append_uninit_with_crc32_then_set_header() {
+                let payload = b"hello world";
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    let mut hdr = header(zbi::Type::CMDLINE);
+                    hdr.flags = zbi::Flags::CRC32;
+                    hdr.length = payload.len() as u32;
+                    let mut item = image.append_uninit(hdr).expect("append_uninit");
+                    item.write_payload(0, payload).expect("write");
+
+                    // The CRC covers the sanitized header followed by the
+                    // payload.
+                    let mut crc = ItemCrc32::new(item.header());
+                    crc.update(payload);
+                    let crc = crc.finish();
+                    let mut hdr = *item.header();
+                    hdr.crc32 = crc;
+                    item.set_header(hdr).expect("set_header");
+                    assert_eq!(item.header().crc32, crc);
+                }
+
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(item.header.flags.contains(zbi::Flags::CRC32));
+                assert_eq!(view.check_crc32(&item), Ok(()));
+                assert_ne!(item.header.crc32, 0);
+                assert_ne!(item.header.crc32, zbi::ITEM_NO_CRC32);
+
+                // Matches what `append` would have computed.
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    let mut hdr = header(zbi::Type::CMDLINE);
+                    hdr.flags = zbi::Flags::CRC32;
+                    image.append(hdr, payload).expect("append");
+                }
+                let view = View::new(&storage);
+                let appended = view.iter().next().unwrap().expect("item valid");
+                assert_eq!(appended.header.crc32, item.header.crc32);
+            }
+
+            #[test]
+            #[should_panic(expected = "exceeds payload length")]
+            fn write_payload_out_of_range_panics() {
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                let mut image = View::new(&mut storage);
+                image.clear().expect("clear succeeded");
+                let mut hdr = header(zbi::Type::CMDLINE);
+                hdr.length = 4;
+                let mut item = image.append_uninit(hdr).expect("append_uninit");
+                let _ = item.write_payload(2, b"abc");
+            }
+
+            #[test]
+            fn set_header_preserves_length() {
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    let mut hdr = header(zbi::Type::CMDLINE);
+                    hdr.length = 3;
+                    let mut item = image.append_uninit(hdr).expect("append_uninit");
+                    item.set_header(header(zbi::Type::DISCARD)).expect("set_header");
+                    assert_eq!(item.header().r#type, zbi::Type::DISCARD);
+                    assert_eq!(item.header().length, 3);
+                }
+
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert_eq!(item.header.r#type, zbi::Type::DISCARD);
+                assert_eq!(item.header.length, 3);
+            }
+
+            #[test]
+            fn extend_from_view() {
+                let mut ctx = $context_type::new(&[0u8; 256]);
+                let mut storage = ctx.storage();
+                let src = View::new(ONE_ITEM_ZBI.as_slice());
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    image.extend(src.iter()).expect("extend");
+                }
+                // A single item extended into an empty container reproduces
+                // the source byte for byte.
+                let contents = $context_type::contents(&storage);
+                assert_eq!(&contents[..ONE_ITEM_ZBI.len()], ONE_ITEM_ZBI);
+
+                {
+                    let mut image = View::new(&mut storage);
+                    image.extend(src.iter()).expect("extend");
+                }
+                let view = View::new(&storage);
+                let items =
+                    view.iter().collect::<Result<Vec<_>, _>>().expect("iteration succeeded");
+                assert_eq!(items.len(), 2);
+                for item in &items {
+                    assert_eq!(item.header.r#type, zbi::Type::IMAGE_ARGS);
+                    assert_eq!(
+                        $context_type::payload_bytes(&storage, item.payload, item.header.length),
+                        b"hello world"
+                    );
+                }
+            }
+
+            #[test]
+            fn extend_from_iterator_position() {
+                let mut ctx = $context_type::new(&[0u8; 2048]);
+                let mut storage = ctx.storage();
+                let src = View::new(MULTIPLE_ITEMS_ZBI);
+
+                // Skip the first two items; the rest are appended in one go.
+                let mut it = src.iter();
+                let skipped = [it.next().unwrap().unwrap(), it.next().unwrap().unwrap()];
+                let remaining = skipped[1].payload_offset()
+                    + skipped[1].header.length.next_multiple_of(zbi::ALIGNMENT);
+                {
+                    let mut image = View::new(&mut storage);
+                    image.clear().expect("clear succeeded");
+                    image.extend(it).expect("extend");
+                    assert_eq!(
+                        image.size_bytes().expect("size valid"),
+                        HEADER_SIZE + (src.size_bytes().unwrap() - remaining)
+                    );
+                }
+
+                let view = View::new(&storage);
+                let items =
+                    view.iter().collect::<Result<Vec<_>, _>>().expect("iteration succeeded");
+                let expected = src.iter().skip(2).map(Result::unwrap).collect::<Vec<_>>();
+                assert_eq!(items.len(), expected.len());
+                for (item, expected) in items.iter().zip(&expected) {
+                    assert_eq!(item.header, expected.header);
+                    assert_eq!(
+                        $context_type::payload_bytes(&storage, item.payload, item.header.length),
+                        expected.payload
+                    );
+                }
+
+                // An exhausted iterator appends nothing.
+                let mut it = src.iter();
+                it.by_ref().for_each(drop);
+                {
+                    let mut image = View::new(&mut storage);
+                    image.extend(it).expect("extend");
+                }
+                assert_eq!(View::new(&storage).iter().count(), expected.len());
+            }
+
+            #[test]
+            fn extend_from_non_zbi_fails() {
+                let mut ctx = $context_type::new(&[0u8; 64]);
+                let mut storage = ctx.storage();
+                let mut image = View::new(&mut storage);
+                image.clear().expect("clear succeeded");
+                let src = View::new([0u8; 64].as_slice());
+                assert_eq!(
+                    image.extend(src.iter()),
+                    Err(CopyError::InvalidSource(Error::InvalidHeaderMagic {
+                        offset: 0,
+                        magic: 0
+                    }))
+                );
+            }
+
+            #[test]
+            #[should_panic(expected = "iterator that has yielded an error")]
+            fn extend_from_failed_iterator_panics() {
+                let mut ctx = $context_type::new(&[0u8; 64]);
+                let mut storage = ctx.storage();
+                let mut image = View::new(&mut storage);
+                image.clear().expect("clear succeeded");
+
+                // Corrupt the item magic so that iteration fails on the first
+                // item.
+                let mut bytes = *ONE_ITEM_ZBI;
+                bytes[(HEADER_SIZE + 24) as usize..][..4].copy_from_slice(&0u32.to_le_bytes());
+                let src = View::new(bytes.as_slice());
+                let mut it = src.iter();
+                assert!(matches!(it.next(), Some(Err(Error::InvalidHeaderMagic { .. }))));
+                let _ = image.extend(it);
+            }
+        };
+    }
+
     mod slice {
         use super::*;
 
@@ -1376,6 +1779,68 @@ mod tests {
         generate_basic_tests!(MutSliceContext);
         generate_raw_copy_tests!(MutSliceContext, MutSliceContext);
         generate_copy_item_tests!(MutSliceContext, MutSliceContext);
+        generate_view_mut_tests!(MutSliceContext);
+
+        #[test]
+        fn append_uninit_then_fill_in_place() {
+            let mut buf = [0xffu8; 128];
+            let mut image = View::new(buf.as_mut_slice());
+            image.clear().expect("clear succeeded");
+            let mut hdr = header(zbi::Type::CMDLINE);
+            hdr.length = 5;
+            let mut item = image.append_uninit(hdr).expect("append_uninit");
+            {
+                let payload = item.payload_bytes_mut().expect("payload_bytes_mut");
+                assert_eq!(payload.len(), 5);
+                payload.copy_from_slice(b"abcde");
+            }
+            assert_eq!(item.payload().unwrap(), b"abcde");
+
+            let view = View::new(buf.as_slice());
+            let item = view.iter().next().unwrap().expect("item valid");
+            assert_eq!(item.payload, b"abcde");
+        }
+
+        #[test]
+        fn append_insufficient_capacity() {
+            let mut buf = [0u8; 40];
+            let mut image = View::new(buf.as_mut_slice());
+            image.clear().expect("clear succeeded");
+            // Container header, item header, and the 8-byte payload.
+            assert_eq!(
+                image.append(header(zbi::Type::CMDLINE), b"12345678"),
+                Err(Error::InsufficientCapacity { required: 2 * HEADER_SIZE + 8, actual: 40 })
+            );
+            // The container is untouched.
+            assert_eq!(image.size_bytes().expect("size valid"), HEADER_SIZE);
+        }
+
+        #[test]
+        fn extend_insufficient_capacity() {
+            let mut buf = [0u8; 40];
+            let mut image = View::new(buf.as_mut_slice());
+            image.clear().expect("clear succeeded");
+            let src = View::new(ONE_ITEM_ZBI.as_slice());
+            assert_eq!(
+                image.extend(src.iter()),
+                Err(CopyError::InsufficientCapacity {
+                    required: ONE_ITEM_ZBI.len() as u32,
+                    actual: 40
+                })
+            );
+            // The container is untouched.
+            assert_eq!(image.size_bytes().expect("size valid"), HEADER_SIZE);
+        }
+
+        #[test]
+        fn clear_insufficient_capacity() {
+            let mut buf = [0u8; 16];
+            let mut image = View::new(buf.as_mut_slice());
+            assert_eq!(
+                image.clear(),
+                Err(Error::InsufficientCapacity { required: HEADER_SIZE, actual: 16 })
+            );
+        }
     }
 
     mod vec {
@@ -1405,6 +1870,17 @@ mod tests {
         }
 
         generate_basic_tests!(VecContext);
+        generate_view_mut_tests!(VecContext);
+
+        #[test]
+        fn append_grows_storage() {
+            let mut image = View::new(Vec::new());
+            image.clear().expect("clear succeeded");
+            assert_eq!(image.storage().len(), HEADER_SIZE as usize);
+            image.append(header(zbi::Type::CMDLINE), b"12345678").expect("append");
+            assert_eq!(image.storage().len(), 2 * HEADER_SIZE as usize + 8);
+            assert_eq!(image.size_bytes().expect("size valid"), 2 * HEADER_SIZE + 8);
+        }
 
         #[test]
         fn copy_grows_vec() {
@@ -1469,6 +1945,7 @@ mod tests {
         }
 
         generate_basic_tests!(VmoContext);
+        generate_view_mut_tests!(VmoContext);
 
         #[test]
         fn copy_grows_resizable_vmo() {
@@ -1488,9 +1965,10 @@ mod tests {
             let item = view.iter().next().unwrap().unwrap();
 
             let mut dest = zx::Vmo::create(0).unwrap();
+            // The failed growth is reported at the required size.
             assert!(matches!(
                 view.copy_raw_item(&item, &mut dest, 0),
-                Err(CopyError::Write { offset: 0, error: zx::Status::UNAVAILABLE })
+                Err(CopyError::Write { offset: 11, error: zx::Status::UNAVAILABLE })
             ));
         }
 
@@ -1579,6 +2057,7 @@ mod tests {
         }
 
         generate_basic_tests!(UnownedVmoContext);
+        generate_view_mut_tests!(UnownedVmoContext);
 
         #[test]
         fn copy_grows_resizable_vmo() {
