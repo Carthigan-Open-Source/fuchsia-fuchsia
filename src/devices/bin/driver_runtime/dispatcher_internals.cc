@@ -5,8 +5,8 @@
 #include "dispatcher_internals.h"
 
 #include "dispatcher_coordinator.h"
-#include "dispatcher_loop.h"
 #include "src/devices/lib/log/log.h"
+#include "thread_pool.h"
 
 namespace driver_runtime {
 
@@ -115,7 +115,7 @@ void AsyncIrq::OnSignal(async_dispatcher_t* global_dispatcher, zx_status_t statu
   // We do not hold the irq lock before calling |QueueIrq|, as it would cause
   // incorrect lock ordering.
   dispatcher->QueueIrq(this, status);
-  dispatcher->dispatcher_loop()->OnThreadWakeup();
+  dispatcher->thread_pool()->OnThreadWakeup();
 }
 
 void EventWaiter::HandleEvent(std::unique_ptr<EventWaiter> event_waiter,
@@ -247,7 +247,7 @@ void AsyncWait::OnSignal(async_dispatcher_t* async_dispatcher, zx_status_t statu
   }
 
   dispatcher->QueueWait(this, status);
-  dispatcher->dispatcher_loop()->OnThreadWakeup();
+  dispatcher->thread_pool()->OnThreadWakeup();
 }
 
 AllowedSchedulerRoles* AllowedSchedulerRoles::Get() {

@@ -444,24 +444,15 @@ TEST_F(DispatcherDumpTest, DumpAllDispatchersCAbi) {
 
   fdf_thread_dump_entry_t* thread_entries = nullptr;
   size_t thread_count = 0;
-  // Unmanaged dispatchers have no dedicated threads.
   fdf_env_get_all_threads_dump(&thread_entries, &thread_count);
   EXPECT_EQ(thread_entries, nullptr);
   EXPECT_EQ(thread_count, 0u);
   fdf_env_free_all_threads_dump(thread_entries, thread_count);
 
-  // Each managed dispatcher has its own dedicated thread.
-  libsync::Completion default_shutdown_completion;
-  auto default_dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
-      fake_driver_, {}, "default",
-      [&](fdf_dispatcher_t* dispatcher) { default_shutdown_completion.Signal(); });
-  ASSERT_OK(default_dispatcher.status_value());
-  libsync::Completion role_shutdown_completion;
-  auto role_dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
-      fake_driver_, {}, "role",
-      [&](fdf_dispatcher_t* dispatcher) { role_shutdown_completion.Signal(); },
-      "fuchsia.test.role");
-  ASSERT_OK(role_dispatcher.status_value());
+  ASSERT_OK(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->AddThread());
+  zx::result role_thread_pool =
+      driver_runtime::GetDispatcherCoordinator().GetOrCreateThreadPool("fuchsia.test.role");
+  ASSERT_OK(role_thread_pool.status_value());
 
   fdf_env_get_all_threads_dump(&thread_entries, &thread_count);
   ASSERT_NE(thread_entries, nullptr);
@@ -472,21 +463,16 @@ TEST_F(DispatcherDumpTest, DumpAllDispatchersCAbi) {
     EXPECT_NE(thread_entries[i].koid, ZX_KOID_INVALID);
     if (std::string_view(thread_entries[i].scheduler_role).empty()) {
       found_default_thread = true;
-      EXPECT_EQ(std::string_view(thread_entries[i].name), "fdf-dispatcher-thread-default");
+      EXPECT_EQ(std::string_view(thread_entries[i].name), "fdf-dispatcher-thread-0");
     } else if (std::string_view(thread_entries[i].scheduler_role) == "fuchsia.test.role") {
       found_role_thread = true;
       EXPECT_EQ(std::string_view(thread_entries[i].name),
-                "fdf-dispatcher-thread-role:fuchsia.test.role");
+                "fdf-dispatcher-thread-0:fuchsia.test.role");
     }
   }
   EXPECT_TRUE(found_default_thread);
   EXPECT_TRUE(found_role_thread);
   fdf_env_free_all_threads_dump(thread_entries, thread_count);
-
-  default_dispatcher->ShutdownAsync();
-  role_dispatcher->ShutdownAsync();
-  default_shutdown_completion.Wait();
-  role_shutdown_completion.Wait();
 
   ASSERT_OK(fdf_testing_run_until_idle());
 }

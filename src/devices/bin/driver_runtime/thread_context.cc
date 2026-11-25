@@ -71,8 +71,9 @@ static thread_local uint32_t g_cached_irqs_generation = 0;
 // The result of setting the role profile for the current thread.
 // May be std::nullopt if no attempt has been made to set the role profile.
 static thread_local std::optional<zx_status_t> g_role_profile_status;
-// The dispatcher whose port loop is currently being serviced by this thread, if any.
-thread_local driver_runtime::Dispatcher* g_port_loop_dispatcher = nullptr;
+// A shared_ptr to an atomic time value for when this thread last entered a callback, or 0 if not
+// currently running a task.
+thread_local std::atomic_int64_t g_task_entry_time = -1;
 
 // This global will be used to maintain a mapping to the atomic holding the active driver for each
 // thread. This is then used to service the GetDriverOnTid requests to locate the thread local
@@ -168,10 +169,8 @@ zx::result<const void*> GetDriverOnTid(zx_koid_t tid) {
   return zx::error(ZX_ERR_NOT_FOUND);
 }
 
-void SetPortLoopDispatcher(driver_runtime::Dispatcher* dispatcher) {
-  g_port_loop_dispatcher = dispatcher;
+std::pair<zx_koid_t, std::atomic_int64_t*> GetTaskEntryTimeSlot() {
+  return std::make_pair(g_thread_koid, &g_task_entry_time);
 }
-
-driver_runtime::Dispatcher* GetPortLoopDispatcher() { return g_port_loop_dispatcher; }
 
 }  // namespace thread_context

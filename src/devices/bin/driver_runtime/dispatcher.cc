@@ -12,8 +12,8 @@
 
 #include "dispatcher_coordinator.h"
 #include "dispatcher_internals.h"
-#include "dispatcher_loop.h"
 #include "src/devices/lib/log/log.h"
+#include "thread_pool.h"
 
 namespace driver_runtime {
 
@@ -193,7 +193,7 @@ Dispatcher::Dispatcher(uint32_t options, std::string_view name, bool unsynchroni
       unsynchronized_(unsynchronized),
       allow_sync_calls_(allow_sync_calls),
       owner_(owner),
-      dispatcher_loop_(nullptr),
+      thread_pool_(nullptr),
       process_shared_dispatcher_(nullptr),
       timer_(this),
       shutdown_observer_(observer),
@@ -230,7 +230,7 @@ zx_status_t Dispatcher::Create(uint32_t options, std::string_view name,
       [self](std::unique_ptr<EventWaiter> event_waiter, fbl::RefPtr<Dispatcher> dispatcher_ref) {
         auto ref = dispatcher_ref;
         self->DispatchCallbacks(std::move(event_waiter), std::move(dispatcher_ref));
-        ref->dispatcher_loop()->OnThreadWakeup();
+        ref->thread_pool()->OnThreadWakeup();
       });
 
   zx_status_t status =
@@ -244,32 +244,7 @@ zx_status_t Dispatcher::Create(uint32_t options, std::string_view name,
   return ZX_OK;
 }
 
-Dispatcher::~Dispatcher() {
-  // The coordinator normally stops and joins the dedicated thread when the dispatcher is destroyed.
-  // This handles the case where the dispatcher failed to be added to the coordinator. Do this
-  // explicitly before any other members are destructed.
-  if (owned_dispatcher_loop_) {
-    owned_dispatcher_loop_->ShutdownLoop();
-  }
-}
-
-void Dispatcher::SetOwnedDispatcherLoop(std::unique_ptr<DispatcherLoop> dispatcher_loop) {
-  ZX_ASSERT(!owned_dispatcher_loop_);
-  ZX_ASSERT(dispatcher_loop);
-  owned_dispatcher_loop_ = std::move(dispatcher_loop);
-  dispatcher_loop_ = owned_dispatcher_loop_.get();
-  process_shared_dispatcher_ = dispatcher_loop_->loop()->dispatcher();
-}
-
-void Dispatcher::OnPortLoopPrologue() {
-  ZX_DEBUG_ASSERT(thread_context::GetPortLoopDispatcher() == nullptr);
-  thread_context::SetPortLoopDispatcher(this);
-}
-
-void Dispatcher::OnPortLoopEpilogue() {
-  ZX_DEBUG_ASSERT(thread_context::GetPortLoopDispatcher() == this);
-  thread_context::SetPortLoopDispatcher(nullptr);
-}
+Dispatcher::~Dispatcher() {}
 
 zx_status_t Dispatcher::CreateUnmanagedDispatcher(
     uint32_t options, std::string_view name, fdf_dispatcher_shutdown_observer_t* shutdown_observer,
@@ -298,7 +273,7 @@ zx_status_t Dispatcher::CreateUnmanagedDispatcher(
       [self](std::unique_ptr<EventWaiter> event_waiter, fbl::RefPtr<Dispatcher> dispatcher_ref) {
         auto ref = dispatcher_ref;
         self->DispatchCallbacks(std::move(event_waiter), std::move(dispatcher_ref));
-        ref->dispatcher_loop()->OnThreadWakeup();
+        ref->thread_pool()->OnThreadWakeup();
       });
 
   zx_status_t status =
@@ -448,10 +423,10 @@ void Dispatcher::CompleteShutdown() {
   }
 
   for (auto irq = unbound_irqs.pop_front(); irq; irq = unbound_irqs.pop_front()) {
-    // Though the irq has been unbound, it's possible that the port loop thread has already pulled
-    // an irq packet from the port and may attempt to call the irq handler. Delay destroying our irq
-    // wrapper for a bit in case this race condition happens.
-    dispatcher_loop_->CacheUnboundIrq(std::move(irq));
+    // Though the irq has been unbound, it's possible that another |process_shared_dispatcher|
+    // thread has already pulled an irq packet from the port and may attempt to call the irq
+    // handler. Delay destroying our irq wrapper for a bit in case this race condition happens.
+    thread_pool_->CacheUnboundIrq(std::move(irq));
   }
 
   // We want |fdf_dispatcher_get_current_dispatcher| to work in cancellation and shutdown callbacks.
@@ -536,10 +511,9 @@ zx_status_t Dispatcher::Seal(uint32_t option) {
     allow_sync_calls_.store(false);
   }
 
-  // Update the accounting for our scheduler role, which tracks how many dispatchers allow sync
-  // calls.
-  dispatcher_loop()->OnDispatcherSealed();
-  return ZX_OK;
+  // Tell our thread pool to remove a thread as we no longer have allow_sync_calls_, which caused
+  // an extra thread to be added when this dispatcher was initially created.
+  return thread_pool()->OnDispatcherSealed();
 }
 
 // async_dispatcher_t implementation
@@ -727,7 +701,7 @@ void Dispatcher::Timer::Handler() {
     current_deadline_ = zx::time::infinite();
     dispatcher_->CheckDelayedTasksLocked();
   }
-  dispatcher_->dispatcher_loop()->OnThreadWakeup();
+  dispatcher_->thread_pool()->OnThreadWakeup();
   {
     fbl::AutoLock lock(&dispatcher_->callback_lock_);
     // Check if the dispatcher is shutting down and waiting for the handler to complete.
@@ -836,11 +810,10 @@ zx_status_t Dispatcher::UnbindIrq(async_irq_t* irq) {
     // If the irq has been triggered, there may be a callback request queued.
     CancelAsyncOperationLocked(async_irq);
   }
-  // Though the irq has been unbound, it's possible that the dispatcher's port loop thread has
-  // already pulled an irq packet from the port and may attempt to call the irq handler. This can
-  // happen if we are being called from a callback inlined on another thread. Delay destroying our
-  // irq wrapper until the port loop thread has woken up again in case this race condition happens.
-  dispatcher_loop_->CacheUnboundIrq(std::move(unbound_irq));
+  // Though the irq has been unbound, it's possible that another |process_shared_dispatcher|
+  // thread has already pulled an irq packet from the port and may attempt to call the irq
+  // handler. Delay destroying our irq wrapper for a bit in case this race condition happens.
+  thread_pool_->CacheUnboundIrq(std::move(unbound_irq));
   return ZX_OK;
 }
 
@@ -906,7 +879,7 @@ fit::result<NonInlinedReason> Dispatcher::ShouldInline(
     std::unique_ptr<CallbackRequest>& callback_request) {
   auto req_type = callback_request->request_type();
 
-  if (dispatcher_loop_->scheduler_role_options() & FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS) {
+  if (thread_pool_->scheduler_role_options() & FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS) {
     return fit::error(NonInlinedReason::kNoThreadMigration);
   }
 

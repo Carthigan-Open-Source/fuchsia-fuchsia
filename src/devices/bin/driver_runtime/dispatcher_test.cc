@@ -23,10 +23,8 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/event.h>
 #include <lib/zx/interrupt.h>
-#include <lib/zx/thread.h>
 #include <zircon/errors.h>
 
-#include <set>
 #include <thread>
 
 #include <zxtest/zxtest.h>
@@ -53,6 +51,13 @@ class DispatcherTest : public RuntimeTestCase {
                         const void* owner, fdf_dispatcher_t** out_dispatcher);
   void CreateUnmanagedDispatcher(uint32_t options, std::string_view name, const void* owner,
                                  fdf_dispatcher_t** out_dispatcher);
+
+  // Starts a new thread on the default thread pool.
+  // For tests which want to test running with a specific number of threads.
+  void StartAdditionalManagedThread() {
+    ASSERT_OK(
+        driver_runtime::GetDispatcherCoordinator().default_thread_pool()->loop()->StartThread());
+  }
 
   // Registers an async read, which on callback will acquire |lock| and read from |read_channel|.
   // If |reply_channel| is not null, it will write an empty message.
@@ -91,10 +96,26 @@ class DispatcherTest : public RuntimeTestCase {
   std::vector<std::unique_ptr<DispatcherShutdownObserver>> observers_;
 };
 
+// Like `DispatcherTest` but sets up the environment to spawn threads dynamically.
+class DynamicEnvDispatcherTest : public DispatcherTest {
+ public:
+  void SetUp() override;
+};
+
 void DispatcherTest::SetUp() {
   // Make sure each test starts with exactly one thread.
   driver_runtime::GetDispatcherCoordinator().Reset();
   ASSERT_EQ(ZX_OK, driver_runtime::GetDispatcherCoordinator().Start(0));
+
+  ASSERT_EQ(ZX_OK, fdf_channel_create(0, &local_ch_, &remote_ch_));
+  ASSERT_EQ(ZX_OK, fdf_channel_create(0, &local_ch2_, &remote_ch2_));
+}
+
+void DynamicEnvDispatcherTest::SetUp() {
+  // Make sure each test starts with exactly one thread.
+  driver_runtime::GetDispatcherCoordinator().Reset();
+  ASSERT_EQ(ZX_OK,
+            driver_runtime::GetDispatcherCoordinator().Start(FDF_ENV_DYNAMIC_THREAD_SPAWNING));
 
   ASSERT_EQ(ZX_OK, fdf_channel_create(0, &local_ch_, &remote_ch_));
   ASSERT_EQ(ZX_OK, fdf_channel_create(0, &local_ch2_, &remote_ch2_));
@@ -306,6 +327,7 @@ TEST_F(DispatcherTest, SyncDispatcherDisallowsParallelCallbacks) {
 
 // Tests that a synchronous dispatcher does not schedule parallel callbacks on the async loop.
 TEST_F(DispatcherTest, SyncDispatcherDisallowsParallelCallbacksReentrant) {
+  constexpr uint32_t kNumThreads = 2;
   constexpr uint32_t kNumClients = 12;
 
   fdf_env_reset();
@@ -333,6 +355,10 @@ TEST_F(DispatcherTest, SyncDispatcherDisallowsParallelCallbacksReentrant) {
   for (uint32_t i = 0; i < kNumClients; i++) {
     // Call is considered reentrant and will be queued on the async loop.
     ASSERT_EQ(ZX_OK, fdf_channel_write(remote[i], 0, nullptr, nullptr, 0, nullptr, 0));
+  }
+
+  for (uint32_t i = 0; i < kNumThreads; i++) {
+    StartAdditionalManagedThread();
   }
 
   ASSERT_OK(local[0].entered_callback.Wait(zx::time::infinite()));
@@ -370,7 +396,7 @@ TEST_F(DispatcherTest, SyncDispatcherDisallowsParallelCallbacksReentrant) {
 
 // Stress tests that a synchronized dispatcher never executes two callbacks concurrently, while it
 // simultaneously receives inlined driver transport calls from multiple client threads, and port
-// wakeups (waits, irqs and tasks) on its own dedicated port loop thread.
+// wakeups (waits, irqs and tasks) on its port loop.
 TEST_F(DispatcherTest, SyncDispatcherMutualExclusionStress) {
   constexpr uint32_t kNumClients = 4;
   constexpr uint32_t kNumMessagesPerClient = 2000;
@@ -579,6 +605,69 @@ TEST_F(DispatcherTest, UnsyncDispatcherAllowsParallelCallbacks) {
   for (auto& t : threads) {
     t.join();
   }
+
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    fdf_handle_close(local[i]);
+    fdf_handle_close(remote[i]);
+  }
+}
+
+// Tests that an unsynchronized dispatcher allows multiple callbacks to run at the same time
+// on the async loop.
+// TODO(467410367): Re-enable when the test is no longer flaking.
+TEST_F(DispatcherTest, DISABLED_UnsyncDispatcherAllowsParallelCallbacksReentrant) {
+  fdf_env_reset();
+
+  constexpr uint32_t kNumThreads = 3;
+  constexpr uint32_t kNumClients = 22;
+
+  const void* driver = CreateFakeDriver();
+  fdf_dispatcher_t* dispatcher;
+  ASSERT_NO_FATAL_FAILURE(
+      CreateDispatcher(FDF_DISPATCHER_OPTION_UNSYNCHRONIZED, __func__, "", driver, &dispatcher));
+
+  std::vector<fdf_handle_t> local(kNumClients);
+  std::vector<fdf_handle_t> remote(kNumClients);
+
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    ASSERT_OK(fdf_channel_create(0, &local[i], &remote[i]));
+  }
+
+  fbl::Mutex callback_lock;
+  uint32_t num_callbacks = 0;
+  sync_completion_t all_threads_running;
+
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    auto channel_read = std::make_unique<fdf::ChannelRead>(
+        local[i], 0 /* options */,
+        [&](fdf_dispatcher_t* dispatcher, fdf::ChannelRead* channel_read, zx_status_t status) {
+          {
+            fbl::AutoLock lock(&callback_lock);
+            num_callbacks++;
+            if (num_callbacks == kNumThreads) {
+              sync_completion_signal(&all_threads_running);
+            }
+          }
+          // Wait for all threads to ensure we are correctly supporting parallel callbacks.
+          ASSERT_OK(sync_completion_wait(&all_threads_running, ZX_TIME_INFINITE));
+          delete channel_read;
+        });
+    ASSERT_OK(channel_read->Begin(dispatcher));
+    channel_read.release();  // Deleted by the callback.
+  }
+
+  for (uint32_t i = 0; i < kNumClients; i++) {
+    // Call is considered reentrant and will be queued on the async loop.
+    ASSERT_EQ(ZX_OK, fdf_channel_write(remote[i], 0, nullptr, nullptr, 0, nullptr, 0));
+  }
+
+  for (uint32_t i = 0; i < kNumThreads; i++) {
+    StartAdditionalManagedThread();
+  }
+
+  ASSERT_OK(sync_completion_wait(&all_threads_running, ZX_TIME_INFINITE));
+  WaitUntilIdle(dispatcher);
+  ASSERT_EQ(num_callbacks, kNumClients);
 
   for (uint32_t i = 0; i < kNumClients; i++) {
     fdf_handle_close(local[i]);
@@ -842,110 +931,101 @@ TEST_F(DispatcherTest, AllowSyncCallsDoesNotBlockGlobalLoop) {
   fdf_handle_close(blocking_remote_ch);
 }
 
-// Records the number of times the stall scanner has been triggered.
-class CountingStallScanner : public fdf_env_stall_scanner_t {
+// Waits for the read to be ready, periodically running the stall scanner.
+class ReadWaiter : public fdf_env_stall_scanner_t {
  public:
-  CountingStallScanner()
-      : fdf_env_stall_scanner_t(
-            fdf_env_stall_scanner_t{.handler = &CountingStallScanner::Handler}) {
+  // |read_completion| is the read to wait for to be ready.
+  ReadWaiter(sync_completion_t* read_completion)
+      : fdf_env_stall_scanner_t(fdf_env_stall_scanner_t{.handler = &ReadWaiter::Handler}),
+        read_completion_(read_completion) {
     fdf_env_register_stall_scanner(this);
   }
 
-  ~CountingStallScanner() { fdf_env_register_stall_scanner(nullptr); }
+  ~ReadWaiter() { fdf_env_register_stall_scanner(nullptr); }
 
   static void Handler(fdf_env_stall_scanner_t* scanner, zx_duration_mono_t duration) {
-    auto* self = static_cast<CountingStallScanner*>(scanner);
-    self->num_triggers_++;
-    self->triggered_.Signal();
+    static_cast<ReadWaiter*>(scanner)->Scan(duration);
   }
 
-  libsync::Completion& triggered() { return triggered_; }
-  uint32_t num_triggers() const { return num_triggers_.load(); }
+  void Scan(zx_duration_mono_t wait_time) {
+    while (true) {
+      zx_status_t read_status = sync_completion_wait(read_completion_, wait_time);
+      if (read_status == ZX_OK) {
+        return;
+      }
+      // Read timed out so we should check if threads are stalled.
+      ASSERT_EQ(ZX_ERR_TIMED_OUT, read_status);
+      wait_time = fdf_env_scan_threads_for_stalls2();
+      if (wait_time == 0) {
+        // Wait for next |Scan| callback.
+        return;
+      }
+    }
+  }
+
+  void WaitForReadReady() { Scan(0); }
 
  private:
-  std::atomic<uint32_t> num_triggers_ = 0;
-  libsync::Completion triggered_;
+  sync_completion_t* read_completion_;
 };
 
-// Tests that the stall scanner is triggered when a dispatcher thread starts executing a callback,
-// and that it keeps scanning while the thread is busy, and stops once all threads are idle.
-// The scanner is only a diagnostic: it does not spawn threads, as every dispatcher already has its
-// own dedicated thread.
-TEST_F(DispatcherTest, StallScannerDiagnostics) {
+// Tests that a blocking dispatcher does not block the global async loop shared between
+// all dispatchers in a process when running on an environment set up with dynamic thread spawning
+// and running the stall checker periodically.
+// We will register a blocking callback, and ensure we can receive other callbacks
+// at the same time.
+TEST_F(DynamicEnvDispatcherTest, AllowSyncCallsDoesNotBlockGlobalLoopWithDynamicSpawning) {
+  const void* driver = CreateFakeDriver();
+  fdf_dispatcher_t* dispatcher;
+  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(0, __func__, "", driver, &dispatcher));
+
   const void* blocking_driver = CreateFakeDriver();
   fdf_dispatcher_t* blocking_dispatcher;
   ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, "",
                                            blocking_driver, &blocking_dispatcher));
 
-  const void* driver = CreateFakeDriver();
-  fdf_dispatcher_t* dispatcher;
-  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(0, __func__, "", driver, &dispatcher));
+  fdf_handle_t blocking_local_ch, blocking_remote_ch;
+  ASSERT_EQ(ZX_OK, fdf_channel_create(0, &blocking_local_ch, &blocking_remote_ch));
 
-  driver_runtime::DispatcherCoordinator::SetStallDiagnosticsEnabledForTesting(true);
-  auto reset_diagnostics = fit::defer(
-      [] { driver_runtime::DispatcherCoordinator::SetStallDiagnosticsEnabledForTesting(false); });
-  CountingStallScanner scanner;
+  // Queue a blocking read.
+  libsync::Completion entered_callback;
+  libsync::Completion complete_blocking_read;
+  ASSERT_NO_FATAL_FAILURE(RegisterAsyncReadBlock(blocking_remote_ch, blocking_dispatcher,
+                                                 &entered_callback, &complete_blocking_read));
 
-  // Block the first dispatcher's thread.
-  libsync::Completion entered_task;
-  libsync::Completion complete_task;
-  ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(blocking_dispatcher), [&] {
-    entered_task.Signal();
-    complete_task.Wait();
-  }));
-  ASSERT_OK(entered_task.Wait(zx::time::infinite()));
-  ASSERT_OK(scanner.triggered().Wait(zx::time::infinite()));
+  // Write a message for the blocking dispatcher.
+  {
+    thread_context::PushDriver(blocking_driver);
+    auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
+    ASSERT_EQ(ZX_OK, fdf_channel_write(blocking_local_ch, 0, nullptr, nullptr, 0, nullptr, 0));
+  }
 
-  // While the thread is busy, the scanner should be asked to check again later.
-  EXPECT_NE(0, fdf_env_scan_threads_for_stalls2());
+  ASSERT_OK(entered_callback.Wait(zx::time::infinite()));
 
-  // The other dispatcher has its own thread, so it is not blocked.
-  libsync::Completion task_completion;
-  ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher),
-                            [&] { task_completion.Signal(); }));
-  ASSERT_OK(task_completion.Wait(zx::time::infinite()));
+  sync_completion_t read_completion;
+  ASSERT_NO_FATAL_FAILURE(SignalOnChannelReadable(remote_ch_, dispatcher, &read_completion));
 
-  complete_task.Signal();
-  WaitUntilIdle(blocking_dispatcher);
+  {
+    // Write a message which will be read on the non-blocking dispatcher.
+    // Make the call reentrant so that the request is queued for the async loop.
+    thread_context::PushDriver(driver);
+    auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
+    ASSERT_EQ(ZX_OK, fdf_channel_write(local_ch_, 0, nullptr, nullptr, 0, nullptr, 0));
+  }
+
+  ReadWaiter read_waiter(&read_completion);
+  read_waiter.WaitForReadReady();
+
+  ASSERT_NO_FATAL_FAILURE(AssertRead(remote_ch_, nullptr, 0, nullptr, 0));
+
+  // Signal and wait for the blocking read handler to return.
+  complete_blocking_read.Signal();
+
   WaitUntilIdle(dispatcher);
+  WaitUntilIdle(blocking_dispatcher);
 
-  // Once all threads are idle, the scanner can stop scanning.
-  // The dispatcher threads may still be running their epilogues, so retry until they finish.
-  while (fdf_env_scan_threads_for_stalls2() != 0) {
-    zx::nanosleep(zx::deadline_after(zx::msec(1)));
-  }
-
-  // Since the scanner has stopped, the next thread to enter a callback triggers it again.
-  scanner.triggered().Reset();
-  uint32_t num_triggers = scanner.num_triggers();
-  task_completion.Reset();
-  ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher),
-                            [&] { task_completion.Signal(); }));
-  ASSERT_OK(task_completion.Wait(zx::time::infinite()));
-  ASSERT_OK(scanner.triggered().Wait(zx::time::infinite()));
-  EXPECT_GT(scanner.num_triggers(), num_triggers);
-}
-
-// Tests that the stall scanner is not triggered when stall diagnostics are disabled, so that idle
-// dispatchers do not cause additional wakeups.
-TEST_F(DispatcherTest, StallScannerNotTriggeredWhenDiagnosticsDisabled) {
-  if (driver_runtime::DispatcherCoordinator::AreStallDiagnosticsEnabled()) {
-    ZXTEST_SKIP("Stall diagnostics are enabled by the log severity");
-  }
-
-  const void* driver = CreateFakeDriver();
-  fdf_dispatcher_t* dispatcher;
-  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(0, __func__, "", driver, &dispatcher));
-
-  CountingStallScanner scanner;
-
-  // The stall scanner would be triggered as the dispatcher's thread enters the dispatch, before
-  // the task runs.
-  libsync::Completion task_completion;
-  ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher),
-                            [&] { task_completion.Signal(); }));
-  ASSERT_OK(task_completion.Wait(zx::time::infinite()));
-  EXPECT_EQ(0u, scanner.num_triggers());
+  fdf_handle_close(blocking_local_ch);
+  fdf_handle_close(blocking_remote_ch);
 }
 
 //
@@ -1827,6 +1907,9 @@ TEST_F(DispatcherTest, CancelWaitRaceCondition) {
   async_dispatcher_t* async_dispatcher = fdf_dispatcher_get_async_dispatcher(dispatcher);
   ASSERT_NOT_NULL(async_dispatcher);
 
+  // Start a second thread as this race condition depends on the dispatcher being multi-threaded.
+  StartAdditionalManagedThread();
+
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
 
@@ -1848,9 +1931,9 @@ TEST_F(DispatcherTest, CancelWaitRaceCondition) {
       // Cancel should always succeed. This is because the dispatcher is synchronized and should
       // appear to the user as if it is single-threaded. Since the wait is cancelled in the same
       // block as the event is signaled, the code never yields to the dispatcher and it never has a
-      // chance to receive the event signal and invoke the callback. If the wait packet is pulled
-      // from the port while the task is running (e.g. by the dispatcher's port loop thread, if
-      // this task were inlined on another thread), we need to handle this case without failing.
+      // chance to receive the event signal and invoke the callback. However, in our multi-threaded
+      // dispatcher, it *is* possible that another thread will receive the signal and queue up the
+      // callback to be invoked, so we need to handle this case without failing.
       //
       // In practice, when this test fails it's usually because it hits a debug assert in the
       // underlying async implementation in sdk/lib/async/wait.cc, rather than failing
@@ -2280,9 +2363,9 @@ TEST_F(DispatcherTest, UnbindIrqRemovesQueuedIrqs) {
 
   irq_object.trigger(0, zx::time_boot());
 
-  // Each dispatcher has its own dedicated thread, so the irq packet will remain on the port until
-  // the task completes. Post a task to another dispatcher to give the irq packet some time to be
-  // queued.
+  // Make sure the irq |OnSignal| has happened on the other |process_shared_dispatcher| thread.
+  // Since there are only 2 threads, and 1 is blocked by the task, the other must have already
+  // processed the irq.
   libsync::Completion task2_completion;
   ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(fdf_dispatcher2),
                             [&] { task2_completion.Signal(); }));
@@ -2572,6 +2655,7 @@ TEST_F(DispatcherTest, WaitUntilIdleDelayedTask) {
 TEST_F(DispatcherTest, WaitUntilIdleWithAsyncLoopMultipleThreads) {
   fdf_env_reset();
 
+  constexpr uint32_t kNumThreads = 2;
   constexpr uint32_t kNumClients = 22;
 
   fdf_dispatcher_t* dispatcher;
@@ -2602,6 +2686,10 @@ TEST_F(DispatcherTest, WaitUntilIdleWithAsyncLoopMultipleThreads) {
     // Call is considered reentrant and will be queued on the async loop.
     auto write_status = remote[i].Write(0, arena, nullptr, 0, cpp20::span<zx_handle_t>());
     ASSERT_OK(write_status.status_value());
+  }
+
+  for (uint32_t i = 0; i < kNumThreads; i++) {
+    StartAdditionalManagedThread();
   }
 
   ASSERT_OK(local[0].entered_callback.Wait(zx::time::infinite()));
@@ -3313,175 +3401,123 @@ TEST_F(DispatcherTest, CreateDispatcherOnNonRuntimeThreadFails) {
                                                       &dispatcher));
 }
 
-namespace {
-
-zx_koid_t GetCurrentThreadKoid() {
-  zx_info_handle_basic_t info;
-  ZX_ASSERT(zx::thread::self()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr,
-                                         nullptr) == ZX_OK);
-  return info.koid;
-}
-
-}  // namespace
-
-// Tests that every managed dispatcher gets its own dedicated thread, regardless of its options, and
-// that dispatchers do not share threads.
-TEST_F(DispatcherTest, EachDispatcherHasDedicatedThread) {
-  constexpr uint32_t kNumDispatchers = 6;
-  const void* driver = CreateFakeDriver();
-
-  std::set<driver_runtime::DispatcherLoop*> dispatcher_loops;
-  std::set<zx_koid_t> thread_koids;
-  for (uint32_t i = 0; i < kNumDispatchers; i++) {
-    uint32_t options = 0;
-    if (i % 3 == 1) {
-      options = FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS;
-    } else if (i % 3 == 2) {
-      options = FDF_DISPATCHER_OPTION_UNSYNCHRONIZED;
-    }
-    fdf_dispatcher_t* dispatcher;
-    ASSERT_NO_FATAL_FAILURE(CreateDispatcher(options, __func__, "", driver, &dispatcher));
-
-    driver_runtime::DispatcherLoop* dispatcher_loop =
-        dispatcher->GetDispatcher()->dispatcher_loop();
-    EXPECT_FALSE(dispatcher_loop->is_unmanaged());
-    EXPECT_EQ(dispatcher_loop->num_threads(), 1u);
-    EXPECT_TRUE(dispatcher_loops.insert(dispatcher_loop).second);
-
-    libsync::Completion completion;
-    zx_koid_t koid = ZX_KOID_INVALID;
-    ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher), [&] {
-      koid = GetCurrentThreadKoid();
-      completion.Signal();
-    }));
-    ASSERT_OK(completion.Wait(zx::time::infinite()));
-    EXPECT_TRUE(thread_koids.insert(koid).second);
-  }
-
-  std::vector<driver_runtime::DispatcherLoop::ThreadInfo> threads;
-  driver_runtime::DispatcherCoordinator::DumpThreads(&threads);
-  EXPECT_EQ(threads.size(), kNumDispatchers);
-  for (auto& thread : threads) {
-    EXPECT_TRUE(thread_koids.contains(thread.koid));
-  }
-}
-
-// Tests that the dedicated thread of a dispatcher is joined once the dispatcher is destroyed,
-// including when the dispatcher is destroyed from its own thread.
-TEST_F(DispatcherTest, DispatcherThreadJoinedOnDestroy) {
-  const void* driver = CreateFakeDriver();
-  thread_context::PushDriver(driver);
-  auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
-
-  constexpr uint32_t kNumDispatchers = 10;
-  std::vector<zx::thread> dispatcher_threads;
-  for (uint32_t i = 0; i < kNumDispatchers; i++) {
-    // Destroy half the dispatchers from within their shutdown handler, which runs on the
-    // dispatcher's own thread.
-    bool destroy_in_handler = i % 2 == 0;
-    libsync::Completion shutdown_completion;
-    auto dispatcher = fdf::SynchronizedDispatcher::Create(
-        {}, "", [&, destroy_in_handler](fdf_dispatcher_t* dispatcher) {
-          if (destroy_in_handler) {
-            fdf_dispatcher_destroy(dispatcher);
-          }
-          shutdown_completion.Signal();
-        });
-    ASSERT_FALSE(dispatcher.is_error());
-
-    // Grab a handle to the dispatcher's thread so that we can check it has terminated.
-    libsync::Completion task_completion;
-    zx::thread thread;
-    ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&] {
-      ASSERT_OK(zx::thread::self()->duplicate(ZX_RIGHT_WAIT, &thread));
-      task_completion.Signal();
-    }));
-    ASSERT_OK(task_completion.Wait(zx::time::infinite()));
-    ASSERT_TRUE(thread.is_valid());
-    dispatcher_threads.push_back(std::move(thread));
-
-    fdf_dispatcher_t* fdf_dispatcher = dispatcher->release();
-    fdf_dispatcher_shutdown_async(fdf_dispatcher);
-    ASSERT_OK(shutdown_completion.Wait(zx::time::infinite()));
-    if (!destroy_in_handler) {
-      fdf_dispatcher_destroy(fdf_dispatcher);
-    }
-  }
-
-  // This waits for the dispatcher threads to be joined.
-  fdf_internal_wait_until_all_dispatchers_destroyed();
-  for (auto& thread : dispatcher_threads) {
-    zx_signals_t observed;
-    EXPECT_OK(thread.wait_one(ZX_THREAD_TERMINATED, zx::time::infinite_past(), &observed));
-  }
-}
-
-// Tests that the thread limit can be set and read back, but does not limit the number of
-// dispatchers that allow sync calls.
-TEST_F(DispatcherTest, ThreadLimitDoesNotLimitDispatchers) {
-  ASSERT_EQ(driver_runtime::DispatcherLoop::kDefaultThreadLimit, fdf_env_get_thread_limit("", 0));
-  ASSERT_OK(fdf_env_set_thread_limit("", 0, 2));
-  ASSERT_EQ(2u, fdf_env_get_thread_limit("", 0));
-
-  constexpr std::string_view kRole = "fuchsia.test.role";
-  ASSERT_EQ(driver_runtime::DispatcherLoop::kDefaultThreadLimit,
-            fdf_env_get_thread_limit(kRole.data(), kRole.size()));
-  ASSERT_OK(fdf_env_set_thread_limit(kRole.data(), kRole.size(), 3));
-  ASSERT_EQ(3u, fdf_env_get_thread_limit(kRole.data(), kRole.size()));
-
-  // Create more dispatchers that allow sync calls than either limit, for both roles.
-  const void* driver = CreateFakeDriver();
-  for (std::string_view role : {std::string_view(""), kRole}) {
-    for (uint32_t i = 0; i < 4; i++) {
-      fdf_dispatcher_t* dispatcher;
-      ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
-                                               role, driver, &dispatcher));
-      EXPECT_EQ(dispatcher->GetDispatcher()->dispatcher_loop()->num_threads(), 1u);
-    }
-  }
-}
-
-// Tests that NO_SYNC_CALLS scheduler role options are tracked per role, independently of threads.
-TEST_F(DispatcherTest, SchedulerRoleOptions) {
-  constexpr std::string_view kRole = "fuchsia.test.role";
-  const void* driver = CreateFakeDriver();
-
-  fdf_dispatcher_t* allow_sync_dispatcher;
-  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, kRole,
-                                           driver, &allow_sync_dispatcher));
-  // Can't set NO_SYNC_CALLS while there is a dispatcher which allows sync calls.
-  ASSERT_STATUS(ZX_ERR_NOT_SUPPORTED,
-                fdf_env_set_scheduler_role_opts(kRole.data(), kRole.size(),
-                                                FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
-
-  // Sealing the dispatcher removes it from the accounting.
-  libsync::Completion seal_completion;
-  ASSERT_OK(async::PostTask(fdf_dispatcher_get_async_dispatcher(allow_sync_dispatcher), [&] {
-    ASSERT_OK(fdf_dispatcher_seal(allow_sync_dispatcher, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS));
-    seal_completion.Signal();
-  }));
-  ASSERT_OK(seal_completion.Wait(zx::time::infinite()));
-
-  ASSERT_OK(fdf_env_set_scheduler_role_opts(kRole.data(), kRole.size(),
-                                            FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
-  ASSERT_EQ(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS,
-            fdf_env_get_scheduler_role_opts(kRole.data(), kRole.size()));
-
-  // Now dispatchers that allow sync calls cannot be created with the role.
+// Tests that we don't spawn more threads than we need.
+TEST_F(DispatcherTest, ExtraThreadIsReused) {
   {
+    void* driver = reinterpret_cast<void*>(uintptr_t(1));
     thread_context::PushDriver(driver);
     auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
-    DispatcherShutdownObserver observer(false /* require_callback */);
+
+    // a thread is created at startup that will be used for the first dispatcher
+    ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 1);
+
+    // Create first dispatcher
     driver_runtime::Dispatcher* dispatcher;
-    ASSERT_STATUS(ZX_ERR_NOT_SUPPORTED, driver_runtime::Dispatcher::Create(
-                                            FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, kRole,
-                                            observer.fdf_observer(), &dispatcher));
+    DispatcherShutdownObserver observer;
+    ASSERT_OK(driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
+                                                 "", observer.fdf_observer(), &dispatcher));
+    ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 1);
+
+    dispatcher->ShutdownAsync();
+    ASSERT_OK(observer.WaitUntilShutdown());
+    dispatcher->Destroy();
+
+    // Create second dispatcher
+    DispatcherShutdownObserver observer2;
+    ASSERT_OK(driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
+                                                 "", observer2.fdf_observer(), &dispatcher));
+    // Note that we are still at 1 thread.
+    ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 1);
+
+    dispatcher->ShutdownAsync();
+    ASSERT_OK(observer2.WaitUntilShutdown());
+    dispatcher->Destroy();
+
+    // Ideally we would let the initial thread go at this point, but that is challenging. A future
+    // change may remedy this.
+    ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 1);
   }
 
-  // But dispatchers that don't migrate threads can.
-  fdf_dispatcher_t* no_migration_dispatcher;
-  ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_NO_THREAD_MIGRATION, __func__,
-                                           kRole, driver, &no_migration_dispatcher));
+  driver_runtime::GetDispatcherCoordinator().Reset();
+  ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads(), 0);
+}
+
+TEST_F(DispatcherTest, MaximumThreads) {
+  {
+    void* driver = reinterpret_cast<void*>(uintptr_t(1));
+    thread_context::PushDriver(driver);
+    auto pop_driver = fit::defer([]() { thread_context::PopDriver(); });
+
+    ASSERT_EQ(1, driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads());
+
+    constexpr uint32_t kNumDispatchers = driver_runtime::ThreadPool::kDefaultThreadLimit;
+
+    ASSERT_EQ(kNumDispatchers,
+              driver_runtime::GetDispatcherCoordinator().default_thread_pool()->thread_limit());
+
+    std::array<driver_runtime::Dispatcher*, kNumDispatchers> dispatchers;
+    std::array<DispatcherShutdownObserver, kNumDispatchers> observers;
+    for (uint32_t i = 0; i < kNumDispatchers; i++) {
+      EXPECT_OK(driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
+                                                   "", observers[i].fdf_observer(),
+                                                   &dispatchers[i]));
+      EXPECT_EQ(i + 1,
+                driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads());
+    }
+    driver_runtime::Dispatcher* no_dispatcher = nullptr;
+    ASSERT_EQ(ZX_ERR_NO_RESOURCES,
+              driver_runtime::Dispatcher::Create(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__,
+                                                 "", nullptr, &no_dispatcher));
+    ASSERT_EQ(nullptr, no_dispatcher);
+
+    ASSERT_EQ(kNumDispatchers,
+              driver_runtime::GetDispatcherCoordinator().default_thread_pool()->num_threads());
+
+    for (uint32_t i = 0; i < kNumDispatchers; i++) {
+      dispatchers[i]->ShutdownAsync();
+      ASSERT_OK(observers[i].WaitUntilShutdown());
+      dispatchers[i]->Destroy();
+    }
+  }
+}
+
+TEST_F(DispatcherTest, GetDefaultThreadPoolSize) {
+  ASSERT_EQ(driver_runtime::ThreadPool::kDefaultThreadLimit,
+            driver_runtime::GetDispatcherCoordinator().default_thread_pool()->thread_limit());
+}
+
+TEST_F(DispatcherTest, SetDefaultThreadPoolSize) {
+  ASSERT_OK(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->set_thread_limit(3));
+  ASSERT_EQ(driver_runtime::GetDispatcherCoordinator().default_thread_pool()->thread_limit(), 3);
+}
+
+TEST_F(DispatcherTest, ThreadPoolSizeNeverGrowsPastMax) {
+  static constexpr uint32_t kMaxThreads = 3;
+  auto* thread_pool = driver_runtime::GetDispatcherCoordinator().default_thread_pool();
+  ASSERT_EQ(thread_pool->set_thread_limit(kMaxThreads), ZX_OK);
+
+  const void* driver = CreateFakeDriver();
+  fdf_dispatcher_t* dispatcher;
+  // Number of threads scales as we create dispatchers.
+  for (uint32_t i = thread_pool->num_threads(); i < kMaxThreads; i++) {
+    ASSERT_NO_FATAL_FAILURE(CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, "",
+                                             driver, &dispatcher));
+    EXPECT_EQ(thread_pool->num_threads(), i);
+  }
+
+  // Creating one more doesn't scale us past the max.
+  ASSERT_NO_FATAL_FAILURE(
+      CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, "", driver, &dispatcher));
+  EXPECT_EQ(thread_pool->num_threads(), kMaxThreads);
+
+  // Trying to change it to be lower than current number of threads errors out.
+  ASSERT_STATUS(thread_pool->set_thread_limit(thread_pool->num_threads() - 1), ZX_ERR_OUT_OF_RANGE);
+
+  // Changing the max one more doesn't scale us past the max.
+  ASSERT_OK(thread_pool->set_thread_limit(kMaxThreads + 1));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateDispatcher(FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, __func__, "", driver, &dispatcher));
+  EXPECT_EQ(thread_pool->num_threads(), kMaxThreads + 1);
 }
 
 // Tests shutting down and destroying multiple dispatchers concurrently.
@@ -3776,6 +3812,9 @@ TEST_F(DispatcherTest, SuspendResume) {
   auto async_dispatcher = dispatcher->async_dispatcher();
   ASSERT_NOT_NULL(async_dispatcher);
 
+  // Start a managed thread to run the loop, avoiding fdf_testing_run.
+  StartAdditionalManagedThread();
+
   // Suspend the driver.
   libsync::Completion suspend_completion;
   g_suspend_completion = &suspend_completion;
@@ -3848,6 +3887,8 @@ TEST_F(DispatcherTest, AlwaysOnDispatcher) {
   async_dispatcher_t* always_on_async = fdf_dispatcher_get_async_dispatcher(always_on_dispatcher);
   ASSERT_NOT_NULL(always_on_async);
 
+  StartAdditionalManagedThread();
+
   // Suspend the driver.
   libsync::Completion suspend_completion;
   g_suspend_completion = &suspend_completion;
@@ -3889,6 +3930,8 @@ TEST_F(DispatcherTest, AlwaysOnDispatcherGetCurrentDispatcher) {
 
   async_dispatcher_t* always_on_async = fdf_dispatcher_get_async_dispatcher(always_on_dispatcher);
   ASSERT_NOT_NULL(always_on_async);
+
+  StartAdditionalManagedThread();
 
   // Post a task to the always-on dispatcher.
   libsync::Completion task_done;
@@ -3935,6 +3978,8 @@ TEST_F(DispatcherTest, WakeVectorTriggersResume) {
       },
   };
   fdf_env_register_resume_requester(fake_driver, &requester);
+
+  StartAdditionalManagedThread();
 
   // Suspend the driver.
   libsync::Completion suspend_completion;
@@ -3997,6 +4042,8 @@ TEST_F(DispatcherTest, WakeVectorRegistrationConstraints) {
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
 
+  StartAdditionalManagedThread();
+
   // Suspend the driver.
   libsync::Completion suspend_completion;
   g_suspend_completion = &suspend_completion;
@@ -4055,6 +4102,8 @@ TEST_F(DispatcherTest, TimersDuringSuspend) {
   async_dispatcher_t* always_on_async = fdf_dispatcher_get_async_dispatcher(always_on_dispatcher);
   ASSERT_NOT_NULL(always_on_async);
 
+  StartAdditionalManagedThread();
+
   // Post a normal delayed task.
   std::atomic_bool normal_ran = false;
   ASSERT_OK(async::PostDelayedTask(async_dispatcher, [&] { normal_ran = true; }, zx::msec(10)));
@@ -4110,6 +4159,8 @@ TEST_F(DispatcherTest, SuspendResumeMultipleCycles) {
 
   auto async_dispatcher = dispatcher->async_dispatcher();
   ASSERT_NOT_NULL(async_dispatcher);
+
+  StartAdditionalManagedThread();
 
   constexpr int kCycles = 3;
   for (int i = 0; i < kCycles; i++) {
@@ -4180,6 +4231,8 @@ TEST_F(DispatcherTest, WakeVectorTriggeredBeforeSuspend) {
       },
   };
   fdf_env_register_resume_requester(fake_driver, &requester);
+
+  StartAdditionalManagedThread();
 
   libsync::Completion callback_started;
   libsync::Completion allow_callback_to_finish;
@@ -4321,6 +4374,8 @@ TEST_F(DispatcherTest, IrqDuringSuspendOnAlwaysOnDispatcher) {
                            });
   ASSERT_OK(always_on_irq.Begin(always_on_async));
 
+  StartAdditionalManagedThread();
+
   // Suspend the driver.
   libsync::Completion suspend_completion;
   g_suspend_completion = &suspend_completion;
@@ -4384,6 +4439,8 @@ TEST_F(DispatcherTest, ShutdownDriverWhileSuspendedCancelsSleepAndWakeQueues) {
       },
   };
   fdf_env_register_resume_requester(fake_driver, &requester);
+
+  StartAdditionalManagedThread();
 
   // Suspend the driver and wait for it to complete.
   libsync::Completion suspend_completion;

@@ -5,13 +5,8 @@
 #ifndef SRC_DEVICES_BIN_DRIVER_RUNTIME_DISPATCHER_COORDINATOR_H_
 #define SRC_DEVICES_BIN_DRIVER_RUNTIME_DISPATCHER_COORDINATOR_H_
 
-#include <threads.h>
-
-#include <map>
-#include <optional>
-
 #include "dispatcher.h"
-#include "dispatcher_loop.h"
+#include "thread_pool.h"
 #include "token_manager.h"
 
 namespace driver_runtime {
@@ -24,15 +19,13 @@ constexpr uint64_t kStaleTimeMs = kStallTimeMs * 5;
 }  // namespace
 
 // Coordinator for all dispatchers in a process.
-//
-// Each managed dispatcher owns a dedicated thread and port loop (see |DispatcherLoop|). The
-// coordinator additionally runs a single lightweight house-keeping loop for process-wide
-// administrative tasks: watching for token transfers on behalf of |TokenManager|, notifying driver
-// shutdown observers for drivers with no dispatchers, and joining the threads of destroyed
-// dispatchers. No driver callbacks ever run on the house-keeping loop.
 class DispatcherCoordinator {
  public:
-  DispatcherCoordinator() { token_manager_.SetGlobalDispatcher(housekeeping_loop_.dispatcher()); }
+  // We default to no threads, and start additional threads when blocking dispatchers are created.
+  DispatcherCoordinator() {
+    auto thread_pool = default_thread_pool();
+    token_manager_.SetGlobalDispatcher(thread_pool->loop()->dispatcher());
+  }
 
   static void DestroyAllDispatchers();
   static void WaitUntilDispatchersIdle();
@@ -56,7 +49,7 @@ class DispatcherCoordinator {
 
   // Implementation of fdf_env_*.
   static void DumpDispatchers(std::vector<DumpState>* out_states);
-  static void DumpThreads(std::vector<DispatcherLoop::ThreadInfo>* out_threads);
+  static void DumpThreads(std::vector<ThreadPool::ThreadInfo>* out_threads);
   static uint32_t GetThreadLimit(std::string_view scheduler_role);
   static zx_status_t SetThreadLimit(std::string_view scheduler_role, uint32_t max_threads);
   static uint32_t GetSchedulerRoleOpts(std::string_view scheduler_role);
@@ -64,20 +57,6 @@ class DispatcherCoordinator {
   zx_duration_mono_t ScanThreadsForStalls();
   void RegisterStallScanner(fdf_env_stall_scanner_t* stall_scanner);
   void TriggerStallScanner();
-  // Called by a dispatcher's dedicated thread each time it begins servicing a port packet.
-  // Triggers the stall scanner if it is not already actively scanning, and stall diagnostics are
-  // enabled.
-  void OnThreadEnteredDispatch() {
-    if (stall_scanner_active_.load()) {
-      return;
-    }
-    MaybeTriggerStallScanner();
-  }
-  // Returns whether stall diagnostics are enabled, i.e. whether the stall scanner is triggered when
-  // a dispatcher thread begins servicing a port packet.
-  static bool AreStallDiagnosticsEnabled();
-  // Forces stall diagnostics to be enabled regardless of the log severity, if |enabled| is true.
-  static void SetStallDiagnosticsEnabledForTesting(bool enabled);
 
   // Returns ZX_OK if |dispatcher| was added successfully.
   // Returns ZX_ERR_BAD_STATE if the driver is currently shutting down.
@@ -89,8 +68,6 @@ class DispatcherCoordinator {
   // |dispatcher_shutdown_observer| is the observer to call.
   void NotifyDispatcherShutdown(driver_runtime::Dispatcher& dispatcher,
                                 fdf_dispatcher_shutdown_observer_t* dispatcher_shutdown_observer);
-  // Removes a destroyed dispatcher. For managed dispatchers, this schedules the dispatcher's
-  // dedicated thread to be stopped and joined on the house-keeping loop.
   void RemoveDispatcher(Dispatcher& dispatcher);
   static zx_status_t Start(uint32_t options);
   static void EnvReset();
@@ -99,20 +76,32 @@ class DispatcherCoordinator {
     return (drivers_.size() == 0) && (num_notify_shutdown_threads_ == 0);
   }
 
-  // Resets the environment, joining all threads started by the coordinator.
+  // Resets to 0 threads.
   // Must only be called when there are no outstanding dispatchers.
   // Must not be called from within a driver_runtime managed thread as that will result in a
   // deadlock.
   void Reset();
 
-  // Returns the unmanaged dispatcher loop. Creates it first if it doesn't exist.
-  DispatcherLoop* GetOrCreateUnmanagedDispatcherLoop() {
-    if (!unmanaged_dispatcher_loop_.has_value()) {
-      unmanaged_dispatcher_loop_.emplace();
+  // Returns the thread pool for |scheduler_role| if it exists.
+  std::optional<ThreadPool*> GetThreadPool(std::string_view scheduler_role);
+  // Returns the thread pool for |scheduler_role|.
+  // If the thread pool does not exists, creates the thread pool and starts the initial thread.
+  zx::result<ThreadPool*> GetOrCreateThreadPool(std::string_view scheduler_role);
+  // This will schedule the thread pool to be deleted on a thread on the default thread pool.
+  void DestroyThreadPool(ThreadPool* thread_pool) __TA_REQUIRES(&lock_);
+
+  ThreadPool* default_thread_pool() { return &default_thread_pool_; }
+
+  // Returns the unmanaged thread pool. Creates it first if it doesn't exist.
+  ThreadPool* GetOrCreateUnmanagedThreadPool() {
+    if (!unmanaged_thread_pool_.has_value()) {
+      unmanaged_thread_pool_.emplace(ThreadPool::kNoSchedulerRole, /*unmanaged*/ true);
     }
 
-    return &unmanaged_dispatcher_loop_.value();
+    return &unmanaged_thread_pool_.value();
   }
+
+  static bool dynamic_thread_spawning() { return options_ & FDF_ENV_DYNAMIC_THREAD_SPAWNING; }
 
   static bool enforce_allowed_scheduler_roles() {
     return options_ & FDF_ENV_ENFORCE_ALLOWED_SCHEDULER_ROLES;
@@ -158,18 +147,6 @@ class DispatcherCoordinator {
     void GetShutdownDispatchers(std::vector<fbl::RefPtr<driver_runtime::Dispatcher>>& dispatchers) {
       for (auto& dispatcher : shutdown_dispatchers_) {
         dispatchers.emplace_back(fbl::RefPtr<Dispatcher>(&dispatcher));
-      }
-    }
-
-    // Invokes |func| for every dispatcher owned by the driver, including those that have been
-    // shutdown but not yet destroyed.
-    template <typename F>
-    void ForEachDispatcher(F func) {
-      for (auto& dispatcher : dispatchers_) {
-        func(dispatcher);
-      }
-      for (auto& dispatcher : shutdown_dispatchers_) {
-        func(dispatcher);
       }
     }
 
@@ -237,43 +214,28 @@ class DispatcherCoordinator {
     fdf_env_resume_requester_t* resume_requester_ = nullptr;
   };
 
-  // Make sure this destructs after |housekeeping_loop_|. This is as dispatchers will remove
-  // themselves from this list on shutdown.
+  // Make sure this destructs after |loop_|. This is as dispatchers will remove themselves
+  // from this list on shutdown.
   fbl::Mutex lock_;
   // Maps from driver owner to driver state.
   fbl::WAVLTree<const void*, fbl::RefPtr<DriverState>> drivers_ __TA_GUARDED(&lock_);
   // Notified when all drivers are destroyed.
   fbl::ConditionVariable drivers_destroyed_event_ __TA_GUARDED(&lock_);
 
-  // Per scheduler role configuration, keyed by scheduler role. The empty role is used for
-  // dispatchers which have no specified scheduler role.
-  std::map<std::string, fbl::RefPtr<SchedulerRoleState>, std::less<>> role_states_
-      __TA_GUARDED(&lock_);
-  // Returns the state for |scheduler_role|, creating it if it doesn't exist.
-  // If |check_allowed| is true and the state doesn't yet exist, the role must be allowed for the
-  // current driver.
-  zx::result<fbl::RefPtr<SchedulerRoleState>> GetOrCreateRoleStateLocked(
-      std::string_view scheduler_role, bool check_allowed) __TA_REQUIRES(&lock_);
-
-  // Dispatcher loop that is not managed.
-  std::optional<DispatcherLoop> unmanaged_dispatcher_loop_;
-
-  zx_status_t RegisterDispatcherLocked(fbl::RefPtr<Dispatcher> dispatcher,
-                                       std::unique_ptr<EventWaiter> event_waiter)
+  // Thread pools which have scheduler roles.
+  fbl::WAVLTree<std::string, std::unique_ptr<ThreadPool>> role_to_thread_pool_ __TA_GUARDED(&lock_);
+  // Thread pool which has no scheduler role applied.
+  // This must come after |role_thread_pools_|, so that we shutdown the loop first,
+  // in case we have any scheduled tasks to delete thread pools.
+  ThreadPool default_thread_pool_;
+  // Thread pool that is not managed.
+  std::optional<ThreadPool> unmanaged_thread_pool_;
+  zx::result<ThreadPool*> GetOrCreateThreadPoolLocked(std::string_view scheduler_role)
       __TA_REQUIRES(&lock_);
 
-  // Starts the house-keeping thread if it is not already running.
-  zx_status_t EnsureHousekeepingThreadLocked() __TA_REQUIRES(&lock_);
-  // Returns true if the current thread is the house-keeping thread.
-  bool IsHousekeepingThreadLocked() __TA_REQUIRES(&lock_);
-  // Schedules the dedicated thread of the destroyed |dispatcher| to be stopped and joined on the
-  // house-keeping loop. The dispatcher is kept alive until the thread has been joined, so that the
-  // thread can safely complete its current port loop epilogue.
-  void ReapDispatcherThreadLocked(fbl::RefPtr<Dispatcher> dispatcher) __TA_REQUIRES(&lock_);
-
-  // Triggers the stall scanner if stall diagnostics are enabled, and it is not already actively
-  // scanning.
-  void MaybeTriggerStallScanner();
+  zx_status_t RegisterDispatcherLocked(fbl::RefPtr<Dispatcher> dispatcher, ThreadPool* thread_pool,
+                                       std::unique_ptr<EventWaiter> event_waiter)
+      __TA_REQUIRES(&lock_);
 
   // The options that were passed to the last call to |Start|.
   // Static to make lookup fast in hot paths.
@@ -284,23 +246,6 @@ class DispatcherCoordinator {
   TokenManager token_manager_;
 
   std::atomic<fdf_env_stall_scanner_t*> stall_scanner_ = nullptr;
-  // True if the stall scanner has been triggered and is still actively scanning, i.e. the last
-  // call to |ScanThreadsForStalls| found at least one dispatcher thread executing a callback.
-  std::atomic_bool stall_scanner_active_ = false;
-  // If true, stall diagnostics are enabled regardless of the log severity.
-  static std::atomic_bool stall_diagnostics_enabled_for_testing_;
-
-  // The house-keeping thread, if it has been started.
-  std::optional<thrd_t> housekeeping_thread_ __TA_GUARDED(&lock_);
-  // Number of destroyed dispatchers whose threads have not yet been joined.
-  uint32_t num_pending_thread_reaps_ __TA_GUARDED(&lock_) = 0;
-  // Notified when |num_pending_thread_reaps_| drops to zero.
-  fbl::ConditionVariable thread_reaps_complete_event_ __TA_GUARDED(&lock_);
-
-  // The house-keeping loop. No driver callbacks are run on this loop.
-  // This must be declared last, so that we shutdown the loop first, before any other members
-  // that its tasks may reference are destroyed.
-  async::Loop housekeeping_loop_{&kAsyncLoopConfigNeverAttachToThread};
 };
 
 // Returns the currently active dispatcher coordinator
