@@ -13,10 +13,9 @@ use net_types::{MulticastAddress, ScopeableAddress, SpecifiedAddr, Witness as _}
 use netstack3_base::socket::{SocketIpAddr, SocketIpAddrExt as _};
 use netstack3_base::{
     AnyDevice, CounterContext, DeviceIdContext, DeviceIdentifier, EitherDeviceId, GsoInfo,
-    InstantContext, InterfaceProperties, IpDeviceAddr, IpExt, Ipv4IdMode, Marks,
-    MaybeSegmentableTransportSerializer, Mms, NetworkSerializationContext, PacketType,
-    SendFrameErrorReason, StrongDeviceIdentifier, TxMetadata, TxMetadataBindingsTypes,
-    WeakDeviceIdentifier,
+    InstantContext, InterfaceProperties, IpDeviceAddr, IpExt, Ipv4IdMode, Marks, Mms,
+    NetworkSerializationContext, PacketType, SendFrameErrorReason, StrongDeviceIdentifier,
+    TxMetadata, TxMetadataBindingsTypes, WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     self as filter, DynTransportSerializer, DynamicTransportSerializer, FilterBindingsContext,
@@ -147,7 +146,7 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
         tx_metadata: BC::TxMetadata,
     ) -> Result<(), IpSockSendError>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
         O: SendOptions<I> + RouteResolutionOptions<I>;
 
@@ -194,7 +193,7 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
         get_body_from_src_ip: F,
     ) -> Result<(), SendOneShotIpPacketError<E>>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
         F: FnOnce(IpDeviceAddr<I::Addr>) -> Result<S, E>,
         O: SendOptions<I> + RouteResolutionOptions<I>,
@@ -252,7 +251,7 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
         get_body_from_src_ip: F,
     ) -> Result<(), IpSockCreateAndSendError>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
         F: FnOnce(IpDeviceAddr<I::Addr>) -> S,
         O: SendOptions<I> + RouteResolutionOptions<I>,
@@ -527,7 +526,7 @@ where
         packet_metadata: IpLayerPacketMetadata<I, Self::WeakAddressId, BC>,
     ) -> Result<(), IpSendFrameError<S>>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut;
 
     /// Returns `DeviceId` for the loopback device.
@@ -599,7 +598,7 @@ where
         tx_metadata: BC::TxMetadata,
     ) -> Result<(), IpSockSendError>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
         O: SendOptions<I> + RouteResolutionOptions<I>,
     {
@@ -910,7 +909,7 @@ fn send_ip_packet<I, S, BC, CC, O>(
 ) -> Result<(), IpSockSendError>
 where
     I: IpLayerIpExt,
-    S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+    S: TransportPacketSerializer<I>,
     S::Buffer: BufferMut,
     BC: IpSocketBindingsContext<CC::DeviceId>,
     CC: IpSocketContext<I, BC> + CounterContext<IpCounters<I>>,
@@ -1773,7 +1772,7 @@ pub(crate) mod testutil {
             _tx_meta: BC::TxMetadata,
         ) -> Result<(), IpSockSendError>
         where
-            S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+            S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
             O: SendOptions<I> + RouteResolutionOptions<I>,
         {

@@ -5968,9 +5968,9 @@ mod tests {
     use netstack3_base::{
         ContextProvider, CounterCollection, CounterContext, EffectiveMss, IcmpIpExt,
         Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
-        MarkDomain, MatcherBindingsTypes, MaybeSegmentableTransportSerializer, Mms,
-        MssSizeLimiters, NetworkSerializationContext, ReferenceNotifiers, ResourceCounterContext,
-        StrongDeviceIdentifier, Uninstantiable, UninstantiableWrapper,
+        MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
+        ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
+        UninstantiableWrapper,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{SocketOpsFilter, TransportPacketSerializer, Tuple};
@@ -6466,7 +6466,7 @@ mod tests {
             tx_meta: BC::TxMetadata,
         ) -> Result<(), IpSockSendError>
         where
-            S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+            S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
             O: SendOptions<I> + RouteResolutionOptions<I>,
         {

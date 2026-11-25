@@ -2692,9 +2692,7 @@ mod tests {
         FakeBindingsCtx, FakeCoreCtx, FakeDeviceId, FakeInstant, FakeTxMetadata, FakeWeakDeviceId,
         TEST_ADDRS_V4, TEST_ADDRS_V6, TestIpExt, set_logger_for_test,
     };
-    use netstack3_base::{
-        CtxPair, MaybeSegmentableTransportSerializer, NetworkSerializationContext, Uninstantiable,
-    };
+    use netstack3_base::{CtxPair, NetworkSerializationContext, Uninstantiable};
     use netstack3_filter::TransportPacketSerializer;
     use packet::{Buf, EmptyBuf, NestableSerializer as _, Serializer as _};
     use packet_formats::icmp::mld::MldPacket;
@@ -3114,7 +3112,7 @@ mod tests {
             tx_meta: FakeTxMetadata,
         ) -> Result<(), IpSockSendError>
         where
-            S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+            S: TransportPacketSerializer<I>,
             S::Buffer: BufferMut,
             O: SendOptions<I> + RouteResolutionOptions<I>,
         {

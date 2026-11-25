@@ -31,11 +31,10 @@ use netstack3_base::{
     DeviceIdContext, DeviceIdentifier as _, ErrorAndSerializer, EventContext, GsoInfo,
     HandleableTimer, InstantContext, InterfaceProperties, IpAddressId, IpDeviceAddr,
     IpDeviceAddressIdContext, IpExt, Ipv4IdMode, LocalFrameDestination, MarkDomain, Marks,
-    Matcher as _, MatcherBindingsTypes, MaybeSegmentableTransportSerializer,
-    NestedIntoCoreTimerCtx, NetworkParsingContext, NetworkSerializationContext, NotFoundError,
-    PacketType, ResourceCounterContext, RngContext, SendFrameErrorReason, StrongDeviceIdentifier,
-    TimerBindingsTypes, TimerContext, TimerHandler, TxMetadata as _, TxMetadataBindingsTypes,
-    WeakIpAddressId, WrapBroadcastMarker,
+    Matcher as _, MatcherBindingsTypes, NestedIntoCoreTimerCtx, NetworkParsingContext,
+    NetworkSerializationContext, NotFoundError, PacketType, ResourceCounterContext, RngContext,
+    SendFrameErrorReason, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext, TimerHandler,
+    TxMetadata as _, TxMetadataBindingsTypes, WeakIpAddressId, WrapBroadcastMarker,
 };
 use netstack3_filter::{
     self as filter, ConnectionDirection, ConntrackConnection, FilterBindingsContext,
@@ -1836,7 +1835,7 @@ where
         packet_metadata: IpLayerPacketMetadata<I, CC::WeakAddressId, BC>,
     ) -> Result<(), IpSendFrameError<S>>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
     {
         send_ip_packet_from_device(self, bindings_ctx, meta.into(), body, packet_metadata)
@@ -5433,7 +5432,7 @@ pub trait IpLayerHandler<I: IpExt + FragmentationIpExt + GsoIpExt + FilterIpExt,
         body: S,
     ) -> Result<(), IpSendFrameError<S>>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut;
 
     /// Send an IP packet that doesn't require the encapsulation and other
@@ -5468,7 +5467,7 @@ where
         body: S,
     ) -> Result<(), IpSendFrameError<S>>
     where
-        S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+        S: TransportPacketSerializer<I>,
         S::Buffer: BufferMut,
     {
         send_ip_packet_from_device(
@@ -5525,7 +5524,7 @@ where
     I: IpLayerIpExt,
     BC: FilterBindingsContext<CC::DeviceId> + TxMetadataBindingsTypes + MarksBindingsContext,
     CC: IpLayerEgressContext<I, BC> + IpDeviceEgressStateContext<I> + IpDeviceMtuContext<I>,
-    S: TransportPacketSerializer<I> + MaybeSegmentableTransportSerializer,
+    S: TransportPacketSerializer<I>,
     S::Buffer: BufferMut,
 {
     let SendIpPacketMeta { device, src_ip, dst_ip, destination, proto, ttl, mtu, dscp_and_ecn } =

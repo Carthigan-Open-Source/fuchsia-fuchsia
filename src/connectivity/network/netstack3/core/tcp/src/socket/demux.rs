@@ -18,9 +18,8 @@ use netstack3_base::socket::{
 };
 use netstack3_base::{
     BidirectionalConverter as _, Control, CounterContext, CtxPair, EitherDeviceId, GsoInfo,
-    IpDeviceAddr, Marks, MaybeSegmentableTransportSerializer, Mss, NotFoundError, PacketType,
-    Payload, Segment, SegmentHeader, SeqNum, StrongDeviceIdentifier, VerifiedTcpSegment,
-    WeakDeviceIdentifier,
+    IpDeviceAddr, Marks, Mss, NotFoundError, PacketType, Payload, Segment, SegmentHeader, SeqNum,
+    StrongDeviceIdentifier, VerifiedTcpSegment, WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     FilterIpExt, SocketIngressFilterResult, SocketOpsFilter, TransportPacketSerializer,
@@ -1342,10 +1341,7 @@ pub(super) fn tcp_serialize_segment<'a, I, P>(
     header: &'a SegmentHeader,
     data: P,
     conn_addr: ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>,
-) -> impl TransportPacketSerializer<I, Buffer = EmptyBuf>
-+ MaybeSegmentableTransportSerializer
-+ Debug
-+ 'a
+) -> impl TransportPacketSerializer<I, Buffer = EmptyBuf> + Debug + 'a
 where
     I: FilterIpExt,
     P: InnerPacketBuilder + Copy + Debug + Payload + 'a,

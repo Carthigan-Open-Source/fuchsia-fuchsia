@@ -11,7 +11,11 @@
 
 use net_types::ip::IpAddress;
 use packet::{InnerPacketBuilder, InnerSerializer, NestablePacketBuilder, Nested, PacketBuilder};
-use packet_formats::icmp::{IcmpIpExt, IcmpMessage, IcmpPacketBuilder};
+use packet_formats::icmp::{
+    IcmpIpExt, IcmpMessage, IcmpPacketBuilder, IcmpSimpleErrorPacketBuilder,
+};
+#[cfg(any(test, feature = "testutils"))]
+use packet_formats::tcp::TcpSegmentBuilder;
 use packet_formats::tcp::TcpSegmentBuilderWithOptions;
 use packet_formats::udp::UdpPacketBuilder;
 
@@ -78,8 +82,16 @@ impl_not_segmentable_transport_serializer!([S, A: IpAddress] Nested<S, UdpPacket
 impl_not_segmentable_transport_serializer!(
     [S, I: IcmpIpExt, M: IcmpMessage<I>] Nested<S, IcmpPacketBuilder<I, M>>
 );
+impl_not_segmentable_transport_serializer!(
+    [S, I: IcmpIpExt] Nested<S, IcmpSimpleErrorPacketBuilder<I>>
+);
 impl_not_segmentable_transport_serializer!([S] Nested<S, ()>);
 impl_not_segmentable_transport_serializer!([P, B] InnerSerializer<P, B>);
+// `netstack3_filter`'s test-only `TcpSegmentBuilder` `TransportPacketSerializer`
+// impls (in `core/filter/src/packets.rs`) require this, and the orphan rule
+// prevents defining it in `netstack3_filter`.
+#[cfg(any(test, feature = "testutils"))]
+impl_not_segmentable_transport_serializer!([S, A: IpAddress] Nested<S, TcpSegmentBuilder<A>>);
 
 /// A template for the transport header of each of the segments a packet is
 /// split into.

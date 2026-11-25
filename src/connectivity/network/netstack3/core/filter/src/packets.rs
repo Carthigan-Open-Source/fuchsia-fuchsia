@@ -11,8 +11,9 @@ use net_types::ip::{
 };
 use netstack3_base::{
     DynamicNetworkPartialSerializer, DynamicNetworkSerializer, MalformedFlags,
-    NetworkPartialSerializer, NetworkSerializationContext, NetworkSerializer, Options, PayloadLen,
-    SegmentHeader, impl_not_segmentable_transport_serializer,
+    MaybeSegmentableTransportSerializer, NetworkPartialSerializer, NetworkSerializationContext,
+    NetworkSerializer, Options, PayloadLen, SegmentHeader,
+    impl_not_segmentable_transport_serializer,
 };
 use packet::{
     Buf, Buffer, BufferMut, BufferProvider, BufferViewMut, ContiguousBuffer, DynPartialSerializer,
@@ -367,6 +368,7 @@ pub trait TransportPacketSerializer<I: FilterIpExt>:
     + MaybeTransportPacketMut<I>
     + MaybeIcmpErrorPayload<I>
     + MaybeIcmpErrorMut<I>
+    + MaybeSegmentableTransportSerializer
 {
 }
 
@@ -378,7 +380,8 @@ where
         + MaybeTransportPacket
         + MaybeTransportPacketMut<I>
         + MaybeIcmpErrorPayload<I>
-        + MaybeIcmpErrorMut<I>,
+        + MaybeIcmpErrorMut<I>
+        + MaybeSegmentableTransportSerializer,
 {
 }
 
