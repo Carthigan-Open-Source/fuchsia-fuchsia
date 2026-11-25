@@ -2,18 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("input-device-constants") {
   testonly = true
   deps = [
     ":lib",
     ":tests",
   ]
-}
-
-fuchsia_unittest_package("lib-tests") {
-  deps = [ ":lib_test" ]
 }
 
 group("tests") {
@@ -61,4 +55,10 @@ rustc_library("lib") {
     "//third_party/rust_crates:schemars",
     "//third_party/rust_crates:serde",
   ]
+}
+
+fuchsia_unittest_package("lib-tests") {
+  package_name = "lib-tests-gn"
+  component_name = "lib-tests"
+  deps = [ ":lib_test" ]
 }

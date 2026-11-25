@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":lib-tests"],
+    visibility = ["//src/ui:__pkg__"],
+)
 
 rustc_library(
     name = "lib",
@@ -21,4 +28,9 @@ rustc_library(
         "//third_party/rust_crates/vendor:schemars",
         "//third_party/rust_crates/vendor:serde",
     ],
+)
+
+fx_unittest_package(
+    name = "lib-tests",
+    unit_tests = [":lib_test"],
 )

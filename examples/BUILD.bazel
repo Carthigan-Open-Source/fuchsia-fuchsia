@@ -29,6 +29,7 @@ test_suite(
         "//examples/fidl:target_tests",
         "//examples/hello_world:tests",
         "//examples/power/suspend_config/rust:tests",
+        "//examples/rcu:tests",
         "//examples/rust:rust-examples_test",
         "//examples/rust/cdylib:tests",
         "//examples/rust/dylib:tests",

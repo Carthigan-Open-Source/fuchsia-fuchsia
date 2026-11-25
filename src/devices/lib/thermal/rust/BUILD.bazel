@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":lib-thermal-rust-test"],
+    visibility = ["//src/devices:__pkg__"],
+)
 
 rustc_library(
     name = "rust",
@@ -14,8 +21,13 @@ rustc_library(
     ],
     crate_name = "thermal",
     edition = "2024",
-    with_host_unit_tests = True,
+    with_unit_tests = True,
     deps = [
         "//third_party/rust_crates/vendor:thiserror",
     ],
+)
+
+fx_unittest_package(
+    name = "lib-thermal-rust-test",
+    unit_tests = [":rust_test"],
 )

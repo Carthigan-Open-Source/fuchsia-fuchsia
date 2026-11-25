@@ -46,6 +46,7 @@ test_suite(
         "//src/devices/lib/goldfish/pipe_io:tests",
         "//src/devices/lib/io-buffer/tests:phys-iter-test",
         "//src/devices/lib/synchronous-executor/test:tests",
+        "//src/devices/lib/thermal/rust:tests",
         "//src/devices/pci/bin/lspci:lspci-tests",
         "//src/devices/power/bin/batteryutil:tests",
         "//src/devices/power/bin/odpm-util:tests",
