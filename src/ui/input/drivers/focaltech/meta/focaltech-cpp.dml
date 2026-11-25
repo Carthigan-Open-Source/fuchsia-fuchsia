@@ -40,18 +40,11 @@
         {
             name: "pdev",
             bind: {
-                one_of: [
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.FOCALTOUCH",
-                        rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
-                    },
-                    { compat: "focaltech,ft3x27" },
-                    { compat: "focaltech,ft6336" },
-                    { compat: "focaltech,ft5726" },
-                    { compat: "focaltech,ft5336" },
+                compat: [
+                    "focaltech,ft3x27",
+                    "focaltech,ft6336",
+                    "focaltech,ft5726",
+                    "focaltech,ft5336",
                 ],
             },
         },

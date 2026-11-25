@@ -24,16 +24,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,meson-g12a-raw-nand" },
-                    {
-                        banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.RAW_NAND",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,meson-g12a-raw-nand" },
         },
         {
             name: "gpio-init-0",

@@ -35,18 +35,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    {
-                        // BIND_PROTOCOL is listed under `rules` so that the VID is the condition
-                        // that selects this alternative.
-                        vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                        did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS2770",
-                        rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
-                    },
-                    { compat: "ti,tas2770" },
-                ],
-            },
+            bind: { compat: "ti,tas2770" },
         },
         {
             name: "pin-states-0",

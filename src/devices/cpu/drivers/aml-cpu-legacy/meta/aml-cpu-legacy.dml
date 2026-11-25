@@ -27,17 +27,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "google,amlogic-cpu" },
-                    {
-                        banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                        pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.SHERLOCK",
-                        did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOOGLE_AMLOGIC_CPU",
-                    },
-                ],
-            },
+            bind: { compat: "google,amlogic-cpu" },
         },
     ],
     expose: [

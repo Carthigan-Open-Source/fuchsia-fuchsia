@@ -49,21 +49,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "broadcom,bcm4359" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.broadcom.platform.BIND_PLATFORM_DEV_VID.BROADCOM",
-                        did: "fuchsia.broadcom.platform.BIND_PLATFORM_DEV_DID.WIFI",
-                        pid: [
-                            "fuchsia.broadcom.platform.BIND_PLATFORM_DEV_PID.BCM43458",
-                            "fuchsia.broadcom.platform.BIND_PLATFORM_DEV_PID.BCM4356",
-                            "fuchsia.broadcom.platform.BIND_PLATFORM_DEV_PID.BCM4359",
-                        ],
-                    },
-                ],
-            },
+            bind: { compat: "broadcom,bcm4359" },
         },
         {
             name: "gpio-init-0",

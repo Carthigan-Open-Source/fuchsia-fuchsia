@@ -19,19 +19,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    {
-                        // BIND_PROTOCOL is listed under `rules` so that the VID is the condition
-                        // that selects this alternative.
-                        vid: "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TAS5720",
-                        rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
-                    },
-                    { compat: "ti,tas5720" },
-                ],
-            },
+            bind: { compat: "ti,tas5720" },
         },
         {
             name: "gpio-init-0",

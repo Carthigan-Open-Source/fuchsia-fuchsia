@@ -19,17 +19,7 @@
         {
             name: "pdev",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,mipi-csi2" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.MIPI_CSI",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,mipi-csi2" },
         },
     ],
     expose: [

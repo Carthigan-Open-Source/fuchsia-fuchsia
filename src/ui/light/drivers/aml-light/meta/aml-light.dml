@@ -28,16 +28,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,aml-light" },
-                    {
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.GPIO_LIGHT",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,aml-light" },
         },
         {
             name: "pwm-amber-led",

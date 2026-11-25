@@ -22,17 +22,7 @@
         {
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
-            bind: {
-                one_of: [
-                    { compat: "arm,mali-gpu" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.arm.platform.BIND_PLATFORM_DEV_VID.ARM",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.arm.platform.BIND_PLATFORM_DEV_DID.MAGMA_MALI",
-                    },
-                ],
-            },
+            bind: { compat: "arm,mali-gpu" },
         },
     ],
 }

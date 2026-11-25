@@ -25,17 +25,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "amlogic,ge2d" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.GE2D",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,ge2d" },
         },
     ],
 }

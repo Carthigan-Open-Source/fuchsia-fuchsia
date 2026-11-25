@@ -42,24 +42,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,power" },
-                    {
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.POWER",
-                        vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                        pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.ASTRO",
-                    },
-                    {
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.POWER",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: [
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
-                        ],
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,power" },
         },
         {
             name: "pwm-big-cluster",

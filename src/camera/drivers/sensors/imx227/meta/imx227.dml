@@ -52,17 +52,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "sony,imx227" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.sony.platform.BIND_PLATFORM_DEV_VID.SONY",
-                        pid: "fuchsia.sony.platform.BIND_PLATFORM_DEV_PID.IMX227",
-                        did: "fuchsia.sony.platform.BIND_PLATFORM_DEV_DID.CAMERA_SENSOR",
-                    },
-                ],
-            },
+            bind: { compat: "sony,imx227" },
         },
     ],
 }

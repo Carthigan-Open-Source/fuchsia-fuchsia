@@ -16,16 +16,7 @@
         {
             name: "pdev",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,secure-mem" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.SECURE_MEM",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,secure-mem" },
         },
         { protocol: "fuchsia.scheduler.RoleManager" },
         { protocol: "fuchsia.hardware.sysmem.Sysmem" },

@@ -81,16 +81,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "fuchsia,registers" },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        pid: 0,
-                        did: 41,
-                    },
-                ],
-            },
+            bind: { compat: "fuchsia,registers" },
         },
     ],
     expose: [

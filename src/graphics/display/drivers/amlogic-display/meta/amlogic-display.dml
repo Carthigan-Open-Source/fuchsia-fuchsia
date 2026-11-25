@@ -20,22 +20,7 @@
         {
             name: "pdev",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,display" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.DISPLAY",
-                        pid: [
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D2",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D3",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
-                        ],
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,display" },
         },
         { protocol: "fuchsia.scheduler.RoleManager" },
         { protocol: "fuchsia.sysmem2.Allocator" },

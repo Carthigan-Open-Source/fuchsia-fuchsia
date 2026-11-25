@@ -18,23 +18,7 @@
         {
             name: "pdev",
             primary: true,
-            bind: {
-                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                one_of: [
-                    { compat: "amlogic,ram-ctl" },
-                    {
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: [
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D2",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.S905D3",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.T931",
-                        ],
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.RAM_CTL",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,ram-ctl" },
         },
     ],
     expose: [

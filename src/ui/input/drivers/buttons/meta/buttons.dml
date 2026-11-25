@@ -115,12 +115,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "fuchsia,gpio-buttons" },
-                    { did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.BUTTONS" },
-                ],
-            },
+            bind: { compat: "fuchsia,gpio-buttons" },
         },
         {
             name: "gpio-init-0",

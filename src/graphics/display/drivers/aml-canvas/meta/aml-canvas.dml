@@ -48,17 +48,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "amlogic,canvas" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.CANVAS",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,canvas" },
         },
     ],
     expose: [

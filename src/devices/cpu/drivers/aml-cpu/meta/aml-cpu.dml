@@ -14,25 +14,7 @@
     use: [
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "amlogic,cpu" },
-                    {
-                        vid: "fuchsia.google.platform.BIND_PLATFORM_DEV_VID.GOOGLE",
-                        did: "fuchsia.google.platform.BIND_PLATFORM_DEV_DID.GOOGLE_AMLOGIC_CPU",
-                        pid: "fuchsia.google.platform.BIND_PLATFORM_DEV_PID.ASTRO",
-                    },
-                    {
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.CPU",
-                        pid: [
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A311D",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A5",
-                            "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_PID.A1",
-                        ],
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,cpu" },
         },
         {
             name: "power-01",

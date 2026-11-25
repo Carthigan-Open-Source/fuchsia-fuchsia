@@ -89,21 +89,9 @@
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
             bind: {
-                one_of: [
-                    {
-                        compat: [
-                            "amlogic,g12a-usb-phy",
-                            "amlogic,g12b-usb-phy",
-                        ],
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                    },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
-                        did: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_DID.USB_PHY_V2",
-                        rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
-                    },
+                compat: [
+                    "amlogic,g12a-usb-phy",
+                    "amlogic,g12b-usb-phy",
                 ],
             },
         },
