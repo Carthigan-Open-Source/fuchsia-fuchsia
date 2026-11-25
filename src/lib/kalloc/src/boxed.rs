@@ -258,6 +258,37 @@ impl<T, A: Allocator> Box<[T], A> {
         // SAFETY: `fat_ptr` points to a valid allocation.
         Ok(unsafe { Box::from_non_null_in(fat_ptr, allocator) })
     }
+
+    /// Tries to allocate a new slice of length `len` and initialize each element with `f(index)`.
+    ///
+    /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
+    /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
+    /// order and the backing allocation is freed.
+    pub fn try_from_fn_in<E, F>(len: usize, allocator: A, mut f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>,
+    {
+        let slice = Self::try_new_uninit_slice_in(len, allocator)?;
+        let mut guard = DropGuard::new((slice, 0usize), |(mut slice, init)| {
+            core::hint::cold_path();
+            if core::mem::needs_drop::<T>() {
+                // SAFETY: Elements `0..init` were initialized in the loop below and have not yet
+                // been dropped; `assume_init_drop` drops them in ascending `0..init` order using
+                // slice drop glue (dropping remaining elements `j + 1..init` even if element `j`'s
+                // `Drop` unwinds on the `Err` path) before `slice` deallocates its storage.
+                unsafe { slice[..init].assume_init_drop() };
+            }
+        });
+        let (slice, init) = &mut *guard;
+        for (i, dst) in slice.iter_mut().enumerate() {
+            dst.write(f(i)?);
+            *init += 1;
+        }
+        let (slice, _) = DropGuard::dismiss(guard);
+        // SAFETY: Every element of `slice` was initialized in the loop above.
+        Ok(unsafe { slice.assume_init() })
+    }
 }
 
 impl<T> Box<[T], DefaultAllocator> {
@@ -277,27 +308,26 @@ impl<T> Box<[T], DefaultAllocator> {
     ) -> Result<Box<[MaybeUninit<T>], DefaultAllocator>, AllocError> {
         Self::try_new_zeroed_uninit_slice_in(len, DefaultAllocator)
     }
+
+    /// Tries to allocate a new slice of length `len` in the default allocator and initialize each
+    /// element with `f(index)`.
+    ///
+    /// If allocation fails, `f` is never called and `Err(E::from(AllocError))` is returned. If
+    /// `f(i)` returns `Err` or unwinds, all previously initialized elements `0..i` are dropped in
+    /// order and the backing allocation is freed. See [`Self::try_from_fn_in`] for details.
+    pub fn try_from_fn<E, F>(len: usize, f: F) -> Result<Self, E>
+    where
+        E: From<AllocError>,
+        F: FnMut(usize) -> Result<T, E>,
+    {
+        Self::try_from_fn_in(len, DefaultAllocator, f)
+    }
 }
 
 impl<T: Clone, A: Allocator> Box<[T], A> {
     /// Tries to allocate a new slice and clone all elements from `src` into it.
     pub fn try_clone_from_slice_in(src: &[T], allocator: A) -> Result<Self, AllocError> {
-        let slice = Self::try_new_uninit_slice_in(src.len(), allocator)?;
-        let mut guard = DropGuard::new((slice, 0usize), |(mut slice, init)| {
-            for elem in &mut slice[..init] {
-                // SAFETY: Elements `0..init` were initialized in the loop below and are dropped
-                // once before the uninitialized `Box` deallocates its storage.
-                unsafe { elem.assume_init_drop() };
-            }
-        });
-        let (slice, init) = &mut *guard;
-        for (dst, item) in slice.iter_mut().zip(src) {
-            dst.write(item.clone());
-            *init += 1;
-        }
-        let (slice, _) = DropGuard::dismiss(guard);
-        // SAFETY: Every element of `slice` was initialized in the loop above.
-        Ok(unsafe { slice.assume_init() })
+        Self::try_from_fn_in(src.len(), allocator, |i| Ok(src[i].clone()))
     }
 }
 
@@ -538,6 +568,22 @@ impl<T: ?Sized, A: Allocator> Drop for Box<T, A> {
     }
 }
 
+// SAFETY: `Box<T, A>` uniquely owns the `T` at `self.ptr` and `self.allocator: A`. `T: Send`
+// permits transferring ownership of the pointee value across threads, `A: Allocator` guarantees
+// (by `Allocator` Clause 1) that live blocks remain valid for exclusive reads/writes on any
+// thread, and `A: Send` guarantees (by `Allocator` Clause 4) that `self.allocator` may be moved to
+// the destination thread and used to grow, shrink, or deallocate the block concurrently with
+// operations on other clones of `A`.
+unsafe impl<T: ?Sized + Send, A: Allocator + Send> Send for Box<T, A> {}
+
+// SAFETY: Shared `&Box<T, A>` references expose `&T` via `Deref` and raw `*mut T` via
+// `Box::as_ptr` (which safe code cannot dereference). `T: Sync` permits concurrent shared `&T`
+// access across threads (both shared reads and atomic or synchronized interior-mutable writes via
+// `UnsafeCell`), `A: Allocator` guarantees (by `Allocator` Clause 1) that all such cross-thread
+// shared accesses to live blocks are free of data races, and `A: Sync` guarantees (by `Allocator`
+// Clause 4) that concurrent `&A` operations across threads are free of data races.
+unsafe impl<T: ?Sized + Sync, A: Allocator + Sync> Sync for Box<T, A> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,12 +681,18 @@ mod tests {
     #[derive(Clone, Default)]
     struct AlwaysFailingAllocator;
 
-    impl Allocator for AlwaysFailingAllocator {
+    // SAFETY: Every allocation and reallocation method unconditionally returns `Err(AllocError)`
+    // (and zero-sized `deallocate` is a no-op), so no allocated block ever exists to deallocate,
+    // reallocate, clone, or share across threads.
+    unsafe impl Allocator for AlwaysFailingAllocator {
         fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             Err(AllocError)
         }
 
-        unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
+        unsafe fn deallocate(&self, _ptr: NonNull<u8>, layout: Layout) {
+            if layout.size() == 0 {
+                return;
+            }
             panic!("Deallocate called on AlwaysFailingAllocator");
         }
 
@@ -792,28 +844,46 @@ mod tests {
         }
     }
 
-    impl Allocator for TrackingAllocator {
+    // SAFETY: `TrackingAllocator` delegates all allocation, reallocation, and deallocation to
+    // `DefaultAllocator` (recording only non-zero live block addresses after `Ok` returns and
+    // treating zero-sized `deallocate` as a no-op), clones share the same `Arc<RefCell<...>>`
+    // tracking set, and `RefCell` makes `TrackingAllocator: !Send + !Sync`, discharging the
+    // `Send`/`Sync` clauses vacuously.
+    unsafe impl Allocator for TrackingAllocator {
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             let ptr = DefaultAllocator::default().allocate(layout)?;
-            let addr = ptr.as_ptr() as *mut u8 as usize;
-            self.allocated.borrow_mut().insert(addr);
+            if layout.size() > 0 {
+                let addr = ptr.cast::<u8>().addr().get();
+                assert!(
+                    self.allocated.borrow_mut().insert(addr),
+                    "duplicate live allocation address: {addr:#x}"
+                );
+            }
             Ok(ptr)
         }
 
         fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             let ptr = DefaultAllocator::default().allocate_zeroed(layout)?;
-            let addr = ptr.as_ptr() as *mut u8 as usize;
-            self.allocated.borrow_mut().insert(addr);
+            if layout.size() > 0 {
+                let addr = ptr.cast::<u8>().addr().get();
+                assert!(
+                    self.allocated.borrow_mut().insert(addr),
+                    "duplicate live allocation address: {addr:#x}"
+                );
+            }
             Ok(ptr)
         }
 
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            let addr = ptr.as_ptr() as usize;
-            let mut allocated = self.allocated.borrow_mut();
-            if !allocated.remove(&addr) {
+            if layout.size() == 0 {
+                return;
+            }
+            let addr = ptr.addr().get();
+            if !self.allocated.borrow_mut().remove(&addr) {
                 panic!("Deallocate called on address not produced by allocator: {:p}", ptr);
             }
-            // SAFETY: The caller must guarantee that `ptr` was allocated by this allocator.
+            // SAFETY: By `Allocator::deallocate`'s `# Safety` contract, `ptr` is currently
+            // allocated via `DefaultAllocator` with `layout`.
             unsafe {
                 DefaultAllocator::default().deallocate(ptr, layout);
             }
@@ -825,15 +895,21 @@ mod tests {
             old_layout: Layout,
             new_layout: Layout,
         ) -> Result<NonNull<[u8]>, AllocError> {
-            let addr = ptr.as_ptr() as usize;
-            let mut allocated = self.allocated.borrow_mut();
-            if !allocated.remove(&addr) {
+            let addr = ptr.addr().get();
+            if old_layout.size() > 0 && !self.allocated.borrow().contains(&addr) {
                 panic!("Grow called on address not produced by allocator: {:p}", ptr);
             }
-            // SAFETY: The caller must guarantee that `ptr` was allocated by this allocator.
+            // SAFETY: By `Allocator::grow`'s `# Safety` contract, `ptr`, `old_layout`, and
+            // `new_layout` satisfy `DefaultAllocator::grow`.
             let new_ptr = unsafe { DefaultAllocator::default().grow(ptr, old_layout, new_layout)? };
-            let new_addr = new_ptr.as_ptr() as *mut u8 as usize;
-            allocated.insert(new_addr);
+            let mut allocated = self.allocated.borrow_mut();
+            if old_layout.size() > 0 {
+                let removed = allocated.remove(&addr);
+                debug_assert!(removed);
+            }
+            if new_layout.size() > 0 {
+                allocated.insert(new_ptr.cast::<u8>().addr().get());
+            }
             Ok(new_ptr)
         }
 
@@ -843,16 +919,22 @@ mod tests {
             old_layout: Layout,
             new_layout: Layout,
         ) -> Result<NonNull<[u8]>, AllocError> {
-            let addr = ptr.as_ptr() as usize;
-            let mut allocated = self.allocated.borrow_mut();
-            if !allocated.remove(&addr) {
+            let addr = ptr.addr().get();
+            if old_layout.size() > 0 && !self.allocated.borrow().contains(&addr) {
                 panic!("Shrink called on address not produced by allocator: {:p}", ptr);
             }
-            // SAFETY: The caller must guarantee that `ptr` was allocated by this allocator.
+            // SAFETY: By `Allocator::shrink`'s `# Safety` contract, `ptr`, `old_layout`, and
+            // `new_layout` satisfy `DefaultAllocator::shrink`.
             let new_ptr =
                 unsafe { DefaultAllocator::default().shrink(ptr, old_layout, new_layout)? };
-            let new_addr = new_ptr.as_ptr() as *mut u8 as usize;
-            allocated.insert(new_addr);
+            let mut allocated = self.allocated.borrow_mut();
+            if old_layout.size() > 0 {
+                let removed = allocated.remove(&addr);
+                debug_assert!(removed);
+            }
+            if new_layout.size() > 0 {
+                allocated.insert(new_ptr.cast::<u8>().addr().get());
+            }
             Ok(new_ptr)
         }
     }
@@ -860,6 +942,28 @@ mod tests {
     #[test]
     fn test_empty_slice_and_zst_allocator_interactions() {
         let alloc = TrackingAllocator::new();
+
+        // Direct zero-sized allocations/deallocations and zero-sized shrink must be untracked
+        // no-ops even when multiple dangling pointers share the same alignment.
+        {
+            let zst_layout = Layout::from_size_align(0, 16).unwrap();
+            let p1 = alloc.allocate(zst_layout).unwrap();
+            let p2 = alloc.allocate_zeroed(zst_layout).unwrap();
+            assert!(alloc.allocated.borrow().is_empty());
+            unsafe {
+                alloc.deallocate(p1.cast::<u8>(), zst_layout);
+                alloc.deallocate(p2.cast::<u8>(), zst_layout);
+            }
+            let live_layout = Layout::from_size_align(16, 16).unwrap();
+            let live = alloc.allocate(live_layout).unwrap();
+            assert_eq!(alloc.allocated.borrow().len(), 1);
+            let shrunk =
+                unsafe { alloc.shrink(live.cast::<u8>(), live_layout, zst_layout).unwrap() };
+            assert!(alloc.allocated.borrow().is_empty());
+            unsafe {
+                alloc.deallocate(shrunk.cast::<u8>(), zst_layout);
+            }
+        }
 
         // Test empty slice
         {
@@ -882,7 +986,7 @@ mod tests {
             );
             Box::try_grow(&mut b, 5).unwrap();
             // Now it should be in the tracking allocator.
-            let addr = Box::as_ptr(&b) as *mut u8 as usize;
+            let addr = Box::as_ptr(&b).cast::<u8>().addr();
             assert!(alloc.allocated.borrow().contains(&addr));
         } // Drops here, should call deallocate and succeed.
 
@@ -890,7 +994,7 @@ mod tests {
         {
             let mut b =
                 Box::<[u32], TrackingAllocator>::try_new_uninit_slice_in(5, alloc.clone()).unwrap();
-            let addr = Box::as_ptr(&b) as *mut u8 as usize;
+            let addr = Box::as_ptr(&b).cast::<u8>().addr();
             assert!(alloc.allocated.borrow().contains(&addr));
 
             unsafe {
@@ -1048,5 +1152,209 @@ mod tests {
         }
         let failing = Box::try_clone_from_slice_in(&[PanicOnClone(0)], AlwaysFailingAllocator);
         assert!(failing.is_err());
+    }
+
+    #[test]
+    fn test_box_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+
+        #[derive(Clone, Default)]
+        struct SendOnlyAllocator(core::marker::PhantomData<core::cell::Cell<()>>);
+
+        // SAFETY: Delegates all operations to `DefaultAllocator`, which is thread-safe; `Cell<()>`
+        // automatically makes `SendOnlyAllocator: Send + !Sync`.
+        unsafe impl Allocator for SendOnlyAllocator {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                DefaultAllocator.allocate(layout)
+            }
+
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                // SAFETY: By `Allocator::deallocate`'s `# Safety` contract, `ptr` and `layout`
+                // satisfy `DefaultAllocator::deallocate`.
+                unsafe { DefaultAllocator.deallocate(ptr, layout) }
+            }
+
+            unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                // SAFETY: By `Allocator::grow`'s `# Safety` contract, `ptr`, `old_layout`, and
+                // `new_layout` satisfy `DefaultAllocator::grow`.
+                unsafe { DefaultAllocator.grow(ptr, old_layout, new_layout) }
+            }
+
+            unsafe fn shrink(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                // SAFETY: By `Allocator::shrink`'s `# Safety` contract, `ptr`, `old_layout`, and
+                // `new_layout` satisfy `DefaultAllocator::shrink`.
+                unsafe { DefaultAllocator.shrink(ptr, old_layout, new_layout) }
+            }
+
+            fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                DefaultAllocator.allocate_zeroed(layout)
+            }
+        }
+
+        assert_send::<Box<u32>>();
+        assert_sync::<Box<u32>>();
+        assert_send::<Box<[u8]>>();
+        assert_sync::<Box<[u8]>>();
+        assert_send::<Box<core::cell::Cell<u32>>>();
+        assert_sync::<Box<core::sync::atomic::AtomicUsize>>();
+        assert_send::<Box<u32, SendOnlyAllocator>>();
+    }
+
+    struct OrderedDrop<'a> {
+        index: usize,
+        log: &'a core::cell::RefCell<alloc::vec::Vec<usize>>,
+    }
+
+    impl Drop for OrderedDrop<'_> {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(self.index);
+        }
+    }
+
+    #[test]
+    fn test_box_try_from_fn() {
+        let empty = Box::<[u32]>::try_from_fn::<zx_status::Status, _>(0, |_| {
+            panic!("closure must not run for empty slice");
+        })
+        .unwrap();
+        assert_eq!(empty.len(), 0);
+
+        let full = Box::<[usize]>::try_from_fn::<AllocError, _>(4, |i| Ok(i * 10)).unwrap();
+        assert_eq!(*full, [0, 10, 20, 30]);
+
+        // Verify partial-initialization drops elements `0..fail_idx` in ascending index order and
+        // deallocates the backing storage.
+        let drop_log = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let alloc = TrackingAllocator::new();
+        let fail_idx = 3usize;
+        let err_res =
+            Box::<[OrderedDrop<'_>], TrackingAllocator>::try_from_fn_in(5, alloc.clone(), |i| {
+                if i < fail_idx {
+                    Ok(OrderedDrop { index: i, log: &drop_log })
+                } else if i == fail_idx {
+                    assert!(drop_log.borrow().is_empty());
+                    Err(zx_status::Status::INTERNAL)
+                } else {
+                    panic!("closure must not run after error");
+                }
+            });
+        assert_eq!(err_res.err(), Some(zx_status::Status::INTERNAL));
+        assert_eq!(*drop_log.borrow(), [0, 1, 2]);
+        assert!(alloc.allocated.borrow().is_empty());
+
+        // Verify non-empty ZST slices (`layout.size() == 0` dangling-slice path) run `f` `len`
+        // times, drop initialized ZSTs on error/drop, and never touch the allocator.
+        static ZST_DROPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        struct ZstElem;
+        impl Drop for ZstElem {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        assert_eq!(core::mem::size_of::<ZstElem>(), 0);
+        ZST_DROPS.store(0, core::sync::atomic::Ordering::Relaxed);
+        {
+            let zst_ok = Box::<[ZstElem], AlwaysFailingAllocator>::try_from_fn_in(
+                4,
+                AlwaysFailingAllocator,
+                |_| Ok::<ZstElem, AllocError>(ZstElem),
+            )
+            .unwrap();
+            assert_eq!(zst_ok.len(), 4);
+            assert_eq!(ZST_DROPS.load(core::sync::atomic::Ordering::Relaxed), 0);
+        }
+        assert_eq!(ZST_DROPS.load(core::sync::atomic::Ordering::Relaxed), 4);
+
+        ZST_DROPS.store(0, core::sync::atomic::Ordering::Relaxed);
+        let zst_err = Box::<[ZstElem], AlwaysFailingAllocator>::try_from_fn_in(
+            5,
+            AlwaysFailingAllocator,
+            |i| {
+                if i < fail_idx {
+                    Ok(ZstElem)
+                } else if i == fail_idx {
+                    Err(zx_status::Status::INTERNAL)
+                } else {
+                    panic!("closure must not run after error");
+                }
+            },
+        );
+        assert_eq!(zst_err.err(), Some(zx_status::Status::INTERNAL));
+        assert_eq!(ZST_DROPS.load(core::sync::atomic::Ordering::Relaxed), fail_idx);
+
+        let alloc_fail = Box::<[u32], AlwaysFailingAllocator>::try_from_fn_in(
+            4,
+            AlwaysFailingAllocator,
+            |_| -> Result<u32, zx_status::Status> {
+                panic!("closure must not run on allocation failure");
+            },
+        );
+        assert_eq!(alloc_fail.err(), Some(zx_status::Status::NO_MEMORY));
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[should_panic(expected = "init panic at 3")]
+    fn test_box_try_from_fn_unwind_cleanup() {
+        let drop_log = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let alloc = TrackingAllocator::new();
+        let _verify = DropGuard::new((), |()| {
+            assert_eq!(*drop_log.borrow(), [0, 1, 2]);
+            assert!(alloc.allocated.borrow().is_empty());
+        });
+        let _ = Box::<[OrderedDrop<'_>], TrackingAllocator>::try_from_fn_in(
+            5,
+            alloc.clone(),
+            |i| -> Result<OrderedDrop<'_>, AllocError> {
+                if i == 3 {
+                    panic!("init panic at 3");
+                }
+                Ok(OrderedDrop { index: i, log: &drop_log })
+            },
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[should_panic(expected = "drop panic at 0")]
+    fn test_box_try_from_fn_drop_panic_drops_remaining_and_frees() {
+        struct PanicFirstDrop<'a> {
+            index: usize,
+            log: &'a core::cell::RefCell<alloc::vec::Vec<usize>>,
+        }
+        impl Drop for PanicFirstDrop<'_> {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(self.index);
+                if self.index == 0 {
+                    panic!("drop panic at 0");
+                }
+            }
+        }
+
+        let drop_log = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let alloc = TrackingAllocator::new();
+        let _verify = DropGuard::new((), |()| {
+            assert_eq!(*drop_log.borrow(), [0, 1, 2]);
+            assert!(alloc.allocated.borrow().is_empty());
+        });
+        let _ =
+            Box::<[PanicFirstDrop<'_>], TrackingAllocator>::try_from_fn_in(5, alloc.clone(), |i| {
+                if i == 3 {
+                    Err(zx_status::Status::INTERNAL)
+                } else {
+                    Ok(PanicFirstDrop { index: i, log: &drop_log })
+                }
+            });
     }
 }
