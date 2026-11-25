@@ -4,6 +4,9 @@
 
 #include "src/developer/debug/zxdb/expr/resolve_array.h"
 
+#include <limits>
+#include <utility>
+
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/zxdb/common/err.h"
@@ -342,5 +345,288 @@ TEST_F(ResolveArrayTest, CoerceStaticArraySize) {
   EXPECT_EQ("uint16_t[0]", result.value().type()->GetFullName());
   EXPECT_EQ(kBaseAddress, result.value().source().address());
 }
+
+namespace {
+
+// Tests that large or wrapping indices do not overflow offset calculations when resolving static
+// arrays.
+TEST_F(ResolveArrayTest, StaticArrayIndexOverflow) {
+  auto eval_context = fxl::MakeRefCounted<MockEvalContext>();
+
+  constexpr uint32_t kTypeSize = 4;
+  auto elt_type = fxl::MakeRefCounted<BaseType>(BaseType::kBaseTypeUnsigned, kTypeSize, "uint32_t");
+  auto array_type = fxl::MakeRefCounted<ArrayType>(elt_type, 4);
+
+  std::vector<uint8_t> array_bytes = {
+      10, 0, 0, 0,  // array[0] = 10
+      20, 0, 0, 0,  // array[1] = 20
+      30, 0, 0, 0,  // array[2] = 30
+      40, 0, 0, 0,  // array[3] = 40
+  };
+  ExprValue value(array_type, array_bytes);
+
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  // Addition overflow: (kMax / 4) * 4 == kMax - 3, so begin_offset + 4 wraps to 0.
+  // Multiplication overflow: (kMax / 4) + 1 wraps i * 4 to 0, and + 2 wraps i * 4 to 4.
+  // Wraparound end_index: kMax would wrap index + 1 to 0.
+  const size_t kOverflowIndices[] = {
+      kMax / kTypeSize,
+      (kMax / kTypeSize) + 1,
+      (kMax / kTypeSize) + 2,
+      kMax,
+  };
+  for (size_t index : kOverflowIndices) {
+    bool called = false;
+    ErrOrValue result((ExprValue()));
+    ResolveArrayItem(eval_context, value, index, [&called, &result](ErrOrValue cb_result) {
+      called = true;
+      result = std::move(cb_result);
+    });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error()) << "index=" << index;
+    EXPECT_EQ("Invalid array index.", result.err().msg());
+  }
+
+  // Inverted range should return an empty vector rather than overflowing reserve().
+  {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, 3, 1,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.value().empty());
+  }
+
+  // Huge end_index should clamp cleanly and return only the in-bounds elements.
+  {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, 0, kMax,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(4u, result.value().size());
+    EXPECT_EQ(10u, result.value()[0].GetAs<uint32_t>());
+    EXPECT_EQ(40u, result.value()[3].GetAs<uint32_t>());
+  }
+}
+
+TEST_F(ResolveArrayTest, StaticArrayZeroSizedElement) {
+  auto eval_context = fxl::MakeRefCounted<MockEvalContext>();
+
+  auto empty_type = MakeCollectionType(DwarfTag::kStructureType, "Empty", {});
+  auto array_type = fxl::MakeRefCounted<ArrayType>(empty_type, 4);
+  ExprValue value(array_type, {});
+
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, 0, kMax,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error());
+    EXPECT_EQ("Cannot resolve array of zero-sized elements.", result.err().msg());
+  }
+
+  {
+    bool called = false;
+    ErrOrValue result((ExprValue()));
+    ResolveArrayItem(eval_context, value, 0, [&called, &result](ErrOrValue cb_result) {
+      called = true;
+      result = std::move(cb_result);
+    });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error());
+    EXPECT_EQ("Cannot resolve array of zero-sized elements.", result.err().msg());
+  }
+}
+
+TEST_F(ResolveArrayTest, PointerArrayOverflowAndBounds) {
+  auto eval_context = fxl::MakeRefCounted<MockEvalContext>();
+
+  constexpr uint64_t kBaseAddress = 0x100000;
+  constexpr uint32_t kTypeSize = 2;
+  auto elt_type = fxl::MakeRefCounted<BaseType>(BaseType::kBaseTypeUnsigned, kTypeSize, "uint16_t");
+  auto ptr_type = fxl::MakeRefCounted<ModifiedType>(DwarfTag::kPointerType, elt_type);
+
+  // Place memory immediately before and at kBaseAddress to cover negative indexing and aliasing.
+  eval_context->data_provider()->AddMemory(kBaseAddress - kTypeSize,
+                                           {0xee, 0xff, 0x22, 0x11, 0x44, 0x33});
+  ExprValue value(kBaseAddress, ptr_type);
+
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+
+  // Inverted and empty ranges should return empty synchronously without requesting memory.
+  for (auto [begin_idx, end_idx] : {std::pair<size_t, size_t>{3, 1}, {2, 2}}) {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, begin_idx, end_idx,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(result.value().empty());
+  }
+
+  // Spans >= 2^32 bytes (including 1ULL << 31 elements of uint16_t whose 2^32 byte span would
+  // truncate to 0 in uint32_t) and counts whose byte span overflows uint64_t should fail cleanly.
+  for (size_t large_end : {size_t{1} << 31u, (kMax / kTypeSize) - 1, (kMax / kTypeSize) + 1}) {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, 0, large_end,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error()) << "large_end=" << large_end;
+    EXPECT_EQ("Array size is too large.", result.err().msg());
+  }
+
+  // Wrapping begin_index in ResolveArray (both index*type_size multiplication overflow and
+  // base_address+byte_offset addition overflow) should not alias base_address (ptr[0]).
+  const size_t kWrappingBegins[] = {
+      (kMax / kTypeSize) + 1,
+      ((kMax - kBaseAddress) / kTypeSize) + 1,
+  };
+  for (size_t wrapping_begin : kWrappingBegins) {
+    bool called = false;
+    ErrOrValueVector result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, value, wrapping_begin, wrapping_begin + 1,
+                 [&called, &result](ErrOrValueVector cb_result) {
+                   called = true;
+                   result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    ASSERT_TRUE(result.ok()) << "wrapping_begin=" << wrapping_begin;
+    EXPECT_TRUE(result.value().empty()) << "wrapping_begin=" << wrapping_begin;
+  }
+
+  // A base address near UINT64_MAX whose byte span overflows the 64-bit address space should fail
+  // cleanly in FetchPointerArrayElements.
+  {
+    ExprValue near_max_ptr(std::numeric_limits<uint64_t>::max() - 3, ptr_type);
+    bool called = false;
+    ErrOrValueVector range_result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, near_max_ptr, 0, 2,
+                 [&called, &range_result](ErrOrValueVector cb_result) {
+                   called = true;
+                   range_result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(range_result.has_error());
+    EXPECT_EQ("Array range overflows address space.", range_result.err().msg());
+
+    ExprValue near_max_item_ptr(std::numeric_limits<uint64_t>::max() - 1, ptr_type);
+    called = false;
+    ErrOrValue item_result((ExprValue()));
+    ResolveArrayItem(eval_context, near_max_item_ptr, 0,
+                     [&called, &item_result](ErrOrValue cb_result) {
+                       called = true;
+                       item_result = std::move(cb_result);
+                     });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(item_result.has_error());
+    EXPECT_EQ("Array range overflows address space.", item_result.err().msg());
+  }
+
+  // Wrapping indices in ResolveArrayItem should fail rather than aliasing ptr[0] / ptr[1].
+  auto uint32_type = fxl::MakeRefCounted<BaseType>(BaseType::kBaseTypeUnsigned, 4, "uint32_t");
+  auto uint32_ptr_type = fxl::MakeRefCounted<ModifiedType>(DwarfTag::kPointerType, uint32_type);
+  ExprValue uint32_ptr(kBaseAddress, uint32_ptr_type);
+  const size_t kWrappingItemIndices[] = {
+      kMax / 4,
+      (kMax / 4) + 1,
+      (kMax / 4) + 2,
+      static_cast<size_t>(std::numeric_limits<int64_t>::min()),
+  };
+  for (size_t index : kWrappingItemIndices) {
+    bool called = false;
+    ErrOrValue result((ExprValue()));
+    ResolveArrayItem(eval_context, uint32_ptr, index, [&called, &result](ErrOrValue cb_result) {
+      called = true;
+      result = std::move(cb_result);
+    });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error()) << "index=" << index;
+    EXPECT_EQ("Invalid array index.", result.err().msg());
+  }
+
+  // Negative pointer indexing (e.g. ptr[-1] passed as signed int64_t cast to size_t) should still
+  // resolve the preceding element cleanly.
+  {
+    bool called = false;
+    ErrOrValue result((ExprValue()));
+    ResolveArrayItem(eval_context, value, static_cast<size_t>(-1),
+                     [&called, &result](ErrOrValue cb_result) {
+                       called = true;
+                       result = std::move(cb_result);
+                       debug::MessageLoop::Current()->QuitNow();
+                     });
+    loop().Run();
+    ASSERT_TRUE(called);
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(0xffee, result.value().GetAs<uint16_t>());
+    EXPECT_EQ(kBaseAddress - kTypeSize, result.value().source().address());
+  }
+
+  // Negative pointer indexing that underflows address 0 should fail cleanly.
+  {
+    ExprValue null_ptr(uint64_t{0}, ptr_type);
+    bool called = false;
+    ErrOrValue result((ExprValue()));
+    ResolveArrayItem(eval_context, null_ptr, static_cast<size_t>(-1),
+                     [&called, &result](ErrOrValue cb_result) {
+                       called = true;
+                       result = std::move(cb_result);
+                     });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(result.has_error());
+    EXPECT_EQ("Invalid array index.", result.err().msg());
+  }
+
+  // Zero-sized pointer element types should fail without unbounded reserve() or empty-vector UB.
+  {
+    auto empty_type = MakeCollectionType(DwarfTag::kStructureType, "Empty", {});
+    auto empty_ptr_type = fxl::MakeRefCounted<ModifiedType>(DwarfTag::kPointerType, empty_type);
+    ExprValue empty_ptr(kBaseAddress, empty_ptr_type);
+
+    bool called = false;
+    ErrOrValueVector range_result((std::vector<ExprValue>()));
+    ResolveArray(eval_context, nullptr, empty_ptr, 0, kMax,
+                 [&called, &range_result](ErrOrValueVector cb_result) {
+                   called = true;
+                   range_result = std::move(cb_result);
+                 });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(range_result.has_error());
+    EXPECT_EQ("Cannot resolve array of zero-sized elements.", range_result.err().msg());
+
+    called = false;
+    ErrOrValue item_result((ExprValue()));
+    ResolveArrayItem(eval_context, empty_ptr, 0, [&called, &item_result](ErrOrValue cb_result) {
+      called = true;
+      item_result = std::move(cb_result);
+    });
+    ASSERT_TRUE(called);
+    EXPECT_TRUE(item_result.has_error());
+    EXPECT_EQ("Cannot resolve array of zero-sized elements.", item_result.err().msg());
+  }
+}
+
+}  // namespace
 
 }  // namespace zxdb

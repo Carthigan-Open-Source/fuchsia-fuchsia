@@ -111,6 +111,7 @@ source_set("common") {
     "tagged_data_builder.h",
     "worker_pool.h",
   ]
+  deps = [ "//zircon/third_party/ulib/safemath" ]
   visibility = [ "*" ]
   public_deps = [
     "//sdk/lib/fit",

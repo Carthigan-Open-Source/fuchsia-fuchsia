@@ -4,6 +4,8 @@
 
 #include "src/developer/debug/zxdb/common/tagged_data.h"
 
+#include <limits>
+
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/zxdb/common/tagged_data_builder.h"
@@ -60,6 +62,16 @@ TEST(TaggedData, AllValid) {
   EXPECT_FALSE(empty.Extract(1, 1));
   EXPECT_FALSE(full.Extract(0, 5));
   EXPECT_FALSE(full.Extract(4, 1));
+
+  // Wrapping offset + length overflow.
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  EXPECT_FALSE(empty.Extract(1, kMax));
+  EXPECT_FALSE(empty.Extract(kMax, 1));
+  EXPECT_FALSE(full.Extract(1, kMax));
+  EXPECT_FALSE(full.Extract(kMax, 1));
+  EXPECT_FALSE(full.Extract(kMax, 4));
+  EXPECT_FALSE(full.Extract(2, kMax - 1));
+  EXPECT_FALSE(full.Extract(4, kMax));
 }
 
 TEST(TaggedData, AllValidBuilder) {
@@ -121,6 +133,11 @@ TEST(TaggedData, SomeInvalid) {
   extracted = data.Extract(2, 2);
   ASSERT_TRUE(extracted);
   EXPECT_TRUE(extracted->all_valid());
+
+  // Wrapping offset + length overflow with tags populated.
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  EXPECT_FALSE(data.Extract(1, kMax));
+  EXPECT_FALSE(data.Extract(kMax, 2));
 }
 
 // ToString was tested in a few places above, this tests the multiline case.

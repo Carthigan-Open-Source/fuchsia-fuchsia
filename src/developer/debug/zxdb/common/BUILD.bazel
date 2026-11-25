@@ -96,6 +96,9 @@ cc_library(
         "tagged_data_builder.h",
         "worker_pool.h",
     ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/safemath",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/lib/fit",

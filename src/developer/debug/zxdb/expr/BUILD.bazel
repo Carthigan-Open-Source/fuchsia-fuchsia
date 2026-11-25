@@ -127,6 +127,9 @@ fx_cc_library(
         "vm_op_type.h",
         "vm_stream.h",
     ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/safemath",
+    ],
     # Host-only in Bazel (depends on host-only //src/developer/debug/zxdb/symbols);
     # keep unguarded in BUILD.gn.
     # @bazel2gn:skip

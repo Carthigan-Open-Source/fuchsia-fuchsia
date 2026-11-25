@@ -4,6 +4,10 @@
 
 #include "src/developer/debug/zxdb/expr/resolve_array.h"
 
+#include <algorithm>
+
+#include <safemath/checked_math.h>
+
 #include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/zxdb/common/err.h"
 #include "src/developer/debug/zxdb/expr/eval_context.h"
@@ -110,13 +114,22 @@ ErrOrValueVector ResolveStaticArray(const ExprValue& array, const ArrayInfo& inf
         array.data().size(), info.static_type->byte_size());
   }
 
+  if (end_index <= begin_index)
+    return std::vector<ExprValue>();
+
   uint32_t type_size = info.concrete_value_type->byte_size();
+  if (type_size == 0)
+    return Err("Cannot resolve array of zero-sized elements.");
 
   std::vector<ExprValue> result;
-  result.reserve(end_index - begin_index);
+  size_t max_count = std::min(end_index - begin_index, array.data().size() / type_size);
+  result.reserve(max_count);
   for (size_t i = begin_index; i < end_index; i++) {
-    size_t begin_offset = i * type_size;
-    if (begin_offset + type_size > array.data().size())
+    size_t begin_offset = 0;
+    size_t end_offset = 0;
+    if (!safemath::CheckMul<size_t>(i, type_size).AssignIfValid(&begin_offset) ||
+        !safemath::CheckAdd<size_t>(begin_offset, type_size).AssignIfValid(&end_offset) ||
+        end_offset > array.data().size())
       break;
 
     // Describe the source of this data.
@@ -140,45 +153,54 @@ ErrOrValueVector ResolveStaticArray(const ExprValue& array, const ArrayInfo& inf
   return result;
 }
 
-// Handles the "Foo*" case.
-void ResolvePointerArray(const fxl::RefPtr<EvalContext>& eval_context, const ExprValue& array,
-                         const ArrayInfo& info, size_t begin_index, size_t end_index,
-                         fit::callback<void(ErrOrValueVector)> cb) {
-  // The address is stored in the contents of the array value.
-  auto pointer_value_or = ExtractPointerValue(array);
-  if (pointer_value_or.has_error())
-    return cb(pointer_value_or.err());
-  TargetPointer base_address = pointer_value_or.value();
-
-  fxl::RefPtr<Type> type;
-  if (info.erased_type) {
-    type = info.erased_type;
-  } else {
-    type = info.concrete_value_type;
+// Fetches `count` elements of `type` starting at `begin_address`.
+void FetchPointerArrayElements(const fxl::RefPtr<EvalContext>& eval_context,
+                               TargetPointer begin_address, fxl::RefPtr<Type> type, size_t count,
+                               fit::callback<void(ErrOrValueVector)> cb) {
+  if (count == 0) {
+    cb(std::vector<ExprValue>());
+    return;
   }
 
   uint32_t type_size = type->byte_size();
-  TargetPointer begin_address = base_address + type_size * begin_index;
-  TargetPointer end_address = base_address + type_size * end_index;
+  if (type_size == 0) {
+    cb(Err("Cannot resolve array of zero-sized elements."));
+    return;
+  }
+
+  uint32_t byte_span = 0;
+  if (!safemath::CheckMul<uint64_t>(count, type_size).AssignIfValid(&byte_span)) {
+    cb(Err("Array size is too large."));
+    return;
+  }
+  if (!safemath::CheckAdd<uint64_t>(begin_address, byte_span).IsValid()) {
+    cb(Err("Array range overflows address space."));
+    return;
+  }
 
   eval_context->GetDataProvider()->GetMemoryAsync(
-      begin_address, static_cast<uint32_t>(end_address - begin_address),
-      [begin_address, type, count = end_index - begin_index, cb = std::move(cb)](
+      begin_address, byte_span,
+      [begin_address, type = std::move(type), count, cb = std::move(cb)](
           const Err& err, std::vector<uint8_t> data) mutable {
-        if (err.has_error())
-          return cb(err);
+        if (err.has_error()) {
+          cb(err);
+          return;
+        }
 
         // Convert returned raw memory to ExprValues.
-        std::vector<ExprValue> result;
-        result.reserve(count);
         uint32_t type_size = type->byte_size();
+        if (type_size == 0) {
+          cb(Err("Cannot resolve array of zero-sized elements."));
+          return;
+        }
+        size_t max_count = std::min(count, data.size() / type_size);
+        std::vector<ExprValue> result;
+        result.reserve(max_count);
 
-        for (size_t i = 0; i < count; i++) {
-          size_t begin_offset = i * type_size;
-          if (begin_offset + type_size > data.size())
-            break;  // Ran out of data, leave remaining results uninitialized.
-
-          std::vector<uint8_t> item_data(&data[begin_offset], &data[begin_offset + type_size]);
+        for (size_t i = 0; i < max_count; i++) {
+          size_t begin_offset = i * static_cast<size_t>(type_size);
+          std::vector<uint8_t> item_data(data.data() + begin_offset,
+                                         data.data() + begin_offset + type_size);
           result.emplace_back(type, std::move(item_data),
                               ExprValueSource(begin_address + begin_offset));
         }
@@ -186,10 +208,97 @@ void ResolvePointerArray(const fxl::RefPtr<EvalContext>& eval_context, const Exp
       });
 }
 
-// Backend for the single-item and async multiple item array resolution.
-void DoResolveArray(const fxl::RefPtr<EvalContext>& eval_context, const ExprValue& array,
-                    const ArrayInfo& info, size_t begin_index, size_t end_index,
-                    fit::callback<void(ErrOrValueVector)> cb) {
+// Handles the "Foo*" case.
+void ResolvePointerArray(const fxl::RefPtr<EvalContext>& eval_context, const ExprValue& array,
+                         const ArrayInfo& info, size_t begin_index, size_t end_index,
+                         fit::callback<void(ErrOrValueVector)> cb) {
+  // The address is stored in the contents of the array value.
+  auto pointer_value_or = ExtractPointerValue(array);
+  if (pointer_value_or.has_error()) {
+    cb(pointer_value_or.err());
+    return;
+  }
+  TargetPointer base_address = pointer_value_or.value();
+
+  if (end_index <= begin_index) {
+    cb(std::vector<ExprValue>());
+    return;
+  }
+
+  fxl::RefPtr<Type> type = info.erased_type ? info.erased_type : info.concrete_value_type;
+  uint32_t type_size = type->byte_size();
+  if (type_size == 0) {
+    cb(Err("Cannot resolve array of zero-sized elements."));
+    return;
+  }
+
+  TargetPointer begin_address = 0;
+  if (!safemath::CheckAdd<uint64_t>(base_address,
+                                    safemath::CheckMul<uint64_t>(begin_index, type_size))
+           .AssignIfValid(&begin_address)) {
+    cb(std::vector<ExprValue>());
+    return;
+  }
+
+  FetchPointerArrayElements(eval_context, begin_address, std::move(type), end_index - begin_index,
+                            std::move(cb));
+}
+
+// Handles single-item access on "Foo*". Signed offsets (passed as size_t from
+// ArrayAccessExprNode) are supported explicitly for negative indexing like ptr[-1].
+void ResolvePointerArrayItem(const fxl::RefPtr<EvalContext>& eval_context, const ExprValue& array,
+                             const ArrayInfo& info, size_t index,
+                             fit::callback<void(ErrOrValueVector)> cb) {
+  auto pointer_value_or = ExtractPointerValue(array);
+  if (pointer_value_or.has_error()) {
+    cb(pointer_value_or.err());
+    return;
+  }
+  TargetPointer base_address = pointer_value_or.value();
+
+  fxl::RefPtr<Type> type = info.erased_type ? info.erased_type : info.concrete_value_type;
+  uint32_t type_size = type->byte_size();
+  if (type_size == 0) {
+    cb(Err("Cannot resolve array of zero-sized elements."));
+    return;
+  }
+
+  int64_t signed_index = static_cast<int64_t>(index);
+  TargetPointer element_address = 0;
+  if (signed_index >= 0) {
+    if (!safemath::CheckAdd<uint64_t>(
+             base_address,
+             safemath::CheckMul<uint64_t>(static_cast<uint64_t>(signed_index), type_size))
+             .AssignIfValid(&element_address)) {
+      cb(std::vector<ExprValue>());
+      return;
+    }
+  } else {
+    uint64_t abs_index = 0u - static_cast<uint64_t>(signed_index);
+    if (!safemath::CheckSub<uint64_t>(base_address,
+                                      safemath::CheckMul<uint64_t>(abs_index, type_size))
+             .AssignIfValid(&element_address)) {
+      cb(std::vector<ExprValue>());
+      return;
+    }
+  }
+
+  FetchPointerArrayElements(eval_context, element_address, std::move(type), /*count=*/1,
+                            std::move(cb));
+}
+
+}  // namespace
+
+void ResolveArray(const fxl::RefPtr<EvalContext>& eval_context, const Type* erased_type,
+                  const ExprValue& array, size_t begin_index, size_t end_index,
+                  fit::callback<void(ErrOrValueVector)> cb) {
+  auto info_or = ClassifyArray(eval_context, array, erased_type);
+  if (info_or.has_error()) {
+    cb(info_or.err());
+    return;
+  }
+
+  const ArrayInfo& info = info_or.value();
   switch (info.kind) {
     case ArrayKind::kStatic:
       cb(ResolveStaticArray(array, info, begin_index, end_index));
@@ -203,34 +312,39 @@ void DoResolveArray(const fxl::RefPtr<EvalContext>& eval_context, const ExprValu
   }
 }
 
-}  // namespace
-
-void ResolveArray(const fxl::RefPtr<EvalContext>& eval_context, const Type* erased_type,
-                  const ExprValue& array, size_t begin_index, size_t end_index,
-                  fit::callback<void(ErrOrValueVector)> cb) {
-  auto info_or = ClassifyArray(eval_context, array, erased_type);
-  if (info_or.has_error())
-    return cb(info_or.err());
-
-  DoResolveArray(eval_context, array, info_or.value(), begin_index, end_index, std::move(cb));
-}
-
 void ResolveArrayItem(const fxl::RefPtr<EvalContext>& eval_context, const ExprValue& array,
                       size_t index, EvalCallback cb) {
   auto info_or = ClassifyArray(eval_context, array, nullptr);
   if (info_or.ok()) {
-    // Do regular array access.
-    DoResolveArray(eval_context, array, info_or.value(), index, index + 1,
-                   [cb = std::move(cb)](ErrOrValueVector result) mutable {
-                     if (result.has_error()) {
-                       cb(result.err());
-                     } else if (result.value().empty()) {
-                       // Short read.
-                       cb(Err("Invalid array index."));
-                     } else {
-                       cb(std::move(result.value()[0]));  // Should have only one value.
-                     }
-                   });
+    auto unwrap_single = [cb = std::move(cb)](ErrOrValueVector result) mutable {
+      if (result.has_error()) {
+        cb(result.err());
+      } else if (result.value().empty()) {
+        // Short read.
+        cb(Err("Invalid array index."));
+      } else {
+        cb(std::move(result.value()[0]));  // Should have only one value.
+      }
+    };
+
+    const ArrayInfo& info = info_or.value();
+    switch (info.kind) {
+      case ArrayKind::kStatic: {
+        size_t end_index = 0;
+        if (!safemath::CheckAdd<size_t>(index, 1).AssignIfValid(&end_index)) {
+          unwrap_single(std::vector<ExprValue>());
+        } else {
+          unwrap_single(ResolveStaticArray(array, info, index, end_index));
+        }
+        break;
+      }
+      case ArrayKind::kPointer:
+        ResolvePointerArrayItem(eval_context, array, info, index, std::move(unwrap_single));
+        break;
+      default:
+        FX_NOTREACHED();
+        break;
+    }
   } else {
     // Not an array, check for pretty types that support array access.
     if (const PrettyType* pretty = eval_context->GetPrettyTypeManager().GetForType(array.type())) {

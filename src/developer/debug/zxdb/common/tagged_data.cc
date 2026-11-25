@@ -8,6 +8,8 @@
 
 #include <sstream>
 
+#include <safemath/checked_math.h>
+
 #include "src/developer/debug/zxdb/common/string_util.h"
 
 namespace zxdb {
@@ -26,6 +28,7 @@ TaggedData::TaggedData(DataBuffer buf, TagBuffer states)
 }
 
 bool TaggedData::RangeIsEntirely(size_t begin, size_t length, Tag tag) const {
+  FX_DCHECK(safemath::CheckAdd(begin, length).IsValid());
   FX_DCHECK(begin + length <= bytes_.size());
 
   if (tags_.empty())
@@ -40,6 +43,7 @@ bool TaggedData::RangeIsEntirely(size_t begin, size_t length, Tag tag) const {
 }
 
 bool TaggedData::RangeContains(size_t begin, size_t length, Tag tag) const {
+  FX_DCHECK(safemath::CheckAdd(begin, length).IsValid());
   FX_DCHECK(begin + length <= bytes_.size());
 
   if (tags_.empty())
@@ -60,19 +64,20 @@ bool TaggedData::operator==(const TaggedData& other) const {
 bool TaggedData::operator!=(const TaggedData& other) const { return !operator==(other); }
 
 std::optional<TaggedData> TaggedData::Extract(size_t offset, size_t length) const {
-  if (offset + length > size())
+  size_t end = 0;
+  if (!safemath::CheckAdd(offset, length).AssignIfValid(&end) || end > size())
     return std::nullopt;
 
   if (tags_.empty()) {
     // Common-case of entirely valid buffer.
-    return TaggedData(DataBuffer(bytes_.begin() + offset, bytes_.begin() + (offset + length)));
+    return TaggedData(DataBuffer(bytes_.data() + offset, bytes_.data() + end));
   }
 
   // Extract a subregion of the states buffer. The constructor will "fix" the extracted region
   // if it's entirely valid.
   FX_DCHECK(tags_.size() == bytes_.size());
-  return TaggedData(DataBuffer(bytes_.begin() + offset, bytes_.begin() + (offset + length)),
-                    TagBuffer(tags_.begin() + offset, tags_.begin() + (offset + length)));
+  return TaggedData(DataBuffer(bytes_.data() + offset, bytes_.data() + end),
+                    TagBuffer(tags_.data() + offset, tags_.data() + end));
 }
 
 std::string TaggedData::ToString() const {

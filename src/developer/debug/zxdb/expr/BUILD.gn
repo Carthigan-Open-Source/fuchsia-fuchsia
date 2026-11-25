@@ -153,6 +153,7 @@ static_library("expr") {
     "vm_op_type.h",
     "vm_stream.h",
   ]
+  deps = [ "//zircon/third_party/ulib/safemath" ]
   visibility = [
     ":*",
     "//src/developer/debug/zxdb/client:*",
