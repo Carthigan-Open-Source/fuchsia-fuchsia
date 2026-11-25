@@ -29,6 +29,7 @@ idk_cc_source_library(
         "//src/lib/testing/loop_fixture:__pkg__",
         "//src/media/audio/services/common:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
+        "//src/ui/testing/util:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
