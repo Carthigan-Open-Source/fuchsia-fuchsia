@@ -6,8 +6,8 @@ load("@fuchsia_build_info//:args.bzl", "build_info_version")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
+    "fuchsia_board_input_bundle_set",
     "fuchsia_prebuilt_board_input_bundle",
-    "fuchsia_prebuilt_board_input_bundle_set",
 )
 
 package(
@@ -20,6 +20,7 @@ fuchsia_board_configuration(
     arch = "arm64",
     board_input_bundles = [
         ":main_bundle",
+        "//boards/arm64/in_tree:drivers",
         "//boards/emulation/virtio",
     ],
     board_name = "arm64",
@@ -70,9 +71,14 @@ fuchsia_board_configuration(
     zbi_extra_items = ["@gn_targets//boards/arm64:qemu_psci_cpu_suspend_states"],
 )
 
-fuchsia_prebuilt_board_input_bundle_set(
+fuchsia_board_input_bundle_set(
     name = "arm64_bibs",
-    files = "@gn_targets//boards/arm64:arm64_bibs",
+    board_input_bundles = [
+        ":main_bundle",
+        "//boards/arm64/in_tree:drivers",
+        "//boards/emulation/virtio",
+    ],
+    version = build_info_version,
 )
 
 fuchsia_prebuilt_board_input_bundle(

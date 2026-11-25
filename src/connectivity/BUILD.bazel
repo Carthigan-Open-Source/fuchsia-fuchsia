@@ -7,6 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "target_tests",
     tests = [
+        "//src/connectivity/ethernet/drivers/gvnic:target_tests",
         "//src/connectivity/ethernet/drivers/usb-ncm-function:tests",
         "//src/connectivity/lib/network-device/cpp:tests",
         "//src/connectivity/location:target_tests",
@@ -18,6 +19,7 @@ test_suite(
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/connectivity/ethernet/drivers/gvnic:host_tests",
         "//src/connectivity/ethernet/drivers/usb-ncm-function:host_tests",
         "//src/connectivity/lib/at-commands:host_tests",
         "//src/connectivity/lib/at-commands/codegen:host_tests",

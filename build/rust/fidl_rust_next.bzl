@@ -19,6 +19,7 @@ fidl_rust_next_allowlist = [
     "//src/bringup/bin/userboot:__subpackages__",
     "//src/bringup/lib/userboot:__subpackages__",
     "//src/connectivity/bluetooth:__subpackages__",
+    "//src/connectivity/ethernet/drivers/gvnic:__subpackages__",
     "//src/connectivity/overnet:__subpackages__",
     "//src/connectivity/wlan:__subpackages__",
     "//src/devices:__subpackages__",
