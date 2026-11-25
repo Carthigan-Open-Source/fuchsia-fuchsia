@@ -11,10 +11,13 @@ load(":dml_common.bzl", "dmlc_compile_driver")
 
 visibility(["//..."])
 
-# Shards that `dmlc` adds to generated driver manifests. The `.dml` file
-# selects `driver_component/driver.shard.cml` (for example for Rust drivers);
-# the other two are always included.
+# Shards that generated driver manifests can include. `dmlc` always adds
+# `inspect/client.shard.cml` and `syslog/client.shard.cml`. The `.dml` file
+# selects `driver_component/driver.shard.cml` (for example for Rust drivers)
+# and `driver/platform-device.shard.cml` (for platform device drivers). GN
+# resolves these through the `//sdk/lib` include path without any deps.
 _DML_DEFAULT_INCLUDES = [
+    Label("//sdk/lib/driver:platform-device.shard"),
     Label("//sdk/lib/driver_component:driver.shard"),
     Label("//sdk/lib/inspect:client.shard"),
     Label("//sdk/lib/syslog:client.shard"),

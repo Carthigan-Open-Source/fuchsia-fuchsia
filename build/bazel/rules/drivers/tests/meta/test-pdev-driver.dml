@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "test_pdev_driver",
+    include: [
+        "driver/platform-device.shard.cml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        binary: "driver/test_driver.so",
+        bind: {
+            service: "fuchsia.hardware.adcimpl.Service",
+            transport: "Driver",
+        },
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+}

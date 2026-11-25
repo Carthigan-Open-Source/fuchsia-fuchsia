@@ -407,6 +407,41 @@ fx_package(
     components = [":test_legacy_dfv1_driver_component"],
 )
 
+# The `.dml` file includes `driver/platform-device.shard.cml`, which
+# `dml_outputs()` must make available to `cmc compile` without listing it in
+# `includes`, matching GN.
+dml_outputs(
+    name = "test_pdev_driver_dml",
+    testonly = True,
+    dml = "meta/test-pdev-driver.dml",
+    driver_name = "test_pdev_driver",
+)
+
+driver_bind_bytecode(
+    name = "test_pdev_driver_bind",
+    testonly = True,
+    bind_output = "test_pdev_driver.bindbc",
+    dml = ":test_pdev_driver_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_component(
+    name = "test_pdev_driver_component",
+    testonly = True,
+    dml = ":test_pdev_driver_dml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_pdev_driver_bind",
+    ],
+)
+
+fx_package(
+    name = "test_pdev_driver_package",
+    package_name = "test-pdev-driver-package",
+    testonly = True,
+    components = [":test_pdev_driver_component"],
+)
+
 rustc_test(
     name = "test_rust_driver_unit_test",
     crate = ":test_rust_driver_bin_cdylib",
@@ -757,6 +792,7 @@ filegroup(
         ":test_driver_dml.cml",
         ":test_driver_package",
         ":test_legacy_dfv1_driver_package",
+        ":test_pdev_driver_package",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
