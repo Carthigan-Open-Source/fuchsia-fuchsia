@@ -1,0 +1,105 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":intel-thermal-tests"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "intel-thermal-dml",
+    dml = "meta/intel-thermal.dml",
+    driver_name = "intel-thermal",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "intel-thermal.bindbc",
+    dml = ":intel-thermal-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    srcs = [
+        "intel_thermal.cc",
+        "intel_thermal.h",
+    ],
+    output_name = "intel-thermal",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    component_name = "intel-thermal",
+    dml = ":intel-thermal-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "intel-thermal-unit-tests",
+    srcs = [
+        "intel_thermal.cc",
+        "intel_thermal.h",
+        "unit-tests.cc",
+    ],
+    # unit-tests.cc includes <sdk/lib/inspect/testing/cpp/zxtest/inspect.h>
+    # relative to the workspace root.
+    # @bazel2gn:skip
+    copts = ["-I."],
+    # Propagate `libdriver.so` runtime shared library runfiles to
+    # `fx_unittest_package` (`//src/devices/lib/driver` is a
+    # `system_provided = True` stub for DFv1 drivers).
+    # @bazel2gn:skip
+    data = ["//src/devices/lib/driver:driver_shlib"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "intel-thermal-tests",
+    unit_tests = [":intel-thermal-unit-tests"],
+)

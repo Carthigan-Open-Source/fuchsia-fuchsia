@@ -24,6 +24,7 @@ test_suite(
 test_suite(
     name = "target_tests",
     tests = [
+        "//src/devices/acpi/drivers/intel-thermal:tests",
         "//src/devices/adc/drivers/adc:target_tests",
         "//src/devices/adc/drivers/aml-saradc:target_tests",
         "//src/devices/bin/driver-host:tests",

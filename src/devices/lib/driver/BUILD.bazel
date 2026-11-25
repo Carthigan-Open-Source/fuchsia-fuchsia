@@ -25,7 +25,10 @@ fx_cc_shared_library(
     name = "driver_shlib",
     shared_lib_name = "libdriver.so",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//src/devices/lib/acpi/test:__pkg__"],
+    visibility = [
+        "//src/devices/acpi/drivers/intel-thermal:__pkg__",
+        "//src/devices/lib/acpi/test:__pkg__",
+    ],
     deps = [":driver_impl"],
 )
 
