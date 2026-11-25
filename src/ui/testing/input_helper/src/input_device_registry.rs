@@ -2,20 +2,64 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::input_device::InputDevice;
+use crate::input_device::{DeviceId, InputDevice, StarnixAttachMetadata};
 use crate::new_fake_device_info;
 use anyhow::{Context as _, Error};
 use async_utils::event::Event as AsyncEvent;
 use fidl::endpoints;
-use fidl_fuchsia_input::Key;
-use fidl_fuchsia_input_injection::InputDeviceRegistryProxy;
+use fidl_fuchsia_input::{BusType, Key};
+use fidl_fuchsia_input_injection::{
+    InputDeviceRegistryProxy, InputDeviceRegistryRegisterSyntheticDeviceRequest,
+};
 use fidl_fuchsia_input_report::{
     Axis, ConsumerControlButton, ConsumerControlDescriptor, ConsumerControlInputDescriptor,
-    ContactInputDescriptor, DeviceDescriptor, InputDeviceMarker, KeyboardDescriptor,
-    KeyboardInputDescriptor, MouseDescriptor, MouseInputDescriptor, Range, TOUCH_MAX_CONTACTS,
-    TouchDescriptor, TouchInputDescriptor, TouchType, Unit, UnitType,
+    ContactInputDescriptor, DeviceDescriptor, DeviceInformation, InputDeviceMarker,
+    KeyboardDescriptor, KeyboardInputDescriptor, MouseDescriptor, MouseInputDescriptor, Range,
+    TOUCH_MAX_CONTACTS, TouchDescriptor, TouchInputDescriptor, TouchType, Unit, UnitType,
 };
 use fidl_fuchsia_ui_test_input::MouseButton;
+
+/// Optional caller-provided metadata associated with registering a synthetic input device.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SyntheticDeviceMetadata {
+    /// Device identification metadata for the device descriptor.
+    pub device_information: Option<DeviceInformation>,
+    /// Physical location of the device (e.g., Linux `phys` string).
+    /// Empty strings are treated as absent and normalized to `None`.
+    pub physical_location: Option<String>,
+    /// Bus type of the device.
+    /// Primitive value `0` (unspecified) is normalized to `None`.
+    pub bus_type: Option<BusType>,
+}
+
+impl SyntheticDeviceMetadata {
+    fn into_parts(self) -> (Option<DeviceInformation>, SyntheticDeviceTransportMetadata) {
+        (
+            self.device_information,
+            SyntheticDeviceTransportMetadata {
+                physical_location: self.physical_location,
+                bus_type: self.bus_type,
+            }
+            .normalized(),
+        )
+    }
+}
+
+/// Optional transport metadata forwarded in `RegisterSyntheticDevice`.
+#[derive(Clone, Debug, Default)]
+struct SyntheticDeviceTransportMetadata {
+    physical_location: Option<String>,
+    bus_type: Option<BusType>,
+}
+
+impl SyntheticDeviceTransportMetadata {
+    fn normalized(self) -> Self {
+        Self {
+            physical_location: self.physical_location.filter(|s| !s.is_empty()),
+            bus_type: self.bus_type.filter(|b| b.into_primitive() != 0),
+        }
+    }
+}
 
 /// Implements the client side of the `fuchsia.input.injection.InputDeviceRegistry` protocol.
 pub(crate) struct InputDeviceRegistry {
@@ -89,10 +133,16 @@ impl InputDeviceRegistry {
         }
     }
 
-    /// Registers a touchscreen device, with in injection coordinate space that spans [-1000, 1000]
-    /// on both axes.
+    /// Registers a touchscreen device, with in injection coordinate space that spans `[min_x, max_x]`
+    /// and `[min_y, max_y]`.
+    ///
+    /// `metadata.device_information` is placed verbatim on the `DeviceDescriptor` (`None` stays
+    /// `None`, unlike `add_keyboard_device()` and `add_mouse_device()`).
+    /// `metadata.physical_location` (empty strings normalized to `None`) and `metadata.bus_type`
+    /// (`0` normalized to `None`) are forwarded via `RegisterSyntheticDevice`.
+    ///
     /// # Returns
-    /// A `input_device::InputDevice`, which can be used to send events to the
+    /// An `input_device::InputDevice`, which can be used to send events to the
     /// `fuchsia.input.report.InputDevice` that has been registered with the
     /// `fuchsia.input.injection.InputDeviceRegistry` service.
     pub async fn add_touchscreen_device(
@@ -101,83 +151,113 @@ impl InputDeviceRegistry {
         max_x: i64,
         min_y: i64,
         max_y: i64,
+        metadata: SyntheticDeviceMetadata,
     ) -> Result<InputDevice, Error> {
-        self.add_device(DeviceDescriptor {
-            touch: Some(TouchDescriptor {
-                input: Some(TouchInputDescriptor {
-                    contacts: Some(
-                        std::iter::repeat(ContactInputDescriptor {
-                            position_x: Some(Axis {
-                                range: Range { min: min_x, max: max_x },
-                                unit: Unit { type_: UnitType::Other, exponent: 0 },
-                            }),
-                            position_y: Some(Axis {
-                                range: Range { min: min_y, max: max_y },
-                                unit: Unit { type_: UnitType::Other, exponent: 0 },
-                            }),
-                            contact_width: Some(Axis {
-                                range: Range { min: min_x, max: max_x },
-                                unit: Unit { type_: UnitType::Other, exponent: 0 },
-                            }),
-                            contact_height: Some(Axis {
-                                range: Range { min: min_y, max: max_y },
-                                unit: Unit { type_: UnitType::Other, exponent: 0 },
-                            }),
-                            ..Default::default()
-                        })
-                        .take(
-                            usize::try_from(TOUCH_MAX_CONTACTS)
-                                .context("usize is impossibly small")?,
-                        )
-                        .collect(),
-                    ),
-                    max_contacts: Some(TOUCH_MAX_CONTACTS),
-                    touch_type: Some(TouchType::Touchscreen),
-                    buttons: Some(vec![]),
+        let (device_information, transport_metadata) = metadata.into_parts();
+        self.add_device(
+            DeviceDescriptor {
+                device_information,
+                touch: Some(TouchDescriptor {
+                    input: Some(TouchInputDescriptor {
+                        contacts: Some(
+                            std::iter::repeat(ContactInputDescriptor {
+                                position_x: Some(Axis {
+                                    range: Range { min: min_x, max: max_x },
+                                    unit: Unit { type_: UnitType::Other, exponent: 0 },
+                                }),
+                                position_y: Some(Axis {
+                                    range: Range { min: min_y, max: max_y },
+                                    unit: Unit { type_: UnitType::Other, exponent: 0 },
+                                }),
+                                contact_width: Some(Axis {
+                                    range: Range { min: min_x, max: max_x },
+                                    unit: Unit { type_: UnitType::Other, exponent: 0 },
+                                }),
+                                contact_height: Some(Axis {
+                                    range: Range { min: min_y, max: max_y },
+                                    unit: Unit { type_: UnitType::Other, exponent: 0 },
+                                }),
+                                ..Default::default()
+                            })
+                            .take(
+                                usize::try_from(TOUCH_MAX_CONTACTS)
+                                    .context("usize is impossibly small")?,
+                            )
+                            .collect(),
+                        ),
+                        max_contacts: Some(TOUCH_MAX_CONTACTS),
+                        touch_type: Some(TouchType::Touchscreen),
+                        buttons: Some(vec![]),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
+            },
+            transport_metadata,
+        )
         .await
     }
 
     /// Registers a media buttons device.
-    /// # Returns
-    /// A `input_device::InputDevice`, which can be used to send events to the
-    /// `fuchsia.input.report.InputDevice` that has been registered with the
-    /// `fuchsia.input.injection.InputDeviceRegistry` service.
-    pub async fn add_media_buttons_device(&mut self) -> Result<InputDevice, Error> {
-        self.add_device(DeviceDescriptor {
-            consumer_control: Some(ConsumerControlDescriptor {
-                input: Some(ConsumerControlInputDescriptor {
-                    buttons: Some(vec![
-                        ConsumerControlButton::VolumeUp,
-                        ConsumerControlButton::VolumeDown,
-                        ConsumerControlButton::Pause,
-                        ConsumerControlButton::FactoryReset,
-                        ConsumerControlButton::MicMute,
-                        ConsumerControlButton::Reboot,
-                        ConsumerControlButton::CameraDisable,
-                        ConsumerControlButton::Power,
-                        ConsumerControlButton::Function,
-                    ]),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await
-    }
-
-    /// Registers a keyboard device.
+    ///
+    /// `metadata.device_information` is placed verbatim on the `DeviceDescriptor` (`None` stays
+    /// `None`, unlike `add_keyboard_device()` and `add_mouse_device()`).
+    /// `metadata.physical_location` (empty strings normalized to `None`) and `metadata.bus_type`
+    /// (`0` normalized to `None`) are forwarded via `RegisterSyntheticDevice`.
+    ///
     /// # Returns
     /// An `input_device::InputDevice`, which can be used to send events to the
     /// `fuchsia.input.report.InputDevice` that has been registered with the
     /// `fuchsia.input.injection.InputDeviceRegistry` service.
-    pub async fn add_keyboard_device(&mut self) -> Result<InputDevice, Error> {
+    pub async fn add_media_buttons_device(
+        &mut self,
+        metadata: SyntheticDeviceMetadata,
+    ) -> Result<InputDevice, Error> {
+        let (device_information, transport_metadata) = metadata.into_parts();
+        self.add_device(
+            DeviceDescriptor {
+                device_information,
+                consumer_control: Some(ConsumerControlDescriptor {
+                    input: Some(ConsumerControlInputDescriptor {
+                        buttons: Some(vec![
+                            ConsumerControlButton::VolumeUp,
+                            ConsumerControlButton::VolumeDown,
+                            ConsumerControlButton::Pause,
+                            ConsumerControlButton::FactoryReset,
+                            ConsumerControlButton::MicMute,
+                            ConsumerControlButton::Reboot,
+                            ConsumerControlButton::CameraDisable,
+                            ConsumerControlButton::Power,
+                            ConsumerControlButton::Function,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            transport_metadata,
+        )
+        .await
+    }
+
+    /// Registers a keyboard device.
+    ///
+    /// `metadata.device_information` is placed on the `DeviceDescriptor`, falling back to
+    /// `new_fake_device_info()` when `None`.
+    /// `metadata.physical_location` (empty strings normalized to `None`) and `metadata.bus_type`
+    /// (`0` normalized to `None`) are forwarded via `RegisterSyntheticDevice`.
+    ///
+    /// # Returns
+    /// An `input_device::InputDevice`, which can be used to send events to the
+    /// `fuchsia.input.report.InputDevice` that has been registered with the
+    /// `fuchsia.input.injection.InputDeviceRegistry` service.
+    pub async fn add_keyboard_device(
+        &mut self,
+        metadata: SyntheticDeviceMetadata,
+    ) -> Result<InputDevice, Error> {
+        let (device_information, transport_metadata) = metadata.into_parts();
         // Generate a `Vec` of all known keys.
         // * Because there is no direct way to iterate over enum values, we iterate
         //   over the values corresponding to `Key::A` and `Key::MediaVolumeDecrement`.
@@ -190,90 +270,141 @@ impl InputDeviceRegistry {
             ..=Key::MediaVolumeDecrement.into_primitive())
             .filter_map(Key::from_primitive)
             .collect();
-        self.add_device(DeviceDescriptor {
-            // Required for DeviceDescriptor.
-            device_information: Some(new_fake_device_info()),
-            keyboard: Some(KeyboardDescriptor {
-                input: Some(KeyboardInputDescriptor {
-                    keys3: Some(all_keys),
+        self.add_device(
+            DeviceDescriptor {
+                // input_pipeline's KeyboardBinding::bind_device() requires device_information.
+                device_information: Some(device_information.unwrap_or_else(new_fake_device_info)),
+                keyboard: Some(KeyboardDescriptor {
+                    input: Some(KeyboardInputDescriptor {
+                        keys3: Some(all_keys),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
+            },
+            transport_metadata,
+        )
         .await
     }
 
-    pub async fn add_mouse_device(&mut self) -> Result<InputDevice, Error> {
-        self.add_device(DeviceDescriptor {
-            // Required for DeviceDescriptor.
-            device_information: Some(new_fake_device_info()),
-            mouse: Some(MouseDescriptor {
-                input: Some(MouseInputDescriptor {
-                    movement_x: Some(Axis {
-                        range: Range { min: -1000, max: 1000 },
-                        unit: Unit { type_: UnitType::Other, exponent: 0 },
+    /// Registers a mouse device.
+    ///
+    /// `metadata.device_information` is placed on the `DeviceDescriptor`, falling back to
+    /// `new_fake_device_info()` when `None`.
+    /// `metadata.physical_location` (empty strings normalized to `None`) and `metadata.bus_type`
+    /// (`0` normalized to `None`) are forwarded via `RegisterSyntheticDevice`.
+    ///
+    /// # Returns
+    /// An `input_device::InputDevice`, which can be used to send events to the
+    /// `fuchsia.input.report.InputDevice` that has been registered with the
+    /// `fuchsia.input.injection.InputDeviceRegistry` service.
+    pub async fn add_mouse_device(
+        &mut self,
+        metadata: SyntheticDeviceMetadata,
+    ) -> Result<InputDevice, Error> {
+        let (device_information, transport_metadata) = metadata.into_parts();
+        self.add_device(
+            DeviceDescriptor {
+                // RegisterMouseAndGetDeviceInfo specifies synthetic fallback device_information
+                // when omitted.
+                device_information: Some(device_information.unwrap_or_else(new_fake_device_info)),
+                mouse: Some(MouseDescriptor {
+                    input: Some(MouseInputDescriptor {
+                        movement_x: Some(Axis {
+                            range: Range { min: -1000, max: 1000 },
+                            unit: Unit { type_: UnitType::Other, exponent: 0 },
+                        }),
+                        movement_y: Some(Axis {
+                            range: Range { min: -1000, max: 1000 },
+                            unit: Unit { type_: UnitType::Other, exponent: 0 },
+                        }),
+                        // `scroll_v` and `scroll_h` are range of tick number on
+                        // driver's report. [-100, 100] should be enough for
+                        // testing.
+                        scroll_v: Some(Axis {
+                            range: Range { min: -100, max: 100 },
+                            unit: Unit { type_: UnitType::Other, exponent: 0 },
+                        }),
+                        scroll_h: Some(Axis {
+                            range: Range { min: -100, max: 100 },
+                            unit: Unit { type_: UnitType::Other, exponent: 0 },
+                        }),
+                        // Match to the values of fuchsia.ui.test.input.MouseButton.
+                        buttons: Some(
+                            (MouseButton::First.into_primitive()
+                                ..=MouseButton::Third.into_primitive())
+                                .map(|b| {
+                                    b.try_into()
+                                        .expect("failed to convert mouse button to primitive")
+                                })
+                                .collect(),
+                        ),
+                        position_x: None,
+                        position_y: None,
+                        ..Default::default()
                     }),
-                    movement_y: Some(Axis {
-                        range: Range { min: -1000, max: 1000 },
-                        unit: Unit { type_: UnitType::Other, exponent: 0 },
-                    }),
-                    // `scroll_v` and `scroll_h` are range of tick number on
-                    // driver's report. [-100, 100] should be enough for
-                    // testing.
-                    scroll_v: Some(Axis {
-                        range: Range { min: -100, max: 100 },
-                        unit: Unit { type_: UnitType::Other, exponent: 0 },
-                    }),
-                    scroll_h: Some(Axis {
-                        range: Range { min: -100, max: 100 },
-                        unit: Unit { type_: UnitType::Other, exponent: 0 },
-                    }),
-                    // Match to the values of fuchsia.ui.test.input.MouseButton.
-                    buttons: Some(
-                        (MouseButton::First.into_primitive()..=MouseButton::Third.into_primitive())
-                            .map(|b| {
-                                b.try_into().expect("failed to convert mouse button to primitive")
-                            })
-                            .collect(),
-                    ),
-                    position_x: None,
-                    position_y: None,
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
+            },
+            transport_metadata,
+        )
         .await
     }
 
     /// Adds a device to the `InputDeviceRegistry` FIDL server connected to this
     /// `InputDeviceRegistry` struct.
     ///
+    /// Normalizes `transport_metadata` (`physical_location` empty strings and `bus_type`
+    /// primitive `0` become `None`) before sending `RegisterSyntheticDevice` to `scene_manager`
+    /// or Starnix. Returns `Err` if primary `scene_manager` registration fails or omits
+    /// `device_id`.
+    ///
     /// # Returns
-    /// A `input_device::InputDevice`, which can be used to send events to the
+    /// An `input_device::InputDevice`, which can be used to send events to the
     /// `fuchsia.input.report.InputDevice` that has been registered with the
     /// `fuchsia.input.injection.InputDeviceRegistry` service.
-    async fn add_device(&self, descriptor: DeviceDescriptor) -> Result<InputDevice, Error> {
+    async fn add_device(
+        &self,
+        descriptor: DeviceDescriptor,
+        transport_metadata: SyntheticDeviceTransportMetadata,
+    ) -> Result<InputDevice, Error> {
+        let transport_metadata = transport_metadata.normalized();
         let (client_end, request_stream) = endpoints::create_request_stream::<InputDeviceMarker>();
-        let mut device: InputDevice = InputDevice::new(
-            request_stream,
-            descriptor.clone(),
-            self.got_input_reports_reader.clone(),
-        );
+        let mut device: InputDevice =
+            InputDevice::new(request_stream, descriptor, self.got_input_reports_reader.clone());
 
-        let res = self.proxy.register_and_get_device_info(client_end).await?;
-        let device_id = res.device_id.expect("missing device_id");
+        let res = self
+            .proxy
+            .register_synthetic_device(InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                device: Some(client_end),
+                physical_location: transport_metadata.physical_location.clone(),
+                bus_type: transport_metadata.bus_type,
+                ..Default::default()
+            })
+            .await
+            .context("RegisterSyntheticDevice FIDL error")?
+            .map_err(|e| {
+                anyhow::format_err!("scene_manager RegisterSyntheticDevice failed: {:?}", e)
+            })?;
+        let device_id: DeviceId = res.device_id.ok_or_else(|| {
+            anyhow::format_err!("scene_manager RegisterSyntheticDevice response missing device_id")
+        })?;
         device.device_id = device_id;
+
+        let starnix_metadata = StarnixAttachMetadata {
+            source_device_id: Some(device_id),
+            physical_location: transport_metadata.physical_location,
+            bus_type: transport_metadata.bus_type,
+        };
 
         let mut starnix_attached = false;
         if let Some(ref starnix_proxy) = self.starnix_proxy {
             starnix_attached = device
                 .attach_starnix(
                     starnix_proxy,
-                    descriptor.clone(),
+                    starnix_metadata.clone(),
                     self.starnix_registration_timeout,
                 )
                 .await;
@@ -281,8 +412,11 @@ impl InputDeviceRegistry {
 
         if !starnix_attached {
             if let Some(ref connector) = self.starnix_connector {
-                device
-                    .start_starnix_retry_task(connector.clone(), self.starnix_registration_timeout);
+                device.start_starnix_retry_task(
+                    connector.clone(),
+                    starnix_metadata,
+                    self.starnix_registration_timeout,
+                );
             }
         }
 
@@ -293,9 +427,10 @@ impl InputDeviceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_device::StarnixSenderState;
     use fidl_fuchsia_input_injection::{
-        InputDeviceRegistryMarker, InputDeviceRegistryRegisterAndGetDeviceInfoResponse,
-        InputDeviceRegistryRequest,
+        InputDeviceRegistryMarker, InputDeviceRegistryRegisterSyntheticDeviceResponse,
+        InputDeviceRegistryRequest, RegisterSyntheticDeviceError,
     };
     use fidl_fuchsia_input_report::InputReportsReaderV2Marker;
     use futures::{FutureExt as _, StreamExt};
@@ -316,10 +451,14 @@ mod tests {
         ty: TestDeviceType,
     ) -> Result<InputDevice, Error> {
         match ty {
-            TestDeviceType::TouchScreen => registry.add_touchscreen_device(1, 1000, 1, 1000).await,
-            TestDeviceType::MediaButtons => registry.add_media_buttons_device().await,
-            TestDeviceType::Keyboard => registry.add_keyboard_device().await,
-            TestDeviceType::Mouse => registry.add_mouse_device().await,
+            TestDeviceType::TouchScreen => {
+                registry.add_touchscreen_device(1, 1000, 1, 1000, Default::default()).await
+            }
+            TestDeviceType::MediaButtons => {
+                registry.add_media_buttons_device(Default::default()).await
+            }
+            TestDeviceType::Keyboard => registry.add_keyboard_device(Default::default()).await,
+            TestDeviceType::Mouse => registry.add_mouse_device(Default::default()).await,
         }
     }
 
@@ -363,9 +502,9 @@ mod tests {
         let add_device_fut = add_device_for_test(&mut input_device_registry, device_type);
 
         let input_device_proxy_fut = async {
-            // `input_device_registry` should send a `Register` messgage to `registry_request_stream`.
-            // Use `registry_request_stream` to grab the `ClientEnd` of the device added above,
-            // and convert the `ClientEnd` into an `InputDeviceProxy`.
+            // `input_device_registry` should send a `RegisterSyntheticDevice` message to
+            // `registry_request_stream`. Use `registry_request_stream` to grab the `ClientEnd` of
+            // the device added above, and convert the `ClientEnd` into an `InputDeviceProxy`.
             //
             // Here only handle InputDeviceRegistryRequest once.
             let input_device_proxy = match registry_request_stream
@@ -377,22 +516,21 @@ mod tests {
                 InputDeviceRegistryRequest::Register { .. } => {
                     unreachable!("InputDeviceRegistryRequest::Register should not be called");
                 }
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo {
-                    device, responder, ..
-                } => {
+                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { .. } => {
+                    unreachable!(
+                        "InputDeviceRegistryRequest::RegisterAndGetDeviceInfo should not be called"
+                    );
+                }
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(1),
                             ..Default::default()
-                        })
-                        .expect("RegisterAndGetDeviceInfo send response failed");
+                        }))
+                        .expect("RegisterSyntheticDevice send response failed");
 
-                    device
-                }
-                InputDeviceRegistryRequest::RegisterSyntheticDevice { .. } => {
-                    unreachable!(
-                        "InputDeviceRegistryRequest::RegisterSyntheticDevice should not be called"
-                    );
+                    payload.device.expect("missing device")
                 }
             }
             .into_proxy();
@@ -443,19 +581,20 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(10),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -464,8 +603,9 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
-                    let device_proxy = device.into_proxy();
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    let device_proxy = payload.device.unwrap().into_proxy();
                     let descriptor =
                         device_proxy.get_descriptor().await.expect("starnix get_descriptor");
                     assert!(descriptor.keyboard.is_some());
@@ -475,10 +615,10 @@ mod tests {
                         .expect("starnix get_feature_report");
                     assert!(feature_report.is_ok());
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(20),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
                     device_proxy
                 }
@@ -571,19 +711,19 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(42),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -639,19 +779,19 @@ mod tests {
             zx::MonotonicDuration::from_millis(50),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(42),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -660,7 +800,7 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { responder, .. } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { responder, .. } => {
                     // Intentionally do not reply to simulate an unresponsive or unready Starnix kernel.
                     // Keep responder alive so the channel does not close with PEER_CLOSED.
                     responder
@@ -720,19 +860,19 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(1),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -741,8 +881,8 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
-                    let device_proxy = device.into_proxy();
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    let device_proxy = payload.device.unwrap().into_proxy();
                     let descriptor =
                         device_proxy.get_descriptor().await.expect("starnix get_descriptor");
                     assert!(descriptor.keyboard.is_some());
@@ -752,10 +892,10 @@ mod tests {
                         .expect("starnix get_feature_report");
                     assert!(feature_report.is_ok());
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(2),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
                     device_proxy
                 }
@@ -807,19 +947,20 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(10),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -828,8 +969,9 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
-                    let device_proxy = device.into_proxy();
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    let device_proxy = payload.device.unwrap().into_proxy();
                     let descriptor =
                         device_proxy.get_descriptor().await.expect("starnix get_descriptor");
                     assert!(descriptor.keyboard.is_some());
@@ -839,10 +981,10 @@ mod tests {
                         .expect("starnix get_feature_report");
                     assert!(feature_report.is_ok());
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(20),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
                     device_proxy
                 }
@@ -1031,19 +1173,20 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(10),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -1052,13 +1195,14 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
-                    let device_proxy = device.into_proxy();
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    let device_proxy = payload.device.unwrap().into_proxy();
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(20),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
                     device_proxy
                 }
@@ -1220,19 +1364,20 @@ mod tests {
             zx::MonotonicDuration::from_millis(50),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(10),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -1245,14 +1390,15 @@ mod tests {
         let starnix_server_fake = async {
             let req = ready_starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(99),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -1314,19 +1460,20 @@ mod tests {
             got_input_reports_reader.clone(),
         );
 
-        let add_device_fut = input_device_registry.add_keyboard_device();
+        let add_device_fut = input_device_registry.add_keyboard_device(Default::default());
 
         let scene_manager_fake = async {
             let req = scene_manager_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(10),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
-                    device.into_proxy()
+                    payload.device.unwrap().into_proxy()
                 }
                 _ => panic!("unexpected request"),
             }
@@ -1335,13 +1482,14 @@ mod tests {
         let starnix_fake = async {
             let req = starnix_stream.next().await.unwrap().unwrap();
             match req {
-                InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, responder } => {
-                    let device_proxy = device.into_proxy();
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    let device_proxy = payload.device.unwrap().into_proxy();
                     responder
-                        .send(InputDeviceRegistryRegisterAndGetDeviceInfoResponse {
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(20),
                             ..Default::default()
-                        })
+                        }))
                         .unwrap();
                     device_proxy
                 }
@@ -1419,6 +1567,648 @@ mod tests {
             }
         }
         assert_eq!(received_stamps, vec![101, 102, 103]);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn propagates_metadata_and_source_device_id_to_scene_manager_and_starnix()
+    -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let got_input_reports_reader = AsyncEvent::new();
+
+        let mut input_device_registry = InputDeviceRegistry::new(
+            scene_manager_proxy,
+            Some(starnix_proxy),
+            got_input_reports_reader,
+        );
+
+        let custom_info = DeviceInformation {
+            vendor_id: Some(0x18d1),
+            product_id: Some(0x5020),
+            version: Some(0x0100),
+            polling_rate: Some(250),
+            manufacturer_name: Some("Google".to_string()),
+            product_name: Some("Virtual Keyboard".to_string()),
+            serial_number: Some("vk-001".to_string()),
+            ..Default::default()
+        };
+
+        let add_device_fut = input_device_registry.add_keyboard_device(SyntheticDeviceMetadata {
+            device_information: Some(custom_info.clone()),
+            physical_location: Some("virt-input/0".to_string()),
+            bus_type: Some(BusType::Virtual),
+        });
+
+        let scene_manager_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
+                    assert_eq!(payload.physical_location.as_deref(), Some("virt-input/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Virtual));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor =
+                        device_proxy.get_descriptor().await.expect("sm get_descriptor");
+                    assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(77),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let starnix_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(77));
+                    assert_eq!(payload.physical_location.as_deref(), Some("virt-input/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Virtual));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor =
+                        device_proxy.get_descriptor().await.expect("starnix get_descriptor");
+                    assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(88),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let (add_res, _sm_device_proxy, _starnix_device_proxy) =
+            futures::join!(add_device_fut, scene_manager_fake, starnix_fake);
+        let input_device = add_res.expect("add_device should succeed");
+        assert_eq!(input_device.device_id, 77);
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn starnix_retry_propagates_metadata_and_source_device_id() -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, starnix_server_end) =
+            endpoints::create_endpoints::<InputDeviceRegistryMarker>();
+        std::mem::drop(starnix_server_end);
+
+        let (ready_starnix_proxy, mut ready_starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let ready_proxy_holder = Arc::new(Mutex::new(Some(ready_starnix_proxy)));
+
+        let connector = crate::input_device::StarnixConnector::Test(Arc::new(move || {
+            ready_proxy_holder
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::format_err!("already connected"))
+        }));
+
+        let mut input_device_registry = InputDeviceRegistry::new_with_starnix_connector_and_timeout(
+            scene_manager_proxy,
+            Some(starnix_proxy.into_proxy()),
+            Some(connector),
+            AsyncEvent::new(),
+            zx::MonotonicDuration::from_millis(50),
+        );
+
+        let custom_info = DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: Some(0x5678),
+            product_name: Some("Retry Touch".to_string()),
+            ..Default::default()
+        };
+
+        let add_device_fut = input_device_registry.add_touchscreen_device(
+            0,
+            1080,
+            0,
+            2400,
+            SyntheticDeviceMetadata {
+                device_information: Some(custom_info.clone()),
+                physical_location: Some("touch/retry0".to_string()),
+                bus_type: Some(BusType::I2C),
+            },
+        );
+
+        let scene_manager_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, None);
+                    assert_eq!(payload.physical_location.as_deref(), Some("touch/retry0"));
+                    assert_eq!(payload.bus_type, Some(BusType::I2C));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(55),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let (add_res, _sm_device_proxy) = futures::join!(add_device_fut, scene_manager_fake);
+        let input_device = add_res.expect("add_device should succeed");
+        assert_eq!(input_device.device_id, 55);
+
+        // Wake the retry task.
+        input_device
+            .send_input_report(fidl_fuchsia_input_report::InputReport {
+                event_time: Some(111),
+                ..Default::default()
+            })
+            .expect("send report");
+
+        let req = ready_starnix_stream.next().await.unwrap().unwrap();
+        match req {
+            InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                assert_eq!(payload.source_device_id, Some(55));
+                assert_eq!(payload.physical_location.as_deref(), Some("touch/retry0"));
+                assert_eq!(payload.bus_type, Some(BusType::I2C));
+                let device_proxy = payload.device.unwrap().into_proxy();
+                let descriptor =
+                    device_proxy.get_descriptor().await.expect("starnix retry get_descriptor");
+                assert_eq!(descriptor.device_information, Some(custom_info));
+                responder
+                    .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                        device_id: Some(66),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+            }
+            _ => panic!("unexpected request"),
+        }
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn missing_device_id_handled_gracefully_without_panicking() -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let mut input_device_registry =
+            InputDeviceRegistry::new(scene_manager_proxy, Some(starnix_proxy), AsyncEvent::new());
+
+        // 1. Primary scene_manager returning device_id: None causes add_device to return Err
+        // without calling Starnix.
+        let add_missing_id_fut =
+            input_device_registry.add_keyboard_device(SyntheticDeviceMetadata {
+                physical_location: Some("usb-1".to_string()),
+                bus_type: Some(BusType::Usb),
+                ..Default::default()
+            });
+        let sm_missing_id_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: None,
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (missing_res, _sm_missing_id_dev) =
+            futures::join!(add_missing_id_fut, sm_missing_id_fake);
+        assert!(missing_res.is_err(), "scene_manager omitting device_id should fail");
+        assert!(starnix_stream.next().now_or_never().is_none());
+
+        // 2. Primary scene_manager returning RegisterSyntheticDeviceError causes Err.
+        let add_err_fut = input_device_registry.add_keyboard_device(Default::default());
+        let sm_err_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    responder.send(Err(RegisterSyntheticDeviceError::RegistrationFailed)).unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (err_res, _sm_err_dev) = futures::join!(add_err_fut, sm_err_fake);
+        assert!(err_res.is_err(), "scene_manager RegistrationFailed should fail");
+
+        // 3. When scene_manager provides device_id and only Starnix omits it, add_device
+        // succeeds with the primary device_id.
+        let add_starnix_missing_fut =
+            input_device_registry.add_keyboard_device(SyntheticDeviceMetadata {
+                physical_location: Some("usb-1".to_string()),
+                bus_type: Some(BusType::Usb),
+                ..Default::default()
+            });
+        let sm_ok_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(10),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let starnix_missing_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    assert_eq!(payload.physical_location.as_deref(), Some("usb-1"));
+                    assert_eq!(payload.bus_type, Some(BusType::Usb));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: None,
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (ok_res, _sm_device_proxy, ()) =
+            futures::join!(add_starnix_missing_fut, sm_ok_fake, starnix_missing_fake);
+        let input_device =
+            ok_res.expect("add_device should succeed when only Starnix omits device_id");
+        assert_eq!(input_device.device_id, 10);
+        assert!(matches!(
+            *input_device.starnix_sender.lock().unwrap(),
+            StarnixSenderState::Inactive
+        ));
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn starnix_missing_device_id_stays_inactive_and_retries() -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+
+        let (ready_starnix_proxy, mut ready_starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let ready_proxy_holder = Arc::new(Mutex::new(Some(ready_starnix_proxy)));
+        let connector = crate::input_device::StarnixConnector::Test(Arc::new(move || {
+            ready_proxy_holder
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::format_err!("already connected"))
+        }));
+
+        let mut input_device_registry = InputDeviceRegistry::new_with_starnix_connector_and_timeout(
+            scene_manager_proxy,
+            Some(starnix_proxy),
+            Some(connector),
+            AsyncEvent::new(),
+            zx::MonotonicDuration::from_millis(50),
+        );
+
+        let add_device_fut = input_device_registry.add_keyboard_device(SyntheticDeviceMetadata {
+            physical_location: Some("usb-retry".to_string()),
+            bus_type: Some(BusType::Usb),
+            ..Default::default()
+        });
+
+        let scene_manager_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(10),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let initial_starnix_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(10));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: None,
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let (add_res, _sm_device_proxy, ()) =
+            futures::join!(add_device_fut, scene_manager_fake, initial_starnix_fake);
+        let input_device = add_res.expect("add_device should succeed");
+        assert_eq!(input_device.device_id, 10);
+        assert!(matches!(
+            *input_device.starnix_sender.lock().unwrap(),
+            StarnixSenderState::Inactive
+        ));
+
+        // Sending a report wakes the retry task while Starnix is still inactive.
+        input_device
+            .send_input_report(fidl_fuchsia_input_report::InputReport {
+                event_time: Some(444),
+                ..Default::default()
+            })
+            .expect("send report");
+
+        let retry_req = ready_starnix_stream.next().await.unwrap().unwrap();
+        let retry_device_proxy = match retry_req {
+            InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                assert_eq!(payload.source_device_id, Some(10));
+                assert_eq!(payload.physical_location.as_deref(), Some("usb-retry"));
+                assert_eq!(payload.bus_type, Some(BusType::Usb));
+                responder
+                    .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                        device_id: Some(88),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                payload.device.unwrap().into_proxy()
+            }
+            _ => panic!("unexpected retry request"),
+        };
+
+        let (starnix_reader_proxy, starnix_reader_server_end) =
+            endpoints::create_proxy::<InputReportsReaderV2Marker>();
+        retry_device_proxy
+            .get_input_reports_reader_v2(starnix_reader_server_end, 10)
+            .await
+            .expect("retry starnix get reader");
+
+        input_device
+            .send_input_report(fidl_fuchsia_input_report::InputReport {
+                event_time: Some(555),
+                ..Default::default()
+            })
+            .expect("send report 555");
+
+        let mut starnix_events = starnix_reader_proxy.take_event_stream();
+        match starnix_events.next().await.unwrap().unwrap() {
+            fidl_fuchsia_input_report::InputReportsReaderV2Event::OnInputReports {
+                reports,
+                ..
+            } => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].event_time, Some(555));
+            }
+            _ => panic!("unexpected event"),
+        }
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn normalizes_empty_physical_location_and_zero_bus_type() -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let mut input_device_registry =
+            InputDeviceRegistry::new(scene_manager_proxy, Some(starnix_proxy), AsyncEvent::new());
+
+        let add_device_fut = input_device_registry.add_keyboard_device(SyntheticDeviceMetadata {
+            device_information: None,
+            physical_location: Some(String::new()),
+            bus_type: Some(BusType::from_primitive_allow_unknown(0)),
+        });
+
+        let scene_manager_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.physical_location, None);
+                    assert_eq!(payload.bus_type, None);
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(15),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let starnix_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(15));
+                    assert_eq!(payload.physical_location, None);
+                    assert_eq!(payload.bus_type, None);
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(25),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    payload.device.unwrap().into_proxy()
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+
+        let (add_res, _sm_proxy, _starnix_proxy) =
+            futures::join!(add_device_fut, scene_manager_fake, starnix_fake);
+        let device = add_res.expect("add_device should succeed");
+        assert_eq!(device.device_id, 15);
+
+        Ok(())
+    }
+
+    #[test_case(TestDeviceType::Keyboard, Some(new_fake_device_info()); "keyboard_fallback")]
+    #[test_case(TestDeviceType::Mouse, Some(new_fake_device_info()); "mouse_fallback")]
+    #[test_case(TestDeviceType::TouchScreen, None; "touchscreen_none")]
+    #[test_case(TestDeviceType::MediaButtons, None; "media_buttons_none")]
+    #[fuchsia::test]
+    async fn add_device_device_information_fallbacks(
+        device_type: TestDeviceType,
+        expected_info: Option<DeviceInformation>,
+    ) -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let mut input_device_registry =
+            InputDeviceRegistry::new(scene_manager_proxy, None, AsyncEvent::new());
+
+        let add_fut = add_device_for_test(&mut input_device_registry, device_type);
+        let sm_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor = device_proxy.get_descriptor().await.unwrap();
+                    assert_eq!(descriptor.device_information, expected_info);
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(1),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (res, _proxy) = futures::join!(add_fut, sm_fake);
+        res.expect("add_device should succeed");
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn propagates_media_buttons_and_mouse_metadata() -> Result<(), Error> {
+        let (scene_manager_proxy, mut scene_manager_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let (starnix_proxy, mut starnix_stream) =
+            endpoints::create_proxy_and_stream::<InputDeviceRegistryMarker>();
+        let mut input_device_registry =
+            InputDeviceRegistry::new(scene_manager_proxy, Some(starnix_proxy), AsyncEvent::new());
+
+        let mb_info = DeviceInformation {
+            vendor_id: Some(0x18d1),
+            product_id: Some(0x5010),
+            product_name: Some("Test Media Buttons".to_string()),
+            ..Default::default()
+        };
+        let add_mb_fut = input_device_registry.add_media_buttons_device(SyntheticDeviceMetadata {
+            device_information: Some(mb_info.clone()),
+            physical_location: Some("gpio-keys/0".to_string()),
+            bus_type: Some(BusType::Host),
+        });
+        let sm_mb_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.physical_location.as_deref(), Some("gpio-keys/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Host));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor = device_proxy.get_descriptor().await.unwrap();
+                    assert_eq!(descriptor.device_information, Some(mb_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(31),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let starnix_mb_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(31));
+                    assert_eq!(payload.physical_location.as_deref(), Some("gpio-keys/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Host));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor = device_proxy.get_descriptor().await.unwrap();
+                    assert_eq!(descriptor.device_information, Some(mb_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(41),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (mb_res, _sm_mb_proxy, _starnix_mb_proxy) =
+            futures::join!(add_mb_fut, sm_mb_fake, starnix_mb_fake);
+        assert_eq!(mb_res.expect("add_media_buttons_device should succeed").device_id, 31);
+
+        let mouse_info = DeviceInformation {
+            vendor_id: Some(0x046d),
+            product_id: Some(0xc077),
+            product_name: Some("Test Mouse".to_string()),
+            ..Default::default()
+        };
+        let add_mouse_fut = input_device_registry.add_mouse_device(SyntheticDeviceMetadata {
+            device_information: Some(mouse_info.clone()),
+            physical_location: Some("usb-mouse/0".to_string()),
+            bus_type: Some(BusType::Usb),
+        });
+        let sm_mouse_fake = async {
+            let req = scene_manager_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.physical_location.as_deref(), Some("usb-mouse/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Usb));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor = device_proxy.get_descriptor().await.unwrap();
+                    assert_eq!(descriptor.device_information, Some(mouse_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(32),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let starnix_mouse_fake = async {
+            let req = starnix_stream.next().await.unwrap().unwrap();
+            match req {
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    assert_eq!(payload.source_device_id, Some(32));
+                    assert_eq!(payload.physical_location.as_deref(), Some("usb-mouse/0"));
+                    assert_eq!(payload.bus_type, Some(BusType::Usb));
+                    let device_proxy = payload.device.unwrap().into_proxy();
+                    let descriptor = device_proxy.get_descriptor().await.unwrap();
+                    assert_eq!(descriptor.device_information, Some(mouse_info.clone()));
+                    responder
+                        .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                            device_id: Some(42),
+                            ..Default::default()
+                        }))
+                        .unwrap();
+                    device_proxy
+                }
+                _ => panic!("unexpected request"),
+            }
+        };
+        let (mouse_res, _sm_mouse_proxy, _starnix_mouse_proxy) =
+            futures::join!(add_mouse_fut, sm_mouse_fake, starnix_mouse_fake);
+        assert_eq!(mouse_res.expect("add_mouse_device should succeed").device_id, 32);
 
         Ok(())
     }
