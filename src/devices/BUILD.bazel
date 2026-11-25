@@ -8,6 +8,7 @@ test_suite(
     name = "host_tests",
     tests = [
         "//src/devices/adc/drivers/adc:host_tests",
+        "//src/devices/adc/drivers/aml-saradc:host_tests",
         "//src/devices/board/lib/dml-config:host_tests",
         "//src/devices/misc/drivers/test:host_tests",
         "//src/devices/serial/drivers/serial:host_tests",
@@ -21,6 +22,7 @@ test_suite(
     name = "target_tests",
     tests = [
         "//src/devices/adc/drivers/adc:target_tests",
+        "//src/devices/adc/drivers/aml-saradc:target_tests",
         "//src/devices/bin/driver-host:tests",
         "//src/devices/bin/driver_debug/tests",
         "//src/devices/bin/driver_playground:tests",
