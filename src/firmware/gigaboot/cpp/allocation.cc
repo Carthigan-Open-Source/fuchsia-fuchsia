@@ -168,8 +168,6 @@ void Allocation::Extend(fbl::AllocChecker& ac, size_t new_size) {
   ac.arm(size_bytes(), false);
 }
 
-size_t Allocation::PageSize() { return kUefiPageSize; }
-
 // This is where actual deallocation happens.  The destructor just calls this.
 void Allocation::reset() {
   if (!data_.empty()) {

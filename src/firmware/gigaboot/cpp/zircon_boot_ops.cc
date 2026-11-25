@@ -61,7 +61,7 @@ void Boot(ZirconBootOps* ops, zbi_header_t* zbi, size_t capacity) {
       zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi)));
 
   BootZbi boot;
-  if (auto result = boot.Init(input_zbi_view); result.is_error()) {
+  if (auto result = boot.Init(input_zbi_view, kUefiPageSize); result.is_error()) {
     printf("boot: Not a bootable ZBI: ");
     zbitl::PrintViewCopyError(result.error_value());
     abort();
