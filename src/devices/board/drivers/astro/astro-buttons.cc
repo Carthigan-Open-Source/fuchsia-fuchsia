@@ -95,11 +95,15 @@ zx_status_t Astro::ButtonsInit() {
                    .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
                    .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
                    .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_BUTTONS,
-                   .metadata = std::vector<fpbus::Metadata>{
-                       {{
-                           .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
-                           .data = std::move(persisted_metadata.value()),
-                       }},
+                   .metadata =
+                       std::vector<fpbus::Metadata>{
+                           {{
+                               .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
+                               .data = std::move(persisted_metadata.value()),
+                           }},
+                       },
+                   .properties = std::vector{
+                       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,gpio-buttons"),
                    }});
 
   const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = {

@@ -8,6 +8,7 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-meson/g12a-clk.h>
@@ -93,6 +94,9 @@ zx_status_t Astro::ClkInit() {
     dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_G12A_CLK;
     dev.mmio() = clk_mmios;
     dev.metadata() = clock_metadata;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-clk"),
+    };
     return dev;
   }();
 

@@ -9,6 +9,7 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
 #include "astro.h"
@@ -50,6 +51,9 @@ static const fpbus::Node ramctl_dev = []() {
   dev.mmio() = astro_ram_ctl_mmios;
   dev.bti() = astro_ram_ctl_btis;
   dev.irq() = astro_ram_ctl_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,ram-ctl"),
+  };
   return dev;
 }();
 

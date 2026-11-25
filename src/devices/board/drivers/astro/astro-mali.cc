@@ -76,6 +76,9 @@ zx_status_t Astro::MaliInit() {
     aml_gpu_dev.pid() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_PID_S905D2;
     aml_gpu_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_MALI_INIT;
     aml_gpu_dev.mmio() = aml_gpu_mmios;
+    aml_gpu_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,gpu"),
+    };
 
     using fuchsia_hardware_gpu_amlogic::wire::Metadata;
     fidl::Arena allocator;
@@ -156,6 +159,9 @@ zx_status_t Astro::MaliInit() {
     mali_dev.mmio() = mali_mmios;
     mali_dev.irq() = mali_irqs;
     mali_dev.bti() = mali_btis;
+    mali_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "arm,mali-gpu"),
+    };
 
     fidl::Arena<> fidl_arena;
     fdf::Arena arena('MALI');

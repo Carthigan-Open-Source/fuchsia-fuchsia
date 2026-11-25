@@ -97,6 +97,10 @@ zx_status_t Astro::TeeInit() {
       .bti = astro_tee_btis,
       .smc = astro_tee_smcs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

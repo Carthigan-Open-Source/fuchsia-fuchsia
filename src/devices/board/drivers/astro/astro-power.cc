@@ -63,15 +63,19 @@ zx_status_t AddPowerImpl(fdf::WireSyncClient<fuchsia_hardware_platform_bus::Plat
        .vid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_VID_GOOGLE,
        .pid = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_ASTRO,
        .did = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_POWER,
-       .metadata = std::vector<fpbus::Metadata>{
-           {{
-               .id = fuchsia_hardware_amlogic_metadata::PowerMetadata::kSerializableName,
-               .data = persisted_amlogic_metadata.value(),
-           }},
-           {{
-               .id = fuchsia_hardware_power::DomainMetadata::kSerializableName,
-               .data = persisted_domain_metadata.value(),
-           }},
+       .metadata =
+           std::vector<fpbus::Metadata>{
+               {{
+                   .id = fuchsia_hardware_amlogic_metadata::PowerMetadata::kSerializableName,
+                   .data = persisted_amlogic_metadata.value(),
+               }},
+               {{
+                   .id = fuchsia_hardware_power::DomainMetadata::kSerializableName,
+                   .data = persisted_domain_metadata.value(),
+               }},
+           },
+       .properties = std::vector{
+           fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,power"),
        }});
 
   const std::vector<fuchsia_driver_framework::BindRule2> kPwmRules = {

@@ -106,6 +106,9 @@ zx_status_t Astro::ThermistorInit() {
   thermistor.pid() = bind_fuchsia_google_platform::BIND_PLATFORM_DEV_PID_ASTRO;
   thermistor.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_THERMISTOR;
   thermistor.metadata() = therm_metadata;
+  thermistor.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,astro-thermistor"),
+  };
 
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('THER');

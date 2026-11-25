@@ -12,6 +12,7 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
 #include "astro.h"
@@ -93,6 +94,10 @@ zx::result<> CreateThermalPllNode(
       .mmio = kMmios,
       .irq = kIrqs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-thermal"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;
@@ -173,6 +178,10 @@ zx::result<> CreateThermalDdrNode(
       .mmio = kMmios,
       .irq = kIrqs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-thermal"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

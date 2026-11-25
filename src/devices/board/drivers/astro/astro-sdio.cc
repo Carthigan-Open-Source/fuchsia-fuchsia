@@ -215,6 +215,10 @@ zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {
       .did = bind_fuchsia_broadcom_platform::BIND_PLATFORM_DEV_DID_WIFI,
       .metadata = std::move(metadata),
       .boot_metadata = wifi_boot_metadata,
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "broadcom,bcm4359"),
+          },
   }};
 
   constexpr uint32_t kSdioFunctionCount = 2;
@@ -294,6 +298,10 @@ zx::result<> AddSdEmmcNode(fdf::WireSyncClient<fuchsia_hardware_platform_bus::Pl
       .irq = sd_emmc_irqs,
       .bti = sd_emmc_btis,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-axg-mmc"),
+          },
   }};
 
   std::vector<fuchsia_driver_framework::ParentSpec2> kSdioParents = {

@@ -125,6 +125,9 @@ zx_status_t Astro::BluetoothInit() {
     dev.irq() = bt_uart_irqs;
     dev.metadata() = bt_uart_metadata;
     dev.boot_metadata() = bt_uart_boot_metadata;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,bt-uart"),
+    };
     return dev;
   }();
 

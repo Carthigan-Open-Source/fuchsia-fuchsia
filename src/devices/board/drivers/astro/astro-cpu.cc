@@ -108,6 +108,10 @@ zx_status_t Astro::CpuInit() {
           .id = fuchsia_hardware_amlogic_metadata::CpuMetadata::kSerializableName,
           .data = std::move(persisted_metadata.value()),
       }}},
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,cpu"),
+          },
   });
 
   gpio_init_steps_.push_back(GpioOutput(S905D2_PWM_D_PIN, false));

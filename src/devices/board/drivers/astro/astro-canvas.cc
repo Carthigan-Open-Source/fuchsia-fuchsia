@@ -7,6 +7,7 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
@@ -39,6 +40,9 @@ static const fpbus::Node canvas_dev = []() {
   dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_CANVAS;
   dev.mmio() = astro_canvas_mmios;
   dev.bti() = astro_canvas_btis;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,canvas"),
+  };
   return dev;
 }();
 

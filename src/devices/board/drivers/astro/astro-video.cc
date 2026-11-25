@@ -112,6 +112,9 @@ static const fpbus::Node video_dev = []() {
   dev.bti() = astro_video_btis;
   dev.irq() = astro_video_irqs;
   dev.smc() = astro_video_smcs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-vdec"),
+  };
   return dev;
 }();
 

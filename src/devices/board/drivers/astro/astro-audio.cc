@@ -223,6 +223,9 @@ zx_status_t Astro::AudioInit() {
     tdm_dev.metadata() = tdm_metadata;
     tdm_dev.name() = "astro-pcm-dai-out";
     tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_OUT;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
     auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "aml_tdm_dai_out",
         .parents2 = kParentSpecInit,
@@ -268,6 +271,9 @@ zx_status_t Astro::AudioInit() {
     dev.name() = "audio-codec-48";
     dev.vid() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_VID_TI;
     dev.did() = bind_fuchsia_ti_platform::BIND_PLATFORM_DEV_DID_TAS2770;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ti,tas2770"),
+    };
     dev.metadata() = std::vector<fpbus::Metadata>{
         {{
             .id = std::to_string(DEVICE_METADATA_PRIVATE),
@@ -413,6 +419,9 @@ zx_status_t Astro::AudioInit() {
     tdm_dev.metadata() = tdm_metadata;
     tdm_dev.name() = "astro-pcm-dai-in";
     tdm_dev.did() = bind_fuchsia_amlogic_platform::BIND_PLATFORM_DEV_DID_DAI_IN;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
     auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "aml_tdm_dai_in",
         .parents2 = kParentSpecInit,

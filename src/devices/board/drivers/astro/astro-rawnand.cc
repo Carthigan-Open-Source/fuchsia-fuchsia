@@ -135,6 +135,10 @@ zx_status_t Astro::RawNandInit() {
       .bti = raw_nand_btis,
       .metadata = std::move(metadata),
       .boot_metadata = raw_nand_boot_metadata,
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-g12a-raw-nand"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

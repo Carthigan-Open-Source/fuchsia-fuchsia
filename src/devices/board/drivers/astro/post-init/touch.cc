@@ -116,11 +116,15 @@ zx::result<> AddFocaltechTouch(
                     .vid = bind_fuchsia_platform::BIND_PLATFORM_DEV_VID_GENERIC,
                     .pid = bind_fuchsia_platform::BIND_PLATFORM_DEV_PID_GENERIC,
                     .did = bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FOCALTOUCH,
-                    .metadata = std::vector<fpbus::Metadata>{
-                        {{
-                            .id = fuchsia_hardware_input_focaltech::Metadata::kSerializableName,
-                            .data = std::move(persisted_metadata.value()),
-                        }},
+                    .metadata =
+                        std::vector<fpbus::Metadata>{
+                            {{
+                                .id = fuchsia_hardware_input_focaltech::Metadata::kSerializableName,
+                                .data = std::move(persisted_metadata.value()),
+                            }},
+                        },
+                    .properties = std::vector{
+                        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "focaltech,ft3x27"),
                     }});
 
   auto parents = std::vector{
