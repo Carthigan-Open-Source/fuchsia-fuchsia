@@ -565,7 +565,9 @@ impl<I: ReassemblyIpExt, BT: FragmentBindingsTypes> IpPacketFragmentCache<I, BT>
         offset: u16,
         m_flag: bool,
     ) -> (FragmentProcessingState<I, B>, Option<CacheTimerAction<I>>) {
-        if self.above_capacity() {
+        if self.data_size >= self.capacity.max_data_bytes
+            || self.num_fragments >= self.capacity.max_fragments
+        {
             return (FragmentProcessingState::OutOfMemory, None);
         }
 
@@ -625,7 +627,9 @@ impl<I: ReassemblyIpExt, BT: FragmentBindingsTypes> IpPacketFragmentCache<I, BT>
             };
 
         // Get (or create) the fragment cache data.
-        let (fragment_data, timer_not_yet_scheduled) = self.get_or_create(key);
+        let Some((fragment_data, timer_not_yet_scheduled)) = self.get_or_create(key) else {
+            return (FragmentProcessingState::OutOfMemory, None);
+        };
 
         // Find the gap where `packet` belongs.
         let body_len = packet.body().len();
@@ -846,25 +850,27 @@ impl<I: ReassemblyIpExt, BT: FragmentBindingsTypes> IpPacketFragmentCache<I, BT>
 
     /// Gets or creates a new entry in the cache for a given `key`.
     ///
-    /// Returns a tuple whose second component indicates whether a reassembly
-    /// timer needs to be scheduled.
-    fn get_or_create(&mut self, key: FragmentCacheKey<I>) -> (&mut FragmentCacheData, bool) {
+    /// Returns `None` if `key` is not in the cache and the cache is already at
+    /// `max_keys`. Otherwise returns the entry along with a boolean indicating
+    /// whether a reassembly timer needs to be scheduled.
+    fn get_or_create(
+        &mut self,
+        key: FragmentCacheKey<I>,
+    ) -> Option<(&mut FragmentCacheData, bool)> {
+        let num_keys = self.cache.len();
         match self.cache.entry(key) {
-            Entry::Occupied(e) => (e.into_mut(), false),
+            Entry::Occupied(e) => Some((e.into_mut(), false)),
             Entry::Vacant(e) => {
+                if num_keys >= self.capacity.max_keys {
+                    return None;
+                }
                 // We have no reassembly data yet so this fragment is the first
                 // one associated with the given `key`. Create a new entry in
                 // the hash table and let the caller know to schedule a timer to
                 // reset the entry.
-                (e.insert(FragmentCacheData::default()), true)
+                Some((e.insert(FragmentCacheData::default()), true))
             }
         }
-    }
-
-    fn above_capacity(&self) -> bool {
-        self.data_size >= self.capacity.max_data_bytes
-            || self.num_fragments >= self.capacity.max_fragments
-            || self.cache.len() >= self.capacity.max_keys
     }
 
     fn track_fragment(&mut self, added_bytes: usize) {
@@ -929,9 +935,11 @@ impl Ord for PacketBodyFragment {
 
 /// Capacity limits for the IP packet fragment cache.
 ///
-/// If none of these limits are currently exceeded, a new fragment can be cached
-/// (even if this results in the cache newly exceeding the limits). If any
-/// of the limits are currently exceeded, the incoming fragment is be dropped.
+/// A new fragment can be cached if `data_size < max_data_bytes` and
+/// `num_fragments < max_fragments` (even if inserting it results in the cache
+/// newly exceeding those limits). Creating a new cache entry also requires
+/// `cache.len() < max_keys`. If the applicable limit is exceeded, the incoming
+/// fragment is dropped.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct FragmentCacheCapacity {
     /// Maximum number of bytes of all currently cached fragments.
@@ -1807,7 +1815,8 @@ mod tests {
             );
         }
 
-        // Now that the cache is at or above the threshold, observe OOM.
+        // Now that the cache is at or above the threshold, observe OOM for a
+        // new key.
         I::process_ip_fragment(
             &mut core_ctx,
             &mut bindings_ctx,
@@ -1893,6 +1902,89 @@ mod tests {
             FragmentSpec { id: 0, offset: MAX_FRAGMENTS, size: 1, m_flag: true },
             ExpectedResult::NeedMore,
         );
+    }
+
+    #[ip_test(I)]
+    fn test_ip_fragment_cache_max_keys_existing_key<I: TestIpExt>() {
+        let FakeCtxImpl { mut core_ctx, mut bindings_ctx } = new_context::<I>();
+        const MAX_KEYS: u16 = 2;
+        core_ctx.state.cache.capacity.max_keys = MAX_KEYS.into();
+
+        // Fill the cache to max_keys with incomplete fragments.
+        for id in 0..MAX_KEYS {
+            I::process_ip_fragment(
+                &mut core_ctx,
+                &mut bindings_ctx,
+                FragmentSpec { id, offset: 0, size: 1, m_flag: true },
+                ExpectedResult::NeedMore,
+            );
+        }
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS));
+
+        // A new key must be rejected with OOM without growing the cache.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: MAX_KEYS, offset: 0, size: 1, m_flag: true },
+            ExpectedResult::OutOfMemory,
+        );
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS));
+
+        // Exact duplicate of an already-cached fragment is ignored.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: 0, offset: 0, size: 1, m_flag: true },
+            ExpectedResult::NeedMore,
+        );
+        validate_size(&core_ctx.state.cache);
+
+        // Completing fragment for an existing key succeeds and frees a slot on
+        // reassembly.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: 0, offset: 1, size: 1, m_flag: false },
+            ExpectedResult::Ready { body_fragment_blocks: 2, key: test_key(0) },
+        );
+        try_reassemble_ip_packet(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            0,
+            2,
+            expected_max_fragment_len::<I>(1),
+        );
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS - 1));
+        validate_size(&core_ctx.state.cache);
+
+        // With the freed slot, a new key can now be accepted.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: MAX_KEYS, offset: 0, size: 1, m_flag: true },
+            ExpectedResult::NeedMore,
+        );
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS));
+
+        // An overlapping fragment for an existing key invalidates and removes
+        // it, freeing its slot even when the cache is at max_keys.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: 1, offset: 0, size: 2, m_flag: true },
+            ExpectedResult::Invalid,
+        );
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS - 1));
+        validate_size(&core_ctx.state.cache);
+
+        // Trigger the timers to verify no stale timers remain and the remaining
+        // entry (`id = MAX_KEYS`) is evicted cleanly.
+        let _timers = bindings_ctx
+            .trigger_timers_for(I::REASSEMBLY_TIMEOUT + Duration::from_secs(1), &mut core_ctx);
+        assert_eq!(core_ctx.state.cache.cache.len(), 0);
+        assert_eq!(core_ctx.state.cache.data_size, 0);
+        assert_eq!(core_ctx.state.cache.num_fragments, 0);
+        bindings_ctx.timers.assert_no_timers_installed();
     }
 
     #[ip_test(I)]
