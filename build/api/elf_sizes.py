@@ -59,7 +59,8 @@ def collect_elf_sizes_verification_inputs(
     Returns:
         A (prebuilt_merkles, exempt_build_ids) tuple where:
           - prebuilt_merkles is the set of blob merkle roots belonging to
-            prebuilt packages in GN or Bazel package manifests.
+            prebuilt packages or checked-in source-tree files outside build_dir
+            in GN or Bazel package manifests.
           - exempt_build_ids is the set of GNU build-id hex strings for
             prebuilt Clang/Rust toolchain runtime shared libraries.
     """
@@ -97,20 +98,27 @@ def collect_elf_sizes_verification_inputs(
                 f"ERROR: Could not load outputs database: {e}", file=sys.stderr
             )
     if outputs is not None:
+        build_dir_abs = Path(os.path.abspath(build_dir))
         for rel_path in outputs.get_paths(sort_result=False):
             if rel_path.endswith("/package_manifest.json"):
                 pm_path = build_dir / rel_path
                 if pm_path.exists():
                     with pm_path.open("rt") as f:
                         pm = json.load(f)
+                    if pm.get("blob_sources_relative") == "file":
+                        base_dir = Path(os.path.abspath(pm_path.parent))
+                    else:
+                        base_dir = build_dir_abs
                     for blob in pm.get("blobs", []):
                         merkle = blob.get("merkle")
                         if not merkle:
                             continue
                         src = blob.get("source_path", "")
+                        resolved_src = Path(os.path.normpath(base_dir / src))
                         if (
                             src.startswith("blobs/")
                             or "/prebuilt/" in f"/{src}"
+                            or not resolved_src.is_relative_to(build_dir_abs)
                         ):
                             prebuilt_merkles.add(merkle)
                         else:

@@ -142,11 +142,55 @@ class ElfSizesTest(unittest.TestCase):
             },
         )
 
+        # A checked-in static ELF test fixture (e.g. fuzzer seed corpus) lives
+        # in the source tree outside build_dir, so it is treated as non-source-
+        # built (prebuilt_merkles).
+        testdata_pm_rel = (
+            "obj/src/lib/elflib/elflib-fuzzers_package/package_manifest.json"
+        )
+        _write_json(
+            self._build_dir / testdata_pm_rel,
+            {
+                "blobs": [
+                    {
+                        "merkle": "merkle_gn_checked_in_testdata",
+                        "path": "data/stripped_example.elf",
+                        "source_path": "../../src/lib/elflib/test_data/stripped_example.elf",
+                    }
+                ]
+            },
+        )
+
+        # A blob_sources_relative == "file" manifest whose source_path starts
+        # with ".." but still resolves inside build_dir is source-built, while
+        # one resolving outside build_dir is checked-in.
+        file_rel_pm_rel = "obj/src/file_rel/pkg/package_manifest.json"
+        _write_json(
+            self._build_dir / file_rel_pm_rel,
+            {
+                "blob_sources_relative": "file",
+                "blobs": [
+                    {
+                        "merkle": "merkle_file_rel_source",
+                        "path": "bin/file_rel_bin",
+                        "source_path": "../../../../x64-asan/file_rel_bin",
+                    },
+                    {
+                        "merkle": "merkle_file_rel_checked_in",
+                        "path": "data/fixture.elf",
+                        "source_path": "../../../../../../src/lib/elflib/test_data/fixture.elf",
+                    },
+                ],
+            },
+        )
+
         _write_json(
             self._build_dir / "ninja_outputs.json",
             {
                 "//src/media/codec:pkg": [pkg_manifest_rel],
                 "//src/pkg:pkg": [gn_src_pm_rel],
+                "//src/lib/elflib:elflib-fuzzers_package": [testdata_pm_rel],
+                "//src/file_rel:pkg": [file_rel_pm_rel],
             },
         )
 
@@ -304,6 +348,8 @@ class ElfSizesTest(unittest.TestCase):
             prebuilt_merkles,
             {
                 "merkle_gn_bucket2",
+                "merkle_gn_checked_in_testdata",
+                "merkle_file_rel_checked_in",
                 "merkle_bazel_bucket2",
                 "merkle_bazel_product_config_bucket2",
                 "merkle_prebuilt_container_blob",
@@ -311,6 +357,7 @@ class ElfSizesTest(unittest.TestCase):
             },
         )
         self.assertNotIn("merkle_missing_source", prebuilt_merkles)
+        self.assertNotIn("merkle_file_rel_source", prebuilt_merkles)
         self.assertEqual(exempt_build_ids, {"aa1111111111"})
 
 
