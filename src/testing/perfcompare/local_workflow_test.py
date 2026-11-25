@@ -58,29 +58,38 @@ class FakeInfra:
     def add_build(
         self,
         build_id: str,
-        perf_dataset: Dict[str, str],
+        perf_dataset: Optional[Dict[str, str]] = None,
+        properties: Optional[Dict[str, Any]] = None,
+        dataset_key: str = "perf_dataset_digest",
     ) -> None:
-        instance = "chromium_swarm"
-        digest = f"digest_{build_id}/82"
-        self.cas_dirs[(instance, digest)] = perf_dataset
-        self.builds[build_id] = {
-            "output": {
-                "properties": {
-                    "cas_instance": instance,
-                    "perf_dataset_digest": digest,
-                }
-            }
-        }
+        if properties is None:
+            instance = "chromium_swarm"
+            digest = f"digest_{build_id}/82"
+            properties = {"cas_instance": instance, dataset_key: digest}
+        if perf_dataset is not None:
+            instance = properties["cas_instance"]
+            digest = properties[dataset_key]
+            self.cas_dirs[(instance, digest)] = perf_dataset
+        self.builds[build_id] = {"output": {"properties": properties}}
 
     def _subprocess_run(
         self, cmd: List[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
         tool = os.path.basename(cmd[0])
         if tool.startswith("bb"):
-            return self._handle_bb(cmd[1:])
-        if tool.startswith("cas"):
-            return self._handle_cas(cmd[1:])
-        raise AssertionError(f"Unexpected command: {cmd}")
+            result = self._handle_bb(cmd[1:])
+        elif tool.startswith("cas"):
+            result = self._handle_cas(cmd[1:])
+        else:
+            raise AssertionError(f"Unexpected command: {cmd}")
+        if kwargs.get("check") and result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode,
+                cmd,
+                output=result.stdout,
+                stderr=result.stderr,
+            )
+        return result
 
     def _handle_bb(self, argv: List[str]) -> subprocess.CompletedProcess[str]:
         if not argv:
@@ -111,8 +120,8 @@ class FakeInfra:
                 f"bb CLI rejects 'b' prefix in build ID: {args.build_id}"
             )
         if args.build_id not in self.builds:
-            raise AssertionError(
-                f"Build {args.build_id} not found in FakeInfra"
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"Build {args.build_id} not found"
             )
         return subprocess.CompletedProcess(
             argv, 0, stdout=json.dumps(self.builds[args.build_id]), stderr=""
@@ -138,7 +147,12 @@ class FakeInfra:
         args = parser.parse_args(argv)
         key = (args.cas_instance, args.digest)
         if key not in self.cas_dirs:
-            raise AssertionError(f"CAS dir {key} not found in FakeInfra")
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="",
+                stderr=f"CAS dir {key} not found in FakeInfra",
+            )
 
         os.makedirs(args.dir, exist_ok=True)
         for rel_path, content in self.cas_dirs[key].items():
@@ -338,22 +352,14 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertEqual(local_workflow._normalize_build_id("B1000"), "1000")
         self.assertEqual(local_workflow._normalize_build_id(" b1000 "), "1000")
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_perfcompare_digest(self, mock_run):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    {
-                        "cas_instance": "chromium_swarm",
-                        "perfcompare_dataset_digest": "123abc/82",
-                    }
-                ),
-                ("download", "-dir"): self._make_cas_download_fake(
-                    '{"metric": 1.0}'
-                ),
-            }
+    def test_download_metrics_perfcompare_digest(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            perf_dataset={"metrics.json": '{"metric": 1.0}'},
+            dataset_key="perfcompare_dataset_digest",
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         out_dir = self.MakeTempDir()
         stdout = io.StringIO()
@@ -366,18 +372,15 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIn("Fetching build info for 1000 using bb", output)
         self.assertIn("Downloading from cas to", output)
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_missing_properties(self, mock_run):
+    def test_download_metrics_missing_properties(self):
         # A dataset digest without a cas_instance should fail rather than
         # guess an instance.
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    {"perf_dataset_digest": "123abc/82"}
-                ),
-            }
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={"perf_dataset_digest": "123abc/82"},
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         with self.assertRaises(RuntimeError) as cm:
             perfcompare.Main(
@@ -387,39 +390,30 @@ class LocalWorkflowTest(TempDirTestCase):
         self.assertIsInstance(cm.exception.__cause__, KeyError)
         self.assertIn("cas_instance", str(cm.exception.__cause__))
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_bb_get_fails(self, mock_run):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): subprocess.CalledProcessError(
-                    1, ["bb", "get"], stderr="bb error"
-                ),
-            }
-        )
+    def test_download_metrics_bb_get_fails(self):
+        infra = FakeInfra()
+        self.enterContext(infra.patch_subprocess_run())
 
         with self.assertRaises(RuntimeError) as cm:
             perfcompare.Main(
                 ["download_metrics", "1000", self.MakeTempDir()], io.StringIO()
             )
         self.assertIn("Download failed for build 1000", str(cm.exception))
+        cause = cm.exception.__cause__
+        self.assertIsInstance(cause, subprocess.CalledProcessError)
+        self.assertIn("get", cause.cmd)
+        self.assertIn("Build 1000 not found", cause.stderr)
 
-    @unittest.mock.patch("subprocess.run")
-    def test_download_metrics_cas_download_fails(self, mock_run):
-        mock_run.side_effect = self._make_bb_cas_fake(
-            {
-                ("auth-info",): "auth ok",
-                ("get", "-fields"): self._build_info(
-                    {
-                        "cas_instance": "chromium_swarm",
-                        "perf_dataset_digest": "123abc/82",
-                    }
-                ),
-                ("download",): subprocess.CalledProcessError(
-                    1, ["cas", "download"], stderr="cas error"
-                ),
-            }
+    def test_download_metrics_cas_download_fails(self):
+        infra = FakeInfra()
+        infra.add_build(
+            "1000",
+            properties={
+                "cas_instance": "chromium_swarm",
+                "perf_dataset_digest": "invalid_cas_digest_id",
+            },
         )
+        self.enterContext(infra.patch_subprocess_run())
 
         with self.assertRaises(RuntimeError) as cm:
             perfcompare.Main(
@@ -427,6 +421,13 @@ class LocalWorkflowTest(TempDirTestCase):
                 io.StringIO(),
             )
         self.assertIn("Download failed for build 1000", str(cm.exception))
+        cause = cm.exception.__cause__
+        self.assertIsInstance(cause, subprocess.CalledProcessError)
+        self.assertIn("download", cause.cmd)
+        self.assertIn(
+            "CAS dir ('chromium_swarm', 'invalid_cas_digest_id') not found",
+            cause.stderr,
+        )
 
     @unittest.mock.patch("subprocess.run")
     def test_download_metrics_fallback_success(self, mock_run):
