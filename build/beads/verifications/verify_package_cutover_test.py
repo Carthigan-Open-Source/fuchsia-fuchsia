@@ -177,6 +177,26 @@ class NormalizationRegistryTest(unittest.TestCase):
         )
         self.assertEqual(norm("-pthread", "bin/unit_tests rustc"), {})
 
+    def test_daily_abi_revisions_of_the_same_kind_are_normalized(self) -> None:
+        def norm(gn: str, bazel: str) -> dict[str, int]:
+            diffs = cu.compare_facts(
+                facts(abi_revision=gn), facts(abi_revision=bazel)
+            )
+            return cu.apply_normalizations(diffs, self.entries)[1]
+
+        # fxr/1983119: PLATFORM revisions of 2026-11-17 and 2026-11-19.
+        self.assertEqual(
+            norm("614a0b00814101ff", "634a0b003a0a01ff"),
+            {"pkg_abi_revision_platform_daily": 1},
+        )
+        self.assertEqual(
+            norm("614a0b00814100ff", "634a0b003a0a00ff"),
+            {"pkg_abi_revision_unstable_daily": 1},
+        )
+        # Another kind on one side, or a numbered API level, is reported.
+        self.assertEqual(norm("614a0b00814101ff", "634a0b003a0a00ff"), {})
+        self.assertEqual(norm("0123456789abcdef", "634a0b003a0a01ff"), {})
+
     def test_markdown_is_up_to_date(self) -> None:
         with open(os.path.join(_DIR, "CUTOVER_NORMALIZATIONS.md")) as f:
             current = f.read()
@@ -902,6 +922,212 @@ class RunDetectedTest(unittest.TestCase):
             self.categories(findings),
             ["cutover_info_not_covered", "cutover_summary"],
         )
+
+    def commit_file(self, path: str, text: str, subject: str) -> str:
+        """Commits only `path`, moving the change base. Returns its sha."""
+        self.write(path, text)
+        self.git("add", path)
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            subject,
+        )
+        return subprocess.check_output(
+            ["git", "-C", self.dir, "rev-parse", "--short=12", "HEAD"],
+            text=True,
+        ).strip()
+
+    def test_base_drift_names_the_commit_behind_a_new_flag(self) -> None:
+        # fxr/1983119 shape: after phase 1 the change is rebased onto a tree
+        # that allows a lint for both GN and Bazel. Only the Bazel command
+        # is rebuilt, so the flag reads as a new difference.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        self.write("src/snap/BUILD.gn", "")
+        flag = "-Auncommon_codepoints"
+        bazel = facts(
+            merkle="p2",
+            commands={
+                "bin/snapshot cpp_compile": {
+                    "label": "x",
+                    "args": ["clang++", "-O2", "-c", flag],
+                }
+            },
+        )
+
+        # A commit outside the build config paths is not named.
+        self.commit_file(
+            "docs/lints.md", f'rustflags = [ "{flag}" ]\n', "Document lints"
+        )
+        outside = {f["category"]: f for f in self.run_with(None, bazel)}
+        self.assertIn("cutover_diff_guard", outside)
+        self.assertNotIn(
+            "Base drift", outside["cutover_diff_cmd_flags"]["message"]
+        )
+        self.assertNotIn("Base drift", outside["cutover_diff_guard"]["message"])
+
+        self.write(
+            "build/config/rust/lints/lint_configs.bzl",
+            '{"uncommon_codepoints": "allow"}\n',
+        )
+        self.git("add", "build/config/rust/lints/lint_configs.bzl")
+        sha = self.commit_file(
+            "build/config/rust/lints/BUILD.gn",
+            f'rustflags = [ "{flag}" ]\n',
+            "[build][rust] Temporarily allow uncommon_codepoints",
+        )
+        drifted = {f["category"]: f for f in self.run_with(None, bazel)}
+        note = (
+            f"Base drift: {flag} (bin/snapshot cpp_compile) was added or "
+            f"removed in GN and Bazel files by {sha}"
+        )
+        flags = drifted["cutover_diff_cmd_flags"]["message"].splitlines()
+        self.assertTrue(
+            any(
+                l.startswith(note) and "allow uncommon_codepoints" in l
+                for l in flags
+            ),
+            flags,
+        )
+        self.assertTrue(flags[-1].startswith("Device impact: "))
+        self.assertIn(note, drifted["cutover_diff_guard"]["message"])
+        # The notes are not content: verdicts and the guard match as before.
+        for category in ("cutover_diff_cmd_flags", "cutover_diff_guard"):
+            self.assertEqual(
+                drifted[category]["fingerprint"],
+                outside[category]["fingerprint"],
+            )
+
+    def test_base_drift_looks_up_flags_new_on_the_bazel_side(self) -> None:
+        def flag(item: str, gn: str, bazel: str) -> cu.Diff:
+            return cu.Diff(
+                "cmd_flags",
+                "bin/x rustc",
+                gn,
+                bazel,
+                item=item,
+                comparison="build_commands",
+            )
+
+        new_flag = flag("-Anew", "absent", "present")
+        # Phase 1 already reported -Cold (GN only) and -Cbazel (Bazel only).
+        old_gn_only = flag("-Cold", "present", "absent")
+        old_bazel_only = flag("-Cbazel", "absent", "present")
+        phase1 = {"bin/x rustc": {"label": "x", "args": ["rustc", "-Cbazel"]}}
+        diffs = [old_gn_only, old_bazel_only, new_flag]
+        log = "\x01abc subject\n\nbuild/bazel/flags.bzl\n"
+        with mock.patch.object(
+            cu, "git", autospec=True, return_value=log
+        ) as git:
+            # A key phase 1 reported the same way is not looked up.
+            self.assertEqual(
+                vpc.base_drift(
+                    self.dir, "a", "b", diffs, phase1, "p", ["p:other"]
+                ),
+                {},
+            )
+            git.assert_not_called()
+            # Under a new key, only the flag whose Bazel side changed.
+            self.assertEqual(
+                vpc.base_drift(
+                    self.dir, "a", "b", diffs, phase1, "p", ["p:bin/x rustc"]
+                ),
+                {
+                    "p:bin/x rustc": [
+                        "Base drift: -Anew (bin/x rustc) was added or removed in "
+                        "Bazel files only (GN at this base still lacks it) by "
+                        "abc subject, between the phase-1 base a and this "
+                        "base b."
+                    ]
+                },
+            )
+            git.assert_called_once_with(
+                self.dir,
+                [
+                    "log",
+                    "--abbrev=12",
+                    "--format=%x01%h %s",
+                    "--name-only",
+                    "--pickaxe-all",
+                    '-S"-Anew"',
+                    "--end-of-options",
+                    "a..b",
+                    "--",
+                    "build/config",
+                    "build/bazel",
+                    "build/bazel_sdk",
+                ],
+            )
+
+    def test_base_drift_words_removals_and_skips_unknown_keys(self) -> None:
+        # The Bazel command dropped a flag that GN and Bazel both had.
+        gone = cu.Diff(
+            "cmd_flags",
+            "bin/x rustc",
+            "present",
+            "absent",
+            item="-Agone",
+            comparison="build_commands",
+        )
+        phase1 = {"bin/x rustc": {"label": "x", "args": ["rustc", "-Agone"]}}
+        log = "\x01abc subject\n\nbuild/bazel/flags.bzl\n"
+        with mock.patch.object(
+            cu, "git", autospec=True, return_value=log
+        ) as git:
+            (note,) = vpc.base_drift(
+                self.dir, "a", "b", [gone], phase1, "p", ["p:bin/x rustc"]
+            )["p:bin/x rustc"]
+            self.assertIn(
+                "Bazel files only (GN at this base still has it)", note
+            )
+            git.reset_mock()
+            # Phase 1 has no Bazel command under the key: nothing to compare.
+            self.assertEqual(
+                vpc.base_drift(
+                    self.dir, "a", "b", [gone], {}, "p", ["p:bin/x rustc"]
+                ),
+                {},
+            )
+            git.assert_not_called()
+
+    def test_drift_notes_only_go_on_build_command_findings(self) -> None:
+        findings = [
+            {
+                "category": category,
+                "message": "[p:bin/x rustc] x\nDevice impact: y",
+            }
+            for category in ("cutover_diff_cmd_flags", "cutover_diff_guard")
+        ]
+        vpc.add_drift_notes(findings, {"p:bin/x rustc": ["Base drift: z"]})
+        self.assertEqual(
+            [f["message"] for f in findings],
+            [
+                "[p:bin/x rustc] x\nBase drift: z\nDevice impact: y",
+                "[p:bin/x rustc] x\nDevice impact: y",
+            ],
+        )
+
+    def test_base_drift_needs_a_moved_base(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(merkle="p1"))
+        self.write("src/snap/BUILD.gn", "")
+        bazel = facts(
+            merkle="p2",
+            commands={
+                "bin/snapshot cpp_compile": {
+                    "label": "x",
+                    "args": ["clang++", "-O2", "-c", "-Anew"],
+                }
+            },
+        )
+        with mock.patch.object(vpc, "base_drift", autospec=True) as drift:
+            findings = self.run_with(None, bazel)
+        self.assertIn("cutover_diff_guard", self.categories(findings))
+        drift.assert_not_called()
 
     def test_changed_details_under_a_reported_key_trip_the_guard(self) -> None:
         # Phase 1 reported a flag difference under `bin/snapshot cpp_compile`

@@ -279,5 +279,39 @@
             "gn": "\"obj/src/connectivity/policy/reachability/reachability-bin-test_component_generated_manifest.cml\",",
             "bazel": ""
         }
+    },
+    {
+        "id": "pkg_abi_revision_platform_daily",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_abi_revision",
+            "gn": "^[0-9a-f]{12}01ff$",
+            "bazel": "^[0-9a-f]{12}01ff$"
+        },
+        "reason": "Both packages target the PLATFORM API level, whose ABI revision 0xFF01_YYYY_ZZZZZZZZ embeds the daily commit hash (YYYY) and day (ZZZZZZZZ) of the tree that built it (build/sdk/generate_version_history/__init__.py). The final phase compares a fresh Bazel build with the GN package recorded in phase 1, so a rebase in between changes only those bits. The value is the little-endian hex of meta/fuchsia.abi/abi-revision; a different kind of revision on either side is still reported.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_abi_revision",
+            "key": "meta/fuchsia.abi/abi-revision",
+            "gn": "614a0b00814101ff",
+            "bazel": "634a0b003a0a01ff"
+        }
+    },
+    {
+        "id": "pkg_abi_revision_unstable_daily",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_abi_revision",
+            "gn": "^[0-9a-f]{12}00ff$",
+            "bazel": "^[0-9a-f]{12}00ff$"
+        },
+        "reason": "Both packages target the NEXT or HEAD API level, whose ABI revision 0xFF00_YYYY_ZZZZZZZZ embeds the daily commit hash (YYYY) and day (ZZZZZZZZ) of the tree that built it (build/sdk/generate_version_history/__init__.py). The final phase compares a fresh Bazel build with the GN package recorded in phase 1, so a rebase in between changes only those bits. The value is the little-endian hex of meta/fuchsia.abi/abi-revision; a different kind of revision on either side is still reported.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_abi_revision",
+            "key": "meta/fuchsia.abi/abi-revision",
+            "gn": "614a0b00814100ff",
+            "bazel": "634a0b003a0a00ff"
+        }
     }
 ]

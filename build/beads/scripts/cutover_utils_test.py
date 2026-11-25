@@ -816,6 +816,58 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(size(100000, 150000), size(100000, 160000))
         self.assertNotEqual(size(100000, 150000), size(100000, 50000))
 
+    def test_abi_revision_fingerprint_keeps_only_a_special_kind(self) -> None:
+        def abi(gn: str, bazel: str) -> str:
+            return str(
+                self.finding(
+                    cu.Diff(
+                        "abi_revision",
+                        "meta/fuchsia.abi/abi-revision",
+                        gn,
+                        bazel,
+                    )
+                )["fingerprint"]
+            )
+
+        # fxr/1983119: PLATFORM revisions of 2026-11-17, -18 and -19 (the
+        # daily hash and day differ after each rebase).
+        self.assertEqual(
+            abi("614a0b00814101ff", "624a0b0025da01ff"),
+            abi("614a0b00814101ff", "634a0b003a0a01ff"),
+        )
+        # NEXT/HEAD is another kind than PLATFORM...
+        self.assertNotEqual(
+            abi("614a0b00814101ff", "634a0b003a0a00ff"),
+            abi("614a0b00814101ff", "634a0b003a0a01ff"),
+        )
+        # ...and a numbered API level's revision is kept as is.
+        self.assertNotEqual(
+            abi("0123456789abcdef", "614a0b00814101ff"),
+            abi("fedcba9876543210", "614a0b00814101ff"),
+        )
+
+    def test_dylib_rename_fingerprint_ignores_the_bazel_hash(self) -> None:
+        def renamed(gn: str, bazel: str) -> str:
+            return str(
+                self.finding(cu.Diff("dylib_renamed", gn, gn, bazel))[
+                    "fingerprint"
+                ]
+            )
+
+        # fxr/1983119: the hash flipped between patchsets.
+        self.assertEqual(
+            renamed("lib/libvfs_rust.so", "lib/libvfs-2031768991.so"),
+            renamed("lib/libvfs_rust.so", "lib/libvfs-1069634238.so"),
+        )
+        self.assertNotEqual(
+            renamed("lib/libvfs_rust.so", "lib/libvfs-2031768991.so"),
+            renamed("lib/libvfs_rust.so", "lib/libfoo-2031768991.so"),
+        )
+        self.assertNotEqual(
+            renamed("lib/libvfs_rust.so", "lib/libvfs-2031768991.so"),
+            renamed("lib/libbar_rust.so", "lib/libvfs-2031768991.so"),
+        )
+
     def test_unverified_fingerprint(self) -> None:
         fp = cu.unverified_fingerprint("snap", "cutover_info_not_compared", "x")
         self.assertEqual(

@@ -1349,11 +1349,12 @@ def _run_cutover(
         return
     # Compare the Bazel package as it is now with the recorded GN package,
     # exactly as phase 1 compared them.
+    phase1_cpu = str(record.get("build_cpu") or checkout.build_cpu)
     gn = dict(
         recorded_gn,
         commands=cu.rekey_commands(
             recorded_gn.get("commands", {}),
-            str(record.get("build_cpu") or checkout.build_cpu),
+            phase1_cpu,
             checkout.build_cpu,
         ),
     )
@@ -1369,18 +1370,50 @@ def _run_cutover(
     new_keys = new_difference_keys(
         rekey_recorded_findings(
             record.get("findings", []),
-            str(record.get("build_cpu") or checkout.build_cpu),
+            phase1_cpu,
             checkout.build_cpu,
         ),
         diff_findings,
     )
     changed = bazel["meta_far_merkle"] != record.get("bazel_meta_far_merkle")
+    old_base = str(record.get("change_base") or base_sha)
+    if new_keys and old_base != base_sha:
+        drift = base_drift(
+            checkout.workdir,
+            old_base,
+            base_sha,
+            cu.apply_normalizations(
+                compare_commands(
+                    gn.get("commands", {}), bazel.get("commands", {})
+                ),
+                normalizations,
+            )[0],
+            cu.rekey_commands(
+                (record.get("bazel_facts") or {}).get("commands") or {},
+                phase1_cpu,
+                checkout.build_cpu,
+            ),
+            c.key,
+            new_keys,
+        )
+    else:
+        drift = {}
     if changed and new_keys:
         findings.append(
             guard_finding(
-                c, checkout, record, bazel, base_sha, new_keys, diff_findings
+                c,
+                checkout,
+                record,
+                bazel,
+                base_sha,
+                new_keys,
+                diff_findings,
+                tuple(note for k in sorted(drift) for note in drift[k]),
             )
         )
+    # Only after new_difference_keys() and guard_finding(): for findings
+    # without a fingerprint, both compare messages.
+    add_drift_notes(diff_findings, drift)
     findings += not_covered_findings(gn, bazel, file, args.tier)
     findings.append(
         summary_finding(
@@ -1480,6 +1513,145 @@ def base_moved_note(record: dict[str, T.Any], base_sha: str) -> str:
     return f"the change base moved {old_base[:12]} -> {base_sha[:12]}"
 
 
+# Where tree-wide compiler and linker flags are set, for base_drift().
+_DRIFT_PATHS = ("build/config", "build/bazel", "build/bazel_sdk")
+# At most this many flags are looked up per final run.
+_MAX_DRIFT_FLAGS = 20
+
+
+def _drift_commits(
+    workdir: str, old_base: str, new_base: str, flag: str
+) -> list[tuple[str, str]]:
+    """[(`<sha> <subject>`, side)] for base_drift().
+
+    `side` says which build files the commit changed under _DRIFT_PATHS:
+    "gn", "bazel", "both" or "other". Only a commit that changed GN files
+    also explains the GN side.
+    """
+    out = cu.git(
+        workdir,
+        [
+            "log",
+            "--abbrev=12",
+            "--format=%x01%h %s",
+            "--name-only",
+            # List every file the commit changed, not only those where the
+            # quoted flag appears: GN and Bazel often spell a flag
+            # differently (e.g. `"-Afoo"` vs `"foo": "allow"`).
+            "--pickaxe-all",
+            # Quoted, as GN and Bazel files spell flags, so that a short
+            # flag (`-g`) does not match every longer one.
+            f'-S"{flag}"',
+            # The bases come from a record and the command line: never let
+            # them parse as options.
+            "--end-of-options",
+            f"{old_base}..{new_base}",
+            "--",
+            *_DRIFT_PATHS,
+        ],
+    )
+    commits: list[tuple[str, str]] = []
+    for block in out.split("\x01")[1:]:
+        commit, *files = [line for line in block.splitlines() if line]
+        gn = any(f.endswith((".gn", ".gni")) for f in files)
+        bazel = any(f.endswith((".bazel", ".bzl")) for f in files)
+        side = (
+            "both"
+            if gn and bazel
+            else "gn"
+            if gn
+            else "bazel"
+            if bazel
+            else "other"
+        )
+        commits.append((commit, side))
+    return commits
+
+
+def base_drift(
+    workdir: str,
+    old_base: str,
+    new_base: str,
+    diffs: T.Sequence[cu.Diff],
+    phase1_bazel_commands: T.Mapping[str, T.Any],
+    package_key: str,
+    new_keys: T.Sequence[str],
+) -> dict[str, list[str]]:
+    """Notes on new build command differences that a rebase may explain.
+
+    The final phase compares a fresh Bazel build with the GN commands that
+    phase 1 recorded at `old_base`. When the tree changes a flag for both GN
+    and Bazel in between (e.g. a toolchain-wide lint), only the Bazel side
+    has it, and the difference reads as new. For each flag of a new
+    `cmd_flags` difference whose presence in the Bazel command changed since
+    phase 1 (`phase1_bazel_commands`, keyed for this build CPU), this names
+    the commits in `old_base..new_base` that add or remove it as a quoted
+    string under _DRIFT_PATHS (`git log -S`), and whether they changed GN
+    files, Bazel files or both. The differences stay reported; the notes
+    only point at the likely cause.
+
+    Returns {`[...]` key of the finding: [note, ...]}.
+    """
+    new = set(new_keys)
+    notes: dict[str, list[str]] = {}
+    commits: dict[str, list[tuple[str, str]]] = {}
+    for d in diffs:
+        full = f"{package_key}:{d.key}"
+        if d.kind != "cmd_flags" or not d.item or full not in new:
+            continue
+        phase1_cmd = phase1_bazel_commands.get(d.key)
+        if phase1_cmd is None:
+            # Phase 1 has no Bazel command to compare with (e.g. its
+            # capture failed): every flag would look new.
+            continue
+        was = d.item in phase1_cmd.get("args", [])
+        if was == (d.bazel == "present"):
+            # The Bazel side is as in phase 1: not a rebase effect.
+            continue
+        if d.item not in commits:
+            if len(commits) >= _MAX_DRIFT_FLAGS:
+                continue
+            commits[d.item] = _drift_commits(
+                workdir, old_base, new_base, d.item
+            )
+        gn_now = "lacks" if d.gn == "absent" else "has"
+        for commit, side in commits[d.item]:
+            where = {
+                "both": "GN and Bazel files",
+                "gn": "GN files only",
+                "bazel": f"Bazel files only (GN at this base still {gn_now} it)",
+                "other": "other build files",
+            }[side]
+            notes.setdefault(full, []).append(
+                f"Base drift: {d.item} ({d.key}) was added or removed in "
+                f"{where} by {commit}, between the phase-1 base "
+                f"{old_base[:12]} and this base {new_base[:12]}."
+            )
+    return notes
+
+
+def add_drift_notes(
+    findings: T.Sequence[dict[str, T.Any]], drift: T.Mapping[str, list[str]]
+) -> None:
+    """Adds base_drift() notes to their findings, before `Device impact:`."""
+    for f in findings:
+        if f.get("category") != "cutover_diff_cmd_flags":
+            continue
+        notes = drift.get(_finding_item_key(f)[1])
+        if notes is None:
+            continue
+        lines = f["message"].split("\n")
+        at = next(
+            (
+                i
+                for i, line in enumerate(lines)
+                if line.startswith("Device impact: ")
+            ),
+            len(lines),
+        )
+        f["message"] = "\n".join(lines[:at] + notes + lines[at:])
+
+
 def guard_finding(
     c: cu.Cutover,
     checkout: Checkout,
@@ -1488,13 +1660,14 @@ def guard_finding(
     base_sha: str,
     new_keys: list[str],
     current: T.Sequence[dict[str, T.Any]],
+    drift: T.Sequence[str],
 ) -> dict[str, T.Any]:
     """`cutover_diff_guard`: the Bazel package changed after phase 1 and
     the packages now differ in ways phase 1 did not report.
 
     Its fingerprint covers the new keys and the content of the `current`
     differences under them, so a verdict on it is asked again when they
-    change."""
+    change. `drift` (base_drift() notes) only adds to the message."""
     where, line, label = make_anchor(checkout.workdir, c)(
         cu.Diff("guard", "meta.far", "", "")
     )
@@ -1520,6 +1693,7 @@ def guard_finding(
                 if moved
                 else []
             )
+            + list(drift)
             + [f"Device impact: {cu.device_impact('cutover_diff_guard')}"]
         ),
         f"Fix: {cu.DIFF_KINDS['guard'][1]}.",

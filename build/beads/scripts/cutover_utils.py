@@ -1713,6 +1713,23 @@ def fingerprint(parts: T.Iterable[T.Sequence[str]]) -> str:
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
 
 
+# A special (NEXT/HEAD `0xFF00...` or PLATFORM `0xFF01...`) ABI revision, as the
+# little-endian hex `package_facts` stores. Its other bits are the daily commit
+# hash and day of the tree that built the package
+# (//build/sdk/generate_version_history), so they change with every rebase.
+_SPECIAL_ABI_REVISION_RE = re.compile(r"[0-9a-f]{12}(0[01])ff")
+
+# The hash rules_rust puts in a `rustc_dylib` file name (`libvfs-2031768991.so`).
+# It follows the build configuration and toolchain, not what the library is.
+_DYLIB_HASH_RE = re.compile(r"-\d{6,}(?=\.so(\.\d+)*$)")
+
+
+def _abi_revision_kind(value: str) -> str:
+    if (m := _SPECIAL_ABI_REVISION_RE.fullmatch(value)) is not None:
+        return f"special:ff{m.group(1)}"
+    return value
+
+
 def _fingerprint_row(d: Diff) -> tuple[str, str, str]:
     """The (item, gn, bazel) of a diff, without its volatile values."""
     if d.kind == "cm":
@@ -1726,6 +1743,16 @@ def _fingerprint_row(d: Diff) -> tuple[str, str, str]:
         except (ValueError, IndexError):
             return d.item, d.gn, d.bazel
         return d.item, "", "larger" if grew else "smaller"
+    if d.kind == "abi_revision":
+        # Keep the kind of a special revision, not its daily bits.
+        return d.item, _abi_revision_kind(d.gn), _abi_revision_kind(d.bazel)
+    if d.kind == "dylib_renamed":
+        # Keep the library names, not the hash in a Bazel file name.
+        return (
+            d.item,
+            _DYLIB_HASH_RE.sub("-<hash>", d.gn),
+            _DYLIB_HASH_RE.sub("-<hash>", d.bazel),
+        )
     return d.item, d.gn, d.bazel
 
 
