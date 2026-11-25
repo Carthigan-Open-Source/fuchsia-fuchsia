@@ -162,6 +162,10 @@
                 // userfaultfd-registered ranges due to how it implements userfaultfd page fault
                 // interception by removing VMAR protections.
                 "UffdTest.MprotectRegisteredRange",
+
+                // TODO(https://fxbug.dev/588509211): Netstack/Starnix currently support
+                // SO_ATTACH_FILTER only on AF_PACKET sockets.
+                "SocketAttachFilter/SocketAttachFilterTest.AttachValidFilter/*",
             ],
         },
     ],

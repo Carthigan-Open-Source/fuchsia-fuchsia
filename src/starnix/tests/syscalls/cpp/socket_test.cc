@@ -3443,4 +3443,122 @@ TEST(SocketTest, PacketPayloadTooLargeRejectsBeforeFault) {
   }
 }
 
+struct AttachFilterSocketParam {
+  int domain;
+  int type;
+  int protocol;
+  bool requires_net_admin;
+  const char* name;
+};
+
+class SocketAttachFilterTest : public testing::TestWithParam<AttachFilterSocketParam> {
+ protected:
+  void SetUp() override {
+    if (!test_helper::HasCapability(CAP_NET_ADMIN)) {
+      GTEST_SKIP() << "Need CAP_NET_ADMIN to test SO_ATTACH_FILTER capability checks";
+    }
+    auto param = GetParam();
+    fd_ = fbl::unique_fd(socket(param.domain, param.type, param.protocol));
+    ASSERT_TRUE(fd_.is_valid()) << strerror(errno);
+  }
+
+  int fd() const { return fd_.get(); }
+
+  void CheckInvalidFilterArgs(std::optional<int> expected_fprog_errno_override = std::nullopt) {
+    // Malformed optval pointer/length is validated before checking CAP_NET_ADMIN.
+    EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, nullptr, 0),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, nullptr, sizeof(sock_fprog)),
+                SyscallFailsWithErrno(EFAULT));
+
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 0);
+    void* unmapped = mmap(nullptr, static_cast<size_t>(page_size), PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(unmapped, MAP_FAILED) << strerror(errno);
+    auto cleanup = fit::defer([&] { munmap(unmapped, static_cast<size_t>(page_size)); });
+
+    sock_filter invalid_insn[] = {{0xffff, 0, 0, 0}};
+    struct {
+      const char* name;
+      sock_fprog prog;
+      int expected_errno;
+    } cases[] = {
+        {"zero_len", {.len = 0, .filter = nullptr}, EINVAL},
+        {"null_filter", {.len = 1, .filter = nullptr}, EINVAL},
+        {"unmapped_filter", {.len = 1, .filter = static_cast<sock_filter*>(unmapped)}, EFAULT},
+        {"invalid_insn", {.len = 1, .filter = invalid_insn}, EINVAL},
+    };
+    for (const auto& c : cases) {
+      SCOPED_TRACE(c.name);
+      EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, &c.prog, sizeof(c.prog)),
+                  SyscallFailsWithErrno(expected_fprog_errno_override.value_or(c.expected_errno)));
+    }
+  }
+
+ private:
+  fbl::unique_fd fd_;
+};
+
+std::string PrintAttachFilterSocketParam(
+    const testing::TestParamInfo<AttachFilterSocketParam>& info) {
+  return info.param.name;
+}
+
+TEST_P(SocketAttachFilterTest, AttachFilterWithNetAdmin) { CheckInvalidFilterArgs(); }
+
+TEST_P(SocketAttachFilterTest, AttachFilterWithoutNetAdmin) {
+  auto param = GetParam();
+  if (param.requires_net_admin && !test_helper::IsStarnix() &&
+      !test_helper::IsKernelVersionAtLeast(7, 1)) {
+    GTEST_SKIP() << "Restricting TCP SO_ATTACH_FILTER to CAP_NET_ADMIN requires Linux >= 7.1";
+  }
+
+  sock_filter insn[] = {BPF_STMT(BPF_RET | BPF_K, 0xffff)};
+  sock_fprog valid_prog = {.len = 1, .filter = insn};
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+
+    if (param.requires_net_admin) {
+      CheckInvalidFilterArgs(EPERM);
+      EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, &valid_prog, sizeof(valid_prog)),
+                  SyscallFailsWithErrno(EPERM));
+    } else {
+      CheckInvalidFilterArgs();
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(SocketAttachFilterTest, AttachValidFilter) {
+  auto param = GetParam();
+  sock_filter insn[] = {BPF_STMT(BPF_RET | BPF_K, 0xffff)};
+  sock_fprog valid_prog = {.len = 1, .filter = insn};
+
+  EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, &valid_prog, sizeof(valid_prog)),
+              SyscallSucceeds());
+
+  if (!param.requires_net_admin) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+      EXPECT_THAT(setsockopt(fd(), SOL_SOCKET, SO_ATTACH_FILTER, &valid_prog, sizeof(valid_prog)),
+                  SyscallSucceeds());
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SocketAttachFilter, SocketAttachFilterTest,
+    testing::Values(AttachFilterSocketParam{AF_INET, SOCK_STREAM, 0, true, "IPv4_Stream_Default"},
+                    AttachFilterSocketParam{AF_INET, SOCK_STREAM, IPPROTO_TCP, true, "IPv4_TCP"},
+                    AttachFilterSocketParam{AF_INET6, SOCK_STREAM, 0, true, "IPv6_Stream_Default"},
+                    AttachFilterSocketParam{AF_INET6, SOCK_STREAM, IPPROTO_TCP, true, "IPv6_TCP"},
+                    AttachFilterSocketParam{AF_INET, SOCK_DGRAM, 0, false, "IPv4_UDP"},
+                    AttachFilterSocketParam{AF_INET6, SOCK_DGRAM, 0, false, "IPv6_UDP"}),
+    PrintAttachFilterSocketParam);
+
 }  // namespace

@@ -760,7 +760,7 @@ impl SocketOps for ZxioBackedSocket {
 
     fn setsockopt(
         &self,
-        _socket: &Socket,
+        socket: &Socket,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -769,7 +769,13 @@ impl SocketOps for ZxioBackedSocket {
         match (level, optname) {
             (SOL_SOCKET, SO_ATTACH_FILTER) => {
                 let fprog = SockFProgPtr::read_from_sockopt_value(current_task, &optval)?;
-                if fprog.len > BPF_MAXINSNS || fprog.len == 0 {
+                if socket.domain.is_inet()
+                    && socket.socket_type == SocketType::Stream
+                    && socket.protocol == SocketProtocol::TCP
+                {
+                    security::check_task_capable(current_task, CAP_NET_ADMIN)?;
+                }
+                if fprog.len > BPF_MAXINSNS || fprog.len == 0 || fprog.filter.is_null() {
                     return error!(EINVAL);
                 }
                 let code: Vec<sock_filter> = current_task

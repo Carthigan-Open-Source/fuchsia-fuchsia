@@ -1119,9 +1119,6 @@
                 // TODO(https://fxbug.dev/568843305): Support SO_ACCEPTCONN after shutdown and SO_DETACH_FILTER errno.
                 "AllInetTests/SimpleTcpSocketTest.GetSocketAcceptConnWithShutdown/*",
                 "AllInetTests/SimpleTcpSocketTest.SetSocketDetachFilterNoInstalledFilter/*",
-
-                // TODO(https://fxbug.dev/556076723): Enforce CAP_NET_ADMIN for SO_ATTACH_FILTER.
-                "AllInetTests/SimpleTcpSocketTest.SetSocketAttachFilterWithoutNetAdmin/*",
                 "AllInetTests/SimpleTcpSocketTest.SetTCPCorkOff/*",
 
                 // socket_ip_tcp_loopback_test
