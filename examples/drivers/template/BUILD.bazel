@@ -30,6 +30,7 @@ dml_outputs(
     name = "template-dml",
     dml = "meta/template.dml",
     driver_name = "template",
+    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

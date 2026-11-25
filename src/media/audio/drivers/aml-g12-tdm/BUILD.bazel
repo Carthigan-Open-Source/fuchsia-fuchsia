@@ -25,6 +25,7 @@ dml_outputs(
     name = "aml-g12-composite-dml",
     dml = "meta/aml-g12-composite.dml",
     driver_name = "aml-g12-composite",
+    golden_bind = "meta/aml_composite.bind",
 )
 
 fuchsia_driver_bind_bytecode(

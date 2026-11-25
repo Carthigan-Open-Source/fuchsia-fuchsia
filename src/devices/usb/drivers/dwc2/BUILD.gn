@@ -16,10 +16,8 @@ fuchsia_driver_dml("dwc2-dml") {
   driver_name = "dwc2"
 }
 
-driver_bind_rules("dwc2_bind") {
-  testonly = true
-  dml_label = ":dwc2-dml"
-  bind_output = "dwc2.bindbc"
+bind_test("dwc2_bind_test") {
+  rules = "meta/dwc2.bind"
   tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",

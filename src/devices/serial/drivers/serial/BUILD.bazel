@@ -46,24 +46,20 @@ driver_bind_bytecode_test(
     test_specification = "//src/devices/serial/drivers/serial/tests:tests.json",
 )
 
-# GN's `fuchsia_driver_dml("serial-dml")` defines `:serial-dml_manifest`
-# automatically; in Bazel, compile the generated `.cml` explicitly for
-# `serial_config`.
-# @bazel2gn:skip
 fx_component_manifest(
-    name = "serial-dml_manifest",
+    name = "serial_manifest",
     component_name = "serial",
     includes = [
         "//sdk/lib/driver_component:driver.shard",
         "//sdk/lib/inspect:client.shard",
         "//sdk/lib/syslog:client.shard",
     ],
-    manifest = ":serial-dml.cml",
+    manifest = "meta/serial.cml",
 )
 
 fuchsia_structured_config_cpp_elf_lib(
     name = "serial_config",
-    cm_label = ":serial-dml_manifest",
+    cm_label = ":serial_manifest",
     visibility = ["//src/devices/serial/bin/serialutil:__pkg__"],
 )
 

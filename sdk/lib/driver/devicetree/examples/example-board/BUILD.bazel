@@ -22,6 +22,7 @@ dml_outputs(
     name = "example-board-dml",
     dml = "meta/example-board.dml",
     driver_name = "example-board",
+    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

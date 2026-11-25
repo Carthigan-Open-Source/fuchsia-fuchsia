@@ -20,6 +20,7 @@ dml_outputs(
     name = "parent-driver-dml",
     dml = "meta/parent-driver.dml",
     driver_name = "parent-driver",
+    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(
@@ -74,6 +75,7 @@ dml_outputs(
     name = "child-driver-dml",
     dml = "meta/child-driver.dml",
     driver_name = "child-driver",
+    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

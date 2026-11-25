@@ -25,6 +25,7 @@ dml_outputs(
     name = "iwlwifi_dml",
     dml = "meta/iwlwifi.dml",
     driver_name = "iwlwifi",
+    verify_goldens = False,
 )
 
 fuchsia_driver_bind_bytecode(

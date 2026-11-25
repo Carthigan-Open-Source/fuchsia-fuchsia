@@ -18,7 +18,7 @@ dml_outputs(
 
 driver_bind_bytecode(
     name = "test_parent_bind",
-    # The name in meta/test-parent-sys.dml.
+    # The name in meta/test-parent-sys.cml.
     bind_output = "test-parent-bind.bindbc",
     disable_autobind = True,
 )
