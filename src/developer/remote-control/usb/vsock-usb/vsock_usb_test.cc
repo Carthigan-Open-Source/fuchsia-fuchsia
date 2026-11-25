@@ -1208,79 +1208,6 @@ TEST_F(VsockUsbTest, MultipleShutdownCallbacks) {
   EXPECT_TRUE(shutdown_done_post->load());
 }
 
-TEST_F(VsockUsbTest, ReadErrorRecordsFailedRxBytesAndRequeuesWhileOnline) {
-  ConfigureDevice();
-  auto callback = SetupCallback(1);
-  zx::socket socket = WaitForSocket(*callback);
-  ASSERT_TRUE(socket.is_valid());
-
-  auto request = WaitForRequestOn(kBulkOutEndpoint);
-  ASSERT_TRUE(request.has_value());
-
-  size_t remaining_before = 0;
-  driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-    remaining_before = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
-  });
-
-  ASSERT_TRUE(CompleteMockUsbOutRequest(std::move(*request), kBulkOutEndpoint, nullptr, 0,
-                                        ZX_ERR_INTERNAL));
-
-  driver_test().runtime().RunUntil([&]() {
-    size_t pending = 0;
-    driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-      pending = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
-    });
-    return pending == remaining_before + 1;
-  });
-
-  driver_test().RunInDriverContext([&](VsockUsb& driver) {
-    EXPECT_TRUE(VsockUsbTestHelper::Online(driver));
-    EXPECT_EQ(VsockUsbTestHelper::FailedRxBytes(driver), kMtu);
-  });
-
-  UnconfigureDevice();
-}
-
-TEST_F(VsockUsbTest, ReadErrorDisconnectLoopRegression) {
-  ConfigureDevice();
-  auto callback = SetupCallback(1);
-  zx::socket socket = WaitForSocket(*callback);
-  ASSERT_TRUE(socket.is_valid());
-
-  auto request = WaitForRequestOn(kBulkOutEndpoint);
-  ASSERT_TRUE(request.has_value());
-
-  size_t remaining_before = 0;
-  driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-    remaining_before = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
-  });
-  size_t in_flight_before = 0;
-  driver_test().RunInDriverContext(
-      [&](VsockUsb& driver) { in_flight_before = VsockUsbTestHelper::RxInFlightCount(driver); });
-
-  ASSERT_TRUE(CompleteMockUsbOutRequest(std::move(*request), kBulkOutEndpoint, nullptr, 0,
-                                        ZX_ERR_IO_NOT_PRESENT));
-
-  driver_test().runtime().RunUntil([&]() {
-    bool offline = false;
-    driver_test().RunInDriverContext(
-        [&](VsockUsb& driver) { offline = !VsockUsbTestHelper::Online(driver); });
-    return offline;
-  });
-
-  driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count(),
-              remaining_before);
-  });
-  driver_test().RunInDriverContext([&](VsockUsb& driver) {
-    EXPECT_FALSE(VsockUsbTestHelper::Online(driver));
-    EXPECT_EQ(VsockUsbTestHelper::RxInFlightCount(driver), in_flight_before - 1);
-    EXPECT_EQ(VsockUsbTestHelper::FailedRxBytes(driver), 0u);
-  });
-
-  UnconfigureDevice();
-}
-
 TEST_F(VsockUsbTest, CleanShutdownWithCanceledRequestsInFlight) {
   ConfigureDevice();
   // While running, RX requests are queued in flight on the out endpoint.
@@ -1526,42 +1453,14 @@ TEST_F(VsockUsbTest, SetInterfaceRestartsSessionAfterSocketCloseWhileEndpointsCo
   UnconfigureDevice();
 }
 
-TEST_F(VsockUsbTest, CanceledRxCompletionWhileOnlineReturnsToPoolWithoutRequeue) {
+TEST_F(VsockUsbTest, ReadErrorDisconnectLoopRegression) {
   ConfigureDevice();
   auto callback = SetupCallback(1);
   zx::socket socket = WaitForSocket(*callback);
   ASSERT_TRUE(socket.is_valid());
 
-  auto req = WaitForRequestOn(kBulkOutEndpoint);
-  ASSERT_TRUE(req.has_value());
-
-  size_t remaining_before = 0;
-  driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-    remaining_before = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
-  });
-
-  // Completing an OUT request with ZX_ERR_CANCELED while Online() is true must return it to
-  // bulk_out_ep_ rather than re-queuing it onto the hardware endpoint.
-  ASSERT_TRUE(
-      CompleteMockUsbOutRequest(std::move(*req), kBulkOutEndpoint, nullptr, 0, ZX_ERR_CANCELED));
-  driver_test().runtime().RunUntilIdle();
-
-  driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
-    EXPECT_EQ(env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count(),
-              remaining_before);
-  });
-
-  UnconfigureDevice();
-}
-
-TEST_F(VsockUsbTest, BadStateRxCompletionWhileOnlineReturnsToPoolWithoutRequeue) {
-  ConfigureDevice();
-  auto callback = SetupCallback(1);
-  zx::socket socket = WaitForSocket(*callback);
-  ASSERT_TRUE(socket.is_valid());
-
-  auto req = WaitForRequestOn(kBulkOutEndpoint);
-  ASSERT_TRUE(req.has_value());
+  auto request = WaitForRequestOn(kBulkOutEndpoint);
+  ASSERT_TRUE(request.has_value());
 
   size_t remaining_before = 0;
   driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
@@ -1571,15 +1470,14 @@ TEST_F(VsockUsbTest, BadStateRxCompletionWhileOnlineReturnsToPoolWithoutRequeue)
   driver_test().RunInDriverContext(
       [&](VsockUsb& driver) { in_flight_before = VsockUsbTestHelper::RxInFlightCount(driver); });
 
-  // Completing an OUT request with ZX_ERR_BAD_STATE while Online() is true must return it to
-  // bulk_out_ep_ rather than re-queuing it onto the hardware endpoint.
-  ASSERT_TRUE(
-      CompleteMockUsbOutRequest(std::move(*req), kBulkOutEndpoint, nullptr, 0, ZX_ERR_BAD_STATE));
+  ASSERT_TRUE(CompleteMockUsbOutRequest(std::move(*request), kBulkOutEndpoint, nullptr, 0,
+                                        ZX_ERR_IO_NOT_PRESENT));
+
   driver_test().runtime().RunUntil([&]() {
-    size_t in_flight = 0;
+    bool offline = false;
     driver_test().RunInDriverContext(
-        [&](VsockUsb& driver) { in_flight = VsockUsbTestHelper::RxInFlightCount(driver); });
-    return in_flight == in_flight_before - 1;
+        [&](VsockUsb& driver) { offline = !VsockUsbTestHelper::Online(driver); });
+    return offline;
   });
 
   driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
@@ -1587,6 +1485,7 @@ TEST_F(VsockUsbTest, BadStateRxCompletionWhileOnlineReturnsToPoolWithoutRequeue)
               remaining_before);
   });
   driver_test().RunInDriverContext([&](VsockUsb& driver) {
+    EXPECT_FALSE(VsockUsbTestHelper::Online(driver));
     EXPECT_EQ(VsockUsbTestHelper::RxInFlightCount(driver), in_flight_before - 1);
     EXPECT_EQ(VsockUsbTestHelper::FailedRxBytes(driver), 0u);
   });

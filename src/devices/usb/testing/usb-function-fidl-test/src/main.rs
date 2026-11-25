@@ -20,11 +20,12 @@ use usb_function_fidl_test::{
     configure_and_activate_endpoints, fusb_descriptor, parsed_config,
     verify_cancel_all_teardown_and_error_tolerance, verify_control_latency,
     verify_control_unsupported, verify_endpoint_closure_resilience,
-    verify_endpoint_error_handling_and_rollback, verify_endpoint_ok_completion,
-    verify_endpoint_vmo_registration_and_teardown_order, verify_function_closure_resilience,
-    verify_function_driver_inspect, verify_initialization, verify_overlapping_set_configured,
-    verify_set_configured_idempotency_and_reconfigure, verify_set_configured_lifecycle,
-    verify_set_interface_lifecycle, verify_set_interface_unsupported,
+    verify_endpoint_completion_error_statuses, verify_endpoint_error_handling_and_rollback,
+    verify_endpoint_ok_completion, verify_endpoint_vmo_registration_and_teardown_order,
+    verify_function_closure_resilience, verify_function_driver_inspect, verify_initialization,
+    verify_overlapping_set_configured, verify_set_configured_idempotency_and_reconfigure,
+    verify_set_configured_lifecycle, verify_set_interface_lifecycle,
+    verify_set_interface_unsupported,
 };
 
 async fn serve_usb_function(
@@ -264,6 +265,7 @@ async fn run_fidl_test() -> Result<()> {
     verify_endpoint_vmo_registration_and_teardown_order(&mock, &interface_proxy, &parsed_config)
         .await;
     verify_endpoint_ok_completion(&mock, &interface_proxy, &parsed_config).await;
+    verify_endpoint_completion_error_statuses(&mock, &interface_proxy, &parsed_config).await;
     verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 

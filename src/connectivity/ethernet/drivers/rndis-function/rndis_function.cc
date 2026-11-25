@@ -1454,6 +1454,9 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
   bulk_in_inspect_.Init(inspect_node_, "bulk_in");
   bulk_out_inspect_.Init(inspect_node_, "bulk_out");
   notification_inspect_.Init(inspect_node_, "notification");
+  bulk_in_inspect_.SetPoolCountsCallback([this] { return bulk_in_ep_.GetPoolCounts(); });
+  bulk_out_inspect_.SetPoolCountsCallback([this] { return bulk_out_ep_.GetPoolCounts(); });
+  notification_inspect_.SetPoolCountsCallback([this] { return notification_ep_.GetPoolCounts(); });
 
   throughput_tracker_.emplace(
       dispatcher(),

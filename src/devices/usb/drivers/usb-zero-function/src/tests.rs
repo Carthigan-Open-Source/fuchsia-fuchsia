@@ -1051,7 +1051,7 @@ async fn test_loopback_mode_and_set_interface() {
 }
 
 #[fuchsia::test]
-async fn test_source_sink_cancellation() {
+async fn test_source_sink_disconnect_terminates_pumps() {
     let (ep_in_client, ep_in_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
     let (ep_out_client, ep_out_server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
 
@@ -1065,7 +1065,7 @@ async fn test_source_sink_cancellation() {
     let (event_in_tx, mut event_in_rx) = mpsc::unbounded();
     let (event_out_tx, mut event_out_rx) = mpsc::unbounded();
 
-    let scope = Arc::new(fasync::Scope::new_with_name("test_ss_cancel"));
+    let scope = Arc::new(fasync::Scope::new_with_name("test_ss_disconnect"));
 
     scope.spawn_local(run_mock_endpoint(
         ep_in_server.into_stream(),
@@ -1096,165 +1096,29 @@ async fn test_source_sink_cancellation() {
     assert_eq!(event_in_rx.next().await, Some(MockEvent::VmoRegistered));
     assert_eq!(event_in_rx.next().await, Some(MockEvent::RequestQueued));
 
-    // Verify cancellation in a mixed batch on OUT endpoint
-    let (canceled_out_req, valid_out_req) = {
-        let mut state = state_out.lock().unwrap();
-        let c_req = state.requests.pop().unwrap();
-        let v_req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        (c_req, v_req)
-    };
-
-    comp_out_tx
-        .unbounded_send(vec![
-            fusb_endpoint::Completion {
-                request: Some(canceled_out_req),
-                status: Some(zx::sys::ZX_ERR_CANCELED),
-                transfer_size: Some(0),
-                ..Default::default()
-            },
-            fusb_endpoint::Completion {
-                request: Some(valid_out_req),
-                status: Some(zx::sys::ZX_OK),
-                transfer_size: Some(0),
-                ..Default::default()
-            },
-        ])
-        .unwrap();
-
-    let event = event_out_rx.next().await;
-    assert_eq!(event, Some(MockEvent::RequestQueued));
-    {
-        let state = state_out.lock().unwrap();
-        // Canceled transfer dropped; only valid transfer re-queued.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
-    }
-
-    // Verify IO_REFUSED re-queues transfer to maintain ring depth on OUT endpoint
-    let io_refused_out_req = {
-        let mut state = state_out.lock().unwrap();
-        let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        req
-    };
+    let out_req = state_out.lock().unwrap().requests.pop().unwrap();
     comp_out_tx
         .unbounded_send(vec![fusb_endpoint::Completion {
-            request: Some(io_refused_out_req),
-            status: Some(zx::sys::ZX_ERR_IO_REFUSED),
-            transfer_size: Some(0),
-            ..Default::default()
-        }])
-        .unwrap();
-
-    let event = event_out_rx.next().await;
-    assert_eq!(event, Some(MockEvent::RequestQueued));
-    {
-        let state = state_out.lock().unwrap();
-        // IO_REFUSED transfer re-queued to maintain ring depth.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
-    }
-
-    // Verify IO_NOT_PRESENT terminates pump task without re-queuing on OUT endpoint
-    let io_not_present_out_req = {
-        let mut state = state_out.lock().unwrap();
-        let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        req
-    };
-    comp_out_tx
-        .unbounded_send(vec![fusb_endpoint::Completion {
-            request: Some(io_not_present_out_req),
+            request: Some(out_req),
             status: Some(zx::sys::ZX_ERR_IO_NOT_PRESENT),
             transfer_size: Some(0),
             ..Default::default()
         }])
         .unwrap();
-
     sink_task.await;
-    {
-        let state = state_out.lock().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-    }
+    assert_eq!(state_out.lock().unwrap().requests.len(), QUEUE_DEPTH - 1);
 
-    // Verify cancellation in a mixed batch on IN endpoint
-    let (canceled_in_req, valid_in_req) = {
-        let mut state = state_in.lock().unwrap();
-        let c_req = state.requests.pop().unwrap();
-        let v_req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        (c_req, v_req)
-    };
-
-    comp_in_tx
-        .unbounded_send(vec![
-            fusb_endpoint::Completion {
-                request: Some(canceled_in_req),
-                status: Some(zx::sys::ZX_ERR_CANCELED),
-                transfer_size: Some(0),
-                ..Default::default()
-            },
-            fusb_endpoint::Completion {
-                request: Some(valid_in_req),
-                status: Some(zx::sys::ZX_OK),
-                transfer_size: Some(512),
-                ..Default::default()
-            },
-        ])
-        .unwrap();
-
-    let event = event_in_rx.next().await;
-    assert_eq!(event, Some(MockEvent::RequestQueued));
-    {
-        let state = state_in.lock().unwrap();
-        // Canceled transfer dropped; only valid transfer re-queued.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
-    }
-
-    // Verify IO_REFUSED re-queues transfer to maintain ring depth on IN endpoint
-    let io_refused_in_req = {
-        let mut state = state_in.lock().unwrap();
-        let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        req
-    };
+    let in_req = state_in.lock().unwrap().requests.pop().unwrap();
     comp_in_tx
         .unbounded_send(vec![fusb_endpoint::Completion {
-            request: Some(io_refused_in_req),
-            status: Some(zx::sys::ZX_ERR_IO_REFUSED),
-            transfer_size: Some(0),
-            ..Default::default()
-        }])
-        .unwrap();
-
-    let event = event_in_rx.next().await;
-    assert_eq!(event, Some(MockEvent::RequestQueued));
-    {
-        let state = state_in.lock().unwrap();
-        // IO_REFUSED transfer re-queued to maintain ring depth.
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 1);
-    }
-
-    // Verify IO_NOT_PRESENT terminates pump task without re-queuing on IN endpoint
-    let io_not_present_in_req = {
-        let mut state = state_in.lock().unwrap();
-        let req = state.requests.pop().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-        req
-    };
-    comp_in_tx
-        .unbounded_send(vec![fusb_endpoint::Completion {
-            request: Some(io_not_present_in_req),
+            request: Some(in_req),
             status: Some(zx::sys::ZX_ERR_IO_NOT_PRESENT),
             transfer_size: Some(0),
             ..Default::default()
         }])
         .unwrap();
-
     source_task.await;
-    {
-        let state = state_in.lock().unwrap();
-        assert_eq!(state.requests.len(), QUEUE_DEPTH - 2);
-    }
+    assert_eq!(state_in.lock().unwrap().requests.len(), QUEUE_DEPTH - 1);
 }
 
 #[fuchsia::test]

@@ -29,6 +29,7 @@ const USB_SUBCLASS_WIRELESS_MISC: u8 = 0x01;
 const USB_PROTOCOL_WIRELESS_RNDIS: u8 = 0x03;
 const USB_CLASS_VENDOR: u8 = 0xFF;
 const USB_SUBCLASS_ADB_FASTBOOT: u8 = 0x42;
+const USB_PROTOCOL_ADB: u8 = 0x01;
 const USB_PROTOCOL_FASTBOOT: u8 = 0x03;
 const USB_SUBCLASS_ZERO: u8 = 0x00;
 const USB_PROTOCOL_ZERO_SOURCE_SINK: u8 = 0x01;
@@ -229,6 +230,14 @@ impl ParsedUsbConfig {
             i.class == USB_CLASS_WIRELESS
                 && i.subclass == USB_SUBCLASS_WIRELESS_MISC
                 && i.protocol == USB_PROTOCOL_WIRELESS_RNDIS
+        })
+    }
+
+    pub fn is_adb(&self) -> bool {
+        self.interfaces.iter().any(|i| {
+            i.class == USB_CLASS_VENDOR
+                && i.subclass == USB_SUBCLASS_ADB_FASTBOOT
+                && i.protocol == USB_PROTOCOL_ADB
         })
     }
 

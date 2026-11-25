@@ -460,3 +460,509 @@ pub async fn verify_endpoint_ok_completion(
 
     deactivate_endpoints(mock, proxy).await;
 }
+
+struct OutMetrics {
+    in_flight: u64,
+    failed_bytes_rx: u64,
+    pending_processing: u64,
+}
+
+async fn wait_for_out_metrics(
+    addr: u8,
+    is_in: bool,
+    expects_bulk_out_inspect: bool,
+) -> Option<OutMetrics> {
+    if is_in || !expects_bulk_out_inspect {
+        return None;
+    }
+    let mut polls: u64 = 0;
+    loop {
+        if let Some(out_node) = snapshot_bulk_out_inspect_node().await {
+            if let Some(in_flight) = inspect_uint(&out_node, "in_flight_requests") {
+                return Some(OutMetrics {
+                    in_flight,
+                    failed_bytes_rx: inspect_uint(&out_node, "failed_bytes_rx").unwrap_or(0),
+                    pending_processing: inspect_uint(&out_node, "rx_pending_processing")
+                        .unwrap_or(0),
+                });
+            }
+        }
+        polls += 1;
+        if polls.is_multiple_of(200) {
+            log::warn!(
+                "Still waiting for bulk_out EndpointInspect node with in_flight_requests \
+                 on endpoint 0x{:02x}",
+                addr
+            );
+        }
+        fasync::Timer::new(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_for_failed_bytes_rx_at_least(
+    addr: u8,
+    is_in: bool,
+    expects_bulk_out_inspect: bool,
+    target_failed_bytes: u64,
+    label: &str,
+) -> OutMetrics {
+    let mut polls: u64 = 0;
+    loop {
+        let metrics = wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect)
+            .await
+            .expect("Expected bulk_out EndpointInspect node");
+        if metrics.failed_bytes_rx >= target_failed_bytes {
+            return metrics;
+        }
+        polls += 1;
+        if polls.is_multiple_of(200) {
+            log::warn!(
+                "Still waiting for bulk_out failed_bytes_rx >= {} on endpoint 0x{:02x} after {} \
+                 (current {})",
+                target_failed_bytes,
+                addr,
+                label,
+                metrics.failed_bytes_rx
+            );
+        }
+        fasync::Timer::new(Duration::from_millis(5)).await;
+    }
+}
+
+enum CompletionOutcome {
+    Requeued,
+    Buffered(u64),
+}
+
+async fn wait_for_requeue_or_buffered_inspect(
+    mock: &MockUsbFunction,
+    addr: u8,
+    before_queue_calls: usize,
+    before_pending_proc: Option<u64>,
+    allows_buffered_error_replies: bool,
+    expected_buffered_delta: u64,
+    label: &str,
+) -> CompletionOutcome {
+    let Some(before_pp) = before_pending_proc.filter(|_| allows_buffered_error_replies) else {
+        mock.wait_for_endpoint_queue_calls_above(addr, before_queue_calls).await;
+        return CompletionOutcome::Requeued;
+    };
+    let target_pp = before_pp + expected_buffered_delta;
+    let requeue_fut = mock.wait_for_endpoint_queue_calls_above(addr, before_queue_calls).fuse();
+    let buffered_fut = async {
+        let mut polls: u64 = 0;
+        loop {
+            if let Some(out_node) = snapshot_bulk_out_inspect_node().await {
+                if let Some(pending) = inspect_uint(&out_node, "rx_pending_processing") {
+                    if pending >= target_pp {
+                        return pending;
+                    }
+                }
+            }
+            polls += 1;
+            if polls.is_multiple_of(200) {
+                log::warn!(
+                    "Still waiting for bulk OUT endpoint 0x{:02x} to either re-queue or \
+                     buffer {} (rx_pending_processing >= {})",
+                    addr,
+                    label,
+                    target_pp
+                );
+            }
+            fasync::Timer::new(Duration::from_millis(5)).await;
+        }
+    }
+    .fuse();
+    futures::pin_mut!(requeue_fut, buffered_fut);
+    futures::select! {
+        () = requeue_fut => CompletionOutcome::Requeued,
+        after_pp = buffered_fut => CompletionOutcome::Buffered(after_pp),
+    }
+}
+
+async fn verify_non_requeuing_error_completion(
+    mock: &MockUsbFunction,
+    addr: u8,
+    is_in: bool,
+    expects_bulk_out_inspect: bool,
+    allows_buffered_error_replies: bool,
+    status: Status,
+    status_label: &str,
+) {
+    let before_metrics = wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await;
+
+    let (before_depth, before_queue_calls) = {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&addr).unwrap();
+        let ep_state = ep.state.lock();
+        (ep_state.requests.len(), ep_state.queue_requests_calls)
+    };
+    {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&addr).unwrap();
+        let sent = ep.complete_next(Err(status), 0);
+        assert!(
+            sent.is_some(),
+            "Expected queued request on endpoint 0x{:02x} for {}",
+            addr,
+            status_label
+        );
+    }
+
+    let Some(before) = before_metrics else {
+        // Endpoints without bulk_out EndpointInspect (e.g. usb-zero-function) have their
+        // cumulative queue_requests_calls verified after deactivate_endpoints synchronizes with
+        // the driver over SetConfigured(false).
+        return;
+    };
+
+    assert!(
+        before.in_flight > 0,
+        "Expected at least one in-flight request on endpoint 0x{:02x} before {}",
+        addr,
+        status_label
+    );
+    let exp_in_flight = before.in_flight - 1;
+    let exp_pending_proc = before.pending_processing + 1;
+    let mut polls: u64 = 0;
+    loop {
+        let requeued = {
+            let state = mock.state.lock();
+            state.endpoints.get(&addr).unwrap().state.lock().queue_requests_calls
+                > before_queue_calls
+        };
+        if requeued {
+            break;
+        }
+        let cur = wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await.unwrap();
+        if cur.in_flight == exp_in_flight || cur.pending_processing == exp_pending_proc {
+            break;
+        }
+        polls += 1;
+        if polls.is_multiple_of(200) {
+            log::warn!(
+                "Still waiting for EndpointInspect update on endpoint 0x{:02x} after {}",
+                addr,
+                status_label
+            );
+        }
+        fasync::Timer::new(Duration::from_millis(5)).await;
+    }
+
+    let (after_depth, after_queue_calls) = {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&addr).unwrap();
+        let ep_state = ep.state.lock();
+        (ep_state.requests.len(), ep_state.queue_requests_calls)
+    };
+    assert_eq!(
+        after_queue_calls, before_queue_calls,
+        "Endpoint 0x{:02x} unexpectedly re-queued request completed with {}",
+        addr, status_label
+    );
+    assert_eq!(
+        after_depth,
+        before_depth - 1,
+        "Endpoint 0x{:02x} depth did not decrement by 1 after {}",
+        addr,
+        status_label
+    );
+
+    let after = wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await.unwrap();
+    let returned_to_pool = after.in_flight == before.in_flight - 1
+        && after.pending_processing == before.pending_processing;
+    let buffered_for_reply = allows_buffered_error_replies
+        && after.pending_processing == before.pending_processing + 1
+        && after.in_flight == before.in_flight;
+    assert!(
+        returned_to_pool || buffered_for_reply,
+        "Endpoint 0x{:02x} neither returned request to pool (in_flight {} -> {}) \
+         nor{} buffered in pending_replies (rx_pending_processing {} -> {}) on {}",
+        addr,
+        before.in_flight,
+        after.in_flight,
+        if allows_buffered_error_replies { "" } else { " unexpectedly" },
+        before.pending_processing,
+        after.pending_processing,
+        status_label
+    );
+    assert_eq!(
+        after.failed_bytes_rx, before.failed_bytes_rx,
+        "Endpoint 0x{:02x} failed_bytes_rx unexpectedly changed on {}",
+        addr, status_label
+    );
+}
+
+/// Verifies `Endpoint.OnCompletion` error-status handling and batched vector completions across
+/// active endpoints:
+/// - Mixed batched `OnCompletion([ZX_ERR_CANCELED, ZX_ERR_IO_REFUSED])` drops the canceled
+///   transfer without re-queuing while re-queuing or buffering the `ZX_ERR_IO_REFUSED` transfer.
+/// - Transient I/O completion errors (`ZX_ERR_IO_REFUSED`) on active bulk endpoints either
+///   re-queue the request to maintain ring depth (and record `failed_bytes_rx` in
+///   `EndpointInspect`) or buffer the completion for upper-layer consumption.
+/// - Standalone `ZX_ERR_CANCELED`, `ZX_ERR_BAD_STATE`, and `ZX_ERR_IO_NOT_PRESENT` completions on
+///   active endpoints return the request to the pool / halt re-queuing without spinning in a tight
+///   re-queue loop.
+pub async fn verify_endpoint_completion_error_statuses(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let (active, _) = configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let expected_eps = parsed_config.expected_prequeued_endpoints(&active);
+    let allows_buffered_error_replies = parsed_config.is_adb();
+    let expects_bulk_out_inspect =
+        !parsed_config.is_usb_zero_source_sink() && !parsed_config.is_virtual_bus_tester();
+
+    let (active_eps, has_active_in_pump): (Vec<(u8, bool, usize)>, bool) = {
+        let state = mock.state.lock();
+        let eps: Vec<(u8, bool, usize)> = expected_eps
+            .iter()
+            .map(|&addr| {
+                let len = state
+                    .endpoints
+                    .get(&addr)
+                    .unwrap_or_else(|| panic!("Expected active endpoint 0x{:02x}", addr))
+                    .state
+                    .lock()
+                    .requests
+                    .len();
+                assert!(
+                    len >= 6,
+                    "Expected at least 6 queued requests on endpoint 0x{:02x}, got {}",
+                    addr,
+                    len
+                );
+                (addr, (addr & 0x80) != 0, len)
+            })
+            .collect();
+        let has_in = eps.iter().any(|(_, is_in, _)| *is_in);
+        (eps, has_in)
+    };
+
+    let mut expected_final_queue_calls = Vec::with_capacity(active_eps.len());
+
+    for (addr, is_in, _initial_depth) in active_eps {
+        // 1b. Mixed batched OnCompletion([ZX_ERR_CANCELED, ZX_ERR_IO_REFUSED]):
+        // Verifies that CANCELED does not abort the batch and the second item in the vector is
+        // either immediately re-queued (usb-cdc, rndis, vsock, usb-zero) or buffered into
+        // pending_replies_ (usb-adb). Run before standalone CANCELED so endpoints without
+        // EndpointInspect can still verify standalone CANCELED + IO_NOT_PRESENT without sleeps.
+        let before_batch_metrics =
+            wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await;
+        let (before_depth, before_queue_calls) = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&addr).unwrap();
+            let ep_state = ep.state.lock();
+            (ep_state.requests.len(), ep_state.queue_requests_calls)
+        };
+        let sent_sizes = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&addr).unwrap();
+            ep.complete_batch(&[(Err(Status::CANCELED), 0), (Err(Status::IO_REFUSED), 0)])
+        };
+        assert_eq!(sent_sizes.len(), 2, "Expected 2 requests available for batched completion");
+
+        match wait_for_requeue_or_buffered_inspect(
+            mock,
+            addr,
+            before_queue_calls,
+            before_batch_metrics.as_ref().map(|m| m.pending_processing),
+            allows_buffered_error_replies,
+            2,
+            "mixed batch [ZX_ERR_CANCELED, ZX_ERR_IO_REFUSED]",
+        )
+        .await
+        {
+            CompletionOutcome::Requeued => {
+                if let Some(ref before) = before_batch_metrics {
+                    let after = wait_for_failed_bytes_rx_at_least(
+                        addr,
+                        is_in,
+                        expects_bulk_out_inspect,
+                        before.failed_bytes_rx + sent_sizes[1],
+                        "mixed batch [ZX_ERR_CANCELED, ZX_ERR_IO_REFUSED]",
+                    )
+                    .await;
+                    assert_eq!(
+                        after.in_flight,
+                        before.in_flight - 1,
+                        "Endpoint 0x{:02x} mixed batch [CANCELED, IO_REFUSED] did not drop CANCELED and re-queue IO_REFUSED (in_flight {} -> {})",
+                        addr,
+                        before.in_flight,
+                        after.in_flight
+                    );
+                    assert_eq!(
+                        after.failed_bytes_rx,
+                        before.failed_bytes_rx + sent_sizes[1],
+                        "EndpointInspect failed_bytes_rx did not increment by {} on mixed batch [CANCELED, IO_REFUSED]",
+                        sent_sizes[1]
+                    );
+                }
+                let after_batch_depth = {
+                    let state = mock.state.lock();
+                    state.endpoints.get(&addr).unwrap().state.lock().requests.len()
+                };
+                assert_eq!(
+                    after_batch_depth,
+                    before_depth - 1,
+                    "Endpoint 0x{:02x} mixed batch [CANCELED, IO_REFUSED] did not drop CANCELED and re-queue IO_REFUSED",
+                    addr
+                );
+            }
+            CompletionOutcome::Buffered(after_batch_pending_proc) => {
+                let after_batch_depth = {
+                    let state = mock.state.lock();
+                    state.endpoints.get(&addr).unwrap().state.lock().requests.len()
+                };
+                assert_eq!(
+                    after_batch_depth,
+                    before_depth - 2,
+                    "Endpoint 0x{:02x} mixed batch [CANCELED, IO_REFUSED] unexpected depth",
+                    addr
+                );
+                assert_eq!(
+                    after_batch_pending_proc,
+                    before_batch_metrics.unwrap().pending_processing + 2,
+                    "Endpoint 0x{:02x} mixed batch [CANCELED, IO_REFUSED] unexpected rx_pending_processing",
+                    addr
+                );
+            }
+        }
+
+        // 2. Transient error OnCompletion(ZX_ERR_IO_REFUSED).
+        let before_refused_metrics =
+            wait_for_out_metrics(addr, is_in, expects_bulk_out_inspect).await;
+        let (before_refused_depth, before_refused_queue_calls) = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&addr).unwrap();
+            let ep_state = ep.state.lock();
+            (ep_state.requests.len(), ep_state.queue_requests_calls)
+        };
+        let req_buf_size = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&addr).unwrap();
+            ep.complete_next(Err(Status::IO_REFUSED), 0).expect("Expected request for IO_REFUSED")
+        };
+
+        match wait_for_requeue_or_buffered_inspect(
+            mock,
+            addr,
+            before_refused_queue_calls,
+            before_refused_metrics.as_ref().map(|m| m.pending_processing),
+            allows_buffered_error_replies,
+            1,
+            "ZX_ERR_IO_REFUSED",
+        )
+        .await
+        {
+            CompletionOutcome::Requeued => {
+                let after_refused_depth = {
+                    let state = mock.state.lock();
+                    state.endpoints.get(&addr).unwrap().state.lock().requests.len()
+                };
+                assert_eq!(
+                    after_refused_depth, before_refused_depth,
+                    "Endpoint 0x{:02x} did not maintain ring depth after re-queuing ZX_ERR_IO_REFUSED",
+                    addr
+                );
+                if let Some(ref before) = before_refused_metrics {
+                    let after = wait_for_failed_bytes_rx_at_least(
+                        addr,
+                        is_in,
+                        expects_bulk_out_inspect,
+                        before.failed_bytes_rx + req_buf_size,
+                        "ZX_ERR_IO_REFUSED",
+                    )
+                    .await;
+                    assert_eq!(
+                        after.failed_bytes_rx,
+                        before.failed_bytes_rx + req_buf_size,
+                        "EndpointInspect failed_bytes_rx did not increment by {} on ZX_ERR_IO_REFUSED",
+                        req_buf_size
+                    );
+                }
+            }
+            CompletionOutcome::Buffered(after_refused_pending_proc) => {
+                let after_refused_depth = {
+                    let state = mock.state.lock();
+                    state.endpoints.get(&addr).unwrap().state.lock().requests.len()
+                };
+                assert_eq!(
+                    after_refused_depth,
+                    before_refused_depth - 1,
+                    "Endpoint 0x{:02x} unexpected depth after ZX_ERR_IO_REFUSED",
+                    addr
+                );
+                assert_eq!(
+                    after_refused_pending_proc,
+                    before_refused_metrics.unwrap().pending_processing + 1,
+                    "Endpoint 0x{:02x} unexpected rx_pending_processing after ZX_ERR_IO_REFUSED",
+                    addr
+                );
+            }
+        }
+
+        // Record queue_requests_calls before the non-requeuing checks (1a, 3, 4) so that
+        // post-deactivate_endpoints verification catches any delayed/async-task re-queues too.
+        let non_requeue_baseline_calls = {
+            let state = mock.state.lock();
+            state.endpoints.get(&addr).unwrap().state.lock().queue_requests_calls
+        };
+        expected_final_queue_calls.push((addr, non_requeue_baseline_calls));
+
+        // 1a. Standalone OnCompletion(ZX_ERR_CANCELED) must never re-queue or record failed_bytes_rx.
+        verify_non_requeuing_error_completion(
+            mock,
+            addr,
+            is_in,
+            expects_bulk_out_inspect,
+            allows_buffered_error_replies,
+            Status::CANCELED,
+            "ZX_ERR_CANCELED",
+        )
+        .await;
+
+        // 3. OnCompletion(ZX_ERR_BAD_STATE) on non-SourceSink endpoints must return to pool
+        // without re-queuing in a tight loop or incrementing failed_bytes_rx.
+        if !has_active_in_pump {
+            verify_non_requeuing_error_completion(
+                mock,
+                addr,
+                is_in,
+                expects_bulk_out_inspect,
+                allows_buffered_error_replies,
+                Status::BAD_STATE,
+                "ZX_ERR_BAD_STATE",
+            )
+            .await;
+        }
+
+        // 4. Disconnect OnCompletion(ZX_ERR_IO_NOT_PRESENT) must halt/return to pool without
+        // re-queuing in a tight loop or incrementing failed_bytes_rx.
+        verify_non_requeuing_error_completion(
+            mock,
+            addr,
+            is_in,
+            expects_bulk_out_inspect,
+            allows_buffered_error_replies,
+            Status::IO_NOT_PRESENT,
+            "ZX_ERR_IO_NOT_PRESENT",
+        )
+        .await;
+    }
+
+    deactivate_endpoints(mock, proxy).await;
+
+    for (addr, expected_calls) in expected_final_queue_calls {
+        let after_calls = {
+            let state = mock.state.lock();
+            state.endpoints.get(&addr).unwrap().state.lock().queue_requests_calls
+        };
+        assert_eq!(
+            after_calls, expected_calls,
+            "Endpoint 0x{:02x} unexpectedly re-queued after non-requeuing error completions",
+            addr
+        );
+    }
+}

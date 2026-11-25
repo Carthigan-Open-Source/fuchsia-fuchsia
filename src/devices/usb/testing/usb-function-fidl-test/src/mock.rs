@@ -246,6 +246,36 @@ impl MockEndpoint {
         Some(buf_size)
     }
 
+    pub fn complete_batch(&self, items: &[(Result<(), Status>, u64)]) -> Vec<u64> {
+        let mut completions = Vec::with_capacity(items.len());
+        let mut buf_sizes = Vec::with_capacity(items.len());
+        {
+            let mut state_lock = self.state.lock();
+            for &(status, transfer_size) in items {
+                if state_lock.requests.is_empty() {
+                    break;
+                }
+                let req = state_lock.requests.remove(0);
+                let buf_size = req
+                    .data
+                    .as_ref()
+                    .map(|regions| regions.iter().map(|r| r.size.unwrap_or(0)).sum())
+                    .unwrap_or(0);
+                buf_sizes.push(buf_size);
+                completions.push(fusb_endpoint::Completion {
+                    request: Some(req),
+                    status: Some(Status::result_into_raw(status)),
+                    transfer_size: Some(transfer_size),
+                    ..Default::default()
+                });
+            }
+        }
+        if !completions.is_empty() {
+            let _ = self.completion_tx.unbounded_send(completions);
+        }
+        buf_sizes
+    }
+
     pub fn cancel_all(&self) {
         self.complete_all_with_status(Status::CANCELED);
     }
