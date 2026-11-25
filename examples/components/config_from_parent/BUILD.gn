@@ -4,16 +4,9 @@
 
 assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
 
-import("//build/components.gni")
-
 group("config_from_parent") {
   deps = [
     "cpp",
     "rust",
   ]
-}
-
-group("hermetic_tests") {
-  testonly = true
-  deps = [ "integration_test:hermetic_tests" ]
 }

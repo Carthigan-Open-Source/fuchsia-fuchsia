@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "target_tests",
     tests = [
+        "//examples/components/config_from_parent/integration_test:tests",
         "//examples/components/dictionaries:dictionary-examples_test",
         "//examples/components/dynamic:tests_test",
         "//examples/components/echo/cpp:tests",

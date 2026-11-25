@@ -25,7 +25,6 @@ group("hermetic_tests") {
   testonly = true
   deps = [
     "config:hermetic_tests",
-    "config_from_parent:hermetic_tests",
     "dictionaries:hermetic_tests",
     "echo:hermetic_tests",
     "reverser:tests",

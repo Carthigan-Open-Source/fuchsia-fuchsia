@@ -20,7 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "bin",
     srcs = ["main.cc"],
-    gn_output_name = "config_from_parent_example_cpp",
     deps = [
         ":example_config",
         "//sdk/lib/async-loop:async-loop-cpp",
