@@ -120,6 +120,15 @@ class DefaultFrameScheduler final : public FrameScheduler {
   std::pair<zx::time, zx::time> ComputePresentationAndWakeupTimesForTargetTime(
       const zx::time& requested_presentation_time, bool schedule_asap) const;
 
+  // Returns the latest known presented or in-flight target presentation time (`zx::time(0)` before
+  // any frame has been presented or launched).
+  zx::time LastOrInFlightPresentTime() const;
+
+  // Cancels any pending frame wakeup whose target VSync now violates `min_frame_interval` after a
+  // late presentation. Reads `last_actual_presentation_time_` without re-posting, so callers must
+  // reset `in_flight_target_presentation_time_` first and re-request all pending wakeup reasons.
+  void CancelPendingWakeupIfViolatesMinFrameInterval();
+
   // Executes updates that are scheduled up to and including a given presentation time.
   bool ApplyUpdates(zx::time target_presentation_time, zx::time latched_time,
                     uint64_t frame_number);
@@ -191,6 +200,10 @@ class DefaultFrameScheduler final : public FrameScheduler {
   bool force_render_next_frame_ = false;
   zx::time wakeup_time_;
   zx::time next_target_presentation_time_;
+  // Updated by `MaybeRenderFrame()` and `HandleFramePresented()`, and read by
+  // `LastOrInFlightPresentTime()` to enforce `min_frame_interval`.
+  zx::time last_actual_presentation_time_ = zx::time(0);
+  std::optional<zx::time> in_flight_target_presentation_time_;
   const std::unique_ptr<FramePredictor> frame_predictor_;
 
   // The async task that wakes up to start rendering.

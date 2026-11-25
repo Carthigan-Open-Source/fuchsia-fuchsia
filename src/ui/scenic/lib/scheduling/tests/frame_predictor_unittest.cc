@@ -460,5 +460,101 @@ TEST(FramePredictor, SnapRequestedPresentationTime) {
   }
 }
 
+TEST(FramePredictor, ComputeEarliestAllowedPresentTime) {
+  const zx::time base = ms_to_time(10);
+  constexpr zx::duration kTeInterval = zx::msec(4);
+  constexpr zx::duration kMinFrameInterval = zx::msec(8);
+
+  EXPECT_EQ(FramePredictor::ComputeEarliestAllowedPresentTime(zx::time(0), kTeInterval,
+                                                              kMinFrameInterval),
+            zx::time(0));
+  EXPECT_EQ(
+      FramePredictor::ComputeEarliestAllowedPresentTime(base, zx::duration(0), kMinFrameInterval),
+      zx::time(0));
+  EXPECT_EQ(FramePredictor::ComputeEarliestAllowedPresentTime(base, kTeInterval, kTeInterval),
+            zx::time(0));
+  EXPECT_EQ(FramePredictor::ComputeEarliestAllowedPresentTime(base, kTeInterval, zx::msec(2)),
+            zx::time(0));
+  EXPECT_EQ(FramePredictor::ComputeEarliestAllowedPresentTime(base, kTeInterval, kMinFrameInterval),
+            ms_to_time(16));
+}
+
+TEST(FramePredictor, EnforcesMinFrameIntervalAndShiftsTeParityAfterLatePresent) {
+  ConstantFramePredictor predictor(/*static_vsync_offset=*/zx::msec(2));
+  constexpr zx::duration kTeInterval = zx::msec(4);
+  constexpr zx::duration kMinFrameInterval = zx::msec(8);
+
+  // Steady-state 120Hz on 240Hz TE grid: previous frame presented on even tick 8ms.
+  // At now = 9ms, next TE tick 12ms is only 4ms away (< 8ms `min_frame_interval`), so prediction
+  // must target even tick 16ms.
+  {
+    const PredictedTimes steady = predictor.GetPrediction({
+        .now = ms_to_time(9),
+        .requested_presentation_time = zx::time(0),
+        .last_vsync_time = ms_to_time(8),
+        .vsync_interval = kTeInterval,
+        .min_frame_interval = kMinFrameInterval,
+        .last_present_time = ms_to_time(8),
+    });
+    EXPECT_EQ(steady.presentation_time, ms_to_time(16));
+    EXPECT_EQ(steady.latch_point_time, ms_to_time(14));
+  }
+
+  // Late frame slips by 1 TE tick onto odd tick 12ms (`last_present_time = 12ms`).
+  // Next prediction at now = 13ms must shift onto odd tick 20ms rather than colliding with even
+  // tick 16ms.
+  {
+    const PredictedTimes shifted = predictor.GetPrediction({
+        .now = ms_to_time(13),
+        .requested_presentation_time = zx::time(0),
+        .last_vsync_time = ms_to_time(12),
+        .vsync_interval = kTeInterval,
+        .min_frame_interval = kMinFrameInterval,
+        .last_present_time = ms_to_time(12),
+    });
+    EXPECT_EQ(shifted.presentation_time, ms_to_time(20));
+    EXPECT_EQ(shifted.latch_point_time, ms_to_time(18));
+  }
+
+  // 120Hz (`8,333,333 ns`) on both `4,166,666 ns` and `4,166,667 ns` 240Hz TE grids, including
+  // sub-half-VSync timestamp jitter (`+50us` on `last_present_time` or `-500us` on
+  // `last_vsync_time`), still lands on tick #2 rather than slipping to tick #3 (80Hz).
+  for (const zx::duration k240HzPeriod : {zx::nsec(4'166'666), zx::nsec(4'166'667)}) {
+    constexpr zx::duration k120HzMinInterval = zx::nsec(8'333'333);
+    const zx::time base = zx::time(10'000'000);
+
+    const PredictedTimes zero_jitter = predictor.GetPrediction({
+        .now = base + zx::msec(1),
+        .requested_presentation_time = zx::time(0),
+        .last_vsync_time = base,
+        .vsync_interval = k240HzPeriod,
+        .min_frame_interval = k120HzMinInterval,
+        .last_present_time = base,
+    });
+    EXPECT_EQ(zero_jitter.presentation_time, base + (k240HzPeriod * 2));
+
+    const PredictedTimes present_jitter = predictor.GetPrediction({
+        .now = base + zx::msec(1),
+        .requested_presentation_time = zx::time(0),
+        .last_vsync_time = base,
+        .vsync_interval = k240HzPeriod,
+        .min_frame_interval = k120HzMinInterval,
+        .last_present_time = base + zx::usec(50),
+    });
+    EXPECT_EQ(present_jitter.presentation_time, base + (k240HzPeriod * 2));
+
+    const zx::time jittered_vsync = base + k240HzPeriod - zx::usec(500);
+    const PredictedTimes vsync_jitter = predictor.GetPrediction({
+        .now = jittered_vsync + zx::usec(100),
+        .requested_presentation_time = zx::time(0),
+        .last_vsync_time = jittered_vsync,
+        .vsync_interval = k240HzPeriod,
+        .min_frame_interval = k120HzMinInterval,
+        .last_present_time = base,
+    });
+    EXPECT_EQ(vsync_jitter.presentation_time, jittered_vsync + k240HzPeriod);
+  }
+}
+
 }  // namespace test
 }  // namespace scheduling

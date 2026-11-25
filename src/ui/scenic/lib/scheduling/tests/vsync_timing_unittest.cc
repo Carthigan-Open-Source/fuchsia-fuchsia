@@ -13,6 +13,7 @@ TEST(VsyncTimingTest, DefaultsTo60HzIntervalAndZeroTimestamp) {
   VsyncTiming timing;
   EXPECT_EQ(timing.last_vsync_time(), zx::time(0));
   EXPECT_EQ(timing.vsync_interval(), zx::nsec(16'666'667));
+  EXPECT_EQ(timing.min_frame_interval(), zx::nsec(16'666'667));
 }
 
 TEST(VsyncTimingTest, UpdatesIntervalImmediatelyWithoutSmoothingLag) {
@@ -44,6 +45,32 @@ TEST(VsyncTimingTest, MedianFiltersEmpiricalMeasurementsOnFixedRateDisplays) {
   timing.AddVsyncInterval(kTrueOscillatorPeriod + zx::msec(3));
   timing.AddVsyncInterval(kTrueOscillatorPeriod - zx::msec(3));
   EXPECT_EQ(timing.vsync_interval(), kTrueOscillatorPeriod);
+  EXPECT_EQ(timing.min_frame_interval(), kTrueOscillatorPeriod);
+}
+
+TEST(VsyncTimingTest, ScalesMinFrameIntervalByMinVsyncMultiple) {
+  VsyncTiming timing;
+  timing.set_vsync_interval(zx::nsec(4'000'000));
+  timing.set_min_vsync_multiple(2);
+  EXPECT_EQ(timing.vsync_interval(), zx::nsec(4'000'000));
+  EXPECT_EQ(timing.min_frame_interval(), zx::nsec(8'000'000));
+
+  for (int i = 0; i < 3; ++i) {
+    timing.AddVsyncInterval(zx::nsec(4'200'000));
+  }
+  EXPECT_EQ(timing.vsync_interval(), zx::nsec(4'200'000));
+  EXPECT_EQ(timing.min_frame_interval(), zx::nsec(8'400'000));
+}
+
+TEST(VsyncTimingTest, MinVsyncMultipleIsOrderIndependent) {
+  VsyncTiming timing;
+  timing.set_min_vsync_multiple(2);
+  timing.set_vsync_interval(zx::msec(4));
+  EXPECT_EQ(timing.vsync_interval(), zx::msec(4));
+  EXPECT_EQ(timing.min_frame_interval(), zx::msec(8));
+
+  timing.set_min_vsync_multiple(1);
+  EXPECT_EQ(timing.min_frame_interval(), zx::msec(4));
 }
 
 TEST(VsyncTimingTest, SetVsyncIntervalSeedsMedianWindowAgainstTwoOutliers) {

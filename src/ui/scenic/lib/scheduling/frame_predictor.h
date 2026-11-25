@@ -30,6 +30,12 @@ struct PredictionRequest {
   zx::time requested_presentation_time;
   zx::time last_vsync_time;
   zx::duration vsync_interval;
+  // Minimum interval between consecutive presented frames. Has no effect when `<= vsync_interval`
+  // (including the default of zero), and is assumed to be an integer multiple of `vsync_interval`.
+  zx::duration min_frame_interval = zx::duration(0);
+  // Presentation time of the most recent presented or in-flight frame, or `zx::time(0)` when no
+  // frame has been presented.
+  zx::time last_present_time = zx::time(0);
 };
 
 // Interface for performing frame predictions. Predicts viable presentation times
@@ -39,15 +45,15 @@ class FramePredictor {
  public:
   virtual ~FramePredictor() = default;
 
-  // Computes the target presentation time for
-  // |request.requested_presentation_time|, and a latch-point that is early
-  // enough to apply one update and render a frame, in order to hit the
+  // Computes the target presentation time for `request.requested_presentation_time`, and a
+  // latch-point that is early enough to apply one update and render a frame in order to hit the
   // predicted presentation time.
   //
-  // Both |PredictedTimes.latch_point_time| and
-  // |PredictedTimes.presentation_time| are guaranteed to be after
-  // |request.now|. |PredictedTimes.presentation_time| is guaranteed to be later
-  // than or equal to |request.requested_presentation_time|.
+  // Both `PredictedTimes.latch_point_time` and `PredictedTimes.presentation_time` are guaranteed to
+  // be after `request.now`. `PredictedTimes.presentation_time` is guaranteed to be later than or
+  // equal to `request.requested_presentation_time`, and lands on or after the VSync tick nearest
+  // `request.last_present_time + request.min_frame_interval` (within half a VSync of jitter
+  // tolerance), where `request.last_present_time` may be an in-flight frame's target.
   virtual PredictedTimes GetPrediction(PredictionRequest request) const = 0;
 
   // Used by the client to report a measured render duration. The render
@@ -88,6 +94,15 @@ class FramePredictor {
   static zx::time SnapRequestedPresentationTime(zx::time requested_presentation_time,
                                                 zx::time last_vsync_time,
                                                 zx::duration vsync_interval);
+
+  // Computes the pre-projection `min_vsync_time` floor
+  // (`last_present_time + min_frame_interval - vsync_interval / 2`) for `ComputeNextVsyncTime()` or
+  // grid-aligned target comparisons on discrete TE-grid VRR panels. Returns `zx::time(0)` when
+  // `last_present_time <= zx::time(0)`, `vsync_interval <= zx::duration(0)`, or
+  // `min_frame_interval <= vsync_interval`.
+  static zx::time ComputeEarliestAllowedPresentTime(zx::time last_present_time,
+                                                    zx::duration vsync_interval,
+                                                    zx::duration min_frame_interval);
 };
 
 }  // namespace scheduling

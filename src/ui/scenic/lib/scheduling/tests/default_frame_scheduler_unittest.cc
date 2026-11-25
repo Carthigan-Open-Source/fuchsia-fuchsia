@@ -14,6 +14,7 @@
 #include <gmock/gmock.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
+#include "src/ui/scenic/lib/scheduling/constant_frame_predictor.h"
 #include "src/ui/scenic/lib/scheduling/windowed_frame_predictor.h"
 
 namespace scheduling::test {
@@ -1192,6 +1193,289 @@ TEST_F(FrameSchedulerTest, NotifyExpectedPresentGatesOnScheduleAsap) {
                                        zx::nsec(16'666'666), /*schedule_asap=*/true);
   ASSERT_EQ(forwarded_hints.size(), 1u);
   EXPECT_EQ(forwarded_hints[0], std::make_pair(zx::time(200'000'000), zx::nsec(16'666'666)));
+}
+
+void DeliverPresent(std::optional<FramePresentedCallback>& pending_present_cb, zx::time render_done,
+                    zx::time actual_present) {
+  ASSERT_TRUE(pending_present_cb.has_value());
+  auto cb = std::move(*pending_present_cb);
+  pending_present_cb.reset();
+  cb(Timestamps{.render_done_time = render_done, .actual_presentation_time = actual_present});
+}
+
+// Configures `vsync_timing` for a 240Hz-like 4ms TE grid with 2x (8ms) `min_frame_interval` and
+// initializes a `DefaultFrameScheduler` with a 2ms constant render offset.
+std::unique_ptr<DefaultFrameScheduler> CreateVrrFastTeScheduler(
+    const std::shared_ptr<VsyncTiming>& vsync_timing, RenderScheduledFrame render_fn) {
+  vsync_timing->set_vsync_interval(zx::msec(4));
+  vsync_timing->set_min_vsync_multiple(2);
+  vsync_timing->set_last_vsync_time(zx::time(0));
+
+  auto scheduler = std::make_unique<DefaultFrameScheduler>(
+      std::make_unique<ConstantFramePredictor>(/*static_vsync_offset=*/zx::msec(2)));
+  scheduler->Initialize(
+      vsync_timing,
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {}, /*render_scheduled_frame=*/std::move(render_fn));
+  return scheduler;
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_EnforcesMinFrameIntervalAndShiftsTeParityOnLatePresent) {
+  constexpr SessionId kSessionId1 = 1;
+  constexpr SessionId kSessionId2 = 2;
+
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = CreateVrrFastTeScheduler(
+      vsync_timing_, [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // `GetFuturePresentationInfos` must space predicted VRR slots by `min_frame_interval` (8ms),
+  // not raw `vsync_interval` (4ms).
+  const auto future_infos = vrr_scheduler->GetFuturePresentationInfos(zx::msec(25));
+  ASSERT_GE(future_infos.size(), 3u);
+  EXPECT_EQ(future_infos[0].presentation_time, zx::time(0) + zx::msec(4));
+  EXPECT_EQ(future_infos[1].presentation_time, zx::time(0) + zx::msec(12));
+  EXPECT_EQ(future_infos[2].presentation_time, zx::time(0) + zx::msec(20));
+
+  // Session 1 schedules for even tick 8ms; Session 2 schedules for the subsequent valid frame.
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(8), {kSessionId1, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(12), {kSessionId2, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+
+  // Frame 1 wakes at 6ms targeting even tick 8ms, and arms Frame 2's wakeup for 14ms (targeting
+  // even tick 16ms = 8ms + 8ms, skipping illegal 12ms).
+  RunLoopUntil(zx::time(0) + zx::msec(6));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + zx::msec(8));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(14));
+
+  // While Frame 1 (`8ms`) is in flight at `6ms`, `GetFuturePresentationInfos()` must start at
+  // `16ms` (latch `14ms`), not the forbidden `12ms` TE tick.
+  {
+    const auto in_flight_infos = vrr_scheduler->GetFuturePresentationInfos(zx::msec(20));
+    ASSERT_FALSE(in_flight_infos.empty());
+    EXPECT_EQ(in_flight_infos[0].presentation_time, zx::time(0) + zx::msec(16));
+    EXPECT_EQ(in_flight_infos[0].latch_point, zx::time(0) + zx::msec(14));
+  }
+
+  // Frame 1 misses 8ms and actually presents 1 TE tick late on odd tick 12ms.
+  RunLoopUntil(zx::time(0) + zx::msec(12));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(12));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(10), zx::time(0) + zx::msec(12));
+
+  // Frame 2's armed wakeup must cancel 14ms (target 16ms) and shift to 18ms (target odd tick
+  // 20ms = 12ms + 8ms), and `GetFuturePresentationInfos()` must reflect the shifted parity.
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(18));
+  {
+    const auto late_infos = vrr_scheduler->GetFuturePresentationInfos(zx::msec(20));
+    ASSERT_FALSE(late_infos.empty());
+    EXPECT_EQ(late_infos[0].presentation_time, zx::time(0) + zx::msec(20));
+    EXPECT_EQ(late_infos[0].latch_point, zx::time(0) + zx::msec(18));
+  }
+  RunLoopUntil(zx::time(0) + zx::msec(18));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(20));
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_IdleAndLatePresentForceRenderScheduling) {
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = CreateVrrFastTeScheduler(
+      vsync_timing_, [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // After idle VSyncs (`last_vsync_time = 40ms`), `ForceRenderFrame()` (`schedule_asap`) must
+  // target `last_vsync_time + 4ms` (`44ms`), never the past `last_vsync_time` (`40ms`).
+  RunLoopUntil(zx::time(0) + zx::msec(41));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(40));
+  vrr_scheduler->ForceRenderFrame();
+  RunLoopUntil(zx::time(0) + zx::msec(41));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + zx::msec(44));
+
+  // While Frame 1 (`44ms`) is still in flight (`last_frame_is_presented_ == true`), queue another
+  // `ForceRenderFrame()` (no pending session updates) right before Frame 1's late presentation
+  // callback arrives at `48ms`. It targets `52ms` with an immediate `48ms` wakeup. After Frame 1
+  // presents late at `48ms`, cancelling the armed `52ms` target must re-arm the forced render at
+  // `48ms` targeting `56ms` instead of keeping `52ms` or stranding `force_render_next_frame_`.
+  RunLoopUntil(zx::time(0) + zx::msec(48));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(44));
+  vrr_scheduler->ForceRenderFrame();
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(48));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(48));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(46), zx::time(0) + zx::msec(48));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(48));
+  RunLoopUntil(zx::time(0) + zx::msec(48));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(56));
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_OnTimeJitterPreservesWakeupAndScheduleAsapRules) {
+  constexpr SessionId kSessionId1 = 1;
+  constexpr SessionId kSessionId2 = 2;
+
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = CreateVrrFastTeScheduler(
+      vsync_timing_, [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // Frame 1 targets 8ms; Frame 2 is armed for 14ms (target 16ms).
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(8), {kSessionId1, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(12), {kSessionId2, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopUntil(zx::time(0) + zx::msec(6));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + zx::msec(8));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(14));
+
+  // Frame 1 presents on time with +50us jitter: wakeup at 14ms (target 16ms) must be preserved (not
+  // cancelled to 20ms).
+  RunLoopUntil(zx::time(0) + zx::msec(8) + zx::usec(50));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(8) + zx::usec(50));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(7),
+                 zx::time(0) + zx::msec(8) + zx::usec(50));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(14));
+
+  // 1) After Frame 2 presents at 16ms, a `schedule_asap` `Present(0)` at 17ms wakes immediately at
+  //    17ms targeting `earliest_allowed_vsync_time` (24ms, skipping forbidden 20ms).
+  RunLoopUntil(zx::time(0) + zx::msec(14));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(16));
+  RunLoopUntil(zx::time(0) + zx::msec(16));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(16));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(15), zx::time(0) + zx::msec(16));
+
+  RunLoopUntil(zx::time(0) + zx::msec(17));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0), {kSessionId1, 2},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(17));
+  RunLoopUntil(zx::time(0) + zx::msec(17));
+  ASSERT_EQ(rendered_targets.size(), 3u);
+  EXPECT_EQ(rendered_targets[2], zx::time(0) + zx::msec(24));
+
+  // 2) After Frame 3 presents at 24ms, a future `schedule_asap` request past
+  //    `earliest_allowed_vsync_time` (36ms > 32ms) at 25ms still paces wakeup to 1ms after the
+  //    preceding TE tick (33ms) rather than waking immediately at 25ms.
+  RunLoopUntil(zx::time(0) + zx::msec(24));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(24));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(23), zx::time(0) + zx::msec(24));
+  RunLoopUntil(zx::time(0) + zx::msec(25));
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(36), {kSessionId1, 3},
+                                          /*squashable=*/true, /*schedule_asap=*/true);
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(33));
+  RunLoopUntil(zx::time(0) + zx::msec(33));
+  ASSERT_EQ(rendered_targets.size(), 4u);
+  EXPECT_EQ(rendered_targets[3], zx::time(0) + zx::msec(36));
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_InFlightLatchedRecoveryWakesImmediatelyForFullBudget) {
+  constexpr SessionId kSessionId1 = 1;
+  constexpr SessionId kSessionId2 = 2;
+
+  // 4ms TE grid with 2x (8ms) `min_frame_interval` and `frame_preparation_duration = 5ms`
+  // (> `vsync_interval`), modeling GPU workloads on a 240Hz TE / 120Hz VRR panel.
+  vsync_timing_->set_vsync_interval(zx::msec(4));
+  vsync_timing_->set_min_vsync_multiple(2);
+  vsync_timing_->set_last_vsync_time(zx::time(0));
+
+  std::vector<zx::time> rendered_targets;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler = std::make_unique<DefaultFrameScheduler>(
+      std::make_unique<ConstantFramePredictor>(/*static_vsync_offset=*/zx::msec(5)));
+  vrr_scheduler->Initialize(
+      vsync_timing_,
+      /*update_sessions=*/[](auto&, auto) {},
+      /*on_cpu_work_done=*/[]() {},
+      /*on_frame_presented=*/[](auto, auto) {},
+      /*render_scheduled_frame=*/
+      [&](auto, zx::time presentation_time, FramePresentedCallback cb) {
+        rendered_targets.push_back(presentation_time);
+        pending_present_cb = std::move(cb);
+      });
+
+  // Frame 1 wakes at 3ms targeting 8ms; Frame 2 is armed for 11ms (target 16ms).
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(8), {kSessionId1, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(12), {kSessionId2, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopUntil(zx::time(0) + zx::msec(3));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+  EXPECT_EQ(rendered_targets[0], zx::time(0) + zx::msec(8));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(11));
+
+  // Frame 2 wakes at 11ms while Frame 1 is still in flight, latching updates and setting
+  // `last_frame_is_presented_ = false` without starting a second render.
+  RunLoopUntil(zx::time(0) + zx::msec(11));
+  ASSERT_EQ(rendered_targets.size(), 1u);
+
+  // Frame 1 presents 1 TE tick late at 12ms. `HandleFramePresented()` must resume the latched
+  // frame immediately at 12ms (targeting 20ms) so it keeps the full 8ms render headroom rather
+  // than delaying wakeup to 17ms (which would leave only 3ms < 5ms).
+  RunLoopUntil(zx::time(0) + zx::msec(12));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(12));
+  DeliverPresent(pending_present_cb, zx::time(0) + zx::msec(11), zx::time(0) + zx::msec(12));
+  EXPECT_EQ(vrr_scheduler->next_wakeup(), zx::time(0) + zx::msec(12));
+  RunLoopUntil(zx::time(0) + zx::msec(12));
+  ASSERT_EQ(rendered_targets.size(), 2u);
+  EXPECT_EQ(rendered_targets[1], zx::time(0) + zx::msec(20));
+}
+
+TEST_F(FrameSchedulerTest, VrrFastTeGrid_SynchronousCallbackAndDroppedFrameClearInFlightTarget) {
+  constexpr SessionId kSessionId1 = 1;
+  constexpr SessionId kSessionId2 = 2;
+
+  bool sync_complete_next = true;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  auto vrr_scheduler =
+      CreateVrrFastTeScheduler(vsync_timing_, [&](auto, zx::time, FramePresentedCallback cb) {
+        if (sync_complete_next) {
+          sync_complete_next = false;
+          // Emulate a synthetic synchronous callback completing before `++frame_number_`.
+          const zx::time now = Now();
+          cb(Timestamps{.render_done_time = now, .actual_presentation_time = now});
+        } else {
+          pending_present_cb = std::move(cb);
+        }
+      });
+
+  // Schedule a future frame targeting `12ms`, waking at `10ms` and completing synchronously at
+  // `actual_presentation_time = 10ms < 12ms`. `in_flight_target_presentation_time_` must be
+  // cleared so subsequent predictions are constrained by `10ms` (earliest `16ms`), not `12ms`
+  // (`20ms`).
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(12), {kSessionId1, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopUntil(zx::time(0) + zx::msec(10));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(8));
+  {
+    const auto infos = vrr_scheduler->GetFuturePresentationInfos(zx::msec(20));
+    ASSERT_FALSE(infos.empty());
+    EXPECT_EQ(infos[0].presentation_time, zx::time(0) + zx::msec(16));
+  }
+
+  // Schedule a second frame targeting `24ms` and drop it asynchronously (`kTimeDropped`).
+  // `in_flight_target_presentation_time_` must be cleared so `GetFuturePresentationInfos()` is not
+  // pinned to `24ms + 8ms = 32ms`.
+  vrr_scheduler->ScheduleUpdateForSession(zx::time(0) + zx::msec(24), {kSessionId2, 1},
+                                          /*squashable=*/true, /*schedule_asap=*/false);
+  RunLoopUntil(zx::time(0) + zx::msec(22));
+  vsync_timing_->set_last_vsync_time(zx::time(0) + zx::msec(20));
+  DeliverPresent(pending_present_cb, kTimeDropped, kTimeDropped);
+  {
+    const auto infos = vrr_scheduler->GetFuturePresentationInfos(zx::msec(20));
+    ASSERT_FALSE(infos.empty());
+    EXPECT_EQ(infos[0].presentation_time, zx::time(0) + zx::msec(24));
+  }
 }
 
 }  // namespace

@@ -26,6 +26,37 @@ static void RemoveSessionIdFromMap(scheduling::SessionId session_id,
   map->erase(start, end);
 }
 
+// Computes `(target_vsync_time, wakeup_time)` for a `schedule_asap` request. Projects
+// `earliest_allowed_vsync_time` onto the grid at or after `now` (so an idle gap or VRR
+// self-refresh does not leave the target in the past) and at or after
+// `earliest_allowed_present_time`. Wakes immediately when targeting `earliest_allowed_vsync_time`
+// because VRR display drivers hold configs submitted while the previous frame's transfer is still
+// in flight across `min_frame_interval`, preserving full render headroom (including
+// `!last_frame_is_presented_` recovery for frames taking longer than `vsync_interval`). Only when
+// a future `requested_presentation_time` skips past `earliest_allowed_vsync_time` does this pace
+// wakeup 1ms after the preceding VSync boundary instead of consulting `FramePredictor`, so
+// updates cannot be latched early and presented on an earlier tick.
+std::pair<zx::time, zx::time> ComputeAsapPresentationAndWakeupTimes(
+    zx::time now, zx::time requested_presentation_time, zx::time last_vsync_time,
+    zx::duration vsync_interval, zx::time earliest_allowed_present_time) {
+  const zx::time earliest_allowed_vsync_time = scheduling::FramePredictor::ComputeNextVsyncTime(
+      last_vsync_time, vsync_interval,
+      std::max({now, last_vsync_time + vsync_interval, earliest_allowed_present_time}));
+  if (requested_presentation_time <= earliest_allowed_vsync_time) {
+    // Although `earliest_allowed_vsync_time` is projected at or after `now`, kernel CPU scheduling
+    // delays or uncalibrated VSync timings might still result in it being in the past. Pick the
+    // earlier time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
+    return std::make_pair(earliest_allowed_vsync_time, std::min(now, earliest_allowed_vsync_time));
+  }
+
+  constexpr zx::duration kPostVsyncMargin = zx::msec(1);
+  const zx::time target_vsync_time = scheduling::FramePredictor::ComputeNextVsyncTime(
+      last_vsync_time, vsync_interval, requested_presentation_time);
+  const zx::time wakeup_time =
+      std::clamp(target_vsync_time - vsync_interval + kPostVsyncMargin, now, target_vsync_time);
+  return std::make_pair(target_vsync_time, wakeup_time);
+}
+
 }  // namespace
 
 namespace scheduling {
@@ -95,47 +126,38 @@ void DefaultFrameScheduler::ForceRenderFrame() {
   RequestFrame(zx::time(0), /*schedule_asap=*/true);
 }
 
+zx::time DefaultFrameScheduler::LastOrInFlightPresentTime() const {
+  if (in_flight_target_presentation_time_.has_value()) {
+    return std::max(last_actual_presentation_time_, *in_flight_target_presentation_time_);
+  }
+  return last_actual_presentation_time_;
+}
+
 std::pair<zx::time, zx::time> DefaultFrameScheduler::ComputePresentationAndWakeupTimesForTargetTime(
     const zx::time& requested_presentation_time, bool schedule_asap) const {
   const zx::time& last_vsync_time = vsync_timing_->last_vsync_time();
   const zx::duration& vsync_interval = vsync_timing_->vsync_interval();
+  const zx::duration min_frame_interval = vsync_timing_->min_frame_interval();
+  const zx::time last_present_time = LastOrInFlightPresentTime();
   FX_DCHECK(vsync_interval.get() >= 0);
   FX_DCHECK(last_vsync_time.get() >= 0);
   const zx::time& now = zx::time(async_now(dispatcher_));
 
   if (schedule_asap) {
-    // If the client requested a future time, we should respect it. We only want to schedule ASAP
-    // if the requested time is effectively "now" (i.e. within the current vsync interval), or
-    // explicitly 0. Project `next_vsync_time` onto the VSync grid at or after `now` so idle gaps
-    // or VRR self-refresh periods (where `now > last_vsync_time + vsync_interval`) do not leave
-    // the target in the past.
-    const zx::time next_vsync_time = FramePredictor::ComputeNextVsyncTime(
-        last_vsync_time, vsync_interval, std::max(now, last_vsync_time + vsync_interval));
-    if (requested_presentation_time <= next_vsync_time) {
-      // We target scheduling the frame as soon as possible, i.e. "now". Although `next_vsync_time`
-      // is projected at or after `now`, kernel CPU scheduling delays or uncalibrated VSync timings
-      // might still result in `new_target_presentation_time` being in the past. We pick the earlier
-      // time to avoid violating the `DCHECK` invariant in `ApplyUpdates()`.
-      return std::make_pair(next_vsync_time, std::min(now, next_vsync_time));
-    }
-
-    // For a future `schedule_asap` target (e.g., 60 fps / VRR pacing on a 120 Hz TE display),
-    // wake 1ms after the preceding VSync boundary instead of consulting `FramePredictor`.
-    // That avoids presenting early on the preceding VSync (if `FramePredictor`'s predicted
-    // duration exceeds `vsync_interval`) while maximizing render headroom for `target_vsync_time`.
-    constexpr zx::duration kPostVsyncMargin = zx::msec(1);
-    const zx::time target_vsync_time = FramePredictor::ComputeNextVsyncTime(
-        last_vsync_time, vsync_interval, requested_presentation_time);
-    const zx::time wakeup_time =
-        std::clamp(target_vsync_time - vsync_interval + kPostVsyncMargin, now, target_vsync_time);
-    return std::make_pair(target_vsync_time, wakeup_time);
+    const zx::time earliest_allowed_present_time =
+        FramePredictor::ComputeEarliestAllowedPresentTime(last_present_time, vsync_interval,
+                                                          min_frame_interval);
+    return ComputeAsapPresentationAndWakeupTimes(now, requested_presentation_time, last_vsync_time,
+                                                 vsync_interval, earliest_allowed_present_time);
   }
 
   const PredictedTimes& times =
       frame_predictor_->GetPrediction({.now = now,
                                        .requested_presentation_time = requested_presentation_time,
                                        .last_vsync_time = last_vsync_time,
-                                       .vsync_interval = vsync_interval});
+                                       .vsync_interval = vsync_interval,
+                                       .min_frame_interval = min_frame_interval,
+                                       .last_present_time = last_present_time});
 
   return std::make_pair(times.presentation_time, times.latch_point_time);
 }
@@ -332,6 +354,7 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
   inspect_frame_number_.Set(frame_number);
 
   force_render_next_frame_ = false;
+  in_flight_target_presentation_time_ = target_presentation_time;
 
   // Render the frame.
   render_scheduled_frame_(frame_number, target_presentation_time, std::move(on_presented_callback));
@@ -417,6 +440,8 @@ std::vector<FuturePresentationInfo> DefaultFrameScheduler::GetFuturePresentation
 
   // We assume this value is constant, at least for the near future.
   request.vsync_interval = vsync_timing_->vsync_interval();
+  request.min_frame_interval = vsync_timing_->min_frame_interval();
+  request.last_present_time = LastOrInFlightPresentTime();
   FX_DCHECK(request.last_vsync_time.get() >= 0);
   FX_DCHECK(request.vsync_interval.get() >= 0);
 
@@ -432,6 +457,7 @@ std::vector<FuturePresentationInfo> DefaultFrameScheduler::GetFuturePresentation
     PredictedTimes times = frame_predictor_->GetPrediction(request);
     infos.push_back(
         {.latch_point = times.latch_point_time, .presentation_time = times.presentation_time});
+    request.last_present_time = times.presentation_time;
 
     // The new now time is one tick after the returned latch point. This ensures uniqueness in the
     // results we give to the client since we know we cannot schedule a frame for a latch point in
@@ -457,6 +483,21 @@ std::vector<FuturePresentationInfo> DefaultFrameScheduler::GetFuturePresentation
 
   ZX_DEBUG_ASSERT(infos.size() >= 1);
   return infos;
+}
+
+void DefaultFrameScheduler::CancelPendingWakeupIfViolatesMinFrameInterval() {
+  if (!frame_render_task_.is_pending()) {
+    return;
+  }
+  const zx::time earliest_allowed_present_time = FramePredictor::ComputeEarliestAllowedPresentTime(
+      last_actual_presentation_time_, vsync_timing_->vsync_interval(),
+      vsync_timing_->min_frame_interval());
+  if (next_target_presentation_time_ < earliest_allowed_present_time) {
+    // The frame presented later than targeted, so the pending wakeup's target VSync would violate
+    // `min_frame_interval`. Cancel explicitly instead of calling `RequestFrame()`, because
+    // `RequestFrame()` only replaces a pending wakeup with an earlier one.
+    frame_render_task_.Cancel();
+  }
 }
 
 void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time render_start_time,
@@ -491,9 +532,17 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
     last_successful_target_presentation_time_ = target_presentation_time;
   }
 
+  // At most one frame is ever in flight; clear unconditionally to cover dropped frames and any
+  // callback invoked before `MaybeRenderFrame()` increments `frame_number_`.
+  in_flight_target_presentation_time_.reset();
+
   if (timestamps.actual_presentation_time == kTimeDropped) {
     TRACE_INSTANT("gfx", "FrameDropped", TRACE_SCOPE_PROCESS, "frame_number", frame_number);
   } else {
+    // Skipped frames report `now`, which conservatively constrains the next real frame by
+    // `min_frame_interval`.
+    last_actual_presentation_time_ = timestamps.actual_presentation_time;
+    CancelPendingWakeupIfViolatesMinFrameInterval();
     if (TRACE_CATEGORY_ENABLED("gfx")) {
       // Log trace data..
       zx::duration target_vs_actual =
@@ -517,12 +566,15 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
 
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
-  if (!last_frame_is_presented_ || render_continuously_) {
+  if (!last_frame_is_presented_ || render_continuously_ || force_render_next_frame_) {
     // `!last_frame_is_presented_` means `MaybeRenderFrame` already woke up at its scheduled time
     // and latched updates, skipping `RenderScheduledFrame` only because the previous frame was
-    // still in flight. Render that already-latched frame immediately now that the display is free;
+    // still in flight. Render that already-latched frame (or a pending `ForceRenderFrame()`, whose
+    // wakeup `CancelPendingWakeupIfViolatesMinFrameInterval()` may have just cancelled with no
+    // session request to re-arm it) at the earliest allowed VSync now that the display is free;
     // otherwise (`render_continuously_`), pace the next empty frame via `FramePredictor`.
-    RequestFrame(zx::time(0), /*schedule_asap=*/!last_frame_is_presented_);
+    RequestFrame(zx::time(0),
+                 /*schedule_asap=*/!last_frame_is_presented_ || force_render_next_frame_);
   }
   // Schedule next frame if any unhandled presents are left.
   HandleNextFrameRequest();

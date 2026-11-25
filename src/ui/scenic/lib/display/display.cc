@@ -179,6 +179,14 @@ Display::Display(WireDisplayId id, const WireDisplayMode& mode, uint32_t width_i
 
   if (vsync_period_ > zx::duration(0)) {
     vsync_timing_->set_vsync_interval(vsync_period_);
+    if (vrr_config_.has_value() && vrr_config_->min_frame_interval().has_value() &&
+        *vrr_config_->min_frame_interval() > vsync_period_.get()) {
+      // Discrete TE-grid VRR panels express `min_frame_interval` as an integer multiple of
+      // `vsync_period` (modulo 1ns millihertz rounding).
+      const int64_t multiple =
+          DivideRoundHalfUp(*vrr_config_->min_frame_interval(), vsync_period_.get());
+      vsync_timing_->set_min_vsync_multiple(std::max<int64_t>(1, multiple));
+    }
   }
 }
 

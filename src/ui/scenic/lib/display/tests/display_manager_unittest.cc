@@ -404,6 +404,7 @@ TEST_F(DisplayManagerMockTest, SelectPreferredModeWithVariableRefreshRate) {
             kPreferredMode.refresh_rate_millihertz);
   EXPECT_EQ(default_display->vsync_period(), zx::nsec(8'489'396));
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::nsec(8'489'396));
   ASSERT_TRUE(default_display->vrr_config().has_value());
   EXPECT_EQ(default_display->vrr_config()->min_frame_interval(), 8'489'396);
 
@@ -438,6 +439,7 @@ TEST_F(DisplayManagerMockTest, VrrDisplayTracksDriftViaBoundedMultiplesAndMedian
       BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominalVsyncPeriod, zx::msec(10));
   ASSERT_NE(default_display, nullptr);
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::msec(10));
 
   zx::time_monotonic t(10'000'000);
   SendVrrVsync(t);
@@ -498,12 +500,14 @@ TEST_F(DisplayManagerMockTest, VrrDisplayTracksDriftViaBoundedMultiplesAndMedian
   constexpr zx::duration kStep2Period = zx::nsec(5'500'000);
   AdvanceVrrVsync(t, kStep2Period * 2, /*count=*/3);
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kStep2Period);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::msec(11));
 
   constexpr zx::duration kShiftedVsyncPeriod = zx::nsec(5'600'000);
   for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
     AdvanceVrrVsync(t, kShiftedVsyncPeriod * k);
   }
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kShiftedVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::nsec(11'200'000));
 
   // A single 12ms interval (`12ms / 2 = 6ms`) outlier followed by a normal sample is filtered out
   // by the 5-sample median window.
@@ -564,6 +568,19 @@ TEST_F(DisplayManagerMockTest, Vrr240HzDisplayTracksDownwardDriftWithoutClamping
   // Out-of-band fast glitches (< 80% of nominal) are ignored.
   AdvanceVrrVsync(t, zx::nsec(3'000'000), /*count=*/3);
   EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kFaster240HzPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), kFaster240HzPeriod * 2);
+}
+
+TEST_F(DisplayManagerMockTest, VrrOmittedMinFrameIntervalUsesNominalRefreshPeriodMultiple) {
+  // Omit `VrrConfig.min_frame_interval` on a 120Hz mode with a rounded-up 240Hz TE period
+  // (`4,166,667 ns`): `Display` falls back to `NominalRefreshPeriod(mode)` (`8,333,333 ns`) and
+  // rounds half-up to `2x` (`1.9999998`, whereas truncation would disable VRR enforcement at `1x`).
+  constexpr zx::duration kNominal240HzPeriod = zx::nsec(4'166'667);
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominal240HzPeriod);
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal240HzPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), kNominal240HzPeriod * 2);
 }
 
 TEST_F(DisplayManagerMockTest, VrrDisplayWithUnsetPeriodSkipsEmpiricalCalibration) {
