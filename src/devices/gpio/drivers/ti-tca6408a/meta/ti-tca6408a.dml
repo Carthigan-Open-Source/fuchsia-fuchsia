@@ -21,18 +21,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "ti,tca6408a" },
-                    {
-                        rules: {
-                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.ti.platform.BIND_PLATFORM_DEV_VID.TI",
-                            "fuchsia.BIND_PLATFORM_DEV_DID": "fuchsia.ti.platform.BIND_PLATFORM_DEV_DID.TCA6408A",
-                        },
-                    },
-                ],
-            },
+            bind: { compat: "ti,tca6408a" },
         },
     ],
     expose: [

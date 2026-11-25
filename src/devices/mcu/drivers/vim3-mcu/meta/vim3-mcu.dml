@@ -19,16 +19,7 @@
         },
         {
             name: "mcu",
-            bind: {
-                one_of: [
-                    { compat: "khadas,vim3-mcu" },
-                    {
-                        vid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_VID.KHADAS",
-                        pid: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_PID.VIM3",
-                        did: "fuchsia.khadas.platform.BIND_PLATFORM_DEV_DID.VIM3_MCU",
-                    },
-                ],
-            },
+            bind: { compat: "khadas,vim3-mcu" },
         },
     ],
     expose: [

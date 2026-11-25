@@ -68,17 +68,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "amlogic,pwm-regulator" },
-                    {
-                        banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.PWM_VREG",
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,pwm-regulator" },
         },
         {
             name: "gpio-init-0",

@@ -30,17 +30,7 @@
         },
         {
             name: "pdev",
-            bind: {
-                one_of: [
-                    { compat: "amlogic,meson-g12a-dwmac" },
-                    {
-                        protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                        vid: "fuchsia.designware.platform.BIND_PLATFORM_DEV_VID.DESIGNWARE",
-                        did: "fuchsia.designware.platform.BIND_PLATFORM_DEV_DID.ETH_MAC",
-                        rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
-                    },
-                ],
-            },
+            bind: { compat: "amlogic,meson-g12a-dwmac" },
         },
     ],
     expose: [

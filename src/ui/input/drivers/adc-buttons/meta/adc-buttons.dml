@@ -66,19 +66,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { compat: "fuchsia,adc-buttons" },
-                    {
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.ADC_BUTTONS",
-                        rules: {
-                            "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
-                            "fuchsia.BIND_PLATFORM_DEV_VID": "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                            "fuchsia.BIND_PLATFORM_DEV_PID": "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        },
-                    },
-                ],
-            },
+            bind: { compat: "fuchsia,adc-buttons" },
         },
         {
             name: "adc-0",

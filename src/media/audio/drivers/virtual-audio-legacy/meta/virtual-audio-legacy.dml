@@ -7,15 +7,6 @@
     program: {
         compat: "driver/virtual-audio-legacy-driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            one_of: [
-                { compat: "fuchsia,virtual-audio-legacy" },
-                {
-                    vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                    pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                    did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.VIRTUAL_AUDIO_LEGACY",
-                },
-            ],
-        },
+        bind: { compat: "fuchsia,virtual-audio-legacy" },
     },
 }

@@ -28,19 +28,7 @@
                             interface: "fuchsia.pci.serial.usb.BIND_PCI_INTERFACE.XHCI",
                         },
                     },
-                    {
-                        compat: "generic-xhci",
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.DEVICETREE",
-                    },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        pid: "fuchsia.platform.BIND_PLATFORM_DEV_PID.GENERIC",
-                        did: [
-                            "0x02",
-                            "fuchsia.platform.BIND_PLATFORM_DEV_DID.XHCI",
-                        ],
-                    },
+                    { compat: "generic-xhci" },
                 ],
             },
         },
