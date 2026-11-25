@@ -155,19 +155,26 @@ impl Drop for CachedBlob {
     }
 }
 
+struct OpeningState {
+    root_hash: [u8; 32],
+    event: Arc<event_listener::Event>,
+    verifier: Option<ReadSizedMerkleVerifier>,
+}
+
 enum BlobState {
     // The blob is actively opening: extents are being registered with Fxfs and the pager VMO is
     // being created. Concurrent requests wait on `event`. Early Merkle leaves delivered by the
     // driver are placed directly into `verifier`.
-    Opening {
-        root_hash: [u8; 32],
-        event: Arc<event_listener::Event>,
-        verifier: Option<ReadSizedMerkleVerifier>,
-    },
+    Opening(Box<OpeningState>),
     // The blob's pager-backed VMO is created and cached. Eviction is triggered when all client
     // child VMOs are closed (`ZX_VMO_ZERO_CHILDREN`).
     Ready(Arc<CachedBlob>),
 }
+
+// `OpeningState` is boxed because `BlobState::Opening` is transient while nearly all entries in
+// `CacheState::blob_states_by_key` are steady-state `Ready(Arc<CachedBlob>)` values; keeping
+// `BlobState` to two pointer words avoids bloating every hash table slot.
+const _: () = assert!(std::mem::size_of::<BlobState>() == 2 * std::mem::size_of::<usize>());
 
 pub(crate) struct ActiveRecording {
     // Blobs opened by external clients during the active recording window.
@@ -278,47 +285,47 @@ impl PendingEntry {
             fasync::EHandle::local().register_receiver(zero_children_receiver);
         let pages_supplied = AtomicBitVec::new(page_size().align_up_to_blocks(size));
 
-        let (cached, event) = {
-            let mut state = self.cache.state.lock();
-            let (root_hash, event, verifier) = match state.blob_states_by_key.remove(&self.key) {
-                Some(BlobState::Opening { root_hash, event, verifier }) => {
-                    (root_hash, event, verifier)
+        let (cached, event) =
+            {
+                let mut state = self.cache.state.lock();
+                let OpeningState { root_hash, event, verifier } =
+                    match state.blob_states_by_key.remove(&self.key) {
+                        Some(BlobState::Opening(opening)) => *opening,
+                        _ => {
+                            unreachable!(
+                                "Blob for key {} was unexpectedly not in Opening state",
+                                self.key
+                            )
+                        }
+                    };
+
+                let merkle_verifier = OnceLock::new();
+                if let Some(verifier) = verifier {
+                    let _ = merkle_verifier.set(verifier);
                 }
-                _ => {
-                    unreachable!("Blob for key {} was unexpectedly not in Opening state", self.key)
+
+                let cached = Arc::new(CachedBlob {
+                    vmo,
+                    root_hash,
+                    cache: Arc::downgrade(&self.cache),
+                    vmo_key: self.key,
+                    len: size,
+                    registration: zero_children_registration,
+                    merkle_verifier,
+                    pages_supplied,
+                });
+
+                cached.registration.receiver().blob.set(Arc::downgrade(&cached)).expect(
+                    "Failed to bind CachedBlob to ZeroChildrenReceiver: already initialized",
+                );
+
+                state.blob_states_by_key.insert(self.key, BlobState::Ready(cached.clone()));
+                if let Some(recording) = state.recording.as_mut() {
+                    recording.hash_by_key.insert(self.key, Hash::from(root_hash));
                 }
+
+                (cached, event)
             };
-
-            let merkle_verifier = OnceLock::new();
-            if let Some(verifier) = verifier {
-                let _ = merkle_verifier.set(verifier);
-            }
-
-            let cached = Arc::new(CachedBlob {
-                vmo,
-                root_hash,
-                cache: Arc::downgrade(&self.cache),
-                vmo_key: self.key,
-                len: size,
-                registration: zero_children_registration,
-                merkle_verifier,
-                pages_supplied,
-            });
-
-            cached
-                .registration
-                .receiver()
-                .blob
-                .set(Arc::downgrade(&cached))
-                .expect("Failed to bind CachedBlob to ZeroChildrenReceiver: already initialized");
-
-            state.blob_states_by_key.insert(self.key, BlobState::Ready(cached.clone()));
-            if let Some(recording) = state.recording.as_mut() {
-                recording.hash_by_key.insert(self.key, Hash::from(root_hash));
-            }
-
-            (cached, event)
-        };
 
         cached.wait_for_zero_children();
         event.notify(usize::MAX);
@@ -333,10 +340,11 @@ impl Drop for PendingEntry {
             match state.blob_states_by_key.get(&self.key) {
                 // If the blob committed successfully, there is nothing to roll back.
                 Some(BlobState::Ready(_)) => return,
-                Some(BlobState::Opening { .. }) => {
-                    if let Some(BlobState::Opening { root_hash, event, .. }) =
+                Some(BlobState::Opening(_)) => {
+                    if let Some(BlobState::Opening(opening)) =
                         state.blob_states_by_key.remove(&self.key)
                     {
+                        let OpeningState { root_hash, event, .. } = *opening;
                         state.keys_by_hash.remove(&root_hash);
                         event
                     } else {
@@ -680,7 +688,7 @@ impl Cache {
     fn is_merkle_initialized(&self, key: u64) -> bool {
         let state = self.state.lock();
         match state.blob_states_by_key.get(&key) {
-            Some(BlobState::Opening { verifier, .. }) => verifier.is_some(),
+            Some(BlobState::Opening(opening)) => opening.verifier.is_some(),
             Some(BlobState::Ready(blob)) => blob.merkle_verifier.get().is_some(),
             None => false,
         }
@@ -733,8 +741,8 @@ impl Cache {
                     }
                     return Ok(CacheLookup::Ready(child));
                 }
-                Some(BlobState::Opening { event, .. }) => {
-                    return Ok(CacheLookup::Pending(event.listen()));
+                Some(BlobState::Opening(opening)) => {
+                    return Ok(CacheLookup::Pending(opening.event.listen()));
                 }
                 None => unreachable!("keys_by_hash pointed to non-existent key {key}"),
             }
@@ -743,9 +751,14 @@ impl Cache {
         let event = Arc::new(event_listener::Event::new());
         let key = state.generate_key();
         state.keys_by_hash.insert(*identifier, key);
-        state
-            .blob_states_by_key
-            .insert(key, BlobState::Opening { root_hash: *identifier, event, verifier: None });
+        state.blob_states_by_key.insert(
+            key,
+            BlobState::Opening(Box::new(OpeningState {
+                root_hash: *identifier,
+                event,
+                verifier: None,
+            })),
+        );
         Ok(CacheLookup::Missing(PendingEntry { cache: self.clone(), key }))
     }
 
@@ -1135,15 +1148,15 @@ impl delivery::DeliveryQueueProvider for Cache {
 
         let mut state = self.state.lock();
         match state.blob_states_by_key.get_mut(&key) {
-            Some(BlobState::Opening { root_hash, verifier, .. }) => {
-                if verifier.is_some() {
+            Some(BlobState::Opening(opening)) => {
+                if opening.verifier.is_some() {
                     log::warn!(key;
                         "RegisterBlob received for blob but it is already initialized"
                     );
                     return Ok(());
                 }
-                *verifier = Some(Self::create_merkle_verifier(
-                    root_hash,
+                opening.verifier = Some(Self::create_merkle_verifier(
+                    &opening.root_hash,
                     key,
                     hashes.into_boxed_slice(),
                     read_alignment,
@@ -1264,7 +1277,7 @@ impl BlobPagerAndVerifier {
                             None
                         }
                     }
-                    BlobState::Opening { .. } => None,
+                    BlobState::Opening(_) => None,
                 })
                 .collect();
             let mut evicted = Vec::with_capacity(unreferenced_keys.len());
@@ -2063,7 +2076,7 @@ mod tests {
         {
             let state = pager_and_verifer.cache.state.lock();
             assert_eq!(state.keys_by_hash.get(identifier), Some(&1));
-            assert!(matches!(state.blob_states_by_key.get(&1), Some(BlobState::Opening { .. })));
+            assert!(matches!(state.blob_states_by_key.get(&1), Some(BlobState::Opening(_))));
         }
 
         // Simulate a failed create_vmo (future abort drops execution context)
@@ -2141,7 +2154,7 @@ mod tests {
             let state = pager_and_verifier.cache.state.lock();
             assert!(matches!(
                 state.keys_by_hash.get(&hash).and_then(|k| state.blob_states_by_key.get(k)),
-                Some(BlobState::Opening { .. })
+                Some(BlobState::Opening(_))
             ));
         }
 
