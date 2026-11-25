@@ -24,7 +24,6 @@ group("drivers") {
 fuchsia_driver_dml("init-test-dml") {
   dml = "meta/init-test.dml"
   driver_name = "init-test"
-  golden_cml = "meta/component.cml"
 }
 
 driver_bind_rules("bind") {

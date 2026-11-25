@@ -18,7 +18,6 @@ fuchsia_driver_dml("ddk-lifecycle-test-dml") {
   testonly = true
   dml = "meta/ddk-lifecycle-test.dml"
   driver_name = "ddk-lifecycle-test"
-  golden_bind = "meta/test-lifecycle.bind"
 }
 
 driver_bind_rules("test-lifecycle-bind") {

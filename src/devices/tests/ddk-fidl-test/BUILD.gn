@@ -10,7 +10,6 @@ import("//build/test.gni")
 fuchsia_driver_dml("fidl-wire-driver-dml") {
   dml = "meta/fidl-wire-driver.dml"
   driver_name = "fidl-wire-driver"
-  golden_bind = "meta/ddk-fidl.bind"
 }
 
 driver_bind_rules("ddk-fidl-bind") {
@@ -48,7 +47,6 @@ fuchsia_driver_component("fidl-wire-driver") {
 fuchsia_driver_dml("fidl-async-wire-driver-dml") {
   dml = "meta/fidl-async-wire-driver.dml"
   driver_name = "fidl-async-wire-driver"
-  golden_bind = "meta/ddk-fidl-async.bind"
 }
 
 driver_bind_rules("ddk-fidl-async-bind") {

@@ -14,7 +14,6 @@ import("//build/test.gni")
 fuchsia_driver_dml("root-dml") {
   dml = "meta/root.dml"
   driver_name = "root"
-  golden_cml = "meta/component.cml"
 }
 
 driver_bind_rules("bind") {

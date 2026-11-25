@@ -7,7 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("target-dml") {
   dml = "meta/target.dml"
   driver_name = "target"
-  golden_bind = "target.bind"
 }
 
 driver_bind_rules("bind") {

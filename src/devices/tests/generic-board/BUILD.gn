@@ -10,7 +10,6 @@ import("//build/drivers/dml.gni")
 fuchsia_driver_dml("generic-board-dml") {
   dml = "meta/generic-board.dml"
   driver_name = "generic-board"
-  golden_bind = "generic-board.bind"
 }
 
 driver_bind_rules("generic-board-bind") {

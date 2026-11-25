@@ -9,7 +9,6 @@ fuchsia_driver_dml("hang-on-stop-dml") {
   testonly = true
   dml = "meta/hang-on-stop.dml"
   driver_name = "hang-on-stop"
-  golden_bind = "meta/hang_on_stop.bind"
 }
 
 driver_bind_rules("hang_on_stop_bind") {

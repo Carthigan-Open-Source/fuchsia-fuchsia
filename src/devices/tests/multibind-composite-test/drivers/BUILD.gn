@@ -33,7 +33,6 @@ fuchsia_driver_dml("spec-composite-2-dml") {
 fuchsia_driver_dml("root-driver-dml") {
   dml = "meta/root-driver.dml"
   driver_name = "root-driver"
-  golden_cml = "meta/root.cml"
 }
 
 driver_bind_rules("root-driver-bind") {

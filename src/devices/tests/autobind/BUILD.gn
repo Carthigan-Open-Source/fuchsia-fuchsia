@@ -21,7 +21,6 @@ fuchsia_driver_dml("autobind-dml") {
   dml = "meta/autobind.dml"
   driver_name = "autobind"
   component_name = "test-autobind"
-  golden_cml = "meta/component.cml"
 }
 
 driver_bind_rules("bind") {

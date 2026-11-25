@@ -33,7 +33,6 @@ fidl("fuchsia.basicdriver.ctftest") {
 fuchsia_driver_dml("basic-driver-dml") {
   dml = "meta/basic-driver.dml"
   driver_name = "basic-driver"
-  golden_bind = "meta/basic.bind"
 }
 
 driver_bind_rules("bind") {

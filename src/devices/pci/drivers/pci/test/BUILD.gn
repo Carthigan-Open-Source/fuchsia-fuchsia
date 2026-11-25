@@ -98,7 +98,6 @@ fuchsia_driver_dml("pci_fake-dml") {
   dml = "meta/pci_fake.dml"
   driver_name = "pci_fake"
   component_name = "fake-bus-pci"
-  golden_bind = "driver/meta/fake_pci_bus_driver.bind"
 }
 
 driver_bind_rules("fake_pci_bus_driver_bind") {

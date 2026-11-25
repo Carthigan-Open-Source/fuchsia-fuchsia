@@ -25,7 +25,6 @@ fuchsia_driver_dml("init-test-dml") {
   dml = "meta/init-test.dml"
   driver_name = "init-test"
   component_name = "init-child-first"
-  golden_cml = "meta/component.cml"
 }
 
 driver_bind_rules("bind") {

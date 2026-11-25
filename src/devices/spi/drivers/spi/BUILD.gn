@@ -23,13 +23,8 @@ driver_bind_rules("spi_bind") {
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
-fuchsia_component_manifest("spi-manifest") {
-  component_name = "spi"
-  manifest = "meta/spi.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("spi-config") {
-  cm_label = ":spi-manifest"
+  cm_label = ":spi-dml_manifest"
 }
 
 group("tests") {

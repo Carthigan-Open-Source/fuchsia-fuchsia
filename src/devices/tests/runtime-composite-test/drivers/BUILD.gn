@@ -64,7 +64,6 @@ fuchsia_driver_component("root") {
 fuchsia_driver_dml("leaf-driver-dml") {
   dml = "meta/leaf-driver.dml"
   driver_name = "leaf-driver"
-  golden_cml = "meta/leaf.cml"
 }
 
 driver_bind_rules("leaf-driver-bind") {

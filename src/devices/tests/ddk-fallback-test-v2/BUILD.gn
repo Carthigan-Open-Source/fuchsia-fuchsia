@@ -15,7 +15,6 @@ group("tests") {
 fuchsia_driver_dml("ddk-fallback-test-driver-dml") {
   dml = "meta/ddk-fallback-test-driver.dml"
   driver_name = "ddk-fallback-test-driver"
-  golden_bind = "meta/test-driver.bind"
 }
 
 driver_bind_rules("test-driver-bind") {

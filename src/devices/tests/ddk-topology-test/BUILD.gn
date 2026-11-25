@@ -17,7 +17,6 @@ group("tests") {
 fuchsia_driver_dml("ddk-topology-test-driver-dml") {
   dml = "meta/ddk-topology-test-driver.dml"
   driver_name = "ddk-topology-test-driver"
-  golden_bind = "meta/test-driver.bind"
 }
 
 driver_bind_rules("ddk-topology-test-bind") {

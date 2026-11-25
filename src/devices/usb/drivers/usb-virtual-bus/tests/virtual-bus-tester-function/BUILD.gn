@@ -9,8 +9,6 @@ fuchsia_driver_dml("virtual-bus-tester-function-dml") {
   testonly = true
   dml = "meta/virtual-bus-tester-function.dml"
   driver_name = "virtual-bus-tester-function"
-  golden_cml = "meta/virtual-bus-tester-function-fidl.cml"
-  golden_bind = "meta/usb-virtual-bus-tester-function.bind"
 }
 
 driver_bind_rules("usb-virtual-bus-tester-function-bind") {

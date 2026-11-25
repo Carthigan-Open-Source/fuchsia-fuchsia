@@ -50,7 +50,6 @@ fuchsia_driver_dml("parent-dml") {
   testonly = true
   dml = "meta/parent.dml"
   driver_name = "parent"
-  golden_bind = "meta/parent-driver.bind"
 }
 
 driver_bind_rules("parent-driver-bind") {
@@ -89,7 +88,6 @@ fuchsia_driver_dml("child-dml") {
   testonly = true
   dml = "meta/child.dml"
   driver_name = "child"
-  golden_bind = "meta/child-driver.bind"
 }
 
 driver_bind_rules("child-driver-bind") {

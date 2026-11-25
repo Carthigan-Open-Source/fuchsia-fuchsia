@@ -11,8 +11,6 @@ fuchsia_driver_dml("aml-thermistor-dml") {
   dml = "meta/aml-thermistor.dml"
   driver_name = "aml-aml-thermistor"
   component_name = "aml-thermistor"
-  golden_cml = "meta/aml-thermistor.cml"
-  golden_bind = "meta/aml-thermistor.bind"
 }
 
 driver_bind_rules("aml-thermistor-bind") {

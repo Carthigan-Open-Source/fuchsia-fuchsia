@@ -21,7 +21,6 @@ fuchsia_driver_dml("nonbindable-dml") {
   dml = "meta/nonbindable.dml"
   driver_name = "nonbindable"
   component_name = "test-nonbindable"
-  golden_cml = "meta/component.cml"
 }
 
 driver_bind_rules("bind") {

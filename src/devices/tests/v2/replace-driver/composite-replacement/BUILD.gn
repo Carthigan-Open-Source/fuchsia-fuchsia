@@ -7,8 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("composite_replacement-dml") {
   dml = "meta/composite.dml"
   driver_name = "composite_replacement"
-  golden_cml = "meta/composite.cml"
-  golden_bind = "meta/composite.bind"
 }
 
 driver_bind_rules("bind") {

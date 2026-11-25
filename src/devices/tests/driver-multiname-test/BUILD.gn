@@ -56,7 +56,6 @@ fuchsia_driver_dml("parent_device-dml") {
   testonly = true
   dml = "meta/parent_device.dml"
   driver_name = "parent_device"
-  golden_cml = "meta/parent_device_component.cml"
 }
 
 driver_bind_rules("parent_device_bind") {

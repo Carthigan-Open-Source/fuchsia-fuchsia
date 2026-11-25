@@ -74,8 +74,6 @@ source_set("user_pci") {
 fuchsia_driver_dml("pci-dml") {
   dml = "meta/pci.dml"
   driver_name = "bus-pci"
-  golden_cml = "meta/pci.cml"
-  golden_bind = "meta/pci.bind"
 }
 
 driver_bind_rules("pci_bind") {

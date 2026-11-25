@@ -7,7 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("leaf-dml") {
   dml = "meta/leaf.dml"
   driver_name = "leaf"
-  golden_bind = "leaf.bind"
 }
 
 driver_bind_rules("bind") {

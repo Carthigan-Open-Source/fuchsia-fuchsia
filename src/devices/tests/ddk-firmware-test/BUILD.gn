@@ -25,7 +25,6 @@ fuchsia_driver_dml("ddk-firmware-test-driver-dml") {
   testonly = true
   dml = "meta/ddk-firmware-test-driver.dml"
   driver_name = "ddk-firmware-test-driver"
-  golden_bind = "meta/test-driver.bind"
 }
 
 driver_bind_rules("ddk-firmware-test-bind") {

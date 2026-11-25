@@ -11,7 +11,6 @@ import("//build/test.gni")
 fuchsia_driver_dml("ddk-fallback-test-dml") {
   dml = "meta/ddk-fallback-test.dml"
   driver_name = "ddk-fallback-test"
-  golden_bind = "meta/test-driver.bind"
 }
 
 fuchsia_driver_dml("ddk-not-fallback-test-dml") {

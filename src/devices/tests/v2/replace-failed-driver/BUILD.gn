@@ -9,13 +9,11 @@ import("//build/rust/rustc_test.gni")
 fuchsia_driver_dml("fail-to-start-dml") {
   dml = "meta/fail-to-start.dml"
   driver_name = "fail-to-start"
-  golden_bind = "meta/failer.bind"
 }
 
 fuchsia_driver_dml("fail-to-start-replacement-dml") {
   dml = "meta/fail-to-start-replacement.dml"
   driver_name = "fail-to-start-replacement"
-  golden_bind = "meta/failer-replacement.bind"
 }
 
 driver_bind_rules("bind") {

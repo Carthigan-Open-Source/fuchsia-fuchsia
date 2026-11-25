@@ -10,8 +10,6 @@ import("//build/test.gni")
 fuchsia_driver_dml("usb-hci-test-driver-dml") {
   dml = "meta/usb-hci-test-driver.dml"
   driver_name = "usb-hci-test-driver"
-  golden_cml = "meta/driver.cml"
-  golden_bind = "meta/usb_hci_test.bind"
 }
 
 driver_bind_rules("usb_hci_test_bind") {

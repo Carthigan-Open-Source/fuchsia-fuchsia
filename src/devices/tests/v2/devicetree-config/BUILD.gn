@@ -25,8 +25,6 @@ fuchsia_driver_dml("board-dml") {
   dml = "board.dml"
   driver_name = "board"
   component_name = "devicetree-config"
-  golden_cml = "board_driver.cml"
-  golden_bind = "board.bind"
 }
 
 driver_bind_rules("board_bind") {
@@ -62,8 +60,6 @@ fuchsia_driver_component("board_driver") {
 fuchsia_driver_dml("child_driver-dml") {
   dml = "child_driver.dml"
   driver_name = "child_driver"
-  golden_cml = "child_driver.cml"
-  golden_bind = "child.bind"
 }
 
 driver_bind_rules("child_driver_bind") {

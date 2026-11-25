@@ -7,7 +7,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("right_parent-dml") {
   dml = "meta/right_parent.dml"
   driver_name = "right_parent"
-  golden_bind = "right_parent.bind"
 }
 
 driver_bind_rules("bind") {

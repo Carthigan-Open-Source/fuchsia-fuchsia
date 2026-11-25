@@ -8,8 +8,6 @@ import("//build/drivers.gni")
 fuchsia_driver_dml("virtual-bus-tester-dml") {
   dml = "meta/virtual-bus-tester.dml"
   driver_name = "virtual-bus-tester"
-  golden_cml = "meta/virtual-bus-tester-fidl.cml"
-  golden_bind = "meta/usb-virtual-bus-tester.bind"
 }
 
 driver_bind_rules("usb-virtual-bus-tester-bind") {

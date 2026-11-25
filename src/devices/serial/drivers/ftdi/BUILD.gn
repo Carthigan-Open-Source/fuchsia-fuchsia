@@ -85,7 +85,6 @@ fuchsia_driver_package("package") {
 fuchsia_driver_dml("ftdi-fake-usb-dml") {
   dml = "meta/ftdi-fake-usb.dml"
   driver_name = "ftdi-fake-usb"
-  golden_bind = "meta/ftdi_function.bind"
 }
 
 driver_bind_rules("ftdi_function_bind") {

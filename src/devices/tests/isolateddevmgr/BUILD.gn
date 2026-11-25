@@ -12,7 +12,6 @@ fuchsia_driver_dml("isolateddevmgr-test-driver-dml") {
   testonly = true
   dml = "meta/isolateddevmgr-test-driver.dml"
   driver_name = "isolateddevmgr-test-driver"
-  golden_bind = "meta/metadata-test.bind"
 }
 
 driver_bind_rules("metadata-test-bind") {

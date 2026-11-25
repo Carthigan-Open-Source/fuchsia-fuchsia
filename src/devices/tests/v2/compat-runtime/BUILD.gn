@@ -67,7 +67,6 @@ fuchsia_driver_component("root") {
 fuchsia_driver_dml("v1-dml") {
   dml = "meta/v1.dml"
   driver_name = "v1"
-  golden_cml = "meta/leaf.cml"
 }
 
 driver_bind_rules("compat-runtime-v1-bind") {
