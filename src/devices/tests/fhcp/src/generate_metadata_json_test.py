@@ -64,7 +64,7 @@ class GenerateMetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             convert_to_final_dict(appendix_data, intermediate_data)
         self.assertEqual(
-            f"Did not find 'not_matching' in the tests.", str(ctx.exception)
+            "Did not find 'not_matching' in the tests.", str(ctx.exception)
         )
 
         intermediate_data[1]["id"] = identifier
@@ -75,7 +75,7 @@ class GenerateMetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             convert_to_final_dict(appendix_data, intermediate_data)
         self.assertEqual(
-            f"(\"The 'tags' field must have at least one tag of either 'fhcp-automated' or 'fhcp-manual'. Missing from:\", [])",
+            "(\"The 'tags' field must have at least one tag of either 'fhcp-automated' or 'fhcp-manual'. Missing from:\", [])",
             str(ctx.exception),
         )
 

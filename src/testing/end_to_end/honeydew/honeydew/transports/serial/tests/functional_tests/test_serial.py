@@ -49,7 +49,7 @@ class SerialTransportTests(fuchsia_base_test.FuchsiaBaseTest):
 
         asserts.assert_true(
             string_found,
-            f"Data not read within 10 seconds.",
+            "Data not read within 10 seconds.",
         )
 
     async def test_send_and_recv(self) -> None:

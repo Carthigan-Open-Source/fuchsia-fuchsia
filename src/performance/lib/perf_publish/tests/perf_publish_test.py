@@ -624,7 +624,7 @@ class CatapultConverterTest(unittest.TestCase):
             str(exception_context.exception),
         )
         self.assertIn(
-            f'Invalid test_suite field "fuchsia.device.invalid.benchmark":'
+            'Invalid test_suite field "fuchsia.device.invalid.benchmark":'
             ' the prefix "fuchsia.device." is reserved',
             str(exception_context.exception),
         )

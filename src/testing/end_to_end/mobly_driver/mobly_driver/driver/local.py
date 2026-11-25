@@ -137,11 +137,11 @@ class LocalDriver(base.BaseDriver):
 
         test_targets: List[str] = res.all_nodes
         if self._multi_device:
-            print(f"Multi-device: test with all discovered target(s).")
+            print("Multi-device: test with all discovered target(s).")
         elif not res.default_nodes:
-            print(f"No default target set: test with all discovered target(s).")
+            print("No default target set: test with all discovered target(s).")
         else:
-            print(f"Default target set: test with default target(s).")
+            print("Default target set: test with default target(s).")
             test_targets = res.default_nodes
 
         if len(test_targets) == 0:

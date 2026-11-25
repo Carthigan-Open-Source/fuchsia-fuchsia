@@ -60,7 +60,7 @@ def _default_decoder(cls: type, field_type: Any) -> Callable[[Any], Any]:
     origin = typing.get_origin(field_type)
     if origin is list or origin is abc.Sequence:
         inner_types = typing.get_args(field_type)
-        assert len(inner_types) == 1, f"Supports only list with one type"
+        assert len(inner_types) == 1, "Supports only list with one type"
         inner_decoder = _default_decoder(cls, inner_types[0])
         return lambda json_data: [inner_decoder(e) for e in json_data]
     # TODO(https://github.com/python/mypy/issues/21588): Use typing.Union

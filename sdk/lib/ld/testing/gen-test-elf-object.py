@@ -130,7 +130,7 @@ def main():
         # The same object.inc file can be reached more than once in a TU by
         # dint of being included in multiple test_elf_load_set() targets being
         # rolled up into a single test_elf_source_set().
-        args.object.write(f"#pragma once\n")
+        args.object.write("#pragma once\n")
         # Also, there can be more than one test_elf_object() target for the
         # same actual file, e.g. evaluated in different toolchains.  (This is
         # ideally avoided, since it repeats the work of this script.)
@@ -143,7 +143,7 @@ def main():
         args.object.write(f"    .build_id_hex = {c_str(build_id)},\n")
         if soname:
             args.object.write(f"    .soname = {c_str(soname)}_soname,\n")
-        args.object.write(f"    .load_segments = kTestElfLoadSegments<\n")
+        args.object.write("    .load_segments = kTestElfLoadSegments<\n")
         args.object.write(
             ",\n".join(
                 [f"        {segment}" for segment in gen_load_segments()]

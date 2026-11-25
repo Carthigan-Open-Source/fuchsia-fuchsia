@@ -633,7 +633,7 @@ class DapTestFramework:
         # 3. If there are still pending expectations, wait for up to 2 seconds for them to arrive
         if self.event_expectations:
             print(
-                f"Pending event expectations remain. Waiting up to 2 seconds for them to arrive..."
+                "Pending event expectations remain. Waiting up to 2 seconds for them to arrive..."
             )
             try:
                 async with asyncio.timeout(2.0):

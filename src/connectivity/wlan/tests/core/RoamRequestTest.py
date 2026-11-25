@@ -498,9 +498,9 @@ class RoamRequestTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 is_credential_rejected=False,
                 is_reconnect=False,
             ):
-                raise signals.TestError(f"Failed to connect to initial AP.")
+                raise signals.TestError("Failed to connect to initial AP.")
 
-            logger.info(f"Connect result: success.")
+            logger.info("Connect result: success.")
             if not txn_queue.empty():
                 raise signals.TestError(
                     "Unexpectedly received additional callback messages after connect result."

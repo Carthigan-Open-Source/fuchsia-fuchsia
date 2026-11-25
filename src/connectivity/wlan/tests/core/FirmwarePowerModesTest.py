@@ -134,7 +134,7 @@ class FirmwarePowerModesTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 logger.info(f"Ping succeeded: {ping_result.raw_output}")
             except Exception as e:
                 logger.error(f"{e}")
-                fail(f"Ping failed.")
+                fail("Ping failed.")
 
 
 if __name__ == "__main__":

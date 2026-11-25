@@ -145,7 +145,7 @@ def GenerateTestImageCArrayDeclaration(
                 # The following should not be recognized as vbmeta zbi item, as
                 # the value is not a zbi item.
                 "--prop",
-                f"zbi_vbmeta_arg_3:abc",
+                "zbi_vbmeta_arg_3:abc",
                 "--rollback_index",
                 f"{rollback_index}",
                 "--rollback_index_location",

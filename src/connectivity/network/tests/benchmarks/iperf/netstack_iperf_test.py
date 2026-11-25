@@ -284,7 +284,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             finally:
                 dir = pathlib.Path(self.test_case_path)
                 self._cleanup_iperf_tasks()
-                server.dump_output_to_file(dir / f"iperf_server.json")
+                server.dump_output_to_file(dir / "iperf_server.json")
         else:
             for message_size in MESSAGE_SIZES:
                 for flows in [1, 2, 4]:
@@ -351,7 +351,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             test_component_args=test_component_args,
             capture_output=False,
         )
-        result_files = [str(path) for path in dir.rglob(f"iperf_client_*.json")]
+        result_files = [str(path) for path in dir.rglob("iperf_client_*.json")]
         asserts.assert_equal(len(result_files), flows)
         for path in result_files:
             # We want only the last JSON object (starts with a line with
@@ -458,7 +458,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
         ]
 
         cmd_args = command_args + ["--port", str(LISTEN_PORT)]
-        result_path = os.path.join(output_dir, f"iperf_client.json")
+        result_path = os.path.join(output_dir, "iperf_client.json")
         await self._run_host_iperf3_command(cmd_args, result_path)
         return result_path
 

@@ -57,10 +57,10 @@ def main() -> int:
 
     if len(overrides) > 0:
         known_keys = sorted(known_keys)
-        print(f"\nERROR: Unknown config keys:")
+        print("\nERROR: Unknown config keys:")
         for key in overrides:
             print(f"\t* {key}")
-        print(f"\nValid keys for container config overrides:")
+        print("\nValid keys for container config overrides:")
         for key in known_keys:
             print(f"\t* {key}")
         return 1

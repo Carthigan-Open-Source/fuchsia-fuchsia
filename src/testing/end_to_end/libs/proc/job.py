@@ -83,7 +83,7 @@ class Result(CompletedProcess):
 
     def __repr__(self) -> str:
         if self.did_timeout:
-            prefix = f"Command timed out"
+            prefix = "Command timed out"
         else:
             prefix = f"Command exited with {self.exit_status}"
 

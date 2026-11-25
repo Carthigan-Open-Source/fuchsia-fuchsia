@@ -15,7 +15,7 @@ FUCHSIA_DIR = os.environ.get(
 
 RELATIVE_SCRIPT_PATH = os.path.relpath(__file__, FUCHSIA_DIR)
 
-MODULE_NOTICE_HEADER = f"""
+MODULE_NOTICE_HEADER = """
 /*
  * Copyright (C) 2021 The Android Open Source Project
  *

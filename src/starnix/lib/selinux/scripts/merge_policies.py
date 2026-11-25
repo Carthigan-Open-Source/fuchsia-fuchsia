@@ -178,7 +178,7 @@ def merge_text_policies(
 
     # Validate that no input lines attempted to create additional initial SIDs.
     if len(_filter_lines(input_lines, _INITIAL_SID_PATTERN)) != 0:
-        raise ValueError(f"Policy attempts to define new initial SIDS")
+        raise ValueError("Policy attempts to define new initial SIDS")
 
     # Fetch the initial SIDs defined by the Reference Policy.
     with open(initial_sids_path, mode="rt") as initial_sids_file:
@@ -194,7 +194,7 @@ def merge_text_policies(
         if regex == _INITIAL_SID_REGEX:
             # Validate that no input lines attempted to create additional initial SIDs.
             if len(matched_input_lines) != 0:
-                raise ValueError(f"Policy attempts to define new initial SIDS")
+                raise ValueError("Policy attempts to define new initial SIDS")
 
             # Put the SID definition lines in-place.
             matched_input_lines = _filter_lines(initial_sids_lines, matcher)

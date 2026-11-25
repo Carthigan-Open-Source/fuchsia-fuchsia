@@ -39,7 +39,7 @@ class CountryCodeTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         asserts.assert_equal(
             current_country_code,
             new_country_code,
-            f"Failed to set a new country code.",
+            "Failed to set a new country code.",
         )
 
         # Do not restore the original country code. Tests that require

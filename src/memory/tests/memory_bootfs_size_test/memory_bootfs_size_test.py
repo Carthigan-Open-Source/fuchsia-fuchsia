@@ -217,7 +217,7 @@ class PyHostTestWithLibTests(unittest.TestCase):
                         ARGS.far_tool,
                         "cat",
                         f"--archive={package_root_path}",
-                        f"--file=meta/contents",
+                        "--file=meta/contents",
                     ]
                 ).decode("utf-8")
                 for content in parse_package_manifest(package_root_manifest):
