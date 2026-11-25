@@ -108,7 +108,6 @@ idk_ffx_tool(
         "//src/sys:__subpackages__",
         "//src/tests/assembly:__subpackages__",
         "//src/tests/limited_netsvc/image:__pkg__",
-        "//tools/dupefinder/tests/e2e:__pkg__",
     ],
     deps = [
         ":ffx_assembly",

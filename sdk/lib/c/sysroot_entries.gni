@@ -245,7 +245,7 @@ foreach(variant, sysroot_variants) {
       _libc_unstripped = system_libc_unstripped
     } else if (variant == "heapdump") {
       # The heapdump variant only links
-      # //src/performance/memory/heapdump/instrumentation:autobind into
+      # //src/memory/heapdump/instrumentation:autobind into
       # executables (via executable_deps) and adds no C/C++ compiler flags,
       # while libc cannot link fdio/FIDL dependencies. Executables built under
       # heapdump still request PT_INTERP "heapdump/ld.so.1", so install the
