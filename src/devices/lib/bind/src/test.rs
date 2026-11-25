@@ -2,11 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::compiler::{SymbolTable, SymbolicInstructionInfo, compiler};
+use crate::compiler::{Symbol, SymbolTable, SymbolicInstructionInfo, compiler};
 use crate::debugger::device_specification::DeviceSpecification;
 use crate::debugger::offline_debugger::{self, debug_from_device_specification};
 use crate::errors::UserError;
 use crate::parser;
+use crate::parser::common::Value;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -71,7 +72,12 @@ impl TestSuite {
                 let bind_rules =
                     compiler::compile_bind(rules, libraries, false, false, false, false)
                         .map_err(TestError::CompilerError)?;
-                run_bind_test_specs(test_specs, &bind_rules.symbol_table, &bind_rules.instructions)
+                run_bind_test_specs(
+                    test_specs,
+                    &bind_rules.symbol_table,
+                    &bind_rules.instructions,
+                    None,
+                )
             }
             TestSpec::CompositeBind(test_specs) => {
                 run_composite_bind_test_specs(test_specs, rules, libraries)
@@ -122,10 +128,46 @@ fn validate_spec(input: &str, schema: &str) -> Result<serde_json::Value, TestErr
     Ok(spec)
 }
 
+fn has_mismatched_parent_name(
+    device_specification: &DeviceSpecification,
+    symbol_table: &SymbolTable,
+    expected_parent_name: &str,
+) -> bool {
+    for prop in &device_specification.properties {
+        let is_fuchsia_name = prop.key.to_string() == "fuchsia.NAME"
+            || matches!(
+                symbol_table.get(&prop.key),
+                Some(Symbol::Key(key, _)) if key == "fuchsia.NAME"
+            );
+        if !is_fuchsia_name {
+            continue;
+        }
+        let name_value = match &prop.value {
+            Value::StringLiteral(s) => Some(s.as_str()),
+            Value::Identifier(ident) => match symbol_table.get(ident) {
+                Some(Symbol::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            },
+            Value::NumericLiteral(_) | Value::BoolLiteral(_) => None,
+        };
+        if let Some(val) = name_value
+            && val != expected_parent_name
+        {
+            println!(
+                "Parent property fuchsia.NAME '{}' does not match composite parent name '{}'",
+                val, expected_parent_name
+            );
+            return true;
+        }
+    }
+    false
+}
+
 fn run_bind_test_specs<'a>(
     specs: &Vec<BindSpec>,
     symbol_table: &SymbolTable,
     instructions: &Vec<SymbolicInstructionInfo<'a>>,
+    expected_parent_name: Option<&str>,
 ) -> Result<bool, TestError> {
     println!("[----------]");
     for test in specs {
@@ -141,9 +183,14 @@ fn run_bind_test_specs<'a>(
             }
         }
 
-        let result =
+        let result = if let Some(parent_name) = expected_parent_name
+            && has_mismatched_parent_name(&device_specification, symbol_table, parent_name)
+        {
+            false
+        } else {
             debug_from_device_specification(symbol_table, instructions, device_specification)
-                .map_err(TestError::DebuggerError)?;
+                .map_err(TestError::DebuggerError)?
+        };
         match (&test.expected, result) {
             (ExpectedResult::Match, false) | (ExpectedResult::Abort, true) => {
                 println!("[  FAILED  ] {}", test.name);
@@ -192,6 +239,7 @@ fn run_composite_bind_test_specs(
             &parent_spec.tests,
             &composite_bind.symbol_table,
             parent_map.get(&parent_spec.parent).unwrap(),
+            Some(&parent_spec.parent),
         )? {
             println!("[  FAILED  ] {}", parent_spec.parent);
             println!("[==========]");
@@ -447,5 +495,75 @@ mod test {
             Err(TestError::CompositeParentMissing("tyrant".to_string())),
             test_suite.run(composite_bind_rules, &[])
         );
+    }
+
+    #[test]
+    fn test_composite_parent_fuchsia_name_parity() {
+        let composite_bind_rules = "composite flycatcher;
+            primary parent \"pewee\" {
+                fuchsia.BIND_PROTOCOL == 1;
+            }
+            parent \"phoebe\" {
+                fuchsia.BIND_PROTOCOL == 2;
+            }";
+
+        let test_suite = TestSuite::try_from(
+            r#"
+            [
+                {
+                    "parent": "pewee",
+                    "tests": [
+                        {
+                            "name": "MatchWithoutFuchsiaName",
+                            "expected": "match",
+                            "device": {
+                                "fuchsia.BIND_PROTOCOL": "1"
+                            }
+                        },
+                        {
+                            "name": "MatchWithMatchingFuchsiaName",
+                            "expected": "match",
+                            "device": {
+                                "fuchsia.BIND_PROTOCOL": "1",
+                                "fuchsia.NAME": "\"pewee\""
+                            }
+                        },
+                        {
+                            "name": "AbortWithMismatchedFuchsiaName",
+                            "expected": "abort",
+                            "device": {
+                                "fuchsia.BIND_PROTOCOL": "1",
+                                "fuchsia.NAME": "\"phoebe\""
+                            }
+                        }
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(Ok(true), test_suite.run(composite_bind_rules, &[]));
+
+        let mismatched_expect_match = TestSuite::try_from(
+            r#"
+            [
+                {
+                    "parent": "pewee",
+                    "tests": [
+                        {
+                            "name": "MismatchedNameShouldNotMatch",
+                            "expected": "match",
+                            "device": {
+                                "fuchsia.BIND_PROTOCOL": "1",
+                                "fuchsia.NAME": "\"wrong\""
+                            }
+                        }
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(Ok(false), mismatched_expect_match.run(composite_bind_rules, &[]));
     }
 }
