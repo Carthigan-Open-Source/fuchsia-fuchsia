@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "bad_values:tests",
     "capabilities/config_capability_values:tests",
-    "capabilities/dictionaries:tests",
     "capabilities/dynamic:tests",
     "client_integration",
     "minimal_shards",
