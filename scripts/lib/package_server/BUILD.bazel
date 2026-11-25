@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":package_server_test"],
+    visibility = ["//scripts:__pkg__"],
+)
+
+# Host-only Python library: depends on host-only //scripts/lib/{async_utils,
+# build_dir,ffx_cmd,fx_cmd} (was not gated by if (is_host) in GN). GN's
+# explicit library_name = "package_server" and
+# source_root = "//scripts/lib/package_server" are matched by
+# name = "package_server" and imports = [".."].
+py_library(
+    name = "package_server",
+    srcs = [
+        "__init__.py",
+        "lib.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//scripts/debug:__pkg__",
+        "//scripts/debug/zxdb_cli/daemon:__pkg__",
+        "//scripts/fxtest/python:__pkg__",
+        "//src/developer/debug/e2e_tests/dap_integration_tests:__pkg__",
+    ],
+    deps = [
+        "//scripts/lib/async_utils",
+        "//scripts/lib/build_dir",
+        "//scripts/lib/ffx_cmd",
+        "//scripts/lib/fx_cmd",
+    ],
+)
+
+host_py_test(
+    name = "package_server_test",
+    srcs = ["tests/test_package_server.py"],
+    main = "tests/test_package_server.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":package_server"],
+)
