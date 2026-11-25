@@ -366,7 +366,7 @@ impl OvernetClient {
             let new_peers = lpc.list_peers().await?;
             if let Some(id) = new_peers
                 .iter()
-                .find(|p| p.services.contains(&RemoteControlMarker::PROTOCOL_NAME.to_string()))
+                .find(|p| p.services.iter().any(|s| s == RemoteControlMarker::PROTOCOL_NAME))
                 .map(|p| p.node_id)
             {
                 return Ok(id);

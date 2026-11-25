@@ -112,7 +112,7 @@ pub async fn register_target_with_repo_instance(
             let alias_repos = read_alias_repos(rewrite_engine_proxy.clone()).await?;
             for alias in &aliases {
                 if let Some(repos) = alias_repos.get(alias) {
-                    if !repos.contains(&repo_name.to_string()) {
+                    if !repos.iter().any(|r| r == repo_name) {
                         log::error!(
                             "Alias registration conflict for {alias} replaced by {} ",
                             repos.join(", ")
