@@ -3936,6 +3936,15 @@ impl MemoryManagerState {
                 }
             }
             let range = std::cmp::max(orig_range.start, addr)..std::cmp::min(orig_range.end, end);
+            // Reject partial renames that would split a `DONT_SPLIT` mapping (such as `[vdso]`) or
+            // `[vvar]` (which is mapped without `DONT_SPLIT` during ELF loading, but still cannot
+            // be partially renamed).
+            if orig_range != range
+                && (mapping.flags().contains(MappingFlags::DONT_SPLIT)
+                    || matches!(mapping.name(), MappingNameRef::Vvar))
+            {
+                return error!(EINVAL);
+            }
 
             if let Some(last_range_end) = last_range_end {
                 if last_range_end != range.start {
@@ -3944,6 +3953,12 @@ impl MemoryManagerState {
                 }
             }
             last_range_end = Some(range.end.round_up(*PAGE_SIZE)?);
+            if matches!(mapping.name(), MappingNameRef::Vdso | MappingNameRef::Vvar) {
+                // Naming a full `[vdso]` or `[vvar]` range succeeds on Linux while preserving the
+                // special mapping name in `/proc/[pid]/maps`; keep `MappingName::Vdso`/`Vvar` and
+                // avoid mutating shared kernel VMO names.
+                continue;
+            }
             // TODO(b/310255065): We have no place to store names in a way visible to programs outside of Starnix
             // such as memory analysis tools.
             if let MappingBacking::Memory(backing) = self.get_mapping_backing(&mapping) {
@@ -10758,6 +10773,43 @@ mod tests {
                 ashmem_mem.as_vmo().unwrap().get_name().unwrap(),
                 zx::Name::new_lossy("starnix:ashmem")
             );
+        })
+        .await;
+    }
+
+    // Verifies backing Zircon VMO name preservation (unobservable from Linux syscall tests) and
+    // multi-page `[vvar]` partial-rename rejection (loader-mapped `[vvar]` entries are 1 page).
+    #[::fuchsia::test]
+    async fn test_set_vma_name_preserves_vdso_and_vvar() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            for (name, options, zx_name) in [
+                (MappingName::Vdso, MappingOptions::DONT_SPLIT, "starnix:vdso"),
+                (MappingName::Vvar, MappingOptions::empty(), "starnix:vvar"),
+            ] {
+                let vmo = zx::Vmo::create((2 * page_size) as u64).unwrap();
+                let mem = Arc::new(MemoryObject::from(vmo).with_zx_name(zx_name.as_bytes()));
+                let addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        mem.clone(),
+                        0,
+                        2 * page_size,
+                        ProtectionFlags::READ,
+                        options,
+                        name.clone(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    mm.set_mapping_name(addr, page_size, Some("partial".into())),
+                    error!(EINVAL)
+                );
+                mm.set_mapping_name(addr, 2 * page_size, Some("renamed".into())).unwrap();
+                assert_eq!(mm.state.read().mappings.get(addr).unwrap().1.name(), name);
+                assert_eq!(mem.as_vmo().unwrap().get_name().unwrap(), zx::Name::new_lossy(zx_name));
+            }
         })
         .await;
     }

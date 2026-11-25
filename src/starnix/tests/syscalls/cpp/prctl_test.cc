@@ -1577,4 +1577,35 @@ TEST_F(PrSetVmaAnonNameTest, AioMappingCannotBeNamed) {
   EXPECT_EQ(entry->pathname, initial_entry->pathname);
 }
 
+TEST_F(PrSetVmaAnonNameTest, VdsoAndVvarPreserveNames) {
+  // Full `[vdso]` and `[vvar]` ranges succeed while preserving their names in `/proc/self/maps`;
+  // partial subranges of multi-page `[vdso]`/`[vvar]` fail with `EINVAL`.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    std::string child_maps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/maps", &child_maps));
+
+    for (const char *special_name : {"[vdso]", "[vvar]"}) {
+      SCOPED_TRACE(special_name);
+      auto mapping = test_helper::find_memory_mapping(
+          [&](const test_helper::MemoryMapping &m) { return m.pathname == special_name; },
+          child_maps);
+      if (!mapping.has_value()) {
+        continue;
+      }
+      void *start = reinterpret_cast<void *>(mapping->start);
+      const size_t len = mapping->end - mapping->start;
+      EXPECT_THAT(SetName(start, len, "custom_name"), SyscallSucceeds());
+      if (len > page_size()) {
+        EXPECT_THAT(SetName(start, page_size(), "partial_name"), SyscallFailsWithErrno(EINVAL));
+      }
+
+      std::optional<test_helper::MemoryMapping> after = MapsEntryAt(start);
+      ASSERT_TRUE(after.has_value());
+      EXPECT_EQ(after->pathname, special_name);
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace
