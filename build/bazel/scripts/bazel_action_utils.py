@@ -15,6 +15,7 @@ import dataclasses
 import json
 import os
 import typing as T
+from collections.abc import Sequence
 from pathlib import Path
 
 from build.bazel.scripts import bazel_build_events, build_utils
@@ -289,6 +290,46 @@ class BazelRbeSettings(object):
     enabled: bool
     exec_strategy: str | None
 
+    @property
+    def config_args(self) -> Sequence[str]:
+        """Return the Bazel `--config` flags for these RBE settings."""
+        if self.enabled:
+            assert self.exec_strategy is not None
+            return (f"--config={self.exec_strategy}",)
+        return ()
+
+    @property
+    def analysis_config_args(self) -> Sequence[str]:
+        """Return only the configuration-affecting Bazel `--config` flags.
+
+        Unlike `config_args`, this omits RBE transport and authentication flags
+        (`--remote_executor`, `--remote_cache`, `--google_default_credentials`)
+        so configured queries (`bazel cquery`) match `bazel build`'s Skyframe
+        analysis options and `ST-<hash>` output paths without requiring RBE
+        credentials or network access.
+        """
+        # LINT.IfChange
+        if self.enabled and self.exec_strategy in ("remote", "nocache"):
+            return ("--config=_remote_analysis",)
+        # LINT.ThenChange(//build/bazel/templates/template.remote_services.bazelrc:bazel_remote_services_configs)
+        return ()
+
+    @staticmethod
+    def config_args_for_build_dir(build_dir: Path) -> Sequence[str]:
+        """Return Bazel RBE `--config` flags if `rbe_settings.json` exists in `build_dir`."""
+        if not rbe_settings.exists(build_dir):
+            return ()
+        return BazelRbeSettings.create_from_build_dir(build_dir).config_args
+
+    @staticmethod
+    def analysis_config_args_for_build_dir(build_dir: Path) -> Sequence[str]:
+        """Return analysis-only RBE `--config` flags if `rbe_settings.json` exists in `build_dir`."""
+        if not rbe_settings.exists(build_dir):
+            return ()
+        return BazelRbeSettings.create_from_build_dir(
+            build_dir
+        ).analysis_config_args
+
     @staticmethod
     def create_from_build_dir(build_dir: Path) -> "BazelRbeSettings":
         """Create instance from content of Ninja build directory.
@@ -296,7 +337,7 @@ class BazelRbeSettings(object):
         Args:
             build_dir: Ninja build directory, populated by `fx gen`.
         Returns:
-            New BazelGlobalArguments
+            New BazelRbeSettings
         Raises:
             ValueError if the file is missing or invalid.
         """
@@ -309,12 +350,14 @@ class BazelRbeSettings(object):
             raise ValueError(
                 f"'bazel_enable' must be a boolean, not: {enabled}"
             )
+        # LINT.IfChange(bazel_rbe_exec_strategy_map)
         exec_strategy_lookup_map = {
             "remote": "remote",
             "local": "remote_cache_only",
             "nocache": "nocache",
             "": None,
         }
+        # LINT.ThenChange(//tools/devshell/build:bazel_rbe_exec_strategy_map)
         if not exec_strategy in exec_strategy_lookup_map:
             raise ValueError(
                 f"'bazel_exec_strategy' was '{exec_strategy}', but must be empty or one of: {', '.join([key for key in exec_strategy_lookup_map.keys() if key != ''])}\n\n"

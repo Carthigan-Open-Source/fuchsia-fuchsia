@@ -19,10 +19,14 @@
 # GCE VM Metadata Server credentials via --google_default_credentials=true below.
 common:gcertauth --credential_helper=*.googleapis.com=/google/src/head/depot/google3/devtools/blaze/bazel/credhelper/credhelper
 
+# Configuration-affecting flags for remote execution (affecting Skyframe
+# analysis and `ST-<hash>` output paths) without activating RBE transport or
+# authentication.
+build:_remote_analysis --define=EXECUTOR=remote
+
 # Setup remote build (RBE)
 build:_remote_common --remote_instance_name={remote_instance_name}
 build:_remote_common --incompatible_strict_action_env=true
-build:remote --define=EXECUTOR=remote
 build:_remote_common --google_default_credentials=true
 # Only accept outputs from remote execution on the back-end (remote workers).
 build:_remote_common --noremote_upload_local_results
@@ -31,6 +35,7 @@ build:_remote_common --noremote_upload_local_results
 build:_remote_common --remote_download_outputs={remote_download_outputs}
 
 # remote: will request remote execution on cache-misses
+build:remote --config=_remote_analysis
 build:remote --config=_remote_common
 build:remote --remote_executor=grpcs://remotebuildexecution.googleapis.com
 # Bazel waits on a single Execute stream with no deadline. Without keepalive

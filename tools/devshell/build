@@ -723,12 +723,14 @@ function main {
     # through a Ninja bazel_action(). Bazel targets can read GN-built artifacts
     # through the @gn_targets repository, which normally points at whatever the
     # last bazel_action() exposed, so pick its contents explicitly here.
-    local has_bazel_host_flag has_bazel_fuchsia_platform_flag bazel_arg
+    local has_bazel_host_flag has_bazel_fuchsia_platform_flag has_bazel_rbe_config bazel_arg
     for bazel_arg in "${extra_switches[@]}"; do
       if [[ "${bazel_arg}" == "--config=host" ]]; then
          has_bazel_host_flag=true
       elif [[ "${bazel_arg}" == "--config=fuchsia_platform" ]]; then
          has_bazel_fuchsia_platform_flag=true
+      elif [[ "${bazel_arg}" == "--config=remote" || "${bazel_arg}" == "--config=remote_cache_only" || "${bazel_arg}" == "--config=nocache" ]]; then
+         has_bazel_rbe_config=true
       fi
     done
 
@@ -819,6 +821,25 @@ function main {
   if [[ "${FX_BUILD_MODE}" == "bazel" ]]; then
       fx-update-bazel-workspace
 
+      local -a bazel_rbe_args=()
+      if [[ -z "${has_bazel_rbe_config}" && -f "${FUCHSIA_BUILD_DIR}/rbe_settings.json" ]]; then
+        local -a bazel_rbe_info
+        fx-command-stdout-to-array bazel_rbe_info "$jq" -r '.final.bazel_enable, .final.bazel_exec_strategy' "${FUCHSIA_BUILD_DIR}/rbe_settings.json"
+        if [[ "${bazel_rbe_info[0]}" == "true" ]]; then
+          # LINT.IfChange(bazel_rbe_exec_strategy_map)
+          case "${bazel_rbe_info[1]}" in
+            remote) bazel_rbe_args=(--config=remote) ;;
+            local) bazel_rbe_args=(--config=remote_cache_only) ;;
+            nocache) bazel_rbe_args=(--config=nocache) ;;
+            *)
+              fx-error "Unsupported Bazel RBE exec strategy: '${bazel_rbe_info[1]}'"
+              return 1
+              ;;
+          esac
+          # LINT.ThenChange(//build/bazel/scripts/bazel_action_utils.py:bazel_rbe_exec_strategy_map)
+        fi
+      fi
+
       # --fuchsia_platform requires the sysroot artifacts and the gn_targets
       # inputs for //build/bazel/target_tests to be built with Ninja first.
       # For --host, query the requested Bazel targets for @gn_targets file
@@ -883,6 +904,7 @@ function main {
       # Invoke Bazel through fx-run-bazel to ensure a consistent environment and RBE wrapper
       # script, compared with the case where Bazel is called from Ninja.
       local bazel_build_args=(
+        "${bazel_rbe_args[@]}"
         "${extra_switches[@]}"
         # The target labels or patterns
         "${bazel_targets[@]}"

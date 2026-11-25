@@ -157,6 +157,16 @@ class LoadTest(unittest.TestCase):
         settings = rbe_settings.load(self.temp_dir)
         self.assertTrue(settings.rbe_enabled)
 
+    def test_save_and_load_round_trip(self) -> None:
+        settings = rbe_settings.fake(
+            bazel_enable=True,
+            bazel_exec_strategy="remote",
+            needs_auth=True,
+        )
+        rbe_settings.save(self.temp_dir, settings)
+        self.assertTrue(rbe_settings.exists(self.temp_dir))
+        self.assertEqual(rbe_settings.load(self.temp_dir), settings)
+
 
 class ExistsTest(unittest.TestCase):
     """Tests the existence check of RBE settings files."""

@@ -11,6 +11,7 @@ from pathlib import Path
 # Bazel configuration names matching template.remote_services.bazelrc.
 # LINT.IfChange(bazel_remote_services_configs)
 CONFIG_GCERTAUTH = "gcertauth"
+CONFIG_REMOTE_ANALYSIS = "_remote_analysis"
 CONFIG_REMOTE_COMMON = "_remote_common"
 CONFIG_REMOTE = "remote"
 CONFIG_REMOTE_CACHE_ONLY = "remote_cache_only"

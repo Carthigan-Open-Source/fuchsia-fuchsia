@@ -86,6 +86,13 @@ def load(build_dir: Path) -> RbeSettings:
     return _load_from_path(build_dir / _SETTINGS_FILE)
 
 
+def save(build_dir: Path, settings: RbeSettings) -> None:
+    """Writes RbeSettings to the standard RBE settings file in a build directory."""
+    (build_dir / _SETTINGS_FILE).write_text(
+        json.dumps({"final": dataclasses.asdict(settings)}), encoding="utf-8"
+    )
+
+
 def exists(build_dir: Path) -> bool:
     """Returns True if the RBE settings file exists in the specified build directory."""
     return (build_dir / _SETTINGS_FILE).is_file()

@@ -13,9 +13,11 @@ from pathlib import Path
 from build.bazel.scripts import bazel_build_events
 from build.bazel.scripts.bazel_action_utils import (
     AspectManifestOutputs,
+    BazelRbeSettings,
     BazelTargetInfosMap,
     parse_build_event_manifests,
 )
+from build.rbe import rbe_settings
 
 
 class BazelTargetInfosMapTest(unittest.TestCase):
@@ -470,6 +472,101 @@ class AspectManifestOutputsTest(unittest.TestCase):
         self.assertEqual(
             outputs.debug_symbol_manifest_paths, [f"@@//fake:target,{expected}"]
         )
+
+
+class BazelRbeSettingsTest(unittest.TestCase):
+    def _write_rbe_settings(
+        self, build_dir: Path, bazel_enable: bool, bazel_exec_strategy: str
+    ) -> None:
+        rbe_settings.save(
+            build_dir,
+            rbe_settings.fake(
+                bazel_enable=bazel_enable,
+                bazel_exec_strategy=bazel_exec_strategy,
+            ),
+        )
+
+    def test_config_args_for_build_dir_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = Path(tmpdir)
+            self.assertSequenceEqual(
+                BazelRbeSettings.config_args_for_build_dir(build_dir), ()
+            )
+            self.assertSequenceEqual(
+                BazelRbeSettings.analysis_config_args_for_build_dir(build_dir),
+                (),
+            )
+            with self.assertRaises(ValueError):
+                BazelRbeSettings.create_from_build_dir(build_dir)
+
+    def test_config_args_across_rbe_modes(self) -> None:
+        # Each tuple is (bazel_enable, bazel_exec_strategy, expected_config_args, expected_analysis_config_args).
+        cases = (
+            # rbe_mode = "off" or "legacy_default" (bazel_exec_strategy defaults to "remote")
+            (False, "remote", (), ()),
+            (False, "", (), ()),
+            # rbe_mode = "remote_full", "racing", "infra", "low_bandwidth_remote"
+            (
+                True,
+                "remote",
+                ("--config=remote",),
+                ("--config=_remote_analysis",),
+            ),
+            # rbe_mode = "cloudtop", "workstation", "remote_cache_only"
+            (True, "local", ("--config=remote_cache_only",), ()),
+            # rbe_mode = "nocache"
+            (
+                True,
+                "nocache",
+                ("--config=nocache",),
+                ("--config=_remote_analysis",),
+            ),
+        )
+        for (
+            bazel_enable,
+            strategy,
+            expected_config,
+            expected_analysis_config,
+        ) in cases:
+            with (
+                self.subTest(bazel_enable=bazel_enable, strategy=strategy),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                build_dir = Path(tmpdir)
+                self._write_rbe_settings(build_dir, bazel_enable, strategy)
+                settings = BazelRbeSettings.create_from_build_dir(build_dir)
+                self.assertSequenceEqual(settings.config_args, expected_config)
+                self.assertSequenceEqual(
+                    BazelRbeSettings.config_args_for_build_dir(build_dir),
+                    expected_config,
+                )
+                self.assertSequenceEqual(
+                    settings.analysis_config_args, expected_analysis_config
+                )
+                self.assertSequenceEqual(
+                    BazelRbeSettings.analysis_config_args_for_build_dir(
+                        build_dir
+                    ),
+                    expected_analysis_config,
+                )
+
+    def test_empty_exec_strategy_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = Path(tmpdir)
+            self._write_rbe_settings(build_dir, True, "")
+            with self.assertRaises(ValueError):
+                BazelRbeSettings.config_args_for_build_dir(build_dir)
+            with self.assertRaises(ValueError):
+                BazelRbeSettings.analysis_config_args_for_build_dir(build_dir)
+
+    def test_unknown_exec_strategy_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = Path(tmpdir)
+            self._write_rbe_settings(build_dir, True, "invalid_strategy")
+            with self.assertRaises(ValueError):
+                BazelRbeSettings.config_args_for_build_dir(build_dir)
+            with self.assertRaises(ValueError):
+                BazelRbeSettings.analysis_config_args_for_build_dir(build_dir)
 
 
 if __name__ == "__main__":

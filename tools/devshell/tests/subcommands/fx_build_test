@@ -637,6 +637,58 @@ TEST_fx-build-with-bazel-label-before-config-fuchsia-platform() {
     BT_EXPECT grep -q "build" stdout.txt
     BT_EXPECT grep -q -e "--config=fuchsia_platform" stdout.txt
     BT_EXPECT grep -q -e "@//src/foo" stdout.txt
+    BT_EXPECT_FAIL grep -q -e "--config=remote" stdout.txt
+}
+
+TEST_fx-build-with-bazel-rbe-enabled() {
+    setup_build_test
+    export FX_BUILD_DRY_RUN=1
+    export FX_BUILD_AUTH_MODE=machine
+
+    # Enable Bazel RBE with strategy "remote" (e.g. --rbe-mode=remote_full).
+    sed -i \
+        -e 's/"bazel_enable": false/"bazel_enable": true/' \
+        -e 's/"bazel_exec_strategy": "local"/"bazel_exec_strategy": "remote"/' \
+        "${TEST_BUILD_DIR}/rbe_settings.json"
+
+    BT_EXPECT "${fx}" build --host @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q -e "--config=host" stdout.txt
+    BT_EXPECT grep -q -w -e "--config=remote" stdout.txt
+
+    # Explicit --config=remote_cache_only on CLI should not also inject --config=remote.
+    BT_EXPECT "${fx}" build --host --config=remote_cache_only @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q -w -e "--config=remote_cache_only" stdout.txt
+    BT_EXPECT_FAIL grep -q -w -e "--config=remote" stdout.txt
+
+    # Default RBE --config must appear before user `--` pass-through flags so
+    # user overrides win and `--` does not turn `--config=...` into a target.
+    BT_EXPECT "${fx}" build --host @//src/foo -- --define=EXECUTOR=local ">" stdout.txt
+    BT_EXPECT grep -q -E -- "--config=remote[[:space:]].*--define=EXECUTOR=local" stdout.txt
+
+    BT_EXPECT "${fx}" build --host @//src/foo -- -- @//src/bar ">" stdout.txt
+    BT_EXPECT grep -q -E -- "--config=remote[[:space:]].*[[:space:]]--[[:space:]]@//src/bar" stdout.txt
+
+    # Strategy "local" maps to --config=remote_cache_only (e.g. --rbe-mode=cloudtop).
+    sed -i -e 's/"bazel_exec_strategy": "remote"/"bazel_exec_strategy": "local"/' \
+        "${TEST_BUILD_DIR}/rbe_settings.json"
+
+    BT_EXPECT "${fx}" build --fuchsia_platform @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q -e "--config=fuchsia_platform" stdout.txt
+    BT_EXPECT grep -q -w -e "--config=remote_cache_only" stdout.txt
+
+    # Strategy "nocache" maps to --config=nocache.
+    sed -i -e 's/"bazel_exec_strategy": "local"/"bazel_exec_strategy": "nocache"/' \
+        "${TEST_BUILD_DIR}/rbe_settings.json"
+
+    BT_EXPECT "${fx}" build --host @//src/foo ">" stdout.txt
+    BT_EXPECT grep -q -w -e "--config=nocache" stdout.txt
+
+    # Unsupported strategy fails with an explicit error.
+    sed -i -e 's/"bazel_exec_strategy": "nocache"/"bazel_exec_strategy": "invalid"/' \
+        "${TEST_BUILD_DIR}/rbe_settings.json"
+
+    BT_EXPECT_FAIL "${fx}" build --host @//src/foo "2>" stderr.txt
+    BT_EXPECT_FILE_CONTAINS_SUBSTRING stderr.txt "Unsupported Bazel RBE exec strategy: 'invalid'"
 }
 
 TEST_fx-build-produces-build-tracking-events() {

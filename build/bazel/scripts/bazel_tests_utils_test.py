@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import unittest
@@ -14,9 +15,14 @@ from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).parent
 
-from build.bazel.scripts import bazel_tests_utils, build_utils
+from build.bazel.scripts import (
+    bazel_action_utils,
+    bazel_tests_utils,
+    build_utils,
+)
 from build.bazel.scripts.bazel_test_packages import export_path_for_manifest
 from build.bazel.scripts.build_utils import BazelPaths, MockCommandRunner
+from build.rbe import rbe_settings
 
 
 def _make_jsonproto_rule(
@@ -45,6 +51,80 @@ def _make_jsonproto_rule(
             },
         }
     }
+
+
+def _push_mock_results_for_generate_tests_json(
+    mock_runner: MockCommandRunner,
+) -> None:
+    # Include an own-incompatible target in both host and device cqueries so
+    # `_check_incompatible_tests` jsonproto cqueries also run, plus a group
+    # suite so the loading-phase `_query_tests` `bazel query` runs.
+    # 1. Host starlark cquery
+    mock_runner.push_result(
+        stdout=json.dumps(
+            {
+                "incompatible": True,
+                "label": "@@//src/host:skip_test",
+            }
+        )
+    )
+    # 2. Host jsonproto cquery (_check_incompatible_tests)
+    mock_runner.push_result(
+        stdout=json.dumps(
+            {
+                "results": (
+                    _make_jsonproto_rule(
+                        "//src/host:skip_test",
+                        "host_test",
+                        ("@platforms//:incompatible",),
+                    ),
+                )
+            }
+        )
+    )
+    # 3. Device starlark cquery
+    mock_runner.push_result(
+        stdout="\n".join(
+            (
+                json.dumps(
+                    {
+                        "label": "@@//src/top:top_test",
+                        "package_manifest_execroot_path": "bazel-out/top_test/package_manifest.json",
+                        "os": "fuchsia",
+                        "cpu": "x64",
+                        "test_components": (
+                            {
+                                "component_name": "top_test",
+                                "package_url": "fuchsia-pkg://fuchsia.com/top#meta/top_test.cm",
+                            },
+                        ),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "incompatible": True,
+                        "label": "@@//src/dev:skip_test",
+                    }
+                ),
+            )
+        )
+    )
+    # 4. Device jsonproto cquery (_check_incompatible_tests)
+    mock_runner.push_result(
+        stdout=json.dumps(
+            {
+                "results": (
+                    _make_jsonproto_rule(
+                        "//src/dev:skip_test",
+                        "fx_test",
+                        ("@platforms//:incompatible",),
+                    ),
+                )
+            }
+        )
+    )
+    # 5. Loading-phase `bazel query` for group suite expansion
+    mock_runner.push_result(stdout="//src/top:top_test\n")
 
 
 class BazelTestsUtilsTest(unittest.TestCase):
@@ -1746,6 +1826,134 @@ class BazelTestsUtilsTest(unittest.TestCase):
         )
         self.assertTrue(module_bazel.is_file())
         self.assertTrue((gn_targets_dir / "all_licenses.spdx.json").exists())
+
+    def _write_rbe_settings(
+        self, bazel_enable: bool, bazel_exec_strategy: str
+    ) -> None:
+        rbe_settings.save(
+            self.bazel_paths.ninja_build_dir,
+            rbe_settings.fake(
+                bazel_enable=bazel_enable,
+                bazel_exec_strategy=bazel_exec_strategy,
+            ),
+        )
+
+    def test_generate_tests_json_passes_rbe_config_to_cqueries(self) -> None:
+        (
+            self.bazel_paths.ninja_build_dir
+            / "ungrouped_bazel_target_test_suites.txt"
+        ).write_text("//src/top:top_test\n")
+        (
+            self.bazel_paths.ninja_build_dir
+            / "bazel_target_test_suites_to_build.txt"
+        ).write_text("//src/top:top_test\n//src/group:suite\n")
+        group_file = self.bazel_paths.ninja_build_dir / "group_suites.txt"
+        group_file.write_text("//src/group:suite\n")
+
+        all_rbe_flags = frozenset(
+            {
+                "--config=_remote_analysis",
+                "--config=remote",
+                "--config=remote_cache_only",
+                "--config=nocache",
+            }
+        )
+        for bazel_enable, strategy in (
+            (False, "remote"),
+            (True, "remote"),
+            (True, "local"),
+            (True, "nocache"),
+        ):
+            with self.subTest(bazel_enable=bazel_enable, strategy=strategy):
+                self._write_rbe_settings(bazel_enable, strategy)
+                mock_runner = MockCommandRunner()
+                _push_mock_results_for_generate_tests_json(mock_runner)
+
+                bazel_tests_utils.generate_tests_json(
+                    self.bazel_paths,
+                    command_runner=mock_runner,
+                    extra_device_suite_files=(group_file,),
+                )
+
+                cquery_cmds = tuple(
+                    c for c in mock_runner.commands if " cquery " in c
+                )
+                query_cmds = tuple(
+                    c for c in mock_runner.commands if " query " in c
+                )
+                self.assertEqual(len(cquery_cmds), 4)
+                self.assertEqual(len(query_cmds), 1)
+
+                bazel_rbe_settings = (
+                    bazel_action_utils.BazelRbeSettings.create_from_build_dir(
+                        self.bazel_paths.ninja_build_dir
+                    )
+                )
+                expected_flags = bazel_rbe_settings.analysis_config_args
+
+                for cmd in cquery_cmds:
+                    cmd_args = shlex.split(cmd)
+                    for flag in expected_flags:
+                        self.assertIn(flag, cmd_args)
+                    for flag in all_rbe_flags - set(expected_flags):
+                        self.assertNotIn(flag, cmd_args)
+
+                # Unconfigured loading-phase `bazel query` must never receive
+                # `build:`-only RBE `--config` flags.
+                for cmd in query_cmds:
+                    cmd_args = shlex.split(cmd)
+                    for flag in all_rbe_flags:
+                        self.assertNotIn(flag, cmd_args)
+
+    def test_discover_tests_passes_rbe_config_to_cqueries(self) -> None:
+        self._write_rbe_settings(True, "remote")
+        mock_runner = self._discover_tests_runner(
+            query_stdout="host_test rule //src/host:host_test\n"
+            "fx_test rule //src/device:device_test\n",
+            host_stdout=json.dumps(
+                {
+                    "label": "@@//src/host:host_test",
+                    "launcher_execroot_path": "bin/host_test",
+                    "runtime_deps_json_execroot_path": "bin/host_test.json",
+                    "os": "linux",
+                    "cpu": "x86_64",
+                    "list_cases_argument": "",
+                }
+            ),
+            device_stdout=json.dumps(
+                {
+                    "label": "@@//src/device:device_test",
+                    "package_manifest_execroot_path": "bazel-out/device/package_manifest.json",
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "test_components": (
+                        {
+                            "component_name": "device_test",
+                            "package_url": "fuchsia-pkg://fuchsia.com/device-test#meta/device_test.cm",
+                        },
+                    ),
+                }
+            ),
+        )
+
+        bazel_tests_utils.discover_tests(
+            self.bazel_paths,
+            ["//src/host:host_test", "//src/device:device_test"],
+            command_runner=mock_runner,
+        )
+
+        cquery_cmds = tuple(c for c in mock_runner.commands if " cquery " in c)
+        query_cmds = tuple(c for c in mock_runner.commands if " query " in c)
+        self.assertEqual(len(cquery_cmds), 2)
+        self.assertEqual(len(query_cmds), 1)
+        for cmd in cquery_cmds:
+            cmd_args = shlex.split(cmd)
+            self.assertIn("--config=_remote_analysis", cmd_args)
+            self.assertNotIn("--config=remote", cmd_args)
+        for cmd in query_cmds:
+            cmd_args = shlex.split(cmd)
+            self.assertNotIn("--config=_remote_analysis", cmd_args)
+            self.assertNotIn("--config=remote", cmd_args)
 
 
 class FuchsiaTestInfoCqueryTest(unittest.TestCase):

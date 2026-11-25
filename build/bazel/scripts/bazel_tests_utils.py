@@ -240,6 +240,7 @@ def _check_incompatible_tests(
     test_kind_desc: str,
     expected_rule_class: str,
     incompatible_targets: Set[str],
+    extra_args: Sequence[str],
 ) -> tuple[Set[str], Set[str]]:
     """Return `(own_incompatible, wrong_rule_class)` for incompatible tests.
 
@@ -264,6 +265,7 @@ def _check_incompatible_tests(
             "cquery",
             [
                 config_flag,
+                *extra_args,
                 "--output=jsonproto",
                 f"--query_file={query_file.name}",
             ],
@@ -407,11 +409,21 @@ def _generate_host_tests_json(
             f"Running Bazel cquery to populate `tests.json` because there are Bazel tests "
             f"({len(suites)} bazel_test_suite{'' if len(suites) == 1 else 's'}) in your GN graph."
         )
+    # Match the configuration-affecting RBE `--config` flags passed by
+    # `fx build` (e.g. `--define=EXECUTOR=remote` via `_remote_analysis`)
+    # without activating RBE transport or auth flags, so `cquery` preserves
+    # Skyframe analysis and `ST-<hash>` output paths while staying offline/ADC-free.
+    rbe_config_args = (
+        bazel_action_utils.BazelRbeSettings.analysis_config_args_for_build_dir(
+            bazel_paths.ninja_build_dir
+        )
+    )
     ret = _run_starlark_cquery(
         bazel_launcher,
         "--config=host",
         starlark_input,
         "tests(set(" + " ".join(suites) + "))",
+        extra_args=rbe_config_args,
     )
 
     (
@@ -426,6 +438,7 @@ def _generate_host_tests_json(
         "host",
         "host_test",
         incompatible_targets,
+        extra_args=rbe_config_args,
     )
     targets_missing_test_info |= wrong_kind_targets
 
@@ -668,11 +681,17 @@ def _generate_device_tests_json(
     # "Wrap them with fx_test()" error below. Report requested labels
     # that are neither `test_suite()`s nor matched by `tests()`. The
     # host test path above has the same gap.
+    rbe_config_args = (
+        bazel_action_utils.BazelRbeSettings.analysis_config_args_for_build_dir(
+            bazel_paths.ninja_build_dir
+        )
+    )
     ret = _run_starlark_cquery(
         bazel_launcher,
         "--config=fuchsia_platform",
         starlark_input,
         "tests(set(" + " ".join(all_suites) + "))",
+        extra_args=rbe_config_args,
     )
 
     (
@@ -688,6 +707,7 @@ def _generate_device_tests_json(
         "device",
         "fx_test",
         incompatible_targets,
+        extra_args=rbe_config_args,
     )
     targets_missing_test_info |= wrong_kind_targets
     all_tests_json = [
@@ -1063,13 +1083,20 @@ def discover_tests(
     targets_missing_test_info: set[str] = set()
     incompatible_targets: set[str] = set()
 
+    rbe_config_args = (
+        bazel_action_utils.BazelRbeSettings.analysis_config_args_for_build_dir(
+            bazel_paths.ninja_build_dir
+        )
+    )
+    cquery_extra_args = (*rbe_config_args, gn_targets_override)
+
     if host_labels:
         ret = _run_test_info_cquery(
             bazel_launcher,
             "--config=host",
             _SCRIPT_DIR / "../starlark/FuchsiaHostTestInfo.cquery",
             _set_expr(host_labels),
-            extra_args=(gn_targets_override,),
+            extra_args=cquery_extra_args,
         )
         host_tests, _, missing, incompatible = _parse_host_cquery_output(
             bazel_paths, ret.stdout
@@ -1084,7 +1111,7 @@ def discover_tests(
             "--config=fuchsia_platform",
             _SCRIPT_DIR / "../starlark/FuchsiaTestInfo.cquery",
             _set_expr(device_labels),
-            extra_args=(gn_targets_override,),
+            extra_args=cquery_extra_args,
         )
         (
             tests_by_label,

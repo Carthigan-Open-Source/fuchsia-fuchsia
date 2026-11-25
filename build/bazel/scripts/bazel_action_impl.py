@@ -1465,13 +1465,10 @@ def calculate_platform_config_args(
     # detects these options to add infra-specific proxy configuration
     # the the final command-line).
     #
-    # RBE settings are included in the platform config so that the remote cache can be
-    # utilized for queries.
-    if rbe_settings.enabled:
-        assert rbe_settings.exec_strategy != None
-        # If RBE is enabled, append the chosen RBE config to
-        # the command line.
-        platform_config_args += [f"--config={rbe_settings.exec_strategy}"]
+    # RBE settings are included in the platform config so that builds and
+    # configured queries share the exact same BuildOptions (e.g.
+    # `--define=EXECUTOR=remote` from `--config=remote`).
+    platform_config_args += rbe_settings.config_args
     return platform_config_args
 
 
