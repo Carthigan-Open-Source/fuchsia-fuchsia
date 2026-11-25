@@ -29,8 +29,8 @@ pub enum Error {
         DERIVED_KEY_SIZE,
     )]
     TeeCommandBufferTooSmall(TaKeysafeCommand),
-    #[error("failed to open dev directory")]
-    DevDirectoryOpen(#[from] fuchsia_fs::node::OpenError),
+    #[error("failed to open tee service directory")]
+    TeeServiceDirectoryOpen(#[from] fuchsia_fs::node::OpenError),
     #[error("timeout waiting for tee device")]
     TeeDeviceWaitTimeout,
     #[error("failure waiting for tee device")]
@@ -120,12 +120,10 @@ fn rotate_key_from_tee_device(device: Option<&CStr>, info: KeyInfo) -> Result<()
     call_command(device, &mut op, TaKeysafeCommand::RotateHardwareDerivedKey)
 }
 
-/// Gets a hardware derived key using the first device found in /dev/class/tee.
-/// This is useful in early boot when other services may not be up.
-pub async fn get_hardware_derived_key(info: KeyInfo) -> Result<Vec<u8>, Error> {
-    const DEV_CLASS_TEE: &str = "/dev/class/tee";
+async fn wait_for_tee_device() -> Result<CString, Error> {
+    const TEE_SERVICE_DIR: &str = "/svc/fuchsia.hardware.tee.Service";
 
-    let dir = fuchsia_fs::directory::open_in_namespace(DEV_CLASS_TEE, fuchsia_fs::PERM_READABLE)?;
+    let dir = fuchsia_fs::directory::open_in_namespace(TEE_SERVICE_DIR, fuchsia_fs::PERM_READABLE)?;
     let mut stream = device_watcher::watch_for_files(&dir).await?;
     let first = stream
         .try_next()
@@ -134,13 +132,20 @@ pub async fn get_hardware_derived_key(info: KeyInfo) -> Result<Vec<u8>, Error> {
         .await?;
     let first = first.ok_or_else(|| {
         Error::TeeDeviceWaitFailure(anyhow::anyhow!(
-            "'{DEV_CLASS_TEE}' watcher closed unexpectedly"
+            "'{TEE_SERVICE_DIR}' watcher closed unexpectedly"
         ))
     })?;
     let first = first.to_str().expect("paths are utf-8");
 
-    let dev = format!("{DEV_CLASS_TEE}/{first}");
-    let dev = CString::new(dev).expect("paths do not contain nul bytes");
+    let dev = format!("{TEE_SERVICE_DIR}/{first}/device_connector");
+    Ok(CString::new(dev).expect("paths do not contain nul bytes"))
+}
+
+/// Gets a hardware derived key using the first instance found in
+/// `/svc/fuchsia.hardware.tee.Service`.
+/// This is useful in early boot when other services may not be up.
+pub async fn get_hardware_derived_key(info: KeyInfo) -> Result<Vec<u8>, Error> {
+    let dev = wait_for_tee_device().await?;
     get_key_from_tee_device(Some(&dev), info)
 }
 
@@ -150,27 +155,11 @@ pub async fn get_hardware_derived_key_from_service(info: KeyInfo) -> Result<Vec<
     get_key_from_tee_device(None, info)
 }
 
-/// Rotates the hardware derived key from a tee device at the /dev/class/tee.
+/// Rotates the hardware derived key using the first instance found in
+/// `/svc/fuchsia.hardware.tee.Service`.
 /// This is useful in early boot when other services may not be up.
 pub async fn rotate_hardware_derived_key(info: KeyInfo) -> Result<(), Error> {
-    const DEV_CLASS_TEE: &str = "/dev/class/tee";
-
-    let dir = fuchsia_fs::directory::open_in_namespace(DEV_CLASS_TEE, fuchsia_fs::PERM_READABLE)?;
-    let mut stream = device_watcher::watch_for_files(&dir).await?;
-    let first = stream
-        .try_next()
-        .map_err(Error::from)
-        .on_timeout(std::time::Duration::from_secs(5), || Err(Error::TeeDeviceWaitTimeout))
-        .await?;
-    let first = first.ok_or_else(|| {
-        Error::TeeDeviceWaitFailure(anyhow::anyhow!(
-            "'{DEV_CLASS_TEE}' watcher closed unexpectedly"
-        ))
-    })?;
-    let first = first.to_str().expect("paths are utf-8");
-
-    let dev = format!("{DEV_CLASS_TEE}/{first}");
-    let dev = CString::new(dev).expect("paths do not contain nul bytes");
+    let dev = wait_for_tee_device().await?;
     rotate_key_from_tee_device(Some(&dev), info)
 }
 

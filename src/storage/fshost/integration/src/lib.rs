@@ -18,6 +18,7 @@ use fidl_fuchsia_fxfs::{BlobReaderMarker, CryptManagementProxy, CryptProxy, KeyP
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_inlineencryption as finline;
 use fidl_fuchsia_hardware_ramdisk as framdisk;
+use fidl_fuchsia_hardware_tee as fhardware_tee;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_security_keymint as fkeymint;
 use fidl_fuchsia_storage_block as fblock;
@@ -322,14 +323,17 @@ impl TestFixtureBuilder {
         builder
             .add_route(
                 Route::new()
-                    .capability(
-                        Capability::directory("dev-class")
-                            .as_("dev-tee")
-                            .subdir("tee")
-                            .rights(fio::R_STAR_DIR),
-                    )
                     .capability(Capability::service::<fvolume::ServiceMarker>())
                     .from(Ref::child(fuchsia_driver_test::COMPONENT_NAME))
+                    .to(&fshost),
+            )
+            .await
+            .unwrap();
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::service::<fhardware_tee::ServiceMarker>())
+                    .from(&mocks)
                     .to(&fshost),
             )
             .await

@@ -39,6 +39,45 @@ async fn blobfs_and_data_mounted() {
 }
 
 #[fuchsia::test]
+#[cfg_attr(feature = "minfs-no-zxcrypt", ignore)]
+async fn data_formatted_and_remounted_with_tee() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::TeeRequired);
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_blob().await;
+
+    let data_dir = fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE);
+    let file = fuchsia_fs::directory::open_file(
+        &data_dir,
+        "tee_test_file",
+        fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+    )
+    .await
+    .expect("open tee_test_file");
+    fuchsia_fs::file::write(&file, "hello tee").await.expect("write tee_test_file");
+    drop(file);
+    drop(data_dir);
+
+    let disk = fixture.tear_down().await.unwrap();
+    let fixture = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::TeeRequired)
+        .with_disk_from(disk)
+        .build()
+        .await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    let data_dir = fixture.dir("data", fio::PERM_READABLE);
+    let contents = fuchsia_fs::directory::read_file_to_string(&data_dir, "tee_test_file")
+        .await
+        .expect("read tee_test_file after remount");
+    assert_eq!(contents, "hello tee");
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
 async fn blobfs_and_data_mounted_with_extra_volume() {
     let mut builder = new_builder();
     builder

@@ -39,13 +39,6 @@
         },
     ],
     use: [
-        // Needed for kms_stateless (/dev/class/tee) and so component_manager stops #fshost before
-        // #devfs (which triggers boot driver shutdown).
-        {
-            directory: "dev-tee",
-            rights: [ "r*" ],
-            path: "/dev/class/tee",
-        },
         {
             directory: "boot",
             rights: [ "r*" ],
@@ -63,6 +56,12 @@
         // Volume service instances provided by driver framework for block devices.
         {
             service: [ "fuchsia.hardware.block.volume.Service" ],
+        },
+
+        // Needed for kms_stateless when using legacy TEE-derived keys.
+        {
+            service: "fuchsia.hardware.tee.Service",
+            availability: "optional",
         },
 
         // This service doesn't really exist, the route is here to tell component manager that

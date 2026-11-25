@@ -59,22 +59,23 @@
             to: [ "#fshost" ],
         },
 
-        // Needed for kms_stateless (/dev/class/tee) and so component_manager stops #fshost before
-        // #devfs (which triggers boot driver shutdown and zx_system_powerctl).
+        // This is not a real service, and only serves to ensure component_manager stops #fshost
+        // before #devfs (which triggers boot driver shutdown and zx_system_powerctl).
         {
-            directory: "dev-class",
+            service: [ "bootstrap.devfs" ],
             from: "#devfs",
-            as: "dev-tee",
-            to: [ "#fshost" ],
-            subdir: "tee",
+            to: "#fshost",
         },
 
-        // Route volume service instances for boot storage devices from
+        // Route volume and TEE service instances for boot devices from
         // #boot-drivers to #fshost. Removable and external peripheral storage
         // must be isolated or filtered via NodeBusTopology to prevent
         // unauthenticated media from matching as system storage partitions.
         {
-            service: "fuchsia.hardware.block.volume.Service",
+            service: [
+                "fuchsia.hardware.block.volume.Service",
+                "fuchsia.hardware.tee.Service",
+            ],
             from: "#boot-drivers",
             to: "#fshost",
         },

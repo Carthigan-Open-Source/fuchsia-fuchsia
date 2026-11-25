@@ -55,11 +55,10 @@
             availability: "optional",
         },
         {
-            directory: "dev-class",
-            from: "#storage_driver_test_realm",
-            as: "dev-tee",
+            service: "fuchsia.hardware.tee.Service",
+            from: "void",
             to: "#fshost",
-            subdir: "tee",
+            availability: "optional",
         },
     ],
 }

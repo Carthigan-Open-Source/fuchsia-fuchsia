@@ -23,9 +23,11 @@ use fidl_fuchsia_driver_token as ftoken;
 use fidl_fuchsia_feedback as ffeedback;
 use fidl_fuchsia_fshost_fxfsprovisioner as ffxfsprovisioner;
 use fidl_fuchsia_hardware_block_volume as fvolume;
+use fidl_fuchsia_hardware_tee as fhardware_tee;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_security_keymint as fkeymint;
 use fidl_fuchsia_storage_partitions as fpartitions;
+use fidl_fuchsia_tee as ftee;
 use test_vmo_backed_block_server::VmoBackedServer;
 use vfs::directory::helper::DirectlyMutable;
 
@@ -67,6 +69,8 @@ async fn run_mocks(
     let keymint_for_sealing = keymint_instance.clone();
     let keymint_for_admin = keymint_instance.clone();
 
+    let scope = ExecutionScope::new();
+    let tee_scope = scope.clone();
     let svc_dir = vfs::pseudo_directory! {
         fkeymint::SealingKeysMarker::PROTOCOL_NAME => vfs::service::host(
             move |stream| {
@@ -94,6 +98,13 @@ async fn run_mocks(
         ftoken::NodeBusTopologyMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
             run_node_bus_topology(stream)
         }),
+        fhardware_tee::ServiceMarker::SERVICE_NAME => vfs::pseudo_directory! {
+            "default" => vfs::pseudo_directory! {
+                "device_connector" => vfs::service::host(move |stream| {
+                    run_tee_device_connector(stream, tee_scope.clone())
+                }),
+            },
+        },
     };
 
     if let Some(server) = simulated_gpt {
@@ -126,7 +137,6 @@ async fn run_mocks(
         "svc" => svc_dir,
     };
 
-    let scope = ExecutionScope::new();
     vfs::directory::serve_on(export, fio::PERM_READABLE, scope.clone(), handles.outgoing_dir);
     scope.wait().await;
 
@@ -250,6 +260,82 @@ async fn run_node_bus_topology(mut stream: ftoken::NodeBusTopologyRequestStream)
             }
             _ => {
                 unreachable!()
+            }
+        }
+    }
+}
+
+async fn run_tee_device_connector(
+    mut stream: fhardware_tee::DeviceConnectorRequestStream,
+    scope: ExecutionScope,
+) {
+    while let Some(request) = stream.next().await {
+        match request.unwrap() {
+            fhardware_tee::DeviceConnectorRequest::ConnectToDeviceInfo {
+                device_info_request,
+                ..
+            } => {
+                let mut info_stream = device_info_request.into_stream();
+                scope.spawn(async move {
+                    while let Some(Ok(ftee::DeviceInfoRequest::GetOsInfo { responder })) =
+                        info_stream.next().await
+                    {
+                        let _ = responder.send(&ftee::OsInfo {
+                            is_global_platform_compliant: Some(true),
+                            ..Default::default()
+                        });
+                    }
+                });
+            }
+            fhardware_tee::DeviceConnectorRequest::ConnectToApplication {
+                application_request,
+                ..
+            } => {
+                let mut app_stream = application_request.into_stream();
+                scope.spawn(async move {
+                    while let Some(Ok(req)) = app_stream.next().await {
+                        match req {
+                            ftee::ApplicationRequest::OpenSession2 { parameter_set, responder } => {
+                                let _ = responder.send(
+                                    1,
+                                    ftee::OpResult {
+                                        return_code: Some(0),
+                                        return_origin: Some(ftee::ReturnOrigin::TrustedApplication),
+                                        parameter_set: Some(parameter_set),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            ftee::ApplicationRequest::InvokeCommand {
+                                command_id,
+                                mut parameter_set,
+                                responder,
+                                ..
+                            } => {
+                                const GET_USER_DATA_STORAGE_KEY_CMD_ID: u32 = 8;
+                                assert_eq!(command_id, GET_USER_DATA_STORAGE_KEY_CMD_ID);
+                                const MOCK_DERIVED_KEY: [u8; 16] = [0x42; 16];
+                                let Some(ftee::Parameter::Buffer(buf)) = parameter_set.get_mut(3)
+                                else {
+                                    panic!("expected output buffer parameter at index 3");
+                                };
+                                let vmo = buf.vmo.as_ref().expect("output buffer vmo");
+                                let offset = buf.offset.unwrap_or(0);
+                                vmo.write(&MOCK_DERIVED_KEY, offset).expect("write mock TEE key");
+                                buf.size = Some(MOCK_DERIVED_KEY.len() as u64);
+                                let _ = responder.send(ftee::OpResult {
+                                    return_code: Some(0),
+                                    return_origin: Some(ftee::ReturnOrigin::TrustedApplication),
+                                    parameter_set: Some(parameter_set),
+                                    ..Default::default()
+                                });
+                            }
+                            ftee::ApplicationRequest::CloseSession { responder, .. } => {
+                                let _ = responder.send();
+                            }
+                        }
+                    }
+                });
             }
         }
     }

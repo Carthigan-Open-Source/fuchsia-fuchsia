@@ -56,6 +56,7 @@ constexpr std::string_view kServiceDirectoryPath("/svc/");
 // Presently only used by clients that need to connect before the service is available / don't need
 // the TEE to be able to use file services.
 constexpr std::string_view kTeeDevClass("/dev/class/tee/");
+constexpr std::string_view kTeeServicePath("/svc/fuchsia.hardware.tee.Service/");
 
 std::string GetApplicationServicePath(const fuchsia_tee::wire::Uuid& app_uuid) {
   constexpr std::string_view kApplicationServicePathPrefix = "/svc/fuchsia.tee.Application.";
@@ -782,21 +783,15 @@ TEEC_Result TEEC_InitializeContext(const char* name, TEEC_Context* context) {
     return TEEC_ERROR_BAD_PARAMETERS;
   }
 
-  // TODO: use `std::string_view::starts_with()` when C++20 is available.
-  auto starts_with = [](std::string_view str, std::string_view prefix) -> bool {
-    // if prefix.size() is larger than str, compare clamps the comparison to the end of str
-    return str.compare(0, prefix.size(), prefix) == 0;
-  };
-
   auto name_view = std::string_view(name != nullptr ? name : "");
   fidl::ClientEnd<fuchsia_hardware_tee::DeviceConnector> maybe_device_connector;
 
-  if (starts_with(name_view, kTeeDevClass)) {
+  if (name_view.starts_with(kTeeDevClass) || name_view.starts_with(kTeeServicePath)) {
     if (zx_status_t status = ConnectToDeviceConnector(name, &maybe_device_connector);
         status != ZX_OK) {
       return TEEC_ERROR_COMMUNICATION;
     }
-  } else if (name != nullptr && !starts_with(name_view, kServiceDirectoryPath)) {
+  } else if (name != nullptr && !name_view.starts_with(kServiceDirectoryPath)) {
     return TEEC_ERROR_BAD_PARAMETERS;
   }
 
