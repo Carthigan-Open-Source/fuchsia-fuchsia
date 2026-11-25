@@ -12,6 +12,11 @@ load(
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -63,4 +68,17 @@ fx_component(
     testonly = True,
     compiled_manifest = ":manifest",
     deps = [":bin_packaged"],
+)
+
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    crate_name = "fake_hrtimer_rust_bin_test",
+    edition = "2024",
+)
+
+fx_unittest_package(
+    name = "fake-hrtimer-unittests",
+    unit_tests = [":bin_test"],
+    visibility = ["//src/sys:__pkg__"],
 )

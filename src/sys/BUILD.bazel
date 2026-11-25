@@ -61,6 +61,7 @@ test_suite(
         "//src/sys/test_runners/starnix:tests",
         "//src/sys/time/httpsdate_time_source:httpsdate-time-source-tests",
         "//src/sys/time/lib/push-source:push-source-tests",
+        "//src/sys/time/testing/fake-hrtimer:fake-hrtimer-unittests",
         "//src/sys/time/timekeeper/persistence:time-persistence-tests",
         "//src/sys/tools/debug-dash-launcher:tests",
         "//src/sys/tools/debug-dash-launcher/integration_test:tests",

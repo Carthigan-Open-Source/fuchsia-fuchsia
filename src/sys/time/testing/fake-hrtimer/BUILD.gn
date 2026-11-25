@@ -14,7 +14,7 @@ group("fake-hrtimer") {
 
 group("tests") {
   testonly = true
-  public_deps = []
+  deps = [ ":fake-hrtimer-unittests" ]
 }
 
 # The resulting package URL will be:
@@ -86,4 +86,38 @@ fuchsia_component("default") {
   testonly = true
   cm_label = ":manifest"
   deps = [ ":bin" ]
+}
+
+rustc_test("bin_test") {
+  sources = [ "src/main.rs" ]
+  edition = "2024"
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.hrtimer:fuchsia.hardware.hrtimer_rust",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+    "//sdk/rust/zx",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:scopeguard",
+  ]
+  source_root = "src/main.rs"
+  output_name = "fake_hrtimer_rust_bin_test"
+}
+
+fuchsia_unittest_package("fake-hrtimer-unittests") {
+  package_name = "fake-hrtimer-unittests-gn"
+  component_name = "fake-hrtimer-unittests"
+  deps = [ ":bin_test" ]
+  visibility = [
+    ":*",
+    "//src/sys:*",
+  ]
 }

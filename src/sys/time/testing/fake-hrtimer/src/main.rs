@@ -66,27 +66,54 @@ struct Inner {
 }
 
 #[derive(Debug)]
-struct PowerElement {
-    pub lessor_proxy: ffpb::LessorProxy,
+struct BrokerPowerElement {
+    topology_proxy: ffpb::TopologyProxy,
+    dependency_token: ffpb::DependencyToken,
     _element_control_proxy: ffpb::ElementControlProxy,
     _task: fasync::Task<()>,
 }
 
+#[derive(Debug)]
+struct PowerElement {
+    broker: Option<BrokerPowerElement>,
+}
+
 impl PowerElement {
     async fn add(name: &str, valid_levels: Vec<u8>, initial_level: u8) -> Self {
-        match Self::add_internal(name, valid_levels.clone(), initial_level).await {
+        let topology = connect_to_protocol::<ffpb::TopologyMarker>()
+            .context("while connecting to fuchsia.power.broker/Topology");
+        Self::add_or_unmanaged(topology, name, valid_levels, initial_level).await
+    }
+
+    async fn add_or_unmanaged(
+        topology: Result<ffpb::TopologyProxy>,
+        name: &str,
+        valid_levels: Vec<u8>,
+        initial_level: u8,
+    ) -> Self {
+        match async {
+            let topology_proxy = topology?;
+            Self::add_with_topology(topology_proxy, name, valid_levels, initial_level).await
+        }
+        .await
+        {
             Ok(pe) => pe,
             Err(e) => {
-                log::warn!("Failed to add element to Topology: {:?}. Falling back to skeleton.", e);
-                Self::new_skeleton(name, valid_levels, initial_level)
+                log::warn!(
+                    "Failed to add element to Topology: {:?}. Wake alarms will not take leases.",
+                    e
+                );
+                Self { broker: None }
             }
         }
     }
 
-    async fn add_internal(name: &str, valid_levels: Vec<u8>, initial_level: u8) -> Result<Self> {
-        let topology_proxy = connect_to_protocol::<ffpb::TopologyMarker>()
-            .context("while connecting to fuchsia.power.broker/Topology")?;
-        let (lessor_proxy, lessor_server_end) = create_proxy::<ffpb::LessorMarker>();
+    async fn add_with_topology(
+        topology_proxy: ffpb::TopologyProxy,
+        name: &str,
+        valid_levels: Vec<u8>,
+        initial_level: u8,
+    ) -> Result<Self> {
         let (element_control_proxy, element_control_server_end) =
             create_proxy::<ffpb::ElementControlMarker>();
         let (element_runner_client_end, element_runner_stream) =
@@ -96,7 +123,6 @@ impl PowerElement {
             element_name: Some(name.into()),
             initial_current_level: Some(initial_level),
             valid_levels: Some(valid_levels),
-            lessor_channel: Some(lessor_server_end),
             element_control: Some(element_control_server_end),
             element_runner: Some(element_runner_client_end),
             ..Default::default()
@@ -108,25 +134,55 @@ impl PowerElement {
             .context("while calling fuchsia.power.broker/Topology.AddElement")?
             .map_err(|err| anyhow::anyhow!("AddElement error: {err:?}"))?;
 
+        let dependency_token = ffpb::DependencyToken::create();
+        let token_dup = dependency_token
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .context("while duplicating dependency token")?;
+        element_control_proxy
+            .register_dependency_token(token_dup)
+            .await
+            .context("while calling ElementControl.RegisterDependencyToken")?
+            .map_err(|err| anyhow::anyhow!("RegisterDependencyToken error: {err:?}"))?;
+
         let task =
             fasync::Task::local(run_element_runner_server(element_runner_stream.into_stream()));
 
-        Ok(Self { lessor_proxy, _element_control_proxy: element_control_proxy, _task: task })
+        Ok(Self {
+            broker: Some(BrokerPowerElement {
+                topology_proxy,
+                dependency_token,
+                _element_control_proxy: element_control_proxy,
+                _task: task,
+            }),
+        })
     }
 
-    fn new_skeleton(_name: &str, _valid_levels: Vec<u8>, _initial_level: u8) -> Self {
-        let (lessor_proxy, lessor_stream) = create_proxy::<ffpb::LessorMarker>();
-        let (element_control_proxy, element_control_stream) =
-            create_proxy::<ffpb::ElementControlMarker>();
-
-        let task = fasync::Task::local(async move {
-            let lessor_fut = run_skeleton_lessor_server(lessor_stream.into_stream());
-            let element_control_fut =
-                run_skeleton_element_control_server(element_control_stream.into_stream());
-            futures::future::join(lessor_fut, element_control_fut).await;
-        });
-
-        Self { lessor_proxy, _element_control_proxy: element_control_proxy, _task: task }
+    async fn lease(&self, level: u8) -> Result<Option<zx::EventPair>> {
+        let Some(broker) = &self.broker else {
+            return Ok(None);
+        };
+        let requires_token = broker
+            .dependency_token
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .context("while duplicating dependency token for lease")?;
+        let (lease_client, lease_server) = zx::EventPair::create();
+        broker
+            .topology_proxy
+            .lease(ffpb::LeaseSchema {
+                lease_token: Some(lease_server),
+                lease_name: Some("fake-hrtimer-wake".into()),
+                dependencies: Some(vec![ffpb::LeaseDependency {
+                    requires_token: Some(requires_token),
+                    requires_level: Some(level),
+                    ..Default::default()
+                }]),
+                should_return_pending_lease: Some(true),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("lease FIDL error: {err:?}"))?
+            .map_err(|err| anyhow::anyhow!("lease error: {err:?}"))?;
+        Ok(Some(lease_client))
     }
 }
 
@@ -238,11 +294,8 @@ impl FakeHrtimerServer {
                         // Lease is held until we respond to the FIDL call.
                         let _lease = self_clone
                             .power_element
-                            .lessor_proxy
                             .lease(ffpb::BinaryPowerLevel::On.into_primitive())
-                            .await
-                            .map_err(|err| anyhow::anyhow!("lease FIDL error: {err:?}"))?
-                            .map_err(|err| anyhow::anyhow!("lease error: {err:?}"))?;
+                            .await?;
 
                         // The original C++ implementation also created fake tokens.
                         // While this is enough for tests, at some point we may want to
@@ -475,62 +528,6 @@ async fn run_element_runner_server(mut stream: ffpb::ElementRunnerRequestStream)
     }
 }
 
-async fn run_skeleton_lessor_server(mut stream: ffpb::LessorRequestStream) {
-    while let Some(request) = stream.next().await {
-        match request {
-            Ok(ffpb::LessorRequest::Lease { responder, .. }) => {
-                let (lease_control_client_end, lease_control_server_end) =
-                    create_endpoints::<ffpb::LeaseControlMarker>();
-                fasync::Task::local(run_skeleton_lease_control_server(
-                    lease_control_server_end.into_stream(),
-                ))
-                .detach();
-                let _ = responder.send(Ok(lease_control_client_end));
-            }
-            Ok(ffpb::LessorRequest::_UnknownMethod { ordinal, .. }) => {
-                log::warn!("Lessor skeleton received unknown method: {ordinal}");
-            }
-            _ => break,
-        }
-    }
-}
-
-async fn run_skeleton_lease_control_server(mut stream: ffpb::LeaseControlRequestStream) {
-    while let Some(request) = stream.next().await {
-        match request {
-            Ok(ffpb::LeaseControlRequest::WatchStatus { last_status, responder }) => {
-                if last_status != ffpb::LeaseStatus::Satisfied {
-                    let _ = responder.send(ffpb::LeaseStatus::Satisfied);
-                } else {
-                    // Hang as status won't change from Satisfied
-                    futures::future::pending::<()>().await;
-                }
-            }
-            Ok(ffpb::LeaseControlRequest::_UnknownMethod { ordinal, .. }) => {
-                log::warn!("LeaseControl skeleton received unknown method: {ordinal}");
-            }
-            _ => break,
-        }
-    }
-}
-
-async fn run_skeleton_element_control_server(mut stream: ffpb::ElementControlRequestStream) {
-    while let Some(request) = stream.next().await {
-        match request {
-            Ok(ffpb::ElementControlRequest::RegisterDependencyToken { responder, .. }) => {
-                let _ = responder.send(Ok(()));
-            }
-            Ok(ffpb::ElementControlRequest::UnregisterDependencyToken { responder, .. }) => {
-                let _ = responder.send(Ok(()));
-            }
-            Ok(ffpb::ElementControlRequest::_UnknownMethod { ordinal, .. }) => {
-                log::warn!("ElementControl skeleton received unknown method: {ordinal}");
-            }
-            _ => break,
-        }
-    }
-}
-
 #[fuchsia::main(logging_tags = ["test"])]
 async fn main() -> Result<()> {
     fuchsia_trace_provider::trace_provider_create_with_fdio();
@@ -582,4 +579,141 @@ async fn main() -> Result<()> {
     .await;
     log::debug!("Stopped fake hrtimer service. No further requests will be serviced.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl::endpoints::create_proxy_and_stream;
+
+    #[fuchsia::test]
+    async fn wake_alarm_acquires_and_drops_direct_lease() -> Result<()> {
+        let (topology_proxy, mut topology_stream) =
+            create_proxy_and_stream::<ffpb::TopologyMarker>();
+        let (lease_tx, mut lease_rx) = mpsc::unbounded();
+
+        let broker_task = fasync::Task::local(async move {
+            let Some(Ok(ffpb::TopologyRequest::AddElement { payload, responder })) =
+                topology_stream.next().await
+            else {
+                panic!("expected Topology.AddElement");
+            };
+            assert!(payload.lessor_channel.is_none());
+            assert_eq!(payload.element_name.as_deref(), Some("fake-hrtimer"));
+
+            let mut control_stream =
+                payload.element_control.expect("element_control").into_stream();
+            let _ = responder.send(Ok(()));
+
+            let Some(Ok(ffpb::ElementControlRequest::RegisterDependencyToken { token, responder })) =
+                control_stream.next().await
+            else {
+                panic!("expected ElementControl.RegisterDependencyToken");
+            };
+            let registered_token_koid = token.koid().expect("token koid");
+            let _ = responder.send(Ok(()));
+
+            let _control_task =
+                fasync::Task::local(async move { while control_stream.next().await.is_some() {} });
+
+            while let Some(Ok(request)) = topology_stream.next().await {
+                let ffpb::TopologyRequest::Lease { payload, responder } = request else {
+                    panic!("unexpected Topology request: {request:?}");
+                };
+                assert_eq!(payload.should_return_pending_lease, Some(true));
+                let deps = payload.dependencies.expect("lease dependencies");
+                assert_eq!(deps.len(), 1);
+                let dep = deps.first().expect("single dependency");
+                assert_eq!(dep.requires_level, Some(ffpb::BinaryPowerLevel::On.into_primitive()));
+                let req_koid = dep
+                    .requires_token
+                    .as_ref()
+                    .expect("requires_token")
+                    .koid()
+                    .expect("requires_token koid");
+                assert_eq!(req_koid, registered_token_koid);
+
+                let lease_token = payload.lease_token.expect("lease_token");
+                let _ = lease_tx.unbounded_send(lease_token);
+                let _ = responder.send(Ok(()));
+            }
+        });
+
+        let power_element = PowerElement::add_with_topology(
+            topology_proxy,
+            "fake-hrtimer",
+            vec![
+                ffpb::BinaryPowerLevel::Off.into_primitive(),
+                ffpb::BinaryPowerLevel::On.into_primitive(),
+            ],
+            ffpb::BinaryPowerLevel::Off.into_primitive(),
+        )
+        .await
+        .context("add_with_topology")?;
+
+        let server = FakeHrtimerServer::new(MAX_TIMERS, power_element);
+        let (device_proxy, device_stream) = create_proxy_and_stream::<ffhh::DeviceMarker>();
+        let _serve_task = fasync::Task::local(async move {
+            let _ = server.serve(device_stream).await;
+        });
+
+        let (_keep_client, keep_server) = zx::EventPair::create();
+        let wake_token = device_proxy
+            .start_and_wait2(
+                1,
+                &ffhh::Resolution::Duration(TIMER_RESOLUTION.into_nanos()),
+                1,
+                keep_server,
+            )
+            .await
+            .context("start_and_wait2 FIDL")?
+            .map_err(|err| anyhow::anyhow!("start_and_wait2 driver error: {err:?}"))?;
+        drop(wake_token);
+
+        let server_lease_token = lease_rx.next().await.context("expected Topology.Lease call")?;
+        fasync::OnSignals::new(&server_lease_token, zx::Signals::EVENTPAIR_PEER_CLOSED)
+            .await
+            .context("expected lease token to close after responder replies")?;
+
+        drop(device_proxy);
+        drop(broker_task);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn unmanaged_fallback_allows_wake_alarm_without_topology() -> Result<()> {
+        let (topology_proxy, topology_stream) = create_proxy_and_stream::<ffpb::TopologyMarker>();
+        drop(topology_stream);
+
+        let power_element = PowerElement::add_or_unmanaged(
+            Ok(topology_proxy),
+            "fake-hrtimer",
+            vec![
+                ffpb::BinaryPowerLevel::Off.into_primitive(),
+                ffpb::BinaryPowerLevel::On.into_primitive(),
+            ],
+            ffpb::BinaryPowerLevel::Off.into_primitive(),
+        )
+        .await;
+        assert!(power_element.broker.is_none());
+
+        let server = FakeHrtimerServer::new(MAX_TIMERS, power_element);
+        let (device_proxy, device_stream) = create_proxy_and_stream::<ffhh::DeviceMarker>();
+        let _serve_task = fasync::Task::local(async move {
+            let _ = server.serve(device_stream).await;
+        });
+
+        let (_keep_client, keep_server) = zx::EventPair::create();
+        let _wake_token = device_proxy
+            .start_and_wait2(
+                1,
+                &ffhh::Resolution::Duration(TIMER_RESOLUTION.into_nanos()),
+                1,
+                keep_server,
+            )
+            .await
+            .context("start_and_wait2 FIDL")?
+            .map_err(|err| anyhow::anyhow!("start_and_wait2 driver error: {err:?}"))?;
+        Ok(())
+    }
 }
