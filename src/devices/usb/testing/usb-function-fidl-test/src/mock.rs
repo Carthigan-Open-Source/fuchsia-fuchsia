@@ -177,26 +177,27 @@ impl MockEndpoint {
                         }
                     }
                     fusb_endpoint::EndpointRequest::CancelAll { responder } => {
-                        let (hold, fail_status) = if let Some(ref gs) = global_state {
+                        let mut maybe_responder = Some(responder);
+                        let fail_status = if let Some(ref gs) = global_state {
                             let mut gs_lock = gs.lock();
                             gs_lock.events.push(MockEvent::CancelAll { ep_addr });
                             if gs_lock.hold_cancel_all {
                                 if let Some(ref sender) = gs_lock.held_cancel_notifier {
                                     let _ = sender.unbounded_send(ep_addr);
                                 }
+                                gs_lock
+                                    .held_cancel_responders
+                                    .push((ep_addr, maybe_responder.take().unwrap()));
+                                None
+                            } else {
+                                gs_lock.fail_cancel_all_status
                             }
-                            (gs_lock.hold_cancel_all, gs_lock.fail_cancel_all_status)
                         } else {
-                            (false, None)
+                            None
                         };
-
-                        if hold {
-                            if let Some(ref gs) = global_state {
-                                let mut gs_lock = gs.lock();
-                                gs_lock.held_cancel_responders.push((ep_addr, responder));
-                            }
+                        let Some(responder) = maybe_responder else {
                             continue;
-                        }
+                        };
 
                         let mut state_lock = state.lock();
                         let requests = std::mem::take(&mut state_lock.requests);
@@ -432,6 +433,25 @@ impl MockUsbFunction {
 
         let mut state = self.state.lock();
         state.held_cancel_notifier = None;
+    }
+
+    pub async fn wait_for_held_cancel_all_on(&self, target_ep_addr: u8, hold_start_idx: usize) {
+        let (tx, mut rx) = mpsc::unbounded();
+        loop {
+            let seen = {
+                let mut state = self.state.lock();
+                state.held_cancel_notifier = Some(tx.clone());
+                state.events[hold_start_idx..].iter().any(
+                    |e| matches!(e, MockEvent::CancelAll { ep_addr } if *ep_addr == target_ep_addr),
+                )
+            };
+            self.release_held_cancel_all_except(target_ep_addr);
+            if seen {
+                break;
+            }
+            let _ = rx.next().await;
+        }
+        self.state.lock().held_cancel_notifier = None;
     }
     pub async fn wait_for_endpoints_configured(&self, expected_endpoints: &[u8]) {
         loop {

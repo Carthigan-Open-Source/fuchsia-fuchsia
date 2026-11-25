@@ -41,10 +41,6 @@ namespace usb_cdc_function {
 // UsbCdcTestHelper exposes hooks to inspect private endpoint state for tests.
 class UsbCdcTestHelper {
  public:
-  static size_t GetBulkOutInFlightCount(UsbCdcFunction& driver) {
-    return driver.bulk_out_ep_.GetInFlightCount();
-  }
-
   // Simulates request recycling where all requests in the interrupt endpoint's free request
   // pool have a stale size of 8 bytes (matching network_notification).
   static void PrepareRecycledInterruptRequestsForTesting(UsbCdcFunction& driver) {
@@ -182,72 +178,8 @@ class FakeNetworkDeviceIfc : public fidl::testing::WireTestBase<fnetdev::Network
   std::queue<fnetdev::RxBuffer> completed_rx_;
 };
 
-class DelayedCancelEndpoint : public fake_usb_endpoint::FakeEndpoint {
+class ClosableEndpoint : public fake_usb_endpoint::FakeEndpoint {
  public:
-  ~DelayedCancelEndpoint() override {
-    std::optional<CancelAllCompleter::Async> completer;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      completer = std::exchange(delayed_cancel_, std::nullopt);
-    }
-    if (completer.has_value()) {
-      completer->Reply(fit::ok());
-    }
-  }
-
-  void CancelAll(CancelAllCompleter::Sync& completer) override {
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      cancel_all_called_ = true;
-      if (hold_cancel_) {
-        EXPECT_FALSE(delayed_cancel_.has_value())
-            << "Concurrent CancelAll called while still held!";
-        delayed_cancel_ = completer.ToAsync();
-        return;
-      }
-    }
-    DoCancelAll(completer.ToAsync());
-  }
-
-  void ReleaseCancelAll() {
-    std::optional<CancelAllCompleter::Async> completer;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      completer = std::exchange(delayed_cancel_, std::nullopt);
-    }
-    if (completer.has_value()) {
-      DoCancelAll(std::move(*completer));
-    }
-  }
-
-  void set_hold_cancel(bool hold) {
-    std::lock_guard<std::mutex> guard(lock_);
-    hold_cancel_ = hold;
-  }
-  bool has_delayed_cancel() {
-    std::lock_guard<std::mutex> guard(lock_);
-    return delayed_cancel_.has_value();
-  }
-
-  bool has_pending_requests() {
-    std::lock_guard<std::mutex> guard(lock_);
-    return !requests_.empty();
-  }
-
-  bool cancel_all_called() {
-    std::lock_guard<std::mutex> guard(lock_);
-    return cancel_all_called_;
-  }
-  void reset_cancel_all_called() {
-    std::lock_guard<std::mutex> guard(lock_);
-    cancel_all_called_ = false;
-  }
-
-  bool enabled() {
-    std::lock_guard<std::mutex> guard(lock_);
-    return enabled_;
-  }
-
   // Unbinds the active FIDL server binding for the endpoint, simulating an abrupt
   // transport closure or peer disconnection.
   void Close() {
@@ -261,47 +193,15 @@ class DelayedCancelEndpoint : public fake_usb_endpoint::FakeEndpoint {
       local_binding->Unbind();
     }
   }
-
- private:
-  void DoCancelAll(CancelAllCompleter::Async completer) {
-    std::vector<fuchsia_hardware_usb_endpoint::Completion> completions;
-    std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> local_binding;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      completions = CancelAllLocked(/*is_disable=*/false);
-      local_binding = binding_ref_;
-    }
-    if (!completions.empty() && local_binding) {
-      (void)fidl::SendEvent(*local_binding)->OnCompletion(std::move(completions));
-    }
-    completer.Reply(fit::ok());
-  }
-
-  bool hold_cancel_ = false;
-  bool cancel_all_called_ = false;
-  std::optional<CancelAllCompleter::Async> delayed_cancel_;
 };
 
 class FakeUsbFunction
     : public fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb_function::UsbFunction,
-                                                    DelayedCancelEndpoint> {
+                                                    ClosableEndpoint> {
  public:
   using Base = fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb_function::UsbFunction,
-                                                      DelayedCancelEndpoint>;
+                                                      ClosableEndpoint>;
   using Base::Base;
-
-  ~FakeUsbFunction() override {
-    std::optional<fidl::internal::NaturalCompleter<
-        fuchsia_hardware_usb_function::UsbFunction::Deconfigure>::Async>
-        completer;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      completer = std::exchange(delayed_deconfigure_completer_, std::nullopt);
-    }
-    if (completer.has_value()) {
-      completer->Reply(fit::ok());
-    }
-  }
 
   void Configure(
       fidl::Request<fuchsia_hardware_usb_function::UsbFunction::Configure>& request,
@@ -318,43 +218,6 @@ class FakeUsbFunction
     if (callback) {
       std::move(callback)();
     }
-  }
-
-  void Deconfigure(
-      fidl::internal::NaturalCompleter<
-          fuchsia_hardware_usb_function::UsbFunction::Deconfigure>::Sync& completer) override {
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      if (hold_deconfigure_) {
-        EXPECT_FALSE(delayed_deconfigure_completer_.has_value())
-            << "Concurrent Deconfigure detected while still held!";
-        delayed_deconfigure_completer_ = completer.ToAsync();
-        return;
-      }
-    }
-    completer.Reply(fit::ok());
-  }
-
-  void ReleaseDelayedDeconfigure() {
-    std::optional<fidl::internal::NaturalCompleter<
-        fuchsia_hardware_usb_function::UsbFunction::Deconfigure>::Async>
-        completer;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      completer = std::exchange(delayed_deconfigure_completer_, std::nullopt);
-    }
-    if (completer.has_value()) {
-      completer->Reply(fit::ok());
-    }
-  }
-
-  bool has_delayed_deconfigure() {
-    std::lock_guard<std::mutex> guard(lock_);
-    return delayed_deconfigure_completer_.has_value();
-  }
-  void set_hold_deconfigure(bool hold) {
-    std::lock_guard<std::mutex> guard(lock_);
-    hold_deconfigure_ = hold;
   }
 
   void AllocResources(
@@ -380,47 +243,6 @@ class FakeUsbFunction
     return std::move(interface_);
   }
 
-  void DisableEndpoint(
-      fidl::Request<fuchsia_hardware_usb_function::UsbFunction::DisableEndpoint>& request,
-      fidl::internal::NaturalCompleter<
-          fuchsia_hardware_usb_function::UsbFunction::DisableEndpoint>::Sync& completer) override {
-    std::optional<zx_status_t> error;
-    bool verify = false;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      error = disable_endpoint_error_;
-      verify = verify_lifecycle_order_;
-    }
-
-    if (error.has_value()) {
-      completer.Reply(fit::error(error.value()));
-      return;
-    }
-
-    uint8_t ep_addr = request.endpoint_address();
-    auto& fake_ep = fake_endpoint(ep_addr);
-
-    if (verify) {
-      // Verify lifecycle ordering.
-      EXPECT_FALSE(fake_ep.has_pending_requests())
-          << "DisableEndpoint called while requests are still pending on endpoint!";
-      EXPECT_FALSE(fake_ep.has_delayed_cancel())
-          << "DisableEndpoint called while CancelAll is still held!";
-    }
-
-    fake_ep.DisableAndCancelAll();
-    completer.Reply(fit::ok());
-  }
-
-  void set_verify_lifecycle_order(bool verify) {
-    std::lock_guard<std::mutex> guard(lock_);
-    verify_lifecycle_order_ = verify;
-  }
-  void set_disable_endpoint_error(std::optional<zx_status_t> error) {
-    std::lock_guard<std::mutex> guard(lock_);
-    disable_endpoint_error_ = error;
-  }
-
   void set_on_configure(fit::callback<void()> callback) {
     std::lock_guard<std::mutex> guard(lock_);
     on_configure_ = std::move(callback);
@@ -436,12 +258,6 @@ class FakeUsbFunction
   std::vector<uint8_t> configuration_;
   fidl::ClientEnd<fuchsia_hardware_usb_function::UsbFunctionInterface> interface_;
   fit::callback<void()> on_configure_;
-  bool verify_lifecycle_order_ = false;
-  bool hold_deconfigure_ = false;
-  std::optional<fidl::internal::NaturalCompleter<
-      fuchsia_hardware_usb_function::UsbFunction::Deconfigure>::Async>
-      delayed_deconfigure_completer_;
-  std::optional<zx_status_t> disable_endpoint_error_;
 };
 
 class Environment : public fdf_testing::Environment {
@@ -557,18 +373,6 @@ class UsbCdcTest : public ::testing::Test {
     driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
       env.fake_ifc_.set_on_complete_rx(nullptr);
       env.fake_ifc_.set_on_complete_tx(nullptr);
-
-      // Deterministically reset persistent mock holds to prevent cross-test leakage!
-      for (uint8_t ep : {kBulkOutEp, kIntrEp, kBulkInEp}) {
-        auto& fake_ep = env.fake_usb_fidl_.fake_endpoint(ep);
-        fake_ep.set_hold_cancel(false);
-        fake_ep.ReleaseCancelAll();
-        fake_ep.reset_cancel_all_called();
-      }
-      env.fake_usb_fidl_.set_hold_deconfigure(false);
-      env.fake_usb_fidl_.set_disable_endpoint_error(std::nullopt);
-      env.fake_usb_fidl_.set_verify_lifecycle_order(false);
-      env.fake_usb_fidl_.ReleaseDelayedDeconfigure();
     });
     if (!driver_stopped_) {
       ASSERT_OK(driver_test_.StopDriver().status_value());
@@ -881,28 +685,6 @@ TEST_F(UsbCdcTest, Stop) {
     ASSERT_EQ(rx->data().size(), 1u);
     EXPECT_EQ(rx->data()[0].id(), kRxBufferId);
   });
-}
-
-// Validates that driver teardown cleanly handles buffered RX completions without hanging or
-// leaking.
-TEST_F(UsbCdcTest, TeardownWithPendingRxCompletion) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
-    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, 123);
-  });
-
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool ready = false;
-        driver_test_.RunInDriverContext(
-            [&ready](UsbCdcFunction& driver) { ready = driver.HasPendingRxCompletions(); });
-        return ready;
-      },
-      zx::sec(5)));
-
-  // Bulk of verification happens on test teardown as part of stopping the
-  // driver.
 }
 
 // Validates that unconfiguring the USB function (SetConfigured(false)) while NetworkDeviceImpl is
@@ -1387,276 +1169,6 @@ TEST_F(UsbCdcTest, ControlAndNotifications) {
         return full;
       },
       zx::sec(5)));
-}
-
-// Validates that RX completions arriving while the driver is transitioning to offline are safely
-// discarded and returned to the pool. Requires CdcRxComplete to verify online state before
-// forwarding packets.
-TEST_F(UsbCdcTest, RxDiscardedWhenOffline) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // 1. Initially configured and online.
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-
-  // 2. Hold cancellations on the Bulk Out endpoint to simulate a race where
-  // a completion arrives after the interface is disabled but before teardown finishes.
-  driver_test_.RunInEnvironmentTypeContext(
-      [](Environment& env) { env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_hold_cancel(true); });
-  auto cleanup_hold = fit::defer([&]() {
-    driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
-      env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_hold_cancel(false);
-      if (env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).has_delayed_cancel()) {
-        env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).ReleaseCancelAll();
-      }
-    });
-  });
-
-  // 3. Put the interface into alternate setting 0 (low power / offline).
-  // We run this asynchronously because SetInterface will complete when all cancelled
-  // requests are returned (which is held by our mock).
-  ASSERT_TRUE(function_client_.is_valid());
-  auto client_end = function_client_.TakeClientEnd();
-
-  auto set_interface_complete = std::make_shared<libsync::Completion>();
-  std::shared_ptr<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>
-      async_function_client;
-  auto cleanup_client = fit::defer([&]() {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Environment& env) { async_function_client.reset(); });
-  });
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    async_function_client =
-        std::make_shared<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>(
-            std::move(client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
-    (*async_function_client)
-        ->SetInterface({{
-            .interface = kDataInterface,
-            .alt_setting = 0,
-        }})
-        .Then([set_interface_complete](auto& result) {
-          EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-          set_interface_complete->Signal();
-        });
-  });
-
-  // Wait until the driver has set online_ to false.
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool online = true;
-        driver_test_.RunInDriverContext([&](UsbCdcFunction& driver) { online = driver.online(); });
-        return !online;
-      },
-      zx::sec(5)));
-
-  auto rx_completed = std::make_shared<libsync::Completion>();
-  // 4. Trigger a successful RX completion (ZX_OK) on the Bulk Out endpoint
-  // while the interface is offline and cancellation is in progress.
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    env.fake_ifc_.set_on_complete_rx([rx_completed]() { rx_completed->Signal(); });
-    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, 123);
-  });
-
-  // The driver should immediately return the request to its private pool and NOT re-queue it.
-  // Therefore, the in-flight count on the driver and pending request count on the mock endpoint
-  // should remain (kRxDepth - 1).
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t in_flight = 0;
-        size_t pending = 0;
-        driver_test_.RunInDriverContext([&](UsbCdcFunction& driver) {
-          in_flight = UsbCdcTestHelper::GetBulkOutInFlightCount(driver);
-        });
-        driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-          pending = env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count();
-        });
-        return in_flight == UsbCdcFunction::kRxDepth - 1 && pending == UsbCdcFunction::kRxDepth - 1;
-      },
-      zx::sec(5)));
-
-  // Verify that the packet was NOT delivered to the network interface.
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    auto rx = env.fake_ifc_.PopCompleteRx();
-    EXPECT_FALSE(rx.has_value());
-  });
-  EXPECT_STATUS(rx_completed->Wait(zx::time::infinite_past()), ZX_ERR_TIMED_OUT);
-
-  // 5. Release the hold on cancellation so the SetInterface teardown can complete.
-  cleanup_hold.call();
-
-  ASSERT_OK(set_interface_complete->Wait(zx::deadline_after(zx::sec(5))));
-  cleanup_client.call();
-}
-
-TEST_F(UsbCdcTest, SetInterfaceAltSettingZeroWithBufferedRxCompletions) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // 1. Trigger an RX completion (ZX_OK) while no RX space buffers are available.
-  // This will cause the driver to buffer the completion in rx_completion_queue_.
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, 64);
-  });
-
-  // Wait until the driver has processed the completion and buffered it.
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool has_pending = false;
-        driver_test_.RunInDriverContext(
-            [&](UsbCdcFunction& driver) { has_pending = driver.HasPendingRxCompletions(); });
-        return has_pending;
-      },
-      zx::sec(5)));
-
-  // 2. Call SetInterface(alt_setting = 0).
-  // This will trigger the async teardown path, which should drain the buffered
-  // completions, return their requests to the bulk out endpoint's free pool,
-  // and clear the queue.
-  ASSERT_TRUE(function_client_.is_valid());
-  auto client_end = function_client_.TakeClientEnd();
-
-  auto set_interface_complete = std::make_shared<libsync::Completion>();
-  std::shared_ptr<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>
-      async_function_client;
-  auto cleanup_client = fit::defer([&]() {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Environment& env) { async_function_client.reset(); });
-  });
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    async_function_client =
-        std::make_shared<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>(
-            std::move(client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
-    (*async_function_client)
-        ->SetInterface({{
-            .interface = kDataInterface,
-            .alt_setting = 0,
-        }})
-        .Then([set_interface_complete](auto& result) {
-          EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-          set_interface_complete->Signal();
-        });
-  });
-
-  // Wait until the driver has set online_ to false.
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool online = true;
-        driver_test_.RunInDriverContext([&](UsbCdcFunction& driver) { online = driver.online(); });
-        return !online;
-      },
-      zx::sec(5)));
-
-  ASSERT_OK(set_interface_complete->Wait(zx::deadline_after(zx::sec(5))));
-
-  // Verify that the rx_completion_queue_ was cleanly cleared and the requests
-  // were returned to the endpoint's free pool (so the pending count drops to 0).
-  driver_test_.RunInDriverContext(
-      [](UsbCdcFunction& driver) { EXPECT_FALSE(driver.HasPendingRxCompletions()); });
-
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t out_pending = 0;
-        driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-          out_pending = env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count();
-        });
-        return out_pending == 0;
-      },
-      zx::sec(5)));
-  cleanup_client.call();
-}
-
-// Validates that calling SetInterface(alt_setting = 1) while requests are in-flight
-// cleanly isolates the data plane, cancels and waits for in-flight requests without
-// re-queueing completions during reconfiguration, and successfully reconfigures
-// and re-arms all RX requests.
-TEST_F(UsbCdcTest, SetInterfaceAltSettingOneReconfiguresSafelyWhilePending) {
-  StartNetworkDevice();
-  ASSERT_NO_FATAL_FAILURE(SetConfiguredAndEnable());
-
-  // 1. Initially configured and online.
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-
-  // 2. Hold cancellations on the Bulk Out endpoint to simulate in-flight delay.
-  driver_test_.RunInEnvironmentTypeContext(
-      [](Environment& env) { env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_hold_cancel(true); });
-  auto cleanup_hold = fit::defer([&]() {
-    driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
-      env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).set_hold_cancel(false);
-      if (env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).has_delayed_cancel()) {
-        env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).ReleaseCancelAll();
-      }
-    });
-  });
-
-  // 3. Trigger SetInterface(alt_setting = 1) asynchronously.
-  ASSERT_TRUE(function_client_.is_valid());
-  auto client_end = function_client_.TakeClientEnd();
-
-  auto set_interface_complete = std::make_shared<libsync::Completion>();
-  std::shared_ptr<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>
-      async_function_client;
-  auto cleanup_client = fit::defer([&]() {
-    driver_test_.RunInEnvironmentTypeContext(
-        [&](Environment& env) { async_function_client.reset(); });
-  });
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    async_function_client =
-        std::make_shared<fidl::Client<fuchsia_hardware_usb_function::UsbFunctionInterface>>(
-            std::move(client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
-    (*async_function_client)
-        ->SetInterface({{
-            .interface = kDataInterface,
-            .alt_setting = 1,
-        }})
-        .Then([set_interface_complete](auto& result) {
-          EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
-          set_interface_complete->Signal();
-        });
-  });
-
-  // 4. Verify that data plane is immediately isolated (online_ is false).
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool online = true;
-        driver_test_.RunInDriverContext([&](UsbCdcFunction& driver) { online = driver.online(); });
-        return !online;
-      },
-      zx::sec(5)));
-
-  // 5. Trigger an RX completion with error while reconfiguration barrier is waiting.
-  // The driver must NOT attempt to re-queue it, but return it to the free pool.
-  driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-    env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_ERR_IO, 0);
-  });
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t in_flight = 0;
-        driver_test_.RunInDriverContext([&](UsbCdcFunction& driver) {
-          in_flight = UsbCdcTestHelper::GetBulkOutInFlightCount(driver);
-        });
-        return in_flight == UsbCdcFunction::kRxDepth - 1;
-      },
-      zx::sec(5)));
-
-  // 6. Release the hold on cancellation so the barrier passes and reconfiguration completes.
-  cleanup_hold.call();
-
-  ASSERT_OK(set_interface_complete->Wait(zx::deadline_after(zx::sec(5))));
-
-  // 7. Verify driver is online again and all kRxDepth requests are queued.
-  driver_test_.RunInDriverContext([](UsbCdcFunction& driver) { EXPECT_TRUE(driver.online()); });
-
-  ASSERT_TRUE(driver_test_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        size_t out_pending = 0;
-        driver_test_.RunInEnvironmentTypeContext([&](Environment& env) {
-          out_pending = env.fake_usb_fidl_.fake_endpoint(kBulkOutEp).pending_request_count();
-        });
-        return out_pending == UsbCdcFunction::kRxDepth;
-      },
-      zx::sec(5)));
-
-  cleanup_client.call();
 }
 
 // Validates that unbind/transport failures on endpoint channels mark the corresponding endpoint

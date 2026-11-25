@@ -15,17 +15,19 @@ use fuchsia_driver_test::{DriverTestRealmBuilder2, DriverTestRealmInstance2, Opt
 use futures::{FutureExt, StreamExt};
 use log::*;
 use std::sync::Arc;
+use usb_function_fidl_test::inspect::{inspect_uint, snapshot_bulk_out_inspect_node};
 use usb_function_fidl_test::mock::{MockEvent, MockUsbFunction};
 use usb_function_fidl_test::{
-    configure_and_activate_endpoints, fusb_descriptor, parsed_config,
+    CompletionOutcome, configure_and_activate_endpoints, fusb_descriptor, parsed_config,
     verify_cancel_all_teardown_and_error_tolerance, verify_control_latency,
     verify_control_unsupported, verify_endpoint_closure_resilience,
     verify_endpoint_completion_error_statuses, verify_endpoint_error_handling_and_rollback,
+    verify_endpoint_inspect_telemetry, verify_endpoint_offline_and_barrier_completions,
     verify_endpoint_ok_completion, verify_endpoint_vmo_registration_and_teardown_order,
     verify_function_closure_resilience, verify_function_driver_inspect, verify_initialization,
     verify_overlapping_set_configured, verify_set_configured_idempotency_and_reconfigure,
     verify_set_configured_lifecycle, verify_set_interface_lifecycle,
-    verify_set_interface_unsupported,
+    verify_set_interface_unsupported, wait_for_requeue_or_buffered_inspect,
 };
 
 async fn serve_usb_function(
@@ -266,11 +268,44 @@ async fn run_fidl_test() -> Result<()> {
         .await;
     verify_endpoint_ok_completion(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_completion_error_statuses(&mock, &interface_proxy, &parsed_config).await;
+    verify_endpoint_inspect_telemetry(&mock, &interface_proxy, &parsed_config).await;
+    verify_endpoint_offline_and_barrier_completions(&mock, &interface_proxy, &parsed_config).await;
     verify_function_closure_resilience(&mock, &interface_proxy, &parsed_config).await;
     verify_endpoint_closure_resilience(&mock, &interface_proxy).await;
 
     realm.destroy().await?;
     Ok(())
+}
+
+async fn inject_single_ok_rx_completion(
+    mock: &MockUsbFunction,
+    endpoints_with_queued_requests: std::collections::HashSet<u8>,
+    label: &str,
+) -> Option<CompletionOutcome> {
+    let Some(out_addr) =
+        endpoints_with_queued_requests.into_iter().filter(|addr| (addr & 0x80) == 0).min()
+    else {
+        return None;
+    };
+    let before_pp = snapshot_bulk_out_inspect_node()
+        .await
+        .and_then(|n| inspect_uint(&n, "rx_pending_processing"));
+    let before_q = {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&out_addr).unwrap();
+        let q = ep.state.lock().queue_requests_calls;
+        assert!(
+            ep.complete_next(Ok(()), 64).is_some(),
+            "Expected queued request on OUT endpoint 0x{:02x} for {}",
+            out_addr,
+            label
+        );
+        q
+    };
+    Some(
+        wait_for_requeue_or_buffered_inspect(mock, out_addr, before_q, before_pp, true, 1, label)
+            .await,
+    )
 }
 
 /// Verifies driver Stop()/PrepareStop() ordering and clean drain when realm teardown occurs while
@@ -369,8 +404,11 @@ async fn run_teardown_while_draining_test() -> Result<()> {
         }
     }
 
-    // Phase 2: Driver Stop()/PrepareStop() colliding with an in-flight SetConfigured(false) drain.
-    let _ = configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+    // Phase 2: Driver Stop()/PrepareStop() colliding with an in-flight SetConfigured(false) drain
+    // while a buffered ZX_OK RX completion is pending.
+    let (_, endpoints_with_queued_requests) =
+        configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+    inject_single_ok_rx_completion(&mock, endpoints_with_queued_requests, "Phase 2 Ok(64)").await;
     let hold_start_idx = {
         let mut state = mock.state.lock();
         state.hold_cancel_all = true;
@@ -428,6 +466,37 @@ async fn run_teardown_while_draining_test() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that driver Stop()/PrepareStop() cleanly drains a buffered ZX_OK RX completion
+/// when realm teardown occurs directly while configured, without a preceding SetConfigured(false).
+async fn run_direct_stop_with_buffered_rx_test() -> Result<()> {
+    let mock = Arc::new(MockUsbFunction::new());
+    let realm = build_driver_realm(mock.clone()).await?;
+    let interface_proxy = mock.wait_for_interface().await;
+    let parsed_config = parsed_config(&mock);
+
+    let (_, endpoints_with_queued_requests) =
+        configure_and_activate_endpoints(&mock, &interface_proxy, &parsed_config).await;
+    let outcome = inject_single_ok_rx_completion(
+        &mock,
+        endpoints_with_queued_requests,
+        "direct Stop() Ok(64)",
+    )
+    .await;
+
+    realm.destroy().await?;
+    if matches!(outcome, Some(CompletionOutcome::Buffered(_))) {
+        let state = mock.state.lock();
+        for (addr, ep) in &state.endpoints {
+            assert!(
+                ep.state.lock().requests.is_empty(),
+                "Endpoint 0x{:02x} still has pending requests after direct Stop() with buffered RX",
+                addr
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that driver Start() fails gracefully without crashing or leaking handles when
 /// UsbFunction.Configure returns an error (ZX_ERR_BAD_STATE).
 async fn run_configure_failure_test() -> Result<()> {
@@ -480,6 +549,7 @@ async fn main() -> Result<()> {
     info!("=== Running USB Function FIDL Tests ===");
     run_fidl_test().await?;
     run_teardown_while_draining_test().await?;
+    run_direct_stop_with_buffered_rx_test().await?;
     run_configure_failure_test().await?;
 
     let final_handles = wait_for_handles_below(baseline_handles + margin).await;

@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use crate::inspect::{
-    inspect_uint, snapshot_bulk_out_inspect_node, snapshot_endpoint_inspect_nodes,
+    inspect_bool, inspect_event_entries, inspect_uint, snapshot_bulk_out_inspect_node,
+    snapshot_endpoint_inspect_nodes,
 };
 use crate::mock::{MockEvent, MockUsbFunction};
 use crate::{ParsedUsbConfig, configure_and_activate_endpoints};
@@ -12,7 +13,7 @@ use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fidl_fuchsia_hardware_usb_request as fusb_request;
 use fuchsia_async as fasync;
 use futures::FutureExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use zx::Status;
 
@@ -529,12 +530,12 @@ async fn wait_for_failed_bytes_rx_at_least(
     }
 }
 
-enum CompletionOutcome {
+pub enum CompletionOutcome {
     Requeued,
     Buffered(u64),
 }
 
-async fn wait_for_requeue_or_buffered_inspect(
+pub async fn wait_for_requeue_or_buffered_inspect(
     mock: &MockUsbFunction,
     addr: u8,
     before_queue_calls: usize,
@@ -547,7 +548,8 @@ async fn wait_for_requeue_or_buffered_inspect(
         mock.wait_for_endpoint_queue_calls_above(addr, before_queue_calls).await;
         return CompletionOutcome::Requeued;
     };
-    let target_pp = before_pp + expected_buffered_delta;
+    let target_pp =
+        before_pp.checked_add(expected_buffered_delta).expect("rx_pending_processing overflow");
     let requeue_fut = mock.wait_for_endpoint_queue_calls_above(addr, before_queue_calls).fuse();
     let buffered_fut = async {
         let mut polls: u64 = 0;
@@ -965,4 +967,669 @@ pub async fn verify_endpoint_completion_error_statuses(
             addr
         );
     }
+}
+
+/// Verifies `EndpointInspect` lazy node properties (`tx_pending_requests`, `rx_pending_requests`,
+/// `rx_pending_processing`, `total_bytes_tx`, `total_bytes_rx`, `failed_bytes_rx`,
+/// `max_bytes_per_second`, `cancelled`, `in_flight_requests`, `total_requests`, `event_history`,
+/// and `transfer_snapshots`) across active transfer and `CancelAll` teardown.
+pub async fn verify_endpoint_inspect_telemetry(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let (_, endpoints_with_queued_requests) =
+        configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+
+    let ep_nodes = snapshot_endpoint_inspect_nodes().await;
+    if ep_nodes.is_empty() {
+        deactivate_endpoints(mock, proxy).await;
+        return;
+    }
+
+    assert!(
+        ep_nodes.len() >= 2,
+        "Expected at least 2 EndpointInspect nodes (IN and OUT), found {}",
+        ep_nodes.len()
+    );
+    for ep_node in &ep_nodes {
+        for prop in [
+            "tx_pending_requests",
+            "rx_pending_requests",
+            "rx_pending_processing",
+            "total_bytes_tx",
+            "total_bytes_rx",
+            "max_bytes_per_second",
+        ] {
+            assert!(
+                inspect_uint(ep_node, prop).is_some(),
+                "EndpointInspect node '{}' missing uint property '{}'",
+                ep_node.name,
+                prop
+            );
+        }
+        assert_eq!(
+            inspect_bool(ep_node, "cancelled"),
+            Some(false),
+            "EndpointInspect node '{}' expected cancelled == false while active",
+            ep_node.name
+        );
+        if let Some(total_reqs) = inspect_uint(ep_node, "total_requests") {
+            assert!(
+                total_reqs > 0,
+                "EndpointInspect node '{}' expected total_requests > 0",
+                ep_node.name
+            );
+            assert!(
+                inspect_uint(ep_node, "in_flight_requests").is_some(),
+                "EndpointInspect node '{}' reported total_requests without in_flight_requests",
+                ep_node.name
+            );
+        }
+    }
+
+    // If an OUT endpoint has queued requests, verify completion telemetry sequentially so
+    // buffered vs. re-queued completions cannot race across Inspect snapshots.
+    let active_out_addr =
+        endpoints_with_queued_requests.into_iter().filter(|addr| (addr & 0x80) == 0).min();
+
+    if let Some(out_addr) = active_out_addr {
+        let out_node_before = ep_nodes
+            .iter()
+            .find(|n| n.name == "bulk_out")
+            .expect("Missing bulk_out EndpointInspect node");
+        let before_rx_bytes = inspect_uint(out_node_before, "total_bytes_rx").unwrap_or(0);
+        let before_pending_proc =
+            inspect_uint(out_node_before, "rx_pending_processing").unwrap_or(0);
+        if let Some(in_flight) = inspect_uint(out_node_before, "in_flight_requests") {
+            assert!(
+                in_flight > 0,
+                "Expected active OUT EndpointInspect in_flight_requests > 0, got {}",
+                in_flight
+            );
+        }
+
+        // 1. Complete Ok(128) and wait for either QueueRequests (re-queuing) or
+        // rx_pending_processing (buffering) before reading total_bytes_rx.
+        let before_queue_calls = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&out_addr).unwrap();
+            let calls = ep.state.lock().queue_requests_calls;
+            assert!(
+                ep.complete_next(Ok(()), 128).is_some(),
+                "Expected queued request on OUT endpoint 0x{:02x} for Ok(128)",
+                out_addr
+            );
+            calls
+        };
+        match wait_for_requeue_or_buffered_inspect(
+            mock,
+            out_addr,
+            before_queue_calls,
+            Some(before_pending_proc),
+            true,
+            1,
+            "Ok(128)",
+        )
+        .await
+        {
+            CompletionOutcome::Requeued => {
+                let out_node = snapshot_bulk_out_inspect_node()
+                    .await
+                    .expect("bulk_out EndpointInspect disappeared after Ok(128)");
+                let updated_rx_bytes = inspect_uint(&out_node, "total_bytes_rx").unwrap_or(0);
+                let expected_rx_bytes =
+                    before_rx_bytes.checked_add(128).expect("total_bytes_rx overflow");
+                assert!(
+                    updated_rx_bytes >= expected_rx_bytes,
+                    "OUT EndpointInspect total_bytes_rx did not advance by 128 (before={}, after={})",
+                    before_rx_bytes,
+                    updated_rx_bytes
+                );
+            }
+            CompletionOutcome::Buffered(after_pp) => {
+                let expected_pp =
+                    before_pending_proc.checked_add(1).expect("rx_pending_processing overflow");
+                assert_eq!(
+                    after_pp, expected_pp,
+                    "OUT EndpointInspect rx_pending_processing unexpected after Ok(128) (before={}, after={})",
+                    before_pending_proc, after_pp
+                );
+            }
+        }
+
+        // 2. Complete Err(IO) and verify failed_bytes_rx (re-queuing) or rx_pending_processing
+        // (buffering on ADB).
+        let out_node_mid = snapshot_bulk_out_inspect_node()
+            .await
+            .expect("bulk_out EndpointInspect disappeared before Err(IO)");
+        let before_failed_rx_bytes = inspect_uint(&out_node_mid, "failed_bytes_rx").unwrap_or(0);
+        let mid_pending_proc = inspect_uint(&out_node_mid, "rx_pending_processing").unwrap_or(0);
+        let (before_queue_calls_2, req_buf_size) = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&out_addr).unwrap();
+            let calls = ep.state.lock().queue_requests_calls;
+            let sz = ep.complete_next(Err(Status::IO), 0).unwrap_or_else(|| {
+                panic!("Expected queued request on OUT endpoint 0x{:02x} for Status::IO", out_addr)
+            });
+            assert!(sz > 0, "Expected non-zero request buffer size for Status::IO");
+            (calls, sz)
+        };
+        match wait_for_requeue_or_buffered_inspect(
+            mock,
+            out_addr,
+            before_queue_calls_2,
+            Some(mid_pending_proc),
+            parsed_config.is_adb(),
+            1,
+            "Err(IO)",
+        )
+        .await
+        {
+            CompletionOutcome::Requeued => {
+                let out_node = snapshot_bulk_out_inspect_node()
+                    .await
+                    .expect("bulk_out EndpointInspect disappeared after Err(IO)");
+                let updated_failed_rx = inspect_uint(&out_node, "failed_bytes_rx").unwrap_or(0);
+                let expected_failed_rx = before_failed_rx_bytes
+                    .checked_add(req_buf_size)
+                    .expect("failed_bytes_rx overflow");
+                assert!(
+                    updated_failed_rx >= expected_failed_rx,
+                    "OUT EndpointInspect failed_bytes_rx did not advance by {} (before={}, after={})",
+                    req_buf_size,
+                    before_failed_rx_bytes,
+                    updated_failed_rx
+                );
+            }
+            CompletionOutcome::Buffered(after_pp) => {
+                let expected_pp =
+                    mid_pending_proc.checked_add(1).expect("rx_pending_processing overflow");
+                assert_eq!(
+                    after_pp, expected_pp,
+                    "OUT EndpointInspect rx_pending_processing unexpected after Err(IO) (before={}, after={})",
+                    mid_pending_proc, after_pp
+                );
+            }
+        }
+    }
+
+    let ep_nodes_before_teardown = snapshot_endpoint_inspect_nodes().await;
+    let prev_event_max_idx: HashMap<String, Option<u32>> = ep_nodes_before_teardown
+        .iter()
+        .map(|n| (n.name.clone(), inspect_event_entries(n).into_iter().map(|(idx, _)| idx).max()))
+        .collect();
+    let prev_snapshot_max_idx: HashMap<String, Option<u32>> = ep_nodes_before_teardown
+        .iter()
+        .map(|n| {
+            let max_idx = n
+                .get_child("transfer_snapshots")
+                .and_then(|s| s.children.iter().filter_map(|c| c.name.parse::<u32>().ok()).max());
+            (n.name.clone(), max_idx)
+        })
+        .collect();
+
+    deactivate_endpoints(mock, proxy).await;
+
+    let ep_nodes_after = snapshot_endpoint_inspect_nodes().await;
+    for ep_node in &ep_nodes_after {
+        assert_eq!(
+            inspect_uint(ep_node, "in_flight_requests").unwrap_or(0),
+            0,
+            "EndpointInspect node '{}' still reports non-zero in_flight_requests after teardown",
+            ep_node.name
+        );
+        if let Some(snapshots) = ep_node.get_child("transfer_snapshots") {
+            for entry in &snapshots.children {
+                for prop in ["@time", "total_bytes_tx", "total_bytes_rx", "max_bytes_per_second"] {
+                    assert!(
+                        inspect_uint(entry, prop).is_some(),
+                        "EndpointInspect '{}' transfer_snapshots '{}' missing '{}'",
+                        ep_node.name,
+                        entry.name,
+                        prop
+                    );
+                }
+            }
+        }
+    }
+    if ep_nodes_after.iter().any(|n| inspect_bool(n, "cancelled") == Some(true)) {
+        assert!(
+            ep_nodes_after.iter().any(|n| {
+                let prev_max = prev_event_max_idx.get(&n.name).copied().flatten();
+                inspect_event_entries(n)
+                    .into_iter()
+                    .filter(|(idx, _)| prev_max.is_none_or(|prev| *idx > prev))
+                    .any(|(_, ev)| ev.contains("CancelAll"))
+            }),
+            "Expected at least one EndpointInspect node event_history to record a new CancelAll event"
+        );
+        assert!(
+            ep_nodes_after.iter().any(|n| {
+                let prev_max = prev_snapshot_max_idx.get(&n.name).copied().flatten();
+                n.get_child("transfer_snapshots").is_some_and(|s| {
+                    s.children.iter().any(|c| {
+                        c.name
+                            .parse::<u32>()
+                            .ok()
+                            .is_some_and(|idx| prev_max.is_none_or(|prev| idx > prev))
+                    })
+                })
+            }),
+            "Expected at least one EndpointInspect node to record a new transfer_snapshots entry on CancelAll"
+        );
+    }
+}
+
+async fn verify_cancel_all_barrier<F>(
+    mock: &MockUsbFunction,
+    out_addr: u8,
+    initial_depth: usize,
+    label: &str,
+    completions: &[(Result<(), Status>, u64)],
+    expect_rearm: bool,
+    can_inspect_during_hold: bool,
+    make_fidl_fut: impl FnOnce() -> F,
+) where
+    F: Future<Output = Result<Result<(), i32>, fidl::Error>>,
+{
+    let expected_in_flight =
+        u64::try_from(initial_depth.checked_sub(completions.len()).unwrap_or_else(|| {
+            panic!(
+                "Endpoint 0x{:02x} initial_depth ({}) < {} completions for {}",
+                out_addr,
+                initial_depth,
+                completions.len(),
+                label
+            )
+        }))
+        .unwrap();
+
+    // Query EndpointInspect capability before holding CancelAll so drivers that issue
+    // wire_sync()->CancelAll() on their dispatcher do not block Inspect snapshotting.
+    let has_in_flight_inspect = snapshot_bulk_out_inspect_node()
+        .await
+        .and_then(|n| inspect_uint(&n, "in_flight_requests"))
+        .is_some();
+
+    let hold_start_idx = {
+        let mut state = mock.state.lock();
+        state.hold_cancel_all = true;
+        state.events.len()
+    };
+    let fidl_fut = make_fidl_fut();
+    futures::pin_mut!(fidl_fut);
+
+    {
+        let wait_cancel_fut = mock.wait_for_held_cancel_all_on(out_addr, hold_start_idx).fuse();
+        futures::pin_mut!(wait_cancel_fut);
+        let mut fidl_fused = (&mut fidl_fut).fuse();
+        futures::select! {
+            res = fidl_fused => {
+                panic!(
+                    "{} completed early while CancelAll on 0x{:02x} was held: {:?}",
+                    label, out_addr, res
+                );
+            }
+            () = wait_cancel_fut => {}
+        }
+    }
+
+    let before_queue_calls = {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&out_addr).unwrap();
+        let calls = ep.state.lock().queue_requests_calls;
+        for &(status, size) in completions {
+            assert!(
+                ep.complete_next(status, size).is_some(),
+                "Expected queued request on 0x{:02x} during {} barrier ({:?})",
+                out_addr,
+                label,
+                status
+            );
+        }
+        calls
+    };
+
+    if has_in_flight_inspect && can_inspect_during_hold {
+        let mut polls: u64 = 0;
+        let (observed_in_flight, observed_pending_proc) = loop {
+            assert!(
+                futures::poll!(&mut fidl_fut).is_pending(),
+                "{} completed while CancelAll was still held",
+                label
+            );
+            let out_node = snapshot_bulk_out_inspect_node()
+                .await
+                .unwrap_or_else(|| panic!("bulk_out EndpointInspect disappeared during {}", label));
+            let pending_proc = inspect_uint(&out_node, "rx_pending_processing");
+            assert_eq!(
+                pending_proc,
+                Some(0),
+                "{}: completion was buffered (rx_pending_processing={:?}) instead of returned to pool",
+                label,
+                pending_proc
+            );
+            let in_flight = inspect_uint(&out_node, "in_flight_requests");
+            if in_flight == Some(expected_in_flight) {
+                break (in_flight, pending_proc);
+            }
+            polls += 1;
+            if polls.is_multiple_of(200) {
+                log::warn!(
+                    "Still waiting for bulk_out in_flight_requests == {} during {} (current={:?})",
+                    expected_in_flight,
+                    label,
+                    in_flight
+                );
+            }
+            fasync::Timer::new(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            observed_in_flight,
+            Some(expected_in_flight),
+            "{}: expected in_flight_requests == {}",
+            label,
+            expected_in_flight
+        );
+        assert_eq!(
+            observed_pending_proc,
+            Some(0),
+            "{}: expected rx_pending_processing == 0",
+            label
+        );
+    } else {
+        // Driver does not expose EndpointInspect (e.g. usb-zero-function).
+        fasync::Timer::new(Duration::from_millis(20)).await;
+        assert!(
+            futures::poll!(&mut fidl_fut).is_pending(),
+            "{} completed while CancelAll was still held",
+            label
+        );
+    }
+
+    let during_hold_queue_calls = {
+        let state = mock.state.lock();
+        state.endpoints.get(&out_addr).unwrap().state.lock().queue_requests_calls
+    };
+    assert_eq!(
+        during_hold_queue_calls, before_queue_calls,
+        "Endpoint 0x{:02x} re-queued requests while CancelAll barrier was held during {}",
+        out_addr, label
+    );
+
+    mock.release_held_cancel_all();
+    fidl_fut
+        .await
+        .unwrap_or_else(|e| panic!("{} FIDL call failed: {:?}", label, e))
+        .map_err(Status::err_from_raw)
+        .unwrap_or_else(|s| panic!("{} failed after releasing CancelAll: {:?}", label, s));
+
+    if expect_rearm {
+        mock.wait_for_endpoint_full_queue(out_addr).await;
+        let rearmed_depth = {
+            let state = mock.state.lock();
+            state.endpoints.get(&out_addr).unwrap().state.lock().requests.len()
+        };
+        assert_eq!(
+            rearmed_depth, initial_depth,
+            "Endpoint 0x{:02x} did not re-arm full RX pool after {}",
+            out_addr, label
+        );
+    } else if has_in_flight_inspect {
+        let post_release_queue_calls = {
+            let state = mock.state.lock();
+            state.endpoints.get(&out_addr).unwrap().state.lock().queue_requests_calls
+        };
+        assert_eq!(
+            post_release_queue_calls, before_queue_calls,
+            "Endpoint 0x{:02x} re-queued requests after {} CancelAll barrier released",
+            out_addr, label
+        );
+        let mut polls: u64 = 0;
+        loop {
+            if let Some(out_node) = snapshot_bulk_out_inspect_node().await {
+                let in_flight = inspect_uint(&out_node, "in_flight_requests");
+                let pending_proc = inspect_uint(&out_node, "rx_pending_processing");
+                if in_flight == Some(0) && pending_proc == Some(0) {
+                    break;
+                }
+            }
+            polls += 1;
+            if polls.is_multiple_of(200) {
+                log::warn!(
+                    "Still waiting for bulk_out EndpointInspect to drain after {} release",
+                    label
+                );
+            }
+            fasync::Timer::new(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Verifies that:
+/// 1. Buffered RX completions (`Status::OK` arriving with no upper-layer consumer attached) are
+///    cleanly drained and returned to the endpoint pool on `SetInterface(alt 0)` and
+///    `SetConfigured(false)`.
+/// 2. In-flight `Status::OK` and `Status::IO` completions arriving while `CancelAll` is held at a
+///    teardown or reconfiguration barrier (`SetInterface(alt 1)`, `SetInterface(alt 0)`, or
+///    `SetConfigured(false)`) are returned to the pool without re-queuing while the barrier is
+///    held, and the barrier resolves cleanly once `CancelAll` is released.
+pub async fn verify_endpoint_offline_and_barrier_completions(
+    mock: &MockUsbFunction,
+    proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    parsed_config: &ParsedUsbConfig,
+) {
+    let alt_iface = parsed_config
+        .interfaces
+        .iter()
+        .find(|i| i.alt_setting > 0 && !i.endpoints.is_empty())
+        .map(|i| (i.interface_num, i.alt_setting));
+
+    // Part 1: Buffered RX completion drained on SetInterface(alt 0) and SetConfigured(false).
+    let (_, endpoints_with_queued_requests) =
+        configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+
+    let Some(out_addr) =
+        endpoints_with_queued_requests.into_iter().filter(|addr| (addr & 0x80) == 0).min()
+    else {
+        deactivate_endpoints(mock, proxy).await;
+        return;
+    };
+
+    let initial_depth = {
+        let state = mock.state.lock();
+        state.endpoints.get(&out_addr).unwrap().state.lock().requests.len()
+    };
+
+    let before_pp = snapshot_bulk_out_inspect_node()
+        .await
+        .and_then(|n| inspect_uint(&n, "rx_pending_processing"));
+    let before_q = {
+        let state = mock.state.lock();
+        let ep = state.endpoints.get(&out_addr).unwrap();
+        let q = ep.state.lock().queue_requests_calls;
+        assert!(
+            ep.complete_next(Ok(()), 64).is_some(),
+            "Expected queued request on OUT endpoint 0x{:02x} for Part 1 Ok(64)",
+            out_addr
+        );
+        q
+    };
+    let _ = wait_for_requeue_or_buffered_inspect(
+        mock,
+        out_addr,
+        before_q,
+        before_pp,
+        true,
+        1,
+        "Part 1 Ok(64)",
+    )
+    .await;
+
+    if let Some((iface_num, alt_setting)) = alt_iface {
+        proxy
+            .set_interface(iface_num, 0)
+            .await
+            .expect("SetInterface(alt 0) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface(alt 0) failed");
+
+        {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&out_addr).unwrap();
+            assert!(
+                ep.state.lock().requests.is_empty(),
+                "OUT endpoint 0x{:02x} still has pending requests after SetInterface(alt 0)",
+                out_addr
+            );
+        }
+        if let Some(out_node) = snapshot_bulk_out_inspect_node().await {
+            assert_eq!(
+                inspect_uint(&out_node, "in_flight_requests").unwrap_or(0),
+                0,
+                "Buffered RX completion was not returned to pool on SetInterface(alt 0)"
+            );
+            assert_eq!(
+                inspect_uint(&out_node, "rx_pending_processing"),
+                Some(0),
+                "rx_pending_processing was not cleared on SetInterface(alt 0)"
+            );
+        }
+
+        // Re-enable alt_setting, wait for full RX pool to be queued, and buffer another RX
+        // completion before SetConfigured(false).
+        proxy
+            .set_interface(iface_num, alt_setting)
+            .await
+            .expect("SetInterface(alt) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface(alt) failed");
+        mock.wait_for_endpoint_full_queue(out_addr).await;
+        assert_eq!(
+            mock.state.lock().endpoints.get(&out_addr).unwrap().state.lock().requests.len(),
+            initial_depth,
+            "OUT endpoint 0x{:02x} did not re-arm full RX pool after SetInterface({}, {})",
+            out_addr,
+            iface_num,
+            alt_setting
+        );
+
+        let before_pp2 = snapshot_bulk_out_inspect_node()
+            .await
+            .and_then(|n| inspect_uint(&n, "rx_pending_processing"));
+        let before_q2 = {
+            let state = mock.state.lock();
+            let ep = state.endpoints.get(&out_addr).unwrap();
+            let q = ep.state.lock().queue_requests_calls;
+            assert!(
+                ep.complete_next(Ok(()), 64).is_some(),
+                "Expected queued request on OUT endpoint 0x{:02x} for Part 1 SetConfigured(false) Ok(64)",
+                out_addr
+            );
+            q
+        };
+        let _ = wait_for_requeue_or_buffered_inspect(
+            mock,
+            out_addr,
+            before_q2,
+            before_pp2,
+            true,
+            1,
+            "Part 1 SetConfigured(false) Ok(64)",
+        )
+        .await;
+    }
+
+    deactivate_endpoints(mock, proxy).await;
+    for ep_node in &snapshot_endpoint_inspect_nodes().await {
+        assert_eq!(
+            inspect_uint(ep_node, "in_flight_requests").unwrap_or(0),
+            0,
+            "EndpointInspect '{}' in_flight_requests != 0 after SetConfigured(false) with buffered completion",
+            ep_node.name
+        );
+        assert_eq!(
+            inspect_uint(ep_node, "rx_pending_processing"),
+            Some(0),
+            "EndpointInspect '{}' rx_pending_processing != 0 after SetConfigured(false)",
+            ep_node.name
+        );
+    }
+
+    // Part 2: Completions arriving while CancelAll barrier is held during reconfiguration/teardown.
+    let (_, endpoints_with_queued_requests) =
+        configure_and_activate_endpoints(mock, proxy, parsed_config).await;
+    let out_addr = endpoints_with_queued_requests
+        .into_iter()
+        .filter(|addr| (addr & 0x80) == 0)
+        .min()
+        .expect("Expected active OUT endpoint in Part 2");
+    let initial_depth = {
+        let state = mock.state.lock();
+        state.endpoints.get(&out_addr).unwrap().state.lock().requests.len()
+    };
+
+    // Drivers that call wire_sync()->CancelAll() on their main dispatcher (e.g. rndis-function)
+    // block both RX completion handling and Inspect lazy-node snapshotting until CancelAll returns.
+    let can_inspect_during_hold = !parsed_config.is_rndis();
+
+    if let Some((iface_num, alt_setting)) = alt_iface {
+        // 2a. Barrier during SetInterface(iface_num, alt_setting) reconfiguration.
+        verify_cancel_all_barrier(
+            mock,
+            out_addr,
+            initial_depth,
+            &format!("SetInterface({}, {})", iface_num, alt_setting),
+            &[(Err(Status::IO), 0), (Ok(()), 64)],
+            true,
+            can_inspect_during_hold,
+            || proxy.set_interface(iface_num, alt_setting),
+        )
+        .await;
+
+        // 2b. Barrier during SetInterface(iface_num, 0) offline transition.
+        verify_cancel_all_barrier(
+            mock,
+            out_addr,
+            initial_depth,
+            &format!("SetInterface({}, 0)", iface_num),
+            &[(Ok(()), 123)],
+            false,
+            can_inspect_during_hold,
+            || proxy.set_interface(iface_num, 0),
+        )
+        .await;
+
+        // Re-enable alt_setting so Part 2c (SetConfigured(false) barrier) also runs with
+        // active data endpoints on alternate-interface drivers.
+        proxy
+            .set_interface(iface_num, alt_setting)
+            .await
+            .expect("SetInterface(alt) FIDL call failed")
+            .map_err(Status::err_from_raw)
+            .expect("SetInterface(alt) failed");
+        mock.wait_for_endpoint_full_queue(out_addr).await;
+        assert_eq!(
+            mock.state.lock().endpoints.get(&out_addr).unwrap().state.lock().requests.len(),
+            initial_depth,
+            "OUT endpoint 0x{:02x} did not re-arm full RX pool before SetConfigured(false) barrier",
+            out_addr
+        );
+    }
+
+    // 2c. Barrier during SetConfigured(false) across all drivers with an active OUT endpoint.
+    verify_cancel_all_barrier(
+        mock,
+        out_addr,
+        initial_depth,
+        "SetConfigured(false)",
+        &[(Ok(()), 64), (Err(Status::IO), 0)],
+        false,
+        can_inspect_during_hold,
+        || proxy.set_configured(false, fusb_descriptor::UsbSpeed::High),
+    )
+    .await;
+
+    deactivate_endpoints(mock, proxy).await;
 }
