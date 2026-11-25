@@ -60,6 +60,7 @@ test_suite(
         "//src/devices/registers/bin/register-util:tests",
         "//src/devices/registers/testing/mock-registers:mock-registers-test-package",
         "//src/devices/rtc/lib/rtc:fuchsia-rtc-test",
+        "//src/devices/rtc/lib/rtc/tests",
         "//src/devices/serial/drivers/serial/tests",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-next-rust-test",
         "//src/devices/spmi/lib/hwreg-spmi/rust:spmi-hwreg-rust-test",

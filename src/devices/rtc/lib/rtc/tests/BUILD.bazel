@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":rtc-lib-test",
+        ":rtc-lib-wire-test",
+    ],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "rtc-lib-test-bin",
+    srcs = ["rtc_unittest.cc"],
+    tags = ["manual"],
+    deps = [
+        "//src/devices/rtc/lib/rtc",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "rtc-lib-test",
+    unit_tests = [":rtc-lib-test-bin"],
+)
+
+fx_cc_test_binary(
+    name = "rtc-lib-wire-test-bin",
+    srcs = ["rtc_wire_unittest.cc"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
+        "//src/devices/rtc/lib/rtc:rtc_wire",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "rtc-lib-wire-test",
+    unit_tests = [":rtc-lib-wire-test-bin"],
+)

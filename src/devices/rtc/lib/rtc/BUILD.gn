@@ -4,10 +4,7 @@
 
 group("tests") {
   testonly = true
-  deps = [
-    ":fuchsia-rtc-test",
-    "tests",
-  ]
+  deps = [ ":fuchsia-rtc-test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -44,7 +41,7 @@ zx_library("rtc") {
     "//src/devices/rtc/drivers/intel-rtc:*",
     "//src/devices/rtc/lib/rtc/tests:*",
   ]
-  public_deps = [ "//zircon/system/public" ]
+  public_deps = [ "//src/zircon/lib/zircon:headers" ]
   sdk = "source"
 }
 

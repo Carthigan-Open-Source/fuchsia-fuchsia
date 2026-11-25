@@ -21,7 +21,11 @@ fx_cc_source_library_zx(
         "//src/devices/rtc/drivers/intel-rtc:__pkg__",
         "//src/devices/rtc/lib/rtc/tests:__pkg__",
     ],
-    deps = ["//zircon/system/public"],
+    deps = [
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",
+    ],
 )
 
 fx_cc_source_library_zx(
