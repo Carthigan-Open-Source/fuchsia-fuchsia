@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":audio_lib_simple_codec_unittests"],
+    visibility = ["//src/media:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "simple-codec-unittest-bin",
+    srcs = ["test.cc"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio.signalprocessing:fuchsia.hardware.audio.signalprocessing_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-testing",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_lib_simple_codec_unittests",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    parallel = 4,
+    unit_tests = [":simple-codec-unittest-bin"],
+)
