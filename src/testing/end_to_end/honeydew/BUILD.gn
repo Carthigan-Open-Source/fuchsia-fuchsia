@@ -161,7 +161,6 @@ python_library("honeydew_no_testonly") {
     "affordances/tracing/__init__.py",
     "affordances/tracing/errors.py",
     "affordances/tracing/tracing.py",
-    "affordances/tracing/tracing_using_ffx.py",
     "affordances/tracing/types.py",
     "affordances/ui/__init__.py",
     "affordances/ui/screenshot/__init__.py",

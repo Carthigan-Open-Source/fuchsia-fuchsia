@@ -24,13 +24,6 @@ if (is_host) {
   }
 }
 
-# TODO(https://fxbug.dev/495898947): Remove once vendor/google references
-# migrate to :tracing_test.
-group("tracing_ffx_test") {
-  testonly = true
-  public_deps = [ ":tracing_test($host_toolchain)" ]
-}
-
 # Group containing all of the tracing affordance functional test cases and its
 # dependencies.
 group("tests") {
