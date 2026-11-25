@@ -17,6 +17,9 @@ license(
 )
 
 # TODO(https://fxbug.dev/570694755): Verify whether snippet-uiautomator_testonly should use target_compatible_with (was not gated by if (is_host) in GN).
+# Typing stubs for GN consumers that run mypy, since mypy is disabled here.
+# @bazel2gn:raw_attribute:stubs_root = "//src/testing/end_to_end/stubs/snippet_uiautomator"
+# @bazel2gn:raw_attribute:stubs = [ "__init__.pyi", "constants.pyi", "errors.pyi", "uiautomator.pyi", "uidevice.pyi", "uiobject2.pyi", "utils.pyi" ]
 py_library(
     name = "snippet-uiautomator_testonly",
     srcs = [

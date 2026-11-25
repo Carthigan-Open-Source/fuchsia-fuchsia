@@ -48,6 +48,16 @@ if (is_host) {
       "//src/testing/end_to_end/honeydew:*",
     ]
     enable_mypy = false
+    stubs_root = "//src/testing/end_to_end/stubs/snippet_uiautomator"
+    stubs = [
+      "__init__.pyi",
+      "constants.pyi",
+      "errors.pyi",
+      "uiautomator.pyi",
+      "uidevice.pyi",
+      "uiobject2.pyi",
+      "utils.pyi",
+    ]
   }
 }
 if (is_host) {
