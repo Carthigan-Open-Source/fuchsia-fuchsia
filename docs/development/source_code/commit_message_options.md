@@ -1,11 +1,18 @@
 # Commit message options
 
-When uploading changes  to [Fuchsia's Gerrit instance][gerrit-link],
+When uploading changes to [Fuchsia's Gerrit instance][gerrit-link],
 there are various options that can change the behavior of presubmit.
 These options are represented by special strings added to the commit message
 of a change.
 
 This page documents the options that can be used for Fuchsia presubmit.
+
+Important: While only some options (such as Git footers like `Depends-on`
+and `Build-Only`) *need* to be placed in the last paragraph of the commit
+message (with no blank lines between them and the `Change-Id` line or other
+trailers), it is safe and recommended to place all options there. If there is
+a blank line separating those that require it from `Change-Id` or other
+trailers, they will not be parsed and will have no effect.
 
 ## Buganizer issue options
 
@@ -51,10 +58,19 @@ The change with the `Depends-on` footer will
 not be submittable until all dependencies have been submitted, and any
 dependencies will also be patched in during presubmit testing.
 
+Important: The `Depends-on` footer must be in the last paragraph of the
+commit message (with no blank lines between it and the `Change-Id` line), or
+else it will have no effect.
+
 For example:
 
 ```none {:.devsite-disable-click-to-copy}
+[component] Short summary of change
+
+Longer description of change.
+
 Depends-on: Idc82d1483b4be8480aaa87bb48af8d03cfa45858
+Change-Id: I3da1f71fdcd001107b17d959a3d2b46ce300eff3
 ```
 
 {% dynamic if user.is_googler %}
@@ -79,6 +95,36 @@ Depends-on: turquoise-internal:I9916ccaa4b95b6e9babdee33014fa6bd3d478f2e
 
 These options control how tests are executed.
 
+### Build-Only
+
+`Build-Only: true` tells builders to exit early before running tests, so
+that only builds are run. This is helpful to get preliminary fast feedback on
+whether builds succeed without waiting for test execution.
+
+Important: The `Build-Only` footer must be removed from the commit message
+before submitting. Gerrit will prevent submission of any changes containing
+this footer.
+
+When the `Build-Only` footer is removed, presubmit will correctly rerun any
+builders that run tests (along with their tests) rather than reusing the
+previous build-only results, ensuring a full test run is executed before the
+change is merged.
+
+`Build-Only` must be in the last paragraph of the commit message (with no
+blank lines between it and the `Change-Id` line), or else it will have no
+effect.
+
+For example:
+
+```none
+[component] Short summary of change
+
+Longer description of change.
+
+Build-Only: true
+Change-Id: I3da1f71fdcd001107b17d959a3d2b46ce300eff3
+```
+
 ### Multiply
 
 `Multiply: <test name>` will run the given test multiple times.
@@ -97,7 +143,7 @@ The above line reruns the "socket-integration" test multiple times.
 ### Run-All-Tests
 
 `Run-All-Tests: true` runs all tests, even if static analysis
-marks them as unaffected by a change.  This option is helpful when
+marks them as unaffected by a change. This option is helpful when
 making changes that can implicitly affect the entire system, such
 as changes to the Zircon kernel, Component Framework, Test Manager,
 or Diagnostics.
