@@ -24,7 +24,7 @@ if (is_host) {
 
   python_library("normalize_clang_args") {
     sources = [ "normalize_clang_args.py" ]
-    deps = [ ":path_normalizer" ]
+    library_deps = [ ":path_normalizer" ]
   }
 
   python_library("flags_differences") {
@@ -38,7 +38,10 @@ if (is_host) {
 
   python_library("normalize_rustc_args") {
     sources = [ "normalize_rustc_args.py" ]
-    deps = [ ":path_normalizer" ]
+    library_deps = [
+      ":flags_differences",
+      ":path_normalizer",
+    ]
   }
 
   python_library("discover_migration_candidates") {
@@ -120,6 +123,7 @@ if (is_host) {
       "//build/bazel/scripts/bazel_build_args.py",
       "//build/bazel/scripts/build_utils.py",
       "compare_utils.py",
+      "flags_differences.py",
       "gn_runner.py",
       "normalize_clang_args.py",
       "normalize_rustc_args.py",

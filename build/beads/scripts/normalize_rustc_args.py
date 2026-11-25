@@ -1,14 +1,20 @@
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""
-Library to normalize rustc command arguments.
-"""
+"""Library to normalize rustc command arguments."""
 
 import os
+import pathlib
 import shlex
+import types
+from collections.abc import Sequence, Set
 
-from build.beads.scripts import path_normalizer
+from build.beads.scripts import flags_differences, path_normalizer
+
+# TODO(https://fxbug.dev/478707341): Remove this temporary Wave 1 gate once
+# Bazel Rust toolchain default flags (RUST_BACKTRACE=1 and
+# crate-type/response-file linker args) land in parallel branches.
+_DROP_UNWIRED_BY_DEFAULT = True
 
 # List of args to ignore when comparing GN and Bazel commands.
 _ARGS_TO_IGNORE = (
@@ -16,7 +22,6 @@ _ARGS_TO_IGNORE = (
     # so omit them.
     # This should be OK since missing these args would cause compilation to fail.
     "--extern",
-    "-L",
     "-Ldependency",
     "-Zshell-argfiles",
     "@shell:",
@@ -31,58 +36,53 @@ _ARGS_TO_IGNORE = (
     "-o=",
     # Bazel sets sysroot to the Rust toolchain in bazel-out, while GN omits this.
     "--sysroot=",
-    # Ignore remote-only flags, which are used in GN to maximize RBE cache hits
-    # by utilizing wrapper scripts.
+    # Ignore GN rustc_remote_wrapper / RBE wrapper pseudo-flags, which are stripped
+    # by the wrapper script before invoking rustc and have no Bazel equivalent.
     "--remote-only",
+    "--remote-flag=",
+    "--remote-inputs=",
+    "--remote-worker-pool=",
+    "--remote-disable",
+    # Incremental compilation cache directories only exist when GN rust_incremental
+    # is enabled; Bazel builds do not pass -Cincremental=.
+    "-Cincremental=",
     # API flags for rustc are handled differently in GN and Bazel.
     # GN relies on a generated rust_api_level_cfg_flags.txt, while Bazel sets them directly.
     "--cfg=fuchsia_api_level_at_least=",
     "--cfg=fuchsia_api_level_less_than=",
     "@rust_api_level_cfg_flags.txt",
-    # TODO(https://fxbug.dev/477167250): Propagate debug_info to Bazel and
-    # remove this.
-    "-Cdebug-assertions=",
-    "-Cdebuginfo=",
-    # TODO(https://fxbug.dev/478707341): LTO and thinlto seems to cause
-    # inconsistency here, figure out how to match the config between GN and
-    # Bazel.
-    "-Cembed-bitcode=",
-    "-Ccodegen-units=16",
-    # TODO(https://fxbug.dev/478707341): Figure out why the default value of
-    # -Cstrip is different between GN and Bazel.
-    "-Cstrip=",
-    # TODO(https://fxbug.dev/478707341): Figure out why the default value of
-    # -Copt-level is different between GN and Bazel.
-    "-Copt-level=",
-    # TODO(https://fxbug.dev/478707341): Figure out how to set the following args in Bazel and remove this.
+    # Toolchain hash and symbol mangling metadata differ per toolchain and invocation.
     "--cfg=__rust_toolchain=",
     "-Cmetadata=",
-    "RUST_BACKTRACE=1",
-    # TODO(https://fxbug.dev/478707341): Figure out the root causes of link-arg inconsistencies.
-    "-Clink-arg=",
-    "-Clink-args=",
-    # TODO(https://fxbug.dev/478707341): Figure out how to make remote flags
-    # consistent between GN and Bazel.
-    "--remote-flag=",
-    "--remote-worker-pool=",
-    # TODO(https://fxbug.dev/478707341): GN uses clang++ and Bazel uses clang.
-    # Figure out where this discrepancy comes from and remove this.
+    # GN uses lld on Fuchsia and clang++ on host, while Bazel uses clang from cc_toolchain
+    # to preserve CcInfo interoperability.
     "-Clinker=",
-    # TODO(https://fxbug.dev/478707341): Bazel adds this for some binaries.
-    # Figure out why and determine if it's OK to ignore.
     "-Cextra-filename=",
+    # Nightly flags passed by GN rustc_staticlib when dynamic_libstd = true.
+    # In Bazel, rust_static_library always bundles .rlib dependencies into the .a
+    # archive, so these flags are unnecessary.
+    "-Zstaticlib-allow-rdylib-deps",
+    "-Zstaticlib-prefer-dynamic",
 )
 
+# Unmodified native library-link kinds emitted by Bazel CcInfo propagation or
+# GN `rustc_link_attribute` (`{{rustdeps}}` places native deps in response
+# files in GN, while `@rules_rust` emits `-ldylib=` / `-lstatic=` on the CLI).
+# Modifier-bearing specs (`+whole-archive`, `-bundle`, `+as-needed`, etc.) and
+# `-llink-arg=` are intentionally excluded so target-level link semantics stay
+# visible.
+_IGNORED_NATIVE_LIB_KINDS = frozenset({"dylib", "static", "framework"})
+
 # Argument prefixes that need to be converted for consistency between GN and Bazel.
-_ARGS_PREFIX_CONVERSION_MAP = {
-    "--codegen": "-C",
-    "--allow": "-A",
-    "--deny": "-D",
-    "--warn": "-W",
-    # Strip `--local-only` to get the actual args used in the build commands
-    # when GN RBE mode is set to "local".
-    "--local-only": "",
-}
+_ARGS_PREFIX_CONVERSION_MAP = types.MappingProxyType(
+    {
+        "--codegen": "-C",
+        "--allow": "-A",
+        "--deny": "-D",
+        "--forbid": "-F",
+        "--warn": "-W",
+    }
+)
 
 _ARGS_PREFIXES_TO_CONVERT = tuple(_ARGS_PREFIX_CONVERSION_MAP.keys())
 
@@ -114,44 +114,833 @@ _CANONICAL_BAZEL_RUSTC_REMAP_VALUES = frozenset(
 )
 # LINT.ThenChange(//build/config/BUILD.bazel:relative_paths)
 
+_BOOL_CODEGEN_OPTS = frozenset(
+    {
+        "embed-bitcode",
+        "embed-metadata",
+        "force-frame-pointers",
+        "force-unwind-tables",
+        "debug-assertions",
+        "overflow-checks",
+        "prefer-dynamic",
+        "linker-plugin-lto",
+        "link-dead-code",
+        "jump-tables",
+        "no-prepopulate-passes",
+        "no-vectorize-loops",
+        "no-vectorize-slp",
+        "instrument-coverage",
+        "default-linker-libraries",
+        "no-redzone",
+        "rpath",
+        "save-temps",
+        "soft-float",
+        "incremental-ignore-spans",
+    }
+)
+
+_MULTI_VALUE_CODEGEN_KEYS = frozenset(
+    {
+        "link-arg",
+        "link-args",
+        "linker-features",
+        "llvm-args",
+        "passes",
+        "remark",
+        "target-feature",
+        "unsafe-allow-abi-mismatch",
+        "link-self-contained",
+    }
+)
+
+_NON_REPEATABLE_LONG_OPTS = flags_differences.NON_REPEATABLE_RUST_LONG_OPTS
+
+_LINT_PREFIXES = ("-A", "-W", "-D", "-F", "--force-warn=")
+
+# Lint group names act as barriers when deduplicating individual lint overrides
+# because e.g. `-Dunused -Aunused_imports` is not equivalent to `-Aunused_imports -Dunused`.
+_LINT_GROUP_BARRIERS = flags_differences.RUST_LINT_GROUP_BARRIERS
+
+# Direct linker flags starting with -f/-g/-W that are genuine lld options (not
+# Clang C++ driver flags) and must survive pre-`-Wl,` driver filtering.
+_DIRECT_LLD_FLAGS_EXEMPT_FROM_DRIVER_FILTER = frozenset(
+    {
+        "-gc-sections",
+        "-no-gc-sections",
+        "-fatal-warnings",
+        "-no-fatal-warnings",
+        "-framework",
+    }
+)
+
+# Single-dash ld.lld flag aliases canonicalized to double-dash equivalents.
+_LLD_SINGLE_DASH_ALIASES = types.MappingProxyType(
+    {
+        "-gc-sections": "--gc-sections",
+        "-no-gc-sections": "--no-gc-sections",
+        "-fatal-warnings": "--fatal-warnings",
+        "-no-fatal-warnings": "--no-fatal-warnings",
+        "-export-dynamic": "--export-dynamic",
+        "-rdynamic": "--export-dynamic",
+        "--no-pie": "-no-pie",
+        "--pie": "-pie",
+        "--pic-executable": "-pie",
+    }
+)
+
+_Z_EXCLUSIVE_TOGGLE_GROUPS = types.MappingProxyType(
+    {
+        "-zrelro": "z:relro",
+        "-znorelro": "z:relro",
+        "-znow": "z:now",
+        "-zlazy": "z:now",
+        "-zdefs": "z:defs",
+        "-zundefs": "z:defs",
+        "-zexecstack": "z:execstack",
+        "-znoexecstack": "z:execstack",
+    }
+)
+
+# Linker flags filtered when comparing rustc link commands across GN and Bazel.
+_EXACT_LINKER_FLAGS_TO_DROP = frozenset(
+    {
+        # Driver diagnostic and unused-argument guards injected by Clang's
+        # linker driver or Bazel's cc_toolchain (GN links Rust via lld directly
+        # on Fuchsia and omits driver guards).
+        "--color-diagnostics",
+        "--no-color-diagnostics",
+        "--start-no-unused-arguments",
+        "--end-no-unused-arguments",
+        "-no-canonical-prefixes",
+        # C++ standard library / archive-grouping mode flags from cc_toolchain
+        # or GN's libc++ wrapper configs (`//build/config/fuchsia:{dynamic,static}_cpp_standard_library`).
+        # In Bazel, cc_toolchain handles stdlib and archive wrapping internally;
+        # dropping `--push-state`/`--pop-state` avoids empty brackets left after
+        # `-Bdynamic`/`-Bstatic`/`-lc++` are filtered out.
+        "-static-libstdc++",
+        "--whole-archive",
+        "--no-whole-archive",
+        "-force_load",
+        "--push-state",
+        "--pop-state",
+        "-shared",
+        # Optimization linker flags passed by cc_toolchain (-O0 in dbg/none, -O1
+        # in sanitizer, -O3 in speed, -Os/-Oz/-Og). GN's optimize_* configs are
+        # C++-only configs and are not applied to rustc.
+        # Note: "-O2" is intentionally NOT dropped because linker_string_merging
+        # passes -O2 to both GN and Bazel linkers.
+        "-O0",
+        "-O1",
+        "-O3",
+        "-Os",
+        "-Oz",
+        "-Og",
+    }
+)
+
+# Post-`-Wl,` linker flag prefixes filtered when comparing GN and Bazel link commands.
+# Note: C++ driver `-f`/`-g`/`-W`/`-m` flags are filtered *before* splitting `-Wl,`
+# so single-dash lld flags forwarded inside `-Wl,` (like `-Wl,-gc-sections`,
+# `-Wl,-fatal-warnings`, `-Wl,-mllvm,...`) are never dropped.
+_PREFIX_LINKER_FLAGS_TO_DROP = (
+    # Driver binary-search, library-search, and library-link flags: Bazel emits
+    # explicit `-Clink-arg=-l<lib>` and C++ toolchain `-L`/`-B`/sysroot/runtime
+    # flags, whereas GN supplies native deps inside response files (`{{rustdeps}}`)
+    # or invokes `lld` without Clang driver runtime args (`-Bsymbolic*` and
+    # `-Bno-symbolic` are explicitly preserved as semantic linker flags).
+    "-B",
+    "-L",
+    "-l",
+    "--sysroot=",
+    "--target=",
+    "--driver-mode=",
+    "-stdlib=",
+    "-unwindlib=",
+    "-rtlib=",
+    # Build-output and cache path plumbing injected by Bazel's cc_toolchain or
+    # GN's linker templates (`rustc_artifact.gni`) with build-system-specific
+    # paths or host-linker syntax (`-oso_prefix`, `-install_name`, `--Map`,
+    # `--dependency-file`, `--thinlto-*`, `-rpath`, `-rpath-link`, `-soname`,
+    # `/WHOLEARCHIVE:`).
+    "--Map=",
+    "-Map=",
+    "--dependency-file=",
+    "-dependency-file=",
+    "--thinlto-cache-dir=",
+    "--thinlto-jobs=",
+    "-rpath=",
+    "--rpath=",
+    "-rpath-link=",
+    "--rpath-link=",
+    "-soname=",
+    "--soname=",
+    "-install_name",
+    "-oso_prefix",
+    "-force_load=",
+    "/WHOLEARCHIVE:",
+)
+
+# Environment variables ignored when comparing rustc invocations:
+_IGNORED_RUSTC_ENV_VARS = frozenset(
+    {
+        # Execution-shell / host-runner variables varying per environment without
+        # affecting compiled output.
+        "PATH",
+        "PWD",
+        "TMPDIR",
+        # Bazel / @rules_rust / host-SDK build-plumbing variables absent in GN
+        # (or carrying build-system-specific paths).
+        "ZERO_AR_DATE",
+        "OUT_DIR",
+        "SYSROOT",
+        "REPOSITORY_NAME",
+        "RULES_RUST_THIRD_PARTY_DIR",
+        "CLIPPY_CONF_DIR",
+        "DEVELOPER_DIR",
+        "PATHEXT",
+        "SDKROOT",
+        "LIB",
+        "SYSTEMROOT",
+        # Coverage tool / post-processing environment variables injected by Bazel's
+        # coverage collection wrapper rather than rustc codegen flags.
+        "RUST_LLVM_COV",
+        "RUST_LLVM_PROFDATA",
+        "GENERATE_LLVM_LCOV",
+        "CC_CODE_COVERAGE_SCRIPT",
+    }
+)
+
+# Cargo metadata (`CARGO_*`, from Cargo-compat wrappers) and nightly opt-in
+# (`RUSTC_BOOTSTRAP*`, handled differently between GN and @rules_rust wrappers)
+# do not affect parity comparison of build flags.
+_IGNORED_RUSTC_ENV_PREFIXES = ("CARGO_", "RUSTC_BOOTSTRAP")
+
+
+def _normalize_path(
+    path: str, normalizer: path_normalizer.PathNormalizer
+) -> str:
+    try:
+        return normalizer.normalize_path(path)
+    except ValueError:
+        return path
+
+
+def _strip_local_only(arg: str) -> str:
+    stripped = arg
+    while stripped.startswith("--local-only="):
+        stripped = stripped[len("--local-only=") :]
+    if stripped == "--local-only":
+        return ""
+    return stripped
+
+
+def _lint_prefix_and_name(flag: str) -> tuple[str, str]:
+    if flag.startswith("--force-warn="):
+        return "--force-warn=", flag[len("--force-warn=") :]
+    return flag[:2], flag[2:]
+
+
+def _normalize_codegen_flag(arg: str) -> str:
+    """Normalize codegen/lint flag aliases, `--local-only=` wrappers, and booleans."""
+    unwrapped = _strip_local_only(arg)
+    if not unwrapped:
+        return ""
+
+    if unwrapped == "-O":
+        return "-Copt-level=2"
+    if unwrapped == "-g":
+        return "-Cdebuginfo=2"
+
+    if unwrapped.startswith(_ARGS_PREFIXES_TO_CONVERT):
+        opt, sep, val = unwrapped.partition("=")
+        if sep and opt in _ARGS_PREFIX_CONVERSION_MAP:
+            opt_new = _ARGS_PREFIX_CONVERSION_MAP[opt]
+            converted = f"{opt_new}{val}"
+        else:
+            converted = unwrapped
+    else:
+        converted = unwrapped
+
+    # Canonicalize rustc lint names (`-` -> `_`) while preserving lint level prefix.
+    if converted.startswith(_LINT_PREFIXES) and len(converted) > 2:
+        prefix, name = _lint_prefix_and_name(converted)
+        if name:
+            return f"{prefix}{name.replace('-', '_')}"
+
+    # Normalize boolean -C flag synonyms (`yes/y/on/true` -> bare `-C<key>`,
+    # `no/n/off/false` -> `-C<key>=no`) and debuginfo level aliases so opposite
+    # values collide cleanly during last-wins resolution.
+    if converted.startswith("-C"):
+        key, sep, val = converted[2:].partition("=")
+        if sep and key == "debuginfo":
+            debuginfo_aliases = {
+                "none": "0",
+                "limited": "1",
+                "full": "2",
+            }
+            if val in debuginfo_aliases:
+                return f"-Cdebuginfo={debuginfo_aliases[val]}"
+        if sep and key in _BOOL_CODEGEN_OPTS:
+            if val in ("yes", "y", "on", "true"):
+                return f"-C{key}"
+            if val in ("no", "n", "off", "false"):
+                return f"-C{key}=no"
+    return converted
+
+
+def _normalize_lib_search_arg(
+    arg: str, normalizer: path_normalizer.PathNormalizer
+) -> str:
+    """Keep source-tree `-L` search dirs and drop build/external plumbing."""
+    if arg.startswith("-L="):
+        spec = arg[len("-L=") :]
+    elif arg.startswith("-L"):
+        spec = arg[len("-L") :]
+    else:
+        return ""
+
+    kind = "native"
+    path = spec
+    for prefix in ("dependency", "native", "all", "crate", "framework"):
+        if spec == prefix:
+            return ""
+        if spec.startswith(f"{prefix}="):
+            kind = prefix
+            path = spec[len(prefix) + 1 :]
+            break
+
+    if not path or kind == "dependency":
+        return ""
+
+    norm_dir = _normalize_path(path, normalizer)
+    if norm_dir == "{SOURCE_ROOT}" or norm_dir.startswith("{SOURCE_ROOT}/"):
+        out_kind = kind if kind in ("crate", "framework") else "native"
+        return f"-L{out_kind}={norm_dir}"
+    return ""
+
+
+def _extract_l_link_arg(arg: str) -> str | None:
+    """Extract the raw linker flag from `-llink-arg[:+verbatim]=<flag>`."""
+    if not arg.startswith("-l") or "=" not in arg:
+        return None
+    kind_spec, _, value = arg[2:].partition("=")
+    if not value:
+        return None
+    if kind_spec in ("link-arg", "link-arg:+verbatim"):
+        return value
+    return None
+
+
+def _is_ignorable_native_lib_arg(arg: str) -> bool:
+    """Return True for unmodified `-l[dylib|static|framework]=<name>` flags.
+
+    Preserves `-llink-arg=...` and any `-l<kind>:<modifiers>=...` flags (such
+    as `+whole-archive`, `-bundle`, or `+as-needed`), which carry explicit
+    target-level linker semantics not emitted by standard CcInfo propagation.
+    """
+    if not arg.startswith("-l"):
+        return False
+    spec = arg[2:]
+    if not spec:
+        return True
+    if "=" in spec:
+        kind_spec, _, name_spec = spec.partition("=")
+        if kind_spec not in _IGNORED_NATIVE_LIB_KINDS:
+            return False
+    else:
+        name_spec = spec
+    if not name_spec or "=" in name_spec:
+        return False
+    name, sep, rename = name_spec.partition(":")
+    if (
+        not name
+        or name.startswith("-")
+        or any(ch.isspace() for ch in name_spec)
+        or (sep and (not rename or ":" in rename or rename.startswith("-")))
+    ):
+        return False
+    return True
+
+
+def _is_bare_clang_driver_flag(flag: str) -> bool:
+    """Return True if a non-`-Wl,` linker flag is a Clang C++ driver leak."""
+    if flag in _DIRECT_LLD_FLAGS_EXEMPT_FROM_DRIVER_FILTER:
+        return False
+    if flag.startswith(("-mllvm", "-Wa,", "-Wl,", "-Wp,")):
+        return False
+    if flag == "-gz" or flag.startswith("-gz="):
+        return False
+    return flag.startswith(("-f", "-g", "-W", "-m", "--target="))
+
+
+def _linker_exclusive_group_key(tok: str) -> str | None:
+    """Return the mutually exclusive group key for last-wins linker flags."""
+    if tok.startswith(("-dynamic-linker=", "--dynamic-linker=")):
+        return "dynamic-linker"
+    if tok.startswith("--entry="):
+        return "entry"
+    if tok.startswith("--image-base="):
+        return "image-base"
+    if tok.startswith("--retain-symbols-file="):
+        return "retain-symbols-file"
+    if tok in ("-pie", "-no-pie"):
+        return "pie"
+    if tok.startswith("--compress-debug-sections="):
+        return "compress-debug-sections"
+    if tok in (
+        "-Bsymbolic",
+        "-Bsymbolic-functions",
+        "-Bsymbolic-non-weak",
+        "-Bsymbolic-non-weak-functions",
+        "-Bno-symbolic",
+    ):
+        return "bsymbolic"
+    if tok in ("--gc-sections", "--no-gc-sections"):
+        return "gc-sections"
+    if tok.startswith("--icf="):
+        return "icf"
+    if tok in ("--fatal-warnings", "--no-fatal-warnings"):
+        return "fatal-warnings"
+    if tok in ("--build-id", "--no-build-id") or tok.startswith("--build-id="):
+        return "build-id"
+    if tok in ("--export-dynamic", "--no-export-dynamic"):
+        return "export-dynamic"
+    if tok in ("--eh-frame-hdr", "--no-eh-frame-hdr"):
+        return "eh-frame-hdr"
+    if tok in ("--rosegment", "--no-rosegment"):
+        return "rosegment"
+    if tok in _Z_EXCLUSIVE_TOGGLE_GROUPS:
+        return _Z_EXCLUSIVE_TOGGLE_GROUPS[tok]
+    for z_prefix in (
+        "-zstack-size=",
+        "-zmax-page-size=",
+        "-zcommon-page-size=",
+    ):
+        if tok.startswith(z_prefix):
+            return z_prefix
+    return None
+
+
+def _normalize_rustc_link_args(
+    link_tokens: Sequence[str],
+    normalizer: path_normalizer.PathNormalizer,
+    is_fuchsia_target: bool,
+) -> Sequence[str]:
+    # 1. Unwrap -Clink-arg and -Clink-args
+    raw_flags: list[str] = []
+    for tok in link_tokens:
+        if tok.startswith("-Clink-arg="):
+            raw_flags.append(tok[len("-Clink-arg=") :])
+        elif tok.startswith("-Clink-args="):
+            raw_flags.extend(shlex.split(tok[len("-Clink-args=") :]))
+        else:
+            raw_flags.append(tok)
+
+    # 2. Unwrap `-Xlinker <arg>` and split `-Wl,` after dropping bare Clang
+    # C++ driver flags so single-dash lld flags forwarded inside `-Wl,` or
+    # `-Xlinker` (like `-Wl,-gc-sections`, `-Xlinker -e`) are never confused
+    # with Clang driver `-f`/`-g`/`-W`/`-m` flags.
+    unfolded: list[str] = []
+    k = 0
+    while k < len(raw_flags):
+        flag = raw_flags[k]
+        if flag == "-Xlinker" and k + 1 < len(raw_flags):
+            unfolded.append(raw_flags[k + 1])
+            k += 2
+            continue
+        if flag.startswith("-Wl,"):
+            unfolded.extend(p for p in flag[4:].split(",") if p)
+        else:
+            if flag == "-gz":
+                flag = "--compress-debug-sections=zlib"
+            elif flag.startswith("-gz="):
+                flag = "--compress-debug-sections=" + flag[len("-gz=") :]
+            elif _is_bare_clang_driver_flag(flag):
+                k += 1
+                continue
+            unfolded.append(flag)
+        k += 1
+
+    # 3. Join two-token linker flags
+    joined: list[str] = []
+    i = 0
+    while i < len(unfolded):
+        tok = unfolded[i]
+        next_tok = unfolded[i + 1] if i + 1 < len(unfolded) else None
+        if tok in ("-mllvm", "--mllvm") and next_tok is not None:
+            joined.append(f"--mllvm={next_tok}")
+            i += 2
+        elif tok in ("-plugin-opt", "--plugin-opt") and next_tok is not None:
+            joined.append(f"--plugin-opt={next_tok}")
+            i += 2
+        elif tok == "-z" and next_tok is not None:
+            joined.append(f"-z{next_tok}")
+            i += 2
+        elif tok in ("-e", "--entry", "-entry") and next_tok is not None:
+            joined.append(f"--entry={next_tok}")
+            i += 2
+        elif (
+            tok in ("-u", "--undefined", "-undefined") and next_tok is not None
+        ):
+            joined.append(f"--undefined={next_tok}")
+            i += 2
+        elif tok in ("--defsym", "-defsym") and next_tok is not None:
+            joined.append(f"--defsym={next_tok}")
+            i += 2
+        elif tok in ("--wrap", "-wrap") and next_tok is not None:
+            joined.append(f"--wrap={next_tok}")
+            i += 2
+        elif tok in ("--image-base", "-image-base") and next_tok is not None:
+            joined.append(f"--image-base={next_tok}")
+            i += 2
+        elif (
+            tok in ("--retain-symbols-file", "-retain-symbols-file")
+            and next_tok is not None
+        ):
+            joined.append(f"--retain-symbols-file={next_tok}")
+            i += 2
+        elif tok in ("-Ttext", "-Tdata", "-Tbss") and next_tok is not None:
+            joined.append(f"{tok}={next_tok}")
+            i += 2
+        elif tok in ("-soname", "--soname", "-h") and next_tok is not None:
+            joined.append(f"-soname={next_tok}")
+            i += 2
+        elif tok in ("-Map", "--Map") and next_tok is not None:
+            joined.append(f"--Map={next_tok}")
+            i += 2
+        elif tok in ("-T", "--script") and next_tok is not None:
+            joined.append(f"-T{next_tok}")
+            i += 2
+        elif tok == "--version-script" and next_tok is not None:
+            joined.append(f"--version-script={next_tok}")
+            i += 2
+        elif tok in ("-rpath", "--rpath") and next_tok is not None:
+            joined.append(f"-rpath={next_tok}")
+            i += 2
+        elif tok in ("-rpath-link", "--rpath-link") and next_tok is not None:
+            joined.append(f"-rpath-link={next_tok}")
+            i += 2
+        elif (
+            tok in ("-dependency-file", "--dependency-file")
+            and next_tok is not None
+        ):
+            joined.append(f"--dependency-file={next_tok}")
+            i += 2
+        elif (
+            tok in ("-dynamic-linker", "--dynamic-linker")
+            and next_tok is not None
+        ):
+            joined.append(f"-dynamic-linker={next_tok}")
+            i += 2
+        elif tok == "-oso_prefix" and next_tok is not None:
+            joined.append(f"-oso_prefix={next_tok}")
+            i += 2
+        elif (
+            tok in ("-install_name", "-dylib_install_name")
+            and next_tok is not None
+        ):
+            joined.append(f"-install_name={next_tok}")
+            i += 2
+        elif tok == "-framework" and next_tok is not None:
+            joined.append(f"-framework={next_tok}")
+            i += 2
+        elif tok == "-force_load" and next_tok is not None:
+            joined.append(f"-force_load={next_tok}")
+            i += 2
+        elif (
+            tok in ("-icf", "--icf")
+            and next_tok is not None
+            and not next_tok.startswith("-")
+        ):
+            joined.append(f"--icf={next_tok}")
+            i += 2
+        elif (
+            tok == "--compress-debug-sections"
+            and next_tok is not None
+            and not next_tok.startswith("-")
+        ):
+            joined.append(f"--compress-debug-sections={next_tok}")
+            i += 2
+        else:
+            joined.append(tok)
+            i += 1
+
+    # Canonicalize single-token aliases before last-wins scans.
+    canonical: list[str] = []
+    for tok in joined:
+        if tok in _LLD_SINGLE_DASH_ALIASES:
+            tok = _LLD_SINGLE_DASH_ALIASES[tok]
+        elif tok == "-no-export-dynamic":
+            tok = "--no-export-dynamic"
+        elif tok == "-gz":
+            tok = "--compress-debug-sections=zlib"
+        elif tok.startswith("-gz="):
+            tok = "--compress-debug-sections=" + tok[len("-gz=") :]
+        elif tok.startswith("-icf="):
+            tok = "--icf=" + tok[len("-icf=") :]
+        elif tok.startswith("--B"):
+            tok = "-" + tok[2:]
+        elif tok.startswith("-h="):
+            tok = "-soname=" + tok[len("-h=") :]
+        elif tok.startswith("-mllvm="):
+            tok = "--mllvm=" + tok[len("-mllvm=") :]
+        elif tok.startswith("-plugin-opt="):
+            tok = "--plugin-opt=" + tok[len("-plugin-opt=") :]
+        elif tok.startswith("--dynamic-linker="):
+            tok = "-dynamic-linker=" + tok[len("--dynamic-linker=") :]
+        elif tok.startswith(("-entry=", "-e=")):
+            tok = "--entry=" + tok.partition("=")[2]
+        elif tok.startswith(("-undefined=", "-u=")):
+            tok = "--undefined=" + tok.partition("=")[2]
+        elif tok.startswith("-defsym="):
+            tok = "--defsym=" + tok[len("-defsym=") :]
+        elif tok.startswith("-wrap="):
+            tok = "--wrap=" + tok[len("-wrap=") :]
+        elif tok.startswith("-image-base="):
+            tok = "--image-base=" + tok[len("-image-base=") :]
+        elif tok.startswith("-retain-symbols-file="):
+            tok = "--retain-symbols-file=" + tok[len("-retain-symbols-file=") :]
+        canonical.append(tok)
+
+    # Deduplicate single-valued and toggleable linker flags with last-wins semantics.
+    last_group_indices: dict[str, int] = {}
+    for idx, tok in enumerate(canonical):
+        group_key = _linker_exclusive_group_key(tok)
+        if group_key is not None:
+            last_group_indices[group_key] = idx
+
+    # 4. Canonicalize single-token forms & filter structural/driver flags
+    normalized_link_args: list[str] = []
+    for idx, tok in enumerate(canonical):
+        group_key = _linker_exclusive_group_key(tok)
+        if group_key is not None and last_group_indices.get(group_key) != idx:
+            continue
+        if tok in ("-pie", "-no-pie"):
+            if is_fuchsia_target and tok == "-pie":
+                # GN links Fuchsia Rust binaries directly with lld (PIE implicit);
+                # Bazel links via clang++ which adds -pie.
+                continue
+        # Canonicalize -T / --script / --version-script / --retain-symbols-file paths (once),
+        # ignoring section address flags (`-Ttext`, `-Tdata`, `-Tbss`).
+        if tok.startswith("--script="):
+            tok = "-T" + _normalize_path(tok[len("--script=") :], normalizer)
+        elif (
+            tok.startswith("-T")
+            and len(tok) > 2
+            and not tok.startswith(("-Ttext", "-Tdata", "-Tbss"))
+        ):
+            script_path = tok[3:] if tok.startswith("-T=") else tok[2:]
+            tok = "-T" + _normalize_path(script_path, normalizer)
+        elif tok.startswith("--version-script="):
+            tok = "--version-script=" + _normalize_path(
+                tok[len("--version-script=") :], normalizer
+            )
+        elif tok.startswith("--retain-symbols-file="):
+            tok = "--retain-symbols-file=" + _normalize_path(
+                tok[len("--retain-symbols-file=") :], normalizer
+            )
+
+        # Drop exact driver/plumbing tokens
+        if tok in _EXACT_LINKER_FLAGS_TO_DROP:
+            continue
+        # Drop driver/plumbing prefixes (preserving symbolic resolution flags)
+        if tok.startswith(_PREFIX_LINKER_FLAGS_TO_DROP) and not tok.startswith(
+            ("-Bsymbolic", "-Bno-symbolic")
+        ):
+            continue
+        # Preserve positional .ld linker scripts, drop other positional artifact inputs
+        if not tok.startswith("-"):
+            if tok.endswith(".ld"):
+                tok = "-T" + _normalize_path(tok, normalizer)
+            else:
+                continue
+
+        normalized_link_args.append(f"-Clink-arg={tok}")
+
+    return tuple(normalized_link_args)
+
+
+def _dynamic_canonical_bazel_remap_values(
+    normalizer: path_normalizer.PathNormalizer,
+) -> Set[str]:
+    if not isinstance(normalizer, path_normalizer.BazelPathNormalizer):
+        return frozenset()
+    build_dir = getattr(
+        normalizer.bazel_paths, "ninja_build_dir", None
+    ) or getattr(normalizer.bazel_paths, "build_dir", None)
+    if not build_dir:
+        return frozenset()
+    rel = os.path.relpath(
+        normalizer.fuchsia_dir, pathlib.Path(build_dir).resolve()
+    )
+    return frozenset((f"={rel}",))
+
+
+def _split_env_var(arg: str) -> tuple[str, str] | None:
+    if arg.startswith(("-", "@")) or "=" not in arg:
+        return None
+    varname, _, value = arg.partition("=")
+    if (
+        varname
+        and all(c.isalnum() or c == "_" for c in varname)
+        and not varname[0].isdigit()
+    ):
+        return varname, value
+    return None
+
+
+def is_ignored_rustc_env_var(varname: str) -> bool:
+    """Returns True if the environment variable should be filtered out."""
+    return varname in _IGNORED_RUSTC_ENV_VARS or varname.startswith(
+        _IGNORED_RUSTC_ENV_PREFIXES
+    )
+
+
+def normalize_rustc_arg(
+    arg: str,
+    normalizer: path_normalizer.PathNormalizer,
+) -> str:
+    """Normalize a single rustc argument."""
+    normalized = _normalize_codegen_flag(arg)
+    if (
+        not normalized
+        or normalized == "-Cstrip=none"
+        or normalized.startswith(_ARGS_TO_IGNORE)
+    ):
+        return ""
+
+    l_link_val = _extract_l_link_arg(normalized)
+    if l_link_val is not None:
+        return f"-Clink-arg={l_link_val}"
+    if _is_ignorable_native_lib_arg(normalized):
+        return ""
+
+    if normalized.startswith(("-L", "-Lnative", "-Ldependency")):
+        return _normalize_lib_search_arg(normalized, normalizer)
+
+    # Preserve environment variables (e.g. RUST_BACKTRACE=1) without path normalization,
+    # and filter out internal build/wrapper environment variables.
+    env_pair = _split_env_var(normalized)
+    if env_pair is not None:
+        varname, _ = env_pair
+        return "" if is_ignored_rustc_env_var(varname) else normalized
+
+    if normalized.startswith("--remap-path-prefix="):
+        val = normalized[len("--remap-path-prefix=") :]
+        canonical_bazel_remaps = (
+            _CANONICAL_BAZEL_RUSTC_REMAP_VALUES
+            | _dynamic_canonical_bazel_remap_values(normalizer)
+        )
+        if val in _SANDBOX_REMAP_PATH_PREFIX_VALUES or (
+            isinstance(normalizer, path_normalizer.BazelPathNormalizer)
+            and val in canonical_bazel_remaps
+        ):
+            return ""
+        from_path, equal, to_path = val.rpartition("=")
+        if equal:
+            norm_from = _normalize_path(from_path, normalizer)
+            norm_to = _normalize_path(to_path, normalizer)
+            return f"--remap-path-prefix={norm_from}={norm_to}"
+        return f"--remap-path-prefix={_normalize_path(val, normalizer)}"
+
+    if normalized.startswith("-Cprofile-use="):
+        val = normalized[len("-Cprofile-use=") :]
+        if val:
+            return "-Cprofile-use=<GENERATED>/pgo.profdata"
+
+    if not normalized.startswith("-"):
+        if os.path.basename(normalized) == "rustc":
+            return "rustc"
+        if (
+            normalized.startswith("bazel-out")
+            and "fuchsia_prebuilt_rust" in normalized
+        ):
+            return ""
+        return _normalize_path(normalized, normalizer)
+
+    return normalized
+
 
 def normalize_rustc_cmd(
-    cmd: str, normalizer: path_normalizer.PathNormalizer
+    cmd: str,
+    normalizer: path_normalizer.PathNormalizer,
+    *,
+    drop_unwired: bool = _DROP_UNWIRED_BY_DEFAULT,
 ) -> list[str]:
     """Normalize a full rustc command.
 
-    This function normalizes arguments by:
-    - Omitting certain arguments that are not relevant to the comparison.
-    - Converting some flags to a more common format.
+    Preserves semantic ordering for `--remap-path-prefix=` and lint groups
+    delimited by warning/lint-group barriers, resolves single-value flags,
+    booleans, `-Ctarget-feature=`, `-Clinker-features=`, and env vars with
+    last-wins semantics, and sorts order-independent flags canonically.
 
     Args:
         cmd: The command to normalize.
         normalizer: A PathNormalizer instance.
+        drop_unwired: Temporary Wave 1 option to drop RUST_BACKTRACE=1 and
+            `-Clink-arg=` / `-Clink-args=` until default Rust build_flags land.
 
     Returns:
-        The normalized command.
+        The normalized command arguments.
     """
+    # Strip `--local-only` wrappers *before* merging two-token flags so
+    # `--local-only=-C opt-level=3` merges into `-Copt-level=3`.
+    stripped_tokens: list[str] = []
+    for tok in shlex.split(cmd):
+        unwrapped = _strip_local_only(tok)
+        if unwrapped:
+            stripped_tokens.append(unwrapped)
 
-    # Pre-split fixups for flags where value may follow space (e.g. `-o foo`, `-C bar`)
-    tokens = shlex.split(cmd)
     merged_tokens: list[str] = []
     skip_next = False
 
     flags_with_values = {
+        "-A": "-A",
         "-C": "-C",
+        "-D": "-D",
+        "-F": "-F",
+        "-W": "-W",
+        "-Z": "-Z",
+        "-l": "-l",
         "-o": "-o=",
+        "--allow": "-A",
+        "--codegen": "-C",
+        "--deny": "-D",
+        "--forbid": "-F",
+        "--force-warn": "--force-warn=",
+        "--warn": "-W",
         "--target": "--target=",
+        "-L": "-L=",
+        "-Lall": "-Lall=",
+        "-Lcrate": "-Lcrate=",
+        "-Lframework": "-Lframework=",
+        "-Lnative": "-Lnative=",
+        "-Ldependency": "-Ldependency=",
+        "--extern": "--extern=",
+        "--cfg": "--cfg=",
+        "--check-cfg": "--check-cfg=",
+        "--crate-type": "--crate-type=",
+        "--crate-name": "--crate-name=",
+        "--edition": "--edition=",
+        "--color": "--color=",
+        "--cap-lints": "--cap-lints=",
+        "--error-format": "--error-format=",
+        "--out-dir": "--out-dir=",
+        "--emit": "--emit=",
+        "--sysroot": "--sysroot=",
         "--remap-path-prefix": "--remap-path-prefix=",
         "--remap-path-scope": "--remap-path-scope=",
     }
 
-    for i, token in enumerate(tokens):
+    for i, token in enumerate(stripped_tokens):
         if skip_next:
             skip_next = False
             continue
 
-        if token in flags_with_values and i + 1 < len(tokens):
-            merged_tokens.append(f"{flags_with_values[token]}{tokens[i + 1]}")
+        if token in flags_with_values and i + 1 < len(stripped_tokens):
+            merged_tokens.append(
+                f"{flags_with_values[token]}{stripped_tokens[i + 1]}"
+            )
             skip_next = True
         elif (
             token.startswith("-o")
@@ -162,83 +951,265 @@ def normalize_rustc_cmd(
         else:
             merged_tokens.append(token)
 
-    normalized_args = []
-    for t in merged_tokens:
+    converted_tokens = tuple(_normalize_codegen_flag(t) for t in merged_tokens)
+
+    # Deduplicate single-valued -C<key> flags with last-wins semantics.
+    last_c_indices: dict[str, int] = {}
+    for idx, token in enumerate(converted_tokens):
+        if token.startswith("-C") and not token.startswith(_ARGS_TO_IGNORE):
+            key = token[2:].split("=", 1)[0]
+            if key not in _MULTI_VALUE_CODEGEN_KEYS:
+                last_c_indices[key] = idx
+
+    filtered_tokens: list[str] = []
+    for idx, token in enumerate(converted_tokens):
+        if token.startswith("-C") and not token.startswith(_ARGS_TO_IGNORE):
+            key = token[2:].split("=", 1)[0]
+            if key not in _MULTI_VALUE_CODEGEN_KEYS:
+                if last_c_indices.get(key) != idx:
+                    continue
+        filtered_tokens.append(token)
+
+    # Collect target & crate types (splitting comma-separated `--crate-type=`).
+    crate_types: set[str] = set()
+    cap_lints_flag: str | None = None
+    non_repeatable_long_flags: list[str] = []
+    target_features: dict[str, str] = {}
+    linker_features: dict[str, str] = {}
+    non_link_tokens: list[str] = []
+    link_tokens: list[str] = []
+    explicit_l_link_tokens: list[str] = []
+
+    for t in filtered_tokens:
+        if t.startswith(("-Clink-arg=", "-Clink-args=")):
+            link_tokens.append(t)
+            continue
+        l_link_val = _extract_l_link_arg(t)
+        if l_link_val is not None:
+            wrapped_link_tok = f"-Clink-arg={l_link_val}"
+            link_tokens.append(wrapped_link_tok)
+            explicit_l_link_tokens.append(wrapped_link_tok)
+            continue
+        if t.startswith("-Ctarget-feature="):
+            raw_feats = t[len("-Ctarget-feature=") :]
+            for feat in raw_feats.split(","):
+                feat = feat.strip()
+                if not feat:
+                    continue
+                key = feat[1:] if feat.startswith(("+", "-")) else feat
+                target_features[key] = feat
+            continue
+        if t.startswith("-Clinker-features="):
+            raw_feats = t[len("-Clinker-features=") :]
+            for feat in raw_feats.split(","):
+                feat = feat.strip()
+                if not feat:
+                    continue
+                key = feat[1:] if feat.startswith(("+", "-")) else feat
+                linker_features[key] = feat
+            continue
+        if t.startswith("-Cunsafe-allow-abi-mismatch="):
+            raw_mismatches = t[len("-Cunsafe-allow-abi-mismatch=") :]
+            for mismatch in raw_mismatches.split(","):
+                mismatch = mismatch.strip()
+                if mismatch:
+                    non_link_tokens.append(
+                        f"-Cunsafe-allow-abi-mismatch={mismatch}"
+                    )
+            continue
+        if t.startswith("--crate-type="):
+            for ct in t[len("--crate-type=") :].split(","):
+                if ct:
+                    crate_types.add(ct)
+            continue
+        non_link_tokens.append(t)
+
+    # Categorize remaining tokens while preserving semantic order where required.
+    unordered_long_flags: set[str] = {
+        f"--crate-type={ct}" for ct in crate_types
+    }
+    raw_remap_flags: list[str] = []
+    # Each element in lint_segments is (optional_barrier_flag, {canon_lint_key: normalized_flag}).
+    lint_segments: list[tuple[str | None, dict[str, str]]] = [(None, {})]
+    sticky_lint_keys: set[str] = set()
+    warnings_flag: str | None = None
+    c_flags: set[str] = {
+        *(f"-Ctarget-feature={val}" for val in target_features.values()),
+        *(f"-Clinker-features={val}" for val in linker_features.values()),
+    }
+    source_lib_dirs: set[str] = set()
+    z_flags: set[str] = set()
+    env_vars: dict[str, str] = {}
+    positional_args: set[str] = set()
+
+    for t in non_link_tokens:
         norm = normalize_rustc_arg(t, normalizer=normalizer)
-        if norm:
-            normalized_args.append(norm)
+        if not norm:
+            continue
 
-    return sorted(set(normalized_args))
+        # Environment variables: last-wins per key.
+        env_pair = _split_env_var(norm)
+        if env_pair is not None:
+            k, v = env_pair
+            env_vars[k] = v
+            continue
 
+        # `--cap-lints` honors the first occurrence on the rustc command line.
+        if norm.startswith("--cap-lints="):
+            if cap_lints_flag is None:
+                cap_lints_flag = norm
+            continue
 
-def normalize_rustc_arg(
-    arg: str,
-    normalizer: path_normalizer.PathNormalizer,
-) -> str:
-    """Normalize a single rustc argument.
+        # Non-repeatable `--*` options (--target=, --edition=, --crate-name=, --color=):
+        # preserve every occurrence rather than collapsing duplicates.
+        if norm.startswith("--") and "=" in norm:
+            opt_name = norm.partition("=")[0]
+            if opt_name in _NON_REPEATABLE_LONG_OPTS:
+                non_repeatable_long_flags.append(norm)
+                continue
 
-    This function normalizes arguments by:
-    - Omitting certain arguments that are not relevant to the comparison.
-    - Converting some flags to a more common format.
-    - Normalizing the paths prefix into common expression such as {SOURCE_DIR}.
+        # --remap-path-prefix=: collect in order, deduplicated right-to-left below.
+        if norm.startswith("--remap-path-prefix="):
+            raw_remap_flags.append(norm)
+            continue
 
-    Args:
-        arg: The argument to normalize.
-        normalizer: A PathNormalizer instance.
+        # Lint flags: preserve group barriers, respect sticky -F/--force-warn=
+        # precedence, and apply last-wins for non-sticky individual overrides.
+        if norm.startswith(_LINT_PREFIXES):
+            prefix, lint_name = _lint_prefix_and_name(norm)
+            canon_key = lint_name.replace("-", "_")
+            if canon_key in sticky_lint_keys:
+                continue
+            is_sticky = prefix in ("-F", "--force-warn=")
+            if is_sticky:
+                sticky_lint_keys.add(canon_key)
+            if canon_key == "warnings":
+                warnings_flag = norm
+            elif canon_key in _LINT_GROUP_BARRIERS:
+                prev_barrier, prev_indiv = lint_segments[-1]
+                empty_indiv: dict[str, str] = {}
+                if (
+                    prev_barrier is not None
+                    and not prev_indiv
+                    and _lint_prefix_and_name(prev_barrier)[1].replace("-", "_")
+                    == canon_key
+                    and _lint_prefix_and_name(prev_barrier)[0]
+                    not in ("-F", "--force-warn=")
+                ):
+                    lint_segments[-1] = (norm, empty_indiv)
+                else:
+                    lint_segments.append((norm, empty_indiv))
+            else:
+                for _, prev_indiv in lint_segments[:-1]:
+                    prev_indiv.pop(canon_key, None)
+                lint_segments[-1][1][canon_key] = norm
+            continue
 
-    Returns:
-        The normalized argument.
-    """
-    # Convert to the same flag format.
-    if arg.startswith(_ARGS_PREFIXES_TO_CONVERT):
-        opt, _, val = arg.partition("=")
-        opt_new = _ARGS_PREFIX_CONVERSION_MAP[opt]
-        arg = f"{opt_new}{val}"
+        if norm.startswith(("-Lnative=", "-Lcrate=", "-Lframework=")):
+            source_lib_dirs.add(norm)
+            continue
+        if norm.startswith("-C"):
+            c_flags.add(norm)
+            continue
+        if norm.startswith("-Z"):
+            z_flags.add(norm)
+            continue
+        if norm.startswith("-"):
+            unordered_long_flags.add(norm)
+            continue
 
-    if arg.startswith(_ARGS_TO_IGNORE):
-        return ""
+        positional_args.add(norm)
 
-    def _normalize_path(path: str) -> str:
-        try:
-            return normalizer.normalize_path(path)
-        except ValueError:
-            return path
+    if drop_unwired and env_vars.get("RUST_BACKTRACE") == "1":
+        del env_vars["RUST_BACKTRACE"]
 
-    if arg.startswith("--remap-path-prefix="):
-        val = arg[len("--remap-path-prefix=") :]
-        # Bazel rules_rust sets --remap-path-prefix=${pwd}=. (and, since
-        # rules_rust 0.74, ${exec_root} and ${output_base} as well) for
-        # determinism, which GN omits.
-        if val in _SANDBOX_REMAP_PATH_PREFIX_VALUES or (
-            isinstance(normalizer, path_normalizer.BazelPathNormalizer)
-            and val in _CANONICAL_BAZEL_RUSTC_REMAP_VALUES
+    is_fuchsia_target = any(
+        "fuchsia" in f
+        for f in non_repeatable_long_flags
+        if f.startswith("--target=")
+    )
+    if is_fuchsia_target:
+        # On Fuchsia, Bazel links Rust binaries via clang++ from cc_toolchain
+        # and passes -Cdefault-linker-libraries so rustc does not pass
+        # -nodefaultlibs (which would strip libc++/compiler-rt), while GN links
+        # Rust with lld directly and omits this flag. Explicit
+        # -Cdefault-linker-libraries=no (freestanding) and Linux host
+        # -Cdefault-linker-libraries are still preserved.
+        c_flags.discard("-Cdefault-linker-libraries")
+
+    if cap_lints_flag is not None:
+        unordered_long_flags.add(cap_lints_flag)
+
+    is_linkable = ("--test" in unordered_long_flags) or not (
+        crate_types and crate_types.issubset({"rlib", "lib", "staticlib"})
+    )
+    if is_linkable:
+        if not drop_unwired:
+            c_flags.update(
+                _normalize_rustc_link_args(
+                    link_tokens,
+                    normalizer,
+                    is_fuchsia_target=is_fuchsia_target,
+                )
+            )
+    elif explicit_l_link_tokens:
+        c_flags.update(
+            _normalize_rustc_link_args(
+                explicit_l_link_tokens,
+                normalizer,
+                is_fuchsia_target=is_fuchsia_target,
+            )
+        )
+
+    compacted_segments: list[tuple[str | None, dict[str, str]]] = []
+    for barrier, indiv_map in lint_segments:
+        if (
+            compacted_segments
+            and barrier is not None
+            and compacted_segments[-1][0] is not None
+            and not compacted_segments[-1][1]
+            and _lint_prefix_and_name(compacted_segments[-1][0])[1].replace(
+                "-", "_"
+            )
+            == _lint_prefix_and_name(barrier)[1].replace("-", "_")
+            and _lint_prefix_and_name(compacted_segments[-1][0])[0]
+            not in ("-F", "--force-warn=")
         ):
-            return ""
-        from_path, equal, to_path = val.partition("=")
-        if equal:
-            norm_from = _normalize_path(from_path)
-            norm_to = _normalize_path(to_path)
-            return f"--remap-path-prefix={norm_from}={norm_to}"
-        return f"--remap-path-prefix={_normalize_path(val)}"
+            compacted_segments[-1] = (barrier, dict(indiv_map))
+        else:
+            compacted_segments.append((barrier, dict(indiv_map)))
 
-    if arg.startswith("-Clinker="):
-        parts = arg.split("=", maxsplit=1)
-        base_linker_name = os.path.basename(parts[1])
-        return f"-Clinker={base_linker_name}"
+    flattened_lints: list[str] = []
+    for barrier, indiv_map in compacted_segments:
+        if barrier is not None:
+            flattened_lints.append(barrier)
+        flattened_lints.extend(sorted(indiv_map.values()))
+    if warnings_flag is not None:
+        flattened_lints.append(warnings_flag)
 
-    if not arg.startswith("-"):
-        # This is likely a path, e.g. not a `--arg=val` argument, so try to
-        # apply path-related normalization.
+    # rustc's FilePathMapping evaluates --remap-path-prefix=FROM=TO entries in
+    # reverse CLI order (.rev(), splitting on the rightmost '='), so later
+    # entries take precedence and shadow earlier entries with the same FROM.
+    ordered_remap_rev: list[str] = []
+    remap_from_seen: set[str] = set()
+    for remap_flag in reversed(raw_remap_flags):
+        remap_val = remap_flag[len("--remap-path-prefix=") :]
+        from_prefix, sep, _ = remap_val.rpartition("=")
+        dedup_key = from_prefix if sep else remap_val
+        if dedup_key not in remap_from_seen:
+            remap_from_seen.add(dedup_key)
+            ordered_remap_rev.append(remap_flag)
+    ordered_remap_flags = list(reversed(ordered_remap_rev))
 
-        # Normalize paths to the `rustc` compiler.
-        if os.path.basename(arg) == "rustc":
-            return "rustc"
+    env_flags = [f"{k}={v}" for k, v in sorted(env_vars.items())]
 
-        # Ignore Bazel-specific paths for prebuilt rust toolchain lib.
-        if arg.startswith("bazel-out") and "fuchsia_prebuilt_rust" in arg:
-            return ""
-
-        # Try to normalize relative/absolute source path
-        arg = _normalize_path(arg)
-
-    return arg
+    return (
+        sorted((*unordered_long_flags, *non_repeatable_long_flags))
+        + ordered_remap_flags
+        + flattened_lints
+        + sorted(c_flags)
+        + sorted(source_lib_dirs)
+        + sorted(z_flags)
+        + env_flags
+        + sorted(positional_args)
+    )

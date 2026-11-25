@@ -1372,6 +1372,59 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
             ["--crate-name=bar", "rustc", "{SOURCE_ROOT}/src/lib/bar.rs"],
         )
 
+    @mock.patch.object(
+        compare_utils,
+        "query_ninja_and_bazel_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_extract_rustc_cmd_with_env_trampolines(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src/lib:bar",
+            bazel=ConfiguredBazelLabel("//src/lib:bar", "host"),
+            action_type=ACTION_RUSTC,
+        )
+        gn_cmd = "DROP_ME=1 OTHER=yes /usr/bin/env -u DROP_ME WRAPPER_NOISE=1 wrapper -- ../../prebuilt/third_party/rust/bin/rustc --crate-name=bar ../../src/lib/bar.rs"
+        bazel_cmd = "OLD=1 /usr/bin/env -i OTHER=yes WRAPPER_NOISE=1 REPOSITORY_NAME=main prebuilt/third_party/rust/bin/rustc --crate-name=bar src/lib/bar.rs"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertEqual(
+            res.normalized_gn_args,
+            res.normalized_bazel_args,
+        )
+        self.assertIn("OTHER=yes", res.normalized_gn_args)
+        self.assertIn("WRAPPER_NOISE=1", res.normalized_gn_args)
+        self.assertNotIn("DROP_ME=1", res.normalized_gn_args)
+        self.assertNotIn("OLD=1", res.normalized_bazel_args)
+
+        extracted = compare_utils.extract_rustc_cmd_with_env(
+            compare_utils.shell_utils.ShellCommand(
+                "OUTER=1 /usr/bin/env -iu OUTER -C /tmp KEEP=2 rustc --edition=2021 src/lib.rs"
+            )
+        )
+        self.assertEqual(
+            extracted,
+            "KEEP=2 rustc --edition=2021 src/lib.rs",
+        )
+        self.assertEqual(
+            compare_utils.extract_rustc_cmd_with_env(
+                compare_utils.shell_utils.ShellCommand(
+                    "env -S 'FOO=1 wrapper.sh -- BAR=2 rustc main.rs'"
+                )
+            ),
+            "BAR=2 FOO=1 rustc main.rs",
+        )
+
     def test_compare_clang_cpp_compile_success(self) -> None:
         query = CompareCommandsQuery(
             gn="//src/app:foo",

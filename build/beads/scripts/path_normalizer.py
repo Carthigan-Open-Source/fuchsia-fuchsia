@@ -157,6 +157,11 @@ class BazelPathNormalizer(PathNormalizer):
         """A BazelPaths instance."""
         return self._bazel_paths
 
+    @property
+    def fuchsia_dir(self) -> pathlib.Path:
+        """Absolute path to the Fuchsia source directory."""
+        return self._fuchsia_dir
+
     def normalize_path(self, path: str) -> str:
         """Normalize a path from a Bazel command to a canonical string.
 

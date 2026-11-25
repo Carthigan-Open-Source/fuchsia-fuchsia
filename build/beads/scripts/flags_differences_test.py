@@ -418,6 +418,10 @@ class FlagsDifferencesTest(unittest.TestCase):
 
         # Debug Info
         self.assertEqual(categorize("-Cdebuginfo=2"), "Debug Info (-g)")
+        self.assertEqual(categorize("-Cdebug-assertions"), "Debug Info (-g)")
+        self.assertEqual(
+            categorize("--codegen=debug-assertions"), "Debug Info (-g)"
+        )
         self.assertEqual(
             categorize("-Cdebug-assertions=yes"), "Debug Info (-g)"
         )
@@ -446,6 +450,9 @@ class FlagsDifferencesTest(unittest.TestCase):
         self.assertEqual(categorize("-Dwarnings"), "Lints / Warnings")
         self.assertEqual(
             categorize("-Funconditional_recursion"), "Lints / Warnings"
+        )
+        self.assertEqual(
+            categorize("--force-warn=unused_imports"), "Lints / Warnings"
         )
         self.assertEqual(categorize("--cap-lints=allow"), "Lints / Warnings")
 
@@ -526,6 +533,166 @@ class FlagsDifferencesTest(unittest.TestCase):
         self.assertEqual(categorize("src/lib.rs"), "Other")
         self.assertEqual(categorize("RUST_BACKTRACE=1"), "Other")
         self.assertEqual(categorize("@shell:args.txt"), "Other")
+
+    def test_order_and_multiplicity_differences(self) -> None:
+        # Lint ordering across a barrier flag is detected even with identical sets.
+        lint_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Dunused", "-Aunused_imports"],
+            ["-Aunused_imports", "-Dunused"],
+            is_rust=True,
+        )
+        self.assertEqual(lint_diff.gn_only, set())
+        self.assertEqual(lint_diff.bazel_only, set())
+        self.assertTrue(lint_diff.has_differences)
+        self.assertSequenceEqual(
+            lint_diff.order_differences,
+            (
+                (
+                    ("-Dunused", "-Aunused_imports"),
+                    ("-Aunused_imports", "-Dunused"),
+                ),
+            ),
+        )
+        self.assertIn("Order mismatches: 1", lint_diff.generate_summary())
+        self.assertIn(
+            "| Order / Multiplicity Differences | 1 |",
+            lint_diff.generate_markdown_report(),
+        )
+
+        # Reordered --remap-path-prefix= rules are detected.
+        remap_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["--remap-path-prefix=/a=/x", "--remap-path-prefix=/b=/y"],
+            ["--remap-path-prefix=/b=/y", "--remap-path-prefix=/a=/x"],
+            is_rust=True,
+        )
+        self.assertTrue(remap_diff.has_differences)
+        self.assertEqual(len(remap_diff.order_differences), 1)
+
+        # Duplicate identical non-repeatable rustc long options are detected.
+        dup_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["--edition=2021"],
+            ["--edition=2021", "--edition=2021"],
+            is_rust=True,
+        )
+        self.assertTrue(dup_diff.has_differences)
+        self.assertSequenceEqual(
+            dup_diff.order_differences,
+            ((("--edition=2021",), ("--edition=2021", "--edition=2021")),),
+        )
+
+        # Reordered individual lints without a barrier do not trigger false positives.
+        no_barrier_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Adead_code", "-Wdeprecated"],
+            ["-Wdeprecated", "-Adead_code"],
+            is_rust=True,
+        )
+        self.assertFalse(no_barrier_diff.has_differences)
+        self.assertSequenceEqual(no_barrier_diff.order_differences, ())
+
+        # `-Dwarnings` is not a positional barrier: individual lint overrides
+        # or barriers before or after `-Dwarnings` are equivalent in rustc,
+        # while conflicting `warnings` flags still preserve order.
+        warnings_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Dwarnings", "-Adead_code"],
+            ["-Adead_code", "-Dwarnings"],
+            is_rust=True,
+        )
+        self.assertFalse(warnings_diff.has_differences)
+        self.assertSequenceEqual(warnings_diff.order_differences, ())
+
+        warnings_barrier_diff = (
+            flags_differences.FlagsDifferences.new_from_lists(
+                ["-Dwarnings", "-Wrust_2018_idioms"],
+                ["-Wrust_2018_idioms", "-Dwarnings"],
+                is_rust=True,
+            )
+        )
+        self.assertFalse(warnings_barrier_diff.has_differences)
+        self.assertSequenceEqual(warnings_barrier_diff.order_differences, ())
+
+        warnings_conflict_diff = (
+            flags_differences.FlagsDifferences.new_from_lists(
+                ["-Dwarnings", "-Awarnings"],
+                ["-Awarnings", "-Dwarnings"],
+                is_rust=True,
+            )
+        )
+        self.assertTrue(warnings_conflict_diff.has_differences)
+        self.assertEqual(len(warnings_conflict_diff.order_differences), 1)
+
+        # Unsorted Clang flags (`-Wunused`, `-DFOO`) must not trigger Rust lint barriers
+        # under default `is_rust=False`, while `--remap-path-prefix=` order is still checked.
+        clang_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Wunused", "-DFOO"],
+            ["-DFOO", "-Wunused"],
+        )
+        self.assertFalse(clang_diff.has_differences)
+        self.assertSequenceEqual(clang_diff.order_differences, ())
+
+        clang_remap_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["--remap-path-prefix=/a=/x", "--remap-path-prefix=/b=/y"],
+            ["--remap-path-prefix=/b=/y", "--remap-path-prefix=/a=/x"],
+        )
+        self.assertTrue(clang_remap_diff.has_differences)
+        self.assertEqual(len(clang_remap_diff.order_differences), 1)
+
+        # One-sided barrier (e.g. GN-only -Wclippy::all) must not cause false
+        # order diffs on independent individual lints across a common barrier.
+        one_sided_barrier_diff = (
+            flags_differences.FlagsDifferences.new_from_lists(
+                [
+                    "-Wrust_2018_idioms",
+                    "-Wunused_crate_dependencies",
+                    "-Wclippy::all",
+                    "-Adead_code",
+                ],
+                [
+                    "-Wrust_2018_idioms",
+                    "-Adead_code",
+                    "-Wunused_crate_dependencies",
+                ],
+                is_rust=True,
+            )
+        )
+        self.assertEqual(one_sided_barrier_diff.gn_only, {"-Wclippy::all"})
+        self.assertEqual(one_sided_barrier_diff.bazel_only, set())
+        self.assertSequenceEqual(one_sided_barrier_diff.order_differences, ())
+
+        # Independent individual lints within the same barrier segment commute.
+        commuting_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Wrust_2018_idioms", "-Wunused_results", "-Adead_code"],
+            ["-Wrust_2018_idioms", "-Adead_code", "-Wunused_results"],
+            is_rust=True,
+        )
+        self.assertFalse(commuting_diff.has_differences)
+        self.assertSequenceEqual(commuting_diff.order_differences, ())
+
+        # Conflicting levels on the same lint still report an order diff.
+        same_lint_diff = flags_differences.FlagsDifferences.new_from_lists(
+            ["-Adead_code", "-Ddead_code"],
+            ["-Ddead_code", "-Adead_code"],
+            is_rust=True,
+        )
+        self.assertTrue(same_lint_diff.has_differences)
+        self.assertEqual(len(same_lint_diff.order_differences), 1)
+
+        # Additional built-in rustc lint groups act as barriers.
+        for group, member in (
+            ("deprecated_safe", "deprecated_safe_2024"),
+            ("edition_future_compatibility", "unmarked_unchecked_type_aliases"),
+            ("keyword_idents", "keyword_idents_2024"),
+            (
+                "unknown_or_malformed_diagnostic_attributes",
+                "unknown_diagnostic_attributes",
+            ),
+        ):
+            builtin_diff = flags_differences.FlagsDifferences.new_from_lists(
+                [f"-W{group}", f"-A{member}"],
+                [f"-A{member}", f"-W{group}"],
+                is_rust=True,
+            )
+            self.assertTrue(builtin_diff.has_differences, msg=group)
+            self.assertEqual(len(builtin_diff.order_differences), 1, msg=group)
 
 
 if __name__ == "__main__":

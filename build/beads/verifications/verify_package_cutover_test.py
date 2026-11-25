@@ -15,6 +15,8 @@ import typing as T
 import unittest
 from unittest import mock
 
+from build.api import gn_ninja_outputs
+from build.beads.scripts import compare_utils
 from build.beads.scripts import cutover_utils as cu
 from build.beads.verifications import verify_package_cutover as vpc
 
@@ -476,6 +478,207 @@ class PairFlagValuesTest(unittest.TestCase):
                 raw,
             ),
             ["-L gen/zircon/public/sysroot/lib", "main.rs", "-Copt-level=z"],
+        )
+
+    def test_env_assignments_are_not_paired(self) -> None:
+        raw = "FOO=bar rustc -L dir/bar main.rs"
+        self.assertSequenceEqual(
+            vpc.pair_flag_values(["FOO=bar", "main.rs"], raw),
+            ("FOO=bar", "main.rs"),
+        )
+
+
+class RustcCommandCaptureAndOrderTest(unittest.TestCase):
+    @mock.patch.object(
+        gn_ninja_outputs,
+        "load_from_build_dir",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        compare_utils,
+        "query_ninja_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        compare_utils,
+        "query_bazel_commands",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_capture_commands_preserves_bazel_env_and_opt_override(
+        self,
+        mock_query_bazel: mock.MagicMock,
+        mock_query_ninja: mock.MagicMock,
+        mock_load_db: mock.MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = os.path.join(tmp, "fuchsia")
+            build_dir = os.path.join(fuchsia_dir, "out", "default")
+            os.makedirs(os.path.join(fuchsia_dir, "build/bazel/config"))
+            os.makedirs(build_dir)
+            with open(os.path.join(fuchsia_dir, ".jiri_manifest"), "w") as f:
+                f.write("")
+            with open(
+                os.path.join(fuchsia_dir, "build/bazel/config/bazel_top_dir"),
+                "w",
+            ) as f:
+                f.write("gen/build/bazel\n")
+            with open(os.path.join(build_dir, "args.json"), "w") as f:
+                json.dump({"target_cpu": "x64"}, f)
+
+            checkout = vpc.Checkout(fuchsia_dir, build_dir)
+            checkout.execroot = os.path.join(tmp, "execroot")
+            facts_arg = {
+                "blobs": {"bin/tool": {"elf": dict(ELF)}},
+                "sources": {
+                    "bin/tool": os.path.join(build_dir, "exe.unstripped/tool")
+                },
+            }
+            binaries = {
+                "tool": {
+                    "label": "//src/snap:bin",
+                    "actions": ["rustc"],
+                    "source": None,
+                }
+            }
+            fake_db = mock.create_autospec(
+                gn_ninja_outputs.NinjaOutputsTabular,
+                instance=True,
+                spec_set=True,
+            )
+            fake_db.path_to_gn_label.return_value = "//src/snap:bin"
+
+            gn_cmd = (
+                "wrapper.sh -- OTHER=yes ../../prebuilt/third_party/rust/bin/rustc "
+                "-Copt-level=1 -O ../../src/snap/main.rs"
+            )
+            bazel_cmd = (
+                "OTHER=yes REPOSITORY_NAME=main /usr/bin/env -C workdir "
+                "process_wrapper -- prebuilt/third_party/rust/bin/rustc "
+                "-Copt-level=1 -O src/snap/main.rs"
+            )
+
+            mock_load_db.return_value = fake_db
+            mock_query_ninja.return_value = {"//src/snap:bin": gn_cmd}
+            mock_query_bazel.side_effect = lambda _launcher, _execroot, qs: {
+                qs[0].bazel: bazel_cmd
+            }
+
+            gn_cmds, gn_errs = vpc.capture_commands(
+                "gn", checkout, facts_arg, binaries, "x64"
+            )
+            bazel_cmds, bazel_errs = vpc.capture_commands(
+                "bazel", checkout, facts_arg, binaries, "x64"
+            )
+
+            self.assertSequenceEqual(gn_errs, ())
+            self.assertSequenceEqual(bazel_errs, ())
+            self.assertEqual(
+                gn_cmds["bin/tool rustc"]["args"],
+                bazel_cmds["bin/tool rustc"]["args"],
+            )
+            self.assertIn("OTHER=yes", bazel_cmds["bin/tool rustc"]["args"])
+            self.assertIn("-Copt-level=2", bazel_cmds["bin/tool rustc"]["args"])
+            self.assertNotIn(
+                "-Copt-level=1", bazel_cmds["bin/tool rustc"]["args"]
+            )
+
+    def test_compare_commands_reports_lint_and_remap_order_diffs(self) -> None:
+        gn = {
+            "bin/tool rustc": {
+                "label": "gn",
+                "args": [
+                    "--remap-path-prefix=/a=/x",
+                    "--remap-path-prefix=/b=/y",
+                    "-Dunused",
+                    "-Aunused_imports",
+                ],
+            }
+        }
+        bazel = {
+            "bin/tool rustc": {
+                "label": "bazel",
+                "args": [
+                    "--remap-path-prefix=/b=/y",
+                    "--remap-path-prefix=/a=/x",
+                    "-Aunused_imports",
+                    "-Dunused",
+                ],
+            }
+        }
+        diffs = vpc.compare_commands(gn, bazel)
+        self.assertEqual(len(diffs), 2)
+        self.assertEqual(
+            vpc.flag_category(diffs[0]),
+            "flag category: Prefix Mappings / Determinism",
+        )
+        self.assertEqual(
+            vpc.flag_category(diffs[1]),
+            "flag category: Lints / Warnings",
+        )
+
+    def test_compare_commands_detects_secondary_cpu_rustc_and_ignores_binary_name(
+        self,
+    ) -> None:
+        gn = {
+            "bin/tool rustc arm64": {
+                "label": "gn",
+                "args": [
+                    "--edition=2021",
+                    "-Dunused",
+                    "-Aunused_imports",
+                    "-Clto=thin",
+                ],
+            },
+            "bin/rustc_helper cpp_link arm64": {
+                "label": "gn_cpp",
+                "args": ["-Wunused", "-DFOO"],
+            },
+        }
+        bazel = {
+            "bin/tool rustc arm64": {
+                "label": "bazel",
+                "args": [
+                    "--edition=2021",
+                    "--edition=2021",
+                    "-Aunused_imports",
+                    "-Dunused",
+                    "-Clto=fat",
+                ],
+            },
+            "bin/rustc_helper cpp_link arm64": {
+                "label": "bazel_cpp",
+                "args": ["-DFOO", "-Wunused"],
+            },
+        }
+        diffs = vpc.compare_commands(gn, bazel)
+        self.assertEqual(len(diffs), 4)
+        self.assertTrue(all(d.key == "bin/tool rustc arm64" for d in diffs))
+        self.assertEqual(
+            vpc.flag_category(diffs[0]),
+            "flag category: Codegen Options (-C)",
+        )
+        self.assertEqual(
+            vpc.flag_category(diffs[2]),
+            "flag category: Lints / Warnings",
+        )
+        self.assertEqual(
+            vpc.flag_category(diffs[3]),
+            "flag category: Language Edition (--edition)",
+        )
+        clang_diff = vpc.cu.Diff(
+            "cmd_flags",
+            "bin/rustc_helper cpp_link arm64",
+            "present",
+            "absent",
+            item="-DFOO",
+            comparison="build_commands",
+        )
+        self.assertEqual(
+            vpc.flag_category(clang_diff),
+            "flag category: Defines (-D)",
         )
 
 

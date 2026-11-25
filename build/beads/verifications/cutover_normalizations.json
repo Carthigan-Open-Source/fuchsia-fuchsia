@@ -23,20 +23,10 @@
         "id": "cmd_rustc_code_rules",
         "comparison": "build_commands",
         "match": {
-            "code": "build/beads/scripts/normalize_rustc_args.py:_ARGS_TO_IGNORE"
+            "code": "build/beads/scripts/normalize_rustc_args.py:_ARGS_TO_IGNORE,_IGNORED_NATIVE_LIB_KINDS,_DROP_UNWIRED_BY_DEFAULT"
         },
-        "reason": "Extern/-L, --emit, output, sysroot, RBE, API-level cfg, debuginfo, embed-bitcode, strip, metadata, link-arg, linker and extra-filename flags are ignored in code (see the TODOs there). The cutover check adds -Copt-level back, see cmd_rustc_opt_level_readded.",
+        "reason": "Extern/-Ldependency, unmodified -l (dylib/static/framework), --emit, output, sysroot, RBE, API-level cfg, incremental, metadata, linker, extra-filename and internal staticlib flags differ by build system or toolchain and are normalized/ignored in code; linkable-target linker flags (-Clink-arg=/-Clink-args=/-llink-arg=) and RUST_BACKTRACE=1 are also ignored while _DROP_UNWIRED_BY_DEFAULT is enabled.",
         "source": "normalize_rustc_args.py",
-        "fixture": null
-    },
-    {
-        "id": "cmd_rustc_opt_level_readded",
-        "comparison": "build_commands",
-        "match": {
-            "code": "build/beads/verifications/verify_package_cutover.py:_OPT_LEVEL_RE"
-        },
-        "reason": "normalize_rustc_args.py drops -Copt-level; the cutover check re-adds the effective value so that an opt-level change in a cutover is reported.",
-        "source": "verify_package_cutover.py",
         "fixture": null
     },
     {

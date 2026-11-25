@@ -143,7 +143,9 @@ def summarize_comparison_results(
         description = f"{gn_label} vs {bazel_label} ({bazel_config}), action type {action_type}"
 
         differences = flags_differences.FlagsDifferences.new_from_lists(
-            normalized_gn_args, normalized_bazel_args
+            normalized_gn_args,
+            normalized_bazel_args,
+            is_rust=(action_type == compare_utils.ACTION_RUSTC),
         )
 
         if differences.has_differences:

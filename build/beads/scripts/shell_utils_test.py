@@ -176,6 +176,133 @@ class TestFindCommandWithTool(unittest.TestCase):
         found = find_command_with_tool([cmd], "my_tool")
         self.assertEqual(found, ShellCommand("my_tool arg"))
 
+    def test_parse_and_find_env_trampolines(self) -> None:
+        cmd = ShellCommand("/usr/bin/env FOO=1 BAR=2 rustc --crate-type=bin")
+        self.assertEqual(
+            cmd.parse(),
+            ParsedShellCommand(
+                {"FOO": "1", "BAR": "2"}, "rustc", ["--crate-type=bin"]
+            ),
+        )
+        self.assertEqual(find_command_with_tool([cmd], "rustc"), cmd)
+
+        cmd_ignore = ShellCommand("OUTER=1 env -i BAR=2 /path/to/rustc main.rs")
+        self.assertEqual(
+            cmd_ignore.parse(),
+            ParsedShellCommand(
+                {"BAR": "2"},
+                "/path/to/rustc",
+                ["main.rs"],
+                ignore_inherited_env=True,
+            ),
+        )
+
+        cmd_unset = ShellCommand(
+            "KEEP=1 DROP=1 env -u DROP --unset=OTHER BAR=2 rustc main.rs"
+        )
+        self.assertEqual(
+            cmd_unset.parse(),
+            ParsedShellCommand(
+                {"KEEP": "1", "BAR": "2"},
+                "rustc",
+                ["main.rs"],
+                unset_env_vars=("DROP", "OTHER"),
+            ),
+        )
+
+        cmd_dash = ShellCommand("OUTER=1 env - FOO=1 tool --flag")
+        self.assertEqual(
+            cmd_dash.parse(),
+            ParsedShellCommand(
+                {"FOO": "1"},
+                "tool",
+                ["--flag"],
+                ignore_inherited_env=True,
+            ),
+        )
+
+        cmd_opts_stop = ShellCommand("env FOO=1 -u BAR")
+        self.assertEqual(
+            cmd_opts_stop.parse(),
+            ParsedShellCommand(
+                {"FOO": "1"},
+                "-u",
+                ["BAR"],
+            ),
+        )
+
+        cmd_chdir = ShellCommand("env -C /work/dir rustc main.rs")
+        self.assertEqual(
+            cmd_chdir.parse(),
+            ParsedShellCommand({}, "rustc", ["main.rs"]),
+        )
+        self.assertEqual(
+            find_command_with_tool([cmd_chdir], "rustc"), cmd_chdir
+        )
+
+        cmd_long_chdir = ShellCommand("env --chdir=/work/dir rustc main.rs")
+        self.assertEqual(
+            cmd_long_chdir.parse(),
+            ParsedShellCommand({}, "rustc", ["main.rs"]),
+        )
+
+        cmd_combined_iu = ShellCommand(
+            "OUTER=1 env -iu OUTER KEEP=2 rustc main.rs"
+        )
+        self.assertEqual(
+            cmd_combined_iu.parse(),
+            ParsedShellCommand(
+                {"KEEP": "2"},
+                "rustc",
+                ["main.rs"],
+                ignore_inherited_env=True,
+                unset_env_vars=("OUTER",),
+            ),
+        )
+
+        cmd_combined_ic = ShellCommand(
+            "OUTER=1 env -iC /work/dir FOO=1 rustc main.rs"
+        )
+        self.assertEqual(
+            cmd_combined_ic.parse(),
+            ParsedShellCommand(
+                {"FOO": "1"},
+                "rustc",
+                ["main.rs"],
+                ignore_inherited_env=True,
+            ),
+        )
+
+        cmd_split_string = ShellCommand(
+            'env -S "FOO=1 rustc --crate-type=bin" main.rs'
+        )
+        self.assertEqual(
+            cmd_split_string.parse(),
+            ParsedShellCommand(
+                {"FOO": "1"},
+                "rustc",
+                ["--crate-type=bin", "main.rs"],
+            ),
+        )
+
+        # unwrap() expands env -S/--split-string, skips env's own `--`, and
+        # stops python .py heuristic scanning at `--`.
+        wrapped_split = ShellCommand(
+            "env -S 'FOO=1 wrapper.sh -- rustc main.rs'"
+        )
+        self.assertEqual(wrapped_split.unwrap(), ShellCommand("rustc main.rs"))
+        self.assertEqual(
+            find_command_with_tool([wrapped_split], "rustc"),
+            ShellCommand("rustc main.rs"),
+        )
+        self.assertIsNone(ShellCommand("env -- FOO=1 rustc main.rs").unwrap())
+        self.assertEqual(
+            ShellCommand(
+                "python3 binary_wrapper -- python3 inner.py arg"
+            ).unwrap(),
+            ShellCommand("python3 inner.py arg"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

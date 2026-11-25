@@ -82,8 +82,6 @@ NORMALIZATIONS_JSON = (
     pathlib.Path(__file__).parent / "cutover_normalizations.json"
 )
 BAZEL_CONFIG = "fuchsia_platform"
-# normalize_rustc_args.py drops -Copt-level; the cutover check compares it.
-_OPT_LEVEL_RE = re.compile(r"(?:-C\s*|--codegen[=\s])opt-level=(\S+)")
 MANIFEST_RULES = ("fx_component_manifest", "fx_unittest_component")
 BINARY_RULES = (
     "fx_cc_binary",
@@ -462,28 +460,30 @@ def capture_commands(
             continue
         action = key.split(" ")[1]
         cmd = shell_utils.ShellCommand(raw)
-        tools = (
-            ["rustc"]
-            if action == "rustc"
-            else ["clang++", "clang", "ld.lld", "lld"]
-        )
-        for tool in tools:
-            found = shell_utils.find_command_with_tool(cmd.split(), tool)
-            if found:
-                cmd = found
-                break
         if action == "rustc":
+            if (
+                extracted := compare_utils.extract_rustc_cmd_with_env(cmd)
+            ) is not None:
+                rustc_cmd_str = extracted
+            else:
+                rustc_cmd_str = str(cmd)
             args = list(
-                normalize_rustc_args.normalize_rustc_cmd(str(cmd), normalizer)
+                normalize_rustc_args.normalize_rustc_cmd(
+                    rustc_cmd_str, normalizer
+                )
             )
-            levels = _OPT_LEVEL_RE.findall(str(cmd))
-            if levels:
-                args.append(f"-Copt-level={levels[-1]}")
+            raw_for_pairing = rustc_cmd_str
         else:
+            for tool in ("clang++", "clang", "ld.lld", "lld"):
+                found = shell_utils.find_command_with_tool(cmd.split(), tool)
+                if found:
+                    cmd = found
+                    break
             args = normalize_clang_args.normalize_clang_cmd(
                 str(cmd), normalizer, action_type=action
             )
-        args = pair_flag_values(list(args), str(cmd))
+            raw_for_pairing = str(cmd)
+        args = pair_flag_values(list(args), raw_for_pairing)
         commands[key] = {
             "label": q.gn if side == "gn" else q.bazel.label,
             "args": list(args),
@@ -516,6 +516,16 @@ _VALUE_FLAGS = {
 }
 
 
+def _is_env_assignment(arg: str) -> bool:
+    varname, sep, _ = arg.partition("=")
+    return (
+        sep == "="
+        and bool(varname)
+        and not varname[0].isdigit()
+        and all(c.isalnum() or c == "_" for c in varname)
+    )
+
+
 def pair_flag_values(args: list[str], raw: str) -> list[str]:
     """Re-attaches flags to values that normalization left as bare tokens.
 
@@ -532,30 +542,33 @@ def pair_flag_values(args: list[str], raw: str) -> list[str]:
             flag_of.setdefault(tok, prev)
     out = []
     for a in args:
-        flag = "" if a.startswith(("-", "@")) else flag_of.get(a, "")
-        if not flag:
-            flag = (
-                next(
-                    (
-                        f
-                        for v, f in flag_of.items()
-                        if a and v.endswith("/" + a)
-                    ),
-                    "",
-                )
-                if not a.startswith(("-", "@"))
-                else ""
+        skip_pair = a.startswith(("-", "@")) or _is_env_assignment(a)
+        flag = "" if skip_pair else flag_of.get(a, "")
+        if not flag and not skip_pair:
+            flag = next(
+                (f for v, f in flag_of.items() if a and v.endswith("/" + a)),
+                "",
             )
         out.append(f"{flag} {a}" if flag else a)
     return out
 
 
+def _is_rustc_command_key(key: str) -> bool:
+    return key.endswith(" rustc") or " rustc " in key
+
+
 def compare_commands(
     gn: dict[str, T.Any], bazel: dict[str, T.Any]
 ) -> list[cu.Diff]:
+    # Lazy import so standalone staged test environments that omit
+    # flags_differences.py can still execute capture/manifest subcommands.
+    from build.beads.scripts import flags_differences
+
     diffs = []
     for key in sorted(set(gn) & set(bazel)):
-        g, b = set(gn[key]["args"]), set(bazel[key]["args"])
+        gn_args = gn[key]["args"]
+        bazel_args = bazel[key]["args"]
+        g, b = set(gn_args), set(bazel_args)
         for flag in sorted(g - b):
             diffs.append(
                 cu.Diff(
@@ -578,6 +591,19 @@ def compare_commands(
                     comparison="build_commands",
                 )
             )
+        for gn_seq, bazel_seq in flags_differences.find_order_differences(
+            gn_args, bazel_args, is_rust=_is_rustc_command_key(key)
+        ):
+            diffs.append(
+                cu.Diff(
+                    "cmd_flags",
+                    key,
+                    " ".join(gn_seq),
+                    " ".join(bazel_seq),
+                    item="",
+                    comparison="build_commands",
+                )
+            )
     return diffs
 
 
@@ -590,10 +616,11 @@ def flag_category(d: cu.Diff) -> str:
         return ""
     fn = (
         fd.categorize_rust_flag
-        if " rustc" in d.key
+        if _is_rustc_command_key(d.key)
         else fd.categorize_clang_flag
     )
-    return f"flag category: {fn(d.item)}"
+    target_flag = d.item or (d.gn or d.bazel).split(" ", 1)[0]
+    return f"flag category: {fn(target_flag)}"
 
 
 # ---------------------------------------------------------------------------

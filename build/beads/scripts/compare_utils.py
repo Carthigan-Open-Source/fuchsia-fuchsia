@@ -768,6 +768,31 @@ class CompareCommandsResult:
     normalized_bazel_args: list[str] = dataclasses.field(default_factory=list)
 
 
+def extract_rustc_cmd_with_env(
+    shell_cmd: shell_utils.ShellCommand,
+) -> str | None:
+    """Extract the rustc invocation along with surviving outer wrapper env vars."""
+    for subcmd in shell_cmd.split():
+        current: shell_utils.ShellCommand | None = subcmd
+        collected_env: dict[str, str] = {}
+        while current is not None:
+            parsed = current.parse()
+            if parsed.ignore_inherited_env:
+                collected_env.clear()
+            for varname in parsed.unset_env_vars:
+                collected_env.pop(varname, None)
+            collected_env.update(parsed.env_vars)
+            if os.path.basename(parsed.tool) == "rustc":
+                env_tokens = tuple(
+                    f"{k}={v}"
+                    for k, v in sorted(collected_env.items())
+                    if not normalize_rustc_args.is_ignored_rustc_env_var(k)
+                )
+                return shlex.join((*env_tokens, parsed.tool, *parsed.args))
+            current = current.unwrap()
+    return None
+
+
 def compare_gn_and_bazel_commands_for(
     target_queries: list[CompareCommandsQuery],
     bazel_paths: build_utils.BazelPaths,
@@ -822,34 +847,43 @@ def compare_gn_and_bazel_commands_for(
         bazel_cmd = shell_utils.ShellCommand(bazel_cmd_raw)
 
         if action_type == ACTION_RUSTC:
-            tool_candidates = ["rustc"]
+            if (gn_extracted := extract_rustc_cmd_with_env(gn_cmd)) is not None:
+                gn_rustc_str = gn_extracted
+            else:
+                gn_rustc_str = str(gn_cmd)
+            if (
+                bazel_extracted := extract_rustc_cmd_with_env(bazel_cmd)
+            ) is not None:
+                bazel_rustc_str = bazel_extracted
+            else:
+                bazel_rustc_str = str(bazel_cmd)
+            normalized_gn_args = normalize_rustc_args.normalize_rustc_cmd(
+                gn_rustc_str, gn_path_normalizer
+            )
+            normalized_bazel_args = normalize_rustc_args.normalize_rustc_cmd(
+                bazel_rustc_str, bazel_path_normalizer
+            )
         else:
             tool_candidates = ["clang++", "clang", "ld.ldd", "lld", "llvm-ar"]
 
-        gn_tool_cmd = gn_cmd
-        for tool in tool_candidates:
-            tool_cmd = shell_utils.find_command_with_tool(gn_cmd.split(), tool)
-            if tool_cmd:
-                gn_tool_cmd = tool_cmd
-                break
+            gn_tool_cmd = gn_cmd
+            for tool in tool_candidates:
+                tool_cmd = shell_utils.find_command_with_tool(
+                    gn_cmd.split(), tool
+                )
+                if tool_cmd:
+                    gn_tool_cmd = tool_cmd
+                    break
 
-        bazel_tool_cmd = bazel_cmd
-        for tool in tool_candidates:
-            tool_cmd = shell_utils.find_command_with_tool(
-                bazel_cmd.split(), tool
-            )
-            if tool_cmd:
-                bazel_tool_cmd = tool_cmd
-                break
+            bazel_tool_cmd = bazel_cmd
+            for tool in tool_candidates:
+                tool_cmd = shell_utils.find_command_with_tool(
+                    bazel_cmd.split(), tool
+                )
+                if tool_cmd:
+                    bazel_tool_cmd = tool_cmd
+                    break
 
-        if action_type == ACTION_RUSTC:
-            normalized_gn_args = normalize_rustc_args.normalize_rustc_cmd(
-                str(gn_tool_cmd), gn_path_normalizer
-            )
-            normalized_bazel_args = normalize_rustc_args.normalize_rustc_cmd(
-                str(bazel_tool_cmd), bazel_path_normalizer
-            )
-        else:
             normalized_gn_args = normalize_clang_args.normalize_clang_cmd(
                 str(gn_tool_cmd), gn_path_normalizer, action_type=action_type
             )
