@@ -3921,9 +3921,19 @@ impl MemoryManagerState {
         // Update whole-mapping renames in-place via `update_exact`, and fall back to cloning and
         // inserting when splitting a range or after a neighbor merge.
         for (orig_range, mut mapping) in mappings_in_range {
-            if mapping.name().is_file() {
-                // It's invalid to assign a name to a file-backed mapping.
-                return error!(EBADF);
+            match mapping.name() {
+                MappingNameRef::None
+                | MappingNameRef::Stack
+                | MappingNameRef::Heap
+                | MappingNameRef::Vma(_)
+                | MappingNameRef::Vdso
+                | MappingNameRef::Vvar => {}
+                MappingNameRef::File(_)
+                | MappingNameRef::Ashmem(_)
+                | MappingNameRef::AioContext(_) => {
+                    // It's invalid to assign an anonymous VMA name to a file-backed mapping.
+                    return error!(EBADF);
+                }
             }
             let range = std::cmp::max(orig_range.start, addr)..std::cmp::min(orig_range.end, end);
 
@@ -10715,6 +10725,38 @@ mod tests {
                     MappingName::None,
                 ),
                 Ok(dont_split_addr)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_vma_name_preserves_ashmem_zx_name() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            let ashmem_vmo = zx::Vmo::create(page_size as u64).unwrap();
+            let ashmem_mem =
+                Arc::new(MemoryObject::from(ashmem_vmo).with_zx_name(b"starnix:ashmem"));
+            let ashmem_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    ashmem_mem.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::SHARED,
+                    MappingName::Ashmem("region".into()),
+                )
+                .unwrap();
+            assert_eq!(
+                mm.set_mapping_name(ashmem_addr, page_size, Some("renamed".into())),
+                error!(EBADF)
+            );
+            assert_eq!(
+                ashmem_mem.as_vmo().unwrap().get_name().unwrap(),
+                zx::Name::new_lossy("starnix:ashmem")
             );
         })
         .await;

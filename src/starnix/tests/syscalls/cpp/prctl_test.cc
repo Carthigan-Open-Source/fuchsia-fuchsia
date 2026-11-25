@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <lib/fit/defer.h>
 #include <signal.h>
 #include <sys/fsuid.h>
 #include <sys/mman.h>
@@ -23,6 +24,7 @@
 #include <thread>
 
 #include <gtest/gtest.h>
+#include <linux/aio_abi.h>
 #include <linux/capability.h>
 #include <linux/prctl.h>
 #include <linux/securebits.h>
@@ -1548,6 +1550,31 @@ TEST_F(PrSetVmaAnonNameTest, FileMappingCannotBeNamed) {
 
   EXPECT_EQ(SetName(mapping.mapping(), page_size(), "file"), -1);
   EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(PrSetVmaAnonNameTest, AioMappingCannotBeNamed) {
+  aio_context_t aio_ctx = 0;
+  if (syscall(SYS_io_setup, 1, &aio_ctx) != 0) {
+    if (!test_helper::IsStarnix() && errno == ENOSYS) {
+      GTEST_SKIP() << "io_setup is not supported on this kernel.";
+    }
+    FAIL() << "io_setup failed: " << strerror(errno);
+  }
+  auto cleanup_aio =
+      fit::defer([&] { EXPECT_THAT(syscall(SYS_io_destroy, aio_ctx), SyscallSucceeds()); });
+
+  std::optional<test_helper::MemoryMapping> initial_entry =
+      MapsEntryAt(reinterpret_cast<void *>(aio_ctx));
+  ASSERT_TRUE(initial_entry.has_value());
+
+  EXPECT_THAT(SetName(reinterpret_cast<void *>(aio_ctx), page_size(), "aio_renamed"),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(SetName(reinterpret_cast<void *>(aio_ctx), page_size(), nullptr),
+              SyscallFailsWithErrno(EBADF));
+
+  std::optional<test_helper::MemoryMapping> entry = MapsEntryAt(reinterpret_cast<void *>(aio_ctx));
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->pathname, initial_entry->pathname);
 }
 
 }  // namespace

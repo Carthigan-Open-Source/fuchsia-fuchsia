@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <fstream>
@@ -22,6 +23,13 @@
 
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 namespace {
 
@@ -1204,6 +1212,10 @@ std::optional<test_helper::MemoryMappingExt> FindSmapsEntry(void *addr) {
   return test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps_buf.str());
 }
 
+int SetVmaAnonName(void *addr, size_t length, const char *name) {
+  return prctl(PR_SET_VMA, static_cast<unsigned long>(PR_SET_VMA_ANON_NAME), addr, length, name);
+}
+
 TEST_F(AshmemTest, ProtMaskWithoutExecOmitsMayExec) {
   char name[] = "exec_mask_test";
   auto fd = CreateRegion(name, PAGE_SIZE);
@@ -1279,6 +1291,40 @@ TEST_F(AshmemTest, MprotectCannotBypassProtMask) {
                 SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
                 SyscallFailsWithErrno(EACCES));
+  }
+}
+
+TEST_F(AshmemTest, SetVmaAnonNameRejectedWithEbadf) {
+  auto probe = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  const int probe_result = SetVmaAnonName(probe.mapping(), PAGE_SIZE, "probe");
+  const int probe_error = errno;
+  if (!test_helper::IsStarnix() && probe_result != 0 && probe_error == EINVAL) {
+    GTEST_SKIP() << "PR_SET_VMA_ANON_NAME needs CONFIG_ANON_VMA_NAME.";
+  }
+  ASSERT_EQ(probe_result, 0) << strerror(probe_error);
+
+  char name[] = "ashmem_vma_name_test";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, map_flags, fd.get(), 0));
+
+    EXPECT_THAT(SetVmaAnonName(mapping.mapping(), PAGE_SIZE, "renamed"),
+                SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(SetVmaAnonName(mapping.mapping(), PAGE_SIZE, nullptr),
+                SyscallFailsWithErrno(EBADF));
+
+    std::ifstream proc_maps("/proc/self/maps", std::ios::in);
+    ASSERT_TRUE(proc_maps.good());
+    std::ostringstream maps_buf;
+    maps_buf << proc_maps.rdbuf();
+    auto entry = test_helper::find_memory_mapping(reinterpret_cast<uintptr_t>(mapping.mapping()),
+                                                  maps_buf.str());
+    ASSERT_NE(entry, std::nullopt);
+    EXPECT_TRUE(cpp23::contains(entry->pathname, "/dev/ashmem/ashmem_vma_name_test"));
+    EXPECT_FALSE(cpp23::contains(entry->pathname, "renamed"));
   }
 }
 
