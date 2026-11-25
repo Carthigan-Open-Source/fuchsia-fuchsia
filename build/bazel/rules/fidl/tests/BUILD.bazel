@@ -120,6 +120,14 @@ filegroup(
         "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_fdomain_next",
         "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_next_convert",
 
+        # Banjo C, C++, C++ mock, and Rust bindings.
+        "//build/bazel/rules/fidl/tests/banjo:build_only_tests",
+        "//sdk/banjo/fuchsia.hardware.gdc:fuchsia.hardware.gdc_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp_mock",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_rust",
+
         # Build some of the targets on the host toolchain.
         ":build_only_tests_in_host_configuration",
     ],
@@ -155,6 +163,9 @@ filegroup(
         "//sdk/testing/fidl/types_tests:test.types_python",
         "//sdk/testing/fidl/types_tests:test.types_rust",
         "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
+
+        # Banjo Rust bindings on host.
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_rust",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [

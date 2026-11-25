@@ -15,6 +15,7 @@ load(
     "verify_target_is_in_allowlist",
 )
 load("//zircon/tools/zither:zither_library.bzl", "zither_library")
+load(":fidl_banjo_library.bzl", "fidl_banjo_library")
 load(":fidl_cc_library.bzl", "fidl_cpp_family")
 load(":fidl_compatibility_test.bzl", "fidl_compatibility_test")
 load(":fidl_ir.bzl", "fidl_ir")
@@ -388,8 +389,15 @@ def _fidl_library_impl(
         )
 
     if enable_banjo:
-        # TODO(https://fxbug.dev/428285014): Implement Banjo bindings if necessary.
-        pass
+        fidl_banjo_library(
+            name = name,
+            fidl_library_name = library_name,
+            fidl_ir_json = fidl_ir_target_name,
+            deps = deps,
+            enable_rust = enable_rust,
+            testonly = testonly,
+            visibility = visibility,
+        )
 
     if enable_zither:
         zither_library(

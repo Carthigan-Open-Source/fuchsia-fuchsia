@@ -1,0 +1,27 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library test.banjo.child;
+
+using test.banjo.parent;
+using zx;
+
+type Config = struct {
+    item test.banjo.parent.Item;
+    timeout zx.Duration;
+};
+
+@transport("Banjo")
+@banjo_layout("ddk-protocol")
+closed protocol Misc {
+    strict Configure(struct {
+        cfg Config;
+    }) -> (struct {
+        s zx.Result;
+        applied_id uint32;
+    });
+
+    strict GetVersion() -> (struct {
+        version uint32;
+    });
+};

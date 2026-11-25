@@ -13,7 +13,11 @@ rustc_binary(
     srcs = ["src/main.rs"],
     crate_name = "fidlgen_banjo",
     edition = "2024",
-    visibility = ["//build/banjo:__pkg__"],  # @bazel2gn:skip
+    # @bazel2gn:skip
+    visibility = [
+        "//build/banjo:__pkg__",
+        "//build/bazel/rules/fidl:__subpackages__",
+    ],
     deps = [
         ":lib",
         "//src/devices/lib/fidl-ir:lib",

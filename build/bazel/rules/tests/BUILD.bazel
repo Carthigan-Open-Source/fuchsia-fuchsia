@@ -9,10 +9,13 @@ This file will always contain tests for rules and macros.
 During the migration, it also contains migrated targets that are not yet
 otherwise part of the build.
 
-There are three top-level targets:
+There are four top-level targets:
 * "host_tests": A `test_suite()` that includes all Bazel tests within the
   `rules/` directory to be run in the host configuration. Run with `bazel test`
   using the host configuration.
+* "device_tests": A `test_suite()` that includes Bazel tests within the
+  `rules/` directory to be run on a Fuchsia device or emulator. Included in
+  `tests.json` via `//build/bazel/rules/tests:bazel_tests` in GN.
 * "quick_tests": A build-only target that provides significant coverage of the
   rules and macros defined within the `rules/` directory while completing
   reasonably quickly. Run with `bazel build` using the `fuchsia_platform`
@@ -25,6 +28,7 @@ There are three top-level targets:
 
 Add a new target by adding it as a dependency to the appropriate target(s) as follows:
 * A Bazel test to be run in the host configuration: Add to "host_tests".
+* A Bazel test to be run on a Fuchsia device or emulator: Add to "device_tests".
 * A direct build-only test of a rule or macro defined in `rules/` that
   builds reasonably quickly:
     - If it supports Fuchsia, add it to "quick_build_only_tests".
@@ -284,6 +288,7 @@ test_suite(
         "//build/bazel/rules/bind/tests:host_tests",
         "//build/bazel/rules/build_flags/tests:host_tests",
         "//build/bazel/rules/devicetree/tests:host_tests",
+        "//build/bazel/rules/fidl/tests/banjo:host_tests",
         "//build/bazel/rules/fidl/tests/python:host_tests",
         "//build/bazel/rules/host_tests/tests:host_tests",
         "//build/bazel/rules/icu/tests:host_tests",
@@ -292,6 +297,17 @@ test_suite(
         "//src/lib/fostr/build/tests:host_tests",
     ],
     visibility = ["//build/tools:__pkg__"],
+)
+
+# An aggregation `test_suite()` containing Bazel tests for rules and macros to
+# be run on a Fuchsia device or emulator.
+#
+# Included in `tests.json` via `bazel_test_suite("bazel_tests")` in `BUILD.gn`.
+test_suite(
+    name = "device_tests",
+    tests = [
+        "//build/bazel/rules/fidl/tests/banjo:tests",
+    ],
 )
 
 # A `test_suite()` containing all analysis tests for rules and macros to be run
@@ -309,6 +325,7 @@ test_suite(
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/cc/tests:analysis_tests",
         "//build/bazel/rules/drivers/tests:analysis_tests",
+        "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
     ],
 )

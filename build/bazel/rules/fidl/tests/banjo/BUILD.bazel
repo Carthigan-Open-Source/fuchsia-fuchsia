@@ -1,0 +1,124 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `fidl_library(enable_banjo = True)` bindings."""
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(":banjo_library_test.bzl", "banjo_cc_headers_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":banjo_cc_test"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":banjo_rust_host_test"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":banjo_c_headers_test",
+        ":banjo_cpp_headers_test",
+        ":banjo_cpp_mock_headers_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fidl_library(
+    name = "test.banjo.parent",
+    testonly = True,
+    srcs = ["parent.test.fidl"],
+    enable_banjo = True,
+    enable_cpp = False,
+    enable_rust_next = False,
+)
+
+fidl_library(
+    name = "test.banjo.child",
+    testonly = True,
+    srcs = ["child.test.fidl"],
+    enable_banjo = True,
+    enable_cpp = False,
+    enable_rust_next = False,
+    deps = [
+        ":test.banjo.parent",
+        "//zircon/vdso/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "banjo_cc_test_bin",
+    srcs = [
+        "banjo_c_test.c",
+        "banjo_c_test.h",
+        "banjo_cpp_test.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":test.banjo.child_banjo_c",
+        ":test.banjo.child_banjo_cpp",
+        ":test.banjo.child_banjo_cpp_mock",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp_mock",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "banjo_cc_test",
+    package_name = "fidl-banjo-cc-test",
+    unit_tests = [":banjo_cc_test_bin"],
+)
+
+host_rustc_test(
+    name = "banjo_rust_host_test",
+    srcs = ["banjo_rust_test.rs"],
+    binary_name = "banjo_rust_test",
+    crate_root = "banjo_rust_test.rs",
+    edition = "2024",
+    deps = [
+        ":test.banjo.child_banjo_rust",
+        ":test.banjo.parent_banjo_rust",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_rust",
+    ],
+)
+
+banjo_cc_headers_test(
+    name = "banjo_c_headers_test",
+    expected_header_suffixes = ["test/banjo/child/c/banjo.h"],
+    target_under_test = ":test.banjo.child_banjo_c",
+)
+
+banjo_cc_headers_test(
+    name = "banjo_cpp_headers_test",
+    expected_header_suffixes = [
+        "test/banjo/child/cpp/banjo.h",
+        "test/banjo/child/cpp/banjo-internal.h",
+    ],
+    target_under_test = ":test.banjo.child_banjo_cpp",
+)
+
+banjo_cc_headers_test(
+    name = "banjo_cpp_mock_headers_test",
+    expected_header_suffixes = ["test/banjo/child/cpp/banjo-mock.h"],
+    target_under_test = ":test.banjo.child_banjo_cpp_mock",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [":banjo_cc_test_bin"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/fidl/tests:__pkg__"],
+)
