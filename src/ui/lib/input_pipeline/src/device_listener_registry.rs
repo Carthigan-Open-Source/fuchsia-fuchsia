@@ -16,8 +16,7 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct DeviceListenerRegistry {
     listeners: Rc<RefCell<Vec<fidl_next::Client<fidl_ui_input::DeviceListener, Transport>>>>,
-    active_devices:
-        Rc<RefCell<SortedVecMap<u32, fidl_next_fuchsia_input_report::DeviceDescriptor>>>,
+    active_devices: Rc<RefCell<SortedVecMap<u32, fidl_ui_input::DeviceDescriptor>>>,
     scope: Rc<fuchsia_async::Scope>,
 }
 
@@ -48,32 +47,44 @@ impl DeviceListenerRegistry {
             .map(|(&device_id, descriptor)| fidl_ui_input::DeviceEvent {
                 action: Some(fidl_ui_input::Action::Added),
                 device_id: Some(device_id),
-                descriptor: Some(shim_device_descriptor(descriptor)),
+                descriptor: Some(descriptor.clone()),
                 ..Default::default()
             })
             .collect()
     }
 
+    /// Notifies all registered [`DeviceListener`]s of a device change event.
+    ///
+    /// For `Action::Added` and `Action::Updated`, the shimmed descriptor is cached in
+    /// `active_devices` so late listeners receive the current device metadata. For
+    /// `Action::Removed`, the cached descriptor from `active_devices` is removed and
+    /// emitted when present, falling back to `shim_device_descriptor` otherwise.
     pub fn notify_device_changed(
         &self,
         action: fidl_ui_input::Action,
         device_id: u32,
         descriptor: fidl_next_fuchsia_input_report::DeviceDescriptor,
+        physical_location: Option<String>,
+        bus_type: Option<fidl_next_fuchsia_input::BusType>,
     ) {
-        match action {
+        let shimmed_descriptor = match action {
             fidl_ui_input::Action::Added | fidl_ui_input::Action::Updated => {
-                self.active_devices.borrow_mut().insert(device_id, descriptor.clone());
+                let shimmed = shim_device_descriptor(&descriptor, physical_location, bus_type);
+                self.active_devices.borrow_mut().insert(device_id, shimmed.clone());
+                shimmed
             }
             fidl_ui_input::Action::Removed => {
-                self.active_devices.borrow_mut().remove(&device_id);
+                self.active_devices.borrow_mut().remove(&device_id).unwrap_or_else(|| {
+                    shim_device_descriptor(&descriptor, physical_location, bus_type)
+                })
             }
-            _ => {}
-        }
+            _ => shim_device_descriptor(&descriptor, physical_location, bus_type),
+        };
 
         let event = fidl_ui_input::DeviceEvent {
             action: Some(action),
             device_id: Some(device_id),
-            descriptor: Some(shim_device_descriptor(&descriptor)),
+            descriptor: Some(shimmed_descriptor),
             ..Default::default()
         };
 
@@ -186,8 +197,15 @@ pub fn shim_consumer_control_descriptor(
     }
 }
 
+/// Converts [`fidl_next_fuchsia_input_report::DeviceInformation`] to [`fidl_ui_input::DeviceInformation`].
+///
+/// `physical_location` and `bus_type` override the corresponding fields on the shimmed
+/// `DeviceInformation`: empty `physical_location` strings are filtered to `None`, and
+/// unspecified `bus_type` (`0`) is filtered to `None`.
 pub fn shim_device_information(
     info: &fidl_next_fuchsia_input_report::DeviceInformation,
+    physical_location: Option<String>,
+    bus_type: Option<fidl_next_fuchsia_input::BusType>,
 ) -> fidl_ui_input::DeviceInformation {
     fidl_ui_input::DeviceInformation {
         vendor_id: info.vendor_id,
@@ -197,16 +215,34 @@ pub fn shim_device_information(
         manufacturer_name: info.manufacturer_name.clone(),
         product_name: info.product_name.clone(),
         serial_number: info.serial_number.clone(),
-        // `fuchsia.input.report.DeviceInformation` does not carry `physical_location` or
-        // `bus_type`; these are populated separately in follow-up changes.
-        physical_location: None,
-        bus_type: None,
+        physical_location: physical_location.filter(|s| !s.is_empty()),
+        bus_type: bus_type.filter(|&b| u16::from(b) != 0),
     }
 }
 
+/// Converts [`fidl_next_fuchsia_input_report::DeviceDescriptor`] to [`fidl_ui_input::DeviceDescriptor`].
+///
+/// Filters empty `physical_location` strings and unspecified `0` `bus_type` values to `None`.
+/// When `descriptor.device_information` is `None` but a non-empty `physical_location` or
+/// non-zero `bus_type` override is provided, synthesizes a `DeviceInformation` carrying those
+/// overrides. Synthetic devices without `fuchsia.input.report.DeviceInformation` intentionally
+/// leave `vendor_id` and `product_id` as `None` rather than fabricating hardware IDs.
 pub fn shim_device_descriptor(
     descriptor: &fidl_next_fuchsia_input_report::DeviceDescriptor,
+    physical_location: Option<String>,
+    bus_type: Option<fidl_next_fuchsia_input::BusType>,
 ) -> fidl_ui_input::DeviceDescriptor {
+    let physical_location = physical_location.filter(|s| !s.is_empty());
+    let bus_type = bus_type.filter(|&b| u16::from(b) != 0);
+    let device_information = match (&descriptor.device_information, &physical_location, bus_type) {
+        (Some(info), _, _) => Some(shim_device_information(info, physical_location, bus_type)),
+        (None, Some(_), _) | (None, _, Some(_)) => Some(shim_device_information(
+            &fidl_next_fuchsia_input_report::DeviceInformation::default(),
+            physical_location,
+            bus_type,
+        )),
+        (None, None, None) => None,
+    };
     fidl_ui_input::DeviceDescriptor {
         mouse: descriptor.mouse.as_ref().map(shim_mouse_descriptor),
         sensor: descriptor.sensor.as_ref().map(shim_sensor_descriptor),
@@ -216,7 +252,7 @@ pub fn shim_device_descriptor(
             .consumer_control
             .as_ref()
             .map(shim_consumer_control_descriptor),
-        device_information: descriptor.device_information.as_ref().map(shim_device_information),
+        device_information,
     }
 }
 
@@ -334,23 +370,30 @@ mod tests {
         let descriptor = fidl_input_report::DeviceDescriptor::default();
 
         // Add an active device before registering
-        registry.active_devices.borrow_mut().insert(device_id, descriptor.clone());
+        let shimmed = shim_device_descriptor(&descriptor, None, None);
+        registry.active_devices.borrow_mut().insert(device_id, shimmed.clone());
 
         let listener_client = listener_client.spawn();
         let existing_devices = registry.add_listener(listener_client);
         assert_eq!(existing_devices.len(), 1);
         assert_eq!(existing_devices[0].device_id, Some(device_id));
-        assert_eq!(existing_devices[0].descriptor, Some(shim_device_descriptor(&descriptor)));
+        assert_eq!(existing_devices[0].descriptor, Some(shimmed.clone()));
 
         let (event_sender, mut event_receiver) = futures::channel::mpsc::unbounded();
         let _server_task = listener_server.spawn(MockDeviceListener { event_sender });
 
-        registry.notify_device_changed(fidl_ui_input::Action::Added, device_id, descriptor.clone());
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Added,
+            device_id,
+            descriptor.clone(),
+            None,
+            None,
+        );
 
         if let Some(event) = event_receiver.next().await {
             assert_eq!(event.action, Some(fidl_ui_input::Action::Added));
             assert_eq!(event.device_id, Some(device_id));
-            assert_eq!(event.descriptor, Some(shim_device_descriptor(&descriptor)));
+            assert_eq!(event.descriptor, Some(shimmed));
         } else {
             panic!("Expected a request on listener stream");
         }
@@ -374,7 +417,13 @@ mod tests {
         // Notify, which should attempt to send to the listener and remove it on failure.
         let device_id = 42;
         let descriptor = fidl_input_report::DeviceDescriptor::default();
-        registry.notify_device_changed(fidl_ui_input::Action::Added, device_id, descriptor);
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Added,
+            device_id,
+            descriptor,
+            None,
+            None,
+        );
 
         assert_eq!(registry.listeners.borrow().len(), 0);
     }
@@ -387,7 +436,10 @@ mod tests {
 
         let device_id = 42;
         let descriptor = fidl_input_report::DeviceDescriptor::default();
-        registry.active_devices.borrow_mut().insert(device_id, descriptor.clone());
+        registry
+            .active_devices
+            .borrow_mut()
+            .insert(device_id, shim_device_descriptor(&descriptor, None, None));
 
         let (registry_client, registry_server) =
             fidl_next::fuchsia::create_channel::<fidl_ui_input::DeviceListenerRegistry>();
@@ -417,7 +469,10 @@ mod tests {
 
         let device_id = 42;
         let descriptor = fidl_input_report::DeviceDescriptor::default();
-        registry.active_devices.borrow_mut().insert(device_id, descriptor.clone());
+        registry
+            .active_devices
+            .borrow_mut()
+            .insert(device_id, shim_device_descriptor(&descriptor, None, None));
 
         let (registry_client, registry_server) =
             fidl_next::fuchsia::create_channel::<fidl_ui_input::DeviceListenerRegistry>();
@@ -529,7 +584,7 @@ mod tests {
             }),
         };
 
-        let shimmed = shim_device_descriptor(&descriptor);
+        let shimmed = shim_device_descriptor(&descriptor, None, None);
 
         // Check mouse
         let mouse = shimmed.mouse.expect("mouse should be present");
@@ -593,7 +648,7 @@ mod tests {
             ])
         );
 
-        // Check device information
+        // Check device information (defaults)
         let info = shimmed.device_information.expect("device info should be present");
         assert_eq!(info.vendor_id, Some(0x1234));
         assert_eq!(info.product_id, Some(0x5678));
@@ -602,5 +657,247 @@ mod tests {
         assert_eq!(info.manufacturer_name, Some("Google".to_string()));
         assert_eq!(info.product_name, Some("Fuchsia Test Device".to_string()));
         assert_eq!(info.serial_number, Some("SN123456".to_string()));
+        assert_eq!(info.physical_location, None);
+        assert_eq!(info.bus_type, None);
+
+        // Check device information with overridden physical_location and bus_type
+        let shimmed_with_overrides = shim_device_descriptor(
+            &descriptor,
+            Some("usb-00:14.0-1/input0".to_string()),
+            Some(fidl_input::BusType::Usb),
+        );
+        let info_with_overrides =
+            shimmed_with_overrides.device_information.expect("device info should be present");
+        assert_eq!(info_with_overrides.vendor_id, Some(0x1234));
+        assert_eq!(info_with_overrides.product_id, Some(0x5678));
+        assert_eq!(info_with_overrides.version, Some(1));
+        assert_eq!(info_with_overrides.polling_rate, Some(10_000_000));
+        assert_eq!(info_with_overrides.manufacturer_name, Some("Google".to_string()));
+        assert_eq!(info_with_overrides.product_name, Some("Fuchsia Test Device".to_string()));
+        assert_eq!(info_with_overrides.serial_number, Some("SN123456".to_string()));
+        assert_eq!(info_with_overrides.physical_location, Some("usb-00:14.0-1/input0".to_string()));
+        assert_eq!(info_with_overrides.bus_type, Some(fidl_input::BusType::Usb));
+    }
+
+    #[fuchsia::test]
+    fn test_shim_device_information_and_metadata_overrides() {
+        let report_info = fidl_input_report::DeviceInformation {
+            vendor_id: Some(0xabcd),
+            product_id: Some(0xef01),
+            version: Some(2),
+            polling_rate: Some(5_000_000),
+            manufacturer_name: Some("Acme".to_string()),
+            product_name: Some("Widget".to_string()),
+            serial_number: Some("999".to_string()),
+        };
+
+        let shimmed_default = shim_device_information(&report_info, None, None);
+        assert_eq!(shimmed_default.vendor_id, Some(0xabcd));
+        assert_eq!(shimmed_default.product_id, Some(0xef01));
+        assert_eq!(shimmed_default.version, Some(2));
+        assert_eq!(shimmed_default.polling_rate, Some(5_000_000));
+        assert_eq!(shimmed_default.manufacturer_name, Some("Acme".to_string()));
+        assert_eq!(shimmed_default.product_name, Some("Widget".to_string()));
+        assert_eq!(shimmed_default.serial_number, Some("999".to_string()));
+        assert_eq!(shimmed_default.physical_location, None);
+        assert_eq!(shimmed_default.bus_type, None);
+
+        let shimmed_override = shim_device_information(
+            &report_info,
+            Some("virt-input/0".to_string()),
+            Some(fidl_input::BusType::Virtual),
+        );
+        assert_eq!(shimmed_override.physical_location, Some("virt-input/0".to_string()));
+        assert_eq!(shimmed_override.bus_type, Some(fidl_input::BusType::Virtual));
+
+        let shimmed_empty_loc = shim_device_information(
+            &report_info,
+            Some(String::new()),
+            Some(fidl_input::BusType::Virtual),
+        );
+        assert_eq!(shimmed_empty_loc.physical_location, None);
+        assert_eq!(shimmed_empty_loc.bus_type, Some(fidl_input::BusType::Virtual));
+
+        let shimmed_zero_bus =
+            shim_device_information(&report_info, None, Some(fidl_input::BusType::from(0)));
+        assert_eq!(shimmed_zero_bus.bus_type, None);
+
+        // Descriptor without device_information:
+        let empty_descriptor = fidl_input_report::DeviceDescriptor::default();
+        assert_eq!(shim_device_descriptor(&empty_descriptor, None, None).device_information, None);
+        assert_eq!(
+            shim_device_descriptor(&empty_descriptor, Some(String::new()), None).device_information,
+            None
+        );
+        assert_eq!(
+            shim_device_descriptor(&empty_descriptor, None, Some(fidl_input::BusType::from(0)))
+                .device_information,
+            None
+        );
+
+        let synth_loc_only =
+            shim_device_descriptor(&empty_descriptor, Some("loc".to_string()), None)
+                .device_information
+                .expect("device_information synthesized from physical_location");
+        assert_eq!(
+            synth_loc_only,
+            fidl_ui_input::DeviceInformation {
+                physical_location: Some("loc".to_string()),
+                bus_type: None,
+                ..Default::default()
+            }
+        );
+
+        let synth_bus_only =
+            shim_device_descriptor(&empty_descriptor, None, Some(fidl_input::BusType::Bluetooth))
+                .device_information
+                .expect("device_information synthesized from bus_type");
+        assert_eq!(
+            synth_bus_only,
+            fidl_ui_input::DeviceInformation {
+                physical_location: None,
+                bus_type: Some(fidl_input::BusType::Bluetooth),
+                ..Default::default()
+            }
+        );
+
+        let synth_empty_loc_with_bus = shim_device_descriptor(
+            &empty_descriptor,
+            Some(String::new()),
+            Some(fidl_input::BusType::Bluetooth),
+        )
+        .device_information
+        .expect("device_information synthesized from bus_type");
+        assert_eq!(
+            synth_empty_loc_with_bus,
+            fidl_ui_input::DeviceInformation {
+                physical_location: None,
+                bus_type: Some(fidl_input::BusType::Bluetooth),
+                ..Default::default()
+            }
+        );
+
+        let synthesized = shim_device_descriptor(
+            &empty_descriptor,
+            Some("bt-00:11:22:33:44:55".to_string()),
+            Some(fidl_input::BusType::Bluetooth),
+        );
+        let synth_info =
+            synthesized.device_information.expect("device_information synthesized from overrides");
+        assert_eq!(synth_info.vendor_id, None);
+        assert_eq!(synth_info.product_id, None);
+        assert_eq!(synth_info.physical_location, Some("bt-00:11:22:33:44:55".to_string()));
+        assert_eq!(synth_info.bus_type, Some(fidl_input::BusType::Bluetooth));
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_notify_device_changed_forwards_metadata_and_persists_for_late_listener() {
+        let registry = DeviceListenerRegistry::new();
+        let (listener1_client, listener1_server) =
+            fidl_next::fuchsia::create_channel::<fidl_ui_input::DeviceListener>();
+        let (event_sender, mut event_receiver) = futures::channel::mpsc::unbounded();
+        let _server1_task = listener1_server.spawn(MockDeviceListener { event_sender });
+        let existing = registry.add_listener(listener1_client.spawn());
+        assert!(existing.is_empty());
+
+        let device_id = 77;
+        let descriptor = fidl_input_report::DeviceDescriptor {
+            device_information: Some(fidl_input_report::DeviceInformation {
+                vendor_id: Some(0x1111),
+                product_id: Some(0x2222),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Added,
+            device_id,
+            descriptor.clone(),
+            Some("usb-1.2/input0".to_string()),
+            Some(fidl_input::BusType::Usb),
+        );
+
+        let added_event = event_receiver.next().await.expect("expected Added event");
+        assert_eq!(added_event.action, Some(fidl_ui_input::Action::Added));
+        assert_eq!(added_event.device_id, Some(device_id));
+        let added_info = added_event
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected device_information on Added event");
+        assert_eq!(added_info.vendor_id, Some(0x1111));
+        assert_eq!(added_info.product_id, Some(0x2222));
+        assert_eq!(added_info.physical_location, Some("usb-1.2/input0".to_string()));
+        assert_eq!(added_info.bus_type, Some(fidl_input::BusType::Usb));
+
+        // Late listener should receive the device with metadata via add_listener.
+        let (listener2_client, _listener2_server) =
+            fidl_next::fuchsia::create_channel::<fidl_ui_input::DeviceListener>();
+        let late_devices = registry.add_listener(listener2_client.spawn());
+        assert_eq!(late_devices.len(), 1);
+        assert_eq!(late_devices[0].descriptor, added_event.descriptor);
+
+        // Updating the device should notify active listeners and update the cached descriptor
+        // for subsequent late listeners.
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Updated,
+            device_id,
+            descriptor.clone(),
+            Some("usb-1.2/input1".to_string()),
+            Some(fidl_input::BusType::Bluetooth),
+        );
+        let updated_event = event_receiver.next().await.expect("expected Updated event");
+        assert_eq!(updated_event.action, Some(fidl_ui_input::Action::Updated));
+        assert_eq!(updated_event.device_id, Some(device_id));
+        let updated_info = updated_event
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected device_information on Updated event");
+        assert_eq!(updated_info.physical_location, Some("usb-1.2/input1".to_string()));
+        assert_eq!(updated_info.bus_type, Some(fidl_input::BusType::Bluetooth));
+
+        let (listener3_client, _listener3_server) =
+            fidl_next::fuchsia::create_channel::<fidl_ui_input::DeviceListener>();
+        let late_devices_after_update = registry.add_listener(listener3_client.spawn());
+        assert_eq!(late_devices_after_update.len(), 1);
+        assert_eq!(late_devices_after_update[0].descriptor, updated_event.descriptor);
+
+        // Removing the device should deliver the cached updated descriptor and clear active_devices.
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Removed,
+            device_id,
+            descriptor.clone(),
+            None,
+            None,
+        );
+        let removed_event = event_receiver.next().await.expect("expected Removed event");
+        assert_eq!(removed_event.action, Some(fidl_ui_input::Action::Removed));
+        assert_eq!(removed_event.device_id, Some(device_id));
+        assert_eq!(removed_event.descriptor, updated_event.descriptor);
+        assert!(registry.active_devices.borrow().is_empty());
+
+        // Removing an unknown device should fall back to shim_device_descriptor with overrides
+        // while keeping active_devices empty.
+        registry.notify_device_changed(
+            fidl_ui_input::Action::Removed,
+            device_id + 1,
+            descriptor,
+            Some("virt-fallback/0".to_string()),
+            Some(fidl_input::BusType::Virtual),
+        );
+        let unknown_removed_event =
+            event_receiver.next().await.expect("expected Removed event for unknown device");
+        assert_eq!(unknown_removed_event.action, Some(fidl_ui_input::Action::Removed));
+        assert_eq!(unknown_removed_event.device_id, Some(device_id + 1));
+        let unknown_removed_info = unknown_removed_event
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected fallback device_information on Removed event");
+        assert_eq!(unknown_removed_info.physical_location, Some("virt-fallback/0".to_string()));
+        assert_eq!(unknown_removed_info.bus_type, Some(fidl_input::BusType::Virtual));
+        assert!(registry.active_devices.borrow().is_empty());
     }
 }

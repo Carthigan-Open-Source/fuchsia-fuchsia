@@ -1337,6 +1337,8 @@ impl InputPipeline {
                             fidl_next_fuchsia_ui_input::Action::Added,
                             device_id,
                             descriptor.clone(),
+                            None,
+                            None,
                         );
                         let device_listener_registry_clone = device_listener_registry.clone();
                         let bindings_clone = bindings.clone();
@@ -1350,6 +1352,8 @@ impl InputPipeline {
                                 fidl_next_fuchsia_ui_input::Action::Removed,
                                 device_id,
                                 descriptor,
+                                None,
+                                None,
                             );
                             if bindings_clone.lock().remove(&device_id).is_some() {
                                 let mut bound = bound_instances_disconnect.lock();
@@ -1545,6 +1549,8 @@ impl InputPipeline {
             device_listener_registry: &DeviceListenerRegistry,
             task_sender: &UnboundedSender<crate::dispatcher::TaskHandle<()>>,
             display_ownership: Option<&Rc<DisplayOwnership>>,
+            physical_location: Option<String>,
+            bus_type: Option<fidl_next_fuchsia_input::BusType>,
         ) -> Option<u32> {
             // Add a binding if the device is a type being tracked
             let device = fidl_next::ClientEnd::<
@@ -1577,6 +1583,8 @@ impl InputPipeline {
                     fidl_next_fuchsia_ui_input::Action::Added,
                     device_id,
                     descriptor.clone(),
+                    physical_location.clone(),
+                    bus_type,
                 );
 
                 let device_listener_registry_clone = device_listener_registry.clone();
@@ -1588,6 +1596,8 @@ impl InputPipeline {
                         fidl_next_fuchsia_ui_input::Action::Removed,
                         device_id,
                         descriptor,
+                        physical_location,
+                        bus_type,
                     );
                     bindings_clone.lock().remove(&device_id);
                 });
@@ -1619,6 +1629,8 @@ impl InputPipeline {
                         &device_listener_registry,
                         &task_sender,
                         display_ownership.as_ref(),
+                        None,
+                        None,
                     )
                     .await;
                 }
@@ -1638,6 +1650,8 @@ impl InputPipeline {
                         &device_listener_registry,
                         &task_sender,
                         display_ownership.as_ref(),
+                        None,
+                        None,
                     )
                     .await;
 
@@ -1652,9 +1666,8 @@ impl InputPipeline {
                     payload,
                     responder,
                 } => {
-                    // TODO(https://fxbug.dev/586817433): Forward payload.physical_location and
-                    // payload.bus_type to DeviceListenerRegistry. payload.source_device_id is
-                    // intentionally ignored by this primary registry.
+                    // payload.source_device_id is intentionally ignored because input_pipeline
+                    // assigns the primary device_id.
                     let send_res = match payload.device {
                         Some(device) => match register_injected_device(
                             device,
@@ -1667,6 +1680,10 @@ impl InputPipeline {
                             &device_listener_registry,
                             &task_sender,
                             display_ownership.as_ref(),
+                            payload.physical_location,
+                            payload
+                                .bus_type
+                                .map(|b| fidl_next_fuchsia_input::BusType::from(b.into_primitive())),
                         )
                         .await
                         {
@@ -2715,17 +2732,20 @@ mod tests {
         assert_eq!(event_removed.action, Some(fidl_next_fuchsia_ui_input::Action::Removed));
     }
 
-    #[fuchsia::test]
-    async fn register_and_get_device_info_valid_and_failing_device() {
-        let (input_device_registry_proxy, input_device_registry_request_stream) =
+    struct InputDeviceRegistryTestHarness {
+        proxy: fidl_fuchsia_input_injection::InputDeviceRegistryProxy,
+        bindings: InputDeviceBindingMap,
+        event_receiver:
+            futures::channel::mpsc::UnboundedReceiver<fidl_next_fuchsia_ui_input::DeviceEvent>,
+        registry_task: fasync::Task<()>,
+        drain_tasks: fasync::Task<()>,
+        _server_task: fasync::Task<()>,
+        _input_event_receiver: UnboundedReceiver<Vec<input_device::InputEvent>>,
+    }
+
+    fn setup_input_device_registry_test() -> InputDeviceRegistryTestHarness {
+        let (proxy, request_stream) =
             create_proxy_and_stream::<fidl_fuchsia_input_injection::InputDeviceRegistryMarker>();
-        let (closed_client_end, closed_server_end) =
-            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
-        drop(closed_server_end);
-
-        let (valid_client_end, mut valid_request_stream) =
-            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
-
         let device_types = vec![input_device::InputDeviceType::Mouse];
         let (input_event_sender, _input_event_receiver) = futures::channel::mpsc::unbounded();
         let bindings: InputDeviceBindingMap = Arc::new(Mutex::new(SortedVecMap::new()));
@@ -2733,314 +2753,383 @@ mod tests {
         let device_listener_registry = DeviceListenerRegistry::new();
         let (listener_client, listener_server) =
             fidl_next::fuchsia::create_channel::<fidl_next_fuchsia_ui_input::DeviceListener>();
-        let listener_client = listener_client.spawn();
-        let _existing_devices = device_listener_registry.add_listener(listener_client);
+        let _existing_devices = device_listener_registry.add_listener(listener_client.spawn());
 
-        let (event_sender, mut event_receiver) = futures::channel::mpsc::unbounded();
-        let _server_task = listener_server.spawn(MockDeviceListener { event_sender });
-
-        let _device_task = fasync::Task::local(async move {
-            while let Some(input_device_request) = valid_request_stream.try_next().await.unwrap() {
-                handle_input_device_request(input_device_request);
-            }
-        });
-
-        let client_task = fasync::Task::local(async move {
-            // 1. Failing device (closed channel) returns device_id: None and keeps stream open.
-            let failed_response = input_device_registry_proxy
-                .register_and_get_device_info(closed_client_end)
-                .await
-                .expect("failed device request should return FIDL response");
-            assert_eq!(failed_response.device_id, None);
-
-            // 2. Valid device returns Some(device_id).
-            let valid_response = input_device_registry_proxy
-                .register_and_get_device_info(valid_client_end)
-                .await
-                .expect("subsequent valid request should succeed");
-            input_device_registry_proxy.take_event_stream();
-            valid_response.device_id
+        let (event_sender, event_receiver) = futures::channel::mpsc::unbounded();
+        let server_handle = listener_server.spawn(MockDeviceListener { event_sender });
+        let _server_task = fasync::Task::local(async move {
+            let _ = server_handle.await;
         });
 
         let inspector = fuchsia_inspect::Inspector::default();
         let test_node = inspector.root().create_child("input_pipeline");
-
         let bindings_clone = bindings.clone();
-        let device_listener_registry_clone = device_listener_registry.clone();
         let (task_sender, mut task_receiver) = futures::channel::mpsc::unbounded();
-        let mut tasks = futures::stream::FuturesUnordered::new();
-        let registry_fut = InputPipeline::handle_input_device_registry_request_stream(
-            input_device_registry_request_stream,
-            &device_types,
-            &input_event_sender,
-            &bindings_clone,
-            &test_node,
-            InputPipelineFeatureFlags { enable_merge_touch_events: false },
-            metrics::MetricsLogger::default(),
-            device_listener_registry_clone,
-            task_sender,
-            None,
-        )
-        .fuse();
-
-        let mut registry_fut = std::pin::pin!(registry_fut);
-        loop {
-            futures::select! {
-                res = registry_fut => {
-                    res.unwrap();
-                    break;
-                }
-                task = task_receiver.next() => {
-                    if let Some(task) = task {
-                        tasks.push(task);
+        let drain_tasks = fasync::Task::local(async move {
+            let mut tasks = futures::stream::FuturesUnordered::new();
+            loop {
+                futures::select! {
+                    t = task_receiver.next() => {
+                        if let Some(t) = t {
+                            tasks.push(t);
+                        } else {
+                            break;
+                        }
                     }
+                    _ = tasks.select_next_some() => {}
                 }
-                _ = tasks.select_next_some() => {}
             }
-        }
+            while let Some(_) = tasks.next().await {}
+        });
 
-        let returned_device_id = client_task.await.expect("expected Some(device_id)");
+        let registry_task = fasync::Task::local(async move {
+            let _inspector = inspector;
+            InputPipeline::handle_input_device_registry_request_stream(
+                request_stream,
+                &device_types,
+                &input_event_sender,
+                &bindings_clone,
+                &test_node,
+                InputPipelineFeatureFlags { enable_merge_touch_events: false },
+                metrics::MetricsLogger::default(),
+                device_listener_registry,
+                task_sender,
+                None,
+            )
+            .await
+            .unwrap();
+        });
+
+        InputDeviceRegistryTestHarness {
+            proxy,
+            bindings,
+            event_receiver,
+            registry_task,
+            drain_tasks,
+            _server_task,
+            _input_event_receiver,
+        }
+    }
+
+    fn spawn_mock_mouse_device()
+    -> (fidl::endpoints::ClientEnd<fidl_fuchsia_input_report::InputDeviceMarker>, fasync::Task<()>)
+    {
+        let (client_end, mut request_stream) =
+            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+        let task = fasync::Task::local(async move {
+            while let Some(request) = request_stream.try_next().await.unwrap() {
+                handle_input_device_request(request);
+            }
+        });
+        (client_end, task)
+    }
+
+    #[fuchsia::test]
+    async fn register_and_get_device_info_valid_and_failing_device() {
+        let mut harness = setup_input_device_registry_test();
+        let (closed_client_end, closed_server_end) =
+            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+        drop(closed_server_end);
+        let (valid_client_end, valid_device_task) = spawn_mock_mouse_device();
+
+        // 1. Failing device (closed channel) returns device_id: None and keeps stream open.
+        let failed_response = harness
+            .proxy
+            .register_and_get_device_info(closed_client_end)
+            .await
+            .expect("failed device request should return FIDL response");
+        assert_eq!(failed_response.device_id, None);
+
+        // 2. Valid device returns Some(device_id).
+        let valid_response = harness
+            .proxy
+            .register_and_get_device_info(valid_client_end)
+            .await
+            .expect("subsequent valid request should succeed");
+        let returned_device_id = valid_response.device_id.expect("expected Some(device_id)");
+
         let bound_device_id = {
-            let bindings = bindings.lock();
+            let bindings = harness.bindings.lock();
             assert_eq!(bindings.len(), 1);
             *bindings.keys().next().unwrap()
         };
         assert_eq!(returned_device_id, bound_device_id);
 
         // Only the valid device should emit an Action::Added notification.
-        if let Some(event) = event_receiver.next().await {
+        if let Some(event) = harness.event_receiver.next().await {
             assert_eq!(event.action, Some(fidl_next_fuchsia_ui_input::Action::Added));
             assert_eq!(event.device_id, Some(returned_device_id));
         } else {
             panic!("Expected Action::Added event");
         }
-        assert!(event_receiver.try_recv().is_err());
+        assert!(harness.event_receiver.try_recv().is_err());
+
+        drop(valid_device_task);
+        drop(harness.proxy);
+        harness.registry_task.await;
+        harness.drain_tasks.await;
     }
 
     #[fuchsia::test]
     async fn register_synthetic_device_valid_device() {
-        let (input_device_registry_proxy, input_device_registry_request_stream) =
-            create_proxy_and_stream::<fidl_fuchsia_input_injection::InputDeviceRegistryMarker>();
-        let (input_device_client_end, mut input_device_request_stream) =
-            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+        let mut harness = setup_input_device_registry_test();
+        let (input_device_client_end, device_task) = spawn_mock_mouse_device();
 
-        let device_types = vec![input_device::InputDeviceType::Mouse];
-        let (input_event_sender, _input_event_receiver) = futures::channel::mpsc::unbounded();
-        let bindings: InputDeviceBindingMap = Arc::new(Mutex::new(SortedVecMap::new()));
+        let response = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: Some(input_device_client_end),
+                    source_device_id: Some(7),
+                    physical_location: Some("synthetic/mouse0".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("register_synthetic_device FIDL call should succeed")
+            .expect("register_synthetic_device should return Ok");
+        let returned_device_id = response.device_id.expect("expected Some(device_id)");
 
-        let device_listener_registry = DeviceListenerRegistry::new();
-        let (listener_client, listener_server) =
-            fidl_next::fuchsia::create_channel::<fidl_next_fuchsia_ui_input::DeviceListener>();
-        let listener_client = listener_client.spawn();
-        let _existing_devices = device_listener_registry.add_listener(listener_client);
-
-        let (event_sender, mut event_receiver) = futures::channel::mpsc::unbounded();
-        let _server_task = listener_server.spawn(MockDeviceListener { event_sender });
-
-        let _device_task = fasync::Task::local(async move {
-            while let Some(input_device_request) =
-                input_device_request_stream.try_next().await.unwrap()
-            {
-                handle_input_device_request(input_device_request);
-            }
-        });
-
-        let client_task = fasync::Task::local(async move {
-            let response = input_device_registry_proxy
-                .register_synthetic_device(
-                    fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
-                        device: Some(input_device_client_end),
-                        source_device_id: Some(7),
-                        physical_location: Some("synthetic/mouse0".to_string()),
-                        bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("register_synthetic_device FIDL call should succeed")
-                .expect("register_synthetic_device should return Ok");
-            input_device_registry_proxy.take_event_stream();
-            response.device_id
-        });
-
-        let inspector = fuchsia_inspect::Inspector::default();
-        let test_node = inspector.root().create_child("input_pipeline");
-
-        let bindings_clone = bindings.clone();
-        let device_listener_registry_clone = device_listener_registry.clone();
-        let (task_sender, mut task_receiver) = futures::channel::mpsc::unbounded();
-        let mut tasks = futures::stream::FuturesUnordered::new();
-        let registry_fut = InputPipeline::handle_input_device_registry_request_stream(
-            input_device_registry_request_stream,
-            &device_types,
-            &input_event_sender,
-            &bindings_clone,
-            &test_node,
-            InputPipelineFeatureFlags { enable_merge_touch_events: false },
-            metrics::MetricsLogger::default(),
-            device_listener_registry_clone,
-            task_sender,
-            None,
-        )
-        .fuse();
-
-        let mut registry_fut = std::pin::pin!(registry_fut);
-        loop {
-            futures::select! {
-                res = registry_fut => {
-                    res.unwrap();
-                    break;
-                }
-                task = task_receiver.next() => {
-                    if let Some(task) = task {
-                        tasks.push(task);
-                    }
-                }
-                _ = tasks.select_next_some() => {}
-            }
-        }
-
-        let returned_device_id = client_task.await.expect("expected Some(device_id)");
         let bound_device_id = {
-            let bindings = bindings.lock();
+            let bindings = harness.bindings.lock();
             assert_eq!(bindings.len(), 1);
             *bindings.keys().next().unwrap()
         };
         assert_eq!(returned_device_id, bound_device_id);
 
-        if let Some(event) = event_receiver.next().await {
+        if let Some(event) = harness.event_receiver.next().await {
             assert_eq!(event.action, Some(fidl_next_fuchsia_ui_input::Action::Added));
             assert_eq!(event.device_id, Some(returned_device_id));
         } else {
             panic!("Expected a request on listener stream");
         }
+
+        drop(device_task);
+        drop(harness.proxy);
+        harness.registry_task.await;
+        harness.drain_tasks.await;
     }
 
     #[fuchsia::test]
     async fn register_synthetic_device_missing_and_failed_device_keep_stream_open() {
-        let (input_device_registry_proxy, input_device_registry_request_stream) =
-            create_proxy_and_stream::<fidl_fuchsia_input_injection::InputDeviceRegistryMarker>();
+        let mut harness = setup_input_device_registry_test();
         let (closed_client_end, closed_server_end) =
             create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
         drop(closed_server_end);
+        let (valid_client_end, valid_device_task) = spawn_mock_mouse_device();
 
-        let (valid_client_end, mut valid_request_stream) =
-            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+        // 1. Omitted device (even with metadata fields populated) returns MissingDevice error and
+        // keeps stream open.
+        let missing_response = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: None,
+                    physical_location: Some("usb-1-2/input0".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Usb),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("missing device request should return FIDL response");
+        assert_eq!(
+            missing_response,
+            Err(fidl_fuchsia_input_injection::RegisterSyntheticDeviceError::MissingDevice)
+        );
 
-        let device_types = vec![input_device::InputDeviceType::Mouse];
-        let (input_event_sender, _input_event_receiver) = futures::channel::mpsc::unbounded();
-        let bindings: InputDeviceBindingMap = Arc::new(Mutex::new(SortedVecMap::new()));
+        // 2. Failed add_device_bindings (closed device channel) returns RegistrationFailed error
+        // and keeps stream open.
+        let failed_response = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: Some(closed_client_end),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("failed device request should return FIDL response");
+        assert_eq!(
+            failed_response,
+            Err(fidl_fuchsia_input_injection::RegisterSyntheticDeviceError::RegistrationFailed)
+        );
 
-        let device_listener_registry = DeviceListenerRegistry::new();
-        let (listener_client, listener_server) =
-            fidl_next::fuchsia::create_channel::<fidl_next_fuchsia_ui_input::DeviceListener>();
-        let listener_client = listener_client.spawn();
-        let _existing_devices = device_listener_registry.add_listener(listener_client);
-
-        let (event_sender, mut event_receiver) = futures::channel::mpsc::unbounded();
-        let _server_task = listener_server.spawn(MockDeviceListener { event_sender });
-
-        let _device_task = fasync::Task::local(async move {
-            while let Some(input_device_request) = valid_request_stream.try_next().await.unwrap() {
-                handle_input_device_request(input_device_request);
-            }
-        });
-
-        let client_task = fasync::Task::local(async move {
-            // 1. Omitted device returns MissingDevice error and keeps stream open.
-            let missing_response = input_device_registry_proxy
-                .register_synthetic_device(
-                    fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest::default(),
-                )
-                .await
-                .expect("missing device request should return FIDL response");
-            assert_eq!(
-                missing_response,
-                Err(fidl_fuchsia_input_injection::RegisterSyntheticDeviceError::MissingDevice)
-            );
-
-            // 2. Failed add_device_bindings (closed device channel) returns RegistrationFailed
-            // error and keeps stream open.
-            let failed_response = input_device_registry_proxy
-                .register_synthetic_device(
-                    fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
-                        device: Some(closed_client_end),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("failed device request should return FIDL response");
-            assert_eq!(
-                failed_response,
-                Err(fidl_fuchsia_input_injection::RegisterSyntheticDeviceError::RegistrationFailed)
-            );
-
-            // 3. Subsequent valid device registration on the same stream succeeds.
-            let valid_response = input_device_registry_proxy
-                .register_synthetic_device(
-                    fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
-                        device: Some(valid_client_end),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("subsequent valid request should succeed")
-                .expect("valid registration should return Ok");
-            input_device_registry_proxy.take_event_stream();
-            valid_response.device_id
-        });
-
-        let inspector = fuchsia_inspect::Inspector::default();
-        let test_node = inspector.root().create_child("input_pipeline");
-
-        let bindings_clone = bindings.clone();
-        let device_listener_registry_clone = device_listener_registry.clone();
-        let (task_sender, mut task_receiver) = futures::channel::mpsc::unbounded();
-        let mut tasks = futures::stream::FuturesUnordered::new();
-        let registry_fut = InputPipeline::handle_input_device_registry_request_stream(
-            input_device_registry_request_stream,
-            &device_types,
-            &input_event_sender,
-            &bindings_clone,
-            &test_node,
-            InputPipelineFeatureFlags { enable_merge_touch_events: false },
-            metrics::MetricsLogger::default(),
-            device_listener_registry_clone,
-            task_sender,
-            None,
-        )
-        .fuse();
-
-        let mut registry_fut = std::pin::pin!(registry_fut);
-        loop {
-            futures::select! {
-                res = registry_fut => {
-                    res.unwrap();
-                    break;
-                }
-                task = task_receiver.next() => {
-                    if let Some(task) = task {
-                        tasks.push(task);
-                    }
-                }
-                _ = tasks.select_next_some() => {}
-            }
-        }
-
+        // 3. Subsequent valid device registration on the same stream succeeds.
+        let valid_response = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: Some(valid_client_end),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("subsequent valid request should succeed")
+            .expect("valid registration should return Ok");
         let returned_device_id =
-            client_task.await.expect("expected Some(device_id) for valid device");
+            valid_response.device_id.expect("expected Some(device_id) for valid device");
+
         let bound_device_id = {
-            let bindings = bindings.lock();
+            let bindings = harness.bindings.lock();
             assert_eq!(bindings.len(), 1);
             *bindings.keys().next().unwrap()
         };
         assert_eq!(returned_device_id, bound_device_id);
 
         // Only the valid device should have emitted Action::Added.
-        let added_event = event_receiver.next().await.expect("Expected Added event");
+        let added_event = harness.event_receiver.next().await.expect("Expected Added event");
         assert_eq!(added_event.action, Some(fidl_next_fuchsia_ui_input::Action::Added));
         assert_eq!(added_event.device_id, Some(returned_device_id));
-        assert!(event_receiver.try_recv().is_err());
+        assert!(harness.event_receiver.try_recv().is_err());
+
+        drop(valid_device_task);
+        drop(harness.proxy);
+        harness.registry_task.await;
+        harness.drain_tasks.await;
+    }
+
+    #[fuchsia::test]
+    async fn register_synthetic_device_forwards_metadata() {
+        let mut harness = setup_input_device_registry_test();
+
+        // 1. RegisterSyntheticDevice when InputDevice provides DeviceInformation.
+        let (device1_client, mut device1_stream) =
+            create_request_stream::<fidl_fuchsia_input_report::InputDeviceMarker>();
+        let device1_task =
+            fasync::Task::local(async move {
+                while let Some(req) = device1_stream.try_next().await.unwrap() {
+                    match req {
+                    fidl_fuchsia_input_report::InputDeviceRequest::GetDescriptor { responder } => {
+                        let _ = responder.send(&fidl_fuchsia_input_report::DeviceDescriptor {
+                            device_information: Some(fidl_fuchsia_input_report::DeviceInformation {
+                                vendor_id: Some(0x1234),
+                                product_id: Some(0x5678),
+                                version: Some(1),
+                                polling_rate: Some(1000),
+                                manufacturer_name: Some("TestMaker".to_string()),
+                                product_name: Some("TestMouse".to_string()),
+                                serial_number: Some("SER-001".to_string()),
+                                ..Default::default()
+                            }),
+                            mouse: Some(fidl_fuchsia_input_report::MouseDescriptor {
+                                input: Some(fidl_fuchsia_input_report::MouseInputDescriptor {
+                                    buttons: Some(vec![0]),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    fidl_fuchsia_input_report::InputDeviceRequest::GetInputReportsReaderV2 {
+                        reader,
+                        responder,
+                        ..
+                    } => {
+                        let _ = responder.send(2);
+                        std::mem::forget(reader);
+                    }
+                    _ => {}
+                }
+                }
+            });
+
+        let response1 = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: Some(device1_client),
+                    physical_location: Some("usb-1-2/input0".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Usb),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("register_synthetic_device FIDL call should succeed")
+            .expect("register_synthetic_device should return Ok");
+        let device_id1 = response1.device_id.expect("device_id should be returned");
+        assert!(harness.bindings.lock().contains_key(&device_id1));
+
+        let event1 =
+            harness.event_receiver.next().await.expect("expected Added event for device 1");
+        assert_eq!(event1.action, Some(fidl_next_fuchsia_ui_input::Action::Added));
+        assert_eq!(event1.device_id, Some(device_id1));
+        let info1 = event1
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected device_information for device 1");
+        assert_eq!(info1.vendor_id, Some(0x1234));
+        assert_eq!(info1.product_id, Some(0x5678));
+        assert_eq!(info1.version, Some(1));
+        assert_eq!(info1.polling_rate, Some(1000));
+        assert_eq!(info1.manufacturer_name, Some("TestMaker".to_string()));
+        assert_eq!(info1.product_name, Some("TestMouse".to_string()));
+        assert_eq!(info1.serial_number, Some("SER-001".to_string()));
+        assert_eq!(info1.physical_location, Some("usb-1-2/input0".to_string()));
+        assert_eq!(info1.bus_type, Some(fidl_next_fuchsia_input::BusType::Usb));
+
+        // 2. RegisterSyntheticDevice when InputDevice omits DeviceInformation.
+        let (device2_client, device2_task) = spawn_mock_mouse_device();
+        let response2 = harness
+            .proxy
+            .register_synthetic_device(
+                fidl_fuchsia_input_injection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                    device: Some(device2_client),
+                    physical_location: Some("virt-input/1".to_string()),
+                    bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("register_synthetic_device FIDL call should succeed")
+            .expect("register_synthetic_device should return Ok");
+        let device_id2 = response2.device_id.expect("device_id should be returned");
+        assert!(harness.bindings.lock().contains_key(&device_id2));
+
+        let event2 =
+            harness.event_receiver.next().await.expect("expected Added event for device 2");
+        assert_eq!(event2.action, Some(fidl_next_fuchsia_ui_input::Action::Added));
+        assert_eq!(event2.device_id, Some(device_id2));
+        let info2 = event2
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected synthesized device_information for device 2");
+        assert_eq!(info2.vendor_id, None);
+        assert_eq!(info2.physical_location, Some("virt-input/1".to_string()));
+        assert_eq!(info2.bus_type, Some(fidl_next_fuchsia_input::BusType::Virtual));
+
+        // 3. RegisterAndGetDeviceInfo remains backward-compatible (metadata is None).
+        let (device3_client, device3_task) = spawn_mock_mouse_device();
+        let response3 = harness.proxy.register_and_get_device_info(device3_client).await.unwrap();
+        let device_id3 = response3.device_id.expect("device_id should be returned");
+        let event3 =
+            harness.event_receiver.next().await.expect("expected Added event for device 3");
+        assert_eq!(event3.device_id, Some(device_id3));
+        assert_eq!(event3.descriptor.as_ref().and_then(|d| d.device_information.as_ref()), None);
+
+        // 4. Closing device1's InputDevice stream emits Action::Removed with preserved metadata.
+        drop(device1_task);
+        let removed_event1 =
+            harness.event_receiver.next().await.expect("expected Removed event for device 1");
+        assert_eq!(removed_event1.action, Some(fidl_next_fuchsia_ui_input::Action::Removed));
+        assert_eq!(removed_event1.device_id, Some(device_id1));
+        let removed_info1 = removed_event1
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.device_information.as_ref())
+            .expect("expected device_information on Removed event for device 1");
+        assert_eq!(removed_info1.physical_location, Some("usb-1-2/input0".to_string()));
+        assert_eq!(removed_info1.bus_type, Some(fidl_next_fuchsia_input::BusType::Usb));
+
+        drop(device2_task);
+        drop(device3_task);
+        drop(harness.proxy);
+        harness.registry_task.await;
+        harness.drain_tasks.await;
+        assert!(harness.bindings.lock().is_empty());
     }
 
     // Tests that correct properties are added to inspect node when InputPipeline is created.
