@@ -1338,13 +1338,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "zircon/system/ulib/trace/BUILD.bazel",
-            "targets": [
-                "trace"
-            ],
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "zircon/system/ulib/zircon-internal/BUILD.bazel",
             "targets": [
                 "headers",

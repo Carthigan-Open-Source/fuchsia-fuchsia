@@ -71,3 +71,11 @@ cml_shard(
         "//src/sys/time/timekeeper:__pkg__",
     ],
 )
+
+# Expose the .api file to the definition of the library.
+exports_files(
+    ["trace.api"],
+    visibility = [
+        "//zircon/system/ulib/trace:__pkg__",
+    ],
+)
