@@ -6,12 +6,13 @@
 
 import copy
 import dataclasses
+import enum
 import json
 import os
 import re
 import tempfile
 import typing as T
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 
 from build.bazel.scripts import (
@@ -41,6 +42,60 @@ TestSpec = dict[str, T.Any]
 _HOST_TEST_TARGETS_FILE = "bazel_host_test_targets.txt"
 _TARGET_TEST_TARGETS_FILE = "bazel_target_test_targets.txt"
 # LINT.ThenChange(//build/bazel/host_tests/BUILD.gn:test_targets_file, //build/bazel/target_tests/BUILD.gn:test_targets_file)
+
+
+@enum.unique
+class _RuleKind(enum.StrEnum):
+    """The Bazel rule kinds that test discovery looks for.
+
+    `HOST_TEST` and `DEVICE_TEST` provide FuchsiaHostTestInfo and
+    FuchsiaTestInfo, respectively.
+    """
+
+    # TODO(https://fxbug.dev/585649932): Tell E2E tests apart from other host
+    # tests. Bazel E2E tests (e.g. python_mobly_test()) are host_test()s for
+    # now, but they need an assembled product, so `fx gen` should fail if a
+    # build that doesn't assemble one includes them.
+    # LINT.IfChange(test_rule_kinds)
+    HOST_TEST = "host_test"
+    DEVICE_TEST = "fx_test"
+    # LINT.ThenChange(
+    #     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
+    #     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
+    # )
+    TEST_SUITE = "test_suite"
+
+
+# Patterns must use normalized package paths (e.g. "//foo", not "@//foo" or
+# "//foo/"), because they're compared as strings with the labels that
+# `bazel query` prints, after `normalize_label()`.
+_PACKAGE = r"[^:/]+(?:/[^:/]+)*"
+_RECURSIVE_PATTERN = re.compile(rf"//(?:{_PACKAGE}/)?\.\.\.")
+_LABEL_PATTERN = re.compile(rf"//(?:{_PACKAGE})?:[^:]+")
+_UNQUOTED_QUERY_WORD = re.compile(r"[A-Za-z0-9_/.:@*][A-Za-z0-9_/.:@*-]*")
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class _GNBazelTestSuite:
+    """The `tests` and `exclude_tests` of one GN `bazel_test_suite()` target."""
+
+    gn_label: str
+
+    # Recursive patterns (`//pkg/...`) and test labels (`//pkg:name`).
+    tests: tuple[str, ...]
+
+    # Patterns like `tests`, for tests that `tests` matches but that shouldn't
+    # run.
+    exclude_tests: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _DiscoveredTests:
+    # The leaf tests that each suite matched.
+    tests_by_suite: Mapping[_GNBazelTestSuite, Sequence[str]]
+
+    # Maps each discovered test's label to its rule kind, e.g. "fx_test".
+    kind_by_label: dict[str, str]
 
 
 class TestDiscoveryError(Exception):
@@ -83,6 +138,199 @@ class BazelTestsJson:
     inputs: set[Path]
 
 
+def _load_gn_bazel_test_suites(path: Path) -> Sequence[_GNBazelTestSuite]:
+    """Load the `bazel_test_suite(tests = ...)` metadata that GN collected."""
+    return tuple(
+        _GNBazelTestSuite(
+            entry["gn_label"],
+            tuple(entry["tests"]),
+            tuple(entry.get("exclude_tests", [])),
+        )
+        for entry in json.loads(path.read_text())
+    )
+
+
+def _validate_test_pattern(pattern: str, gn_label: str) -> None:
+    """Raise an error if `pattern` isn't a supported `tests` entry.
+
+    Only recursive patterns (`//pkg/...`) and labels of single targets
+    (`//pkg:name`) are supported, so that `_discover_tests()` can look them
+    up by label and package.
+    """
+    is_label = (
+        _LABEL_PATTERN.fullmatch(pattern)
+        and "..." not in pattern
+        and pattern.split(":")[1] not in ("all", "all-targets", "*")
+    )
+    if not (_RECURSIVE_PATTERN.fullmatch(pattern) or is_label):
+        raise RuntimeError(
+            f"Unsupported Bazel test pattern '{pattern}' in {gn_label}. Use "
+            "'//path/...' or '//path:name'."
+        )
+
+
+def _recursive_patterns_covering(package: str) -> Sequence[str]:
+    """Return the recursive patterns that cover the normalized `package`.
+
+    For example, "//foo/bar" is covered by "//...", "//foo/..." and
+    "//foo/bar/...".
+    """
+    patterns = ["//..."]
+    prefix = "/"
+    for part in package.removeprefix("//").split("/"):
+        if part:
+            prefix += f"/{part}"
+            patterns.append(f"{prefix}/...")
+    return tuple(patterns)
+
+
+def _quote_query_word(word: str) -> str:
+    """Quote `word` if needed, so that a Bazel query parses it as one word."""
+    if _UNQUOTED_QUERY_WORD.fullmatch(word):
+        return word
+    # Bazel's query lexer has no escape sequences, so a word can only be
+    # quoted with a quote character it doesn't contain.
+    if "'" not in word:
+        return f"'{word}'"
+    if '"' not in word:
+        return f'"{word}"'
+    raise RuntimeError(
+        f"Cannot quote Bazel query word, it contains both ' and \": {word}"
+    )
+
+
+def _set_expr(words: Sequence[str]) -> str:
+    return "set(" + " ".join(_quote_query_word(w) for w in words) + ")"
+
+
+def _discover_tests(
+    bazel_launcher: BazelLauncher, suites: Sequence[_GNBazelTestSuite]
+) -> _DiscoveredTests:
+    """Find the leaf tests that each suite's patterns match.
+
+    This runs one unconfigured `bazel query` for all suites, rather than a
+    `cquery`, because configuring every target under a pattern fails on
+    packages whose `@gn_targets` inputs aren't part of this build. The
+    `host_test` and `fx_test` results are configured later, as leaf labels.
+    """
+    if not suites:
+        return _DiscoveredTests(tests_by_suite={}, kind_by_label={})
+
+    # The same `bazel_test_suite()` can appear several times, e.g. once per
+    # product bundle group that includes it. Sorting keeps errors about the
+    # first bad suite deterministic.
+    unique_suites = sorted(set(suites))
+    all_patterns: set[str] = set()
+    for suite in unique_suites:
+        for pattern in [*suite.tests, *suite.exclude_tests]:
+            _validate_test_pattern(pattern, suite.gn_label)
+            all_patterns.add(pattern)
+    kinds = f'"^({"|".join(_RuleKind)}) rule$"'
+    with tempfile.NamedTemporaryFile(mode="w") as query_file:
+        query_file.write(f"kind({kinds}, {_set_expr(sorted(all_patterns))})")
+        query_file.flush()
+        # IMPORTANT: Do not use --keep_going, because a broken BUILD file or a
+        # pattern that matches no package must fail `fx gen`, rather than
+        # silently drop tests.
+        ret = bazel_launcher.run_query(
+            "query",
+            [
+                "--output=streamed_jsonproto",
+                "--proto:output_rule_attrs=tags",
+                "--proto:rule_inputs_and_outputs=false",
+                f"--query_file={query_file.name}",
+            ],
+            False,
+        )
+    if ret.returncode != 0:
+        raise RuntimeError(f"Failed to run bazel query: {ret.stderr}")
+
+    kind_by_label: dict[str, str] = {}
+    manual_tests: set[str] = set()
+    for line in ret.stdout.splitlines():
+        if not line.strip():
+            continue
+        rule = json.loads(line)["rule"]
+        label = normalize_label(rule["name"])
+        kind_by_label[label] = rule["ruleClass"]
+        for attr in rule.get("attribute", []):
+            if attr["name"] == "tags" and "manual" in attr.get(
+                "stringListValue", []
+            ):
+                manual_tests.add(label)
+
+    # The query also returns the `test_suite()`s under each pattern, so that
+    # listing one can be rejected below. Patterns don't expand them, so a
+    # pattern only covers the tests under its own directory, even if a suite
+    # there lists tests from elsewhere.
+    tests = [
+        label
+        for label, kind in kind_by_label.items()
+        if kind != _RuleKind.TEST_SUITE
+    ]
+
+    # Index the tests by every entry that matches them: their own label and
+    # the recursive patterns of their package and its ancestors.
+    tests_by_pattern: dict[str, set[str]] = {}
+    for label in tests:
+        package = label.split(":", 1)[0]
+        for pattern in [label, *_recursive_patterns_covering(package)]:
+            tests_by_pattern.setdefault(pattern, set()).add(label)
+
+    def matching_tests(pattern: str) -> set[str]:
+        return tests_by_pattern.get(pattern, set())
+
+    tests_by_suite: dict[_GNBazelTestSuite, Sequence[str]] = {}
+
+    def check_not_test_suite(pattern: str, suite: _GNBazelTestSuite) -> None:
+        if kind_by_label.get(pattern) == _RuleKind.TEST_SUITE:
+            package = pattern.split(":")[0]
+            recursive = "//..." if package == "//" else f"{package}/..."
+            raise RuntimeError(
+                f"{pattern} (listed by {suite.gn_label}) is a "
+                f"test_suite(); list {recursive} or the individual tests "
+                "instead."
+            )
+
+    for suite in unique_suites:
+        matches_by_pattern: dict[str, set[str]] = {}
+        for pattern in suite.tests:
+            check_not_test_suite(pattern, suite)
+            # Like `bazel test`, a recursive pattern skips "manual" tests, but
+            # listing one explicitly includes it.
+            skip_manual = pattern.endswith("/...")
+            matches_by_pattern[pattern] = {
+                label
+                for label in matching_tests(pattern)
+                if label not in manual_tests or not skip_manual
+            }
+        candidates = set().union(*matches_by_pattern.values())
+        excluded: set[str] = set()
+        for pattern in suite.exclude_tests:
+            check_not_test_suite(pattern, suite)
+            # Only tests that `tests` matched count, so that a stale exclusion
+            # fails like a stale `tests` entry.
+            excluded_matches = matching_tests(pattern) & candidates
+            if not excluded_matches:
+                raise RuntimeError(
+                    f"Excluded Bazel test pattern '{pattern}' in "
+                    f"{suite.gn_label} matched none of the suite's tests."
+                )
+            excluded |= excluded_matches
+        for pattern, matches in matches_by_pattern.items():
+            if not matches - excluded:
+                raise RuntimeError(
+                    f"Bazel test pattern '{pattern}' in {suite.gn_label} "
+                    "matched no tests."
+                )
+        tests_by_suite[suite] = tuple(sorted(candidates - excluded))
+
+    return _DiscoveredTests(
+        tests_by_suite=tests_by_suite,
+        kind_by_label={label: kind_by_label[label] for label in tests},
+    )
+
+
 def generate_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner | None = None,
@@ -118,17 +366,65 @@ def generate_tests_json(
     gn_targets_dir = _write_target_tests_gn_targets_dir(bazel_paths)
     bazel_action_utils.update_gn_targets_symlink(bazel_paths, gn_targets_dir)
 
+    # Every suite in `ungrouped_bazel_tests.json` is also in
+    # `bazel_tests_to_build.json`, which walks the same roots without stopping
+    # at `tests_barrier`.
+    ungrouped_suites = _load_gn_bazel_test_suites(
+        bazel_paths.ninja_build_dir / "ungrouped_bazel_tests.json"
+    )
+    built_suites = _load_gn_bazel_test_suites(
+        bazel_paths.ninja_build_dir / "bazel_tests_to_build.json"
+    )
+    discovered = _discover_tests(
+        BazelLauncher(bazel_paths.launcher, runner=command_runner),
+        (*ungrouped_suites, *built_suites),
+    )
+
+    def tests_of_kind(
+        suites: Sequence[_GNBazelTestSuite], kind: _RuleKind
+    ) -> Sequence[str]:
+        return tuple(
+            sorted(
+                {
+                    test
+                    for suite in suites
+                    for test in discovered.tests_by_suite[suite]
+                    if discovered.kind_by_label[test] == kind
+                }
+            )
+        )
+
     host_tests_json, host_inputs = _generate_host_tests_json(
-        bazel_paths, command_runner, quiet
+        bazel_paths,
+        command_runner,
+        quiet,
+        # Host tests don't run against a product bundle, so like legacy
+        # `host_tests`, every one that's built is ungrouped.
+        discovered_tests=tests_of_kind(built_suites, _RuleKind.HOST_TEST),
     )
     device_tests = _generate_device_tests_json(
-        bazel_paths, command_runner, quiet, extra_device_suite_files
+        bazel_paths,
+        command_runner,
+        quiet,
+        extra_device_suite_files,
+        ungrouped_tests=tests_of_kind(ungrouped_suites, _RuleKind.DEVICE_TEST),
+        built_tests=tests_of_kind(built_suites, _RuleKind.DEVICE_TEST),
     )
     return BazelTestsJson(
         tests=host_tests_json + device_tests.tests,
         grouped_tests=device_tests.grouped_tests,
         inputs=host_inputs | device_tests.inputs,
     )
+
+
+def _tests_expr(suites: Sequence[str], tests: Sequence[str]) -> str:
+    """Return a query expression for the tests in `suites`, plus `tests`."""
+    parts = []
+    if suites:
+        parts.append(f"tests({_set_expr(suites)})")
+    if tests:
+        parts.append(_set_expr(tests))
+    return " + ".join(parts)
 
 
 def _execroot_path_to_ninja_path(bazel_paths: BazelPaths, path: str) -> str:
@@ -325,7 +621,7 @@ def _query_tests(
     with tempfile.NamedTemporaryFile(mode="w") as query_file:
         # Groups can list hundreds of labels, so pass the expression in a
         # file to avoid hitting the command-line length limit.
-        query_file.write("tests(set(" + " ".join(labels) + "))")
+        query_file.write(f"tests({_set_expr(labels)})")
         query_file.flush()
         ret = bazel_launcher.run_query(
             "query", [f"--query_file={query_file.name}"], False
@@ -355,6 +651,8 @@ def _generate_host_tests_json(
     bazel_paths: BazelPaths,
     command_runner: build_utils.CommandRunner | None = None,
     quiet: bool = True,
+    *,
+    discovered_tests: Sequence[str],
 ) -> tuple[list[TestSpec], set[Path]]:
     """Generate a tests.json file corresponding to all Bazel host test targets
 
@@ -362,6 +660,7 @@ def _generate_host_tests_json(
         bazel_paths: The BazelPaths object to use for path resolution.
         command_runner: An optional CommandRunner instance.
         quiet: Whether to print status updates.
+        discovered_tests: `host_test()` labels found by `_discover_tests()`.
 
     Returns:
         A pair of two values which are:
@@ -396,18 +695,18 @@ def _generate_host_tests_json(
     bazel_host_tests_debug_manifest.write_text("[]\n")
 
     suites = bazel_host_test_suites_file.read_text().splitlines()
-    _write_bazel_targets_file(
-        bazel_paths.ninja_build_dir / _HOST_TEST_TARGETS_FILE, suites
-    )
-    if not suites:
+    targets = [*suites, *discovered_tests]
+    host_targets_file = bazel_paths.ninja_build_dir / _HOST_TEST_TARGETS_FILE
+    if not targets:
+        _write_bazel_targets_file(host_targets_file, ())
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
         # test suites are included in the build graph, to save time on regen.
         return [], {starlark_input}
 
     if not quiet:
         print(
-            f"Running Bazel cquery to populate `tests.json` because there are Bazel tests "
-            f"({len(suites)} bazel_test_suite{'' if len(suites) == 1 else 's'}) in your GN graph."
+            f"Running Bazel cquery to populate `tests.json` because there are Bazel host tests "
+            f"({len(targets)} target{'' if len(targets) == 1 else 's'}) in your GN graph."
         )
     # Match the configuration-affecting RBE `--config` flags passed by
     # `fx build` (e.g. `--define=EXECUTOR=remote` via `_remote_analysis`)
@@ -422,7 +721,7 @@ def _generate_host_tests_json(
         bazel_launcher,
         "--config=host",
         starlark_input,
-        "tests(set(" + " ".join(suites) + "))",
+        _tests_expr(suites, discovered_tests),
         extra_args=rbe_config_args,
     )
 
@@ -432,15 +731,21 @@ def _generate_host_tests_json(
         targets_missing_test_info,
         incompatible_targets,
     ) = _parse_host_cquery_output(bazel_paths, ret.stdout)
-    _, wrong_kind_targets = _check_incompatible_tests(
+    own_incompatible, wrong_kind_targets = _check_incompatible_tests(
         bazel_launcher,
         "--config=host",
         "host",
-        "host_test",
+        _RuleKind.HOST_TEST,
         incompatible_targets,
         extra_args=rbe_config_args,
     )
     targets_missing_test_info |= wrong_kind_targets
+    # `bazel build` fails on an incompatible test that's listed explicitly,
+    # unlike one that a `test_suite()` expands to.
+    _write_bazel_targets_file(
+        host_targets_file,
+        [t for t in targets if normalize_label(t) not in own_incompatible],
+    )
 
     # Write out the debug_symbols.json manifest for all Bazel host tests
     # so `copy_bazel_debug_symbols.py` can populate `$BUILD_DIR/.build-id/`
@@ -452,8 +757,8 @@ def _generate_host_tests_json(
     if targets_missing_test_info:
         if len(targets_missing_test_info) == 1:
             raise RuntimeError(
-                f"Target '{next(iter(targets_missing_test_info))}' included in the bazel_host_test_suites GN group is a test target "
-                f"but does not provide FuchsiaHostTestInfo. "
+                f"Bazel host test target '{next(iter(targets_missing_test_info))}' "
+                f"does not provide FuchsiaHostTestInfo. "
                 f"Wrap it with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
             )
         else:
@@ -461,8 +766,8 @@ def _generate_host_tests_json(
                 f"  - {t}" for t in sorted(targets_missing_test_info)
             )
             raise RuntimeError(
-                f"The following targets included in the bazel_host_test_suites GN group are test targets "
-                f"but do not provide FuchsiaHostTestInfo:\n{targets_list}\n"
+                f"The following Bazel host test targets do not provide "
+                f"FuchsiaHostTestInfo:\n{targets_list}\n"
                 f"Wrap them with host_cc_test(), host_go_test(), host_rustc_test(), host_py_test(), or host_test()."
             )
 
@@ -596,6 +901,9 @@ def _generate_device_tests_json(
     command_runner: build_utils.CommandRunner,
     quiet: bool = True,
     extra_suite_files: T.Sequence[Path] = (),
+    *,
+    ungrouped_tests: Sequence[str],
+    built_tests: Sequence[str],
 ) -> BazelTestsJson:
     """Generate tests.json entries for all Bazel fx_test() targets.
 
@@ -608,6 +916,10 @@ def _generate_device_tests_json(
         quiet: Whether to print status updates.
         extra_suite_files: Additional files listing `bazel_test_suite()`
             `target_tests` labels (e.g. one per `product_bundle_test_group()`).
+        ungrouped_tests: `fx_test()` labels found by `_discover_tests()` that
+            aren't behind a `tests_barrier`.
+        built_tests: All `fx_test()` labels found by `_discover_tests()`,
+            including those behind a `tests_barrier`.
 
     Returns:
         The device tests.json entries, one per test component, with
@@ -652,8 +964,9 @@ def _generate_device_tests_json(
             for suite in suites
         )
     )
-    _write_bazel_targets_file(
-        bazel_paths.ninja_build_dir / _TARGET_TEST_TARGETS_FILE, all_suites
+    targets = [*all_suites, *built_tests]
+    target_targets_file = (
+        bazel_paths.ninja_build_dir / _TARGET_TEST_TARGETS_FILE
     )
 
     # LINT.IfChange(bazel_device_tests_debug_symbols_json)
@@ -662,7 +975,8 @@ def _generate_device_tests_json(
     )
     # LINT.ThenChange(//build/bazel/scripts/copy_bazel_debug_symbols.py:bazel_device_tests_debug_symbols_json)
 
-    if not all_suites:
+    if not targets:
+        _write_bazel_targets_file(target_targets_file, ())
         # Skip running `bazel cquery` to get the full list of tests if no Bazel
         # device tests are included in the build graph, to save time on regen.
         bazel_device_tests_debug_manifest.write_text("[]\n")
@@ -676,7 +990,7 @@ def _generate_device_tests_json(
     if not quiet:
         print(
             f"Running Bazel cquery to populate `tests.json` because there are Bazel device "
-            f"tests ({len(all_suites)} bazel_test_suite{'' if len(all_suites) == 1 else 's'}) "
+            f"tests ({len(targets)} target{'' if len(targets) == 1 else 's'}) "
             f"in your GN graph."
         )
 
@@ -695,7 +1009,7 @@ def _generate_device_tests_json(
         bazel_launcher,
         "--config=fuchsia_platform",
         starlark_input,
-        "tests(set(" + " ".join(all_suites) + "))",
+        _tests_expr(all_suites, built_tests),
         extra_args=rbe_config_args,
     )
 
@@ -710,22 +1024,27 @@ def _generate_device_tests_json(
         bazel_launcher,
         "--config=fuchsia_platform",
         "device",
-        "fx_test",
+        _RuleKind.DEVICE_TEST,
         incompatible_targets,
         extra_args=rbe_config_args,
     )
     targets_missing_test_info |= wrong_kind_targets
-    all_tests_json = [
-        test for tests in tests_by_label.values() for test in tests
-    ]
-
+    # `bazel build` fails on an incompatible test that's listed explicitly,
+    # unlike one that a `test_suite()` expands to.
+    _write_bazel_targets_file(
+        target_targets_file,
+        [
+            t
+            for t in targets
+            if normalize_label(t) not in skipped_incompatible_labels
+        ],
+    )
     if targets_missing_test_info:
         targets_list = "\n".join(
             f"  - {t}" for t in sorted(targets_missing_test_info)
         )
         raise RuntimeError(
-            f"The following targets included in the `target_tests` of a bazel_test_suite() "
-            f"GN target are test targets but do not provide FuchsiaTestInfo:\n"
+            f"The following Bazel device test targets do not provide FuchsiaTestInfo:\n"
             f"{targets_list}\n"
             f"Wrap them with fx_test()."
         )
@@ -749,42 +1068,56 @@ def _generate_device_tests_json(
     )
 
     all_suites_set = {normalize_label(s) for s in all_suites}
-    tests_by_suites: dict[tuple[str, ...], list[TestSpec]] = {}
-    for suites in unique_suite_tuples:
-        normalized_suites = {normalize_label(s) for s in suites}
-        if normalized_suites == all_suites_set:
-            tests_by_suites[suites] = all_tests_json
-            continue
+    test_labels_by_suites: dict[tuple[str, ...], set[str]] = {}
 
-        if all(
+    def tests_in_suites(suites: tuple[str, ...]) -> set[str]:
+        if suites in test_labels_by_suites:
+            return test_labels_by_suites[suites]
+        normalized_suites = {normalize_label(s) for s in suites}
+        if normalized_suites == all_suites_set and not built_tests:
+            # The cquery only found the tests in these suites.
+            labels = set(tests_by_label)
+        elif all(
             s in tests_by_label or s in skipped_incompatible_labels
             for s in normalized_suites
         ):
             # `bazel_test_suite()` lists `fx_test()` labels directly, so
             # there's nothing to expand.
-            suite_test_labels = normalized_suites
+            labels = normalized_suites
         else:
             # Expand the whole group in one loading-phase `bazel query`
             # rather than one per `test_suite()`, because each Bazel
             # invocation has a fixed overhead and groups can contain dozens
             # of suites.
-            suite_test_labels = _query_tests(bazel_launcher, suites)
+            labels = _query_tests(bazel_launcher, suites)
+        test_labels_by_suites[suites] = labels
+        return labels
 
-        # Keep the cquery's order, which is also the order used when a group
-        # includes every suite.
-        tests_by_suites[suites] = [
-            test
+    def select_tests(labels: set[str]) -> list[TestSpec]:
+        # Keep the cquery's order. Return independent copies per group so
+        # in-place mutation of test entries by `build_tests_json.py` (for
+        # environment resolution and product_bundle_name suffixing) does not
+        # bleed across groups.
+        return [
+            copy.deepcopy(test)
             for label, tests in tests_by_label.items()
-            if label in suite_test_labels
+            if label in labels
             for test in tests
         ]
 
-    # Return independent copies per suite file so in-place mutation of test
-    # entries by `build_tests_json.py` (for environment resolution and
-    # product_bundle_name suffixing) does not bleed across groups.
-    top_level_tests = copy.deepcopy(tests_by_suites.get(top_level_suites, []))
+    if {normalize_label(s) for s in top_level_suites} == all_suites_set and set(
+        built_tests
+    ) <= set(ungrouped_tests):
+        # Every test that the cquery found is in a top-level suite or is an
+        # ungrouped discovered test, so there's nothing to expand.
+        top_level_labels = set(tests_by_label)
+    else:
+        top_level_labels = tests_in_suites(top_level_suites) | set(
+            ungrouped_tests
+        )
+    top_level_tests = select_tests(top_level_labels)
     extra_tests_by_file = {
-        suite_file: copy.deepcopy(tests_by_suites.get(suites, []))
+        suite_file: select_tests(tests_in_suites(suites))
         for suite_file, suites in extra_suites_by_file.items()
     }
 
@@ -928,30 +1261,6 @@ def _parse_device_cquery_output(
     )
 
 
-# Rule kinds of the targets that provide FuchsiaTestInfo or
-# FuchsiaHostTestInfo.
-# LINT.IfChange(test_rule_kinds)
-_DEVICE_TEST_RULE_KINDS = ("fx_test",)
-_HOST_TEST_RULE_KINDS = ("host_test",)
-# LINT.ThenChange(
-#     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
-#     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
-# )
-
-_UNQUOTED_QUERY_WORD = re.compile(r"^[A-Za-z0-9_/.:@-]+$")
-
-
-def _set_expr(words: T.Sequence[str]) -> str:
-    """Build a Bazel query `set(...)` expression, quoting words when needed."""
-    quoted = (
-        w
-        if _UNQUOTED_QUERY_WORD.match(w)
-        else '"' + w.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        for w in words
-    )
-    return f"set({' '.join(quoted)})"
-
-
 def _run_test_info_cquery(
     bazel_launcher: BazelLauncher,
     config_flag: str,
@@ -1071,13 +1380,13 @@ def discover_tests(
     device_labels: list[str] = []
     for label, expanded in zip(labels, expanded_labels):
         kind = kinds.get(expanded, "non-test")
-        if kind in _DEVICE_TEST_RULE_KINDS and test_os != "host":
+        if kind == _RuleKind.DEVICE_TEST and test_os != "host":
             device_labels.append(expanded)
-        elif kind in _HOST_TEST_RULE_KINDS and test_os != "fuchsia":
+        elif kind == _RuleKind.HOST_TEST and test_os != "fuchsia":
             host_labels.append(expanded)
-        elif kind in _DEVICE_TEST_RULE_KINDS:
+        elif kind == _RuleKind.DEVICE_TEST:
             raise TestDiscoveryError(f"'{label}' is a device test.")
-        elif kind in _HOST_TEST_RULE_KINDS:
+        elif kind == _RuleKind.HOST_TEST:
             raise TestDiscoveryError(f"'{label}' is a host test.")
         else:
             raise TestDiscoveryError(

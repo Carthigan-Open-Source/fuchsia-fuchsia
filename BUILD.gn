@@ -1538,6 +1538,40 @@ generated_file("bazel_target_test_suites_to_build") {
   deps = _bazel_test_suite_roots
 }
 
+# Collect the `tests` of `bazel_test_suite()` targets that aren't behind a
+# `tests_barrier` (such as inside a `product_bundle_test_group()`), as a JSON
+# list of {gn_label, tests} scopes. This is __NOT__ a build API module and is
+# only used by regenerator.py, which finds the tests these patterns match and
+# adds the device tests to tests.json.
+generated_file("ungrouped_bazel_tests") {
+  testonly = true
+  data_keys = [ "bazel_tests" ]
+  walk_keys = [
+    "bazel_tests_barrier",
+    "tests_barrier",
+  ]
+  outputs = [ "${root_build_dir}/ungrouped_bazel_tests.json" ]
+  output_conversion = "json"
+  deps = _bazel_test_suite_roots
+}
+
+# Like //:ungrouped_bazel_tests, but including groups behind a
+# `tests_barrier` and host tests, so that regenerator.py can tell
+# //build/bazel/host_tests and //build/bazel/target_tests to build all of
+# them. Host tests found here are also added to tests.json, like the legacy
+# `host_tests` collected by //:bazel_host_test_suites.
+generated_file("bazel_tests_to_build") {
+  testonly = true
+  data_keys = [ "bazel_tests" ]
+  walk_keys = [ "bazel_tests_barrier" ]
+  outputs = [ "${root_build_dir}/bazel_tests_to_build.json" ]
+  output_conversion = "json"
+  deps = _bazel_test_suite_roots + [
+           "//:host",
+           "//:host_tests",
+         ]
+}
+
 # Tools provided by the build or as prebuilts, to be used outside the build.
 #
 # Type: list(scope)
@@ -2459,9 +2493,11 @@ group("discoverable_packages") {
   visibility = [
     "//:bazel_host_test_suites",
     "//:bazel_target_test_suites_to_build",
+    "//:bazel_tests_to_build",
     "//:test_components",
     "//:tests_from_metadata",
     "//:ungrouped_bazel_target_test_suites",
+    "//:ungrouped_bazel_tests",
     "//build/images/updates:*",
   ]
   public_deps = discoverable_package_labels + universe_package_labels

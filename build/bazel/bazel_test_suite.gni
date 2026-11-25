@@ -6,10 +6,10 @@
 #
 # This template does not build anything, it emits GN metadata, and targets using
 # this template should be in transitive dependencies of
-# //:bazel_host_test_suites (for `host_tests`) or
-# //:ungrouped_bazel_target_test_suites (for `target_tests`) to ensure that the
-# Bazel tests they reference appear in `tests.json` and thus are visible to `fx
-# test` and infra builders.
+# //:ungrouped_bazel_tests (for `tests`), //:bazel_host_test_suites (for
+# `host_tests`) or //:ungrouped_bazel_target_test_suites (for `target_tests`)
+# to ensure that the Bazel tests they reference appear in `tests.json` and thus
+# are visible to `fx test` and infra builders.
 #
 # See //docs/development/build/bazel_concepts/tests.md and
 # //docs/development/languages/bazel/style/tests.md for details. In a
@@ -24,6 +24,22 @@
 #   test groups make it reachable from builders.
 #
 # Args:
+#   tests: A string list of Bazel host and device tests, in any mix of:
+#       - Recursive patterns, like "//src/foo/...", which match every
+#         `host_test()` and `fx_test()` in and below a directory, except those
+#         tagged "manual".
+#       - Test labels, like "//src/foo:bar_test". These must not be
+#         `test_suite()`s.
+#       `fx gen` fails if any entry matches no tests.
+#       Prefer this over `host_tests` and `target_tests`, except in suites
+#       under a `product_bundle_test_group()`: device tests behind a
+#       `tests_barrier` are built but not added to `tests.json` yet, so keep
+#       using `target_tests` there.
+#
+#   exclude_tests: A string list of recursive patterns and test labels, like
+#       in `tests`, for tests that `tests` matches but that shouldn't run.
+#       `fx gen` fails if any entry matches no tests. Only valid with `tests`.
+#
 #   host_tests: A string list, where each item is a Bazel label (starting with
 #       `//`) to an aggregation test_suite() target (see
 #       //docs/development/languages/bazel/style/tests.md).
@@ -39,8 +55,13 @@
 #   visibility: Usual meaning.
 #
 template("bazel_test_suite") {
-  assert(defined(invoker.host_tests) || defined(invoker.target_tests),
-         "host_tests or target_tests must be defined")
+  assert(defined(invoker.tests) || defined(invoker.host_tests) ||
+             defined(invoker.target_tests),
+         "tests, host_tests or target_tests must be defined")
+  assert(!defined(invoker.tests) || invoker.tests != [],
+         "tests must not be empty")
+  assert(!defined(invoker.exclude_tests) || defined(invoker.tests),
+         "exclude_tests requires tests")
 
   group(target_name) {
     forward_variables_from(invoker, [ "visibility" ])
@@ -52,6 +73,23 @@ template("bazel_test_suite") {
       # the host but depend on an assembled platform image, so they cannot be
       # built by the //build/bazel/host_tests bazel_action(), which uses a
       # `host` bazel_config that has no assembly dependencies.
+
+      # Used by //:ungrouped_bazel_tests and //:bazel_tests_to_build. Host and
+      # device tests are split by their rule kind during `fx gen`.
+      bazel_tests = []
+      if (defined(invoker.tests)) {
+        bazel_tests += [
+          {
+            gn_label = get_label_info(":$target_name", "label_no_toolchain")
+            tests = invoker.tests
+            exclude_tests = []
+            if (defined(invoker.exclude_tests)) {
+              exclude_tests = invoker.exclude_tests
+            }
+          },
+        ]
+      }
+      bazel_tests_barrier = []
 
       # Used by //:bazel_host_test_suites target.
       bazel_host_test_suite = []

@@ -54,6 +54,8 @@ class BuildTestsJsonTest(unittest.TestCase):
         (self.build_dir / "target_tests.gn_targets_manifest.json").write_text(
             "[]"
         )
+        for name in ("ungrouped_bazel_tests.json", "bazel_tests_to_build.json"):
+            (self.build_dir / name).write_text("[]")
         (self.build_dir / "bazel_target_infos.json").write_text(
             json.dumps(
                 [
