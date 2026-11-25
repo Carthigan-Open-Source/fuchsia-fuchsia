@@ -1417,6 +1417,19 @@ zx_status_t Dwc2::DoControl(size_t write_size, size_t read_size, size_t* out_rea
   return ZX_OK;
 }
 
+void Dwc2::CancelAndUnpinEndpoint(Endpoint& ep) {
+  const bool halted = ep.CancelAll();
+  bool can_unpin = false;
+  if (halted) {
+    std::scoped_lock ep_guard(ep.lock);
+    std::scoped_lock dwc2_guard(lock_);
+    can_unpin = !ep.current_req.has_value() && ep.queued_reqs.empty() && quarantined_reqs_.empty();
+  }
+  if (can_unpin) {
+    ep.UnpinDeferredVmos();
+  }
+}
+
 void Dwc2::ConnectToEndpoint(ConnectToEndpointRequest& request,
                              ConnectToEndpointCompleter::Sync& completer) {
   uint8_t ep_num = DWC_ADDR_TO_INDEX(request.ep_addr());
@@ -1426,8 +1439,43 @@ void Dwc2::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  endpoints_[ep_num]->Connect(dispatcher(), std::move(request.ep()));
-  completer.Reply(fit::ok());
+  if (!request.ep().is_valid()) {
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  auto& ep = endpoints_[ep_num];
+  if (ep->IsBound()) {
+    completer.Reply(fit::as_error(ZX_ERR_ALREADY_BOUND));
+    return;
+  }
+
+  // Drain any transfers or VMOs left behind by a prior peer-closed client before rebinding.
+  bool has_transfers = false;
+  {
+    std::scoped_lock ep_guard(ep->lock);
+    has_transfers = ep->current_req.has_value() || !ep->queued_reqs.empty();
+  }
+  if (has_transfers || ep->HasDeferredUnpinVmos() || !ep->GetRegisteredVmosInfo().empty()) {
+    ep->Disconnect();
+    if (has_transfers) {
+      CancelAndUnpinEndpoint(*ep);
+    } else {
+      bool can_unpin = false;
+      {
+        std::scoped_lock ep_guard(ep->lock);
+        std::scoped_lock dwc2_guard(lock_);
+        can_unpin =
+            !ep->current_req.has_value() && ep->queued_reqs.empty() && quarantined_reqs_.empty();
+      }
+      if (can_unpin) {
+        ep->UnpinDeferredVmos();
+      }
+    }
+  }
+
+  zx_status_t status = ep->TryConnect(dispatcher(), std::move(request.ep()));
+  completer.Reply(zx::make_result(status));
 }
 
 void Dwc2::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
@@ -1769,14 +1817,15 @@ void Dwc2::Endpoint::QueueRequest(usb::FidlRequest request) {
   dwc2_->QueueNextRequest(this);
 }
 
-void Dwc2::Endpoint::CancelAll() {
+bool Dwc2::Endpoint::CancelAll() {
+  bool halted = true;
   std::optional<usb::RequestVariant> in_flight_req;
   std::queue<usb::RequestVariant> queue;
   {
     std::lock_guard<std::mutex> ep_guard(lock);
     {
       std::lock_guard<std::mutex> dwc2_guard(dwc2_->lock_);
-      const bool halted = dwc2_->StopEndpointTransferLocked(ep_addr(), /*deactivate=*/false);
+      halted = dwc2_->StopEndpointTransferLocked(ep_addr(), /*deactivate=*/false);
       Dwc2::DrainEndpointLocked(this, &in_flight_req, &queue);
       if (!halted) {
         enabled = false;
@@ -1796,6 +1845,7 @@ void Dwc2::Endpoint::CancelAll() {
     queue.pop();
     RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(req));
   }
+  return halted;
 }
 
 void Dwc2::Endpoint::OnUnbound(

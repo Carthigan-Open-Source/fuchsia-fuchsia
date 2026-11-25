@@ -53,9 +53,30 @@ fuchsia_unittest_component("usb-endpoint-client-syslog-test") {
   deps = [ ":usb-endpoint-client-syslog-test-bin" ]
 }
 
+test("usb-endpoint-server-sdk-test-bin") {
+  output_name = "usb-endpoint-server-sdk-test"
+  sources = [ "usb-endpoint-server-sdk-test.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//sdk/lib/fit",
+    "//src/devices/testing/fake-bti",
+    "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server-sdk",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zxtest",
+  ]
+}
+
+fuchsia_unittest_component("usb-endpoint-server-sdk-test") {
+  deps = [ ":usb-endpoint-server-sdk-test-bin" ]
+}
+
 fuchsia_test_package("usb-endpoint-tests") {
   test_components = [
     ":usb-endpoint-client-syslog-test",
+    ":usb-endpoint-server-sdk-test",
     ":usb-endpoint-test",
   ]
 }

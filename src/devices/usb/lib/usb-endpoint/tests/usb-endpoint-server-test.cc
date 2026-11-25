@@ -257,6 +257,10 @@ class FakeEndpoint : public usb::EndpointServer {
     skip_base_on_unbound_.store(skip, std::memory_order_release);
   }
 
+  void SetHasPendingRequests(bool pending) {
+    has_pending_requests_.store(pending, std::memory_order_release);
+  }
+
   async_dispatcher_t* dispatcher() { return loop_.dispatcher(); }
 
   size_t cancel_wait_denied_count() const {
@@ -273,6 +277,11 @@ class FakeEndpoint : public usb::EndpointServer {
   size_t unbound_count() const { return unbound_count_.load(std::memory_order_acquire); }
 
   sync_completion_t unbound_;
+
+ protected:
+  bool HasPendingRequests() const override {
+    return has_pending_requests_.load(std::memory_order_acquire);
+  }
 
  private:
   void PostAndWait(fit::closure fn) {
@@ -299,8 +308,8 @@ class FakeEndpoint : public usb::EndpointServer {
 
   fit::function<void()> pre_unbound_hook_;
   std::atomic<bool> skip_base_on_unbound_{false};
+  std::atomic<bool> has_pending_requests_{false};
   std::atomic<size_t> unbound_count_{0};
-
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   NoCancelWaitDispatcher wrapped_dispatcher_;
   async_dispatcher_t* active_dispatcher_;
@@ -2783,8 +2792,126 @@ TEST_F(UsbEndpointServerTest, PhysMapBoundsAndRollbackTest) {
   valid_req.add_data(std::vector<uint8_t>(32, 0x11), 8, 16);
   ASSERT_OK(valid_req.PhysMap(fake_bti_));
   VerifyRegisteredVmos(1);
-  (*valid_req->data())[0].buffer()->data()->resize(20);
+  ASSERT_TRUE(valid_req->data().has_value());
+  ASSERT_FALSE(valid_req->data()->empty());
+  ASSERT_TRUE(valid_req->data()->at(0).buffer().has_value());
+  ASSERT_TRUE(valid_req->data()->at(0).buffer()->data().has_value());
+  valid_req->data()->at(0).buffer()->data()->resize(20);
   ASSERT_OK(valid_req.Unpin());
+  VerifyRegisteredVmos(0);
+}
+
+TEST_F(UsbEndpointServerTest, UnregisterVmosDefersUnpinWhilePendingRequestsTest) {
+  const size_t page_size = zx_system_get_page_size();
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+
+  ep_->SetHasPendingRequests(true);
+  sync_completion_t wait;
+  client_->UnregisterVmos(std::vector<uint64_t>{8})
+      .Then(
+          [&](const fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::UnregisterVmos>& result) {
+            ASSERT_TRUE(result.is_ok());
+            EXPECT_TRUE(result->failed_vmo_ids().empty());
+            EXPECT_TRUE(result->errors().empty());
+            sync_completion_signal(&wait);
+          });
+  sync_completion_wait(&wait, zx::time::infinite().get());
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+
+  // Re-registering the same VMO ID succeeds while the retired VMO stays pinned in quarantine.
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
+  VerifyRegisteredVmos(2);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 2 * page_size);
+
+  ep_->SetHasPendingRequests(false);
+  ep_->UnpinDeferredVmos();
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+}
+
+TEST_F(UsbEndpointServerTest, TryConnectRejectsAlreadyBoundWithoutDisconnectTest) {
+  EXPECT_TRUE(ep_->IsBound());
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  EXPECT_STATUS(ep_->TryConnect(ep_->dispatcher(), std::move(endpoints2.server)),
+                ZX_ERR_ALREADY_BOUND);
+  EXPECT_TRUE(ep_->IsBound());
+  EXPECT_EQ(ep_->unbound_count(), 0u);
+}
+
+TEST_F(UsbEndpointServerTest, TryConnectRejectsInvalidServerEndWithoutMutatingStateTest) {
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
+  VerifyRegisteredVmos(1);
+
+  EXPECT_STATUS(ep_->TryConnect(ep_->dispatcher(),
+                                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>{}),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_TRUE(ep_->IsBound());
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_EQ(ep_->GetRegisteredVmosInfo().size(), 1u);
+
+  ep_->Disconnect();
+  EXPECT_FALSE(ep_->IsBound());
+  EXPECT_STATUS(ep_->TryConnect(ep_->dispatcher(),
+                                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>{}),
+                ZX_ERR_INVALID_ARGS);
+  EXPECT_FALSE(ep_->IsBound());
+}
+
+TEST_F(UsbEndpointServerTest, DisconnectAndReconnectQuarantinesVmosUntilIdleTest) {
+  const size_t page_size = zx_system_get_page_size();
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+
+  // Disconnect() closes the previous binding with ZX_ERR_CANCELED, skips OnUnbound(), and
+  // quarantines registered VMOs until the controller explicitly calls UnpinDeferredVmos().
+  EXPECT_TRUE(ep_->IsBound());
+  ep_->Disconnect();
+  EXPECT_FALSE(ep_->IsBound());
+  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, zx::sec(10).get()));
+  EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_CANCELED);
+  EXPECT_EQ(ep_->unbound_count(), 0u);
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client),
+                                                                      client_loop_.dispatcher());
+
+  ASSERT_OK(ep_->TryConnect(ep_->dispatcher(), std::move(endpoints2.server)));
+  EXPECT_TRUE(ep_->IsBound());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+
+  // Re-registering the same VMO ID on the new session succeeds while the old VMO is quarantined.
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client2, {8}));
+  VerifyRegisteredVmos(2);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), 2 * page_size);
+  EXPECT_EQ(ep_->unbound_count(), 0u);
+
+  ep_->UnpinDeferredVmos();
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
+}
+
+TEST_F(UsbEndpointServerTest, DisconnectAndDestroyUnpinsDeferredVmosTest) {
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
+  VerifyRegisteredVmos(1);
+
+  ep_->Disconnect();
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+
+  ep_.reset();
   VerifyRegisteredVmos(0);
 }
 }  // namespace

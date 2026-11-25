@@ -1335,22 +1335,34 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
           base_pmo_count = GetBtiPmoCount(driver);
           EXPECT_EQ(GetQuarantinedRequestCount(driver), 0u);
           SetConfiguredState(driver, true);
+        });
 
-          auto* ep = GetEndpoint(driver, ep_num);
-          ASSERT_NE(ep, nullptr);
-          std::lock_guard<std::mutex> lock(ep->lock);
-
+        {
           usb::FidlRequest active_req(usb::EndpointType::BULK);
           active_req->defer_completion(false);
           active_req.add_data(std::vector<uint8_t>(64, 0xAB), 64, 0);
-          ep->queued_reqs.push(std::move(active_req));
 
           usb::FidlRequest queued_req(usb::EndpointType::BULK);
           queued_req->defer_completion(false);
           queued_req.add_data(std::vector<uint8_t>(128, 0xCD), 128, 0);
-          ep->queued_reqs.push(std::move(queued_req));
 
-          QueueNextRequest(driver, ep);
+          std::vector<fuchsia_hardware_usb_request::Request> reqs;
+          reqs.push_back(active_req.take_request());
+          reqs.push_back(queued_req.take_request());
+          ASSERT_TRUE(ep_client->QueueRequests({std::move(reqs)}).is_ok());
+
+          libsync::Completion queue_flushed;
+          ep_client->GetInfo().ThenExactlyOnce([&](auto& info_res) {
+            EXPECT_TRUE(info_res.is_error());
+            queue_flushed.Signal();
+          });
+          queue_flushed.Wait();
+        }
+
+        dut_.RunInDriverContext([&](Dwc2& driver) {
+          auto* ep = GetEndpoint(driver, ep_num);
+          ASSERT_NE(ep, nullptr);
+          std::lock_guard<std::mutex> lock(ep->lock);
           EXPECT_TRUE(ep->current_req.has_value());
           EXPECT_EQ(ep->queued_reqs.size(), 1u);
           EXPECT_EQ(GetBtiPmoCount(driver), base_pmo_count + 1);

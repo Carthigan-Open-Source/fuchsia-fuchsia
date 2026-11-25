@@ -37,6 +37,9 @@ class FakeEndpoint : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoint
   virtual void Connect(async_dispatcher_t* dispatcher,
                        fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server) {
     std::lock_guard<std::mutex> _(lock_);
+    if (binding_ref_.has_value()) {
+      binding_ref_->Unbind();
+    }
     binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server), this));
   }
 

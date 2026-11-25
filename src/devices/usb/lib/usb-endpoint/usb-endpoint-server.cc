@@ -12,6 +12,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <variant>
 
@@ -299,6 +300,12 @@ zx::result<std::optional<usb::MappedVmo>> EndpointServer::GetMapped(
       return zx::ok(usb::MappedVmo{it->second->virt_addr, it->second->size});
     }
 
+    for (const auto& [id, vmo] : deferred_unpin_vmos_ | std::views::reverse) {
+      if (id == buffer.vmo_id().value() && vmo->virt_addr != 0) {
+        return zx::ok(usb::MappedVmo{.addr = vmo->virt_addr, .size = vmo->size});
+      }
+    }
+
     PruneExpiredInFlightVmosLocked();
     for (auto rit = unregistered_in_flight_vmos_.rbegin();
          rit != unregistered_in_flight_vmos_.rend(); ++rit) {
@@ -437,6 +444,27 @@ uint64_t EndpointServer::GetTotalPinnedBytesLocked() const {
   }
   return total;
 }
+void EndpointServer::RecordInFlightVmosLocked() {
+  PruneExpiredInFlightVmosLocked();
+  for (const auto& [id, vmo] : registered_vmos_) {
+    if (vmo.use_count() > 1) {
+      unregistered_in_flight_vmos_.emplace_back(id, vmo);
+    }
+  }
+  for (const auto& [id, vmo] : deferred_unpin_vmos_) {
+    if (vmo.use_count() > 1) {
+      unregistered_in_flight_vmos_.emplace_back(id, vmo);
+    }
+  }
+}
+
+void EndpointServer::QuarantineRegisteredVmosLocked() {
+  for (auto& [id, vmo] : registered_vmos_) {
+    deferred_unpin_vmos_.emplace_back(id, std::move(vmo));
+  }
+  registered_vmos_.clear();
+}
+
 void EndpointServer::Connect(async_dispatcher_t* dispatcher,
                              fidl::ServerEnd<fendpoint::Endpoint> server_end) {
   std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> old_vmos;
@@ -469,6 +497,55 @@ void EndpointServer::Connect(async_dispatcher_t* dispatcher,
   }
 }
 
+zx_status_t EndpointServer::TryConnect(async_dispatcher_t* dispatcher,
+                                       fidl::ServerEnd<fendpoint::Endpoint> server_end) {
+  if (!server_end.is_valid()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  std::vector<fendpoint::Completion> stale_completions;
+  {
+    std::scoped_lock lock(lock_);
+    if (binding_ref_.has_value()) {
+      return ZX_ERR_ALREADY_BOUND;
+    }
+    stale_completions = std::exchange(completions_, {});
+    QuarantineRegisteredVmosLocked();
+    BindServerLocked(dispatcher, std::move(server_end));
+  }
+  return ZX_OK;
+}
+
+void EndpointServer::Disconnect(zx_status_t close_epitaph) {
+  std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> old_bindings;
+  std::vector<fendpoint::Completion> stale_completions;
+  {
+    std::scoped_lock lock(lock_);
+    old_bindings = TakeAllBindingsLocked(close_epitaph);
+    stale_completions = std::exchange(completions_, {});
+    QuarantineRegisteredVmosLocked();
+  }
+  for (auto& binding : old_bindings) {
+    binding.Close(close_epitaph);
+  }
+}
+
+void EndpointServer::UnpinDeferredVmos() {
+  std::vector<std::pair<frequest::VmoId, std::shared_ptr<RegisteredVmo>>> deferred_vmos;
+  {
+    std::scoped_lock lock(lock_);
+    PruneExpiredInFlightVmosLocked();
+    for (const auto& [id, vmo] : deferred_unpin_vmos_) {
+      ZX_DEBUG_ASSERT(total_pinned_bytes_ >= vmo->pinned_size);
+      total_pinned_bytes_ -= vmo->pinned_size;
+      if (vmo.use_count() > 1) {
+        unregistered_in_flight_vmos_.emplace_back(id, vmo);
+      }
+    }
+    deferred_vmos.swap(deferred_unpin_vmos_);
+  }
+  deferred_vmos.clear();
+}
+
 void EndpointServer::ReplaceBinding(async_dispatcher_t* dispatcher,
                                     fidl::ServerEnd<fendpoint::Endpoint> server_end,
                                     zx_status_t close_epitaph) {
@@ -493,23 +570,31 @@ void EndpointServer::OnUnbound(fidl::UnbindInfo info,
     return;
   }
   const bool is_unbinding = ScopedUnbinding::IsActiveFor(this);
+  const bool unpin_vmos = !HasPendingRequests();
   std::vector<fendpoint::Completion> completions;
   std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> registered_vmos;
+  std::vector<std::pair<frequest::VmoId, std::shared_ptr<RegisteredVmo>>> deferred_vmos;
   {
     std::scoped_lock lock(lock_);
     if (is_unbinding && (active_proxy_ != nullptr || binding_ref_.has_value())) {
       return;
     }
-    completions = std::move(completions_);
-    registered_vmos = TakeRegisteredVmosLocked();
+    completions = std::exchange(completions_, {});
+    if (unpin_vmos) {
+      RecordInFlightVmosLocked();
+      registered_vmos.swap(registered_vmos_);
+      deferred_vmos.swap(deferred_unpin_vmos_);
+      total_pinned_bytes_ = 0;
+    } else {
+      QuarantineRegisteredVmosLocked();
+    }
     RetireActiveBindingLocked();
   }
 
   SendCompletionsBatch(server_end, std::move(completions));
 
-  // Unregister VMOs (dropped when registered_vmos goes out of scope or when in-flight requests
-  // complete).
   registered_vmos.clear();
+  deferred_vmos.clear();
 
   if (info.is_user_initiated()) {
     return;
@@ -622,6 +707,8 @@ void EndpointServer::UnregisterVmos(UnregisterVmosRequest& request,
                                     UnregisterVmosCompleter::Sync& completer) {
   std::vector<zx_status_t> errors;
   std::vector<uint64_t> failed_vmo_ids;
+  const bool defer_unpin = HasPendingRequests();
+
   std::vector<std::shared_ptr<RegisteredVmo>> vmos_to_unmap;
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -633,12 +720,16 @@ void EndpointServer::UnregisterVmos(UnregisterVmosRequest& request,
         errors.emplace_back(ZX_ERR_NOT_FOUND);
         continue;
       }
-      ZX_DEBUG_ASSERT(total_pinned_bytes_ >= registered_vmo.mapped()->pinned_size);
-      total_pinned_bytes_ -= registered_vmo.mapped()->pinned_size;
-      if (registered_vmo.mapped().use_count() > 1) {
-        unregistered_in_flight_vmos_.emplace_back(id, registered_vmo.mapped());
+      if (defer_unpin) {
+        deferred_unpin_vmos_.emplace_back(id, std::move(registered_vmo.mapped()));
+      } else {
+        ZX_DEBUG_ASSERT(total_pinned_bytes_ >= registered_vmo.mapped()->pinned_size);
+        total_pinned_bytes_ -= registered_vmo.mapped()->pinned_size;
+        if (registered_vmo.mapped().use_count() > 1) {
+          unregistered_in_flight_vmos_.emplace_back(id, registered_vmo.mapped());
+        }
+        vmos_to_unmap.push_back(std::move(registered_vmo.mapped()));
       }
-      vmos_to_unmap.push_back(std::move(registered_vmo.mapped()));
     }
   }
   vmos_to_unmap.clear();
@@ -709,11 +800,13 @@ void EndpointServer::TagRequestLocked(usb::FidlRequest& request) const {
 EndpointServer::~EndpointServer() {
   std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> bindings;
   std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> vmos;
+  std::vector<std::pair<frequest::VmoId, std::shared_ptr<RegisteredVmo>>> deferred_vmos;
   {
     std::scoped_lock lock(lock_);
     bindings = TakeAllBindingsLocked(ZX_ERR_PEER_CLOSED);
     completions_.clear();
     vmos = std::exchange(registered_vmos_, {});
+    deferred_vmos = std::exchange(deferred_unpin_vmos_, {});
     total_pinned_bytes_ = 0;
   }
   for (auto& binding : bindings) {

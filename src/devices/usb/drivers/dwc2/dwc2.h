@@ -156,7 +156,7 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
     }
 
     void QueueRequest(usb::FidlRequest request);
-    void CancelAll();
+    bool CancelAll();
 
     // Requests waiting to be processed.
     std::queue<usb::RequestVariant> queued_reqs __TA_GUARDED(lock);
@@ -232,6 +232,9 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
   }
 
   inline fdf::MmioBuffer* get_mmio() { return &*mmio_; }
+
+  // Halts any active transfer on |ep|, drains queued requests, and unpins deferred VMOs when idle.
+  void CancelAndUnpinEndpoint(Endpoint& ep);
 
   // Used for debugging.
   void dump_regs();

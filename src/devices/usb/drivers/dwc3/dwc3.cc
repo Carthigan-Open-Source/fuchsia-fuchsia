@@ -1403,8 +1403,9 @@ void Dwc3::ConnectToEndpoint(ConnectToEndpointRequest& request,
     return;
   }
 
-  uep->server->Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(request.ep()));
-  completer.Reply(fit::ok());
+  zx_status_t status = uep->server->TryConnect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                               std::move(request.ep()));
+  completer.Reply(zx::make_result(status));
 }
 
 void Dwc3::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
