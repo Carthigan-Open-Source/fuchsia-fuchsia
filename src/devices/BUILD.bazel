@@ -37,6 +37,7 @@ test_suite(
         "//src/devices/block/bin/ufsutil:tests",
         "//src/devices/block/drivers/nvme:tests",
         "//src/devices/block/lib/common:tests",
+        "//src/devices/block/lib/scsi/tests",
         "//src/devices/block/tests/rpmb-integration-test:tests",
         "//src/devices/board/lib/dml-config:tests",
         "//src/devices/clock/lib/clocktree/tests:clocktree_test",
