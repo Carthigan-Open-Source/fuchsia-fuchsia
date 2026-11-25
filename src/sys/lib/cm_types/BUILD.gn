@@ -2,15 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
-fuchsia_unittest_package("cm_types_tests") {
-  deps = [ ":cm_types_test" ]
-  test_specs = {
-  }
-}
-
 group("tests") {
   testonly = true
   deps = [ ":cm_types_tests" ]
@@ -69,4 +60,10 @@ rustc_library("cm_types") {
   } else {
     deps += [ "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common" ]
   }
+}
+
+fuchsia_unittest_package("cm_types_tests") {
+  package_name = "cm_types_tests-gn"
+  component_name = "cm_types_tests"
+  deps = [ ":cm_types_test" ]
 }

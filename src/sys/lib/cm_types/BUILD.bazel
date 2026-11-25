@@ -2,9 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":cm_types_tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
 
 rustc_library(
     name = "cm_types",
@@ -34,4 +41,9 @@ rustc_library(
             "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
         ],
     }),
+)
+
+fx_unittest_package(
+    name = "cm_types_tests",
+    unit_tests = [":cm_types_test"],
 )

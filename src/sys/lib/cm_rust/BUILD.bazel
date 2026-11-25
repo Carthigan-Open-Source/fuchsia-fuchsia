@@ -3,10 +3,24 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_proc_macro.bzl", "rustc_proc_macro")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":cm_rust_tests"],
+    visibility = ["//src/sys:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":cm_rust_host_test"],
+    visibility = ["//src/sys:__pkg__"],
+)
 
 rustc_library(
     name = "cm_rust",
@@ -80,4 +94,14 @@ rustc_proc_macro(
         "//third_party/rust_crates/vendor:quote",
         "//third_party/rust_crates/vendor:syn",
     ],
+)
+
+wrap_host_rust_test(
+    name = "cm_rust_host_test",
+    binary_name = "cm_rust_test",
+)
+
+fx_unittest_package(
+    name = "cm_rust_tests",
+    unit_tests = [":cm_rust_test"],
 )

@@ -7,6 +7,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "host_tests",
     tests = [
+        "//src/sys/lib/cm_rust:host_tests",
         "//src/sys/run_test_suite/directory:directory_host_test",
     ],
 )
@@ -26,6 +27,9 @@ test_suite(
         "//src/sys/fuzzing/registry:fuzz-registry-unittests",
         "//src/sys/fuzzing/registry/tests:registry-integration-tests",
         "//src/sys/instrumentation_data_processor:instrumentation_data_processor_tests",
+        "//src/sys/lib/cm_fidl_validator:tests",
+        "//src/sys/lib/cm_rust:tests",
+        "//src/sys/lib/cm_types:tests",
         "//src/sys/lib/component_debug:component_debug_unittests",
         "//src/sys/lib/component_debug/tests",
         "//src/sys/lib/elf_runner:tests",
