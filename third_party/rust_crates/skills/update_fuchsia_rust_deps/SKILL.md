@@ -38,7 +38,7 @@ and
 1.  **Run `fx rust-3p-outdated`:**
 
     ```posix-terminal
-    .jiri_root/bin/fx rust-3p-outdated
+    ./scripts/fx rust-3p-outdated
     ```
 
 2.  **Cross-reference with `//third_party/rust_crates/Cargo.toml`:** Classify
@@ -60,8 +60,10 @@ and
       - **Fork (`forks/<crate>`):** In-tree patched copy whose code diverges
         from upstream, usually because of Fuchsia-specific patches or pull
         requests that have not been included in an upstream release yet.
-      - **Ask-to-patch (`ask2patch/<crate>`):** Crates requiring a policy
-        exception to modify.
+      - **Ask-to-patch (`ask2patch/<crate>`):** Crates outside Google's upstream
+        patching policy (contributing patches upstream requires OSRB approval;
+        kept unmodified locally; see
+        `//third_party/rust_crates/ask2patch/README.md`).
 
 3.  **Apply standard filtering rules:**
 
@@ -156,12 +158,11 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
       any version-pinned `crate.annotation(version = "<old_version>", ...)` or
       versioned dependency paths
       (`//third_party/rust_crates/vendor/<crate>-<ver>`).
-  4.  Check
-      `tools/check-licenses/assets/configs/policy_exceptions/AllLicenseTextsMustBeRecognized/rust_crates.json`
-      for any hardcoded path referencing
-      `third_party/rust_crates/vendor/<crate>-<old_version>/...` (such as
-      `hyper-rustls` or `rustls-native-certs`) and update it to `<new_version>`
-      so `check_licenses` (`static-checks-internal`) passes in CQ.
+  4.  Check `tools/check-licenses/assets/configs/policy_exceptions/` (for
+      example, `AllLicenseTextsMustBeRecognized/rust_crates.json` and
+      `readme_fuchsia_missing_fields_burndown/`) for any hardcoded path
+      referencing `third_party/rust_crates/vendor/<crate>-<old_version>/...` or
+      a removed fork, and update it so `check_licenses` passes in CQ.
 
 - **Lock the target version in `Cargo.lock` first:**
 
@@ -183,14 +184,14 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
   (for example, an upstream point release that pins an older version of a
   transitive dependency). If an update downgrades another crate that was already
   updated in tree, abort the update, comment on the tracking bug, and reset the
-  branch.
+  working tree (`git reset --hard JIRI_HEAD`).
 
 - **If an `empty/` stub crate needs updating:**
 
   If Cargo resolution fails because a new version requires a newer version of an
   `empty/<stub>` crate, update `version = "<new_stub_version>"` in
-  `third_party/rust_crates/empty/<stub>/Cargo.toml` (or add a new stub if
-  multiple major versions coexist).
+  `third_party/rust_crates/empty/<stub>/Cargo.toml` (or add a new stub following
+  Step 6.1 if multiple major versions coexist).
 
 #### Step 4: Audit crate diffs for supply-chain security risks (Mandatory)
 
@@ -303,7 +304,7 @@ last 14 days, pass `--no-min-publish-age` so `cargo-gnaw` does not reject the
 existing crate):
 
 ```posix-terminal
-.jiri_root/bin/fx update-rustc-third-party --no-min-publish-age
+./scripts/fx update-rustc-third-party --no-min-publish-age
 ```
 
 What this script does:
@@ -338,14 +339,117 @@ git status --short
   `third_party/rust_crates/vendor/<crate>-<old>/` is deleted and
   `third_party/rust_crates/vendor/<crate>-<new>/` is untracked, with its
   `OWNERS` file automatically copied from `<crate>-<old>/OWNERS`.
-- **Brand-new transitive dependency (`??` new crate with no prior version):** If
-  a completely new crate `<new_crate>-<ver>` appears in `vendor/` (which had no
-  prior `<new_crate>-*` directory in `vendor/` and therefore has no `OWNERS`
-  file in `vendor/<new_crate>-<ver>/`), or if a crate changes its license to an
-  unapproved license, **stop before uploading to Gerrit**. New third-party
-  crates require Open-Source Review Board (OSRB) approval and an `OWNERS` file.
-  Comment on the tracking bug, reset the working tree, and skip uploading to
-  Gerrit unless explicitly instructed after OSRB approval.
+- **Brand-new transitive dependency (`??` new crate with no prior version) or
+  license change:** If a completely new crate `<new_crate>-<ver>` appears in
+  `vendor/` (with no prior `<new_crate>-*` directory and therefore no `OWNERS`
+  file), or if an upgraded crate changes its declared license (any license
+  change, even between approved licenses such as `MIT` to `BSD-3-Clause`,
+  requires OSRB approval per
+  `//docs/development/languages/rust/external_crates.md` and
+  `//docs/contribute/governance/policy/osrb-process.md`), **do not upload to
+  Gerrit yet**. Follow this sequence:
+
+  1.  **Check whether a new dependency can be avoided cleanly without OSRB:**
+      - **Unused optional or target-OS feature:** Check if `<new_crate>` is
+        optional and only pulled in by an obsolete or unused feature enabled on
+        the parent crate in `third_party/rust_crates/Cargo.toml` (for example, a
+        macOS-only feature on a Linux/Fuchsia-only crate). Dropping the unused
+        feature avoids pulling in `<new_crate>`.
+      - **Unused `[build-dependencies]` crate:** If `<new_crate>` is strictly in
+        `[build-dependencies]` (never `[dependencies]`) on a crate whose
+        `build.rs` does not execute in GN or Bazel (`[gn.package.<crate>]` plus
+        `gen_build_script = False` in `crate_annotation_overwrites.bzl`), stub
+        it out instead of vendoring it:
+        1.  Create `third_party/rust_crates/empty/<new_crate>/` containing
+            `Cargo.toml`, `src/lib.rs`, and `OWNERS`.
+        2.  Add `<new_crate> = { path = "empty/<new_crate>" }` under
+            `[patch.crates-io]` in `third_party/rust_crates/Cargo.toml`.
+        3.  Re-run `./scripts/fx update-rustc-third-party` (passing
+            `--no-min-publish-age` if needed per Step 5).
+        4.  Add the required `AllProjectsMustHaveALicense` exception under
+            `tools/check-licenses/assets/configs/policy_exceptions/AllProjectsMustHaveALicense/`
+            (in `rust_crates.json` or a crate-specific JSON file, since
+            `tools/check-licenses` treats each `empty/` subdirectory without
+            license files as an unlicensed project) and verify with
+            `./scripts/fx check-licenses validate`.
+
+  2.  **If OSRB approval is required, collect metadata first, then reset:**
+      - **Before resetting the working tree** (while updated `Cargo.lock` and
+        `vendor/<new_crate>-<ver>/.cargo_vcs_info.json` are still present):
+        - Determine the usage scope from `third_party/rust_crates/Cargo.toml`:
+          `Production Use` if reachable from `[dependencies]`,
+          `[target.'cfg(target_os = "fuchsia")'.dependencies]`, or
+          `[target.'cfg(kernel)'.dependencies]`; `Development Use` if reachable
+          only from `[target.'cfg(not(target_os = "fuchsia"))'.dependencies]`.
+        - Compare the vendored `.crate` archive against the upstream Git tree at
+          `.cargo_vcs_info.json`'s `sha1` to note whether any upstream files are
+          excluded when vendoring (per
+          `//docs/development/languages/rust/external_crates.md`).
+      - Comment on the tracking bug, check `git status --short` to ensure no
+        unrelated files are present, reset the dirty working tree and untracked
+        `vendor/` files (`git reset --hard JIRI_HEAD && git clean -fd`), and
+        **do not** push a CL or WIP change to Gerrit prior to OSRB approval.
+      - For new crates, run `fx host-tool cargo-osrb` (see
+        `//tools/cargo-osrb/README.md`) against the clean `JIRI_HEAD`
+        `Cargo.lock` (or pass `--approved-lockfile` pointing to `JIRI_HEAD`'s
+        `Cargo.lock`, since `cargo-osrb` treats every crate present in
+        `third_party/rust_crates/Cargo.lock` as already approved): pass `-u
+        "Production Use"` when applicable, match the parent crate's feature
+        flags (`--no-default-features` / `--features`, since `--crate
+        <crate>@<new_version>` otherwise evaluates default features in a
+        synthetic manifest without `[patch.crates-io]`), and add
+        `--include-build-dependencies` if checking build deps. For license
+        changes on a crate already in `Cargo.lock`, draft the OSRB block
+        directly from the crate's `Cargo.toml` and upstream license URLs.
+      - Because component `1477857` (`Public Trackers > Fuchsia > OSRB`,
+        template `1911599`) is a public tracker where non-OSRB contributors lack
+        `Edit Issues` permission for CLI creation (`issues mutate create`) and
+        external-visibility issues are redacted in CLI reads (`issues
+        readonly`), generate a pre-filled IssueTracker URL
+        (`https://issuetracker.google.com/issues/new?component=1477857&template=1911599&title=...&description=...`
+        with `Assignee` left blank) alongside the raw text block for the user to
+        submit, and ask the user for the resulting OSRB Bug ID and approval
+        comments once reviewed.
+
+  3.  **Apply OSRB approval and any conditions before uploading:**
+      - Do not alter existing copyright notices or license file texts (per
+        `//docs/contribute/governance/policy/open-source-licensing-policies.md`).
+      - **Standard or single-license-selected unmodified crate (`vendor/`):**
+        Create `third_party/rust_crates/vendor/<new_crate>-<ver>/OWNERS`
+        directly (note: bare `fx update-3p-owners` updates nothing without
+        `--rust-metadata <FUCHSIA_BUILD_DIR>/rustlang/3p-crates-metadata.json
+        --skip-rustc-3p-update`, and still skips brand-new crates lacking an
+        override in `//third_party/owners.toml`). If OSRB selects one license
+        from a multi-licensed crate without requiring file removal, keep the
+        unmodified crate in `vendor/` and set `license_files =
+        ["<chosen_license_file>"]` under `[gn.package.<new_crate>."<ver>"]` in
+        `third_party/rust_crates/Cargo.toml`.
+      - **Upstream patching restriction (`ask2patch/`):** If OSRB directs
+        placing an **unmodified** crate in
+        `third_party/rust_crates/ask2patch/<new_crate>/` (crates outside
+        Google's upstream patching policy; do not delete license files or modify
+        upstream files beyond adding `#![allow(warnings)]` in `lib.rs`, per
+        `//third_party/rust_crates/ask2patch/README.md`), add `OWNERS` and
+        register `<new_crate> = { path = "ask2patch/<new_crate>" }` under
+        `[patch.crates-io]`. Note that `postprocess_crates_vendor.py` only scans
+        `vendor/`, `forks/`, and `intree/` (not `ask2patch/`), so
+        `license_files` overrides are not auto-applied to
+        `ask2patch/<new_crate>/BUILD.bazel`.
+      - **Local edits or subset-of-files imports (`forks/`):** If OSRB
+        explicitly requires importing a subset of files (for example, omitting
+        incompatible optional files) or making local modifications (see
+        `//docs/development/languages/rust/external_crates.md` and
+        `//third_party/rust_crates/forks/README.md`), place the crate in
+        `third_party/rust_crates/forks/<new_crate>/` with `OWNERS` and a
+        `README.fuchsia` documenting the changes (and any upstream patching
+        policy restriction), register `<new_crate> = { path =
+        "forks/<new_crate>" }` under `[patch.crates-io]`, and set
+        `license_files` under `[gn.package.<new_crate>."<ver>"]` if selecting
+        one license.
+      - Re-run `./scripts/fx update-rustc-third-party` (with
+        `--no-min-publish-age` if needed per Step 5) and verify compliance with
+        `./scripts/fx check-licenses validate` and `./scripts/fx lint` (which
+        runs SHAC `check_licenses` on affected files).
 
 ---
 
@@ -409,14 +513,14 @@ sequential staged releases:
       pointing to the `vendor/google` (`turquoise-internal`) Change-Id:
 
         ```
-        Depends-On: turquoise-internal:$Commit-Id
+        Depends-On: turquoise-internal:<Change-Id>
         ```
 
     * In the **`vendor/google`** commit message, add a `Depends-On` footer
       pointing to the `fuchsia.git` Change-Id:
 
         ```
-        Depends-On: fuchsia:$Commit-Id
+        Depends-On: fuchsia:<Change-Id>
         ```
 
 4.  **Land via Fuchsia CQ**: Gerrit and Fuchsia CQ will test both CLs together
@@ -437,8 +541,8 @@ temporarily pinned:
       and sibling crates (`sec1`, `pkcs1`) that share foundational types (`der`,
       `spki`), mixing versions across those crates will cause trait bound errors
       (`Decode`, `Encode`). Ensure either:
-        * The sub-repository remains on the legacy versioned target
-          (`//third_party/rust_crates:pkcs8-0.10.2`) until all sibling
+        * The sub-repository remains on the legacy major-version group
+          (`//third_party/rust_crates:pkcs8-0.10`) until all sibling
           cryptographic crates in that component can be migrated to the new
           foundational stack together, OR
         * When migrating off the legacy pin, update all top-level
@@ -472,7 +576,7 @@ temporarily pinned:
 
 3.  **5-CL Sequential Rollout Workflow**:
     * **Reference**: For guidance on managing these CLs, see the
-      [split_fuchsia_rust_dep_updates](../split_fuchsia_rust_dep_updates/SKILL.md)
+      [`split-fuchsia-rust-dep-updates`](../split_fuchsia_rust_dep_updates/SKILL.md)
       skill.
     * **CL 1 (`fuchsia.git`) - Define Legacy GN Groups**:
         * Add the structured `groups` block above to
@@ -569,8 +673,12 @@ This patch:
 ```
 
 For single-crate updates (following `fxr/1909814`), include the `Fixed:
-<bug_id>` and `Test: fx build` footers and validate with
-`commit_msg_checker.py`:
+<bug_id>` and `Test: fx build` footers. Whenever the update includes an
+OSRB-approved new crate or license change, **always** record the OSRB Bug ID in
+both the commit body bullet (for example, `* Adds <new_crate> <ver> (OSRB
+https://fxbug.dev/<osrb_bug_id>)`) and a `Bug: <osrb_bug_id>` footer alongside
+`Fixed: <bug_id>` (using `Bug:` so Gerrit links the OSRB issue without closing
+it). Validate with `commit_msg_checker.py`:
 
 ```posix-terminal
 ./scripts/fuchsia-vendored-python scripts/shac/commit_msg_checker.py \
@@ -581,7 +689,7 @@ git commit -F <scratch_file> && rm -f <scratch_file>
 ### Splitting Commits
 
 * **Delegate to `split-fuchsia-rust-dep-updates` Skill**: Refer to
-  [`third_party/rust_crates/skills/split_fuchsia_rust_dep_updates/SKILL.md`](../split_fuchsia_rust_dep_updates/SKILL.md)
+  [`split-fuchsia-rust-dep-updates`](../split_fuchsia_rust_dep_updates/SKILL.md)
 * That skill automates splitting your update commit into:
     1.  **Commit 1 (Pure copies & moves)**: Git recognizes these as 100%
         similar, making the Gerrit diff clean.
@@ -592,8 +700,8 @@ git commit -F <scratch_file> && rm -f <scratch_file>
 
 ### Uploading & Rebasing When Multiple CLs Are in Flight
 
-1.  **Upload to Gerrit (only if no new OSRB dependency was pulled in and the
-    Step 4 supply-chain audit passed):**
+1.  **Upload to Gerrit (only after the Step 4 supply-chain audit passed and any
+    new OSRB dependency or license change has received OSRB approval):**
 
     ```posix-terminal
     git push origin HEAD:refs/for/main%l=Commit-Queue+1
