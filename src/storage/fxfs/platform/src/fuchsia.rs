@@ -25,6 +25,8 @@ pub mod volume;
 pub mod volumes_directory;
 
 #[cfg(test)]
+mod full_disk;
+#[cfg(test)]
 mod inline_encryption;
 
 #[cfg(any(test, feature = "testing"))]
