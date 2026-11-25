@@ -279,6 +279,9 @@
                 "ExecTest.FromSiblingThread",
                 "ExecTest.WithSiblingThread",
 
+                // TODO(https://fxbug.dev/590202486): Package exec_large_stack_workload runfile.
+                "ExecTest.UnlimitedStackRlimit",
+
                 // exec_binary_test
                 //
                 // These tests exec an ELF with a load address of 0x40000,
@@ -699,6 +702,9 @@
 
                 // TODO(https://fxbug.dev/572923325): Report PF_EXITING in /proc/[pid]/stat flags for zombie tasks.
                 "ProcPidStatTest.ZombieIsExiting",
+
+                // TODO(https://fxbug.dev/590202840): Enforce ptrace read access on fdinfo files and return EACCES on write access.
+                "ProcPidFdInfo.DifferentUser",
 
                 // TODO(https://fxbug.dev/572922747): Implement /proc/sys/fs/file-nr and /proc/sys/fs/file-max.
                 "ProcSysFsFileNr.TracksOpenFiles",
