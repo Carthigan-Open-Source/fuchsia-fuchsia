@@ -3,21 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-import("//sdk/ctf/build/ctf.gni")
-
-fuchsia_component("pkgdir-tests-component") {
-  component_name = "default"
-  testonly = true
-  manifest = "meta/pkgdir-integration-test.cml"
-  deps = [ ":pkgdir_integration_test" ]
-}
-
-ctf_fuchsia_package("pkgdir-tests") {
-  package_name = "pkgdir-tests"
-  testonly = true
-  deps = [ ":pkgdir-tests-component" ]
-}
 
 fuchsia_component("test-root") {
   testonly = true
@@ -117,4 +102,22 @@ rustc_test("pkgdir_integration_test") {
     "//third_party/rust_crates:itertools",
     "//third_party/rust_crates:pretty_assertions",
   ]
+}
+
+fuchsia_component_manifest("pkgdir-tests-component_manifest") {
+  testonly = true
+  component_name = "default"
+  manifest = "meta/pkgdir-integration-test.cml"
+}
+
+fuchsia_component("pkgdir-tests-component") {
+  testonly = true
+  cm_label = ":pkgdir-tests-component_manifest"
+  deps = [ ":pkgdir_integration_test" ]
+}
+
+ctf_fuchsia_package("pkgdir-tests") {
+  testonly = true
+  package_name = "pkgdir-tests"
+  deps = [ ":pkgdir-tests-component" ]
 }

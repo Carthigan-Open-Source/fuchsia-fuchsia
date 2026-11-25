@@ -2,7 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -31,4 +38,36 @@ rustc_test(
         "//third_party/rust_crates/vendor:itertools",
         "//third_party/rust_crates/vendor:pretty_assertions",
     ],
+)
+
+fx_packaged_binary(
+    name = "pkgdir_integration_test_packaged",
+    testonly = True,
+    binary = ":pkgdir_integration_test",
+    binary_name = "pkgdir_integration_test",
+)
+
+fx_component_manifest(
+    name = "pkgdir-tests-component_manifest",
+    testonly = True,
+    component_name = "default",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/pkgdir-integration-test.cml",
+)
+
+fx_component(
+    name = "pkgdir-tests-component",
+    testonly = True,
+    compiled_manifest = ":pkgdir-tests-component_manifest",
+    deps = [":pkgdir_integration_test_packaged"],
+)
+
+ctf_fx_package(
+    name = "pkgdir-tests",
+    testonly = True,
+    components = [":pkgdir-tests-component"],
 )
