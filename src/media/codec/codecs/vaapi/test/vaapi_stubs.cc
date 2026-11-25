@@ -39,6 +39,17 @@ struct Dimensions {
 // destination bounds checks in UploadVideoFrameToSurface().
 std::map<VASurfaceID, Dimensions> surface_dimensions;
 
+// Use disjoint bit-tagged ID ranges for configs and contexts (and distinct from
+// small VAProfile enum values) so stubs catch config/context/profile mix-ups
+// without colliding across long fuzzer runs.
+constexpr uint32_t kConfigIdTag = 0x10000000u;
+constexpr uint32_t kContextIdTag = 0x20000000u;
+constexpr uint32_t kIdSeqMask = 0x0FFFFFFFu;
+std::set<VAConfigID> active_configs;
+std::set<VAContextID> active_contexts;
+uint32_t next_config_seq = 1;
+uint32_t next_context_seq = 1;
+
 }  // namespace
 
 struct FakeBuffer {
@@ -96,11 +107,18 @@ VAStatus vaGetConfigAttributes(VADisplay dpy, VAProfile profile, VAEntrypoint en
   return VA_STATUS_SUCCESS;
 }
 VAStatus vaDestroyConfig(VADisplay dpy, VAConfigID config_id) {
-  return VA_STATUS_ERROR_FLAG_NOT_SUPPORTED;
+  EXPECT_EQ(1u, active_configs.erase(config_id))
+      << "vaDestroyConfig with unknown config_id " << config_id;
+  return VA_STATUS_SUCCESS;
 }
 VAStatus vaCreateConfig(VADisplay dpy, VAProfile profile, VAEntrypoint entrypoint,
                         VAConfigAttrib *attrib_list, int num_attribs, VAConfigID *config_id) {
-  *config_id = 1;
+  if (vaCreateConfigReturn == VA_STATUS_SUCCESS) {
+    *config_id = kConfigIdTag | (next_config_seq++ & kIdSeqMask);
+    active_configs.insert(*config_id);
+  } else {
+    *config_id = VA_INVALID_ID;
+  }
   return vaCreateConfigReturn;
 }
 int vaMaxNumConfigAttributes(VADisplay dpy) { return 6; }
@@ -116,6 +134,11 @@ VAStatus vaQueryConfigAttributes(VADisplay dpy, VAConfigID config_id, VAProfile 
 }
 VAStatus vaQuerySurfaceAttributes(VADisplay dpy, VAConfigID config, VASurfaceAttrib *attrib_list,
                                   unsigned int *num_attribs) {
+  EXPECT_EQ(1u, active_configs.count(config))
+      << "vaQuerySurfaceAttributes with invalid config_id " << config;
+  if (active_configs.count(config) == 0) {
+    return VA_STATUS_ERROR_INVALID_CONFIG;
+  }
   if (attrib_list != nullptr) {
     attrib_list[0] = {.type = VASurfaceAttribMinWidth, .value = {.value = {.i = 16}}};
     attrib_list[1] = {.type = VASurfaceAttribMaxWidth, .value = {.value = {.i = 3840}}};
@@ -168,10 +191,21 @@ VAStatus vaDestroySurfaces(VADisplay dpy, VASurfaceID *surfaces, int num_surface
 VAStatus vaCreateContext(VADisplay dpy, VAConfigID config_id, int picture_width, int picture_height,
                          int flag, VASurfaceID *render_targets, int num_render_targets,
                          VAContextID *context) {
-  *context = 1;
+  if (vaCreateContextReturn == VA_STATUS_SUCCESS) {
+    EXPECT_EQ(1u, active_configs.count(config_id))
+        << "vaCreateContext with invalid config_id " << config_id;
+    *context = kContextIdTag | (next_context_seq++ & kIdSeqMask);
+    active_contexts.insert(*context);
+  } else {
+    *context = VA_INVALID_ID;
+  }
   return vaCreateContextReturn;
 }
-VAStatus vaDestroyContext(VADisplay dpy, VAContextID context) { return VA_STATUS_SUCCESS; }
+VAStatus vaDestroyContext(VADisplay dpy, VAContextID context) {
+  EXPECT_EQ(1u, active_contexts.erase(context))
+      << "vaDestroyContext with unknown context " << context;
+  return VA_STATUS_SUCCESS;
+}
 VAStatus vaBeginPicture(VADisplay dpy, VAContextID context, VASurfaceID render_target) {
   return VA_STATUS_SUCCESS;
 }

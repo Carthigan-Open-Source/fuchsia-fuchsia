@@ -214,7 +214,7 @@ std::optional<ProfileDescription> GetProfileDescription(
     FX_LOG_KV(ERROR, "vaCreateConfig failed", FX_KV("error_str", vaErrorStr(status)));
     return std::nullopt;
   }
-  ScopedContextID scoped_context(config_id);
+  ScopedConfigID scoped_config(config_id);
 
   unsigned int num_attribs = 0;
   status = vaQuerySurfaceAttributes(display, config_id, nullptr, &num_attribs);
@@ -224,7 +224,7 @@ std::optional<ProfileDescription> GetProfileDescription(
   }
 
   std::vector<VASurfaceAttrib> attrib_list(safemath::checked_cast<size_t>(num_attribs));
-  status = vaQuerySurfaceAttributes(display, profile, attrib_list.data(), &num_attribs);
+  status = vaQuerySurfaceAttributes(display, config_id, attrib_list.data(), &num_attribs);
   if (status != VA_STATUS_SUCCESS) {
     FX_LOG_KV(ERROR, "vaQuerySurfaceAttributes failed", FX_KV("error_str", vaErrorStr(status)));
     return std::nullopt;
