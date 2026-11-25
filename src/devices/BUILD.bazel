@@ -50,6 +50,7 @@ test_suite(
         "//src/devices/pci/bin/lspci:lspci-tests",
         "//src/devices/power/bin/batteryutil:tests",
         "//src/devices/power/bin/odpm-util:tests",
+        "//src/devices/power/bin/power-stats-util:tests",
         "//src/devices/radar/bin/radar-proxy:tests",
         "//src/devices/radar/bin/radarutil:radarutil-test",
         "//src/devices/radar/lib/vmo-manager:vmo-manager-test",
