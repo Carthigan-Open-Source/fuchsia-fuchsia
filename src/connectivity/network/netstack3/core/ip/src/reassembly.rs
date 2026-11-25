@@ -205,8 +205,17 @@ impl<I: IpExt + ReassemblyIpExt, BC: FragmentBindingsContext, CC: FragmentContex
     where
         I::Packet<B>: FragmentablePacket,
     {
+        // Check if `packet` is actually fragmented. We know it is not
+        // fragmented if the fragment offset is 0 (contains first fragment) and
+        // we have no more fragments. This means the first fragment is the only
+        // fragment, implying we have a full packet.
+        let (id, offset, m_flag) = packet.fragment_data();
+        if offset == 0 && !m_flag {
+            return FragmentProcessingState::NotNeeded(packet);
+        }
+
         self.with_state_mut(|cache| {
-            let (res, timer_action) = cache.process_fragment(packet);
+            let (res, timer_action) = cache.process_fragment(packet, id, offset, m_flag);
 
             if let Some(timer_action) = timer_action {
                 match timer_action {
@@ -548,31 +557,16 @@ enum CacheTimerAction<I: ReassemblyIpExt> {
 }
 
 impl<I: ReassemblyIpExt, BT: FragmentBindingsTypes> IpPacketFragmentCache<I, BT> {
-    /// Attempts to process a packet fragment.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the packet has no fragment data.
+    /// Attempts to process a packet fragment with the given fragment data.
     fn process_fragment<B: SplitByteSlice>(
         &mut self,
         packet: I::Packet<B>,
-    ) -> (FragmentProcessingState<I, B>, Option<CacheTimerAction<I>>)
-    where
-        I::Packet<B>: FragmentablePacket,
-    {
+        id: u32,
+        offset: u16,
+        m_flag: bool,
+    ) -> (FragmentProcessingState<I, B>, Option<CacheTimerAction<I>>) {
         if self.above_capacity() {
             return (FragmentProcessingState::OutOfMemory, None);
-        }
-
-        // Get the fragment data.
-        let (id, offset, m_flag) = packet.fragment_data();
-
-        // Check if `packet` is actually fragmented. We know it is not
-        // fragmented if the fragment offset is 0 (contains first fragment) and
-        // we have no more fragments. This means the first fragment is the only
-        // fragment, implying we have a full packet.
-        if offset == 0 && !m_flag {
-            return (FragmentProcessingState::NotNeeded(packet), None);
         }
 
         // Make sure packet's body isn't empty. Since at this point we know that
@@ -1049,6 +1043,9 @@ mod tests {
         /// The packet fragment is invalid.
         Invalid,
 
+        /// The packet is not fragmented (or is an IPv6 atomic fragment).
+        NotNeeded,
+
         /// The Cache is full.
         OutOfMemory,
     }
@@ -1141,7 +1138,7 @@ mod tests {
         let body = generate_body_fragment(id, offset, size_bytes);
 
         let mut buffer = builder
-            .wrap_body(Buf::new(body, ..))
+            .wrap_body(Buf::new(body.clone(), ..))
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .unwrap();
         let packet = buffer.parse::<Ipv4Packet<_>>().unwrap();
@@ -1162,6 +1159,12 @@ mod tests {
             }
             ExpectedResult::Invalid => {
                 assert_matches!(actual_result, FragmentProcessingState::InvalidFragment);
+            }
+            ExpectedResult::NotNeeded => {
+                assert_matches!(
+                    actual_result,
+                    FragmentProcessingState::NotNeeded(packet) if packet.body() == body.as_slice()
+                );
             }
             ExpectedResult::OutOfMemory => {
                 assert_matches!(actual_result, FragmentProcessingState::OutOfMemory);
@@ -1188,7 +1191,7 @@ mod tests {
         let body = generate_body_fragment(id, offset, size_bytes);
 
         let mut buffer = builder
-            .wrap_body(Buf::new(body, ..))
+            .wrap_body(Buf::new(body.clone(), ..))
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .unwrap();
         let packet = buffer.parse::<Ipv6Packet<_>>().unwrap();
@@ -1209,6 +1212,12 @@ mod tests {
             }
             ExpectedResult::Invalid => {
                 assert_matches!(actual_result, FragmentProcessingState::InvalidFragment);
+            }
+            ExpectedResult::NotNeeded => {
+                assert_matches!(
+                    actual_result,
+                    FragmentProcessingState::NotNeeded(packet) if packet.body() == body.as_slice()
+                );
             }
             ExpectedResult::OutOfMemory => {
                 assert_matches!(actual_result, FragmentProcessingState::OutOfMemory);
@@ -1755,6 +1764,14 @@ mod tests {
             FragmentSpec { id, offset: 0, size, m_flag: true },
             ExpectedResult::OutOfMemory,
         );
+        // Unfragmented packets (and IPv6 atomic fragments) must bypass the
+        // cache even when data capacity is exceeded.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id, offset: 0, size, m_flag: false },
+            ExpectedResult::NotNeeded,
+        );
         validate_size(&core_ctx.state.cache);
 
         // Trigger the timers, which clears the cache.
@@ -1797,6 +1814,21 @@ mod tests {
             FragmentSpec { id: MAX_KEYS, offset: 0, size: 1, m_flag: true },
             ExpectedResult::OutOfMemory,
         );
+        // Unfragmented packets (and IPv6 atomic fragments) must bypass the
+        // cache regardless of whether their ID matches a cached entry.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: MAX_KEYS, offset: 0, size: 1, m_flag: false },
+            ExpectedResult::NotNeeded,
+        );
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: 0, offset: 0, size: 1, m_flag: false },
+            ExpectedResult::NotNeeded,
+        );
+        assert_eq!(core_ctx.state.cache.cache.len(), usize::from(MAX_KEYS));
 
         // Trigger the timers, which clears the cache.
         let _timers = bindings_ctx
@@ -1837,6 +1869,14 @@ mod tests {
             &mut bindings_ctx,
             FragmentSpec { id: 0, offset: MAX_FRAGMENTS, size: 1, m_flag: true },
             ExpectedResult::OutOfMemory,
+        );
+        // Unfragmented packets (and IPv6 atomic fragments) must bypass the
+        // cache even when fragment count capacity is exceeded.
+        I::process_ip_fragment(
+            &mut core_ctx,
+            &mut bindings_ctx,
+            FragmentSpec { id: 1, offset: 0, size: 1, m_flag: false },
+            ExpectedResult::NotNeeded,
         );
 
         // Trigger the timers, which clears the cache.
