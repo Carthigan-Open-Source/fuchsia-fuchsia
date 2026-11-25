@@ -5,6 +5,7 @@
 #ifndef SRC_STARNIX_TESTS_SELINUX_USERSPACE_UTIL_H_
 #define SRC_STARNIX_TESTS_SELINUX_USERSPACE_UTIL_H_
 
+#include <fcntl.h>
 #include <lib/fit/function.h>
 #include <lib/fit/result.h>
 #include <sched.h>
@@ -12,8 +13,13 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
+#include <array>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 
+#include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
 #include <linux/capability.h>
 
@@ -23,9 +29,6 @@
 namespace test_helper {
 class ForkHelper;
 }  // namespace test_helper
-
-#include <array>
-#include <utility>
 
 /// Returns the name of the policy file under `data/policies/` to load for the test suite.
 extern std::string GetTestPolicyName();
@@ -58,6 +61,9 @@ fit::result<int, std::string> ReadFile(const std::string& path);
 
 /// Reads the specified security attribute (e.g. "current", "exec", etc) for the current task.
 fit::result<int, std::string> ReadTaskAttr(std::string_view attr_name);
+
+/// Reads the specified security attribute (e.g. "current", "exec", etc) for the task `pid`.
+fit::result<int, std::string> ReadTaskAttr(pid_t pid, std::string_view attr_name);
 
 /// Writes the specified security attribute (e.g. "current", "exec", etc) for the current task.
 fit::result<int> WriteTaskAttr(std::string_view attr_name, std::string_view context);
@@ -97,6 +103,12 @@ fit::result<int, bool> IsSameInode(int fd_1, int fd_2);
 /// found.
 std::string MountOptionsFor(std::string_view mount_path);
 
+/// Verifies that all entries in `dir_path` (optionally skipping subdirectories and symlinks) have
+/// `expected_label`, and that all `expected_files` are present.
+void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string& expected_label,
+                                 std::span<const char* const> expected_files,
+                                 bool skip_subdirs_and_symlinks = false);
+
 /// Runs in a child process the given `action` after transitioning to `label`.
 /// The process belongs to `fork_helper`.
 pid_t RunInForkedProcessWithLabel(test_helper::ForkHelper& fork_helper, std::string_view label,
@@ -119,6 +131,22 @@ template <typename T>
   }
   return ::testing::AssertionSuccess();
 }
+
+/// Spawns a background child process that transitions to `label` and blocks until destroyed.
+class ScopedTargetProcess {
+ public:
+  explicit ScopedTargetProcess(std::string_view label);
+  ScopedTargetProcess(const ScopedTargetProcess&) = delete;
+  ScopedTargetProcess& operator=(const ScopedTargetProcess&) = delete;
+  ~ScopedTargetProcess();
+
+  pid_t pid() const { return child_; }
+
+ private:
+  fbl::unique_fd exit_event_;
+  test_helper::ForkHelper fork_helper_;
+  pid_t child_ = -1;
+};
 
 /// Enables (or disables) enforcement while in scope, then restores enforcement to the previous
 /// state.
@@ -170,6 +198,12 @@ void PrintTo(const fit::result<E, T>& result, std::ostream* os) {
 
 /// Returns a ScopedTempFD labeled with the given SELinux `label`.
 test_helper::ScopedTempFD ScopedTempFDWithLabel(std::string_view label);
+
+/// Returns a ScopedTempDir labeled with the given SELinux `label`.
+test_helper::ScopedTempDir ScopedTempDirWithLabel(std::string_view label);
+
+/// Opens an unnamed `O_TMPFILE` in `/tmp` with `flags` and the given SELinux `label`.
+fbl::unique_fd OpenTmpFileWithLabel(std::string_view label, int flags = O_RDWR);
 
 /// Base test class that isolates the mount namespace for the running test process.
 class IsolatedMountNamespaceTest : public ::testing::Test {

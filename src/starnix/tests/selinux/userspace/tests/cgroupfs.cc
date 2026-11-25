@@ -6,10 +6,7 @@
 #include <unistd.h>
 
 #include <array>
-#include <filesystem>
-#include <span>
 #include <string>
-#include <unordered_set>
 
 #include <gtest/gtest.h>
 
@@ -65,17 +62,6 @@ constexpr std::array kChildInterfaceFiles = {
     "cgroup.procs", "cgroup.controllers", "cgroup.events",          "cgroup.freeze",
     "cgroup.kill",  "cgroup.type",        "cgroup.subtree_control",
 };
-
-void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string& expected_label,
-                                 std::span<const char* const> expected_files) {
-  std::unordered_set<std::string> found_files;
-  for (const auto& entry : std::filesystem::directory_iterator(dir_path)) {
-    found_files.insert(entry.path().filename().string());
-    EXPECT_THAT(GetLabel(entry.path().string()), SyscallResultIsOk(expected_label))
-        << "for " << entry.path();
-  }
-  EXPECT_THAT(found_files, testing::IsSupersetOf(expected_files));
-}
 
 struct CgroupV2TestParam {
   const char* name;

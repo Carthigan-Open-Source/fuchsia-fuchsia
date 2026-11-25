@@ -6,13 +6,17 @@
 
 #include <fcntl.h>
 #include <mntent.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <unordered_set>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -122,6 +126,17 @@ fit::result<int, std::string> ReadTaskAttr(std::string_view attr_name) {
   return RemoveTrailingNul(attr.value());
 }
 
+fit::result<int, std::string> ReadTaskAttr(pid_t pid, std::string_view attr_name) {
+  std::string attr_path = fxl::StringPrintf("/proc/%d/attr/", pid);
+  attr_path.append(attr_name);
+
+  auto attr = ReadFile(attr_path);
+  if (attr.is_error()) {
+    return attr;
+  }
+  return RemoveTrailingNul(attr.value());
+}
+
 fit::result<int> WriteTaskAttr(std::string_view attr_name, std::string_view context) {
   std::string attr_path(kProcSelfAttrPath);
   attr_path.append(attr_name);
@@ -156,12 +171,14 @@ ScopedTaskAttrResetter::~ScopedTaskAttrResetter() {
   if (attr_name_.empty()) {
     return;
   }
+  const int saved_errno = errno;
   auto to_write = old_value_.empty() ? std::string(1, 0) : old_value_;
   auto result = WriteTaskAttr(attr_name_, to_write);
   if (result.is_error()) {
     ADD_FAILURE() << "Restoring task attr " << attr_name_ << " to \"" << old_value_
                   << "\": " << strerror(result.error_value());
   }
+  errno = saved_errno;
 }
 
 fit::result<int, std::string> GetLabel(int fd) {
@@ -243,6 +260,30 @@ std::string MountOptionsFor(std::string_view mount_path) {
   return result;
 }
 
+void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string& expected_label,
+                                 std::span<const char* const> expected_files,
+                                 bool skip_subdirs_and_symlinks) {
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir_path, ec);
+  ASSERT_FALSE(ec) << "for " << dir_path << ": " << ec.message();
+  std::unordered_set<std::string> found_files;
+  for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    const auto& entry = *it;
+    if (skip_subdirs_and_symlinks) {
+      std::filesystem::file_status status = entry.symlink_status(ec);
+      ASSERT_FALSE(ec) << "for " << entry.path() << ": " << ec.message();
+      if (std::filesystem::is_symlink(status) || std::filesystem::is_directory(status)) {
+        continue;
+      }
+    }
+    found_files.insert(entry.path().filename().string());
+    EXPECT_THAT(GetLabel(entry.path().string()), SyscallResultIsOk(expected_label))
+        << "for " << entry.path();
+  }
+  ASSERT_FALSE(ec) << "for " << dir_path << ": " << ec.message();
+  EXPECT_THAT(found_files, testing::IsSupersetOf(expected_files)) << "for " << dir_path;
+}
+
 pid_t RunInForkedProcessWithLabel(test_helper::ForkHelper& fork_helper, std::string_view label,
                                   fit::function<void()> action) {
   return fork_helper.RunInForkedProcess([label = std::string(label), action = std::move(action)] {
@@ -252,6 +293,38 @@ pid_t RunInForkedProcessWithLabel(test_helper::ForkHelper& fork_helper, std::str
     }
     action();
   });
+}
+
+ScopedTargetProcess::ScopedTargetProcess(std::string_view label) {
+  fork_helper_.OnlyWaitForForkedChildren();
+  test_helper::Rendezvous transitioned = test_helper::MakeRendezvous();
+  exit_event_ = fbl::unique_fd(eventfd(0, EFD_CLOEXEC));
+  EXPECT_THAT(exit_event_.get(), SyscallSucceeds());
+  if (!transitioned.poker.is_valid() || !transitioned.holder.is_valid() ||
+      !exit_event_.is_valid()) {
+    return;
+  }
+
+  child_ = RunInForkedProcessWithLabel(
+      fork_helper_, label, [this, poker = std::move(transitioned.poker)]() mutable {
+        poker.poke();
+        uint64_t val = 0;
+        EXPECT_THAT(HANDLE_EINTR(read(exit_event_.get(), &val, sizeof(val))),
+                    SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(val))));
+      });
+
+  if (child_ > 0) {
+    transitioned.holder.hold();
+  }
+}
+
+ScopedTargetProcess::~ScopedTargetProcess() {
+  if (child_ > 0) {
+    const uint64_t val = 1;
+    EXPECT_THAT(HANDLE_EINTR(write(exit_event_.get(), &val, sizeof(val))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(val))));
+    EXPECT_TRUE(fork_helper_.WaitForChildren());
+  }
 }
 
 ScopedEnforcement ScopedEnforcement::SetEnforcing() {
@@ -288,4 +361,14 @@ ScopedEnforcement::~ScopedEnforcement() {
 test_helper::ScopedTempFD ScopedTempFDWithLabel(std::string_view label) {
   auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", label);
   return test_helper::ScopedTempFD();
+}
+
+test_helper::ScopedTempDir ScopedTempDirWithLabel(std::string_view label) {
+  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", label);
+  return test_helper::ScopedTempDir();
+}
+
+fbl::unique_fd OpenTmpFileWithLabel(std::string_view label, int flags) {
+  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", label);
+  return fbl::unique_fd(open("/tmp", flags | O_TMPFILE, 0600));
 }

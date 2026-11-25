@@ -29,8 +29,7 @@ constexpr char kSendfileSrcLabel[] = "test_u:object_r:test_fs_sendfile_src_t:s0"
 
 TEST(FsTest, ReaddirAllowed) {
   // Create a directory with the specific label.
-  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kDirLabel);
-  test_helper::ScopedTempDir temp_dir;
+  auto temp_dir = ScopedTempDirWithLabel(kDirLabel);
 
   // Open the directory.
   fbl::unique_fd unique_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
@@ -47,8 +46,7 @@ TEST(FsTest, ReaddirAllowed) {
 
 TEST(FsTest, ReaddirDenied) {
   // Create a directory with the specific label.
-  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kDirLabel);
-  test_helper::ScopedTempDir temp_dir;
+  auto temp_dir = ScopedTempDirWithLabel(kDirLabel);
 
   // Open the directory.
   fbl::unique_fd unique_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
@@ -65,8 +63,7 @@ TEST(FsTest, ReaddirDenied) {
 }
 
 TEST(FsTest, ReadWriteOPathFdWithoutPermissionsReturnsEbadf) {
-  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kDirLabel);
-  test_helper::ScopedTempDir temp_dir;
+  auto temp_dir = ScopedTempDirWithLabel(kDirLabel);
   auto src_file = ScopedTempFDWithLabel(kSendfileSrcLabel);
   ASSERT_TRUE(src_file.is_valid());
 
@@ -96,8 +93,7 @@ TEST(FsTest, ReadWriteOPathFdWithoutPermissionsReturnsEbadf) {
 // directories that a domain can search but not read.
 TEST(FsTest, ReadlinkOnDirectoryFailsWithoutCheck) {
   // Create a directory with the specific label.
-  auto fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kDirLabel);
-  test_helper::ScopedTempDir temp_dir;
+  auto temp_dir = ScopedTempDirWithLabel(kDirLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 

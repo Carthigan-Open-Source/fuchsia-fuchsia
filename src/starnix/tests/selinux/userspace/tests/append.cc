@@ -18,13 +18,9 @@
 namespace {
 
 TEST(AppendTest, DontRequireGetattrForAppend) {
-  fbl::unique_fd fd;
-  {
-    auto fscreate =
-        ScopedTaskAttrResetter::SetTaskAttr("fscreate", "test_u:object_r:test_append_file_t:s0");
-    fd = fbl::unique_fd(open("/tmp", O_APPEND | O_WRONLY | O_TMPFILE, 0644));
-    ASSERT_TRUE(fd.is_valid()) << errno;
-  }
+  fbl::unique_fd fd =
+      OpenTmpFileWithLabel("test_u:object_r:test_append_file_t:s0", O_APPEND | O_WRONLY);
+  ASSERT_TRUE(fd.is_valid()) << errno;
 
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_append_no_write_t:s0", [&] {
@@ -35,13 +31,8 @@ TEST(AppendTest, DontRequireGetattrForAppend) {
 }
 
 TEST(AppendTest, DontRequireGetattrForSeek) {
-  fbl::unique_fd fd;
-  {
-    auto fscreate =
-        ScopedTaskAttrResetter::SetTaskAttr("fscreate", "test_u:object_r:test_append_file_t:s0");
-    fd = fbl::unique_fd(open("/tmp", O_WRONLY | O_TMPFILE, 0644));
-    ASSERT_TRUE(fd.is_valid()) << errno;
-  }
+  fbl::unique_fd fd = OpenTmpFileWithLabel("test_u:object_r:test_append_file_t:s0", O_WRONLY);
+  ASSERT_TRUE(fd.is_valid()) << errno;
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 

@@ -14,7 +14,6 @@
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
-#include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -29,14 +28,6 @@ enum class HandshakeMessage : uint8_t {
   kReloaded = 2,
   kVerified = 3,
 };
-
-fit::result<int, std::string> ReadProcAttr(pid_t pid, std::string_view attr_name) {
-  auto attr = ReadFile(fxl::StringPrintf("/proc/%d/attr/%s", pid, std::string(attr_name).c_str()));
-  if (attr.is_error()) {
-    return attr;
-  }
-  return RemoveTrailingNul(attr.value());
-}
 
 }  // namespace
 
@@ -110,7 +101,7 @@ class InvalidatedSidTestSuite : public ::testing::Test {
                 SyscallSucceedsWithValue(sizeof(msg)));
     ASSERT_EQ(msg, HandshakeMessage::kConnected);
     EXPECT_THAT(GetPeerSec(accepted_socket_.get()), SyscallResultIsOk(kInitialDomainContext));
-    EXPECT_THAT(ReadProcAttr(child_pid_, "current"), SyscallResultIsOk(kInitialDomainContext));
+    EXPECT_THAT(ReadTaskAttr(child_pid_, "current"), SyscallResultIsOk(kInitialDomainContext));
 
     // 4. Reload policy (which omits test_invalidated_domain_t).
     ASSERT_NO_FATAL_FAILURE(LoadPolicy("invalidated_sid_reloaded_policy"));
@@ -149,7 +140,7 @@ fbl::unique_fd InvalidatedSidTestSuite::accepted_socket_;
 extern std::string GetTestPolicyName() { return "invalidated_sid_initial_policy"; }
 
 TEST_F(InvalidatedSidTestSuite, TaskContextFallsBackToUnlabeled) {
-  EXPECT_THAT(ReadProcAttr(child_pid(), "current"), SyscallResultIsOk(kUnlabeledContext));
+  EXPECT_THAT(ReadTaskAttr(child_pid(), "current"), SyscallResultIsOk(kUnlabeledContext));
 }
 
 TEST_F(InvalidatedSidTestSuite, SocketPeerContextFallsBackToUnlabeled) {

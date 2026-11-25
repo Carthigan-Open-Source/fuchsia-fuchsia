@@ -21,35 +21,6 @@ extern std::string GetTestPolicyName() { return "sched_policy"; }
 
 namespace {
 
-class ScopedTargetProcess {
- public:
-  ScopedTargetProcess(std::string label) {
-    test_helper::Rendezvous transitioned = test_helper::MakeRendezvous();
-    test_helper::Rendezvous exit_event = test_helper::MakeRendezvous();
-
-    exit_poker_ = std::move(exit_event.poker);
-
-    child_ = fork_helper_.RunInForkedProcess([label, poker = std::move(transitioned.poker),
-                                              holder = std::move(exit_event.holder)]() mutable {
-      fit::result<int> success = WriteTaskAttr("current", label);
-      poker.poke();
-      holder.hold();
-      _exit(success.is_error());
-    });
-
-    transitioned.holder.hold();
-  }
-
-  ~ScopedTargetProcess() { exit_poker_.poke(); }
-
-  pid_t pid() const { return child_; }
-
- private:
-  test_helper::Poker exit_poker_;
-  test_helper::ForkHelper fork_helper_;
-  pid_t child_;
-};
-
 TEST(SchedTest, SetPrioritySucceedsWithSetsched) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ScopedTargetProcess target("test_u:test_r:test_sched_target_t:s0");

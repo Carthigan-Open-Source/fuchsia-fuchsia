@@ -32,9 +32,7 @@ struct FcntlTestParam {
 };
 
 fbl::unique_fd CreateTestFileFd() {
-  auto attr =
-      ScopedTaskAttrResetter::SetTaskAttr("fscreate", "test_u:object_r:test_fcntl_file_t:s0");
-  return fbl::unique_fd(open("/tmp", O_RDWR | O_TMPFILE, 0600));
+  return OpenTmpFileWithLabel("test_u:object_r:test_fcntl_file_t:s0");
 }
 
 class FcntlTest : public testing::TestWithParam<FcntlTestParam> {

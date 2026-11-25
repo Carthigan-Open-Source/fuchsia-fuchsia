@@ -208,15 +208,11 @@ TEST(ProcAttrTest, ZombieCurrentAttr) {
     auto current_attr_path = fxl::StringPrintf("/proc/%d/attr/current", child_pid);
     ASSERT_EQ(access(current_attr_path.data(), F_OK), 0)
         << "access() to " << current_attr_path << " failed:" << strerror(errno);
-    auto current_attr = fbl::unique_fd(open(current_attr_path.data(), O_RDONLY));
-    ASSERT_TRUE(current_attr.is_valid()) << strerror(errno);
-    std::string context;
-    ASSERT_TRUE(files::ReadFileDescriptorToString(current_attr.get(), &context));
 
     auto my_label = ReadTaskAttr("current");
     ASSERT_TRUE(my_label.is_ok()) << my_label.error_value();
 
-    EXPECT_EQ(RemoveTrailingNul(context), my_label.value());
+    EXPECT_THAT(ReadTaskAttr(child_pid, "current"), SyscallResultIsOk(my_label.value()));
   }));
 }
 

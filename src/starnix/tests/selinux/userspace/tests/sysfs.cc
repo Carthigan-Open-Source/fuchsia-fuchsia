@@ -12,9 +12,7 @@
 
 #include <array>
 #include <filesystem>
-#include <span>
 #include <string>
-#include <unordered_set>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -54,21 +52,6 @@ constexpr std::array kBlockDeviceInterfaceFiles = {
 constexpr std::array kLoopAttributeFiles = {
     "backing_file",
 };
-
-void VerifyDirectoryEntriesLabel(const std::string& dir_path, const std::string& expected_label,
-                                 std::span<const char* const> expected_files) {
-  std::unordered_set<std::string> found_files;
-  for (const auto& entry : std::filesystem::directory_iterator(dir_path)) {
-    // Only check regular interface files; skip subdirectories and symlinks.
-    if (entry.is_symlink() || entry.is_directory()) {
-      continue;
-    }
-    found_files.insert(entry.path().filename().string());
-    EXPECT_THAT(GetLabel(entry.path().string()), SyscallResultIsOk(expected_label))
-        << "for " << entry.path();
-  }
-  EXPECT_THAT(found_files, testing::IsSupersetOf(expected_files));
-}
 
 struct SysFsTestParam {
   std::string name;
@@ -188,7 +171,8 @@ TEST_P(SysFsTest, SubdirectoryLabels) {
 
   // Pre-existing interface files in `device_path_` keep `kDefaultLabel`, whether or not the parent
   // was labeled.
-  VerifyDirectoryEntriesLabel(device_path_, kDefaultLabel, kBlockDeviceInterfaceFiles);
+  VerifyDirectoryEntriesLabel(device_path_, kDefaultLabel, kBlockDeviceInterfaceFiles,
+                              /*skip_subdirs_and_symlinks=*/true);
 
   auto test_child_creation = [&]() {
     // The `loop` attribute group must be created by `AttachBackingFile`, after the parent has been
@@ -199,7 +183,8 @@ TEST_P(SysFsTest, SubdirectoryLabels) {
     ASSERT_TRUE(std::filesystem::exists(sub_path));
 
     EXPECT_THAT(GetLabel(sub_path), SyscallResultIsOk(param.expected_dir_label));
-    VerifyDirectoryEntriesLabel(sub_path, param.expected_file_label, kLoopAttributeFiles);
+    VerifyDirectoryEntriesLabel(sub_path, param.expected_file_label, kLoopAttributeFiles,
+                                /*skip_subdirs_and_symlinks=*/true);
   };
 
   if (!param.fscreate_label.empty()) {
