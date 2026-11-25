@@ -7,13 +7,17 @@ import dataclasses
 import datetime
 import ipaddress
 import itertools
+import json
 import logging
 import os
+import re
 import selectors
 import subprocess
 import threading
 import time
 import types
+from collections.abc import Mapping
+from typing import Any
 
 from honeydew.affordances.connectivity.netstack import errors as netstack_errors
 from honeydew.affordances.connectivity.netstack import types as netstack_types
@@ -39,6 +43,7 @@ _DEFAULT_IP_ADDR_TIMEOUT = 15.0
 _DEFAULT_PING_TIMEOUT = 60.0
 _SERVER_LISTEN_TIMEOUT = 15.0
 _CLIENT_TIMEOUT_SLACK = 30.0
+_BITS_PER_MEGABIT = 1_000_000
 
 _log_file_lock = threading.Lock()
 _log_file_counter = itertools.count()
@@ -105,6 +110,54 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
         proc.stdout.close()
 
 
+def _parse_iperf_json(output: bytes, tag: str, log_path: str) -> dict[str, Any]:
+    text = output.decode("utf-8", errors="replace")
+    sanitized = re.sub(r":\s*nan\b", ": 0", text)
+    json_start = sanitized.find("{")
+    decoder = json.JSONDecoder()
+    try:
+        if json_start >= 0:
+            parsed, _ = decoder.raw_decode(sanitized, json_start)
+        else:
+            parsed = json.loads(sanitized)
+    except json.JSONDecodeError as err:
+        raise WmmTransceiverError(
+            f"Failed to parse iperf3 JSON for {tag} ({log_path}): {err}"
+        ) from err
+    if not isinstance(parsed, dict):
+        raise WmmTransceiverError(
+            f"Expected JSON object from iperf3 for {tag} ({log_path}), "
+            f"got {type(parsed).__name__}"
+        )
+    return parsed
+
+
+def get_received_rate_mbps(
+    iperf_result: Mapping[str, Any],
+) -> float | None:
+    """Returns received throughput in Mb/s (10^6 bit/s) for a stream.
+
+    iperf3 UDP client JSON sets end.sum.bits_per_second from bytes sent rather
+    than bytes received (esnet/iperf#754); scale it by the delivered packet
+    fraction reported by the server in end.sum.
+    """
+    if (error := iperf_result.get("error")) is not None:
+        logging.warning("iperf3 stream reported error: %s", error)
+        return None
+    end = iperf_result.get("end", {})
+    if (bps := end.get("sum_received", {}).get("bits_per_second")) is not None:
+        return float(bps) / _BITS_PER_MEGABIT
+    udp_sum = end.get("sum")
+    if not udp_sum or (bps := udp_sum.get("bits_per_second")) is None:
+        return None
+    avg_rate_mbps = float(bps) / _BITS_PER_MEGABIT
+    packets = int(udp_sum.get("packets", 0))
+    lost_packets = int(udp_sum.get("lost_packets", 0))
+    if packets <= 0:
+        return 0.0
+    return avg_rate_mbps * max(0, packets - lost_packets) / packets
+
+
 class PreparedStream:
     """A reserved one-shot iperf3 server and validated client configuration."""
 
@@ -129,9 +182,7 @@ class PreparedStream:
         self._stream_time = stream_time
         self._closed = False
 
-    async def run(
-        self, start_time: float | None = None
-    ) -> iperf_server.IPerfResult:
+    async def run(self, start_time: float | None = None) -> dict[str, Any]:
         if start_time is not None:
             delay = start_time - time.time()
             if delay > 0:
@@ -325,7 +376,7 @@ class WmmTransceiver:
         bandwidth: float | None,
         stream_time: int,
         tag: str,
-    ) -> iperf_server.IPerfResult:
+    ) -> dict[str, Any]:
         args = [
             "iperf3",
             "-c",
@@ -340,9 +391,7 @@ class WmmTransceiver:
         if access_category is not None:
             args.extend(("-S", _AC_TO_TOS[access_category]))
         if bandwidth is not None:
-            args.extend(
-                ("-u", "-b", str(int(bandwidth * iperf_server.MEGABITS)))
-            )
+            args.extend(("-u", "-b", str(int(bandwidth * _BITS_PER_MEGABIT))))
         args.append("-J")
         iperf_cmd = " ".join(args)
         timeout_sec = stream_time + _CLIENT_TIMEOUT_SLACK
@@ -381,9 +430,7 @@ class WmmTransceiver:
                 f"iperf3 client {tag} produced no output "
                 f"(rc={completed.returncode}): {stderr_text}"
             )
-        # TODO(https://fxbug.dev/573261099): Parse iperf3 JSON directly instead
-        # of wrapping in IPerfResult.
-        return iperf_server.IPerfResult(log_path, reporting_speed_units="mbps")
+        return _parse_iperf_json(completed.stdout, tag, log_path)
 
     async def _wait_for_ipv4_address(self, subnet: str) -> str:
         network = ipaddress.IPv4Network(subnet)

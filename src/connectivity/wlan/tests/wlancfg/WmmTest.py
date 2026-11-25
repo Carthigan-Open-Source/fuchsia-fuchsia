@@ -271,31 +271,6 @@ def _eval_operator(
     return abs(actual_value - expected_value) <= accepted_error
 
 
-def _get_received_rate_mbps(
-    iperf_result: iperf_server.IPerfResult,
-) -> float | None:
-    """Returns received throughput in Mibit/s for a stream.
-
-    iperf3 UDP client JSON sets end.sum.bits_per_second from bytes sent rather
-    than bytes received (esnet/iperf#754); scale it by the delivered packet
-    fraction reported by the server in end.sum.
-    """
-    if iperf_result.error is not None:
-        logging.warning("iperf3 stream reported error: %s", iperf_result.error)
-        return None
-    if (receive_rate := iperf_result.avg_receive_rate) is not None:
-        return receive_rate
-    avg_rate = iperf_result.avg_rate
-    udp_sum = iperf_result.get_json().get("end", {}).get("sum")
-    if avg_rate is None or not udp_sum:
-        return avg_rate
-    packets = int(udp_sum.get("packets", 0))
-    lost_packets = int(udp_sum.get("lost_packets", 0))
-    if packets > 0:
-        return avg_rate * max(0, packets - lost_packets) / packets
-    return avg_rate
-
-
 class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     """Tests WMM QoS functionality on Fuchsia WLAN client stations."""
 
@@ -579,7 +554,7 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             max_bw_result = await max_bw_stream.run()
         finally:
             await max_bw_stream.close()
-        max_bw = _get_received_rate_mbps(max_bw_result)
+        max_bw = wmm_transceiver.get_received_rate_mbps(max_bw_result)
         if max_bw is None or max_bw <= 0:
             raise ConnectionError("Failed to determine link maximum bandwidth.")
         self.log.info("Link maximum bandwidth: %.2f Mb/s", max_bw)
@@ -633,9 +608,9 @@ class WmmTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             for (stream_id, _), stream_result in zip(
                 prepared_streams, stream_results, strict=True
             ):
-                phase_rates[(phase_id, stream_id)] = _get_received_rate_mbps(
-                    stream_result
-                )
+                phase_rates[
+                    (phase_id, stream_id)
+                ] = wmm_transceiver.get_received_rate_mbps(stream_result)
 
             phase_passed = self._validate_streams_in_phase(
                 phase_id, phase, phase_rates, max_bw
