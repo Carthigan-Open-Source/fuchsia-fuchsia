@@ -42,6 +42,7 @@ group("allow_long_names") {
   ]
 }
 
+# LINT.IfChange(allow_non_hermetic_packages)
 # The allowlist of test components that can resolve non-hermetic packages.
 # Don't add any more dependencies to this. See
 # https://fuchsia.dev/fuchsia-src/development/testing/components/test_runner_framework?hl=en#hermetic-resolver
@@ -82,6 +83,8 @@ group("allow_non_hermetic_packages") {
     "//vendor/google/media/*",
   ]
 }
+
+# LINT.ThenChange(//tools/cmc/build/restricted_features/allowlists.bzl:allow_non_hermetic_packages)
 
 # The allowlist of components that can use the
 # "enable_allow_non_hermetic_packages_feature" feature in CML.
