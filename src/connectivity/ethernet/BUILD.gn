@@ -11,6 +11,7 @@ group("drivers") {
     "drivers/asix-88772b",
     "drivers/dwmac",
     "drivers/ethernet/netdevice-migration",
+    "drivers/gvnic",
     "drivers/realtek-8211f",
     "drivers/rndis-function",
     "drivers/rndis-host:driver",

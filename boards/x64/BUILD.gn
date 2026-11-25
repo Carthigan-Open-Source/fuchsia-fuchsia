@@ -3,8 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/assembly/board_input_bundle.gni")
+import("//build/assembly/board_input_bundle_set.gni")
 import("//build/bazel/assembly/bazel_board_configuration.gni")
-import("//build/bazel/assembly/bazel_board_input_bundle_set.gni")
 import("//build/info/info.gni")
 
 assert(current_toolchain == default_toolchain,
@@ -82,6 +82,11 @@ board_input_bundle("reduced_perf_variation_args") {
 
 board_input_bundle("main_bundle") {
   drivers = [
+    {
+      package_target = "//src/connectivity/ethernet/drivers/gvnic:gvnic-package"
+      package_set = "bootfs"
+      driver_components = [ "meta/gvnic.cm" ]
+    },
     {
       package_target =
           "//src/connectivity/ethernet/drivers/realtek-8111:package"
@@ -235,15 +240,11 @@ board_input_bundle("paver") {
   version = build_info_version
 }
 
-group("x64_bibs.bazel_input") {
-  deps = [
-    ":main_bundle.bazel_inputs",
-    ":x64_common.bazel_inputs",
-    "//boards/emulation/virtio:virtio.bazel_inputs",
+board_input_bundle_set("x64_bibs") {
+  board_input_bundles = [
+    ":x64_common",
+    ":main_bundle",
+    "//boards/emulation/virtio",
   ]
-}
-
-bazel_board_input_bundle_set("x64_bibs") {
-  bazel_board_input_bundle_set_target = "//boards/x64:x64_bibs"
-  deps = [ ":x64_bibs.bazel_input" ]
+  version = build_info_version
 }

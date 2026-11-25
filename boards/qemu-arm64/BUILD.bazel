@@ -18,7 +18,6 @@ fuchsia_board_configuration(
     arch = "arm64",
     board_input_bundles = [
         "//boards/arm64:main_bundle",
-        "//boards/arm64/in_tree:drivers",
         "//boards/emulation/virtio",
     ],
     board_name = "qemu-arm64",

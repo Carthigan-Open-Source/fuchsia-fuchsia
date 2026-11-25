@@ -7,8 +7,8 @@ load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
     "fuchsia_board_input_bundle",
-    "fuchsia_board_input_bundle_set",
     "fuchsia_prebuilt_board_input_bundle",
+    "fuchsia_prebuilt_board_input_bundle_set",
 )
 
 package(
@@ -114,25 +114,9 @@ fuchsia_board_configuration(
     version = build_info_version,
 )
 
-fuchsia_board_input_bundle_set(
+fuchsia_prebuilt_board_input_bundle_set(
     name = "x64_bibs",
-    board_input_bundles = [
-        ":x64_common",
-        ":main_bundle",
-        "//boards/emulation/virtio",
-        "//boards/x64/in_tree:drivers",
-    ],
-    version = build_info_version,
-)
-
-fuchsia_prebuilt_board_input_bundle(
-    name = "main_bundle",
-    files = "@gn_targets//boards/x64:main_bundle",
-)
-
-fuchsia_prebuilt_board_input_bundle(
-    name = "x64_common",
-    files = "@gn_targets//boards/x64:x64_common",
+    files = "@gn_targets//boards/x64:x64_bibs",
 )
 
 fuchsia_prebuilt_board_input_bundle(
