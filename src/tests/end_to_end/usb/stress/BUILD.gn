@@ -509,6 +509,7 @@ if (is_host) {
       local_config_source = "UsbDisconnectTestbed.yaml"
       environments = [ iris_env ]
       honeydew_config = _honeydew_config
+      cleanup_period_secs = 90
     }
   }
 
@@ -529,11 +530,26 @@ if (is_host) {
     epoch_duration_sec = 300
     timeout_secs = 5400
   }
+
+  _usb_soak_test("usb_soak_test_6h") {
+    num_epochs = 72
+    epoch_duration_sec = 300
+    timeout_secs = 28800
+  }
 }
 
 group("zero_function_stress_test") {
   testonly = true
   public_deps = [ "zero_function:tests($host_toolchain)" ]
+}
+
+group("soak_tests") {
+  testonly = true
+  deps = [
+    ":usb_soak_test_1h($host_toolchain)",
+    ":usb_soak_test_30m($host_toolchain)",
+    ":usb_soak_test_6h($host_toolchain)",
+  ]
 }
 
 group("tests") {
@@ -554,8 +570,6 @@ group("tests") {
     ":usb_reset_stress_test($host_toolchain)",
     ":usb_reset_test($host_toolchain)",
     ":usb_soak_test($host_toolchain)",
-    ":usb_soak_test_1h($host_toolchain)",
-    ":usb_soak_test_30m($host_toolchain)",
     ":usb_virtual_disconnect_stress_test($host_toolchain)",
     ":usb_virtual_disconnect_test($host_toolchain)",
     "zero_function:tests($host_toolchain)",
