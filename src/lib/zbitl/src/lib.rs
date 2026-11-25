@@ -9,6 +9,7 @@ compile_error!("tests require the `std` feature");
 
 mod crc32;
 mod decompress;
+pub mod items;
 mod storage;
 mod view_mut;
 
