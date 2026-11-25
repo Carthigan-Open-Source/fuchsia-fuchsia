@@ -464,6 +464,21 @@ counterparts in `//build/devicetree/devicetree.gni` and
     `fx_cc_binary()`, and `fx_cc_test_binary()`), `data` maps to GN
     `data_deps`.
 
+#### Board DML rules
+
+Board DML rules (`board_dml_outputs()` and `dml_parsed()` from
+`//build/bazel/rules/drivers:*`) sync to `fuchsia_board_dml()` and
+`dml_parsed()` in `//build/drivers/dml.gni`:
+
+*   `board_dml_outputs()` maps `srcs` to `sources` and omits Bazel-only
+    `includes`. It has no `golden_cml` or `golden_bind` parameters, since
+    neither it nor `fuchsia_board_dml()` verifies `.cml` and `.bind` goldens.
+    When a `resource()` in the same `BUILD.bazel` sets
+    `src = ":<board_dml>"`, `bazel2gn` rewrites it to
+    `"$target_gen_dir/board-config.fidl"` and adds `:<board_dml>` to `deps`.
+*   `dml_parsed()` maps `dml` to `dml_label`, `srcs` to `sources`, and
+    `crate_root` to `source_root`.
+
 #### ICU and internationalization rules
 
 ICU flavor-aware rules (`icu_source_set()`, `icu_executable()`,

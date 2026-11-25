@@ -1246,15 +1246,17 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 			}
 		case "dml", "golden_cml", "golden_bind":
 			// `dml_outputs()` takes file labels for `dml`, `golden_cml`, and
-			// `golden_bind` in Bazel and file paths in GN. For the other driver
+			// `golden_bind` in Bazel and file paths in GN, and
+			// `board_dml_outputs()` does the same for `dml`. For the other driver
 			// rules, `dml` is a target label (GN `dml_label`).
-			if bazelRule == "dml_outputs" {
+			if bazelRule == "dml_outputs" || (bazelRule == "board_dml_outputs" && attrName == "dml") {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
-		case "golden":
-			// `devicetree()` takes a file label for `golden` in Bazel and a file
-			// path in GN.
-			if bazelRule == "devicetree" {
+		case "golden", "source_root":
+			// `devicetree()` takes a file label for `golden`, and `dml_parsed()`
+			// file labels for `golden` and `source_root`, in Bazel and file
+			// paths in GN.
+			if (bazelRule == "devicetree" && attrName == "golden") || bazelRule == "dml_parsed" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "ldflags":

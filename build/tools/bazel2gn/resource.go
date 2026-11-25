@@ -232,6 +232,11 @@ func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRe
 					gnPath:     gnPath,
 				}
 			}
+		case "board_dml_outputs":
+			actionOuts[":"+actionName] = compiledActionOutputRecord{
+				actionName: actionName,
+				gnPath:     "$target_gen_dir/board-config.fidl",
+			}
 		case writeFileRule:
 			// An invalid `out` is reported when converting the `write_file()`.
 			if gnPath, err := writeFileOutGNPath(call); err == nil {

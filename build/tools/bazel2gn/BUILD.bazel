@@ -66,6 +66,7 @@ host_go_test(
     name = "bazel2gn_tests",
     srcs = [
         "bazel2gn_test.go",
+        "board_dml_test.go",
         "cmc_merge_test.go",
         "compiled_action_test.go",
         "config_test.go",

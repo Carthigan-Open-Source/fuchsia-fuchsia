@@ -79,3 +79,51 @@ def dmlc_compile_driver(
         parser_cc = parser_cc,
         parser_rs = parser_rs,
     )
+
+def dmlc_compile_board(
+        ctx,
+        *,
+        dmlc,
+        dml,
+        board_name,
+        out_dir,
+        srcs = [],
+        mnemonic = "DmlcCompileBoard"):
+    """Declares a rule action that runs `dmlc compile-board` on a board's DML file.
+
+    Args:
+      ctx: The rule context.
+      dmlc: The dmlc executable.
+      dml: The root `.dml` File.
+      board_name: Name of the board, used for generated `.cml` and `.bind` file names.
+      out_dir: Package-relative output subdirectory isolating generated files per target.
+      srcs: Additional `.dml` shard Files included by `dml`.
+      mnemonic: The mnemonic of the action.
+
+    Returns:
+      A struct with the generated Files: `board_config`, `bind`, and `cml`.
+    """
+    board_config = ctx.actions.declare_file(out_dir + "/board-config.fidl")
+    bind = ctx.actions.declare_file(out_dir + "/" + board_name + ".bind")
+    cml = ctx.actions.declare_file(out_dir + "/" + board_name + ".cml")
+
+    args = ctx.actions.args()
+    args.add("compile-board")
+    args.add(dml)
+    args.add("--fidl-output", board_config)
+    args.add("--bind-output", bind)
+    args.add("--cml-output", cml)
+
+    ctx.actions.run(
+        executable = dmlc,
+        arguments = [args],
+        inputs = [dml] + srcs,
+        outputs = [board_config, bind, cml],
+        mnemonic = mnemonic,
+        progress_message = "Compiling board DML for %{label}",
+    )
+    return struct(
+        board_config = board_config,
+        bind = bind,
+        cml = cml,
+    )

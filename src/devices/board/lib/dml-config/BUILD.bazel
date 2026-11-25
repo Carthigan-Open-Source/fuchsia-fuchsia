@@ -69,6 +69,7 @@ rustc_library(
     ],
     edition = "2024",
     visibility = [
+        "//build/bazel/rules/drivers:__subpackages__",
         "//src/devices:__subpackages__",
         "//vendor/google:__subpackages__",
     ],
@@ -105,6 +106,7 @@ rustc_binary(
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//build/bazel/rules/drivers:__subpackages__",
         "//src/devices:__subpackages__",
         "//vendor/google:__subpackages__",
     ],

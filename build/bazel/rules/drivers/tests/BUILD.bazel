@@ -90,6 +90,7 @@ test_suite(
         ":rust_driver_binary_info_test",
         ":rust_driver_component_info_test",
         ":rust_driver_unittest_package_info_test",
+        "//build/bazel/rules/drivers/tests/board_dml:analysis_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -793,6 +794,7 @@ filegroup(
         ":test_driver_package",
         ":test_legacy_dfv1_driver_package",
         ":test_pdev_driver_package",
+        "//build/bazel/rules/drivers/tests/board_dml:build_only_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

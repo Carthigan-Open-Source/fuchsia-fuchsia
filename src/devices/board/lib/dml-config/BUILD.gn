@@ -63,6 +63,7 @@ rustc_library("dml-config") {
   edition = "2024"
   visibility = [
     ":*",
+    "//build/bazel/rules/drivers/*",
     "//src/devices/*",
     "//vendor/google/*",
   ]
@@ -101,6 +102,7 @@ if (is_host) {
     edition = "2024"
     visibility = [
       ":*",
+      "//build/bazel/rules/drivers/*",
       "//src/devices/*",
       "//vendor/google/*",
     ]

@@ -133,11 +133,13 @@ var bazelRuleToGNTemplate = map[string]string{
 	"aidl_rust": "aidl_rust",
 
 	// Drivers
-	"bind_library": "bind_library",
+	"bind_library":      "bind_library",
+	"board_dml_outputs": "fuchsia_board_dml",
 	"deprecated_do_not_use_legacy_dfv1_cc_driver":        "fuchsia_cc_driver",
 	"deprecated_do_not_use_legacy_dfv1_driver_component": "fuchsia_driver_component",
 	"cc_driver":               "fuchsia_cc_driver",
 	"dml_outputs":             "fuchsia_driver_dml",
+	"dml_parsed":              "dml_parsed",
 	"dml_parser_cc_library":   "fuchsia_driver_dml_cpp_parser",
 	"dml_parser_rust_library": "fuchsia_driver_dml_rust_parser",
 	"driver_bind_bytecode":    "driver_bind_rules",
@@ -359,6 +361,9 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"devicetree":          {"hdrs": true},
 	"devicetree_fragment": {"hdrs": true},
 	"dtb":                 {"hdrs": true},
+	// `board_dml_outputs()` lists extra `.cml` shards in `includes` for the
+	// Bazel action sandbox; GN discovers includes via depfiles instead.
+	"board_dml_outputs": {"includes": true},
 	// AIDL GN templates automatically read `<base>/.hash` when `version` is
 	// defined and do not accept `hash_files`, whereas Bazel requires explicit
 	// input file declarations.
@@ -742,6 +747,11 @@ var dmlParserAttrMap = map[string]string{
 	"dml": "dml_label",
 }
 
+var dmlParsedAttrMap = map[string]string{
+	"crate_root": "source_root",
+	"dml":        "dml_label",
+}
+
 // A mapping from Bazel rule names to attribute mappings.
 // Attribute mappings map from Bazel rule attributes that use different names in GN.
 var attrMapsByRules = map[string]map[string]string{
@@ -834,6 +844,7 @@ var attrMapsByRules = map[string]map[string]string{
 	// Drivers
 	"bind_library":            bindLibraryAttrMap,
 	"driver_bind_bytecode":    driverBindBytecodeAttrMap,
+	"dml_parsed":              dmlParsedAttrMap,
 	"dml_parser_cc_library":   mustMergeMaps(fxCcLibAttrMap, dmlParserAttrMap),
 	"dml_parser_rust_library": mustMergeMaps(rustCommonAttrMap, dmlParserAttrMap),
 
