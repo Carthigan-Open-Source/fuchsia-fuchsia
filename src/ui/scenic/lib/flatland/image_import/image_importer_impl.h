@@ -128,20 +128,14 @@ class alignas(64) ImageImporterImpl final : public ImageImporter,
   zx::event SignalWhenReady(std::span<ImportedImage* const> images) override;
 
   // `allocation::BufferCollectionImporter` (main thread only, `kClientImage`
-  // collections). `ImageImporterImpl` is registered as a `BufferCollectionImporter` only
-  // with `allocation::Allocator`. Only collection registration and release go through
-  // `BufferCollectionImporter`; `ImportBufferImage()` and
-  // `ReleaseBufferImage()` abort because client images use `ImageImporter`.
+  // collections; registered with `allocation::Allocator`):
   fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-      allocation::BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) override;
+      allocation::BufferCollectionUsage usage) override;
   void ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
                                allocation::BufferCollectionUsage usage) override;
-  fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
-                                        allocation::BufferCollectionUsage usage) override;
-  void ReleaseBufferImage(allocation::GlobalImageId image_id) override;
 
   // `EngineImageImporter`:
   bool SupportsDirectToDisplay() const override { return config_.enable_direct_to_display; }

@@ -269,8 +269,8 @@ void Allocator::ImportBufferCollection(ParsedArgs parsed_args, Importers importe
   promises.reserve(importers.size());
   for (uint32_t i = 0; i < importers.size(); i++) {
     auto& [importer, usage] = importers.at(i);
-    auto promise = importer.ImportBufferCollection(koid, sysmem_allocator_, std::move(tokens[i]),
-                                                   usage, std::nullopt);
+    auto promise =
+        importer.ImportBufferCollection(koid, sysmem_allocator_, std::move(tokens[i]), usage);
     promises.push_back(std::move(promise));
   }
   auto join_promise =

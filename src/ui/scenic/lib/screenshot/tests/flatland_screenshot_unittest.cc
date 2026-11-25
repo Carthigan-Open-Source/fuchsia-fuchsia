@@ -94,11 +94,8 @@ class FlatlandScreenshotTest : public gtest::RealLoopFixture,
         }),
         fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>);
 
-    std::vector<std::shared_ptr<BufferCollectionImporter>> screenshot_importers;
-    screenshot_importers.push_back(importer_);
-
     screen_capturer_ = std::make_unique<screen_capture::ScreenCapture>(
-        screenshot_importers, renderer_,
+        importer_, renderer_,
         /*get_renderables=*/[](auto...) { return flatland::Renderables{}; });
 
     // Create flatland allocator.

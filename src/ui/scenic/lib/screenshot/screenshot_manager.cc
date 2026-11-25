@@ -16,21 +16,25 @@ namespace screenshot {
 ScreenshotManager::ScreenshotManager(
     sys::ComponentContext* app_context, std::shared_ptr<allocation::Allocator> allocator,
     std::shared_ptr<flatland::Renderer> renderer, GetRenderables get_renderables,
-    std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers,
+    std::shared_ptr<screen_capture::ScreenCaptureBufferCollectionImporter>
+        screen_capture_buffer_collection_importer,
     fuchsia_math::SizeU display_size, int display_rotation)
     : app_context_(app_context),
       allocator_(std::move(allocator)),
       renderer_(std::move(renderer)),
       get_renderables_(std::move(get_renderables)),
-      buffer_collection_importers_(std::move(buffer_collection_importers)),
+      screen_capture_buffer_collection_importer_(
+          std::move(screen_capture_buffer_collection_importer)),
       display_size_(display_size),
       display_rotation_(display_rotation) {
   FX_DCHECK(renderer_);
+  FX_DCHECK(screen_capture_buffer_collection_importer_);
 }
 
 void ScreenshotManager::CreateBinding(fidl::ServerEnd<fuchsia_ui_composition::Screenshot> request) {
-  std::unique_ptr<ScreenCapture> screen_capture = std::make_unique<ScreenCapture>(
-      buffer_collection_importers_, renderer_, [this]() { return get_renderables_(); });
+  std::unique_ptr<ScreenCapture> screen_capture =
+      std::make_unique<ScreenCapture>(screen_capture_buffer_collection_importer_, renderer_,
+                                      [this]() { return get_renderables_(); });
 
   async_dispatcher_t* dispatcher = async_get_default_dispatcher();
   auto impl = std::make_unique<screenshot::FlatlandScreenshot>(

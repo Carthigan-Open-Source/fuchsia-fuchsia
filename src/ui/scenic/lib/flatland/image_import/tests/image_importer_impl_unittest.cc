@@ -622,7 +622,7 @@ class ControllableRenderer final : public Renderer {
     return fit::ok(std::make_unique<TrackedGpuImage>(*this, id, default_sampled_.load()));
   }
 
-  // Unused `Renderer` / `BufferCollectionImporter` methods:
+  // Unused `Renderer` methods:
   fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId, fidl::WireClient<fuchsia_sysmem2::Allocator>&,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>, allocation::BufferCollectionUsage,
@@ -804,9 +804,9 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
 
     std::optional<bool> ok;
     async::Executor exec(dispatcher());
-    auto promise = importer_->ImportBufferCollection(
-        collection_id, sysmem_allocator_, std::move(root_token),
-        allocation::BufferCollectionUsage::kClientImage, std::nullopt);
+    auto promise =
+        importer_->ImportBufferCollection(collection_id, sysmem_allocator_, std::move(root_token),
+                                          allocation::BufferCollectionUsage::kClientImage);
     exec.schedule_task(promise.then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
     RunLoopUntil([&] { return ok.has_value(); });
     RunLoopUntilIdle();
@@ -1367,8 +1367,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
     async::Executor exec(dispatcher());
     exec.schedule_task(importer_
                            ->ImportBufferCollection(reused_id, sysmem_allocator_, std::move(token),
-                                                    allocation::BufferCollectionUsage::kClientImage,
-                                                    std::nullopt)
+                                                    allocation::BufferCollectionUsage::kClientImage)
                            .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
 
     RunLoopUntil([&] { return import_coll_entered.signaled(); });
@@ -1437,7 +1436,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
                            ->ImportBufferCollection(
                                allocation::GenerateUniqueBufferCollectionId(), sysmem_allocator_,
                                fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>{},
-                               allocation::BufferCollectionUsage::kClientImage, std::nullopt)
+                               allocation::BufferCollectionUsage::kClientImage)
                            .then([&](fpromise::result<>& res) { invalid_tok_ok = res.is_ok(); }));
     RunLoopUntil([&] { return invalid_tok_ok.has_value(); });
     EXPECT_FALSE(*invalid_tok_ok);
@@ -1475,8 +1474,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
     async::Executor exec(dispatcher());
     exec.schedule_task(importer_
                            ->ImportBufferCollection(cancel_id, sysmem_allocator_, std::move(token),
-                                                    allocation::BufferCollectionUsage::kClientImage,
-                                                    std::nullopt)
+                                                    allocation::BufferCollectionUsage::kClientImage)
                            .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
 
     RunLoopUntil([&] { return import_coll_entered.signaled(); });
@@ -1486,11 +1484,11 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
     // registration undisturbed.
     auto [dup_sysmem_idx, dup_token] = fake_sysmem_->CreateRootToken();
     std::optional<bool> dup_ok;
-    exec.schedule_task(
-        importer_
-            ->ImportBufferCollection(cancel_id, sysmem_allocator_, std::move(dup_token),
-                                     allocation::BufferCollectionUsage::kClientImage, std::nullopt)
-            .then([&dup_ok](fpromise::result<>& res) { dup_ok = res.is_ok(); }));
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(cancel_id, sysmem_allocator_,
+                                                    std::move(dup_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&dup_ok](fpromise::result<>& res) { dup_ok = res.is_ok(); }));
     RunLoopUntil([&] { return dup_ok.has_value(); });
     EXPECT_FALSE(*dup_ok);
     EXPECT_FALSE(ok.has_value());
@@ -1532,8 +1530,7 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
     async::Executor exec(dispatcher());
     exec.schedule_task(importer_
                            ->ImportBufferCollection(stop_id, sysmem_allocator_, std::move(token),
-                                                    allocation::BufferCollectionUsage::kClientImage,
-                                                    std::nullopt)
+                                                    allocation::BufferCollectionUsage::kClientImage)
                            .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
 
     RunLoopUntil([&] { return import_coll_entered.signaled(); });
@@ -1605,11 +1602,11 @@ TEST_F(ImageImporterImplTest, CollectionRegistrationErrorAndCancelPaths) {
 
     std::optional<bool> ok;
     async::Executor exec(dispatcher());
-    exec.schedule_task(
-        importer_
-            ->ImportBufferCollection(coll_id, sysmem_allocator_, std::move(no_transfer_token),
-                                     allocation::BufferCollectionUsage::kClientImage, std::nullopt)
-            .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
+    exec.schedule_task(importer_
+                           ->ImportBufferCollection(coll_id, sysmem_allocator_,
+                                                    std::move(no_transfer_token),
+                                                    allocation::BufferCollectionUsage::kClientImage)
+                           .then([&ok](fpromise::result<>& res) { ok = res.is_ok(); }));
     RunLoopUntil([&] { return ok.has_value(); });
     EXPECT_FALSE(*ok);
     RunLoopUntil([&] {
@@ -1775,17 +1772,6 @@ TEST_F(ImageImporterImplTest, DirectToDisplayDisabledSkipsTokenGroupAndCoordinat
   EXPECT_EQ(img->display_state(), ImportState::kUnsupported);
   ImportedImage* imgs[] = {img.get()};
   EXPECT_EQ(importer_->CheckDisplayStates(imgs), FrameOutcome::kGpuOnlyImage);
-}
-
-using ImageImporterImplDeathTest = ImageImporterImplTest;
-
-TEST_F(ImageImporterImplDeathTest, LegacyBufferCollectionImporterImageMethodsAbort) {
-  CreateImporter(ImageImporterImpl::Config{});
-  EXPECT_DEATH(
-      (void)importer_->ImportBufferImage(MakeMetadata(/*collection_id=*/1, /*vmo_index=*/0),
-                                         allocation::BufferCollectionUsage::kClientImage),
-      "");
-  EXPECT_DEATH(importer_->ReleaseBufferImage(allocation::GlobalImageId(1)), "");
 }
 
 class ReplyThreadModeTest : public ImageImporterImplTest,
@@ -2085,8 +2071,7 @@ TEST_F(ImageImporterImplTest, InFlightRegistrationReplyAfterStopAndMainLoopDestr
     (void)sysmem_idx;
     async::Executor exec(local_main_loop.dispatcher());
     exec.schedule_task(local_importer->ImportBufferCollection(
-        coll_id, local_sysmem, std::move(token), allocation::BufferCollectionUsage::kClientImage,
-        std::nullopt));
+        coll_id, local_sysmem, std::move(token), allocation::BufferCollectionUsage::kClientImage));
 
     while (!import_coll_entered.signaled()) {
       local_main_loop.RunUntilIdle();

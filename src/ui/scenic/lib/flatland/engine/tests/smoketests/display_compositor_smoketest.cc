@@ -159,8 +159,8 @@ class DisplayCompositorSmokeTest : public gtest::RealLoopFixture {
     auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator_);
 
     auto import_promise = image_importer->ImportBufferCollection(
-        collection_id, sysmem_allocator_, std::move(dup_token), BufferCollectionUsage::kClientImage,
-        std::nullopt);
+        collection_id, sysmem_allocator_, std::move(dup_token),
+        BufferCollectionUsage::kClientImage);
 
     bool import_success = RunPromise(std::move(import_promise));
     EXPECT_TRUE(import_success);

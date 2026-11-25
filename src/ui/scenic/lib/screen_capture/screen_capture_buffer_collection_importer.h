@@ -13,6 +13,7 @@
 
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
+#include "src/ui/scenic/lib/allocation/image_metadata.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 
 #include <vulkan/vulkan.hpp>
@@ -33,18 +34,21 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
       fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
-      allocation::BufferCollectionUsage usage, std::optional<fuchsia_math::SizeU> size) override;
+      allocation::BufferCollectionUsage usage) override;
 
   // |BufferCollectionImporter|
   void ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
                                allocation::BufferCollectionUsage usage) override;
 
-  // |BufferCollectionImporter|
-  fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
-                                        allocation::BufferCollectionUsage usage) override;
+  // Main thread only. Imports a render-target image into the renderer, falling back to readback.
+  // Virtual only so `screen_capture_unittest.cc` can mock both image methods.
+  virtual fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata);
 
-  // |BufferCollectionImporter|
-  void ReleaseBufferImage(allocation::GlobalImageId image_id) override;
+  // Main thread only. Releases a render-target image (and any paired readback image imported with
+  // the same ID) imported via `ImportBufferImage()`; `image_id` must not be `kInvalidImageId`.
+  // Callers must release only completed imports because the readback fallback import may finish
+  // asynchronously.
+  virtual void ReleaseBufferImage(allocation::GlobalImageId image_id);
 
   // A |BufferCount| will be returned if all buffers have been allocated and the
   // collection_id exists. Otherwise, |std::nullopt| will be returned.

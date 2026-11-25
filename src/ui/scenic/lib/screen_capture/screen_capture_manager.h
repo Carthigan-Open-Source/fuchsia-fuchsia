@@ -7,10 +7,10 @@
 
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 
-#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/flatland/engine/engine.h"
 #include "src/ui/scenic/lib/flatland/flatland_manager.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
+#include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
 
 namespace screen_capture {
 
@@ -21,8 +21,8 @@ class ScreenCaptureManager {
   ScreenCaptureManager(std::shared_ptr<flatland::Engine> engine,
                        std::shared_ptr<flatland::Renderer> renderer,
                        std::shared_ptr<flatland::FlatlandManager> flatland_manager,
-                       std::vector<std::shared_ptr<allocation::BufferCollectionImporter>>
-                           buffer_collection_importers);
+                       std::shared_ptr<ScreenCaptureBufferCollectionImporter>
+                           screen_capture_buffer_collection_importer);
 
   void CreateClient(fidl::ServerEnd<fuchsia_ui_composition::ScreenCapture> screen_capture);
 
@@ -31,7 +31,7 @@ class ScreenCaptureManager {
   std::shared_ptr<flatland::Engine> engine_;
   std::shared_ptr<flatland::Renderer> renderer_;
   std::shared_ptr<flatland::FlatlandManager> flatland_manager_;
-  std::vector<std::shared_ptr<allocation::BufferCollectionImporter>> buffer_collection_importers_;
+  std::shared_ptr<ScreenCaptureBufferCollectionImporter> screen_capture_buffer_collection_importer_;
 
   fidl::ServerBindingGroup<fuchsia_ui_composition::ScreenCapture> bindings_;
 };
