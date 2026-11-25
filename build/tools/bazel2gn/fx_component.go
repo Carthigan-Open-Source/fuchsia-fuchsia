@@ -805,8 +805,8 @@ func callLocalLabelAttr(call *syntax.CallExpr, attr string) (val string, attrSki
 }
 
 // hoistComponentManifests ensures that every un-skipped `fx_component_manifest`
-// or `dml_outputs` appears before the first un-skipped target in the same file
-// that calls GN `get_target_outputs()` on it (or on `${dml_label}_manifest`).
+// appears before the first un-skipped target in the same file that passes its
+// label to GN `get_target_outputs(cm_label)`.
 func hoistComponentManifests(f *syntax.File) error {
 	manifestIdx := map[string]int{}
 	for idx, stmt := range f.Stmts {
@@ -815,7 +815,7 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || (!isFxManifestRule(fn.Name) && fn.Name != "dml_outputs") {
+		if !ok || !isFxManifestRule(fn.Name) {
 			continue
 		}
 		skip, err := hasSkipAnnotation(stmt)
@@ -826,11 +826,7 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		if name, ok := callStringAttr(call, "name"); ok && name != "" {
-			if fn.Name == "dml_outputs" {
-				manifestIdx[name+"_manifest"] = idx
-			} else {
-				manifestIdx[name] = idx
-			}
+			manifestIdx[name] = idx
 		}
 	}
 	if len(manifestIdx) == 0 {
@@ -848,21 +844,11 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		var cmAttr string
-		var isDMLLabel bool
 		switch {
 		case isConvertedFxComponentRule(fn.Name) || fn.Name == "icu_fuchsia_component":
 			cmAttr = "compiled_manifest"
-		case fn.Name == "fuchsia_structured_config_rust_lib" || fn.Name == "fuchsia_structured_config_cpp_elf_lib":
+		case fn.Name == "fuchsia_structured_config_rust_lib" || fn.Name == "fuchsia_structured_config_cpp_elf_lib" || fn.Name == "driver_component" || fn.Name == "deprecated_do_not_use_legacy_dfv1_driver_component":
 			cmAttr = "cm_label"
-		case fn.Name == "driver_component" || fn.Name == "deprecated_do_not_use_legacy_dfv1_driver_component":
-			cmAttr = "cm_label"
-			if _, ok := unskippedCallStringAttr(call, "dml"); ok {
-				cmAttr = "dml"
-				isDMLLabel = true
-			}
-		case fn.Name == "driver_bind_bytecode" || fn.Name == "dml_parser_cc_library" || fn.Name == "dml_parser_rust_library":
-			cmAttr = "dml"
-			isDMLLabel = true
 		default:
 			continue
 		}
@@ -878,9 +864,6 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		mName := strings.TrimPrefix(cmVal, ":")
-		if isDMLLabel {
-			mName += "_manifest"
-		}
 		if _, exists := manifestIdx[mName]; !exists {
 			continue
 		}
@@ -897,18 +880,14 @@ func hoistComponentManifests(f *syntax.File) error {
 			continue
 		}
 		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || (!isFxManifestRule(fn.Name) && fn.Name != "dml_outputs") {
+		if !ok || !isFxManifestRule(fn.Name) {
 			continue
 		}
 		name, ok := callStringAttr(call, "name")
 		if !ok {
 			continue
 		}
-		manifestName := name
-		if fn.Name == "dml_outputs" {
-			manifestName = name + "_manifest"
-		}
-		if consumerIdx, ok := earliestConsumer[manifestName]; ok && consumerIdx < idx {
+		if consumerIdx, ok := earliestConsumer[name]; ok && consumerIdx < idx {
 			hoistBefore[consumerIdx] = append(hoistBefore[consumerIdx], stmt)
 			hoisted[idx] = true
 		}

@@ -750,22 +750,17 @@ func validateCmlShard(expr *syntax.CallExpr) error {
 }
 
 // driverComponentNameToGN returns the GN `component_name` of a driver
-// component that compiles `manifest` without setting `component_name`.
+// component that does not set `component_name`.
 //
-// With `manifest`, the Bazel component name defaults to the target name with
-// `_` replaced by `-`, while GN `fuchsia_driver_component()` defaults to the
-// target name. With `cm_label` or `dml`, both build systems take the component
-// name from that manifest target instead.
+// In Bazel, the component name defaults to the target name with `_` replaced
+// by `-`, while GN `fuchsia_driver_component()` defaults to the target name.
 func driverComponentNameToGN(bazelRule, name string, args []*syntax.BinaryExpr) []string {
 	if bazelRule != "driver_component" && bazelRule != "deprecated_do_not_use_legacy_dfv1_driver_component" {
 		return nil
 	}
 	for _, arg := range args {
-		if ident, ok := arg.X.(*syntax.Ident); ok {
-			switch ident.Name {
-			case "component_name", "cm_label", "dml":
-				return nil
-			}
+		if ident, ok := arg.X.(*syntax.Ident); ok && ident.Name == "component_name" {
+			return nil
 		}
 	}
 	targetName := strings.Trim(name, `"`)

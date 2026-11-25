@@ -43,16 +43,13 @@ deprecated_do_not_use_legacy_dfv1_cc_driver = macro(
     },
 )
 
-def _deprecated_do_not_use_legacy_dfv1_driver_component_impl(name, visibility, manifest, includes, **kwargs):
-    if manifest != None:
-        includes = (includes if includes != None else []) + [
-            Label("//sdk/lib/driver/compat:compat.shard"),
-        ]
+def _deprecated_do_not_use_legacy_dfv1_driver_component_impl(name, visibility, includes, **kwargs):
     driver_component_common(
         name = name,
         visibility = visibility,
-        manifest = manifest,
-        includes = includes,
+        includes = (includes if includes != None else []) + [
+            Label("//sdk/lib/driver/compat:compat.shard"),
+        ],
         is_legacy_dfv1 = True,
         extra_deps = [Label("//src/devices/misc/drivers/compat:driver")],
         **kwargs

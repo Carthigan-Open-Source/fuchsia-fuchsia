@@ -395,15 +395,10 @@ Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
 *   `driver_component()` and
     `deprecated_do_not_use_legacy_dfv1_driver_component()` sync to
     `fuchsia_driver_component()`, mapping `dml` to `dml_label` and omitting
-    Bazel-only `includes`. With `manifest`, if `component_name` is unset and
-    Bazel's default (`name` with `_` replaced by `-`) differs from the GN
-    default (the target name), `bazel2gn` writes `component_name` explicitly.
-*   `dml_outputs()` syncs to `fuchsia_driver_dml()` (omitting Bazel-only
-    `includes` and hoisting `fuchsia_driver_dml()` before earlier same-file
-    consumers), which in both build systems also defines `<name>_manifest` for
-    use by `driver_component(dml = ...)`,
-    `fuchsia_structured_config_cpp_elf_lib()`, and
-    `fuchsia_structured_config_rust_lib()`. `dml_parser_cc_library()`
+    Bazel-only `includes`. If `component_name` is unset and Bazel's default
+    (`name` with `_` replaced by `-`) differs from the GN default (the target
+    name), `bazel2gn` writes `component_name` explicitly.
+*   `dml_outputs()` syncs to `fuchsia_driver_dml()`. `dml_parser_cc_library()`
     and `dml_parser_rust_library()` sync to `fuchsia_driver_dml_cpp_parser()`
     and `fuchsia_driver_dml_rust_parser()`, mapping `dml` to `dml_label`.
 

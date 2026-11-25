@@ -106,6 +106,7 @@ cc_driver(
 
 driver_component(
     name = "serial",
+    component_name = "serial",
     dml = ":serial-dml",
     visibility = [
         "//src/devices/serial:__subpackages__",

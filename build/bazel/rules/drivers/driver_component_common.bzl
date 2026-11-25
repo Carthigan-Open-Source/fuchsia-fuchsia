@@ -29,6 +29,15 @@ load(":providers.bzl", "DriverBinaryInfo")
 
 visibility("private")
 
+# Shards that `dmlc` adds to generated driver manifests. The `.dml` file
+# selects `driver_component/driver.shard.cml` (for example for Rust drivers);
+# the other two are always included.
+_DML_DEFAULT_INCLUDES = [
+    Label("//sdk/lib/driver_component:driver.shard"),
+    Label("//sdk/lib/inspect:client.shard"),
+    Label("//sdk/lib/syslog:client.shard"),
+]
+
 def _check_driver_deps_impl(ctx):
     validate_fuchsia_platform_only(
         ctx,
@@ -123,15 +132,18 @@ def _driver_component_common_impl(
             testonly = testonly,
         )
         compiled_manifest = ":" + check_includes_name
-    elif dml != None:
-        if component_name or includes or restricted_features:
-            fail("{}: `component_name`, `includes`, and `restricted_features` cannot be set with `dml` (set `component_name` and `includes` on `dml_outputs()` instead).".format(name))
-
-        # TODO(https://fxbug.dev/42161384): Run `fx_check_includes` on
-        # `{dml}_manifest` once driver manifests include all expected shards,
-        # matching GN's `fuchsia_driver_component.gni`.
-        compiled_manifest = dml.same_package_label(dml.name + "_manifest")
     else:
+        full_includes = includes
+        if dml != None:
+            # `dml_outputs()` defines `{name}.cml` for its generated manifest,
+            # which can include any of `_DML_DEFAULT_INCLUDES`.
+            manifest = dml.same_package_label(dml.name + ".cml")
+            full_includes = full_includes + [
+                inc
+                for inc in _DML_DEFAULT_INCLUDES
+                if inc not in full_includes
+            ]
+
         resolved_component_name = (
             component_name if component_name != "" else name.replace("_", "-")
         )
@@ -145,7 +157,7 @@ def _driver_component_common_impl(
             manifest = manifest,
             # Target names use `_` and component names use `-`.
             component_name = resolved_component_name,
-            includes = includes,
+            includes = full_includes,
             restricted_features = restricted_features,
             tags = inner_tags,
             target_compatible_with = target_compatible_with,
@@ -185,7 +197,7 @@ driver_component_common = macro(
     inherit_attrs = component_common,
     attrs = {
         "component_name": attr.string(
-            doc = "The name of the component (`meta/{component_name}.cm`) when using `manifest`. Defaults to `name` with `_` replaced by `-`. Cannot be set with `cm_label` or `dml`.",
+            doc = "The name of the component (`meta/{component_name}.cm`). Defaults to `name` with `_` replaced by `-`.",
             configurable = False,
         ),
         "manifest": attr.label(
@@ -198,7 +210,7 @@ driver_component_common = macro(
             configurable = False,
         ),
         "dml": attr.label(
-            doc = """A `dml_outputs()` target whose `{name}_manifest` target provides the compiled component manifest.
+            doc = """A `dml_outputs()` target whose generated `.cml` is the component manifest.
 
             Mutually exclusive with `manifest` and `cm_label`.
             GN equivalent: `dml_label`
@@ -206,9 +218,8 @@ driver_component_common = macro(
             configurable = False,
         ),
         "includes": attr.label_list(
-            doc = """Manifest shards included by `manifest`, needed in the Bazel action sandbox.
+            doc = """Manifest shards included by the manifest, needed in the Bazel action sandbox.
 
-            Cannot be set with `cm_label` or `dml` (set `includes` on `dml_outputs()` instead).
             Bazel-only; GN discovers includes through depfiles.
             """,
             allow_files = [".cml"],
@@ -216,7 +227,7 @@ driver_component_common = macro(
             configurable = False,
         ),
         "restricted_features": attr.string_list(
-            doc = "Restricted CML features to allow when compiling `manifest`; see `fx_component_manifest()`.",
+            doc = "Restricted CML features to allow; see `fx_component_manifest()`.",
             default = [],
             configurable = False,
         ),

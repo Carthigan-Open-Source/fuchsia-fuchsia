@@ -107,6 +107,7 @@ fuchsia_cc_driver("serial-driver") {
 }
 
 fuchsia_driver_component("serial") {
+  component_name = "serial"
   dml_label = ":serial-dml"
   visibility = [
     ":*",

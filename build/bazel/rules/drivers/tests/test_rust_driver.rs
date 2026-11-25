@@ -7,9 +7,8 @@
 #[unsafe(no_mangle)]
 pub static __fuchsia_driver_registration__: u8 = 0;
 
-/// Exercises the generated Rust DML metadata parser and structured config crate.
+/// Exercises the generated Rust DML metadata parser.
 pub fn parse_empty(bytes: &[u8]) -> bool {
-    let _ = core::mem::size_of::<test_config_driver_rust_config::Config>();
     test_driver_dml_parser_rust::TestDriverMetadata::parse_bytes(bytes).is_some()
 }
 
