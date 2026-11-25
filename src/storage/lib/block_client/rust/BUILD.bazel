@@ -19,6 +19,7 @@ rustc_library(
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
+        "//src/devices/block/drivers/nvme:__pkg__",
         "//src/firmware/paver/rust:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/storage:__subpackages__",

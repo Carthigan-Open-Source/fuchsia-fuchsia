@@ -68,6 +68,7 @@ if (is_fuchsia) {
     edition = "2024"
     visibility = [
       ":*",
+      "//src/devices/block/drivers/nvme:*",
       "//src/firmware/paver/rust/*",
       "//src/starnix/kernel/core:*",
       "//src/storage/*",

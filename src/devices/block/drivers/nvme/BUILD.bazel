@@ -1,0 +1,147 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":nvme-tests"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [":nvme_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "nvme-dml",
+    dml = "meta/nvme.dml",
+    driver_name = "nvme",
+    # GN fuchsia_driver_dml no longer checks .cml/.bind goldens (removed in https://fxbug.dev/584335219).
+    verify_goldens = False,  # @bazel2gn:skip
+)
+
+driver_bind_bytecode(
+    name = "nvme_bind",
+    dml = ":nvme-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+        "//src/devices/bind/fuchsia.pci",
+        "//src/devices/bind/fuchsia.pci.massstorage",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "nvme_bind_test",
+    bytecode = ":nvme_bind",
+    test_specification = "meta/bind_tests.json",
+)
+
+rust_driver(
+    name = "nvme-driver",
+    srcs = [
+        "src/commands.rs",
+        "src/controller.rs",
+        "src/driver.rs",
+        "src/inspect.rs",
+        "src/io_processor.rs",
+        "src/lib.rs",
+        "src/namespace.rs",
+        "src/queue.rs",
+        "src/queue_pair.rs",
+        "src/registers.rs",
+        "src/testing.rs",
+        "src/testing/fake_controller.rs",
+    ],
+    build_flags = [
+        "//build/config/rust:bootfs",
+        "//build/config/rust:one_codegen_unit",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "nvme",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/devices/lib/dma-buffer/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/storage/lib/block_server",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+driver_component(
+    name = "nvme",
+    component_name = "nvme",
+    dml = ":nvme-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/devices/block:__pkg__",
+    ],
+    deps = [
+        ":nvme-driver",
+        ":nvme_bind",
+    ],
+)
+
+rustc_test(
+    name = "nvme-driver_test",
+    build_flags = [
+        "//build/config/rust:bootfs",
+        "//build/config/rust:one_codegen_unit",
+    ],
+    crate = ":nvme-driver_cdylib",
+    # Preserves GN test_output_name (`nvme_driver_lib_test`) for component manifest parity.
+    crate_name = "nvme_driver_lib_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/fake-bti/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//src/storage/lib/mapping",
+        "//src/storage/lib/vmo-fifo",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+fx_unittest_package(
+    name = "nvme-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":nvme-driver_test"],
+)
