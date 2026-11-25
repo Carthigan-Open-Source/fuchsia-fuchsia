@@ -80,6 +80,9 @@ func fileToGN(f *syntax.File, pkgPath string, hasPkgPath bool, cfg *Config) ([]s
 	if err := resolveResourceTargets(f); err != nil {
 		return nil, err
 	}
+	if err := resolvePowerConfigSources(f); err != nil {
+		return nil, err
+	}
 	varStmts := map[string]*syntax.AssignStmt{}
 	for _, stmt := range f.Stmts {
 		if assign, ok := stmt.(*syntax.AssignStmt); ok {
@@ -1206,6 +1209,12 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 			// `cc_link_stub_from_ifs_file()` takes an `.ifs` file label in Bazel,
 			// and `ifs_shared_library()` a file path in GN.
 			if bazelRule == ccLinkStubFromIfsFileRule {
+				transformers = append(transformers, bazelFilePathsToGN)
+			}
+		case "value_file":
+			// `power_config()` takes a file label for `src` in Bazel and a file path
+			// for `value_file` in GN.
+			if bazelRule == powerConfigRule {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
 		case "checked_in_source":

@@ -2,10 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
-load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//tools/power_config/build:power_config.bzl", "power_config")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -25,26 +24,10 @@ fx_cc_test_binary(
     ],
 )
 
-compiled_action(
-    name = "example_power_action",
-    testonly = True,
-    srcs = ["power_config.json5"],
-    outs = ["example_power.fidl"],
-    args = [
-        "--values",
-        "$(location :power_config.json5)",
-        "--output",
-        "$(location :example_power.fidl)",
-    ],
-    mnemonic = "PowerConfig",
-    tool = "//tools/power_config",
-)
-
-resource(
+power_config(
     name = "example_power",
     testonly = True,
-    src = ":example_power_action",
-    dest = "data/example_power",
+    src = "power_config.json5",
 )
 
 fx_unittest_package(

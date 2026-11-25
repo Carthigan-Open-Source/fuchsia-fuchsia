@@ -834,6 +834,21 @@ maps to GN `python_c_extension()` inside `if (is_host && is_linux)`, converting
 `srcs` to `sources` and passing `defines`, `deps`, `stubs`, `stubs_root`,
 `testonly`, and `visibility` through.
 
+#### Power configuration
+
+`power_config()` (from `//tools/power_config/build:power_config.bzl`) maps to GN
+`power_config()` (from `//tools/power_config/build/config.gni`), converting
+`src` to `value_file` and passing `output_name`, `testonly`, and `visibility`
+through.
+
+Like `resource()`, when `src` refers to an output of a `compiled_action()` or
+`write_file()` in the same `BUILD.bazel` (by output file or by target name),
+`bazel2gn` rewrites `value_file` to `"$target_gen_dir/<out>"` and adds the
+generating target to `deps`. Conversion fails if `src` names any other
+same-file target (for example a `genrule()`, or a `compiled_action()` with
+multiple `outs`), since `bazel2gn` can't tell which file to use as
+`value_file`; use `# @bazel2gn:skip` and write the GN copy by hand instead.
+
 ### Starlark vs GN
 
 [Starlark][starlark] is the language of Bazel for defining build targets, while

@@ -97,6 +97,8 @@ filegroup(
         "//build/bazel/rules/fidl/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
+        # Tests `power_config()`.
+        "//tools/power_config/build/tests:build_only_tests",
         # Not yet built elsewhere.
         "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
@@ -327,5 +329,6 @@ test_suite(
         "//build/bazel/rules/drivers/tests:analysis_tests",
         "//build/bazel/rules/fidl/tests/banjo:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
+        "//tools/power_config/build/tests:analysis_tests",
     ],
 )

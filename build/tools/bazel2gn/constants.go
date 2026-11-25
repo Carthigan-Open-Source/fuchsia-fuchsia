@@ -204,6 +204,7 @@ var bazelRuleToGNTemplate = map[string]string{
 	"linux_resource":                      "linux_resource",
 	"metrics_registry":                    "metrics_registry",
 	"package":                             "package",
+	"power_config":                        "power_config",
 	"resource":                            "resource",
 	"resource_group":                      "resource_group",
 	"resource_tree":                       "resource_tree",
@@ -852,6 +853,9 @@ var attrMapsByRules = map[string]map[string]string{
 	"genrule": genruleAttrMap,
 	"metrics_registry": {
 		"global_registry": "global",
+	},
+	"power_config": {
+		"src": "value_file",
 	},
 }
 

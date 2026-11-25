@@ -104,6 +104,79 @@ type compiledActionOutputRecord struct {
 // `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the generating
 // targets to `deps`.
 func resolveResourceTargets(f *syntax.File) error {
+	actionOuts, err := sameFileGeneratedOutputs(f)
+	if err != nil {
+		return err
+	}
+	if len(actionOuts) == 0 {
+		return nil
+	}
+
+	for _, stmt := range f.Stmts {
+		call, ok := callOfStmt(stmt)
+		if !ok {
+			continue
+		}
+		fn, ok := call.Fn.(*syntax.Ident)
+		if !ok || !isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection" {
+			continue
+		}
+		skip, err := hasSkipAnnotation(stmt)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+
+		deps := newGeneratedDeps()
+		for _, arg := range call.Args {
+			if skip, err := hasSkipAnnotation(arg); err != nil || skip {
+				continue
+			}
+			attr, hasName := attrName(arg)
+			if !hasName {
+				continue
+			}
+			kv := arg.(*syntax.BinaryExpr)
+			switch attr {
+			case "src", "sources", "srcs":
+				rewriteResourceSourceExpr(kv.Y, actionOuts, deps.add)
+			case "files":
+				rewriteResourceGroupFilesExpr(kv.Y, actionOuts, deps.add)
+			}
+		}
+
+		if len(deps.labels) > 0 {
+			appendGeneratedDeps(call, deps.labels)
+		}
+	}
+	return nil
+}
+
+// generatedDeps collects unique `:<actionName>` labels of generating targets
+// in insertion order.
+type generatedDeps struct {
+	labels []string
+	seen   map[string]bool
+}
+
+func newGeneratedDeps() *generatedDeps {
+	return &generatedDeps{seen: map[string]bool{}}
+}
+
+func (d *generatedDeps) add(actionName string) {
+	dep := ":" + actionName
+	if !d.seen[dep] {
+		d.seen[dep] = true
+		d.labels = append(d.labels, dep)
+	}
+}
+
+// sameFileGeneratedOutputs returns the GN paths of outputs of same-file
+// `compiled_action()`, `dtb()`, and `write_file()` targets, keyed by the Bazel
+// labels and file names that reference them.
+func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRecord, error) {
 	actionOuts := map[string]compiledActionOutputRecord{}
 	for _, stmt := range f.Stmts {
 		call, ok := callOfStmt(stmt)
@@ -116,7 +189,7 @@ func resolveResourceTargets(f *syntax.File) error {
 		}
 		skip, err := hasSkipAnnotation(stmt)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if skip {
 			continue
@@ -174,59 +247,7 @@ func resolveResourceTargets(f *syntax.File) error {
 		}
 	}
 
-	if len(actionOuts) == 0 {
-		return nil
-	}
-
-	for _, stmt := range f.Stmts {
-		call, ok := callOfStmt(stmt)
-		if !ok {
-			continue
-		}
-		fn, ok := call.Fn.(*syntax.Ident)
-		if !ok || !isResourceRule(fn.Name) || fn.Name == "fuchsia_package_resource_collection" {
-			continue
-		}
-		skip, err := hasSkipAnnotation(stmt)
-		if err != nil {
-			return err
-		}
-		if skip {
-			continue
-		}
-
-		var addedDeps []string
-		seenDeps := map[string]bool{}
-		addDep := func(actionName string) {
-			dep := ":" + actionName
-			if !seenDeps[dep] {
-				seenDeps[dep] = true
-				addedDeps = append(addedDeps, dep)
-			}
-		}
-
-		for _, arg := range call.Args {
-			if skip, err := hasSkipAnnotation(arg); err != nil || skip {
-				continue
-			}
-			attr, hasName := attrName(arg)
-			if !hasName {
-				continue
-			}
-			kv := arg.(*syntax.BinaryExpr)
-			switch attr {
-			case "src", "sources", "srcs":
-				rewriteResourceSourceExpr(kv.Y, actionOuts, addDep)
-			case "files":
-				rewriteResourceGroupFilesExpr(kv.Y, actionOuts, addDep)
-			}
-		}
-
-		if len(addedDeps) > 0 {
-			appendGeneratedDeps(call, addedDeps)
-		}
-	}
-	return nil
+	return actionOuts, nil
 }
 
 func dtbOutGNPath(call *syntax.CallExpr) (string, bool) {
