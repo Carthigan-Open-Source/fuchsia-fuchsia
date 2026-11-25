@@ -3348,8 +3348,8 @@ mod tests {
         });
 
         let mut builder = RoleOverrides::new();
-        builder.add("render_thread_boosted").thread("^RenderThread$").uclamp_min((1, 1024));
-        builder.add("render_thread_default").thread("^RenderThread$");
+        builder.add("render_thread_boosted").threads(["RenderThread"]).uclamp_min((1, 1024));
+        builder.add("render_thread_default").threads(["RenderThread"]);
         let overrides = builder.build().unwrap();
         let scheduler_manager = SchedulerManager::new_for_tests(Some(role_manager), overrides);
 

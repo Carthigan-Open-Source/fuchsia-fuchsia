@@ -19,7 +19,7 @@
         expected_role: "second_custom_role",
     },
 
-    // `cgroup` filter: `puppet` matches `cpuset_custom_role` only inside
+    // `cgroups` filter: `puppet` matches `cpuset_custom_role` only inside
     // `/bg_tasks` and otherwise falls back to the fair role for its `nice`
     // value.
     {
@@ -57,9 +57,9 @@
         expected_role: "fuchsia.starnix.fair.16",
     },
 
-    // `system_mode` filter: `RenderThread` promotes to `app.render.launch`
-    // during `LAUNCH`, while in `NOMINAL` mode evaluation continues to the
-    // `uclamp_min` and catch-all `RenderThread` rules below.
+    // `system_modes` filter (`["LAUNCH", "BOOST"]`): `RenderThread` promotes to
+    // `app.render.launch` during `LAUNCH`, while in `NOMINAL` mode evaluation
+    // continues to the `uclamp_min` and catch-all `RenderThread` rules below.
     {
         process: "test_app",
         thread: "RenderThread",
@@ -115,6 +115,20 @@
         thread: "worker",
         nice: 6,
         expected_role: "fuchsia.starnix.fair.13",
+    },
+
+    // `thread_prefix` filter (`"binder:"`): threads starting with `binder:`
+    // match `app.binder`, while non-prefix substring matches fall back to the
+    // default fair role.
+    {
+        process: "test_app",
+        thread: "binder:1024_1",
+        expected_role: "app.binder",
+    },
+    {
+        process: "test_app",
+        thread: "my_binder:1024_1",
+        expected_role: "fuchsia.starnix.fair.16",
     },
 
     // Unmatched Linux scheduling policies: verify fallback to `SCHED_BATCH`

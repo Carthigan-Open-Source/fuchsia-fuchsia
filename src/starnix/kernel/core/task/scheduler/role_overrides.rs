@@ -7,8 +7,82 @@ use super::manager::DEFAULT_SYSTEM_MODE;
 use crate::task::SCHED_CAPACITY_SCALE;
 use anyhow::{Error, ensure};
 use bstr::ByteSlice;
-use regex_lite::Regex;
 use starnix_task_command::TaskCommand;
+
+/// String filter specification for a role-override field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringFilter {
+    /// Matches a single literal string by exact equality. This is an optimization for heap and
+    /// comparison purposes. In the many cases where `AnyOf(Vec<String>)` contains only a single
+    /// string, we flatten it into a singular `Exact(String)` reference.
+    Exact(String),
+    /// Matches any of a non-empty list of literal strings by exact equality.
+    AnyOf(Vec<String>),
+    /// Matches strings starting with a non-empty literal prefix.
+    Prefix(String),
+}
+
+/// Characters indicating regular-expression syntax that are rejected in literal string filters so
+/// legacy regex patterns (e.g. from rebase/merge conflicts) fail fast at container startup instead
+/// of silently failing to match at runtime.
+const DISALLOWED_REGEX_CHARS: &[char] = &['^', '$', '*', '+', '?', '|', '\\'];
+
+impl StringFilter {
+    /// Matches any of the provided literal strings by exact equality, flattening single-element
+    /// iterators into [`Self::Exact`].
+    pub fn any_of<I, S>(options: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut iter = options.into_iter().map(Into::into);
+        match (iter.next(), iter.next()) {
+            (Some(single), None) => Self::Exact(single),
+            (Some(first), Some(second)) => {
+                let mut items = Vec::with_capacity(2 + iter.size_hint().0);
+                items.push(first);
+                items.push(second);
+                items.extend(iter);
+                Self::AnyOf(items)
+            }
+            (None, _) => Self::AnyOf(Vec::new()),
+        }
+    }
+
+    fn ensure_no_regex_syntax(value: &str, field_name: &str) -> Result<(), Error> {
+        ensure!(
+            !value.contains(DISALLOWED_REGEX_CHARS),
+            "{field_name} filter {value:?} contains unsupported regex syntax; use literal strings, lists, or `*_prefix` fields instead"
+        );
+        Ok(())
+    }
+
+    fn validate(&self, field_name: &str) -> Result<(), Error> {
+        match self {
+            Self::Exact(s) => Self::ensure_no_regex_syntax(s, field_name),
+            Self::AnyOf(items) => {
+                ensure!(!items.is_empty(), "{field_name} filter list must not be empty");
+                for item in items {
+                    Self::ensure_no_regex_syntax(item, field_name)?;
+                }
+                Ok(())
+            }
+            Self::Prefix(prefix) => {
+                ensure!(!prefix.is_empty(), "{field_name} prefix must not be empty");
+                Self::ensure_no_regex_syntax(prefix, field_name)
+            }
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, candidate: &str) -> bool {
+        match self {
+            Self::Exact(expected) => candidate == expected,
+            Self::AnyOf(options) => options.iter().any(|opt| candidate == opt),
+            Self::Prefix(prefix) => candidate.starts_with(prefix.as_str()),
+        }
+    }
+}
 
 /// Task identity specificity layer in the role-override waterfall.
 ///
@@ -19,14 +93,14 @@ use starnix_task_command::TaskCommand;
 /// 4. `Unidentified`: no process or thread command filter (matched purely by state modifiers).
 #[derive(Debug)]
 enum IdentityLayer {
-    ProcessAndThread { process: Regex, thread: Regex },
-    Thread { thread: Regex },
-    Process { process: Regex },
+    ProcessAndThread { process: StringFilter, thread: StringFilter },
+    Thread { thread: StringFilter },
+    Process { process: StringFilter },
     Unidentified,
 }
 
 impl IdentityLayer {
-    fn new(process: Option<Regex>, thread: Option<Regex>) -> Self {
+    fn new(process: Option<StringFilter>, thread: Option<StringFilter>) -> Self {
         match (process, thread) {
             (Some(process), Some(thread)) => Self::ProcessAndThread { process, thread },
             (None, Some(thread)) => Self::Thread { thread },
@@ -68,12 +142,12 @@ impl IdentityLayer {
 /// task's current runtime state, evaluation falls through to subsequent rules.
 #[derive(Debug, Default)]
 struct StateModifiers {
-    cgroup: Option<Regex>,
+    cgroup: Option<StringFilter>,
     is_leader: Option<bool>,
     min_nice: Option<i8>,
     max_nice: Option<i8>,
     uclamp_min: Option<(u32, u32)>,
-    system_mode: Option<Regex>,
+    system_mode: Option<StringFilter>,
 }
 
 impl StateModifiers {
@@ -105,7 +179,7 @@ impl StateModifiers {
             && self.uclamp_min.is_none_or(|(min, max)| uclamp_min >= min && uclamp_min <= max)
             && self.min_nice.is_none_or(|min| nice >= min)
             && self.max_nice.is_none_or(|max| nice <= max)
-            && self.cgroup.as_ref().is_none_or(|r| r.is_match(cgroup_path))
+            && self.cgroup.as_ref().is_none_or(|f| f.is_match(cgroup_path))
     }
 }
 
@@ -151,7 +225,7 @@ impl RoleOverrides {
             rule.state
                 .system_mode
                 .as_ref()
-                .is_none_or(|regex| regex.is_match(mode))
+                .is_none_or(|filter| filter.is_match(mode))
                 .then_some(rule.role_name.as_str())
         })
     }
@@ -222,60 +296,57 @@ impl RoleOverrides {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RuleSpec {
     role_name: String,
-    process: Option<String>,
-    thread: Option<String>,
-    cgroup: Option<String>,
+    process: Option<StringFilter>,
+    thread: Option<StringFilter>,
+    cgroup: Option<StringFilter>,
     is_leader: Option<bool>,
     min_nice: Option<i8>,
     max_nice: Option<i8>,
     uclamp_min: Option<(u32, u32)>,
-    system_mode: Option<String>,
+    system_mode: Option<StringFilter>,
 }
 
 /// Fluent builder for configuring a single role override rule.
+#[derive(Debug)]
 pub struct RuleBuilder<'a> {
     spec: &'a mut RuleSpec,
 }
 
+/// Generates the shared list, prefix, and optional filter setters for each string dimension.
+macro_rules! impl_string_filter_setters {
+    ($field:ident, $plural:ident, $prefix:ident, $with:ident) => {
+        /// Filter by a non-empty list of exact string matches.
+        pub fn $plural<I, S>(&mut self, options: I) -> &mut Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            self.spec.$field = Some(StringFilter::any_of(options));
+            self
+        }
+
+        /// Filter by a non-empty string prefix.
+        pub fn $prefix(&mut self, prefix: impl Into<String>) -> &mut Self {
+            self.spec.$field = Some(StringFilter::Prefix(prefix.into()));
+            self
+        }
+
+        /// Filter by an optional [`StringFilter`].
+        pub fn $with(&mut self, filter: Option<StringFilter>) -> &mut Self {
+            self.spec.$field = filter;
+            self
+        }
+    };
+}
+
 impl<'a> RuleBuilder<'a> {
-    /// Filter by process command pattern.
-    pub fn process(&mut self, pattern: impl Into<String>) -> &mut Self {
-        self.spec.process = Some(pattern.into());
-        self
-    }
-
-    /// Filter by optional process command pattern.
-    pub fn with_process(&mut self, pattern: Option<impl Into<String>>) -> &mut Self {
-        self.spec.process = pattern.map(Into::into);
-        self
-    }
-
-    /// Filter by thread command pattern.
-    pub fn thread(&mut self, pattern: impl Into<String>) -> &mut Self {
-        self.spec.thread = Some(pattern.into());
-        self
-    }
-
-    /// Filter by optional thread command pattern.
-    pub fn with_thread(&mut self, pattern: Option<impl Into<String>>) -> &mut Self {
-        self.spec.thread = pattern.map(Into::into);
-        self
-    }
-
-    /// Filter by cgroup path pattern.
-    pub fn cgroup(&mut self, pattern: impl Into<String>) -> &mut Self {
-        self.spec.cgroup = Some(pattern.into());
-        self
-    }
-
-    /// Filter by optional cgroup path pattern.
-    pub fn with_cgroup(&mut self, pattern: Option<impl Into<String>>) -> &mut Self {
-        self.spec.cgroup = pattern.map(Into::into);
-        self
-    }
+    impl_string_filter_setters!(process, processes, process_prefix, with_process);
+    impl_string_filter_setters!(thread, threads, thread_prefix, with_thread);
+    impl_string_filter_setters!(cgroup, cgroups, cgroup_prefix, with_cgroup);
+    impl_string_filter_setters!(system_mode, system_modes, system_mode_prefix, with_system_mode);
 
     /// Filter by whether the task is the thread-group leader (`tid == pid`).
     pub fn is_leader(&mut self, is_leader: bool) -> &mut Self {
@@ -324,32 +395,10 @@ impl<'a> RuleBuilder<'a> {
         self.spec.uclamp_min = range;
         self
     }
-
-    /// Filter by active system power mode pattern.
-    pub fn system_mode(&mut self, pattern: impl Into<String>) -> &mut Self {
-        self.spec.system_mode = Some(pattern.into());
-        self
-    }
-
-    /// Filter by optional active system power mode pattern.
-    pub fn with_system_mode(&mut self, pattern: Option<impl Into<String>>) -> &mut Self {
-        self.spec.system_mode = pattern.map(Into::into);
-        self
-    }
 }
 
-fn compile_identity_regex(pattern: Option<&str>) -> Result<Option<Regex>, regex_lite::Error> {
-    // Treat legacy catch-all patterns as unconstrained (`None`) so manifests that still specify
-    // required `".+"` / `".*"` strings sort into the intended lower `IdentityLayer` during
-    // cross-repository rolls.
-    match pattern {
-        None | Some(".*" | ".+" | "^.*$" | "^.+$") => Ok(None),
-        Some(pattern) => Regex::new(pattern).map(Some),
-    }
-}
-
-/// Builder for `RoleOverrides`.
-#[derive(Default)]
+/// Builder for [`RoleOverrides`].
+#[derive(Debug, Default)]
 pub struct RoleOverridesBuilder {
     rules: Vec<RuleSpec>,
 }
@@ -357,12 +406,12 @@ pub struct RoleOverridesBuilder {
 impl RoleOverridesBuilder {
     /// Begin adding a new role override rule for `role_name`.
     pub fn add(&mut self, role_name: impl Into<String>) -> RuleBuilder<'_> {
+        let index = self.rules.len();
         self.rules.push(RuleSpec { role_name: role_name.into(), ..Default::default() });
-        RuleBuilder { spec: self.rules.last_mut().unwrap() }
+        RuleBuilder { spec: &mut self.rules[index] }
     }
 
-    /// Compile all of the provided regular expressions and return a `RoleOverrides` sorted by
-    /// waterfall specificity.
+    /// Validate all filters and return a [`RoleOverrides`] sorted by waterfall specificity.
     pub fn build(self) -> Result<RoleOverrides, Error> {
         const MIN_NICE: i8 = -20;
         const MAX_NICE: i8 = 19;
@@ -393,19 +442,25 @@ impl RoleOverridesBuilder {
                     "uclamp_min range [{min}, {max}] must satisfy min <= max <= {SCHED_CAPACITY_SCALE}"
                 );
             }
-            let process = compile_identity_regex(spec.process.as_deref())?;
-            let thread = compile_identity_regex(spec.thread.as_deref())?;
-            let cgroup = spec.cgroup.as_deref().map(Regex::new).transpose()?;
-            let system_mode = spec.system_mode.as_deref().map(Regex::new).transpose()?;
+            for (filter, name) in [
+                (&spec.process, "process"),
+                (&spec.thread, "thread"),
+                (&spec.cgroup, "cgroup"),
+                (&spec.system_mode, "system_mode"),
+            ] {
+                if let Some(f) = filter {
+                    f.validate(name)?;
+                }
+            }
 
-            let identity = IdentityLayer::new(process, thread);
+            let identity = IdentityLayer::new(spec.process, spec.thread);
             let state = StateModifiers {
-                cgroup,
+                cgroup: spec.cgroup,
                 is_leader: spec.is_leader,
                 min_nice: spec.min_nice,
                 max_nice: spec.max_nice,
                 uclamp_min: spec.uclamp_min,
-                system_mode,
+                system_mode: spec.system_mode,
             };
             rules.push(RoleOverrideRule { identity, state, role_name: spec.role_name });
         }
@@ -437,65 +492,72 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn single_pattern() {
+    fn exact_list_and_prefix_filters() {
+        assert_eq!(
+            StringFilter::any_of(["surfaceflinger"]),
+            StringFilter::Exact("surfaceflinger".to_string())
+        );
+        assert_eq!(
+            StringFilter::any_of(["a", "b"]),
+            StringFilter::AnyOf(vec!["a".to_string(), "b".to_string()])
+        );
+
         let mut builder = RoleOverrides::new();
-        builder.add("replacement_role").process("process_prefix_.+").thread("thread_prefix_.+");
+        builder.add("sf_main").processes(["surfaceflinger"]).threads(["surfaceflinger"]);
+        builder.add("sys_critical").processes(["system_server"]).threads([
+            "ActivityManager",
+            "android.ui",
+            "PackageManager",
+        ]);
+        builder.add("sys_binder").processes(["system_server"]).thread_prefix("binder:");
+        builder.add("composer").process_prefix("android.hardware.graphics.compo");
+        builder.add("bg_cgroup").cgroups(["/background", "/system-background", "/restricted"]);
+        builder.add("bg_subtree").cgroup_prefix("/background/");
         let mappings = builder.build().unwrap();
 
         assert_eq!(
-            str_role_name(&mappings, "process_prefix_foo", "thread_prefix_bar", "/"),
-            Some("replacement_role")
+            str_role_name(&mappings, "surfaceflinger", "surfaceflinger", "/"),
+            Some("sf_main")
         );
-        assert_eq!(str_role_name(&mappings, "process_prefix_foo", "non_matching", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "process_prefix_bar", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "non_matching", "/"), None);
-    }
-
-    #[fuchsia::test]
-    fn multiple_patterns() {
-        let mut builder = RoleOverrides::new();
-        builder.add("replace_one").process("pre_one.+").thread("pre_one.+");
-        builder.add("replace_two").process("pre_two.+").thread("pre_two.+");
-        builder.add("replace_three").process("pre_three.+").thread("pre_three.+");
-        builder.add("replace_four").process("pre_four.+").thread("pre_four.+");
-        let mappings = builder.build().unwrap();
+        // Exact match must not match substrings.
+        assert_eq!(str_role_name(&mappings, "surfaceflinger_extra", "surfaceflinger", "/"), None);
 
         assert_eq!(
-            str_role_name(&mappings, "pre_one_foo", "pre_one_bar", "/"),
-            Some("replace_one")
+            str_role_name(&mappings, "system_server", "android.ui", "/"),
+            Some("sys_critical")
         );
-        assert_eq!(str_role_name(&mappings, "pre_one_foo", "non_matching", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "pre_one_bar", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "non_matching", "/"), None);
+        // Exact list treats `.` literally.
+        assert_eq!(str_role_name(&mappings, "system_server", "androidXui", "/"), None);
 
         assert_eq!(
-            str_role_name(&mappings, "pre_two_foo", "pre_two_bar", "/"),
-            Some("replace_two")
+            str_role_name(&mappings, "system_server", "binder:1024_2", "/"),
+            Some("sys_binder")
         );
-        assert_eq!(str_role_name(&mappings, "pre_two_foo", "non_matching", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "pre_two_bar", "/"), None);
+        // Prefix match requires the prefix at the start of the string.
+        assert_eq!(str_role_name(&mappings, "system_server", "binder", "/"), None);
+        assert_eq!(str_role_name(&mappings, "system_server", "my_binder:1024_2", "/"), None);
 
         assert_eq!(
-            str_role_name(&mappings, "pre_three_foo", "pre_three_bar", "/"),
-            Some("replace_three")
+            str_role_name(&mappings, "android.hardware.graphics.composer3", "worker", "/"),
+            Some("composer")
         );
-        assert_eq!(str_role_name(&mappings, "pre_three_foo", "non_matching", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "pre_three_bar", "/"), None);
-
         assert_eq!(
-            str_role_name(&mappings, "pre_four_foo", "pre_four_bar", "/"),
-            Some("replace_four")
+            str_role_name(&mappings, "other", "worker", "/system-background"),
+            Some("bg_cgroup")
         );
-        assert_eq!(str_role_name(&mappings, "pre_four_foo", "non_matching", "/"), None);
-        assert_eq!(str_role_name(&mappings, "non_matching", "pre_four_bar", "/"), None);
+        assert_eq!(
+            str_role_name(&mappings, "other", "worker", "/background/child"),
+            Some("bg_subtree")
+        );
+        assert_eq!(str_role_name(&mappings, "other", "worker", "/foreground"), None);
     }
 
     #[fuchsia::test]
     fn cgroup_patterns() {
         let mut builder = RoleOverrides::new();
-        builder.add("bg_role").process("proc").thread("thread").cgroup("/background");
-        builder.add("fg_role").process("proc").thread("thread").cgroup("/foreground");
-        builder.add("default_role").process("proc").thread("thread");
+        builder.add("bg_role").processes(["proc"]).threads(["thread"]).cgroups(["/background"]);
+        builder.add("fg_role").processes(["proc"]).threads(["thread"]).cgroups(["/foreground"]);
+        builder.add("default_role").processes(["proc"]).threads(["thread"]);
         let mappings = builder.build().unwrap();
 
         assert_eq!(str_role_name(&mappings, "proc", "thread", "/background"), Some("bg_role"));
@@ -507,10 +569,10 @@ mod tests {
     #[fuchsia::test]
     fn leader_and_nice_filters() {
         let mut builder = RoleOverrides::new();
-        builder.add("leader_role").cgroup("^/active$").is_leader(true);
-        builder.add("low_prio_worker_role").cgroup("^/active$").min_nice(1);
-        builder.add("boosted_worker_role").cgroup("^/active$").max_nice(-1);
-        builder.add("default_worker_role").cgroup("^/active$");
+        builder.add("leader_role").cgroups(["/active"]).is_leader(true);
+        builder.add("low_prio_worker_role").cgroups(["/active"]).min_nice(1);
+        builder.add("boosted_worker_role").cgroups(["/active"]).max_nice(-1);
+        builder.add("default_worker_role").cgroups(["/active"]);
         let mappings = builder.build().unwrap();
 
         let proc_cmd = TaskCommand::new(b"app");
@@ -571,23 +633,23 @@ mod tests {
         let mut builder = RoleOverrides::new();
         builder
             .add("render_thread_high_boost")
-            .thread("^RenderThread.*")
-            .cgroup("^/top-app$")
+            .thread_prefix("RenderThread")
+            .cgroups(["/top-app"])
             .uclamp_min((512, 1024));
         builder
             .add("render_thread_low_boost")
-            .thread("^RenderThread.*")
-            .cgroup("^/top-app$")
+            .thread_prefix("RenderThread")
+            .cgroups(["/top-app"])
             .uclamp_min((1, 511));
         builder
             .add("render_thread_launch")
-            .thread("^RenderThread.*")
-            .system_mode("^(LAUNCH|LAUNCH_EXTEND)$");
-        builder.add("render_thread_default").thread("^RenderThread.*");
+            .thread_prefix("RenderThread")
+            .system_modes(["LAUNCH", "LAUNCH_EXTEND"]);
+        builder.add("render_thread_default").thread_prefix("RenderThread");
         builder
             .add("launch_only_worker_role")
-            .thread("^LaunchOnlyWorker$")
-            .system_mode("^(LAUNCH|LAUNCH_EXTEND)$");
+            .threads(["LaunchOnlyWorker"])
+            .system_mode_prefix("LAUNCH");
         let mappings = builder.build().unwrap();
 
         let proc = TaskCommand::new(b"com.example.app");
@@ -713,14 +775,6 @@ mod tests {
             mappings.role_names_for_system_mode("NOMINAL").collect::<Vec<_>>(),
             vec!["render_thread_high_boost", "render_thread_low_boost", "render_thread_default"]
         );
-
-        let mut bad_regex_builder = RoleOverrides::new();
-        bad_regex_builder.add("bad_regex_role").system_mode("[unclosed");
-        let err = bad_regex_builder.build().expect_err("expected invalid system_mode regex");
-        assert!(
-            format!("{err:#}").contains("non-empty character class has no closing bracket"),
-            "unexpected error: {err:#}"
-        );
     }
 
     #[fuchsia::test]
@@ -728,20 +782,20 @@ mod tests {
         let mut builder = RoleOverrides::new();
         // Declare from least specific to most specific and baseline before state-modified to
         // verify build-time waterfall sorting.
-        builder.add("cgroup_default").cgroup("^/top-app$");
-        builder.add("cgroup_leader").cgroup("^/top-app$").is_leader(true);
-        builder.add("process_default").process("^app$");
-        builder.add("process_boosted").process("^app$").uclamp_min((1, 1024));
-        builder.add("process_in_bg").process("^app$").cgroup("^/background$");
-        builder.add("any_shared_worker").thread("^SharedWorker$");
-        builder.add("any_render_thread").thread("^RenderThread$");
-        builder.add("render_thread_bg").thread("^RenderThread$").cgroup("^/background$");
-        builder.add("app_render_thread").process("^app$").thread("^RenderThread$");
+        builder.add("cgroup_default").cgroups(["/top-app"]);
+        builder.add("cgroup_leader").cgroups(["/top-app"]).is_leader(true);
+        builder.add("process_default").processes(["app"]);
+        builder.add("process_boosted").processes(["app"]).uclamp_min((1, 1024));
+        builder.add("process_in_bg").processes(["app"]).cgroups(["/background"]);
+        builder.add("any_shared_worker").threads(["SharedWorker"]);
+        builder.add("any_render_thread").threads(["RenderThread"]);
+        builder.add("render_thread_bg").threads(["RenderThread"]).cgroups(["/background"]);
+        builder.add("app_render_thread").processes(["app"]).threads(["RenderThread"]);
         builder
             .add("app_render_thread_launch")
-            .process("^app$")
-            .thread("^RenderThread$")
-            .system_mode("^LAUNCH$");
+            .processes(["app"])
+            .threads(["RenderThread"])
+            .system_modes(["LAUNCH"]);
         let mappings = builder.build().unwrap();
 
         let app = TaskCommand::new(b"app");
@@ -853,14 +907,14 @@ mod tests {
     #[fuchsia::test]
     fn waterfall_cross_layer_fallthrough() {
         let mut builder = RoleOverrides::new();
-        builder.add("layer4_cgroup").cgroup("^/top-app$");
-        builder.add("layer3_proc_boosted").process("^app$").uclamp_min((512, 1024));
-        builder.add("layer2_thread_launch").thread("^Worker$").system_mode("^LAUNCH$");
+        builder.add("layer4_cgroup").cgroups(["/top-app"]);
+        builder.add("layer3_proc_boosted").processes(["app"]).uclamp_min((512, 1024));
+        builder.add("layer2_thread_launch").threads(["Worker"]).system_modes(["LAUNCH"]);
         builder
             .add("layer1_proc_thread_bg")
-            .process("^app$")
-            .thread("^Worker$")
-            .cgroup("^/background$");
+            .processes(["app"])
+            .threads(["Worker"])
+            .cgroups(["/background"]);
         let mappings = builder.build().unwrap();
 
         let app = TaskCommand::new(b"app");
@@ -919,47 +973,6 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn legacy_catch_all_patterns_normalized_to_unconstrained() {
-        let mut builder = RoleOverrides::new();
-        builder.add("bg_catch_all_plus").process(".+").thread(".+").cgroup("^/background$");
-        builder.add("fg_catch_all_star").process(".*").thread(".*").cgroup("^/foreground$");
-        builder.add("top_anchored_catch_all").process("^.+$").thread("^.*$").cgroup("^/top-app$");
-        builder.add("render_thread").process(".+").thread("^RenderThread$");
-        builder.add("composer_proc").process("^composer$").thread(".*");
-        builder.add("sf_main").process("^surfaceflinger$").thread("^surfaceflinger$");
-        let mappings = builder.build().unwrap();
-
-        // Layer 1 beats legacy `.*` Layer 4 cgroup catch-all.
-        assert_eq!(
-            str_role_name(&mappings, "surfaceflinger", "surfaceflinger", "/foreground"),
-            Some("sf_main")
-        );
-        // Layer 2 (`.+` process normalized to `None`) beats Layer 3 and Layer 4 (`^.+$` / `^.*$`).
-        assert_eq!(
-            str_role_name(&mappings, "composer", "RenderThread", "/top-app"),
-            Some("render_thread")
-        );
-        // Layer 3 (`.*` thread normalized to `None`) beats Layer 4 (`.+` / `.+` cgroup catch-all).
-        assert_eq!(
-            str_role_name(&mappings, "composer", "binder:1", "/background"),
-            Some("composer_proc")
-        );
-        // Layer 4 catch-alls still match tasks with no higher-layer identity match.
-        assert_eq!(
-            str_role_name(&mappings, "other", "worker", "/background"),
-            Some("bg_catch_all_plus")
-        );
-        assert_eq!(
-            str_role_name(&mappings, "other", "worker", "/foreground"),
-            Some("fg_catch_all_star")
-        );
-        assert_eq!(
-            str_role_name(&mappings, "other", "worker", "/top-app"),
-            Some("top_anchored_catch_all")
-        );
-    }
-
-    #[fuchsia::test]
     fn invalid_uclamp_range_rejected() {
         for (range, expected_err) in [
             ((600, 500), "uclamp_min range [600, 500] must satisfy min <= max <= 1024"),
@@ -1001,5 +1014,64 @@ mod tests {
         valid.add("full_range").min_nice(-20).max_nice(19);
         valid.add("exact_zero").min_nice(0).max_nice(0);
         valid.build().expect("valid nice bounds should succeed");
+    }
+
+    #[fuchsia::test]
+    fn invalid_string_filters_rejected() {
+        for ch in ['^', '$', '*', '+', '?', '|', '\\'] {
+            let value = format!("app{ch}name");
+            let mut builder = RoleOverrides::new();
+            builder.add("r").processes([value.as_str()]);
+            let err = builder.build().expect_err("expected regex syntax in filter to be rejected");
+            let err_msg = format!("{err:#}");
+            let expected_err =
+                format!("process filter {value:?} contains unsupported regex syntax");
+            assert!(
+                err_msg.contains(&expected_err),
+                "expected error containing {expected_err:?}, got {err_msg:?}"
+            );
+        }
+
+        let cases: &[(&str, fn(&mut RoleOverridesBuilder))] = &[
+            ("process filter list must not be empty", |b| {
+                b.add("r").processes(std::iter::empty::<&str>());
+            }),
+            ("system_mode prefix must not be empty", |b| {
+                b.add("r").system_mode_prefix("");
+            }),
+            ("thread filter \"worker+\" contains unsupported regex syntax", |b| {
+                b.add("r").threads(["RenderThread", "worker+"]);
+            }),
+            ("cgroup filter \"^/foreground(_window)?$\" contains unsupported regex syntax", |b| {
+                b.add("r").cgroups(["^/foreground(_window)?$"]);
+            }),
+            ("system_mode filter \"LAUNCH|BOOST\" contains unsupported regex syntax", |b| {
+                b.add("r").system_modes(["LAUNCH|BOOST"]);
+            }),
+            ("thread filter \"binder:*\" contains unsupported regex syntax", |b| {
+                b.add("r").thread_prefix("binder:*");
+            }),
+        ];
+
+        for (expected_err, configure) in cases {
+            let mut builder = RoleOverrides::new();
+            configure(&mut builder);
+            let err = builder.build().expect_err("expected invalid filter to be rejected");
+            let err_msg = format!("{err:#}");
+            assert!(
+                err_msg.contains(expected_err),
+                "expected error containing {expected_err:?}, got {err_msg:?}"
+            );
+        }
+
+        // Literal punctuation commonly present in real task, cgroup, and HAL names must still pass.
+        let mut valid_builder = RoleOverrides::new();
+        valid_builder
+            .add("valid_punctuation_role")
+            .processes(["com.android.systemui", "<pre-initialized>", "provider@2.7-se"])
+            .thread_prefix("binder:")
+            .cgroups(["/top-app"])
+            .system_modes(["DISPLAY_UPDATE_IMMINENT"]);
+        valid_builder.build().expect("valid non-regex punctuation should succeed");
     }
 }

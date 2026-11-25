@@ -209,8 +209,8 @@ mod tests {
 
     fn sample_overrides() -> RoleOverrides {
         let mut builder = RoleOverrides::new();
-        builder.add("custom.render").process("^app$").thread("^RenderThread$");
-        builder.build().expect("valid regexes")
+        builder.add("custom.render").processes(["app"]).threads(["RenderThread"]);
+        builder.build().expect("valid patterns")
     }
 
     #[fuchsia::test]

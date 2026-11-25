@@ -431,7 +431,6 @@ rustc_library(
         "//third_party/rust_crates/vendor:pin-project",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:ref-cast",
-        "//third_party/rust_crates/vendor:regex-lite",
         "//third_party/rust_crates/vendor:rustc-hash",
         "//third_party/rust_crates/vendor:scopeguard",
         "//third_party/rust_crates/vendor:slab",
@@ -479,6 +478,7 @@ rustc_test(
         "//src/sys/time/testing/fake-wake-alarms:lib",
         "//src/testing/fidl:placeholders_rust",
         "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:regex-lite",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

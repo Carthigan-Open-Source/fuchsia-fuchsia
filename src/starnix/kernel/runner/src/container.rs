@@ -47,7 +47,7 @@ use starnix_core::security;
 use starnix_core::task::container_namespace::ContainerNamespace;
 use starnix_core::task::{
     CurrentTask, ExitStatus, Kernel, OomWatermarksMb, RoleOverrides, SCHED_CAPACITY_SCALE,
-    SchedulerManager, parse_cmdline,
+    SchedulerManager, StringFilter, parse_cmdline,
 };
 use starnix_core::vfs::{FileSystemOptions, LookupContext, Namespace, WhatToMount};
 use starnix_logging::{
@@ -324,21 +324,61 @@ pub struct ContainerProgram {
     pub stop_last_on_shutdown: Vec<String>,
 }
 
+fn parse_filter(
+    many_name: &str,
+    prefix_name: &str,
+    many: Option<&[String]>,
+    prefix: Option<&str>,
+) -> Result<Option<StringFilter>, Error> {
+    match (many, prefix) {
+        (None, None) => Ok(None),
+        (Some(list), None) => Ok(Some(StringFilter::any_of(list.iter().cloned()))),
+        (None, Some(p)) => Ok(Some(StringFilter::Prefix(p.to_owned()))),
+        (Some(_), Some(_)) => {
+            bail!("at most one of `{many_name}` or `{prefix_name}` may be specified per rule")
+        }
+    }
+}
+
 impl ContainerProgram {
     /// Compiles `task_role_overrides` from this container's `program` block into [`RoleOverrides`].
     pub fn build_role_overrides(&self) -> Result<RoleOverrides, Error> {
         let mut task_mappings = RoleOverrides::new();
         for m in &self.task_role_overrides {
+            let parse = |many_name, prefix_name, many, prefix| {
+                parse_filter(many_name, prefix_name, many, prefix)
+                    .with_context(|| format!("in role `{}`", m.role))
+            };
             task_mappings
                 .add(&m.role)
-                .with_process(m.process.as_deref())
-                .with_thread(m.thread.as_deref())
-                .with_cgroup(m.cgroup.as_deref())
+                .with_process(parse(
+                    "processes",
+                    "process_prefix",
+                    m.processes.as_deref(),
+                    m.process_prefix.as_deref(),
+                )?)
+                .with_thread(parse(
+                    "threads",
+                    "thread_prefix",
+                    m.threads.as_deref(),
+                    m.thread_prefix.as_deref(),
+                )?)
+                .with_cgroup(parse(
+                    "cgroups",
+                    "cgroup_prefix",
+                    m.cgroups.as_deref(),
+                    m.cgroup_prefix.as_deref(),
+                )?)
+                .with_system_mode(parse(
+                    "system_modes",
+                    "system_mode_prefix",
+                    m.system_modes.as_deref(),
+                    m.system_mode_prefix.as_deref(),
+                )?)
                 .with_is_leader(m.is_leader.as_ref().map(|v| **v))
                 .with_min_nice(m.min_nice.as_ref().map(|v| **v))
                 .with_max_nice(m.max_nice.as_ref().map(|v| **v))
-                .with_uclamp_min(m.uclamp_min.map(|UclampRange(min, max)| (min, max)))
-                .with_system_mode(m.system_mode.as_deref());
+                .with_uclamp_min(m.uclamp_min.map(|UclampRange(min, max)| (min, max)));
         }
         task_mappings.build().context("adding custom task role")
     }
@@ -417,28 +457,38 @@ impl<'de> Deserialize<'de> for UclampRange {
 ///
 /// Rules are sorted at container startup by [`RoleOverridesBuilder::build`] into a 4-layer
 /// `(process, thread)` identity waterfall:
-/// 1. `process` and `thread` both specified (`ProcessAndThread`)
-/// 2. `thread` only (`Thread`)
-/// 3. `process` only (`Process`)
-/// 4. neither `process` nor `thread` specified (`Unidentified`)
+/// 1. both process and thread filters specified (`ProcessAndThread`)
+/// 2. thread filter only (`Thread`)
+/// 3. process filter only (`Process`)
+/// 4. neither process nor thread filter specified (`Unidentified`)
 ///
-/// Within each identity layer, rules with a `cgroup` filter precede rules without `cgroup`, and
-/// rules with state modifiers (`is_leader`, `min_nice`, `max_nice`, `uclamp_min`, `system_mode`)
+/// Within each identity layer, rules with a cgroup filter precede rules without one, and rules
+/// with state modifiers (`is_leader`, `min_nice`, `max_nice`, `uclamp_min`, `system_mode*`)
 /// precede unqualified baseline rules, using `.cml` declaration order only as a tie-breaker within
-/// the same bucket. To leave `process` or `thread` unconstrained so a rule is placed in a lower
-/// identity layer, omit the field (`None`) rather than specifying a catch-all regex such as
-/// `".+"` or `".*"`.
-#[derive(Default, Deserialize)]
+/// the same bucket. Each string dimension accepts at most one of:
+/// - `<plural>` (`processes`, `threads`, `cgroups`, `system_modes`) for a non-empty list of exact
+///   string options, or
+/// - `<field>_prefix` (`process_prefix`, `thread_prefix`, `cgroup_prefix`, `system_mode_prefix`)
+///   for a non-empty string prefix match (`starts_with`).
+/// To leave process or thread unconstrained so a rule is placed in a lower identity layer,
+/// omit both filters for that dimension.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskSchedulerMapping {
-    /// The role name to use for tasks matching the provided patterns.
+    /// The role name to use for tasks matching the provided filters.
     role: String,
-    /// An optional regular expression that will be matched against the process' command.
-    process: Option<String>,
-    /// An optional regular expression that will be matched against the thread's command.
-    thread: Option<String>,
-    /// An optional regular expression that will be matched against the task's cgroup path.
-    cgroup: Option<String>,
+    /// Optional non-empty list of exact process commands matched by disjunction.
+    processes: Option<Vec<String>>,
+    /// Optional non-empty prefix matched against the process' command.
+    process_prefix: Option<String>,
+    /// Optional non-empty list of exact thread commands matched by disjunction.
+    threads: Option<Vec<String>>,
+    /// Optional non-empty prefix matched against the thread's command.
+    thread_prefix: Option<String>,
+    /// Optional non-empty list of exact cgroup paths matched by disjunction.
+    cgroups: Option<Vec<String>>,
+    /// Optional non-empty prefix matched against the task's cgroup path.
+    cgroup_prefix: Option<String>,
     /// An optional filter matching whether the task is the thread-group leader (`tid == pid`).
     is_leader: Option<runner::serde::StoreAsString<bool>>,
     /// An optional minimum Linux nice value (`-20..=19`, inclusive).
@@ -448,25 +498,15 @@ struct TaskSchedulerMapping {
     /// An optional inclusive `[min, max]` range (`0..=1024`) matched against the task's
     /// `uclamp.min` (`sched_util_min`).
     uclamp_min: Option<UclampRange>,
-    /// An optional regular expression matched against the active system power mode.
-    system_mode: Option<String>,
+    /// Optional non-empty list of exact active system power modes matched by disjunction.
+    system_modes: Option<Vec<String>>,
+    /// Optional non-empty prefix matched against the active system power mode.
+    system_mode_prefix: Option<String>,
 }
 
-impl std::fmt::Debug for TaskSchedulerMapping {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "process `{:?}` thread `{:?}` cgroup `{:?}` is_leader `{:?}` min_nice `{:?}` max_nice `{:?}` uclamp_min `{:?}` system_mode `{:?}` role `{}`",
-            self.process,
-            self.thread,
-            self.cgroup,
-            self.is_leader,
-            self.min_nice,
-            self.max_nice,
-            self.uclamp_min,
-            self.system_mode,
-            self.role
-        )
+impl TaskSchedulerMapping {
+    fn has_system_mode(&self) -> bool {
+        self.system_modes.is_some() || self.system_mode_prefix.is_some()
     }
 }
 
@@ -906,7 +946,7 @@ async fn create_container(
     // thread's role.
     let task_mappings = start_info.program.build_role_overrides()?;
     if !modules.is_enabled("system_mode")
-        && start_info.program.task_role_overrides.iter().any(|m| m.system_mode.is_some())
+        && start_info.program.task_role_overrides.iter().any(TaskSchedulerMapping::has_system_mode)
     {
         log_warn!("task_role_overrides use system_mode but the system_mode module is disabled");
     }
@@ -1477,16 +1517,21 @@ mod test {
                     value: Some(Box::new(DictionaryValue::Str("boosted_role".to_string()))),
                 },
                 DictionaryEntry {
-                    key: "thread".to_string(),
-                    value: Some(Box::new(DictionaryValue::Str("^RenderThread$".to_string()))),
+                    key: "threads".to_string(),
+                    value: Some(Box::new(DictionaryValue::StrVec(vec![
+                        "RenderThread".to_string(),
+                    ]))),
                 },
                 DictionaryEntry {
                     key: "uclamp_min".to_string(),
                     value: Some(Box::new(uclamp_min)),
                 },
                 DictionaryEntry {
-                    key: "system_mode".to_string(),
-                    value: Some(Box::new(DictionaryValue::Str("^(LAUNCH|GAME)$".to_string()))),
+                    key: "system_modes".to_string(),
+                    value: Some(Box::new(DictionaryValue::StrVec(vec![
+                        "LAUNCH".to_string(),
+                        "GAME".to_string(),
+                    ]))),
                 },
             ]),
             ..Default::default()
@@ -1497,10 +1542,13 @@ mod test {
             DictionaryValue::Str("1..=1024".to_string()),
         ))
         .expect("deserialize 1..=1024");
-        assert_eq!(mapping.process, None);
-        assert_eq!(mapping.thread.as_deref(), Some("^RenderThread$"));
+        assert_eq!(mapping.processes, None);
+        assert_eq!(mapping.threads.as_deref(), Some(&["RenderThread".to_string()][..]));
         assert_eq!(mapping.uclamp_min, Some(UclampRange(1, 1024)));
-        assert_eq!(mapping.system_mode.as_deref(), Some("^(LAUNCH|GAME)$"));
+        assert_eq!(
+            mapping.system_modes.as_deref(),
+            Some(&["LAUNCH".to_string(), "GAME".to_string()][..])
+        );
 
         // Hyphenated range syntax ("min-max").
         let mapping: TaskSchedulerMapping = runner::serde::deserialize_program(&make_dict(
@@ -1565,12 +1613,82 @@ mod test {
     }
 
     #[fuchsia::test]
+    fn test_task_scheduler_mapping_rejects_conflicting_empty_or_unknown_fields() {
+        let entry = |key: &str, value: DictionaryValue| DictionaryEntry {
+            key: key.to_string(),
+            value: Some(Box::new(value)),
+        };
+        let str_entry = |key: &str, val: &str| entry(key, DictionaryValue::Str(val.to_string()));
+        let str_vec_entry = |key: &str, vals: &[&str]| {
+            entry(key, DictionaryValue::StrVec(vals.iter().map(|s| (*s).to_string()).collect()))
+        };
+        let build_rule = |mut rule_entries: Vec<DictionaryEntry>| {
+            rule_entries.insert(0, str_entry("role", "custom_role"));
+            let program_dict = Dictionary {
+                entries: Some(vec![
+                    str_entry("name", "test_container"),
+                    entry("init", DictionaryValue::StrVec(vec![])),
+                    entry(
+                        "task_role_overrides",
+                        DictionaryValue::ObjVec(vec![Dictionary {
+                            entries: Some(rule_entries),
+                            ..Default::default()
+                        }]),
+                    ),
+                ]),
+                ..Default::default()
+            };
+            let program: ContainerProgram =
+                runner::serde::deserialize_program(&program_dict).expect("deserialize");
+            program.build_role_overrides()
+        };
+
+        // Unknown field names (including removed singular and `*_regex` keys) fail deserialization.
+        for unknown_key in ["thread", "thread_regex"] {
+            let unknown_dict = Dictionary {
+                entries: Some(vec![
+                    str_entry("role", "custom_role"),
+                    str_entry(unknown_key, "foo"),
+                ]),
+                ..Default::default()
+            };
+            let err = runner::serde::deserialize_program::<TaskSchedulerMapping>(&unknown_dict)
+                .expect_err("unknown field must fail");
+            assert!(
+                format!("{err:#}").contains(&format!("unknown field `{unknown_key}`")),
+                "{err:#}"
+            );
+        }
+
+        // Conflicting list + prefix filters and empty lists fail `build_role_overrides`.
+        for (rule_entries, expected_err) in [
+            (
+                vec![
+                    str_vec_entry("threads", &["ActivityManager"]),
+                    str_entry("thread_prefix", "binder:"),
+                ],
+                "at most one of `threads` or `thread_prefix` may be specified",
+            ),
+            (
+                vec![entry("threads", DictionaryValue::StrVec(vec![]))],
+                "thread filter list must not be empty",
+            ),
+        ] {
+            let err = build_rule(rule_entries).expect_err("invalid rule must fail");
+            assert!(format!("{err:#}").contains(expected_err), "{err:#}");
+        }
+    }
+
+    #[fuchsia::test]
     fn test_build_role_overrides_forwards_all_filters() {
         let entry = |key: &str, value: DictionaryValue| DictionaryEntry {
             key: key.to_string(),
             value: Some(Box::new(value)),
         };
         let str_entry = |key: &str, val: &str| entry(key, DictionaryValue::Str(val.to_string()));
+        let str_vec_entry = |key: &str, vals: &[&str]| {
+            entry(key, DictionaryValue::StrVec(vals.iter().map(|s| (*s).to_string()).collect()))
+        };
 
         let program_dict = Dictionary {
             entries: Some(vec![
@@ -1582,9 +1700,9 @@ mod test {
                         Dictionary {
                             entries: Some(vec![
                                 str_entry("role", "role.leader"),
-                                str_entry("process", "^app$"),
-                                str_entry("thread", "^app$"),
-                                str_entry("cgroup", "^/top-app$"),
+                                str_vec_entry("processes", &["app"]),
+                                str_vec_entry("threads", &["app"]),
+                                str_vec_entry("cgroups", &["/top-app"]),
                                 str_entry("is_leader", "true"),
                             ]),
                             ..Default::default()
@@ -1592,12 +1710,20 @@ mod test {
                         Dictionary {
                             entries: Some(vec![
                                 str_entry("role", "role.filtered"),
-                                str_entry("process", "^app$"),
-                                str_entry("thread", "^worker$"),
+                                str_vec_entry("processes", &["app"]),
+                                str_vec_entry("threads", &["worker", "helper"]),
                                 str_entry("min_nice", "-4"),
                                 str_entry("max_nice", "4"),
                                 str_entry("uclamp_min", "100..=500"),
-                                str_entry("system_mode", "^LAUNCH$"),
+                                str_vec_entry("system_modes", &["LAUNCH", "LAUNCH_EXTEND"]),
+                            ]),
+                            ..Default::default()
+                        },
+                        Dictionary {
+                            entries: Some(vec![
+                                str_entry("role", "role.binder"),
+                                str_vec_entry("processes", &["app"]),
+                                str_entry("thread_prefix", "binder:"),
                             ]),
                             ..Default::default()
                         },
@@ -1672,6 +1798,45 @@ mod test {
             .expect("resolve"),
             ("role.filtered", true)
         );
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "helper",
+                "/",
+                false,
+                &matching_worker,
+                "LAUNCH_EXTEND",
+            )
+            .expect("resolve"),
+            ("role.filtered", true)
+        );
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "binder:42",
+                "/",
+                false,
+                &default_state,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve"),
+            ("role.binder", false)
+        );
+        assert_eq!(
+            SchedulerManager::resolve_role_name_for_tests(
+                &overrides,
+                "app",
+                "my_binder:42",
+                "/",
+                false,
+                &default_state,
+                DEFAULT_SYSTEM_MODE,
+            )
+            .expect("resolve"),
+            ("fuchsia.starnix.fair.16", false)
+        );
         // Mismatched system_mode, uclamp_min, or nice bounds must fall back.
         assert_eq!(
             SchedulerManager::resolve_role_name_for_tests(
@@ -1719,16 +1884,6 @@ mod test {
             .0,
             "fuchsia.starnix.fair.18"
         );
-
-        // Unknown fields in `task_role_overrides` must be rejected during deserialization rather
-        // than silently producing an unconstrained catch-all rule.
-        let unknown_field_dict = Dictionary {
-            entries: Some(vec![str_entry("role", "custom_role"), str_entry("threads", "^foo$")]),
-            ..Default::default()
-        };
-        let err = runner::serde::deserialize_program::<TaskSchedulerMapping>(&unknown_field_dict)
-            .expect_err("unknown field in TaskSchedulerMapping must fail");
-        assert!(format!("{err:#}").contains("unknown field `threads`"), "{err:#}");
     }
 
     async fn serve_fake_block(
