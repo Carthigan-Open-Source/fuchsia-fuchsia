@@ -211,6 +211,24 @@
         }
     },
     {
+        "id": "cmd_rustc_link_library_flags",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-l((dylib|static|framework)=| ?)[A-Za-z0-9_.+-]+(:[A-Za-z0-9_.+-]+)?|-l",
+            "key": ".* rustc( \\w+)?"
+        },
+        "reason": "GN passes native libraries to rustc through the {{rustdeps}} response file (@shell:, ignored) and -Clink-arg (ignored); rules_rust puts -l[KIND=]NAME flags from CcInfo on the rustc command line. Only library names with the dylib, static or framework kind (or none) match: other kinds such as link-arg, and link modifiers such as +whole-archive, are still reported. The package content comparison compares the linked shared libraries (DT_NEEDED) only for the package's CPU (the build dir's CPU unless --package-arch), and static libraries are not compared. -Cdefault-linker-libraries is not covered.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/netemul_runner rustc",
+            "item": "-ldylib=trace-engine",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
         "id": "cmd_bazel_zx_all_source_define",
         "comparison": "build_commands",
         "match": {

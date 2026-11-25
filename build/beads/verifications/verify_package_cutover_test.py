@@ -101,7 +101,7 @@ class NormalizationRegistryTest(unittest.TestCase):
             (kept, applied), ([], {"pkg_cm_generated_manifest_path": 2})
         )
 
-    def test_rustc_search_paths_are_not_hidden_by_link_spelling(self) -> None:
+    def test_rustc_link_flags_use_their_own_normalization(self) -> None:
         def norm(item: str, key: str) -> dict[str, int]:
             d = cu.Diff(
                 "cmd_flags",
@@ -117,7 +117,30 @@ class NormalizationRegistryTest(unittest.TestCase):
             norm("-L gen/zircon/public/sysroot/lib", "bin/x rustc"),
             {"cmd_rust_sysroot_search_path": 1},
         )
-        self.assertEqual(norm("-l zircon", "bin/x rustc"), {})
+        rustc_link = {"cmd_rustc_link_library_flags": 1}
+        # rules_rust spellings, and the split `-l <value>` form, which leaves
+        # a bare `-l` next to the item pair_flag_values() re-attaches.
+        for item in (
+            "-ldylib=trace-engine",
+            "-lstatic=sync",
+            "-lfdio",
+            "-l zircon",
+            "-l",
+        ):
+            with self.subTest(item):
+                self.assertEqual(norm(item, "bin/x rustc"), rustc_link)
+        self.assertEqual(norm("-lfdio", "bin/x rustc arm64"), rustc_link)
+        # Only library names: other link kinds, link modifiers and other
+        # rustc flags stay reported.
+        for item in (
+            "-llink-arg=-Wl,--gc-sections",
+            "-lstatic:+whole-archive=sync",
+            "-Cdefault-linker-libraries",
+            "--crate-name=x",
+        ):
+            with self.subTest(item):
+                self.assertEqual(norm(item, "bin/x rustc"), {})
+        # C++ link lines keep their own entry, which never claims rustc.
         self.assertEqual(
             norm("-lfdio", "bin/x cpp_link"), {"cmd_link_library_spelling": 1}
         )
@@ -125,7 +148,6 @@ class NormalizationRegistryTest(unittest.TestCase):
             norm("-lfdio", "bin/x cpp_link arm64"),
             {"cmd_link_library_spelling": 1},
         )
-        self.assertEqual(norm("-lfdio", "bin/x rustc arm64"), {})
 
     def test_fuchsia_link_pthread_normalization_only_matches_cpp_link(
         self,
