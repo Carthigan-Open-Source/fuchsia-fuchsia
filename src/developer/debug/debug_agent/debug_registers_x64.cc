@@ -200,7 +200,7 @@ std::string DR7ToString(uint64_t dr7) {
 bool DebugRegisters::SetHWBreakpoint(uint64_t address) {
   // Search for a free slot.
   int slot = -1;
-  for (size_t i = 0; i < 4; i++) {
+  for (int i = 0; i < 4; i++) {
     if (HWDebugResourceEnabled(regs_.dr7, i)) {
       // If it's already bound there, we don't need to do anything.
       if (regs_.dr[i] == address)

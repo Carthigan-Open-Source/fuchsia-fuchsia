@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <zircon/syscalls.h>
 
+#include <numbers>
+
 // This is a simple app for testing various aspects of the debugger. To build,
 // set include_test_app to true in the BUILD.gn file in this directory.
 
@@ -52,10 +54,10 @@ void PrintHello() {
 
   // This code is here to test disassembly of FP instructions and printing
   // of values.
-  volatile float a = 3.14159265358979;
-  volatile float b = 2.71828182845904;
+  volatile float a = std::numbers::pi_v<float>;
+  volatile float b = std::numbers::e_v<float>;
   volatile int z = 1;
-  volatile float c = a * b + z;
+  volatile float c = (a * b) + static_cast<float>(z);
   volatile int* pz = &z;
   *pz = 45;
   (void)c;  // Prevent unused variable warning.
@@ -88,7 +90,7 @@ void DoArrays(int x, int y) {
   double foo = array[1][2];
   (void)foo;
   char buf[2];
-  buf[0] = '0' + (int)array[x][y];
+  buf[0] = static_cast<char>('0' + static_cast<int>(array[x][y]));
   buf[1] = 0;
   zx_debug_write(buf, 1);
 }

@@ -255,7 +255,7 @@ std::optional<WatchpointInfo> DebugRegisters::DecodeHitWatchpoint() const {
   int closest_index = -1;
   debug::AddressRange closest_range = {};
   for (uint32_t i = 0; i < arch::GetHardwareWatchpointCount(); i++) {
-    uint64_t dbgwcr = regs_.hw_wps[i].dbgwcr;
+    uint32_t dbgwcr = regs_.hw_wps[i].dbgwcr;
     uint64_t dbgwvr = regs_.hw_wps[i].dbgwvr;  // The actual watchpoint address.
 
     DEBUG_LOG(ArchArm64) << "DBGWCR " << i << ": 0x" << std::hex << dbgwcr;

@@ -55,7 +55,7 @@ unwinder::Error UnwindStack(const ProcessHandle& process, const ModuleList& modu
 #if defined(__Fuchsia__)
   unwinder::FuchsiaMemory memory(process.GetNativeHandle().get());
 #elif defined(__linux__)
-  unwinder::LinuxMemory memory(process.GetKoid());
+  unwinder::LinuxMemory memory(static_cast<pid_t>(process.GetKoid()));
 #else
 #error Need unwinder memory for this platform.
 #endif

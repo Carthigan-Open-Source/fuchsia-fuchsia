@@ -14,8 +14,9 @@ namespace {
 
 std::vector<uint8_t> MakeSequence(size_t length, uint8_t first_value) {
   std::vector<uint8_t> result;
+  result.reserve(length);
   for (size_t i = 0; i < length; i++)
-    result.push_back(first_value + i);
+    result.push_back(static_cast<uint8_t>(first_value + i));
   return result;
 }
 

@@ -4,6 +4,8 @@
 
 #include "src/developer/debug/debug_agent/automation_instruction_executor.h"
 
+#include <limits>
+
 #include <gtest/gtest.h>
 
 #include "src/developer/debug/debug_agent/mock_debug_agent_harness.h"
@@ -85,7 +87,7 @@ TEST(AutomationInstructionExecutorTest, OperandEvaluation) {
   debug_ipc::MemoryBlock mock_loop_block;
   mock_loop_block.data = mock_block_memory;
   mock_loop_block.address = kDynamicMemoryAddress;
-  mock_loop_block.size = mock_block_memory.size();
+  mock_loop_block.size = static_cast<uint32_t>(mock_block_memory.size());
   mock_loop_block.valid = true;
 
   constexpr uint64_t mock_struct_base = 2;
@@ -222,7 +224,7 @@ TEST(AutomationInstructionExecutorTest, InstructionEvaluation) {
       }
     } else {
       ASSERT_EQ(block.size, kLength);
-      uint32_t dynamic_offset = block.address - kDynamicMemoryAddress;
+      uint64_t dynamic_offset = block.address - kDynamicMemoryAddress;
       for (uint32_t i = 0; i < kLength; i++) {
         EXPECT_EQ(block.data[i], mock_dynamic_memory[i + dynamic_offset]);
       }
@@ -265,4 +267,89 @@ TEST(AutomationInstructionExecutorTest, InstructionEvaluation) {
   ASSERT_EQ(block_vect.size(), 0ul);
   EXPECT_EQ(executor.stored_values().size(), 0ul);
 }
+
+namespace {
+
+TEST(AutomationInstructionExecutorTest, RejectsOversizedReadLengths) {
+  MockDebugAgentHarness harness;
+
+  constexpr zx_koid_t kProcKoid = 12;
+  MockProcess* process = harness.AddProcess(kProcKoid);
+  MockProcessHandle handle = process->mock_process_handle();
+  AutomationInstructionExecutor executor;
+  GeneralRegisters regs;
+
+  constexpr uint64_t kDynamicMemoryAddress = 0xfeed1dad;
+  constexpr uint64_t kStructMemoryAddress = 0xdeadbeef;
+  constexpr uint64_t kOverUint32 = uint64_t{std::numeric_limits<uint32_t>::max()} + 1;
+  constexpr uint32_t kOverUint32Slot = 1;
+  constexpr uint32_t kProductOverflowSlot = 2;
+  constexpr uint32_t kUint64MaxSlot = 3;
+
+  handle.mock_memory().AddMemory(kDynamicMemoryAddress, {10, 11, 12, 13});
+
+  // Two 16-byte structs: {uint64_t ptr, uint64_t length}.
+  // Entry 0 has length = 2 (valid). Entry 1 has length = 2^32 (oversized, must be skipped).
+  std::vector<uint8_t> mock_struct_memory = {
+      0xad, 0x1d, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0xaf, 0x1d, 0xed, 0xfe, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+  };
+  handle.mock_memory().AddMemory(kStructMemoryAddress, mock_struct_memory);
+
+  executor.stored_values().emplace(kOverUint32Slot, kOverUint32);
+  executor.stored_values().emplace(kProductOverflowSlot, uint64_t{0x40000000});
+  executor.stored_values().emplace(kUint64MaxSlot, std::numeric_limits<uint64_t>::max());
+
+  debug_ipc::AutomationOperand address;
+  address.InitConstant(kDynamicMemoryAddress);
+  debug_ipc::AutomationOperand struct_address;
+  struct_address.InitConstant(kStructMemoryAddress);
+  debug_ipc::AutomationOperand over_uint32_len;
+  over_uint32_len.InitStoredValue(kOverUint32Slot);
+  debug_ipc::AutomationOperand product_overflow_len;
+  product_overflow_len.InitStoredValue(kProductOverflowSlot);
+  debug_ipc::AutomationOperand uint64_max_len;
+  uint64_max_len.InitStoredValue(kUint64MaxSlot);
+  debug_ipc::AutomationOperand struct_pointer_offset;
+  struct_pointer_offset.InitIndirectUInt64Loop(0);
+  debug_ipc::AutomationOperand struct_length_offset;
+  struct_length_offset.InitIndirectUInt64Loop(8);
+
+  std::vector<debug_ipc::AutomationCondition> no_conditions;
+  std::vector<debug_ipc::AutomationInstruction> instructions(1);
+
+  // kLoadMemory: length == 2^32 must be skipped rather than truncated to 0.
+  instructions[0].InitLoadMemory(address, over_uint32_len, no_conditions);
+  EXPECT_TRUE(executor.ExecuteInstructionVect(instructions, regs, handle).empty());
+
+  // kLoopLoadMemory: length_val * item_size exceeding uint32_t::max must be skipped.
+  instructions[0].InitLoopLoadMemory(struct_address, product_overflow_len, struct_pointer_offset,
+                                     struct_length_offset, 16, no_conditions);
+  EXPECT_TRUE(executor.ExecuteInstructionVect(instructions, regs, handle).empty());
+
+  // kLoopLoadMemory: length_val * item_size overflowing uint64_t must be skipped.
+  instructions[0].InitLoopLoadMemory(struct_address, uint64_max_len, struct_pointer_offset,
+                                     struct_length_offset, 16, no_conditions);
+  EXPECT_TRUE(executor.ExecuteInstructionVect(instructions, regs, handle).empty());
+
+  // kLoopLoadMemory: length_val >= 2^32 with item_size == 0 must be skipped instead of looping.
+  instructions[0].InitLoopLoadMemory(struct_address, over_uint32_len, struct_pointer_offset,
+                                     struct_length_offset, 0, no_conditions);
+  EXPECT_TRUE(executor.ExecuteInstructionVect(instructions, regs, handle).empty());
+
+  // kLoopLoadMemory: oversized inner length_from_struct must be skipped while keeping valid blocks.
+  debug_ipc::AutomationOperand two_items;
+  two_items.InitConstant(2);
+  instructions[0].InitLoopLoadMemory(struct_address, two_items, struct_pointer_offset,
+                                     struct_length_offset, 16, no_conditions);
+  auto blocks = executor.ExecuteInstructionVect(instructions, regs, handle);
+  ASSERT_EQ(blocks.size(), 2ul);
+  EXPECT_EQ(blocks[0].address, kStructMemoryAddress);
+  EXPECT_EQ(blocks[1].address, kDynamicMemoryAddress);
+  EXPECT_EQ(blocks[1].size, 2u);
+  EXPECT_EQ(blocks[1].data, (std::vector<uint8_t>{10, 11}));
+}
+
+}  // namespace
 }  // namespace debug_agent

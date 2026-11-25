@@ -69,7 +69,9 @@ std::optional<int> PathToPid(const std::filesystem::path& path) {
 
 }  // namespace
 
-fbl::unique_fd OpenPidfd(int pid) { return fbl::unique_fd(syscall(kPidFDOpenSyscallID, pid, 0)); }
+fbl::unique_fd OpenPidfd(int pid) {
+  return fbl::unique_fd(static_cast<int>(syscall(kPidFDOpenSyscallID, pid, 0)));
+}
 
 std::optional<user_regs_struct> ReadGeneralRegisters(int pid) {
   user_regs_struct regs;

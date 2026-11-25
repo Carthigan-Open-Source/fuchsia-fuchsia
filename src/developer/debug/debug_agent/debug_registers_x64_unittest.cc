@@ -109,7 +109,7 @@ bool CheckLengths(const DebugRegisters& regs, std::vector<uint64_t> lengths) {
   return !has_errors;
 }
 
-uint32_t GetWatchpointRW(uint64_t dr7, int slot) {
+uint64_t GetWatchpointRW(uint64_t dr7, int slot) {
   // clang-format off
   switch (slot) {
     case 0: return X86_DBG_CONTROL_RW0_GET(dr7);
@@ -127,7 +127,7 @@ bool CheckTypes(const DebugRegisters& regs, std::vector<uint32_t> rws) {
   FX_DCHECK(rws.size() == 4u);
   bool has_errors = false;
   for (int i = 0; i < 4; i++) {
-    uint32_t rw = GetWatchpointRW(regs.GetNativeRegisters().dr7, i);
+    uint64_t rw = GetWatchpointRW(regs.GetNativeRegisters().dr7, i);
     if (rw != rws[i]) {
       ADD_FAILURE() << "Slot RW" << i << ": Expected " << rws[i] << ", got: " << rw;
       has_errors = true;

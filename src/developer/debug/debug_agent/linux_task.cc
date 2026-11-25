@@ -47,7 +47,7 @@ bool HasEventMessage(int status) {
 // attached to the PID, it shouldn't be recycled which will prevent this race. Calling tgkill
 // requires that we know the main thread's ID which we don't currently know from the task. So
 // we use tkill().
-int tkill(int tid, int signo) { return syscall(__NR_tkill, tid, signo); }
+int tkill(int tid, int signo) { return static_cast<int>(syscall(__NR_tkill, tid, signo)); }
 
 // Debugging aid for waitpid status values.
 std::string WaitpidStatusToString(int status) {
@@ -74,7 +74,7 @@ std::string WaitpidStatusToString(int status) {
 }  // namespace
 
 LinuxTask::LinuxTask(uint64_t pid, bool is_attached)
-    : pid_(pid), is_attached_(is_attached), weak_factory_(this) {}
+    : pid_(static_cast<int>(pid)), is_attached_(is_attached), weak_factory_(this) {}
 
 LinuxTask::~LinuxTask() {
   if (is_attached_)

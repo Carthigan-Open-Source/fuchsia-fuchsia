@@ -95,7 +95,7 @@ fit::result<debug::Status, std::vector<debug_ipc::InfoHandle>> MockProcessHandle
 
 debug::Status MockProcessHandle::ReadMemory(uintptr_t address, void* buffer, size_t len,
                                             size_t* actual) const {
-  auto vect = mock_memory_.ReadMemory(address, len);
+  auto vect = mock_memory_.ReadMemory(address, static_cast<uint32_t>(len));
   if (!vect.empty())
     memcpy(buffer, vect.data(), vect.size());
   *actual = vect.size();

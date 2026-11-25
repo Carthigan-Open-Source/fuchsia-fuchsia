@@ -275,7 +275,7 @@ TEST_F(DebugAgentServerTest, AddFilterErrors) {
   EXPECT_EQ(result.err(), fuchsia_debugger::FilterError::kUnknownType);
 
   // Some filter type from the future.
-  f.type(static_cast<fuchsia_debugger::FilterType>(1234));
+  f.type(static_cast<fuchsia_debugger::FilterType>(200));
 
   result = AddFilter(f);
   EXPECT_TRUE(result.has_error());

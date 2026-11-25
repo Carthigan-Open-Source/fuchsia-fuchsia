@@ -4,6 +4,8 @@
 
 #include "src/developer/debug/debug_agent/automation_instruction_executor.h"
 
+#include <limits>
+
 namespace debug_agent {
 
 std::vector<debug_ipc::MemoryBlock> AutomationInstructionExecutor::ExecuteInstructionVect(
@@ -16,9 +18,12 @@ std::vector<debug_ipc::MemoryBlock> AutomationInstructionExecutor::ExecuteInstru
         case debug_ipc::AutomationInstructionKind::kNop:
           break;
         case debug_ipc::AutomationInstructionKind::kLoadMemory: {
-          std::vector<debug_ipc::MemoryBlock> temp_block_vect =
-              handle.ReadMemoryBlocks(EvalOperand(instr.address(), regs, handle),
-                                      EvalOperand(instr.length(), regs, handle));
+          uint64_t length = EvalOperand(instr.length(), regs, handle);
+          if (length > std::numeric_limits<uint32_t>::max()) {
+            break;
+          }
+          std::vector<debug_ipc::MemoryBlock> temp_block_vect = handle.ReadMemoryBlocks(
+              EvalOperand(instr.address(), regs, handle), static_cast<uint32_t>(length));
           out_block_vect.insert(out_block_vect.begin(), temp_block_vect.begin(),
                                 temp_block_vect.end());
           break;
@@ -50,21 +55,30 @@ std::vector<debug_ipc::MemoryBlock> AutomationInstructionExecutor::ExecuteLoopLo
   uint64_t address_val = EvalOperand(instr.address(), regs, handle);
   uint64_t length_val = EvalOperand(instr.length(), regs, handle);
 
-  std::vector<debug_ipc::MemoryBlock> struct_array_vect =
-      handle.ReadMemoryBlocks(address_val, length_val * instr.item_size());
-
-  if (!struct_array_vect[0].valid) {
+  constexpr uint64_t kMaxReadSize = std::numeric_limits<uint32_t>::max();
+  uint64_t item_size = instr.item_size();
+  if (length_val > kMaxReadSize || (item_size > 0 && length_val > kMaxReadSize / item_size)) {
     return out_block_vect;
   }
 
-  for (uint32_t i = 0; i < length_val; i++) {
-    uint64_t cur_struct_base = instr.item_size() * i;
+  std::vector<debug_ipc::MemoryBlock> struct_array_vect =
+      handle.ReadMemoryBlocks(address_val, static_cast<uint32_t>(length_val * item_size));
+
+  if (struct_array_vect.empty() || !struct_array_vect[0].valid) {
+    return out_block_vect;
+  }
+
+  for (uint64_t i = 0; i < length_val; i++) {
+    uint64_t cur_struct_base = item_size * i;
     uint64_t address_from_struct = EvalOperand(instr.struct_pointer_offset(), regs, handle,
                                                struct_array_vect[0], cur_struct_base);
     uint64_t length_from_struct = EvalOperand(instr.struct_length_offset(), regs, handle,
                                               struct_array_vect[0], cur_struct_base);
+    if (length_from_struct > kMaxReadSize) {
+      continue;
+    }
     std::vector<debug_ipc::MemoryBlock> inner_block_vect =
-        handle.ReadMemoryBlocks(address_from_struct, length_from_struct);
+        handle.ReadMemoryBlocks(address_from_struct, static_cast<uint32_t>(length_from_struct));
     out_block_vect.insert(out_block_vect.begin(), inner_block_vect.begin(), inner_block_vect.end());
   }
 

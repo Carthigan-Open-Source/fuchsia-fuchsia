@@ -470,7 +470,7 @@ void DebugAgent::OnSysInfo(const debug_ipc::SysInfoRequest& request,
                            debug_ipc::SysInfoReply* reply) {
   reply->version = system_interface_->GetSystemVersion();
   reply->num_cpus = system_interface_->GetNumCpus();
-  reply->memory_mb = system_interface_->GetPhysicalMemory() / kMegabyte;
+  reply->memory_mb = static_cast<uint32_t>(system_interface_->GetPhysicalMemory() / kMegabyte);
 
   reply->hw_breakpoint_count = arch::GetHardwareBreakpointCount();
   reply->hw_watchpoint_count = arch::GetHardwareWatchpointCount();
