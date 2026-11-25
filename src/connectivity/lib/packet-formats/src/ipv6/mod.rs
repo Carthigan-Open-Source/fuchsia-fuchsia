@@ -137,10 +137,9 @@ fn ext_hdr_err_fn(hdr: &FixedHeader, err: Ipv6ExtensionHeaderParsingError) -> Ip
                 action,
             }
         }
-        Ipv6ExtensionHeaderParsingError::BufferExhausted
-        | Ipv6ExtensionHeaderParsingError::MalformedData => {
-            // Unexpectedly running out of a buffer or encountering malformed
-            // data when parsing is a formatting error.
+        Ipv6ExtensionHeaderParsingError::BufferExhausted => {
+            // Unexpectedly running out of a buffer when parsing is a
+            // formatting error.
             Ipv6ParseError::Parse { error: ParseError::Format }
         }
     }
@@ -2334,64 +2333,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_esp_packet() {
-        // Encapsulating Security Payload (ESP) is not supported yet. Verify
-        // that for ESP packets Ipv6Packet parsing fails, but Ipv6PacketRaw
-        // parser succeeds.
+    // Per RFC 4303 Section 3.1.1, ESP is viewed as an end-to-end payload, not
+    // an extension header.
+    // Verify that extension header parsing stops at ESP, and that ESP is
+    // reported as the upper-layer protocol with the ESP packet as the body.
+    #[test_case(IpProto::Esp.into(), &[]; "esp_first")]
+    #[test_case(
+        Ipv6ExtHdrType::HopByHopOptions.into(),
+        &[
+            IpProto::Esp.into(), // Next Header
+            0,                   // Hdr Ext Len (In 8-octet units, not including first 8 octets)
+            0, 0, 0, 0, 0, 0,    // Pad1 options
+        ];
+        "esp_after_hop_by_hop"
+    )]
+    fn test_esp_packet(first_next_hdr: u8, ext_hdrs: &[u8]) {
+        // The ESP packet is opaque to the IPv6 parser.
+        const ESP_BODY: [u8; 8] = [0, 0, 0x43, 0x21, 0, 0, 0, 1];
 
-        const ESP_NEXT_HEADER: u8 = 50;
-
-        // 1. ESP as first extension header (Next Header in Fixed Header = ESP)
         let mut fixed_hdr = new_fixed_hdr();
-        fixed_hdr.next_hdr = ESP_NEXT_HEADER;
-        fixed_hdr.payload_len = U16::new(8);
+        fixed_hdr.next_hdr = first_next_hdr;
+        fixed_hdr.payload_len = U16::new(u16::try_from(ext_hdrs.len() + ESP_BODY.len()).unwrap());
         let mut buf = fixed_hdr_to_bytes(fixed_hdr).to_vec();
-        buf.extend_from_slice(&[0; 8]);
+        buf.extend_from_slice(ext_hdrs);
+        buf.extend_from_slice(&ESP_BODY);
 
-        // Ipv6Packet parsing fails.
-        assert_matches!(
-            (&buf[..]).parse::<Ipv6Packet<_>>(),
-            Err(Ipv6ParseError::ParameterProblem {
-                src_ip: _,
-                dst_ip: _,
-                code: Icmpv6ParameterProblemCode::UnrecognizedNextHeaderType,
-                pointer: 6, // Next Header field in Fixed Header.
-                must_send_icmp: false,
-                action: IpParseErrorAction::DiscardPacketSendIcmpNoMulticast,
-            })
-        );
-
-        // Ipv6PacketRaw parsing succeeds
         let mut buf_ref = &buf[..];
-        assert!(buf_ref.parse::<Ipv6PacketRaw<_>>().is_ok());
+        let packet = buf_ref.parse::<Ipv6Packet<_>>().unwrap();
+        assert_eq!(packet.proto(), Ipv6Proto::Proto(IpProto::Esp));
+        assert_eq!(packet.header_len(), IPV6_FIXED_HDR_LEN + ext_hdrs.len());
+        assert_eq!(packet.body(), ESP_BODY);
 
-        // 2. ESP in middle (after Hop-by-Hop)
-        let mut fixed_hdr = new_fixed_hdr();
-        fixed_hdr.next_hdr = Ipv6ExtHdrType::HopByHopOptions.into();
-        fixed_hdr.payload_len = U16::new(16);
-        let mut buf = fixed_hdr_to_bytes(fixed_hdr).to_vec();
-        // Hop-by-Hop header: Next Header = ESP (50), Hdr Ext Len = 0 (8 bytes total)
-        buf.extend_from_slice(&[ESP_NEXT_HEADER, 0, 0, 0, 0, 0, 0, 0]);
-        // ESP body
-        buf.extend_from_slice(&[0; 8]);
-
-        // Ipv6Packet parsing fails
-        assert_matches!(
-            (&buf[..]).parse::<Ipv6Packet<_>>(),
-            Err(Ipv6ParseError::ParameterProblem {
-                src_ip: _,
-                dst_ip: _,
-                code: Icmpv6ParameterProblemCode::UnrecognizedNextHeaderType,
-                pointer: 40, // Next Header in the Hop-by-Hop header.
-                must_send_icmp: false,
-                action: IpParseErrorAction::DiscardPacketSendIcmpNoMulticast,
-            })
-        );
-
-        // Ipv6PacketRaw parsing succeeds
         let mut buf_ref = &buf[..];
-        assert!(buf_ref.parse::<Ipv6PacketRaw<_>>().is_ok());
+        let raw = buf_ref.parse::<Ipv6PacketRaw<_>>().unwrap();
+        assert_eq!(raw.proto(), Ok(Ipv6Proto::Proto(IpProto::Esp)));
     }
 
     #[test]

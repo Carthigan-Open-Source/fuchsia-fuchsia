@@ -516,14 +516,16 @@ create_protocol_enum!(
     ///
     /// These are next header values that encode for extension header types.
     /// This enum does not include upper layer protocol numbers even though they
-    /// may be valid next header values.
+    /// may be valid next header values. Per [RFC 4303 Section 3.1.1], this
+    /// includes ESP, which is viewed as an end-to-end payload.
+    ///
+    /// [RFC 4303 Section 3.1.1]: https://datatracker.ietf.org/doc/html/rfc4303#section-3.1.1
     #[allow(missing_docs)]
     #[derive(Copy, Clone, Hash, Eq, PartialEq)]
     pub enum Ipv6ExtHdrType: u8 {
         HopByHopOptions, 0, "IPv6 HOP-BY-HOP OPTIONS HEADER";
         Routing, 43, "IPv6 ROUTING HEADER";
         Fragment, 44, "IPv6 FRAGMENT HEADER";
-        EncapsulatingSecurityPayload, 50, "ENCAPSULATING SECURITY PAYLOAD";
         Authentication, 51, "AUTHENTICATION HEADER";
         DestinationOptions, 60, "IPv6 DESTINATION OPTIONS HEADER";
         _,  "IPv6 EXTENSION HEADER {}";

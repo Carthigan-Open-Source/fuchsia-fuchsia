@@ -57,7 +57,6 @@ pub(super) enum Ipv6ExtensionHeaderParsingError {
     UnrecognizedNextHeader { pointer: u32, must_send_icmp: bool },
     UnrecognizedOption { pointer: u32, must_send_icmp: bool, action: ExtensionHeaderOptionAction },
     BufferExhausted,
-    MalformedData,
 }
 
 impl From<Never> for Ipv6ExtensionHeaderParsingError {
@@ -314,8 +313,8 @@ impl RecordsImpl for Ipv6ExtensionHeaderImpl {
             Ipv6ExtHdrType::Routing => Self::parse_routing(data, context),
             Ipv6ExtHdrType::Fragment => Self::parse_fragment(data, context),
             Ipv6ExtHdrType::DestinationOptions => Self::parse_destination_options(data, context),
-            Ipv6ExtHdrType::EncapsulatingSecurityPayload | Ipv6ExtHdrType::Authentication => {
-                // We don't implement these extension header types.
+            Ipv6ExtHdrType::Authentication => {
+                // We don't implement this extension header type.
                 //
                 // Per RFC 2460:
                 //   If, as a result of processing a header, a node is required to
@@ -390,15 +389,6 @@ impl<'a> RecordsRawImpl<'a> for Ipv6ExtensionHeaderImpl {
                         .ok_or(Ipv6ExtensionHeaderParsingError::BufferExhausted)?,
                     7,
                 )
-            }
-            Ipv6ExtHdrType::EncapsulatingSecurityPayload => {
-                // TODO(brunodalbo): We don't support ESP yet, so return
-                //  an error instead of panicking "unimplemented" to avoid
-                //  having a panic-path that can be remotely triggered.
-                return debug_err!(
-                    Err(Ipv6ExtensionHeaderParsingError::MalformedData),
-                    "ESP extension header not supported"
-                );
             }
             Ipv6ExtHdrType::Authentication => {
                 // take next header and payload len, and skip the next
@@ -1078,17 +1068,15 @@ pub(super) fn is_valid_next_header_upper_layer(next_header: u8) -> bool {
     match Ipv6Proto::from(next_header) {
         Ipv6Proto::Proto(IpProto::Tcp)
         | Ipv6Proto::Proto(IpProto::Udp)
+        // Per RFC 4303 Section 3.1.1, "In the IPv6 context, ESP is viewed as
+        // an end-to-end payload". Everything following the ESP header is part
+        // of the (possibly encrypted) ESP payload, so ESP terminates extension
+        // header processing like an upper-layer protocol.
+        | Ipv6Proto::Proto(IpProto::Esp)
         | Ipv6Proto::Icmpv6
         | Ipv6Proto::NoNextHeader => true,
         Ipv6Proto::Proto(IpProto::Ipv4Encap)
         | Ipv6Proto::Proto(IpProto::Ipv6Encap)
-        // ESP is handled as an (unsupported) extension header by
-        // `Ipv6ExtensionHeaderImpl`, so it's never treated as an upper layer
-        // protocol.
-        //
-        // TODO(https://fxbug.dev/567135187): Stop extension header parsing at
-        // ESP once ESP is supported over IPv6.
-        | Ipv6Proto::Proto(IpProto::Esp)
         | Ipv6Proto::Proto(IpProto::Reserved)
         | Ipv6Proto::Other(_) => false,
     }
