@@ -76,12 +76,17 @@ ClockState TryGetClockState(fdf::UnownedClientEnd<fuchsia_hardware_clockimpl::Cl
 }
 
 fuchsia_hardware_clockimpl::ClockIdsMetadata ConvertMetadata(
-    clock_metadata::ClockMetadata generic) {
+    clock_metadata::ClockIdsMetadata generic) {
+  if (!generic.clock_nodes) {
+    return {};
+  }
   std::vector<fuchsia_hardware_clockimpl::ClockNodeDescriptor> clock_nodes;
-  for (auto& c : generic.clock_nodes) {
+  for (auto& c : *generic.clock_nodes) {
     fuchsia_hardware_clockimpl::ClockNodeDescriptor node;
     node.clock_id(c.clock_id);
-    node.node_id(c.id);
+    if (c.id) {
+      node.node_id(*c.id);
+    }
     if (c.name) {
       node.name(std::move(*c.name));
     }
@@ -656,7 +661,7 @@ zx_status_t ClockDriver::CreateClockDevices(
         fdf_metadata::GetMetadataFromFidlServiceIfExists<fuchsia_driver_metadata::Dictionary>(
             incoming->svc_dir(), "fuchsia.hardware.clockimpl.ClockIdsMetadata");
     if (generic_res.is_ok() && generic_res.value().has_value()) {
-      auto parsed = clock_metadata::ClockMetadata::Parse(*generic_res.value());
+      auto parsed = clock_metadata::ClockIdsMetadata::Parse(*generic_res.value());
       if (parsed) {
         metadata = ConvertMetadata(std::move(*parsed));
       } else {
@@ -667,19 +672,23 @@ zx_status_t ClockDriver::CreateClockDevices(
     if (!metadata.has_value()) {
       // Fall back to old metadata
       zx::result clock_nodes_metadata_res =
-          fdf_metadata::GetMetadata<fuchsia_hardware_clockimpl::ClockIdsMetadata>(incoming);
+          fdf_metadata::GetMetadataIfExists<fuchsia_hardware_clockimpl::ClockIdsMetadata>(incoming);
       if (clock_nodes_metadata_res.is_error()) {
         fdf::error("Failed to get clock IDs: {}", clock_nodes_metadata_res);
         return clock_nodes_metadata_res.status_value();
       }
-      metadata = std::move(*clock_nodes_metadata_res);
+      if (clock_nodes_metadata_res.value().has_value()) {
+        metadata = std::move(clock_nodes_metadata_res.value().value());
+      }
     }
   }
 
-  const auto& clock_nodes = metadata->clock_nodes();
-  if (!clock_nodes.has_value()) {
+  if (!metadata.has_value() || !metadata->clock_nodes().has_value()) {
+    fdf::info("No clock ID metadata provided");
     return ZX_OK;
   }
+
+  const auto& clock_nodes = metadata->clock_nodes();
 
   // Name each node after its clock id. If several nodes refer to the same clock, add a suffix with
   // the node's position among them so that the names don't depend on the global node ids.
