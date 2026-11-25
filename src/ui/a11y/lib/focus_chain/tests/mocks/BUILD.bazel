@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mocks",
+    testonly = True,
+    srcs = [
+        "mock_focus_chain_registry.cc",
+        "mock_focus_chain_requester.cc",
+    ],
+    hdrs = [
+        "mock_focus_chain_registry.h",
+        "mock_focus_chain_requester.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/sys/cpp",
+    ],
+    # Headers use Zircon/HLCPP FIDL types (zx_koid_t, fuchsia.ui.views) and
+    # Fuchsia-only //src/ui/a11y/lib/focus_chain headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/a11y/lib/screen_reader/focus/tests:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/tests:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+        "//src/lib/fxl",
+        "//src/ui/a11y/lib/focus_chain",
+    ],
+    alwayslink = True,
+)
