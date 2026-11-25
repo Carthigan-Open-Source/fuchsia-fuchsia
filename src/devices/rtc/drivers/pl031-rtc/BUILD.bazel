@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":pl031_rtc_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "pl031-rtc-dml",
+    dml = "meta/pl031-rtc.dml",
+    driver_name = "pl031-rtc",
+)
+
+driver_bind_bytecode(
+    name = "pl031_rtc_bind",
+    bind_output = "pl031-rtc.bindbc",
+    dml = ":pl031-rtc-dml",
+    deps = ["//src/devices/bind/fuchsia.platform"],
+)
+
+driver_bind_bytecode_test(
+    name = "pl031_rtc_bind_test",
+    bytecode = ":pl031_rtc_bind",
+    test_specification = "meta/bind-tests.json",
+)
+
+cc_driver(
+    name = "pl031-rtc-driver",
+    srcs = [
+        "pl031-rtc.cc",
+        "pl031-rtc.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "pl031-rtc",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/rtc/lib/rtc:rtc_wire",
+    ],
+)
+
+driver_component(
+    name = "pl031-rtc",
+    component_name = "pl031-rtc",
+    dml = ":pl031-rtc-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/rtc:__pkg__",
+    ],
+    deps = [
+        ":pl031-rtc-driver",
+        ":pl031_rtc_bind",
+    ],
+)

@@ -12,6 +12,7 @@ test_suite(
         "//src/devices/block/drivers/nvme:host_tests",
         "//src/devices/board/lib/dml-config:host_tests",
         "//src/devices/misc/drivers/test:host_tests",
+        "//src/devices/rtc/drivers/pl031-rtc:host_tests",
         "//src/devices/serial/drivers/serial:host_tests",
         "//src/devices/tests/fhcp:host_tests",
         "//src/devices/tools/fidlgen_banjo:fidlgen_banjo_lib_test",
