@@ -97,6 +97,13 @@ type DeviceInformation = table {
     /// Serial number of the device. Optional.
     /// Must be non-empty if present.
     7: serial_number string:MAX_NAME_LENGTH;
+
+    /// Physical location of the device (e.g., Linux `phys` string). Optional.
+    /// Must be non-empty if present.
+    8: physical_location string:MAX_NAME_LENGTH;
+
+    /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+    9: bus_type fuchsia.input.BusType;
 };
 
 /// Describes the format of the input report that will be sent from the mouse

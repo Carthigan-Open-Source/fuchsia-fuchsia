@@ -4,6 +4,9 @@
 
 library fuchsia.ui.test.input;
 
+using fuchsia.input;
+using fuchsia.input.report;
+
 /// Indicates the units used to specify spatial event parameters (unless otherwise
 /// noted).
 @available(added=11)
@@ -97,6 +100,22 @@ closed protocol Registry {
         /// `REGISTERED_DIMENSIONS`.
         @available(added=29)
         3: display_dimensions DisplayDimensions;
+
+        /// Device identification metadata for the registered device.
+        /// Optional; when omitted, no `device_information` is attached to the touchscreen
+        /// descriptor. When present (including partially populated tables), fields are
+        /// forwarded verbatim without synthesizing missing `vendor_id` or `product_id` values.
+        @available(added=HEAD)
+        4: device_information fuchsia.input.report.DeviceInformation;
+
+        /// Physical location of the device (e.g., Linux `phys` string).
+        /// Optional; empty strings are treated as absent.
+        @available(added=HEAD)
+        5: physical_location string:fuchsia.input.report.MAX_NAME_LENGTH;
+
+        /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+        @available(added=HEAD)
+        6: bus_type fuchsia.input.BusType;
     }) -> (resource table {
         1: device_id uint32;
     });
@@ -126,6 +145,22 @@ closed protocol Registry {
     @available(added=24)
     strict RegisterMediaButtonsDeviceAndGetDeviceInfo(resource table {
         1: device server_end:MediaButtonsDevice;
+
+        /// Device identification metadata for the registered device.
+        /// Optional; when omitted, no `device_information` is attached to the media buttons
+        /// descriptor. When present (including partially populated tables), fields are
+        /// forwarded verbatim without synthesizing missing `vendor_id` or `product_id` values.
+        @available(added=HEAD)
+        2: device_information fuchsia.input.report.DeviceInformation;
+
+        /// Physical location of the device (e.g., Linux `phys` string).
+        /// Optional; empty strings are treated as absent.
+        @available(added=HEAD)
+        3: physical_location string:fuchsia.input.report.MAX_NAME_LENGTH;
+
+        /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+        @available(added=HEAD)
+        4: bus_type fuchsia.input.BusType;
     }) -> (resource table {
         1: device_id uint32;
     });
@@ -155,6 +190,22 @@ closed protocol Registry {
     @available(added=24)
     strict RegisterKeyboardAndGetDeviceInfo(resource table {
         1: device server_end:Keyboard;
+
+        /// Device identification metadata for the registered device.
+        /// Optional; when omitted, synthetic fallback identification metadata is used for the
+        /// keyboard descriptor. When present (including partially populated tables), fields are
+        /// forwarded verbatim.
+        @available(added=HEAD)
+        2: device_information fuchsia.input.report.DeviceInformation;
+
+        /// Physical location of the device (e.g., Linux `phys` string).
+        /// Optional; empty strings are treated as absent.
+        @available(added=HEAD)
+        3: physical_location string:fuchsia.input.report.MAX_NAME_LENGTH;
+
+        /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+        @available(added=HEAD)
+        4: bus_type fuchsia.input.BusType;
     }) -> (resource table {
         1: device_id uint32;
     });
@@ -184,6 +235,22 @@ closed protocol Registry {
     @available(added=24)
     strict RegisterMouseAndGetDeviceInfo(resource table {
         1: device server_end:Mouse;
+
+        /// Device identification metadata for the registered device.
+        /// Optional; when omitted, synthetic fallback identification metadata is used for the
+        /// mouse descriptor. When present (including partially populated tables), fields are
+        /// forwarded verbatim.
+        @available(added=HEAD)
+        2: device_information fuchsia.input.report.DeviceInformation;
+
+        /// Physical location of the device (e.g., Linux `phys` string).
+        /// Optional; empty strings are treated as absent.
+        @available(added=HEAD)
+        3: physical_location string:fuchsia.input.report.MAX_NAME_LENGTH;
+
+        /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+        @available(added=HEAD)
+        4: bus_type fuchsia.input.BusType;
     }) -> (resource table {
         1: device_id uint32;
     });

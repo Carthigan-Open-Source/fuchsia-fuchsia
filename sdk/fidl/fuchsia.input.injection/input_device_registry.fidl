@@ -4,7 +4,17 @@
 @available(added=HEAD)
 library fuchsia.input.injection;
 
+using fuchsia.input;
 using fuchsia.input.report;
+
+/// Errors returned by [`InputDeviceRegistry.RegisterSyntheticDevice`].
+type RegisterSyntheticDeviceError = flexible enum : uint32 {
+    /// Required `device` handle was omitted.
+    MISSING_DEVICE = 1;
+
+    /// The registry failed to bind or register the device.
+    REGISTRATION_FAILED = 2;
+};
 
 /// A TEST-ONLY protocol which injects `InputDevice`s into the
 /// input system.
@@ -21,13 +31,47 @@ closed protocol InputDeviceRegistry {
         device client_end:fuchsia.input.report.InputDevice;
     });
 
-    /// Registers an input device represented by `device` and return the device id of the
+    /// Registers an input device represented by `device` and returns the device id of the
     /// added test device.
     /// On registration, the InputDeviceRegistry starts listening for input reports on the
     /// InputReportsReader returned by device.GetInputReportsReader().
+    /// If device registration fails, `device_id` is omitted in the response and the channel
+    /// remains open.
     strict RegisterAndGetDeviceInfo(resource struct {
         device client_end:fuchsia.input.report.InputDevice;
     }) -> (resource table {
         1: device_id uint32;
     });
+
+    /// Registers a synthetic input device with optional metadata and returns the device id of the
+    /// added test device.
+    /// On registration, the InputDeviceRegistry starts listening for input reports on the
+    /// InputReportsReader returned by device.GetInputReportsReader().
+    /// Returns `MISSING_DEVICE` if `device` is omitted, or `REGISTRATION_FAILED` if device
+    /// registration fails; in both cases the channel remains open.
+    strict RegisterSyntheticDevice(resource table {
+        /// Required.
+        1: device client_end:fuchsia.input.report.InputDevice;
+
+        /// Optional device ID assigned by the primary registry when registering the same synthetic
+        /// device across multiple registries.
+        /// - A primary registry ignores this field and allocates its own `device_id`.
+        /// - A secondary registry still allocates and returns its own `device_id`, and uses
+        ///   `source_device_id` strictly as an opaque correlation key to deduplicate or share state
+        ///   with devices forwarded from the primary registry.
+        /// - If multiple synthetic registrations specify the same `source_device_id`, the secondary
+        ///   registry correlates them with the shared entry rather than rejecting the registration.
+        /// - When omitted, the device is registered without cross-registry correlation.
+        2: source_device_id uint32;
+
+        /// Physical location of the device (e.g., Linux `phys` string).
+        /// Optional; empty strings are treated as absent.
+        3: physical_location string:fuchsia.input.report.MAX_NAME_LENGTH;
+
+        /// Bus type of the device. Optional; when omitted, the bus type is unspecified.
+        4: bus_type fuchsia.input.BusType;
+    }) -> (table {
+        /// The device id of the registered device. Always present on success.
+        1: device_id uint32;
+    }) error RegisterSyntheticDeviceError;
 };

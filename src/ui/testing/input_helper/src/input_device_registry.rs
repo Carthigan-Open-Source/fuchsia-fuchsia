@@ -389,6 +389,11 @@ mod tests {
 
                     device
                 }
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { .. } => {
+                    unreachable!(
+                        "InputDeviceRegistryRequest::RegisterSyntheticDevice should not be called"
+                    );
+                }
             }
             .into_proxy();
 

@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 fidl_library(
     name = "fuchsia.input",
     srcs = [
+        "bus.fidl",
         "button.fidl",
         "keymap.fidl",
         "keys.fidl",

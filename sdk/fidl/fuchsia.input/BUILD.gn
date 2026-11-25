@@ -29,6 +29,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fidl("fuchsia.input") {
   sources = [
+    "bus.fidl",
     "button.fidl",
     "keymap.fidl",
     "keys.fidl",

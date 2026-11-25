@@ -7,8 +7,9 @@ use crate::direct_input::DirectInputDevice;
 use crate::direct_input::DirectInputManager;
 use fidl::endpoints::{ClientEnd, RequestStream as _};
 use fidl_fuchsia_input_injection::{
-    InputDeviceRegistryRegisterAndGetDeviceInfoResponse, InputDeviceRegistryRequest,
-    InputDeviceRegistryRequestStream,
+    InputDeviceRegistryRegisterAndGetDeviceInfoResponse,
+    InputDeviceRegistryRegisterSyntheticDeviceResponse, InputDeviceRegistryRequest,
+    InputDeviceRegistryRequestStream, RegisterSyntheticDeviceError,
 };
 use fidl_fuchsia_input_report as fir;
 use futures::StreamExt;
@@ -70,6 +71,37 @@ impl InputDeviceRegistry {
                             let _ = responder.send(
                                 InputDeviceRegistryRegisterAndGetDeviceInfoResponse::default(),
                             );
+                        }
+                    }
+                }
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
+                    // TODO(https://fxbug.dev/586817433): Forward payload.source_device_id,
+                    // payload.physical_location, and payload.bus_type to DirectInputManager.
+                    match payload.device {
+                        Some(device) => match self.register_device(device).await {
+                            Ok(device_id) => {
+                                let _ = responder.send(Ok(
+                                    &InputDeviceRegistryRegisterSyntheticDeviceResponse {
+                                        device_id: Some(device_id),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                            Err(e) => {
+                                log_warn!(
+                                    "InputDeviceRegistry::RegisterSyntheticDevice failed: {:?}",
+                                    e
+                                );
+                                let _ = responder
+                                    .send(Err(RegisterSyntheticDeviceError::RegistrationFailed));
+                            }
+                        },
+                        None => {
+                            log_warn!(
+                                "InputDeviceRegistry::RegisterSyntheticDevice missing device"
+                            );
+                            let _ =
+                                responder.send(Err(RegisterSyntheticDeviceError::MissingDevice));
                         }
                     }
                 }
@@ -637,6 +669,73 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_register_synthetic_device_fidl() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+            let registry = InputDeviceRegistry::new(direct_input);
+            let mut _tasks = Vec::new();
+
+            let (registry_client, registry_server) =
+                endpoints::create_endpoints::<InputDeviceRegistryMarker>();
+
+            let reg_clone = registry.clone();
+            _tasks.push(fasync::Task::local(async move {
+                let _ = reg_clone.serve_stream(registry_server.into_stream()).await;
+            }));
+
+            let (device_client, device_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+
+            let (_reader_sender, _reader_receiver) =
+                futures::channel::oneshot::channel::<ServerEnd<fir::InputReportsReaderV2Marker>>();
+            let mut reader_sender_opt = Some(_reader_sender);
+
+            _tasks.push(fasync::Task::local(async move {
+                let mut stream = device_server.into_stream();
+                while let Some(request) = stream.next().await {
+                    match request.unwrap() {
+                        fir::InputDeviceRequest::GetDescriptor { responder } => {
+                            responder.send(&make_test_descriptor()).unwrap();
+                        }
+                        fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                            reader,
+                            responder,
+                            ..
+                        } => {
+                            if let Some(sender) = reader_sender_opt.take() {
+                                let _ = sender.send(reader);
+                            }
+                            responder.send(16).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }));
+
+            let proxy = registry_client.into_proxy();
+            let res = proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(device_client),
+                        source_device_id: Some(7),
+                        physical_location: Some("synthetic/touch0".to_string()),
+                        bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("register_synthetic_device should return Ok");
+            assert!(res.device_id.is_some());
+            let id = res.device_id.unwrap();
+            assert!(registry.device(id).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_register_one_way_fidl() {
         spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel().clone();
@@ -1031,6 +1130,90 @@ mod tests {
                 .await
                 .expect("stream should still be open and return Ok");
             assert!(res2.device_id.is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_synthetic_device_failure_and_missing_device_do_not_close_stream() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+            let registry = InputDeviceRegistry::new(direct_input);
+            let mut _tasks = Vec::new();
+
+            let (registry_client, registry_server) =
+                endpoints::create_endpoints::<InputDeviceRegistryMarker>();
+            let registry_clone = registry.clone();
+            _tasks.push(fasync::Task::local(async move {
+                let _ = registry_clone.serve_stream(registry_server.into_stream()).await;
+            }));
+
+            let registry_proxy = registry_client.into_proxy();
+
+            // 1. Missing device (`None`) returns `MissingDevice` error without closing stream.
+            let missing_res = registry_proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest::default(),
+                )
+                .await
+                .expect("missing device request should not fail FIDL call");
+            assert_eq!(
+                missing_res,
+                Err(finputinjection::RegisterSyntheticDeviceError::MissingDevice)
+            );
+
+            // 2. Closed device channel (`register_device` failure) returns `RegistrationFailed`
+            // error without closing stream.
+            let (closed_client, closed_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+            drop(closed_server);
+
+            let failed_res = registry_proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(closed_client),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("failed device request should not fail FIDL call");
+            assert_eq!(
+                failed_res,
+                Err(finputinjection::RegisterSyntheticDeviceError::RegistrationFailed)
+            );
+
+            // 3. Stream should remain open; a valid registration succeeds.
+            let (valid_client, valid_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+            _tasks.push(fasync::Task::local(async move {
+                let mut stream = valid_server.into_stream();
+                while let Some(request) = stream.next().await {
+                    match request.unwrap() {
+                        fir::InputDeviceRequest::GetDescriptor { responder } => {
+                            responder.send(&make_test_descriptor()).unwrap();
+                        }
+                        fir::InputDeviceRequest::GetInputReportsReaderV2 { responder, .. } => {
+                            responder.send(16).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }));
+
+            let valid_res = registry_proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(valid_client),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("stream should still be open")
+                .expect("valid registration should return Ok");
+            let id = valid_res.device_id.expect("expected Some(device_id)");
+            assert!(registry.device(id).is_some());
         })
         .await;
     }

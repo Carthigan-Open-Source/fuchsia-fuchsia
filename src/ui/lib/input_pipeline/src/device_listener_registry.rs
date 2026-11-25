@@ -197,6 +197,10 @@ pub fn shim_device_information(
         manufacturer_name: info.manufacturer_name.clone(),
         product_name: info.product_name.clone(),
         serial_number: info.serial_number.clone(),
+        // `fuchsia.input.report.DeviceInformation` does not carry `physical_location` or
+        // `bus_type`; these are populated separately in follow-up changes.
+        physical_location: None,
+        bus_type: None,
     }
 }
 

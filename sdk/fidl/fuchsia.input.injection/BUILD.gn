@@ -31,5 +31,8 @@ fidl("fuchsia.input.injection") {
   sources = [ "input_device_registry.fidl" ]
   enable_hlcpp = true
   visibility = [ "*" ]
-  public_deps = [ "//sdk/fidl/fuchsia.input.report" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.input",
+    "//sdk/fidl/fuchsia.input.report",
+  ]
 }

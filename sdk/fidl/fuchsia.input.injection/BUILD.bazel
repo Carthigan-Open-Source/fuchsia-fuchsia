@@ -11,5 +11,8 @@ fidl_library(
     srcs = ["input_device_registry.fidl"],
     enable_hlcpp = True,
     visibility = ["//visibility:public"],
-    deps = ["//sdk/fidl/fuchsia.input.report"],
+    deps = [
+        "//sdk/fidl/fuchsia.input",
+        "//sdk/fidl/fuchsia.input.report",
+    ],
 )

@@ -12,7 +12,7 @@ use fidl_fuchsia_input_report::{
     Axis, ConsumerControlButton, ConsumerControlDescriptor, ConsumerControlInputDescriptor,
     ContactInputDescriptor, DeviceDescriptor, DeviceInformation, InputDeviceMarker,
     KeyboardDescriptor, KeyboardInputDescriptor, MouseDescriptor, MouseInputDescriptor, Range,
-    TouchDescriptor, TouchInputDescriptor, TouchType, Unit, UnitType, TOUCH_MAX_CONTACTS,
+    TOUCH_MAX_CONTACTS, TouchDescriptor, TouchInputDescriptor, TouchType, Unit, UnitType,
 };
 
 // Use this to place required DeviceInfo into DeviceDescriptor.
@@ -199,7 +199,7 @@ mod tests {
     use fidl_fuchsia_input_injection::{InputDeviceRegistryMarker, InputDeviceRegistryRequest};
     use fuchsia_async as fasync;
     use futures::task::Poll;
-    use futures::{pin_mut, StreamExt};
+    use futures::{StreamExt, pin_mut};
     use test_case::test_case;
 
     #[test_case(&super::InputDeviceRegistry::add_keyboard_device; "keyboard_device")]
@@ -277,6 +277,9 @@ mod tests {
             {
                 InputDeviceRegistryRequest::Register { device, .. } => device,
                 InputDeviceRegistryRequest::RegisterAndGetDeviceInfo { device, .. } => device,
+                InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, .. } => {
+                    payload.device.expect("RegisterSyntheticDevice request missing device")
+                }
             }
             .into_proxy();
 
