@@ -2,12 +2,34 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_license//rules:license.bzl", "license")
 load(
     ":buildflags.bzl",
     "buildflags",
 )
 
-package(default_visibility = ["//visibility:public"])
+package(
+    default_applicable_licenses = [
+        ":icu_license",
+        ":license",
+    ],
+    default_visibility = ["//visibility:public"],
+)
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-3-Clause"],
+    license_text = "src/LICENSE",
+)
+
+license(
+    name = "icu_license",
+    license_kinds = [
+        "@rules_license//licenses/spdx:ICU",
+        "@rules_license//licenses/spdx:Unicode-DFS-2016",
+    ],
+    license_text = "src/base/third_party/icu/LICENSE",
+)
 
 MINI_CHROMIUM_BASE_SOURCES = [
     "src/base/compiler_specific.h",
@@ -178,7 +200,8 @@ cc_library(
     ],
     deps = select(
         {
-            "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/syslog_cpp"],
+            "//build/bazel/platforms:is_fuchsia_platform": ["//sdk/lib/syslog/cpp"],
+            "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/syslog_cpp"],
             "//conditions:default": [],
         },
     ),

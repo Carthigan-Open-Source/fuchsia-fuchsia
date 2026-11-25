@@ -4,7 +4,16 @@
 
 # Description:
 #   Crashpad is a crash-reporting system.
+load("@rules_license//rules:license.bzl", "license")
 load("//third_party/crashpad:copts.bzl", "CRASHPAD_COMMON_COPTS")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+    license_text = "src/LICENSE",
+)
 
 # Makes crashpad headers available at their subdirectory locations.
 cc_library(
@@ -184,6 +193,7 @@ cc_library(
         "@platforms//os:linux": COMPAT_LINUX_HEADERS +
                                 COMPAT_NONMAC_HEADERS + COMPAT_NONWIN_HEADERS,
     }),
+    copts = CRASHPAD_COMMON_COPTS,
     includes = [
         "src/compat/non_mac",
         "src/compat/non_win",
@@ -432,7 +442,6 @@ CRASHPAD_UTIL_FUCHSIA_POSIX_HEADERS = [
 CRASHPAD_UTIL_FUCHSIA_SOURCES = [
     "src/util/fuchsia/koid_utilities.cc",
     "src/util/fuchsia/scoped_task_suspend.cc",
-    "src/util/misc/capture_context_fuchsia.S",
     "src/util/misc/paths_fuchsia.cc",
     "src/util/process/process_memory_fuchsia.cc",
 ]
@@ -482,11 +491,18 @@ cc_library(
         ":util_no_cfi_icall",
         ":internal",
         ":compat",
-        ":third_party_lss",
         ":third_party_zlib",
         "//third_party/mini_chromium:base",
     ] + select({
-        "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/zx"],
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/fdio",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/fdio",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "@platforms//os:linux": [":third_party_lss"],
         "//conditions:default": [],
     }),
 )
@@ -753,7 +769,8 @@ cc_library(
         #     "//third_party/crashpad/crashpad/util:util_mac",
         #     "//third_party/mini_chromium:base_mac",
         # ],
-        "@platforms//os:fuchsia": ["@fuchsia_sdk//pkg/zx"],
+        "//build/bazel/platforms:is_fuchsia_platform": ["//zircon/system/ulib/zx"],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": ["@fuchsia_sdk//pkg/zx"],
         "//conditions:default": [],
     }),
 )
