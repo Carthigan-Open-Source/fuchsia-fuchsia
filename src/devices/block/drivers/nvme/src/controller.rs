@@ -34,7 +34,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zerocopy::{FromBytes, IntoBytes};
-use zx::{BootDuration, BootInstant, Bti, Interrupt, Status, Vmo, system_get_page_size};
+use zx::{BootDuration, BootInstant, Bti, Interrupt, Rights, Status, Vmo, system_get_page_size};
 
 #[cfg(test)]
 pub use crate::testing::map_fake_bar0 as map_bar0;
@@ -783,14 +783,19 @@ impl NvmeController {
         }
 
         // Install `io_queue` into `io_processor` and spawn the I/O interrupt thread only after all
-        // bring-up Admin commands have completed.
+        // bring-up Admin commands have completed. Duplicating `self.bti` happens before removing
+        // `io_queue` from `lifecycle.pending_io_queue`, so any error leaves `io_queue` tracked for
+        // `teardown()` to unpin.
+        let io_bti = self.bti.duplicate_handle(Rights::SAME_RIGHTS).inspect_err(|status| {
+            error!("Failed to duplicate BTI handle for IO processor: {status}");
+        })?;
         let io_queue = self
             .lifecycle
             .get_mut()
             .pending_io_queue
             .take()
             .expect("pending_io_queue populated above");
-        let queue_capacity = self.io_processor.install_queue(io_queue);
+        let queue_capacity = self.io_processor.install_queue(io_queue, io_bti);
 
         let irq_thread = IoInterruptThread::spawn(
             irq,

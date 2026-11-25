@@ -8,7 +8,8 @@
 use crate::commands::Submission;
 use crate::namespace::{IoDispatcher, IoOperation, Namespace, WORKER_SCHEDULER_ROLE};
 use crate::queue_pair::{
-    CompletedTransfer, CompletionEvent, DataDirection, DataTransfer, QueuePair,
+    CompletedTransfer, CompletionEvent, DataDirection, DataTransfer, MAX_PINNED_PAGES, PreparedDma,
+    QueuePair, SubmitPreparedError, prepare_unpinned_dma,
 };
 use crate::registers::{
     CapabilityReg, InterruptMaskClearReg, InterruptMaskSetReg, NvmeRegisterBlock,
@@ -33,7 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::thread::{Builder, JoinHandle};
-use zx::{BootDuration, BootInstant, Interrupt, Status};
+use zx::sys::zx_paddr_t;
+use zx::{BootDuration, BootInstant, Bti, Interrupt, Status};
 
 /// Minimum controller ready/shutdown timeout floor in milliseconds (`500 ms`).
 pub const MIN_CONTROLLER_TIMEOUT_MS: u64 = 500;
@@ -129,6 +131,12 @@ impl CompletedIo {
     }
 }
 
+struct QueuePinConfig {
+    bti: Bti,
+    page_size: usize,
+    has_prp_buffers: bool,
+}
+
 struct IoProcessorState<M: Mmio> {
     io_queue: Option<QueuePair<M>>,
     in_flight: Vec<Option<InFlightIo>>,
@@ -156,12 +164,18 @@ impl<M: Mmio> IoProcessorState<M> {
 
 type NamespaceEntry = (u32, Weak<SessionManager<Namespace>>);
 
+fn map_dma_error(status: Status) -> Status {
+    if status == Status::INVALID_ARGS { Status::INVALID_ARGS } else { Status::INTERNAL }
+}
+
 /// Synchronous `Mutex + Condvar` I/O submission and interrupt completion processor shared between
 /// per-session [`Namespace`] worker threads and the interrupt/watchdog tasks.
 pub struct IoProcessor<M: Mmio> {
     namespaces: OnceLock<Box<[NamespaceEntry]>>,
     pending_namespaces: Mutex<Vec<NamespaceEntry>>,
+    pin_config: OnceLock<QueuePinConfig>,
     state: Mutex<IoProcessorState<M>>,
+    accepting_submissions: AtomicBool,
     slot_available: Condvar,
     watchdog_waker: AtomicWaker,
     watchdog_kicked: AtomicBool,
@@ -177,6 +191,7 @@ impl<M: Mmio> IoProcessor<M> {
         Arc::new(Self {
             namespaces: OnceLock::new(),
             pending_namespaces: Mutex::new(Vec::new()),
+            pin_config: OnceLock::new(),
             state: Mutex::new(IoProcessorState {
                 io_queue: None,
                 in_flight: Vec::new(),
@@ -185,6 +200,7 @@ impl<M: Mmio> IoProcessor<M> {
                 halting_dma: false,
                 watchdog_bme_disabled: false,
             }),
+            accepting_submissions: AtomicBool::new(false),
             slot_available: Condvar::new(),
             watchdog_waker: AtomicWaker::new(),
             watchdog_kicked: AtomicBool::new(false),
@@ -202,16 +218,26 @@ impl<M: Mmio> IoProcessor<M> {
 
     /// Freezes the registered namespace table and installs `io_queue` before IRQ or FIDL serving
     /// begins. Returns the queue's maximum in-flight command capacity.
-    pub fn install_queue(&self, io_queue: QueuePair<M>) -> usize {
+    pub fn install_queue(&self, io_queue: QueuePair<M>, bti: Bti) -> usize {
+        let pin_cfg = QueuePinConfig {
+            bti,
+            page_size: io_queue.page_size(),
+            has_prp_buffers: io_queue.has_prp_buffers(),
+        };
         {
             let mut pending = self.pending_namespaces.lock();
             let registered = std::mem::take(&mut *pending).into_boxed_slice();
             assert!(self.namespaces.set(registered).is_ok(), "install_queue called more than once");
         }
+        assert!(self.pin_config.set(pin_cfg).is_ok(), "install_queue called more than once");
+
         let capacity = io_queue.capacity();
         let mut guard = self.state.lock();
         guard.in_flight = (0..capacity).map(|_| None).collect();
         guard.io_queue = Some(io_queue);
+        if !guard.closed && guard.halted_status.is_none() {
+            self.accepting_submissions.store(true, Ordering::Release);
+        }
         capacity
     }
 
@@ -417,6 +443,7 @@ impl<M: Mmio> IoProcessor<M> {
     /// Removes the installed I/O queue and any remaining in-flight request IDs during teardown.
     pub fn take_for_teardown(&self) -> (Option<QueuePair<M>>, Vec<(u32, RequestId)>) {
         let mut guard = self.state.lock();
+        self.accepting_submissions.store(false, Ordering::Release);
         (guard.io_queue.take(), guard.take_all_in_flight())
     }
 
@@ -425,6 +452,7 @@ impl<M: Mmio> IoProcessor<M> {
     pub fn close_submissions(&self) {
         let mut guard = self.state.lock();
         guard.closed = true;
+        self.accepting_submissions.store(false, Ordering::Release);
         self.slot_available.notify_all();
         self.drain_waker.wake();
     }
@@ -440,6 +468,7 @@ impl<M: Mmio> IoProcessor<M> {
             let mut guard = self.state.lock();
             guard.closed = true;
             guard.halting_dma = false;
+            self.accepting_submissions.store(false, Ordering::Release);
             let pending = guard.take_all_in_flight();
             self.slot_available.notify_all();
             self.drain_waker.wake();
@@ -513,6 +542,7 @@ impl<M: Mmio> IoProcessor<M> {
             if guard.halted_status.is_none() {
                 guard.halted_status = Some(fail_status);
             }
+            self.accepting_submissions.store(false, Ordering::Release);
             self.clear_watchdog_kick();
             self.slot_available.notify_all();
             if guard.halting_dma {
@@ -594,6 +624,19 @@ impl<M: Mmio> IoProcessor<M> {
         drop(quarantined_queue);
         self.complete_failed_batch(failed_items, status_to_report);
     }
+
+    fn check_accepting_submissions(&self) -> Result<&QueuePinConfig, Status> {
+        if !self.accepting_submissions.load(Ordering::Acquire) {
+            let guard = self.state.lock();
+            if let Some(status) = guard.halted_status {
+                return Err(status);
+            }
+            if guard.closed || guard.io_queue.is_none() {
+                return Err(Status::PEER_CLOSED);
+            }
+        }
+        self.pin_config.get().ok_or(Status::PEER_CLOSED)
+    }
 }
 
 impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
@@ -611,17 +654,49 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
     }
 
     fn submit_io(&self, namespace_id: u32, operation: IoOperation, request_id: RequestId) {
+        let pin_cfg = match self.check_accepting_submissions() {
+            Ok(pin_cfg) => pin_cfg,
+            Err(status) => {
+                self.complete_request(namespace_id, request_id, Err(status));
+                return;
+            }
+        };
+
         let (submission, transfer) = Self::prepare_submission(namespace_id, &operation);
+        let mut scratch: [zx_paddr_t; MAX_PINNED_PAGES];
+        let mut prepared: Option<PreparedDma<'_>> = match transfer {
+            Some(data) => {
+                scratch = [0; MAX_PINNED_PAGES];
+                match prepare_unpinned_dma(
+                    &pin_cfg.bti,
+                    pin_cfg.page_size,
+                    pin_cfg.has_prp_buffers,
+                    &data,
+                    &mut scratch,
+                ) {
+                    Ok(dma) => Some(dma),
+                    Err(status) => {
+                        error!("Failed to prepare IO DMA transfer: {status}");
+                        self.complete_request(namespace_id, request_id, Err(map_dma_error(status)));
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+
         let mut guard = self.state.lock();
 
         loop {
             if let Some(status) = guard.halted_status {
                 drop(guard);
+                drop(prepared);
                 self.complete_request(namespace_id, request_id, Err(status));
                 return;
             }
             if guard.closed || guard.io_queue.is_none() {
                 drop(guard);
+                drop(prepared);
                 self.complete_request(namespace_id, request_id, Err(Status::PEER_CLOSED));
                 return;
             }
@@ -630,7 +705,7 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
                 .io_queue
                 .as_mut()
                 .expect("checked io_queue is Some")
-                .submit(submission, transfer);
+                .submit_prepared(submission, prepared);
 
             match submit_result {
                 Ok(cid) => {
@@ -658,25 +733,25 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
                     }
                     return;
                 }
-                Err(Status::SHOULD_WAIT) => {
+                Err(SubmitPreparedError { status: Status::SHOULD_WAIT, prepared: ret }) => {
+                    prepared = ret;
                     if guard.in_flight_count() == 0 {
                         error!(
-                            "IO submission queue reported full with zero commands in flight; failing IO request"
+                            "IO submission queue reported full with zero commands in flight; \
+                             failing IO request"
                         );
                         drop(guard);
+                        drop(prepared);
                         self.complete_request(namespace_id, request_id, Err(Status::IO));
                         return;
                     }
                     self.slot_available.wait(&mut guard);
                 }
-                Err(status) => {
+                Err(SubmitPreparedError { status, prepared: ret }) => {
                     error!("Failed to submit IO transaction: {status}");
-                    let reply_status = if status == Status::INVALID_ARGS {
-                        Status::INVALID_ARGS
-                    } else {
-                        Status::INTERNAL
-                    };
+                    let reply_status = map_dma_error(status);
                     drop(guard);
+                    drop(ret);
                     self.complete_request(namespace_id, request_id, Err(reply_status));
                     return;
                 }
@@ -1142,10 +1217,11 @@ mod tests {
         .expect("create namespace");
 
         let bti_handle = bti.duplicate_handle(Rights::SAME_RIGHTS).expect("dup bti");
+        let io_bti = bti.duplicate_handle(Rights::SAME_RIGHTS).expect("dup io bti");
         let io_queue =
             QueuePair::new(&bti_handle, 1, entries, io_db, 4, false).expect("create io queue");
         let cq_phys = io_queue.completion_queue().device_address();
-        let capacity = processor.install_queue(io_queue);
+        let capacity = processor.install_queue(io_queue, io_bti);
         TestProcessorSetup { bti, processor, ns_server, regs, bar_vmo, cq_phys, capacity }
     }
 

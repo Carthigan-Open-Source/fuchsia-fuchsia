@@ -139,6 +139,154 @@ impl Drop for CompletedTransfer {
     }
 }
 
+/// Pre-validated DMA transfer prepared outside the queue lock for [`QueuePair::submit_prepared`].
+///
+/// Dropping [`PreparedDma`] before [`QueuePair::submit_prepared`] consumes it automatically
+/// unpins any newly pinned [`Pmt`].
+pub struct PreparedDma<'a> {
+    // Safety invariant: when `pmt` is `Some(pmt)`, `pmt` was pinned by `prepare_unpinned_dma` and
+    // its physical page addresses exist exclusively in the private `self.pages` slice (borrowed
+    // from the caller's `&'a mut [zx_paddr_t; MAX_PINNED_PAGES]` scratch buffer, which remains
+    // exclusively borrowed while `self` is live); they have never been written to any submission
+    // queue entry, PRP list buffer, or otherwise exposed to hardware. `QueuePair::submit_prepared`
+    // takes `self.pmt` before writing `self.pages` into a submission queue entry or PRP buffer.
+    pmt: Option<Pmt>,
+    page_size: usize,
+    byte_offset: usize,
+    pages: &'a [zx_paddr_t],
+    post_read_invalidate: Option<PostReadCacheInvalidate>,
+}
+
+impl fmt::Debug for PreparedDma<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedDma")
+            .field("page_size", &self.page_size)
+            .field("byte_offset", &self.byte_offset)
+            .field("page_count", &self.pages.len())
+            .field("owns_pmt", &self.pmt.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PreparedDma<'_> {
+    fn drop(&mut self) {
+        if let Some(pmt) = self.pmt.take() {
+            // SAFETY: `Pmt::unpin` requires that hardware is not accessing and will not access the
+            // pinned pages, and that `pmt` is unpinned at most once (`self.pmt.take()` consumes it
+            // once). By `PreparedDma::pmt`'s safety invariant, while `self.pmt` is `Some`, the
+            // physical addresses pinned by `pmt` reside exclusively in the private `self.pages`
+            // slice and have never been written to any submission queue entry, PRP list buffer, or
+            // hardware register (`QueuePair::submit_prepared` takes `self.pmt` before exposing
+            // `self.pages`). Therefore no device has ever observed these physical addresses.
+            if let Err(status) = unsafe { pmt.unpin() } {
+                error!("Failed to unpin unused prepared DMA transfer: {status}");
+            }
+        }
+    }
+}
+
+/// Error returned by [`QueuePair::submit_prepared`], returning `prepared` intact when
+/// submission cannot proceed yet (such as `Status::SHOULD_WAIT`) so callers do not re-pin.
+#[derive(Debug)]
+pub struct SubmitPreparedError<'a> {
+    /// Reason why the submission could not be queued.
+    pub status: Status,
+
+    /// Unconsumed [`PreparedDma`] passed into [`QueuePair::submit_prepared`], if any.
+    pub prepared: Option<PreparedDma<'a>>,
+}
+
+struct ValidatedTransfer {
+    bytes_u64: u64,
+    byte_offset: usize,
+    page_count: usize,
+}
+
+fn validate_transfer_geometry(
+    page_size: usize,
+    has_prp_buffers: bool,
+    vmo_offset: u64,
+    bytes: usize,
+) -> Result<ValidatedTransfer, Status> {
+    if !page_size.is_power_of_two() || page_size < MIN_PAGE_SIZE {
+        error!("Invalid controller page size {page_size}");
+        return Err(Status::INVALID_ARGS);
+    }
+    let Some(max_bytes) = MAX_TRANSFER_PAGES.checked_mul(page_size) else {
+        error!("Controller page size {page_size} overflows max transfer bytes");
+        return Err(Status::INVALID_ARGS);
+    };
+    if bytes == 0 || bytes > max_bytes {
+        error!("Invalid transfer size {bytes} (must be non-zero and at most {max_bytes} bytes)");
+        return Err(Status::INVALID_ARGS);
+    }
+    let bytes_u64 = bytes as u64;
+    if vmo_offset.checked_add(bytes_u64).is_none() {
+        error!("Data offset {vmo_offset} overflows with size {bytes_u64}");
+        return Err(Status::INVALID_ARGS);
+    }
+    let byte_offset = (vmo_offset % page_size as u64) as usize;
+    if (byte_offset as u64) & PRP_OFFSET_ALIGNMENT_MASK != 0 {
+        error!("Data offset {vmo_offset} is not dword aligned");
+        return Err(Status::INVALID_ARGS);
+    }
+
+    // A transfer of the largest size that does not start on a page boundary touches
+    // `MAX_PINNED_PAGES` pages.
+    let total_span = byte_offset.checked_add(bytes).ok_or(Status::INVALID_ARGS)?;
+    let page_count = total_span.div_ceil(page_size);
+    assert!((1..=MAX_PINNED_PAGES).contains(&page_count));
+
+    if !has_prp_buffers && page_count != 1 {
+        error!("Data spans {page_count} pages, but there are no PRP lists");
+        return Err(Status::INVALID_ARGS);
+    }
+
+    Ok(ValidatedTransfer { bytes_u64, byte_offset, page_count })
+}
+
+/// Validates `data`, pins its backing pages via `bti` into `scratch`, and prepares CPU caches for
+/// DMA outside any [`QueuePair`] lock.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGS` if `page_size` is invalid, if the size or offset of `data` is not as
+/// [`DataTransfer`] requires, or if `data` spans more than one page when `!has_prp_buffers`; or
+/// returns the error from pinning `data` or preparing CPU caches.
+pub fn prepare_unpinned_dma<'a>(
+    bti: &Bti,
+    page_size: usize,
+    has_prp_buffers: bool,
+    data: &DataTransfer<'_>,
+    scratch: &'a mut [zx_paddr_t; MAX_PINNED_PAGES],
+) -> Result<PreparedDma<'a>, Status> {
+    let ValidatedTransfer { bytes_u64, byte_offset, page_count } =
+        validate_transfer_geometry(page_size, has_prp_buffers, data.offset, data.bytes)?;
+
+    let page_offset = data.offset - (byte_offset as u64);
+    let options = match data.direction {
+        DataDirection::FromDevice => BtiOptions::PERM_WRITE,
+        DataDirection::ToDevice => BtiOptions::PERM_READ,
+    };
+    let pinned_bytes = (page_count * page_size) as u64;
+    let pages = &mut scratch[..page_count];
+    let pmt = bti
+        .pin(options, data.vmo, page_offset, pinned_bytes, pages)
+        .inspect_err(|status| error!("Failed to pin data: {status}"))?;
+
+    // Wrap `pmt` in `PreparedDma` immediately so its `Drop` impl unpins `pmt` if cache preparation
+    // fails.
+    let mut prepared =
+        PreparedDma { pmt: Some(pmt), page_size, byte_offset, pages, post_read_invalidate: None };
+
+    prepare_vmo_cache(data.vmo, data.offset, bytes_u64, data.direction)
+        .inspect_err(|status| error!("Failed to prepare data cache: {status}"))?;
+
+    prepared.post_read_invalidate =
+        post_read_cache_invalidate(data.vmo, data.offset, bytes_u64, data.direction);
+    Ok(prepared)
+}
+
 /// An entry that the controller added to the completion queue.
 #[derive(Debug)]
 pub enum CompletionEvent {
@@ -227,9 +375,6 @@ pub struct QueuePair<M> {
     doorbells: M,
     completion_doorbell_offset: usize,
     page_size: usize,
-
-    /// Scratch space for the physical addresses of the pages of a command.
-    page_addresses: Vec<zx_paddr_t>,
 }
 
 impl<M> fmt::Debug for QueuePair<M> {
@@ -250,6 +395,16 @@ impl<M> QueuePair<M> {
     /// been cancelled.
     pub fn in_flight_count(&self) -> usize {
         self.transactions.len() - self.free_cids.len()
+    }
+
+    /// Returns the controller memory page size in bytes (`CC.MPS`).
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// Returns `true` if this queue pair has preallocated multi-page PRP list buffers.
+    pub fn has_prp_buffers(&self) -> bool {
+        self.prp_buffers.is_some()
     }
 }
 
@@ -382,7 +537,6 @@ impl<M: Mmio> QueuePair<M> {
             doorbells,
             completion_doorbell_offset,
             page_size,
-            page_addresses: Vec::with_capacity(MAX_PINNED_PAGES),
         })
     }
 
@@ -407,6 +561,12 @@ impl<M: Mmio> QueuePair<M> {
         self.transactions.len()
     }
 
+    fn has_submission_capacity(&self) -> bool {
+        let tail = self.submission.next_index();
+        let entry_count = self.submission.entry_count();
+        (tail + 1) % entry_count != self.submission_head && !self.free_cids.is_empty()
+    }
+
     /// Submits `submission` to the controller, and returns the command ID that it was given. The
     /// controller reports the command ID in the completion of the command.
     ///
@@ -423,21 +583,74 @@ impl<M: Mmio> QueuePair<M> {
     ///  - The error from pinning `data`.
     pub fn submit(
         &mut self,
-        mut submission: Submission,
+        submission: Submission,
         data: Option<DataTransfer<'_>>,
     ) -> Result<u16, Status> {
-        let tail = self.submission.next_index();
-        let entry_count = self.submission.entry_count();
-        if (tail + 1) % entry_count == self.submission_head {
+        if !self.has_submission_capacity() {
             return Err(Status::SHOULD_WAIT);
+        }
+        let mut scratch: [zx_paddr_t; MAX_PINNED_PAGES];
+        let prepared = match data {
+            Some(data) => {
+                scratch = [0; MAX_PINNED_PAGES];
+                Some(prepare_unpinned_dma(
+                    &self.bti,
+                    self.page_size,
+                    self.has_prp_buffers(),
+                    &data,
+                    &mut scratch,
+                )?)
+            }
+            None => None,
+        };
+        self.submit_prepared(submission, prepared).map_err(|err| err.status)
+    }
+
+    /// Submits `submission` with an optional pre-prepared DMA transfer (`prepared`), returning the
+    /// command ID that it was given.
+    ///
+    /// The command ID and, if `prepared` is `Some`, the PRP entries of `submission` are filled in.
+    /// Its metadata pointer, fused operation, and data transfer mode are cleared.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is submitted on error, and `prepared` is returned intact inside
+    /// [`SubmitPreparedError::prepared`] without unpinning so the caller can retry on
+    /// `SHOULD_WAIT` or drop `prepared` outside any queue lock:
+    ///  - `SHOULD_WAIT` if there is no submission ring slot or free command ID available yet.
+    ///  - `INVALID_ARGS` if `prepared` was created for a different controller page size or spans
+    ///    multiple pages when this queue pair has no PRP list buffers.
+    pub fn submit_prepared<'a>(
+        &mut self,
+        mut submission: Submission,
+        prepared: Option<PreparedDma<'a>>,
+    ) -> Result<u16, SubmitPreparedError<'a>> {
+        if !self.has_submission_capacity() {
+            return Err(SubmitPreparedError { status: Status::SHOULD_WAIT, prepared });
         }
 
         // Command IDs are allocated from `free_cids` in O(1) and are not tied to submission queue
         // entries, so one slow command cannot block the entry it was submitted in once the queue
         // wraps around.
-        let Some(command_id) = self.free_cids.pop() else {
-            return Err(Status::SHOULD_WAIT);
-        };
+        let command_id = self.free_cids.pop().expect("checked free_cids non-empty");
+
+        if let Some(prep) = &prepared
+            && (prep.page_size != self.page_size
+                || (prep.pages.len() != 1 && self.prp_buffers.is_none()))
+        {
+            error!(
+                "Queue {}: prepared DMA (page_size={}, pages={}) incompatible with queue \
+                 (page_size={}, has_prp_buffers={})",
+                self.queue_id,
+                prep.page_size,
+                prep.pages.len(),
+                self.page_size,
+                self.has_prp_buffers(),
+            );
+            self.free_cids.push(command_id);
+            return Err(SubmitPreparedError { status: Status::INVALID_ARGS, prepared });
+        }
+
         let command_index = usize::from(command_id);
 
         submission.cdw0.set_cid(command_id);
@@ -445,19 +658,15 @@ impl<M: Mmio> QueuePair<M> {
         submission.cdw0.set_data_transfer_mode(0);
         submission.metadata_pointer = 0;
 
-        let transfer = match data {
-            Some(data) => match self.prepare_transfer(command_index, &data) {
-                Ok(prepared) => {
-                    submission.data_pointer = prepared.prps;
-                    Some(prepared.transfer)
-                }
-                Err(status) => {
-                    self.free_cids.push(command_id);
-                    return Err(status);
-                }
-            },
-            None => None,
-        };
+        // Take `pmt` from `PreparedDma` before writing `prep.pages` into `submission.data_pointer`
+        // or `self.prp_buffers`, upholding `PreparedDma::pmt` and `PinnedTransfer::pmt` safety
+        // invariants.
+        let transfer = prepared.map(|mut prep| {
+            let pmt = prep.pmt.take().expect("PreparedDma owns pmt");
+            let post_read_invalidate = prep.post_read_invalidate.take();
+            submission.data_pointer = self.setup_prps(command_index, prep.byte_offset, prep.pages);
+            PinnedTransfer { pmt, post_read_invalidate }
+        });
 
         trace!(
             "Submitting command {command_id} to queue {}: opcode={:#x}",
@@ -465,8 +674,7 @@ impl<M: Mmio> QueuePair<M> {
             submission.cdw0.opcode()
         );
 
-        let written_slot = self.submission.write(&submission);
-        debug_assert_eq!(written_slot, tail as usize);
+        self.submission.write(&submission);
 
         // This upholds the invariants of `transactions` and `PinnedTransfer`: `command_id` was
         // popped from `free_cids` so `transactions[command_index]` was `None`, and `transfer` holds
@@ -603,101 +811,6 @@ impl<M: Mmio> QueuePair<M> {
         }
     }
 
-    /// Validates, pins, cleans/invalidates CPU caches on non-coherent targets, and populates PRP
-    /// entries for `data` in `command_index`.
-    fn prepare_transfer(
-        &mut self,
-        command_index: usize,
-        data: &DataTransfer<'_>,
-    ) -> Result<PreparedTransfer, Status> {
-        let queue_id = self.queue_id;
-        let max_bytes = MAX_TRANSFER_PAGES * self.page_size;
-        if data.bytes == 0 || data.bytes > max_bytes {
-            error!(
-                "Queue {queue_id}: invalid transfer size {} (must be non-zero and at most \
-                 {max_bytes} bytes)",
-                data.bytes
-            );
-            return Err(Status::INVALID_ARGS);
-        }
-        let bytes_u64 = data.bytes as u64;
-        if data.offset.checked_add(bytes_u64).is_none() {
-            error!("Queue {queue_id}: data offset {} overflows with size {bytes_u64}", data.offset);
-            return Err(Status::INVALID_ARGS);
-        }
-        let page_size_u64 = self.page_size as u64;
-        let byte_offset = (data.offset % page_size_u64) as usize;
-        if (byte_offset as u64) & PRP_OFFSET_ALIGNMENT_MASK != 0 {
-            error!("Queue {queue_id}: data offset {} is not dword aligned", data.offset);
-            return Err(Status::INVALID_ARGS);
-        }
-
-        // A transfer of the largest size that does not start on a page boundary touches
-        // `MAX_PINNED_PAGES` pages.
-        let page_count = (byte_offset + data.bytes).div_ceil(self.page_size);
-        assert!((1..=MAX_PINNED_PAGES).contains(&page_count));
-
-        if self.prp_buffers.is_none() && page_count != 1 {
-            error!("Queue {queue_id}: data spans {page_count} pages, but there are no PRP lists");
-            return Err(Status::INVALID_ARGS);
-        }
-
-        let page_offset = data.offset - (byte_offset as u64);
-        let options = match data.direction {
-            DataDirection::FromDevice => BtiOptions::PERM_WRITE,
-            DataDirection::ToDevice => BtiOptions::PERM_READ,
-        };
-        let pinned_bytes = (page_count * self.page_size) as u64;
-
-        let mut page_addresses = std::mem::take(&mut self.page_addresses);
-        let mut inline_addrs = [0 as zx_paddr_t; 2];
-        let result = (|| {
-            let addrs: &mut [zx_paddr_t] = if page_count <= 2 {
-                &mut inline_addrs[..page_count]
-            } else {
-                page_addresses.clear();
-                page_addresses.resize(page_count, 0);
-                &mut page_addresses
-            };
-            let pmt = self
-                .bti
-                .pin(options, data.vmo, page_offset, pinned_bytes, addrs)
-                .inspect_err(|status| error!("Queue {queue_id}: failed to pin data: {status}"))?;
-
-            if let Err(status) = prepare_vmo_cache(data.vmo, data.offset, bytes_u64, data.direction)
-            {
-                error!("Queue {queue_id}: failed to prepare data cache: {status}");
-
-                // SAFETY: `pmt` was just pinned above and its physical addresses were never
-                // written to any submission queue entry or exposed to hardware.
-                if let Err(unpin_status) = unsafe { pmt.unpin() } {
-                    error!(
-                        "Queue {queue_id}: failed to unpin data after cache error: {unpin_status}"
-                    );
-                }
-                return Err(status);
-            }
-
-            let prps = self.setup_prps(command_index, byte_offset, addrs);
-            Ok((pmt, prps))
-        })();
-        self.page_addresses = page_addresses;
-        let (pmt, prps) = result?;
-
-        Ok(PreparedTransfer {
-            transfer: PinnedTransfer {
-                pmt,
-                post_read_invalidate: post_read_cache_invalidate(
-                    data.vmo,
-                    data.offset,
-                    bytes_u64,
-                    data.direction,
-                ),
-            },
-            prps,
-        })
-    }
-
     /// Populates `PRP1` and `PRP2` (writing page `command_index` of `self.prp_buffers` when the
     /// transfer touches 3 or more controller pages) from `paddrs` (`1..=MAX_PINNED_PAGES`
     /// `self.page_size`-aligned physical page base addresses).
@@ -797,12 +910,6 @@ fn post_read_cache_invalidate(
     })
 }
 
-/// Prepared transfer state and `[PRP1, PRP2]` entries for a submitted command.
-struct PreparedTransfer {
-    transfer: PinnedTransfer,
-    prps: [u64; 2],
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +988,10 @@ mod tests {
         /// Returns the number of ranges that are pinned.
         fn pinned_count(&self) -> u64 {
             self.bti.info().unwrap().pmo_count
+        }
+
+        fn quarantine_count(&self) -> u64 {
+            self.bti.info().unwrap().quarantine_count
         }
 
         fn data_vmo(&self, pages: usize) -> Arc<Vmo> {
@@ -1630,5 +1741,123 @@ mod tests {
             QueuePair::new(&fixture.bti, 0, 1, doorbells(), COMPLETION_DOORBELL_OFFSET, false);
         assert_eq!(result.unwrap_err(), Status::INVALID_ARGS);
         assert_eq!(fixture.pinned_count(), empty_count);
+    }
+
+    #[fuchsia::test]
+    fn prepared_unpinned_dma_drop_and_should_wait_unpins_cleanly() {
+        let fixture = Fixture::new();
+        let mut pair = fixture.queue_pair(1, 4, true);
+        let baseline_pmos = fixture.pinned_count();
+        assert_eq!(fixture.quarantine_count(), 0);
+        assert_eq!(pair.page_size(), fixture.page_size);
+        assert!(pair.has_prp_buffers());
+
+        let vmo = fixture.data_vmo(4);
+        // Dropping `PreparedDma` without calling `submit_prepared` (both 1-page and multi-page
+        // PRP-list transfers) unpins the PMT cleanly without quarantining.
+        for pages in [1, 4] {
+            let data = transfer(&vmo, 0, pages * fixture.page_size);
+            let mut scratch = [0; MAX_PINNED_PAGES];
+            let prepared = prepare_unpinned_dma(
+                &pair.bti,
+                pair.page_size(),
+                pair.has_prp_buffers(),
+                &data,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(fixture.pinned_count(), baseline_pmos + 1);
+            drop(prepared);
+            assert_eq!(fixture.pinned_count(), baseline_pmos);
+            assert_eq!(fixture.quarantine_count(), 0);
+        }
+
+        // Fill all 3 command slots of the 4-entry queue.
+        for _ in 0..3 {
+            pair.submit_prepared(Submission::new(0x02), None).unwrap();
+        }
+        assert_eq!(pair.in_flight_count(), 3);
+
+        fixture.bti.set_paddrs(&[0x10_0000, 0x30_0000]);
+        let data = transfer(&vmo, 0, 2 * fixture.page_size);
+        let mut scratch = [0; MAX_PINNED_PAGES];
+        let prepared = prepare_unpinned_dma(
+            &pair.bti,
+            pair.page_size(),
+            pair.has_prp_buffers(),
+            &data,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos + 1);
+
+        // Full queue returns `SHOULD_WAIT` with `prepared` intact (still pinned).
+        let err = pair.submit_prepared(Submission::new(OPCODE), Some(prepared)).unwrap_err();
+        assert_eq!(err.status, Status::SHOULD_WAIT);
+        let retry_prepared = err.prepared.expect("prepared DMA returned on SHOULD_WAIT");
+        assert_eq!(fixture.pinned_count(), baseline_pmos + 1);
+
+        // Free one slot and retry without re-pinning (`set_paddrs` is not called again).
+        post_completion(&pair, 0, 0, true, 1);
+        assert_matches!(
+            pair.check_for_new_completion(),
+            Some(CompletionEvent::Completed { cid: 0, .. })
+        );
+        pair.ring_completion_db();
+
+        let cid = pair.submit_prepared(Submission::new(OPCODE), Some(retry_prepared)).unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos + 1);
+        assert_eq!(pair.submission.read(3).data_pointer, [0x10_0000, 0x30_0000]);
+
+        // While full again (`in_flight_count() == 3`), dropping `err.prepared` after `SHOULD_WAIT`
+        // unpins cleanly with zero quarantined PMTs.
+        fixture.bti.set_paddrs(&[0x50_0000, 0x70_0000]);
+        let mut aborted_scratch = [0; MAX_PINNED_PAGES];
+        let aborted = prepare_unpinned_dma(
+            &pair.bti,
+            pair.page_size(),
+            pair.has_prp_buffers(),
+            &data,
+            &mut aborted_scratch,
+        )
+        .unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos + 2);
+        let err = pair.submit_prepared(Submission::new(OPCODE), Some(aborted)).unwrap_err();
+        assert_eq!(err.status, Status::SHOULD_WAIT);
+        drop(err);
+        assert_eq!(fixture.pinned_count(), baseline_pmos + 1);
+        assert_eq!(fixture.quarantine_count(), 0);
+
+        // Complete the in-flight DMA command and verify `CompletedTransfer` unpins its PMT.
+        post_completion(&pair, 1, cid, true, 0);
+        let event = pair.check_for_new_completion();
+        assert_matches!(
+            event,
+            Some(CompletionEvent::Completed { cid: c, cleanup: Some(_), .. }) if c == cid
+        );
+        drop(event);
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(fixture.quarantine_count(), 0);
+
+        // Submitting multi-page `PreparedDma` to a queue without PRP buffers returns `INVALID_ARGS`
+        // with `prepared` intact, rolls back `free_cids`, and unpins cleanly on drop.
+        fixture.bti.set_paddrs(&[0x80_0000, 0x81_0000]);
+        let mut no_prp_pair = fixture.queue_pair(0, 4, false);
+        assert!(!no_prp_pair.has_prp_buffers());
+        let two_queue_baseline = fixture.pinned_count();
+        fixture.bti.set_paddrs(&[0x90_0000, 0xb0_0000]);
+        let mut multi_scratch = [0; MAX_PINNED_PAGES];
+        let multi_page =
+            prepare_unpinned_dma(&pair.bti, pair.page_size(), true, &data, &mut multi_scratch)
+                .unwrap();
+        assert_eq!(fixture.pinned_count(), two_queue_baseline + 1);
+        let err =
+            no_prp_pair.submit_prepared(Submission::new(OPCODE), Some(multi_page)).unwrap_err();
+        assert_eq!(err.status, Status::INVALID_ARGS);
+        assert!(err.prepared.is_some());
+        assert_eq!(no_prp_pair.in_flight_count(), 0);
+        drop(err);
+        assert_eq!(fixture.pinned_count(), two_queue_baseline);
+        assert_eq!(fixture.quarantine_count(), 0);
     }
 }

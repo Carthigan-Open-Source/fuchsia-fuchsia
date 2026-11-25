@@ -31,10 +31,14 @@ use fuchsia_async::{self as fasync, OnSignals, Scope, yield_now};
 use fuchsia_inspect::reader;
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
+use futures::future::join_all;
 use futures::stream::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zx::{Event, Rights, Signals, Status, Vmo, ok as zx_ok, system_get_page_size};
+use zx::{
+    BootDuration, BootInstant, Event, Rights, Signals, Status, Vmo, ok as zx_ok,
+    system_get_page_size,
+};
 
 fn connect_namespace_volume(
     started_driver: &DriverUnderTest<'_, NvmeDriver>,
@@ -782,9 +786,11 @@ async fn unclean_drop_unblocks_parked_session_and_quarantines_dma() {
         num_requests += 1;
         let _cid = cid_rx.next().await.expect("hardware CID for SQ 1 slot");
     }
+    let pinned_in_flight = ctrl.bti().info().expect("bti info with full SQ 1").pmo_count;
+    assert!(pinned_in_flight >= 255);
 
-    // Push additional requests until the kernel FIFO returns `SHOULD_WAIT`, guaranteeing the
-    // `nvme-ns1-session` thread is parked inside `IoProcessor::submit_io` on `Condvar::wait`.
+    // Push additional requests until the kernel FIFO returns `SHOULD_WAIT` and wait until the
+    // `nvme-ns1-session` thread has pinned its 1 unsubmitted `PreparedDma` while the SQ is full.
     loop {
         let req = BlockFifoRequest {
             command: BlockFifoCommand {
@@ -806,21 +812,25 @@ async fn unclean_drop_unblocks_parked_session_and_quarantines_dma() {
         }
     }
     assert!(num_requests > 255);
-
-    let pinned_before = ctrl.bti().info().expect("bti info").pmo_count;
-    assert!(pinned_before >= 255);
+    while ctrl.bti().info().expect("bti info").pmo_count < pinned_in_flight + 1 {
+        fasync::Timer::new(BootInstant::after(BootDuration::from_millis(1))).await;
+    }
+    assert_eq!(
+        ctrl.bti().info().expect("bti info with parked waiter").pmo_count,
+        pinned_in_flight + 1
+    );
 
     // Synchronously drop in `NvmeDriver` field declaration order WITHOUT calling `teardown()`,
     // while keeping the client `session` and `fifo` open. `io_drop_guard` must wake the parked
-    // session thread and fail pending tokens so `SessionManager::drop()` joins cleanly without
-    // deadlocking, while `NvmeController::drop` clears `CC.EN` and quarantines live DMA
-    // mappings.
+    // session thread (cleanly unpinning its 1 unsubmitted `PreparedDma`) and fail pending tokens
+    // so `SessionManager::drop()` joins cleanly without deadlocking, while `NvmeController::drop`
+    // clears `CC.EN` and quarantines all hardware-exposed DMA mappings (`pinned_in_flight`).
     drop(io_drop_guard);
     drop(scope);
     drop(controller);
 
     assert!(!ctrl.registers().cc().enabled());
-    assert!(ctrl.bti().info().expect("bti info after unclean drop").pmo_count >= pinned_before);
+    assert_eq!(ctrl.bti().info().expect("bti info after unclean drop").pmo_count, pinned_in_flight);
 
     drop(fifo);
     drop(session);
@@ -1708,4 +1718,185 @@ async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
     assert_eq!(ctrl.bti().info().expect("bti info").pmo_count, 0);
     drop(session_proxy);
     drop(mapper_proxy);
+}
+
+fn synthetic_lba_bytes(start_lba: u64, block_count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(block_count * 512);
+    for blk in 0..block_count {
+        let lba = start_lba + blk as u64;
+        for word in 0..(512 / 8) {
+            let tag = lba.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(word as u64);
+            out.extend_from_slice(&tag.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[fuchsia::test]
+async fn concurrent_multi_session_fifo_io_with_lock_free_pin_and_pushback() {
+    let ctrl = FakeController::new();
+    ctrl.add_namespace_with_config(
+        1,
+        FakeNamespaceConfig { block_count: 4096, ..FakeNamespaceConfig::default() },
+    );
+
+    let (mut harness, _inspect_rx) = ctrl.make_harness(None);
+    let started = harness.start_driver().await.expect("start driver");
+
+    // 1. Drive concurrent multi-page (`16 KiB`, 4-page PRP-list) writes and reads across 4
+    //    independent block sessions to exercise lock-free `prepare_unpinned_dma`.
+    let mut clients = Vec::with_capacity(4);
+    for _ in 0..4 {
+        clients.push(Arc::new(
+            RemoteBlockClient::new(connect_namespace_volume(&started, "namespace-1"))
+                .await
+                .expect("block client"),
+        ));
+    }
+
+    let io_scope = Scope::new_with_name("concurrent-fifo-io");
+    let mut session_tasks = Vec::with_capacity(clients.len());
+    for (session_idx, client) in clients.iter().enumerate() {
+        let client = Arc::clone(client);
+        session_tasks.push(io_scope.compute(async move {
+            for round in 0..6usize {
+                let start_lba = (session_idx * 512 + round * 32) as u64;
+                let payload = synthetic_lba_bytes(start_lba, 32);
+                client
+                    .write_at(BufferSlice::Memory(&payload), start_lba * 512)
+                    .await
+                    .expect("concurrent multi-page write");
+                let mut read_back = vec![0u8; payload.len()];
+                client
+                    .read_at(MutableBufferSlice::Memory(&mut read_back), start_lba * 512)
+                    .await
+                    .expect("concurrent multi-page read");
+                assert_eq!(read_back, payload);
+            }
+        }));
+    }
+    join_all(session_tasks).await;
+
+    // 2. Deterministically verify `SHOULD_WAIT` retry reuses the already-pinned `PreparedDma`
+    //    without calling `bti.pin()` a second time.
+    let (sub_tx, mut sub_rx) = mpsc::unbounded::<(u16, u64, u32, u64, u64)>();
+    ctrl.add_async_io_command(IoCommandOpcode::Read, move |_ctrl, sub| {
+        let _: Result<(), _> = sub_tx.unbounded_send((
+            sub.cid(),
+            sub.start_lba(),
+            sub.nlb_block_count(),
+            sub.prp1(),
+            sub.prp2(),
+        ));
+    });
+
+    let sat_block = connect_namespace_volume(&started, "namespace-1");
+    let (sat_session, sat_server) = create_proxy::<fblock::SessionMarker>();
+    sat_block.open_session(sat_server).expect("open saturation session");
+    let sat_fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+        sat_session.get_fifo().await.expect("fidl").expect("get_fifo").into();
+    let sat_vmo = Vmo::create(system_get_page_size() as u64).expect("create sat vmo");
+    let sat_vmoid = sat_session
+        .attach_vmo(sat_vmo.duplicate_handle(Rights::SAME_RIGHTS).expect("dup sat vmo"))
+        .await
+        .expect("fidl")
+        .expect("attach sat vmo");
+
+    let mut held_cids = Vec::with_capacity(255);
+    for reqid in 0..255u32 {
+        OnSignals::new(&sat_fifo, Signals::FIFO_WRITABLE).await.expect("sat fifo writable");
+        let req = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid,
+            vmoid: sat_vmoid.id,
+            length: 1,
+            vmo_offset: 0,
+            dev_offset: u64::from(reqid),
+            ..Default::default()
+        };
+        assert_eq!(sat_fifo.write(&[req]).expect("write sat req").get(), 1);
+        let (cid, _lba, _nlb, _prp1, _prp2) = sub_rx.next().await.expect("held SQ 1 slot");
+        held_cids.push(cid);
+    }
+
+    let pinned_full_sq = ctrl.bti().info().expect("bti info at full SQ").pmo_count;
+    let retry_client = Arc::clone(&clients[0]);
+    let retry_task = io_scope.compute(async move {
+        let mut out = vec![0u8; 16384];
+        retry_client
+            .read_at(MutableBufferSlice::Memory(&mut out), 3000 * 512)
+            .await
+            .expect("SHOULD_WAIT retry read succeeds without re-pinning");
+        out
+    });
+
+    // Wait until `retry_client`'s session thread has pinned its 4-page transfer outside
+    // `state.lock()` while SQ 1 is saturated (`pmo_count == pinned_full_sq + 1`).
+    while ctrl.bti().info().expect("bti info").pmo_count < pinned_full_sq + 1 {
+        fasync::Timer::new(BootInstant::after(BootDuration::from_millis(1))).await;
+    }
+    assert_eq!(
+        ctrl.bti().info().expect("bti info with parked waiter").pmo_count,
+        pinned_full_sq + 1
+    );
+
+    // Configure a 1-entry paddr list so any 4-page `bti.pin()` attempt fails on page index 1 with
+    // `ZX_ERR_OUT_OF_RANGE` (unlike `&[]`, which `FakeBti` treats as default `FAKE_BTI_PHYS_ADDR`).
+    ctrl.bti().set_paddrs(&[0xdead_0000]);
+
+    // Free one SQ 1 slot; the parked 4-page read must reuse its `PreparedDma` and submit cleanly.
+    let first_cid = held_cids.remove(0);
+    let mut first_cqe = Completion::default();
+    first_cqe
+        .set_command_id(first_cid)
+        .set_sq_id(1)
+        .set_status_code_type(StatusCodeType::Generic)
+        .set_status_code(GenericStatus::Success as u8);
+    ctrl.submit_completion(first_cqe, true);
+
+    let (retry_cid, retry_lba, retry_nlb, retry_prp1, retry_prp2) =
+        sub_rx.next().await.expect("retried 4-page read submitted to SQ 1");
+    assert_eq!(retry_lba, 3000);
+    assert_eq!(retry_nlb, 32);
+
+    let expected_retry = synthetic_lba_bytes(3000, 32);
+    ctrl.dma_write_prp(retry_prp1, retry_prp2, &expected_retry);
+    let mut retry_cqe = Completion::default();
+    retry_cqe
+        .set_command_id(retry_cid)
+        .set_sq_id(1)
+        .set_status_code_type(StatusCodeType::Generic)
+        .set_status_code(GenericStatus::Success as u8);
+    ctrl.submit_completion(retry_cqe, true);
+    assert_eq!(retry_task.await, expected_retry);
+
+    for cid in held_cids {
+        let mut cqe = Completion::default();
+        cqe.set_command_id(cid)
+            .set_sq_id(1)
+            .set_status_code_type(StatusCodeType::Generic)
+            .set_status_code(GenericStatus::Success as u8);
+        ctrl.submit_completion(cqe, true);
+    }
+    let mut resp = [BlockFifoResponse::default()];
+    for _ in 0..255 {
+        OnSignals::new(&sat_fifo, Signals::FIFO_READABLE).await.expect("sat fifo readable");
+        assert_eq!(sat_fifo.read(&mut resp).expect("read sat resp").get(), 1);
+        assert_eq!(zx_ok(resp[0].status), Ok(()));
+    }
+
+    drop(sat_fifo);
+    assert_eq!(sat_session.close().await.expect("sat close fidl"), Ok(()));
+    drop(sat_session);
+    drop(sat_block);
+
+    for client in clients {
+        client.close().await.expect("close client");
+    }
+
+    started.stop_driver().await;
+    assert_eq!(ctrl.bti().info().expect("bti info after stop").pmo_count, 0);
 }
