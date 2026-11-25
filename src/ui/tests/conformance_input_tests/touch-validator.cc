@@ -22,10 +22,11 @@
 #include <utility>
 #include <vector>
 
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
-#include <src/ui/testing/util/zxtest_helpers.h>
-#include <src/ui/tests/conformance_input_tests/conformance-test-base.h>
 #include <zxtest/zxtest.h>
+
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
+#include "src/ui/testing/util/zxtest_helpers.h"
+#include "src/ui/tests/conformance_input_tests/conformance-test-base.h"
 
 namespace ui_conformance_testing {
 

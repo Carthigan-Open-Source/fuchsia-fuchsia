@@ -11,11 +11,11 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/channel.h>
 
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
-#include <src/ui/testing/util/logging_event_loop.h>
 #include <zxtest/zxtest.h>
 
 #include "lib/fidl/cpp/wire/internal/transport_channel.h"
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
+#include "src/ui/testing/util/logging_event_loop.h"
 
 namespace ui_conformance_test_base {
 

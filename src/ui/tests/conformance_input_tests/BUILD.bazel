@@ -1,0 +1,302 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "conformance-test-base",
+    testonly = True,
+    srcs = ["conformance-test-base.cc"],
+    hdrs = ["conformance-test-base.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.testing.harness:fuchsia.testing.harness_cpp",
+        "//sdk/fidl/fuchsia.ui.test.context:fuchsia.ui.test.context_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/testing/util:fidl_cpp_helpers",
+        "//src/ui/testing/util:loop_fixture",
+        "//src/ui/testing/util:zxtest_helpers",
+        "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "touch-validator-bin",
+    testonly = True,
+    srcs = ["touch-validator.cc"],
+    gn_output_name = "touch-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":conformance-test-base",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/fidl/fuchsia.ui.test.conformance:fuchsia.ui.test.conformance_cpp",
+        "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "touch-validator-bin_packaged",
+    testonly = True,
+    binary = ":touch-validator-bin",
+    binary_name = "touch-validator",
+)
+
+fx_component_manifest(
+    name = "touch-validator_manifest",
+    testonly = True,
+    component_name = "touch-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/touch-validator.cml",
+)
+
+fx_component(
+    name = "touch-validator",
+    testonly = True,
+    compiled_manifest = ":touch-validator_manifest",
+    deps = [":touch-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "touch-test-suite",
+    testonly = True,
+    components = [
+        ":touch-validator",
+        "//src/ui/testing/puppet:ui-puppet-component",
+    ],
+)
+
+fx_cc_binary(
+    name = "mouse-validator-bin",
+    testonly = True,
+    srcs = ["mouse-validator.cc"],
+    gn_output_name = "mouse-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":conformance-test-base",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+        "//sdk/fidl/fuchsia.ui.test.conformance:fuchsia.ui.test.conformance_cpp",
+        "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "mouse-validator-bin_packaged",
+    testonly = True,
+    binary = ":mouse-validator-bin",
+    binary_name = "mouse-validator",
+)
+
+fx_component_manifest(
+    name = "mouse-validator_manifest",
+    testonly = True,
+    component_name = "mouse-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/mouse-validator.cml",
+)
+
+fx_component(
+    name = "mouse-validator",
+    testonly = True,
+    compiled_manifest = ":mouse-validator_manifest",
+    deps = [":mouse-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "mouse-test-suite",
+    testonly = True,
+    components = [
+        ":mouse-validator",
+        "//src/ui/testing/puppet:ui-puppet-component",
+    ],
+)
+
+fx_cc_binary(
+    name = "key-validator-bin",
+    testonly = True,
+    srcs = ["key-validator.cc"],
+    gn_output_name = "key-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":conformance-test-base",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+        "//sdk/fidl/fuchsia.ui.test.conformance:fuchsia.ui.test.conformance_cpp",
+        "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "key-validator-bin_packaged",
+    testonly = True,
+    binary = ":key-validator-bin",
+    binary_name = "key-validator",
+)
+
+fx_component_manifest(
+    name = "key-validator_manifest",
+    testonly = True,
+    component_name = "key-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/key-validator.cml",
+)
+
+fx_component(
+    name = "key-validator",
+    testonly = True,
+    compiled_manifest = ":key-validator_manifest",
+    deps = [":key-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "key-test-suite",
+    testonly = True,
+    components = [
+        ":key-validator",
+        "//src/ui/testing/puppet:ui-puppet-component",
+    ],
+)
+
+fx_cc_binary(
+    name = "focus-validator-bin",
+    testonly = True,
+    srcs = ["focus-validator.cc"],
+    gn_output_name = "focus-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":conformance-test-base",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+        "//sdk/fidl/fuchsia.ui.test.conformance:fuchsia.ui.test.conformance_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "focus-validator-bin_packaged",
+    testonly = True,
+    binary = ":focus-validator-bin",
+    binary_name = "focus-validator",
+)
+
+fx_component_manifest(
+    name = "focus-validator_manifest",
+    testonly = True,
+    component_name = "focus-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/focus-validator.cml",
+)
+
+fx_component(
+    name = "focus-validator",
+    testonly = True,
+    compiled_manifest = ":focus-validator_manifest",
+    deps = [":focus-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "focus-test-suite",
+    testonly = True,
+    components = [
+        ":focus-validator",
+        "//src/ui/testing/puppet:ui-puppet-component",
+    ],
+)
+
+fx_cc_binary(
+    name = "media-button-validator-bin",
+    testonly = True,
+    srcs = ["media-button-validator.cc"],
+    gn_output_name = "media-button-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":conformance-test-base",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_cpp",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_cpp",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_cpp",
+        "//sdk/fidl/fuchsia.ui.test.conformance:fuchsia.ui.test.conformance_cpp",
+        "//sdk/fidl/fuchsia.ui.test.scene:fuchsia.ui.test.scene_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fostr/fidl/fuchsia.ui.input",
+        "//src/lib/fsl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "media-button-validator-bin_packaged",
+    testonly = True,
+    binary = ":media-button-validator-bin",
+    binary_name = "media-button-validator",
+)
+
+fx_component_manifest(
+    name = "media-button-validator_manifest",
+    testonly = True,
+    component_name = "media-button-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/media-button-validator.cml",
+)
+
+fx_component(
+    name = "media-button-validator",
+    testonly = True,
+    compiled_manifest = ":media-button-validator_manifest",
+    deps = [":media-button-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "media-button-test-suite",
+    testonly = True,
+    components = [
+        ":media-button-validator",
+        "//src/ui/testing/puppet:ui-puppet-component",
+    ],
+)
