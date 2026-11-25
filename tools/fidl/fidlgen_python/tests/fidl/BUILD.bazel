@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "test.python.struct",
+    testonly = True,
+    srcs = ["test.python.struct/struct.test.fidl"],
+    visibility = ["//tools/fidl/fidlgen_python/tests:__pkg__"],
+    deps = [
+        ":test.python.enum",
+        ":test.python.otherstruct",
+    ],
+)
+
+fidl_library(
+    name = "test.python.enum",
+    testonly = True,
+    srcs = ["test.python.enum/enum.test.fidl"],
+)
+
+fidl_library(
+    name = "test.python.otherstruct",
+    testonly = True,
+    srcs = ["test.python.otherstruct/otherstruct.test.fidl"],
+)
+
+fidl_library(
+    name = "test.python.protocol",
+    testonly = True,
+    srcs = ["test.python.protocol/protocol.test.fidl"],
+    visibility = ["//tools/fidl/fidlgen_python/tests:__pkg__"],
+)
+
+fidl_library(
+    name = "test.python.reserved",
+    testonly = True,
+    srcs = ["test.python.reserved/reserved.test.fidl"],
+    visibility = ["//tools/fidl/fidlgen_python/tests:__pkg__"],
+)
