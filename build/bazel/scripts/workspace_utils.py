@@ -300,7 +300,7 @@ class GeneratedWorkspaceFiles(object):
                 # Nothing to do here.
                 pass
             else:
-                assert False, "Unknown entry type: " % entry["type"]
+                assert False, "Unknown entry type: %s" % entry["type"]
 
     def update_if_needed(self, out_dir: Path, manifest_path: Path) -> bool:
         """Write all recorded entries if they differ from the content of a given manifest.
