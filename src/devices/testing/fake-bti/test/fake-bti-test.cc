@@ -348,6 +348,51 @@ TEST(FakeBti, PmoCount) {
   // After unpinning, pmo_count should be zero.
   EXPECT_OK(zx_object_get_info(bti, ZX_INFO_BTI, &bti_info, sizeof(bti_info), &actual, &avail));
   EXPECT_EQ(0, bti_info.pmo_count);
+  EXPECT_EQ(0, bti_info.quarantine_count);
+  ASSERT_NO_DEATH(([bti]() { zx_handle_close(bti); }));
+}
+
+TEST(FakeBti, QuarantineAndReleaseQuarantine) {
+  zx_handle_t bti = ZX_HANDLE_INVALID;
+  ASSERT_OK(fake_bti_create(&bti));
+
+  zx::vmo vmo1, vmo2;
+  ASSERT_OK(zx::vmo::create(kPageSize, 0, &vmo1));
+  ASSERT_OK(zx::vmo::create(kPageSize, 0, &vmo2));
+
+  zx_paddr_t addr1 = 0, addr2 = 0;
+  zx_handle_t pmt1 = ZX_HANDLE_INVALID, pmt2 = ZX_HANDLE_INVALID;
+  ASSERT_OK(zx_bti_pin(bti, 0, vmo1.get(), 0, kPageSize, &addr1, 1, &pmt1));
+  ASSERT_OK(zx_bti_pin(bti, 0, vmo2.get(), 0, kPageSize, &addr2, 1, &pmt2));
+
+  zx_info_bti_t bti_info{};
+  ASSERT_OK(zx_object_get_info(bti, ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+  EXPECT_EQ(2u, bti_info.pmo_count);
+  EXPECT_EQ(0u, bti_info.quarantine_count);
+
+  // Closing a PMT handle without zx_pmt_unpin quarantines it while keeping the VMO pinned.
+  EXPECT_OK(zx_handle_close(pmt1));
+  ASSERT_OK(zx_object_get_info(bti, ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+  EXPECT_EQ(2u, bti_info.pmo_count);
+  EXPECT_EQ(1u, bti_info.quarantine_count);
+  uint64_t num_pinned_vmos = 0u;
+  EXPECT_OK(fake_bti_get_pinned_vmos(bti, nullptr, 0u, &num_pinned_vmos));
+  EXPECT_EQ(2u, num_pinned_vmos);
+
+  // Releasing quarantine sweeps only the quarantined PMT, leaving active PMTs pinned.
+  EXPECT_OK(zx_bti_release_quarantine(bti));
+  ASSERT_OK(zx_object_get_info(bti, ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+  EXPECT_EQ(1u, bti_info.pmo_count);
+  EXPECT_EQ(0u, bti_info.quarantine_count);
+  EXPECT_OK(fake_bti_get_pinned_vmos(bti, nullptr, 0u, &num_pinned_vmos));
+  EXPECT_EQ(1u, num_pinned_vmos);
+
+  EXPECT_OK(zx_pmt_unpin(pmt2));
+  ASSERT_OK(zx_object_get_info(bti, ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+  EXPECT_EQ(0u, bti_info.pmo_count);
+  EXPECT_EQ(0u, bti_info.quarantine_count);
+  EXPECT_OK(zx_bti_release_quarantine(bti));
+  ASSERT_NO_DEATH(([bti]() { zx_handle_close(bti); }));
 }
 
 // TODO(https://fxbug.dev/42108106): when functionality is available, check that pinning a

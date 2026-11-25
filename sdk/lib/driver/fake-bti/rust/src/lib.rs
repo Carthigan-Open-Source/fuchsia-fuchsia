@@ -379,4 +379,46 @@ mod tests {
             assert_eq!(val2, 0x44332211);
         }
     }
+
+    #[fuchsia::test]
+    fn test_quarantine_and_release_quarantine() {
+        let page_size = zx::system_get_page_size() as usize;
+        let bti = FakeBti::create().expect("create failed");
+        bti.set_paddrs(&[page_size, 2 * page_size]);
+
+        let vmo1 = zx::Vmo::create(page_size as u64).expect("create VMO1 failed");
+        let vmo2 = zx::Vmo::create(page_size as u64).expect("create VMO2 failed");
+        let mut paddr1 = [0usize; 1];
+        let mut paddr2 = [0usize; 1];
+        let pmt1 = bti
+            .pin(zx::BtiOptions::PERM_READ, &vmo1, 0, page_size as u64, &mut paddr1)
+            .expect("pin1 failed");
+        let pmt2 = bti
+            .pin(zx::BtiOptions::PERM_READ, &vmo2, 0, page_size as u64, &mut paddr2)
+            .expect("pin2 failed");
+
+        let info = bti.info().expect("info failed");
+        assert_eq!(info.pmo_count, 2);
+        assert_eq!(info.quarantine_count, 0);
+
+        drop(pmt1);
+        let info = bti.info().expect("info failed");
+        assert_eq!(info.pmo_count, 2);
+        assert_eq!(info.quarantine_count, 1);
+        assert!(bti.get_pinned_vmo().find_phys(page_size).is_some());
+
+        // SAFETY: No hardware DMA is active on this FakeBti.
+        unsafe { bti.release_quarantine() }.expect("release_quarantine failed");
+        let info = bti.info().expect("info failed");
+        assert_eq!(info.pmo_count, 1);
+        assert_eq!(info.quarantine_count, 0);
+        assert!(bti.get_pinned_vmo().find_phys(page_size).is_none());
+        assert!(bti.get_pinned_vmo().find_phys(2 * page_size).is_some());
+
+        // SAFETY: No hardware DMA is active on this FakeBti.
+        unsafe { pmt2.unpin() }.expect("unpin failed");
+        let info = bti.info().expect("info failed");
+        assert_eq!(info.pmo_count, 0);
+        assert_eq!(info.quarantine_count, 0);
+    }
 }

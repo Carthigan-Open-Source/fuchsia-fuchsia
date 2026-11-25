@@ -12,9 +12,12 @@
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,7 +37,16 @@ class Bti final : public fake_object::Object {
   zx_status_t get_info(zx_handle_t handle, uint32_t topic, void* buffer, size_t buffer_size,
                        size_t* actual_count, size_t* avail_count) override;
 
-  uint64_t& pmo_count() { return pmo_count_; }
+  std::pair<uint64_t, uint64_t> Counts() const {
+    std::scoped_lock guard(lock_);
+    uint64_t quarantine_count = 0;
+    for (const auto& pinned_vmo : pinned_vmos_) {
+      if (pinned_vmo.quarantined) {
+        ++quarantine_count;
+      }
+    }
+    return {pinned_vmos_.size(), quarantine_count};
+  }
 
   bool PopulatePaddrs(zx_paddr_t* paddrs, size_t paddrs_count) {
     for (size_t i = 0; i < paddrs_count; i++) {
@@ -50,39 +62,58 @@ class Bti final : public fake_object::Object {
     return true;
   }
 
-  zx_status_t PinVmo(const zx::unowned_vmo& vmo, uint64_t size, uint64_t offset,
-                     cpp20::span<const zx_paddr_t> paddrs) {
-    zx_info_handle_basic_t info;
-    zx_status_t status = vmo->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
-    if (status != ZX_OK) {
-      return status;
-    }
-
-    zx::vmo vmo_dup;
-    status = vmo->duplicate(ZX_RIGHT_SAME_RIGHTS, &vmo_dup);
-    if (status != ZX_OK) {
-      return status;
-    }
-
-    std::lock_guard guard(lock_);
-    pinned_vmos_.emplace_back(std::move(vmo_dup), size, offset, info.koid, paddrs);
-    return ZX_OK;
+  uint64_t PinVmo(zx::vmo vmo, zx_koid_t koid, uint64_t size, uint64_t offset,
+                  cpp20::span<const zx_paddr_t> paddrs) {
+    std::scoped_lock guard(lock_);
+    const uint64_t id = next_pin_id_++;
+    pinned_vmos_.emplace_back(id, std::move(vmo), size, offset, koid, paddrs);
+    return id;
   }
 
-  void RemovePinnedVmo(const zx::vmo& vmo, uint64_t size, uint64_t offset) {
-    zx_info_handle_basic_t info;
-    zx_status_t status = vmo.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
-    ZX_DEBUG_ASSERT(status == ZX_OK);
+  void UnpinVmo(uint64_t id) {
+    std::optional<PinnedVmoInfo> released;
+    {
+      std::scoped_lock guard(lock_);
+      for (auto iter = pinned_vmos_.begin(); iter != pinned_vmos_.end(); ++iter) {
+        if (iter->id == id) {
+          ZX_ASSERT_MSG(!iter->quarantined, "%s: pinned vmo (id=%lu) already quarantined", __func__,
+                        id);
+          released.emplace(std::move(*iter));
+          pinned_vmos_.erase(iter);
+          return;
+        }
+      }
+      ZX_PANIC("%s: pinned vmo (id=%lu) not found", __func__, id);
+    }
+  }
 
-    std::lock_guard guard(lock_);
-    for (auto iter = pinned_vmos_.begin(); iter != pinned_vmos_.end(); iter++) {
-      if (iter->size == size && iter->offset == offset && iter->koid == info.koid) {
-        pinned_vmos_.erase(iter);
+  void QuarantineVmo(uint64_t id) {
+    std::scoped_lock guard(lock_);
+    for (auto& pinned_vmo : pinned_vmos_) {
+      if (pinned_vmo.id == id) {
+        ZX_ASSERT_MSG(!pinned_vmo.quarantined, "%s: pinned vmo (id=%lu) already quarantined",
+                      __func__, id);
+        pinned_vmo.quarantined = true;
         return;
       }
     }
-    ZX_PANIC("%s: pinned vmo (koid=%lu, offset=%lu, size=%lu) not found", __func__, info.koid,
-             offset, size);
+    ZX_PANIC("%s: pinned vmo (id=%lu) not found", __func__, id);
+  }
+
+  void ReleaseQuarantine() {
+    std::vector<PinnedVmoInfo> released;
+    {
+      std::scoped_lock guard(lock_);
+      auto iter = pinned_vmos_.begin();
+      while (iter != pinned_vmos_.end()) {
+        if (iter->quarantined) {
+          released.push_back(std::move(*iter));
+          iter = pinned_vmos_.erase(iter);
+        } else {
+          ++iter;
+        }
+      }
+    }
   }
 
   zx::result<size_t> GetPinnedVmos(cpp20::span<fake_bti_pinned_vmo_info_t> out) {
@@ -127,58 +158,49 @@ class Bti final : public fake_object::Object {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
-  const auto& pinned_vmos() const { return pinned_vmos_; }
-
  private:
   struct PinnedVmoInfo {
+    uint64_t id;
     zx::vmo vmo;
     uint64_t size;
     uint64_t offset;
     uint64_t koid;
+    bool quarantined = false;
     std::vector<zx_paddr_t> paddrs;
-    PinnedVmoInfo(zx::vmo vmo_in, uint64_t size_in, uint64_t offset_in, uint64_t koid_in,
-                  cpp20::span<const zx_paddr_t> paddrs_in)
-        : vmo(std::move(vmo_in)), size(size_in), offset(offset_in), koid(koid_in) {
+    PinnedVmoInfo(uint64_t id_in, zx::vmo vmo_in, uint64_t size_in, uint64_t offset_in,
+                  uint64_t koid_in, cpp20::span<const zx_paddr_t> paddrs_in)
+        : id(id_in), vmo(std::move(vmo_in)), size(size_in), offset(offset_in), koid(koid_in) {
       paddrs.assign(paddrs_in.begin(), paddrs_in.end());
     }
   };
 
-  std::mutex lock_;
+  mutable std::mutex lock_;
   std::vector<PinnedVmoInfo> pinned_vmos_ TA_GUARDED(lock_);
   cpp20::span<const zx_paddr_t> paddrs_ = {};
   size_t paddrs_index_ = 0;
-  uint64_t pmo_count_ = 0;
+  uint64_t next_pin_id_ TA_GUARDED(lock_) = 1;
 };
 
 class Pmt final : public fake_object::Object {
  public:
-  Pmt(zx::vmo vmo, uint64_t offset, uint64_t size, std::shared_ptr<Bti> bti)
-      : Object(ZX_OBJ_TYPE_PMT),
-        vmo_(std::move(vmo)),
-        offset_(offset),
-        size_(size),
-        bti_(std::move(bti)) {}
-  ~Pmt() final = default;
+  Pmt(uint64_t pin_id, std::shared_ptr<Bti> bti)
+      : Object(ZX_OBJ_TYPE_PMT), pin_id_(pin_id), bti_(std::move(bti)) {}
 
-  static zx_status_t Create(zx::vmo vmo, uint64_t offset, uint64_t size, std::shared_ptr<Bti> bti,
-                            std::shared_ptr<fake_object::Object>* out) {
-    std::shared_ptr<Pmt> pmt = std::make_shared<Pmt>(std::move(vmo), offset, size, std::move(bti));
-    // These lines exist because currently offset_ and size_ are unused, and
-    // GCC and Clang disagree about whether or not marking them as unused is acceptable.
-    (void)pmt->offset_;
-    (void)pmt->size_;
-    *out = std::move(pmt);
-    return ZX_OK;
+  ~Pmt() final {
+    if (!unpinned_.load(std::memory_order_acquire)) {
+      bti_->QuarantineVmo(pin_id_);
+    }
   }
 
-  void Unpin() { bti().RemovePinnedVmo(vmo_, size_, offset_); }
-
-  Bti& bti() { return *bti_; }
+  void Unpin() {
+    if (!unpinned_.exchange(true, std::memory_order_acq_rel)) {
+      bti_->UnpinVmo(pin_id_);
+    }
+  }
 
  private:
-  zx::vmo vmo_;
-  uint64_t offset_;
-  uint64_t size_;
+  std::atomic<bool> unpinned_{false};
+  const uint64_t pin_id_;
   std::shared_ptr<Bti> bti_;
 };
 }  // namespace
@@ -206,11 +228,12 @@ zx_status_t Bti::get_info(zx_handle_t handle, uint32_t topic, void* buffer, size
         if (buffer_size < sizeof(zx_info_bti_t)) {
           return ZX_ERR_BUFFER_TOO_SMALL;
         }
+        const auto [pmo_count, quarantine_count] = bti_obj->Counts();
         zx_info_bti_t info = {
             .minimum_contiguity = zx_system_get_page_size(),
             .aspace_size = UINT64_MAX,
-            .pmo_count = bti_obj->pmo_count(),
-            .quarantine_count = 0,
+            .pmo_count = pmo_count,
+            .quarantine_count = quarantine_count,
         };
         memcpy(buffer, &info, sizeof(info));
         if (actual_count) {
@@ -367,23 +390,18 @@ zx_status_t zx_bti_pin(zx_handle_t bti_handle, uint32_t options, zx_handle_t vmo
     return ZX_ERR_OUT_OF_RANGE;
   }
 
-  std::shared_ptr<fake_object::Object> new_pmt;
-  zx_status_t pmt_status = Pmt::Create(std::move(vmo_clone), offset, size, bti_obj, &new_pmt);
-  if (pmt_status != ZX_OK) {
-    return pmt_status;
-  }
+  const uint64_t pin_id = bti_obj->PinVmo(std::move(vmo_clone), handle_info.koid, size, offset,
+                                          cpp20::span(addrs, addrs_count));
 
-  zx::result add_status = fake_object::FakeHandleTable().Add(std::move(new_pmt));
-  if (add_status.is_ok()) {
-    *out = add_status.value();
-    ++bti_obj->pmo_count();
-  }
-
+  auto pmt = std::make_shared<Pmt>(pin_id, bti_obj);
+  zx::result add_status = fake_object::FakeHandleTable().Add(pmt);
   if (add_status.is_error()) {
+    pmt->Unpin();
     return add_status.status_value();
   }
 
-  return bti_obj->PinVmo(zx::unowned_vmo(vmo), size, offset, cpp20::span(addrs, addrs_count));
+  *out = add_status.value();
+  return ZX_OK;
 }
 
 __EXPORT
@@ -391,6 +409,8 @@ zx_status_t zx_bti_release_quarantine(zx_handle_t handle) {
   zx::result status = fake_object::FakeHandleTable().Get(handle);
   ZX_ASSERT_MSG(status.is_ok() && status.value()->type() == ZX_OBJ_TYPE_BTI,
                 "fake bti_release_quarantine: Bad handle %u\n", handle);
+  std::shared_ptr<Bti> bti_obj = std::static_pointer_cast<Bti>(status.value());
+  bti_obj->ReleaseQuarantine();
   return ZX_OK;
 }
 
@@ -401,7 +421,6 @@ zx_status_t zx_pmt_unpin(zx_handle_t handle) {
                 "fake pmt_unpin: Bad handle %u\n", handle);
   std::shared_ptr<Pmt> pmt = std::static_pointer_cast<Pmt>(get_status.value());
   pmt->Unpin();
-  --pmt->bti().pmo_count();
   zx::result remove_status = fake_object::FakeHandleTable().Remove(handle);
   ZX_ASSERT_MSG(remove_status.is_ok(), "fake pmt_unpin: Failed to remove handle %u: %s\n", handle,
                 zx_status_get_string(remove_status.status_value()));
