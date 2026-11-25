@@ -16,9 +16,6 @@
         {
             name: "gpio-bt",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-bt" },
-            },
         },
         {
             name: "pwm",

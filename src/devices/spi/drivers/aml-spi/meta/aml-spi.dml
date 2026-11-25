@@ -33,9 +33,6 @@
             name: "gpio-cs-0",
             service: "fuchsia.hardware.gpio.Service",
             primary: true,
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-cs-0" },
-            },
         },
         {
             name: "reset",

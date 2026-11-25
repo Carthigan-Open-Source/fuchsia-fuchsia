@@ -18,9 +18,6 @@
         {
             name: "gpio-int",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-int" },
-            },
         },
         {
             name: "i2c",
@@ -31,9 +28,6 @@
         {
             name: "gpio-reset",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-reset" },
-            },
         },
         {
             name: "pdev",

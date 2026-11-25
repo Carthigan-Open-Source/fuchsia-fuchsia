@@ -49,13 +49,6 @@
             },
             {
                 "device": {
-                    "fuchsia.Service": "\"fuchsia.hardware.usb.phy.Service\""
-                },
-                "expected": "abort",
-                "name": "AbortNoName"
-            },
-            {
-                "device": {
                     "fuchsia.NAME": "\"dwc3-phy\""
                 },
                 "expected": "abort",

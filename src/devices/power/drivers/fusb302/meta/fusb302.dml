@@ -13,10 +13,6 @@
             name: "gpio-int",
             service: "fuchsia.hardware.gpio.Service",
             primary: true,
-            bind: {
-                service: "fuchsia.hardware.gpio.Service",
-                rules: { "fuchsia.NAME": "gpio-int" },
-            },
         },
         {
             name: "i2c",

@@ -38,10 +38,7 @@
         {
             name: "ufs-interconnect",
             availability: "optional",
-            bind: {
-                service: "fuchsia.hardware.interconnect.PathService",
-                rules: { "fuchsia.NAME": "ufs-interconnect" },
-            },
+            bind: { service: "fuchsia.hardware.interconnect.PathService" },
         },
         { service: "fuchsia.hardware.interconnect.PathService" },
 

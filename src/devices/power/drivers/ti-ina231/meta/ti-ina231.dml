@@ -18,9 +18,6 @@
             name: "i2c",
             service: "fuchsia.hardware.i2c.Service",
             primary: true,
-            bind: {
-                rules: { "fuchsia.NAME": "i2c" },
-            },
         },
         {
             name: "pdev",

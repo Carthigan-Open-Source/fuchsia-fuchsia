@@ -31,9 +31,6 @@
         {
             name: "gpio-lcd-reset",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-lcd-reset" },
-            },
         },
         {
             config: "fuchsia.display.VisualDebuggingLevel",
@@ -47,9 +44,6 @@
             name: "gpio-hdmi-hotplug-detect",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-hdmi-hotplug-detect" },
-            },
         },
         {
             name: "gpio-init-0",

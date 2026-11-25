@@ -54,23 +54,14 @@
         {
             name: "bus",
             service: "fuchsia.hardware.clock.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "bus" },
-            },
         },
         {
             name: "registers",
             service: "fuchsia.hardware.clock.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "registers" },
-            },
         },
         {
             name: "reset",
             service: "fuchsia.hardware.reset.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "reset" },
-            },
         },
         {
             name: "power-domain",
@@ -80,9 +71,6 @@
             name: "cs-0",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "cs-0" },
-            },
         },
         {
             name: "gpio-init-0",
@@ -108,17 +96,11 @@
             name: "pin-states-0",
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "pin-states-0" },
-            },
         },
         {
             name: "pin-states-1",
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "pin-states-1" },
-            },
         },
     ],
     expose: [

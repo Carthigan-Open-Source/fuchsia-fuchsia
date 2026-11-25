@@ -44,18 +44,12 @@
         {
             name: "clock-gate",
             availability: "optional",
-            bind: {
-                service: "fuchsia.hardware.clock.Service",
-                rules: { "fuchsia.NAME": "clock-gate" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "clock-pll",
             availability: "optional",
-            bind: {
-                service: "fuchsia.hardware.clock.Service",
-                rules: { "fuchsia.NAME": "clock-pll" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "pin-states-0",

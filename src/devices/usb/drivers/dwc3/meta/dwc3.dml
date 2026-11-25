@@ -59,9 +59,6 @@
             name: "usb-ddr",
             service: "fuchsia.hardware.interconnect.PathService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "usb-ddr" },
-            },
         },
         { service: "fuchsia.hardware.reset.Service" },
         { service: "fuchsia.hardware.usb.phy.ConnectionWatcherService" },
@@ -73,9 +70,6 @@
             name: "dwc3-phy",
             service: "fuchsia.hardware.usb.phy.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "dwc3-phy" },
-            },
         },
         { service: "fuchsia.hardware.vreg.Service" },
         { service: "fuchsia.boot.metadata.MacAddressMetadata" },
@@ -84,73 +78,51 @@
             name: "usb-ipa",
             service: "fuchsia.hardware.interconnect.PathService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "usb-ipa" },
-            },
         },
         {
             name: "ddr-usb",
             service: "fuchsia.hardware.interconnect.PathService",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "ddr-usb" },
-            },
         },
         {
             name: "core-clk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "core-clk" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "iface-clk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "iface-clk" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "bus-aggr-clk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "bus-aggr-clk" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "xo",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "xo" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "sleep-clk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "sleep-clk" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "utmi-clk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "utmi-clk" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "core_reset",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "core_reset" },
-            },
+            bind: { service: "fuchsia.hardware.reset.Service" },
         },
         {
             name: "dwc3-regulator",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "dwc3-regulator" },
-            },
+            bind: { service: "fuchsia.hardware.vreg.Service" },
         },
     ],
     expose: [

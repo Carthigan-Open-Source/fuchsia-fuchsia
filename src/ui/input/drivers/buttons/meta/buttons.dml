@@ -126,31 +126,26 @@
             name: "mic-mute",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "volume-up",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "volume-down",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "volume-both",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "power",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "pin-states-0",

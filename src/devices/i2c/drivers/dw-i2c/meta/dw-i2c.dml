@@ -30,17 +30,14 @@
         {
             name: "bus",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "registers",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "reset",
             service: "fuchsia.hardware.reset.Service",
-            bind: { match_name: true },
         },
         {
             name: "power-domain",
@@ -55,7 +52,6 @@
             name: "pin-states-0",
             service: "fuchsia.hardware.pin.PinStatesService",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "interrupt-controller-0",

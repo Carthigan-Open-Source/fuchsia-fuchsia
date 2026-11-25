@@ -42,25 +42,16 @@
             name: "gpio-enable",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-enable" },
-            },
         },
         {
             name: "clock-gate",
             service: "fuchsia.hardware.clock.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "clock-gate" },
-            },
         },
         {
             name: "clock-pll",
             service: "fuchsia.hardware.clock.Service",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "clock-pll" },
-            },
         },
         {
             name: "gpio-init-0",

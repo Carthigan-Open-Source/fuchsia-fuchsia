@@ -57,9 +57,6 @@
         {
             name: "gpio-int",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-int" },
-            },
         },
         { service: "fuchsia.hardware.i2c.Service" },
         {

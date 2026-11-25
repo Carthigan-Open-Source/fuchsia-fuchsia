@@ -16,17 +16,11 @@
         },
         {
             name: "clock-gate",
-            bind: {
-                service: "fuchsia.hardware.clock.Service",
-                rules: { "fuchsia.NAME": "clock-gate" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "clock-pll",
-            bind: {
-                service: "fuchsia.hardware.clock.Service",
-                rules: { "fuchsia.NAME": "clock-pll" },
-            },
+            bind: { service: "fuchsia.hardware.clock.Service" },
         },
         {
             name: "gpio-init-0",
@@ -41,23 +35,17 @@
         {
             name: "gpio-tdm-a-sclk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-tdm-a-sclk" },
-            },
+            bind: { service: "fuchsia.hardware.gpio.Service" },
         },
         {
             name: "gpio-tdm-b-sclk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-tdm-b-sclk" },
-            },
+            bind: { service: "fuchsia.hardware.gpio.Service" },
         },
         {
             name: "gpio-tdm-c-sclk",
             availability: "optional",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-tdm-c-sclk" },
-            },
+            bind: { service: "fuchsia.hardware.gpio.Service" },
         },
         {
             name: "pin-states-0",

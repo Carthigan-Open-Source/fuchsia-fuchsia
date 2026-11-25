@@ -43,9 +43,6 @@
         {
             name: "gpio-oob",
             service: "fuchsia.hardware.gpio.Service",
-            bind: {
-                rules: { "fuchsia.NAME": "gpio-oob" },
-            },
         },
         {
             name: "pdev",

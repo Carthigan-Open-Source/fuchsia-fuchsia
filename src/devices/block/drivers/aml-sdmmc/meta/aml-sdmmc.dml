@@ -37,7 +37,6 @@
             name: "gpio-reset",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "pin-states-0",

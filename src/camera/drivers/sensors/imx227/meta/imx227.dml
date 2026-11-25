@@ -19,12 +19,10 @@
         {
             name: "clock-sensor",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "gpio-reset",
             service: "fuchsia.hardware.gpio.Service",
-            bind: { match_name: true },
         },
         {
             name: "i2c",
@@ -43,12 +41,10 @@
         {
             name: "gpio-vana",
             service: "fuchsia.hardware.gpio.Service",
-            bind: { match_name: true },
         },
         {
             name: "gpio-vdig",
             service: "fuchsia.hardware.gpio.Service",
-            bind: { match_name: true },
         },
         {
             name: "pdev",

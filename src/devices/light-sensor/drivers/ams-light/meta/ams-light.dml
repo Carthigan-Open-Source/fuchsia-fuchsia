@@ -20,7 +20,6 @@
         {
             name: "gpio-int",
             service: "fuchsia.hardware.gpio.Service",
-            bind: { match_name: true },
         },
         {
             name: "pdev",

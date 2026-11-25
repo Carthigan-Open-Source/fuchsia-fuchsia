@@ -30,35 +30,29 @@
         {
             name: "pwm-big-cluster",
             service: "fuchsia.hardware.pwm.Service",
-            bind: { match_name: true },
         },
         {
             name: "pwm-little-cluster",
             service: "fuchsia.hardware.pwm.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "sys-pll-div16",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "sys-cpu-div16",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "sys-pllb-div16",
             service: "fuchsia.hardware.clock.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "sys-cpub-div16",
             service: "fuchsia.hardware.clock.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             // Bind-only parent; the driver does not use this service directly.

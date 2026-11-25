@@ -17,7 +17,6 @@
         {
             name: "gpio-amber-led",
             service: "fuchsia.hardware.gpio.Service",
-            bind: { match_name: true },
         },
         {
             name: "pin-states-0",
@@ -33,19 +32,16 @@
         {
             name: "pwm-amber-led",
             service: "fuchsia.hardware.pwm.Service",
-            bind: { match_name: true },
         },
         {
             name: "gpio-green-led",
             service: "fuchsia.hardware.gpio.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "pwm-green-led",
             service: "fuchsia.hardware.pwm.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
     ],
 }
