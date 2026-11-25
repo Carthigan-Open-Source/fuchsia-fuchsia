@@ -1,0 +1,159 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":element_manager_tests"],
+    visibility = ["//src/session:__pkg__"],
+)
+
+fidl_library(
+    name = "fuchsia.element.manager.persistence",
+    srcs = ["fidl/persistence.fidl"],
+    deps = ["//sdk/fidl/fuchsia.element"],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "element_manager",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/element_manager.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "element_config",
+    cm_label = ":manifest",
+)
+
+rustc_binary(
+    name = "element_manager_bin",
+    srcs = [
+        "src/annotation.rs",
+        "src/element.rs",
+        "src/element_manager.rs",
+        "src/main.rs",
+    ],
+    crate_name = "element_manager",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:derivative",
+    ],
+    deps = [
+        ":element_config",
+        ":fuchsia.element.manager.persistence_rust",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_rust",
+        "//sdk/rust/zx",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/fuchsia_nix",
+        "//src/lib/ui/fuchsia-scenic",
+        "//src/session/lib/realm_management",
+        "//src/sys/lib/fidl-connector",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+fx_packaged_binary(
+    name = "element_manager_bin_packaged",
+    binary = ":element_manager_bin",
+    binary_name = "element_manager",
+)
+
+fx_component(
+    name = "element_manager_comp",
+    compiled_manifest = ":manifest",
+    visibility = ["//sdk/ctf/tests/fidl/fuchsia.element/testing/realm-factory/session:__pkg__"],
+    deps = [":element_manager_bin_packaged"],
+)
+
+rustc_test(
+    name = "element_manager_bin_test",
+    crate = ":element_manager_bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fidl/rust/fidl_test_util",
+        "//src/lib/test_util",
+        "//src/session/testing",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:maplit",
+    ],
+)
+
+fx_packaged_binary(
+    name = "element_manager_bin_test_packaged",
+    testonly = True,
+    binary = ":element_manager_bin_test",
+    binary_name = "element_manager_bin_test",
+)
+
+fx_component_manifest(
+    name = "element_manager_tests_manifest",
+    testonly = True,
+    component_name = "element_manager_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/element_manager_bin_test.cml",
+)
+
+fx_test_component(
+    name = "element_manager_tests_component",
+    compiled_manifest = ":element_manager_tests_manifest",
+    deps = [":element_manager_bin_test_packaged"],
+)
+
+fx_package(
+    name = "element_manager_tests_package",
+    package_name = "element_manager_tests",
+    testonly = True,
+    test_components = [":element_manager_tests_component"],
+)
+
+fx_test(
+    name = "element_manager_tests",
+    # element_manager::tests::propose_persistent_element_with_bad_storage
+    max_log_severity = "ERROR",
+    package = ":element_manager_tests_package",
+)
