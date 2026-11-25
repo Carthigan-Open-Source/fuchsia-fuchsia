@@ -25,10 +25,13 @@ test("usb-virtual-bus-test-bin") {
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/zx",
   ]
 }
 
