@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:vx_rust_proc_macro.bzl", "vx_rust_proc_macro")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_proc_macro(
+    name = "curry",
+    srcs = ["src/lib.rs"],
+    crate_name = "curry",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+)

@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_processargs",
+    srcs = ["src/lib.rs"],
+    crate_name = "vx_processargs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = ["//sdk/vx:__subpackages__"],
+)
+
+vx_rust_library(
+    name = "vx_processargs_names",
+    srcs = ["src/names.rs"],
+    crate_name = "vx_processargs_names",
+    crate_root = "src/names.rs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = ["//sdk/vx:__subpackages__"],
+)
