@@ -1551,12 +1551,18 @@ mod tests {
         let expected_parameters = SessionParameters { credit_based_flow: false };
         assert_eq!(session.session_parameters(), expected_parameters);
 
-        // Multiple DLC PN requests before a DLC is established is OK - new parameters.
+        // Multiple DLC PN requests before a DLC is established can update per-DLC MTU, but
+        // session-wide credit_based_flow stays locked to the first PN (RFCOMM 1.2 Section 6.5.1).
         let pn2 =
             make_dlc_pn_frame(CommandResponse::Command, random_dlci, true, PEER_MAX_PACKET_SIZE);
-        // Expect to choose the smaller packet size.
-        let expected_response =
-            make_dlc_pn_frame(CommandResponse::Response, random_dlci, true, PEER_MAX_PACKET_SIZE);
+        // Expect to choose the smaller packet size while keeping credit-based flow disabled.
+        let expected_response = make_dlc_pn_frame_with_credits(
+            CommandResponse::Response,
+            random_dlci,
+            false,
+            PEER_MAX_PACKET_SIZE,
+            /*initial_credits=*/ 0,
+        );
         handle_and_expect_frame(
             &mut exec,
             &mut session,
@@ -1565,8 +1571,8 @@ mod tests {
             expected_response.data,
         );
 
-        // The global session parameters should be updated.
-        let expected_parameters = SessionParameters { credit_based_flow: true };
+        // The global session parameters should remain locked to the first PN.
+        let expected_parameters = SessionParameters { credit_based_flow: false };
         assert_eq!(session.session_parameters(), expected_parameters);
     }
 

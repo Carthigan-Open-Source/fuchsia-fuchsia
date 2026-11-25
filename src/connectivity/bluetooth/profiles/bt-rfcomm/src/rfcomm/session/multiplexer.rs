@@ -162,9 +162,9 @@ impl SessionMultiplexer {
         &mut self,
         new_session_parameters: SessionParameters,
     ) -> SessionParameters {
-        // This implementation does not support changing the flow control setting after a DLC has
-        // been established. See RFCOMM Section 5.5.3 for details.
-        if self.any_dlc_established() {
+        // Credit-based flow control is a session-wide setting locked on first negotiation
+        // (RFCOMM 1.2 Section 6.5.1). Once negotiated, ignore conflicting requests.
+        if self.parameters_negotiated() {
             let current = self.parameters();
             if current.credit_based_flow != new_session_parameters.credit_based_flow {
                 warn!(
@@ -175,7 +175,7 @@ impl SessionMultiplexer {
             return current;
         }
 
-        // No DLCs have been established yet. Negotiate the session-wide flow control mode.
+        // Session parameters have not been negotiated yet. Set the session-wide flow control mode.
         let updated = self.parameters.negotiate(new_session_parameters);
         trace!("Updated Session parameters: {:?}", updated);
         self.inspect.set_session_parameters(updated);
@@ -303,6 +303,7 @@ impl SessionMultiplexer {
             let _ = self.negotiate_session_parameters(SessionParameters::default());
         }
         let session_max_packet_size = self.default_max_packet_size();
+        let credit_based_flow = self.credit_based_flow();
 
         // Potentially reserve a new `SessionChannel` for the provided DLCI.
         let channel = self.find_or_create_session_channel(dlci);
@@ -310,12 +311,15 @@ impl SessionMultiplexer {
             return Err(Error::ChannelAlreadyEstablished(dlci));
         }
 
-        // If the channel parameters have not been negotiated, set them to our preferred default.
+        // If the channel parameters have not been negotiated, inherit the session-wide flow
+        // control mode (RFCOMM 1.2 Section 6.5.1) and default max frame size.
         if !channel.parameters_negotiated() {
-            channel.set_parameters(
-                session_max_packet_size,
-                FlowControlMode::CreditBased(Credits::default()),
-            )?;
+            let flow_control = if credit_based_flow {
+                FlowControlMode::CreditBased(Credits::default())
+            } else {
+                FlowControlMode::None
+            };
+            channel.set_parameters(session_max_packet_size, flow_control)?;
         }
 
         // Create endpoints for the session channel. The local end is held by this component
@@ -366,6 +370,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
+    use bt_rfcomm::frame::{FrameData, UIHData, UserData};
     use diagnostics_assertions::assert_data_tree;
     use futures::StreamExt;
 
@@ -734,5 +739,61 @@ mod tests {
                 },
             },
         });
+    }
+
+    #[test_case(ConnectionBackendType::Socket; "socket")]
+    #[test_case(ConnectionBackendType::FidlClient; "fidl")]
+    #[fuchsia::test]
+    async fn establish_unnegotiated_channel_inherits_non_credit_session_flow_control(
+        backend_type: ConnectionBackendType,
+    ) {
+        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+        multiplexer.start(Role::Initiator).expect("can start multiplexer");
+
+        // Negotiate non-credit-based flow control for the session.
+        let negotiated = multiplexer
+            .negotiate_session_parameters(SessionParameters { credit_based_flow: false });
+        assert!(!negotiated.credit_based_flow);
+
+        // Establish a DLC without a prior per-DLC PN. It must inherit FlowControlMode::None
+        // rather than defaulting to CreditBased(0, 0).
+        let dlci = DLCI::try_from(8).unwrap();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let remote_channel =
+            multiplexer.establish_session_channel(dlci, sender).expect("can establish channel");
+
+        // Sending user data must be forwarded immediately without waiting for credits.
+        let payload = vec![1, 2, 3];
+        assert_eq!(remote_channel.write(&payload), Ok(payload.len()));
+
+        let frame = receiver.next().await.expect("outgoing UIH frame");
+        assert_eq!(frame.dlci, dlci);
+        assert_eq!(frame.credits, None);
+        assert!(!frame.poll_final);
+        assert_eq!(
+            frame.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::User(UserData { information: payload }))
+        );
+    }
+
+    #[test_case(ConnectionBackendType::Socket; "socket")]
+    #[test_case(ConnectionBackendType::FidlClient; "fidl")]
+    #[fuchsia::test]
+    fn subsequent_pn_cannot_change_negotiated_session_flow_control(
+        backend_type: ConnectionBackendType,
+    ) {
+        let mut multiplexer = SessionMultiplexer::create(900, backend_type);
+
+        // First PN sets session-wide credit-based flow control to true.
+        let first =
+            multiplexer.negotiate_session_parameters(SessionParameters { credit_based_flow: true });
+        assert!(first.credit_based_flow);
+        assert!(multiplexer.parameters_negotiated());
+
+        // Even before any DLC is established, a subsequent PN cannot flip credit_based_flow.
+        let second = multiplexer
+            .negotiate_session_parameters(SessionParameters { credit_based_flow: false });
+        assert!(second.credit_based_flow);
+        assert!(multiplexer.credit_based_flow());
     }
 }
