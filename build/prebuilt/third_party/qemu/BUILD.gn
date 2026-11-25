@@ -6,8 +6,31 @@ import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/testing/host_test_data.gni")
 
 cipd_prebuilt("qemu") {
-  visibility = [ ":host_test_data" ]
+  visibility = [
+    ":host_test_data",
+    ":tool_paths",
+    "//tools/fuzz:*",
+  ]
   paths = [ "//prebuilt/third_party/qemu/${host_platform}" ]
+}
+
+group("tool_paths") {
+  visibility = [ "//:tool_paths" ]
+  if (host_os == "linux" && host_cpu == "x64") {
+    metadata = {
+      tool_paths = [
+        {
+          cpu = host_cpu
+          label = get_label_info(":qemu", "label_with_toolchain")
+          name = "qemu-system-x86_64"
+          os = host_os
+          path = rebase_path(
+                  "${cipd_prebuilt_root}/prebuilt/third_party/qemu/${host_platform}/bin/qemu-system-x86_64",
+                  root_build_dir)
+        },
+      ]
+    }
+  }
 }
 
 if (is_host) {

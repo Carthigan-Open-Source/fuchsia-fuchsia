@@ -332,3 +332,82 @@ func TestResolveProductBundleImages(t *testing.T) {
 		t.Errorf("expected error for nonexistent product bundle name, got nil")
 	}
 }
+
+func TestNewClusterFuzzBuild(t *testing.T) {
+	bundleDir := t.TempDir()
+	pbDir := filepath.Join(bundleDir, "product_bundle")
+	if err := os.MkdirAll(pbDir, 0o755); err != nil {
+		t.Fatalf("error creating product_bundle dir: %s", err)
+	}
+
+	pbJSON := `{
+  "version": "2",
+  "product_name": "core.x64",
+  "product_version": "unversioned",
+  "partitions": {
+    "hardware_revision": "x64"
+  },
+  "sdk_version": "1.0",
+  "system_a": [
+    {
+      "type": "blk",
+      "name": "fxfs.fastboot",
+      "path": "system_a/fxfs.sparse.blk"
+    },
+    {
+      "type": "zbi",
+      "name": "zircon-a",
+      "path": "system_a/fuchsia.zbi"
+    },
+    {
+      "type": "kernel",
+      "name": "qemu-kernel",
+      "path": "system_a/linux-x86-boot-shim.bin"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(pbDir, "product_bundle.json"), []byte(pbJSON), 0o600); err != nil {
+		t.Fatalf("error writing product_bundle.json: %s", err)
+	}
+
+	testsJSON := `[{
+    "test": {
+      "build_rule": "fuchsia_fuzzer_package",
+      "package_url": "fuchsia-pkg://fuchsia.com/foo-fuzzers#meta/bar_fuzzer.cm"
+    }
+  }]`
+	if err := os.WriteFile(filepath.Join(bundleDir, "tests.json"), []byte(testsJSON), 0o600); err != nil {
+		t.Fatalf("error writing tests.json: %s", err)
+	}
+
+	t.Setenv(clusterFuzzBundleDirEnvVar, bundleDir)
+	b, err := NewBuildFromEnvironment()
+	if err != nil {
+		t.Fatalf("NewBuildFromEnvironment failed: %s", err)
+	}
+
+	wantPaths := map[string]string{
+		"zbi":        filepath.Join(pbDir, "system_a", "fuchsia.zbi"),
+		"blk":        filepath.Join(pbDir, "system_a", "fxfs.sparse.blk"),
+		"kernel":     filepath.Join(pbDir, "system_a", "linux-x86-boot-shim.bin"),
+		"fvm":        filepath.Join(bundleDir, "tools", "fvm"),
+		"zbitool":    filepath.Join(bundleDir, "tools", "zbi"),
+		"symbolizer": filepath.Join(bundleDir, "tools", "symbolizer"),
+		"ffx":        filepath.Join(bundleDir, "tools", "ffx"),
+		"qemu":       filepath.Join(bundleDir, "qemu", "bin", "qemu-system-x86_64"),
+		"tests.json": filepath.Join(bundleDir, "tests.json"),
+	}
+	for k, want := range wantPaths {
+		got, err := b.Path(k)
+		if err != nil {
+			t.Fatalf("b.Path(%q) failed: %s", k, err)
+		}
+		if got[0] != want {
+			t.Errorf("b.Path(%q) = %q, want %q", k, got[0], want)
+		}
+	}
+
+	if got := b.ListFuzzers(); !reflect.DeepEqual(got, []string{"foo-fuzzers/bar_fuzzer"}) {
+		t.Errorf("ListFuzzers() = %v, want [foo-fuzzers/bar_fuzzer]", got)
+	}
+}

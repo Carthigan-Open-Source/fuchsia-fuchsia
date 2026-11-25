@@ -49,6 +49,7 @@ type Launcher interface {
 
 const successfulBootMarker = "{{{reset}}}"
 const qemuBootTimeout = 10 * time.Second
+const extendedBlkSize = 3 << 30 // 3 GiB
 
 // A QemuLauncher starts Fuchsia on QEMU
 type QemuLauncher struct {
@@ -223,23 +224,12 @@ func (q *QemuLauncher) Prepare() (returnErr error) {
 	extendedBlk := path.Join(q.TmpDir, "extended-"+path.Base(blk))
 	if !fileExists(extendedBlk) {
 		if strings.HasSuffix(blk, ".sparse.blk") {
-			paths, err := q.build.Path("simg2img")
-			if err != nil {
-				return fmt.Errorf("Error resolving simg2img: %s", err)
-			}
-			simg2img := paths[0]
-			if err := CreateProcessForeground(simg2img, blk, extendedBlk); err != nil {
-				return fmt.Errorf("simg2img failed: %s", err)
-			}
-			if err := CreateProcessForeground("truncate", "-s", "3G", extendedBlk); err != nil {
-				return fmt.Errorf("truncate failed: %s", err)
+			if err := unsparseFile(blk, extendedBlk, extendedBlkSize); err != nil {
+				return fmt.Errorf("unsparse failed: %s", err)
 			}
 		} else if strings.HasSuffix(blk, "fxfs.blk") || strings.HasSuffix(blk, "storage-full.blk") {
-			if err := CreateProcessForeground("cp", blk, extendedBlk); err != nil {
-				return fmt.Errorf("cp failed: %s", err)
-			}
-			if err := CreateProcessForeground("truncate", "-s", "3G", extendedBlk); err != nil {
-				return fmt.Errorf("truncate failed: %s", err)
+			if err := copyAndExtendFile(blk, extendedBlk, extendedBlkSize); err != nil {
+				return fmt.Errorf("extending fxfs image failed: %s", err)
 			}
 		} else {
 			paths, err := q.build.Path("fvm")

@@ -26,7 +26,6 @@ var (
 		"ffx-package":    "ffx-package",
 		"device-finder":  "device-finder",
 		"pbtool":         "pbtool",
-		"symbolize":      "symbolize",
 		// Undercoat is used by fuzzing infrastructure.
 		"undercoat": "undercoat",
 		// Used by release-updater-processor.

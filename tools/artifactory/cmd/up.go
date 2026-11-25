@@ -42,6 +42,7 @@ const (
 	sdkArchivesDirName              = "sdk"
 	toolDirName                     = "tools"
 	productBundleDirName            = "product_bundles"
+	clusterFuzzDirName              = "clusterfuzz/libfuzzer"
 
 	// A record of all of the fuchsia debug symbols processed.
 	// This is eventually consumed by crash reporting infrastructure.
@@ -71,6 +72,8 @@ type upCommand struct {
 	// Whether to emit upload manifest JSON to this path instead of executing
 	// uploads.
 	uploadManifestJSONOutput string
+	// Whether to package and upload ClusterFuzz bundles when enabled by GN args.
+	uploadClusterFuzz bool
 }
 
 func (upCommand) Name() string { return "up" }
@@ -145,6 +148,7 @@ flags:
 func (cmd *upCommand) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&cmd.namespace, "namespace", "", "Namespace under which to index artifacts.")
 	f.StringVar(&cmd.uploadManifestJSONOutput, "upload-manifest-json-output", "", "Whether to emit upload manifest to this path instead of executing uploads.")
+	f.BoolVar(&cmd.uploadClusterFuzz, "upload-clusterfuzz", false, "Whether to package and upload ClusterFuzz bundles when build_clusterfuzz_bundle is enabled.")
 }
 
 func (cmd upCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subcommands.ExitStatus {
@@ -276,6 +280,14 @@ func (cmd upCommand) execute(ctx context.Context, buildDir string) error {
 		return err
 	}
 	uploads = append(uploads, debugSymbols...)
+
+	if cmd.uploadClusterFuzz {
+		clusterFuzzUploads, err := artifactory.ClusterFuzzUploads(m, clusterFuzzDirName)
+		if err != nil {
+			return err
+		}
+		uploads = append(uploads, clusterFuzzUploads...)
+	}
 
 	uploads, err = filterNonExistentFiles(ctx, uploads)
 	if err != nil {

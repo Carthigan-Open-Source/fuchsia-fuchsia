@@ -4,6 +4,12 @@
 
 import("//build/bazel/bazel_host_tool.gni")
 
+declare_args() {
+  # When true, CI builds package a standalone ClusterFuzz archive via
+  # artifactory.
+  build_clusterfuzz_bundle = false
+}
+
 if (is_host) {
   bazel_host_tool("undercoat") {
     bazel_target = ":undercoat"
@@ -23,4 +29,7 @@ group("fuzz") {
     "//tools/symbolizer($host_toolchain)",
     "//zircon/tools/zbi($host_toolchain)",
   ]
+  if (host_os == "linux" && host_cpu == "x64") {
+    deps += [ "//build/prebuilt/third_party/qemu" ]
+  }
 }

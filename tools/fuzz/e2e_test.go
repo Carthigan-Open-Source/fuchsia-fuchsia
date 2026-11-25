@@ -5,11 +5,14 @@
 package fuzz_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -583,6 +586,61 @@ func TestFuzzNoisy(t *testing.T) {
 	}
 }
 
+// TestEndToEndClusterFuzzBundle packages a real standalone ClusterFuzz .zip
+// archive via WriteClusterFuzzBundleZip, extracts it into a temporary
+// directory, sets FUCHSIA_RESOURCES_DIR, and exercises undercoat in isolated
+// bundle mode end-to-end.
+func TestEndToEndClusterFuzzBundle(t *testing.T) {
+	if _, found := os.LookupEnv("UNDERCOAT_E2E_TESTS"); !found {
+		t.Skip("skipping end-to-end test; set UNDERCOAT_E2E_TESTS to enable")
+	}
+
+	buildDir, err := fuzz.LocalBuildDir()
+	if err != nil {
+		t.Fatalf("failed to locate local build directory: %s", err)
+	}
+
+	zipPath := filepath.Join(t.TempDir(), "fuchsia-e2e.zip")
+	if err := fuzz.WriteClusterFuzzBundleZip(buildDir, zipPath); err != nil {
+		t.Fatalf("WriteClusterFuzzBundleZip failed: %s", err)
+	}
+
+	bundleDir := t.TempDir()
+	extractBundleZipForE2E(t, zipPath, bundleDir)
+
+	// Verify the extracted undercoat binary runs standalone from /tmp with
+	// FUCHSIA_DIR / FUCHSIA_BUILD_DIR stripped, matching ClusterFuzz bots.
+	undercoatBin := filepath.Join(bundleDir, "undercoat", "undercoat")
+	var stderrBuf bytes.Buffer
+	cmd := exec.Command(undercoatBin, "version")
+	cmd.Dir = os.TempDir()
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "FUCHSIA_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "FUCHSIA_RESOURCES_DIR="+bundleDir)
+	cmd.Stderr = &stderrBuf
+	versionOut, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("extracted undercoat version failed: %s (%s)", err, stderrBuf.String())
+	}
+	if m, err := regexp.MatchString(`^v\d+\.\d+\.\d+\n$`, string(versionOut)); err != nil || !m {
+		t.Fatalf("unexpected extracted undercoat version output: %s", versionOut)
+	}
+
+	t.Setenv("FUCHSIA_RESOURCES_DIR", bundleDir)
+
+	out := runCommandOk(t, "start_instance")
+	handle := strings.TrimSpace(out)
+	defer runCommandOk(t, "stop_instance", "-handle", handle)
+
+	testListFuzzers(t, handle)
+	testPrepareFuzzer(t, handle)
+	testFuzzWithoutCorpus(t, handle)
+	testReproWithCrash(t, handle)
+}
+
 // Helper functions:
 
 // Grab the pid for QEMU right out the handle file.
@@ -684,6 +742,38 @@ func assertSubset(t *testing.T, corpusA []string, corpusB []string) {
 		if !corpusBElements[el] {
 			t.Fatalf("corpus missing expected element %q", el)
 		}
+	}
+}
+
+func extractBundleZipForE2E(t *testing.T, zipPath, dstDir string) {
+	t.Helper()
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("failed to open bundle zip %q: %s", zipPath, err)
+	}
+	defer zr.Close()
+
+	for _, f := range zr.File {
+		outPath := filepath.Join(dstDir, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst, err := os.OpenFile(outPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, f.Mode())
+		if err != nil {
+			rc.Close()
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(dst, rc); err != nil {
+			dst.Close()
+			rc.Close()
+			t.Fatal(err)
+		}
+		dst.Close()
+		rc.Close()
 	}
 }
 

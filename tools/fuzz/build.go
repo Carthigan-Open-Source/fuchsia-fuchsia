@@ -61,18 +61,28 @@ var NewBuild = NewBuildFromEnvironment
 // This environment variable is set by the ClusterFuzz build manager
 const clusterFuzzBundleDirEnvVar = "FUCHSIA_RESOURCES_DIR"
 
+// Bundle layout relative paths shared by NewClusterFuzzBuild and the bundle packager.
+const (
+	bundleUndercoatRelPath = "undercoat/undercoat"
+	bundleProductBundleDir = "product_bundle"
+	bundleToolsDir         = "tools"
+	bundleQemuDir          = "qemu"
+	bundleTestsJSON        = "tests.json"
+	bundleBuildIDDir       = ".build-id"
+)
+
 // Attempt to auto-detect the correct Build type
 func NewBuildFromEnvironment() (Build, error) {
 	if _, found := os.LookupEnv(clusterFuzzBundleDirEnvVar); found {
-		return NewClusterFuzzLegacyBuild()
+		return NewClusterFuzzBuild()
 	}
 	return NewLocalFuchsiaBuild()
 }
 
-// NewClusterFuzzLegacyBuild will create a BaseBuild with path layouts
-// corresponding to the legacy build bundles used by ClusterFuzz's original
-// Python integration. Note that these build bundles only support x64.
-func NewClusterFuzzLegacyBuild() (Build, error) {
+// NewClusterFuzzBuild creates a BaseBuild with path layouts corresponding to
+// the standalone build archive unpacked into FUCHSIA_RESOURCES_DIR on
+// ClusterFuzz bots.
+func NewClusterFuzzBuild() (Build, error) {
 	bundleDir, found := os.LookupEnv(clusterFuzzBundleDirEnvVar)
 	if !found {
 		return nil, fmt.Errorf("%s not set", clusterFuzzBundleDirEnvVar)
@@ -83,46 +93,36 @@ func NewClusterFuzzLegacyBuild() (Build, error) {
 	}
 	bundleDir = absBundleDir
 
-	buildDir := filepath.Join(bundleDir, "build")
-	targetDir := filepath.Join(bundleDir, "target", "x64")
-	clangDir := filepath.Join(buildDir, "buildtools", "linux-x64", "clang")
-
-	blkPath := filepath.Join(targetDir, "fvm.blk")
-	for _, candidate := range []string{"fxfs.sparse.blk", "fxfs.blk", "fvm.blk"} {
-		if p := filepath.Join(targetDir, candidate); fileExists(p) {
-			blkPath = p
-			break
-		}
+	pbDir := filepath.Join(bundleDir, bundleProductBundleDir)
+	zbiPath, blkPath, kernelPath, pb, err := resolveProductBundleDirImages(pbDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve bundled product_bundle images: %w", err)
 	}
 
-	kernelPath := filepath.Join(targetDir, "multiboot.bin")
-	for _, candidate := range []string{"linux-x86-boot-shim.bin", "qemu-boot-shim.bin", "multiboot.bin"} {
-		if p := filepath.Join(targetDir, candidate); fileExists(p) {
-			kernelPath = p
-			break
-		}
+	arch := pb.Partitions.HardwareRevision
+	if arch == "" {
+		arch = "x64"
+	}
+	archInfo, ok := Archs[arch]
+	if !ok {
+		return nil, fmt.Errorf("unsupported product bundle hardware_revision %q", arch)
 	}
 
-	symbolizerDir := filepath.Join(buildDir, "zircon", "prebuilt", "downloads", "symbolize", "linux-x64")
-	symbolizerPath := filepath.Join(symbolizerDir, "symbolizer")
-
+	toolsDir := filepath.Join(bundleDir, bundleToolsDir)
 	build := &BaseBuild{
 		Paths: map[string]string{
-			"zbi":        filepath.Join(targetDir, "fuchsia.zbi"),
-			"fvm":        filepath.Join(buildDir, "out", "default.zircon", "tools", "fvm"),
-			"simg2img":   filepath.Join(bundleDir, "simg2img"),
-			"zbitool":    filepath.Join(buildDir, "out", "default.zircon", "tools", "zbi"),
+			"zbi":        zbiPath,
+			"fvm":        filepath.Join(toolsDir, "fvm"),
+			"zbitool":    filepath.Join(toolsDir, "zbi"),
 			"blk":        blkPath,
-			"qemu":       filepath.Join(bundleDir, "qemu-for-fuchsia", "bin", "qemu-system-x86_64"),
+			"qemu":       filepath.Join(bundleDir, bundleQemuDir, "bin", archInfo.Binary),
 			"kernel":     kernelPath,
-			"symbolizer": symbolizerPath,
-			"tests.json": filepath.Join(buildDir, "out", "default", "tests.json"),
-			"ffx":        filepath.Join(bundleDir, "ffx"),
+			"symbolizer": filepath.Join(toolsDir, "symbolizer"),
+			"tests.json": filepath.Join(bundleDir, bundleTestsJSON),
+			"ffx":        filepath.Join(toolsDir, "ffx"),
 		},
 		IDs: []string{
-			filepath.Join(clangDir, "lib", "debug", ".build_id"),
-			filepath.Join(buildDir, "out", "default", ".build-id"),
-			filepath.Join(buildDir, "out", "default.zircon", ".build-id"),
+			filepath.Join(bundleDir, bundleBuildIDDir),
 		},
 	}
 	if err := build.LoadFuzzers(); err != nil {
@@ -152,18 +152,18 @@ type productBundleMetadata struct {
 	Path string `json:"path"`
 }
 
-func resolveProductBundleImages(buildDir, productName, boardName string) (zbiPath, blkPath, kernelPath string, err error) {
+func findProductBundleDir(buildDir, productName, boardName string) (string, error) {
 	pbManifestPath := filepath.Join(buildDir, "product_bundles.json")
 	data, err := os.ReadFile(pbManifestPath)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to read %q: %s", pbManifestPath, err)
+		return "", fmt.Errorf("failed to read %q: %s", pbManifestPath, err)
 	}
 	var entries []productBundleMetadata
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return "", "", "", fmt.Errorf("failed to parse %q: %s", pbManifestPath, err)
+		return "", fmt.Errorf("failed to parse %q: %s", pbManifestPath, err)
 	}
 	if len(entries) == 0 {
-		return "", "", "", fmt.Errorf("no product bundles in %q", pbManifestPath)
+		return "", fmt.Errorf("no product bundles in %q", pbManifestPath)
 	}
 
 	selected := entries[0]
@@ -178,7 +178,7 @@ func resolveProductBundleImages(buildDir, productName, boardName string) (zbiPat
 			}
 		}
 		if !found {
-			return "", "", "", fmt.Errorf("product bundle %q not found in %q", wantName, pbManifestPath)
+			return "", fmt.Errorf("product bundle %q not found in %q", wantName, pbManifestPath)
 		}
 	}
 
@@ -186,32 +186,43 @@ func resolveProductBundleImages(buildDir, productName, boardName string) (zbiPat
 	if !filepath.IsAbs(pbDir) {
 		pbDir = filepath.Join(buildDir, pbDir)
 	}
-	pb, err := productbundle.Load(pbDir)
+	return pbDir, nil
+}
+
+func resolveProductBundleDirImages(pbDir string) (zbiPath, blkPath, kernelPath string, pb *productbundle.ProductBundle, err error) {
+	pb, err = productbundle.Load(pbDir)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 
 	zbiPath, err = pb.GetSystemAImage("zbi", "zircon-a")
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	kernelPath, err = pb.GetSystemAImage("kernel", "qemu-kernel")
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", nil, err
 	}
 	blkPath, err = pb.GetSystemAImage("blk", "fxfs.fastboot")
 	if err != nil {
 		blkPath, err = pb.GetSystemAImage("blk", "storage-full")
 	}
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to find system_a blk image (fxfs.fastboot or storage-full) in %q", pbDir)
+		return "", "", "", nil, fmt.Errorf("failed to find system_a blk image (fxfs.fastboot or storage-full) in %q", pbDir)
 	}
-	return zbiPath, blkPath, kernelPath, nil
+	return zbiPath, blkPath, kernelPath, pb, nil
 }
 
-// NewLocalFuchsiaBuild will create a BaseBuild with path layouts corresponding
-// to a local Fuchsia checkout
-func NewLocalFuchsiaBuild() (Build, error) {
+func resolveProductBundleImages(buildDir, productName, boardName string) (zbiPath, blkPath, kernelPath string, err error) {
+	pbDir, err := findProductBundleDir(buildDir, productName, boardName)
+	if err != nil {
+		return "", "", "", err
+	}
+	zbiPath, blkPath, kernelPath, _, err = resolveProductBundleDirImages(pbDir)
+	return zbiPath, blkPath, kernelPath, err
+}
+
+func localFuchsiaAndBuildDir() (string, string, error) {
 	fuchsiaDir := os.Getenv("FUCHSIA_DIR")
 	if fuchsiaDir == "" {
 		// Fall back to relative path from this file
@@ -219,19 +230,36 @@ func NewLocalFuchsiaBuild() (Build, error) {
 	}
 	absFuchsiaDir, err := filepath.Abs(fuchsiaDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve absolute path for %q: %s", fuchsiaDir, err)
+		return "", "", fmt.Errorf("failed to resolve absolute path for %q: %s", fuchsiaDir, err)
 	}
 	fuchsiaDir = absFuchsiaDir
 
 	fxBuildDir := filepath.Join(fuchsiaDir, ".fx-build-dir")
 	contents, err := os.ReadFile(fxBuildDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read %q: %s", fxBuildDir, err)
+		return "", "", fmt.Errorf("failed to read %q: %s", fxBuildDir, err)
 	}
 
 	buildDir := strings.TrimSpace(string(contents))
 	if !filepath.IsAbs(buildDir) {
 		buildDir = filepath.Join(fuchsiaDir, buildDir)
+	}
+	return fuchsiaDir, buildDir, nil
+}
+
+// LocalBuildDir returns the active local Fuchsia build directory configured in
+// .fx-build-dir.
+func LocalBuildDir() (string, error) {
+	_, buildDir, err := localFuchsiaAndBuildDir()
+	return buildDir, err
+}
+
+// NewLocalFuchsiaBuild will create a BaseBuild with path layouts corresponding
+// to a local Fuchsia checkout
+func NewLocalFuchsiaBuild() (Build, error) {
+	fuchsiaDir, buildDir, err := localFuchsiaAndBuildDir()
+	if err != nil {
+		return nil, err
 	}
 	prebuiltDir := filepath.Join(fuchsiaDir, "prebuilt")
 
@@ -310,7 +338,6 @@ func NewLocalFuchsiaBuild() (Build, error) {
 		Paths: map[string]string{
 			"zbi":        zbiPath,
 			"fvm":        filepath.Join(buildDir, hostDir, "fvm"),
-			"simg2img":   filepath.Join(prebuiltDir, "third_party/libsparse/bin/simg2img"),
 			"zbitool":    filepath.Join(buildDir, hostDir, "zbi"),
 			"blk":        blkPath,
 			"qemu":       filepath.Join(qemuDir, "bin", binary),
@@ -380,8 +407,9 @@ type fuzzerMetadata map[string]string
 
 // Relevant subset of tests.json metadata format
 type testMetadata struct {
-	BuildRule  string `json:"build_rule"`
-	PackageUrl string `json:"package_url"`
+	BuildRule        string   `json:"build_rule"`
+	PackageUrl       string   `json:"package_url"`
+	PackageManifests []string `json:"package_manifests"`
 }
 type testEntry struct {
 	Test testMetadata

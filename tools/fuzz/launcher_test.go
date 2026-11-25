@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -181,7 +182,28 @@ func TestQemuLauncherPrepareFxfsSparse(t *testing.T) {
 	ExecCommand = mockCommand
 	defer func() { ExecCommand = exec.Command }()
 
-	for _, imagePath := range []string{"/path/to/fxfs.sparse.blk", "/path/to/fxfs.blk", "/path/to/storage-full.blk"} {
+	srcDir := t.TempDir()
+	sparsePath := filepath.Join(srcDir, "fxfs.sparse.blk")
+	rawBlock := bytes.Repeat([]byte("FXFS"), 4096/4)
+	sparseImg := buildTestSparseImage(t, 4096, 2, []testSparseChunk{
+		{chunkType: sparseChunkTypeRaw, blocks: 1, payload: rawBlock},
+		{chunkType: sparseChunkTypeDontCare, blocks: 1},
+	})
+	if err := os.WriteFile(sparsePath, sparseImg, 0o600); err != nil {
+		t.Fatalf("failed writing sparse image: %s", err)
+	}
+
+	fxfsPath := filepath.Join(srcDir, "fxfs.blk")
+	if err := os.WriteFile(fxfsPath, rawBlock, 0o600); err != nil {
+		t.Fatalf("failed writing fxfs image: %s", err)
+	}
+
+	storageFullPath := filepath.Join(srcDir, "storage-full.blk")
+	if err := os.WriteFile(storageFullPath, rawBlock, 0o600); err != nil {
+		t.Fatalf("failed writing storage-full image: %s", err)
+	}
+
+	for _, imagePath := range []string{sparsePath, fxfsPath, storageFullPath} {
 		build, _ := newMockBuild()
 		build.(*mockBuild).paths["blk"] = imagePath
 		launcher := NewQemuLauncher(build)
@@ -190,8 +212,26 @@ func TestQemuLauncherPrepareFxfsSparse(t *testing.T) {
 			t.Fatalf("Error preparing launcher with %s: %s", imagePath, err)
 		}
 
-		if !fileExists(launcher.extendedBlk) {
-			t.Fatalf("expected extendedBlk %q to exist", launcher.extendedBlk)
+		info, err := os.Stat(launcher.extendedBlk)
+		if err != nil {
+			t.Fatalf("expected extendedBlk %q to exist: %s", launcher.extendedBlk, err)
+		}
+		if info.Size() != extendedBlkSize {
+			t.Fatalf("got extendedBlk size %d, want %d", info.Size(), extendedBlkSize)
+		}
+
+		f, err := os.Open(launcher.extendedBlk)
+		if err != nil {
+			t.Fatalf("failed opening extendedBlk: %s", err)
+		}
+		prefix := make([]byte, len(rawBlock))
+		if _, err := f.Read(prefix); err != nil {
+			f.Close()
+			t.Fatalf("failed reading extendedBlk prefix: %s", err)
+		}
+		f.Close()
+		if !bytes.Equal(prefix, rawBlock) {
+			t.Fatalf("extendedBlk prefix mismatch for %s", imagePath)
 		}
 		launcher.Kill()
 	}
