@@ -14,7 +14,7 @@ use fuchsia_async::TimeoutExt as _;
 use futures::TryStreamExt;
 use starnix_core::device::service_watcher::ServiceWatcher;
 use starnix_core::task::Kernel;
-use starnix_logging::{log_error, log_info};
+use starnix_logging::{log_error, log_info, log_warn};
 use starnix_modules_serial::SerialDevice;
 use starnix_uapi::auth::FsCred;
 
@@ -57,15 +57,15 @@ pub fn nanohub_device_init(kernel: &Arc<Kernel>) {
 }
 
 fn register_datachannel_devices(kernel: &Kernel) {
-    ServiceWatcher::register_with_prepare(
+    ServiceWatcher::register_with_probe(
         kernel,
         fnanohub::StarnixDataChannelServiceMarker,
-        prepare_datachannel_device,
+        probe_datachannel_device,
         |current_task, (data_channel_service_proxy, name), scope| {
             let kernel = current_task.kernel();
             let registry = &kernel.device_registry;
             let device_class = registry.objects.get_or_create_class("nanohub".into());
-            let device = registry.add_dyn_device(
+            match registry.add_dyn_device(
                 kernel,
                 name.as_bytes().into(),
                 device_class,
@@ -73,9 +73,12 @@ fn register_datachannel_devices(kernel: &Kernel) {
                     data_channel_service_proxy,
                     kernel.suspend_resume_manager.clone(),
                 ),
-            )?;
-            scope.add_scoped_device(device);
-            Ok(())
+            ) {
+                Ok(device) => {
+                    scope.add_scoped_device(device);
+                }
+                Err(e) => log_warn!("Failed to add datachannel device: {:?}", e),
+            }
         },
     );
 }
@@ -84,7 +87,7 @@ fn is_valid_datachannel_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
-async fn prepare_datachannel_device(
+async fn probe_datachannel_device(
     data_channel_service_proxy: Arc<fnanohub::StarnixDataChannelServiceProxy>,
 ) -> Option<(Arc<fnanohub::StarnixDataChannelServiceProxy>, String)> {
     // Connect to `waitable` only for the duration of `GetIdentifier`; keeping an unbound

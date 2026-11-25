@@ -9,7 +9,6 @@ use super::iio_file::{
 use super::qbg_battery_file::create_battery_profile_device;
 use super::qbg_file::create_qbg_device;
 use super::utils::ReadWriteBytesFile;
-use anyhow::Context as _;
 use fidl_fuchsia_hardware_qcom_hvdcpopti as fhvdcpopti;
 use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::{Class, Device, DeviceMetadata};
@@ -17,7 +16,9 @@ use starnix_core::device::service_watcher::{ServiceBindingScope, ServiceWatcher}
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::NamespaceNode;
+use starnix_logging::log_warn;
 use starnix_uapi::device_id::DeviceId;
+use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
@@ -27,11 +28,16 @@ pub fn hvdcp_opti_init(kernel: &Kernel) {
     let qbg_class = kernel.device_registry.objects.class_with_dir("qbg".into(), |dir| {
         dir.entry("qbg_context", ReadWriteBytesFile::new_node(), mode!(IFREG, 0o666));
     });
-    ServiceWatcher::register(
+    ServiceWatcher::register_singleton(
         kernel,
         fhvdcpopti::ServiceMarker,
         move |current_task, service_proxy, scope| {
-            register_hvdcp_opti_devices(current_task, &qbg_class, service_proxy, scope)
+            if let Err(e) =
+                register_hvdcp_opti_devices(current_task, &qbg_class, service_proxy, scope)
+            {
+                log_warn!("Failed to initialize hvdcp_opti devices: {e:?}");
+                scope.teardown(current_task);
+            }
         },
     );
 }
@@ -41,12 +47,11 @@ fn register_hvdcp_opti_devices(
     qbg_class: &Class,
     service_proxy: Arc<fhvdcpopti::ServiceProxy>,
     scope: &mut ServiceBindingScope,
-) -> Result<(), anyhow::Error> {
-    let proxy = Arc::new(
-        service_proxy
-            .connect_to_iio_sync()
-            .context("could not connect to hvdcp_opti IIO protocol")?,
-    );
+) -> Result<(), Errno> {
+    let proxy = Arc::new(service_proxy.connect_to_iio_sync().map_err(|e| {
+        log_warn!("Could not connect to hvdcp_opti IIO protocol: {e}");
+        errno!(EINVAL)
+    })?);
 
     let kernel = current_task.kernel();
     let registry = &kernel.device_registry;

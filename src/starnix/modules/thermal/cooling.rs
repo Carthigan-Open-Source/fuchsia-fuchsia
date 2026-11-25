@@ -21,7 +21,7 @@ use starnix_uapi::file_mode::mode;
 use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 trait CoolingOps: Send + Sync + 'static {
     fn get_max_state(&self) -> u32;
@@ -549,26 +549,24 @@ fn register_fcc_device(
     registrar.register(kernel, "fcc".to_string(), ops.clone())?;
     kernel.kthreads.spawn_future(move || worker, "fcc_charger_worker");
 
-    let bound = Arc::new(AtomicBool::new(false));
-    ServiceWatcher::register(
+    ServiceWatcher::register_singleton(
         kernel,
         fbattery::ChargerServiceMarker,
-        move |_current_task, instance, scope| {
-            if bound.swap(true, Ordering::AcqRel) {
-                return Err(anyhow!("fcc cooling device already bound to a ChargerService"));
-            }
-            let bound_for_disconnect = bound.clone();
-            scope.on_disconnect(move |_current_task| {
-                bound_for_disconnect.store(false, Ordering::Release);
-            });
-            let proxy = instance.connect_to_device()?;
+        move |current_task, instance, scope| {
+            let proxy = match instance.connect_to_device() {
+                Ok(proxy) => proxy,
+                Err(e) => {
+                    log_error!("Failed to connect to battery Charger: {e:?}");
+                    scope.teardown(current_task);
+                    return;
+                }
+            };
             scope.monitor_async_channel(proxy.clone());
             let id = ops.connect(proxy);
             let ops_for_disconnect = ops.clone();
             scope.on_disconnect(move |_current_task| {
                 ops_for_disconnect.disconnect(id);
             });
-            Ok(())
         },
     );
     Ok(())

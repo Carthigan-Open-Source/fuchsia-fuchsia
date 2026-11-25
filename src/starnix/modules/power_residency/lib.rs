@@ -153,7 +153,6 @@ struct ResidencyFileSpec {
 ///
 /// The entities are only known once a provider has started, so each device is added asynchronously
 /// via [`PowerStatsProvider::watch`], once a provider reports at least one entity served under it.
-/// Providers reporting no served entities attach nothing to `scope` and are released immediately.
 /// All attributes for a platform device are populated atomically from that single provider;
 /// entities for the same device from any concurrent providers are ignored. If the provider
 /// disconnects, its platform devices are removed so a restarted provider can re-create them.
@@ -163,7 +162,6 @@ struct ResidencyFileSpec {
 pub fn init_power_residency_device(kernel: &Kernel) {
     PowerStatsProvider::watch(kernel, |current_task, provider, scope| {
         add_power_residency_devices(current_task.kernel(), provider, scope);
-        Ok(())
     });
 }
 
