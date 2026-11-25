@@ -90,6 +90,7 @@ fx_cc_library(
     name = "fake_clock_with_utc_sources",
     testonly = True,
     srcs = ["fake_clock.cc"],
+    # Permits the library to return the real UTC clock.
     defines = ["FAKE_CLOCK_ALLOW_UTC"],
     implementation_deps = [
         "//sdk/lib/component/incoming/cpp",
@@ -103,11 +104,8 @@ fx_cc_library(
 fx_cc_shared_library(
     name = "lib_with_utc",
     testonly = True,
-    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed + FAKE_CLOCK_ALLOW_UTC for GN callers).
-    gn_public_configs = [
-        "//src/lib/fake-clock/lib:rust-link-fake-time-with-utc",
-        "//src/lib/fake-clock/lib:allow_utc",
-    ],
+    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
+    gn_public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time-with-utc"],
     shared_lib_name = "libfake_clock_with_utc.so",
     visibility = [
         "//src/power/battery-manager:__pkg__",

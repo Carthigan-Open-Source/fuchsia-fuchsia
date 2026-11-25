@@ -31,11 +31,6 @@ _config("rust-link-fake-time-with-utc") {
   lib_name = "fake_clock_with_utc"
 }
 
-# Permits the client code to get the UTC clock.
-config("allow_utc") {
-  defines = [ "FAKE_CLOCK_ALLOW_UTC" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -103,10 +98,7 @@ source_set("fake_clock_with_utc_sources") {
 shared_library("lib_with_utc") {
   output_name = "libfake_clock_with_utc"
   testonly = true
-  public_configs = [
-    "//src/lib/fake-clock/lib:rust-link-fake-time-with-utc",
-    "//src/lib/fake-clock/lib:allow_utc",
-  ]
+  public_configs = [ "//src/lib/fake-clock/lib:rust-link-fake-time-with-utc" ]
   visibility = [
     ":*",
     "//src/power/battery-manager:*",
