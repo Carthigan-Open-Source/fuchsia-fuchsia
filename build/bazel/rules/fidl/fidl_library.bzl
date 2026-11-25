@@ -18,6 +18,7 @@ load("//zircon/tools/zither:zither_library.bzl", "zither_library")
 load(":fidl_cc_library.bzl", "fidl_cpp_family")
 load(":fidl_compatibility_test.bzl", "fidl_compatibility_test")
 load(":fidl_ir.bzl", "fidl_ir")
+load(":fidl_python_library.bzl", "fidl_python_library")
 load(":fidl_rust_library.bzl", "fidl_rust_library")
 load(":fidl_rust_next_library.bzl", "fidl_rust_next_library")
 load(":fidl_summary.bzl", "fidl_summary")
@@ -243,6 +244,7 @@ def _fidl_library_impl(
         enable_hlcpp,
         enable_rust,
         enable_rust_next,
+        enable_python,
         enable_banjo,
         enable_zither,
         additional_cpp_configs,
@@ -375,6 +377,16 @@ def _fidl_library_impl(
             visibility = visibility,
         )
 
+    if enable_python:
+        fidl_python_library(
+            name = name,
+            fidl_library_name = library_name,
+            fidl_ir_json = fidl_ir_target_name,
+            deps = deps,
+            testonly = testonly,
+            visibility = visibility,
+        )
+
     if enable_banjo:
         # TODO(https://fxbug.dev/428285014): Implement Banjo bindings if necessary.
         pass
@@ -466,7 +478,7 @@ _fidl_library = macro(
 
 Use the `fidl_library()` wrapper instead.
 
-Supported backends: Rust, C++, HLCPP, banjo_{c,cpp,rust}, bindlib, and Zither.""",
+Supported backends: Rust, C++, HLCPP, Python, banjo_{c,cpp,rust}, bindlib, and Zither.""",
     implementation = _fidl_library_impl,
     attrs = {
         "srcs": attr.label_list(
@@ -597,6 +609,11 @@ If not specified, appropriate values will be determined based on the target API 
         ),
         "enable_rust_next": attr.bool(
             doc = "Set to False to disable next-generation Rust bindings for this library",
+            default = True,
+            configurable = False,
+        ),
+        "enable_python": attr.bool(
+            doc = "Set to False to disable Python bindings for this library",
             default = True,
             configurable = False,
         ),

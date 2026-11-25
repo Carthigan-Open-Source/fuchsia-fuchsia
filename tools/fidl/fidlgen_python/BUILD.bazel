@@ -32,6 +32,9 @@ go_binary_host_tool(
     name = "fidlgen_python",
     srcs = ["main.go"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/rules:__subpackages__",
+    ],
     deps = [
         ":codegen",
         "//tools/fidl/lib/fidlgen",

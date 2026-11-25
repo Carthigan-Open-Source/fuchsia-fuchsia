@@ -36,10 +36,14 @@ exports_files(
     visibility = ["//build/bazel/rules/host_tests:__pkg__"],
 )
 
-# Used by pyrefly_aspect() to configure static Python type checking hermetically.
+# Used by pyrefly_aspect() to configure static Python type checking
+# hermetically, and by fidlgen_python to format generated FIDL bindings.
 exports_files(
     ["pyproject.toml"],
-    visibility = ["//build/bazel/aspects:__pkg__"],
+    visibility = [
+        "//build/bazel/aspects:__pkg__",
+        "//build/bazel/rules/fidl:__pkg__",
+    ],
 )
 
 # Executed by some shac tests, rather than mocked.

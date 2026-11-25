@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for FIDL Python bindings."""
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [],  # Include all tests in the package.
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Imports Python bindings generated for libraries with and without
+# dependencies, and runs them.
+host_py_test(
+    name = "fidl_python_test",
+    srcs = ["fidl_python_test.py"],
+    deps = [
+        # A library with only pure data types.
+        "//sdk/fidl/fuchsia.math:fuchsia.math_python",
+        # A library with dependencies, including "zx".
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_python",
+        "//zircon/vdso/zx:zx_python",
+    ],
+)

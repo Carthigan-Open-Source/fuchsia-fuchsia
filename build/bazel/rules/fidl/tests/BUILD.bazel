@@ -152,6 +152,7 @@ filegroup(
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain_next",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next_convert",
+        "//sdk/testing/fidl/types_tests:test.types_python",
         "//sdk/testing/fidl/types_tests:test.types_rust",
         "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
     ],

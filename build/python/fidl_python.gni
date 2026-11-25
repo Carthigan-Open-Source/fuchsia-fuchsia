@@ -130,10 +130,14 @@ template("fidl_python") {
       # when the dependency on dynamic Python bindings is removed. Otherwise,
       # the dynamic Python bindings would have to point to the new location,
       # causing similar dissonance.
+      # LINT.IfChange(runtime_deps)
       library_deps = [
         "//src/developer/fuchsia-controller:fidl_bindings",
         "//src/developer/fuchsia-controller:fuchsia_controller_py",
       ]
+
+      # LINT.ThenChange(//build/bazel/rules/fidl/fidl_python_library.bzl:runtime_deps)
+
       data_deps = [
         ":${fidl_target}_host_test_data",
         "//src/developer/fuchsia-controller/tests:fuchsia_controller_test_data",
