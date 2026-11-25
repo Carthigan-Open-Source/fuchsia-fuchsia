@@ -286,5 +286,6 @@ test_suite(
         "//sdk/rust/iob:tests",
         "//sdk/rust/zx:tests",
         "//sdk/rust/zx-status:tests",
+        "//sdk/rust/zx-types:tests",
     ],
 )

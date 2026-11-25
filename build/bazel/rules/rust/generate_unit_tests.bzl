@@ -40,7 +40,6 @@ _ALLOWED_PACKAGES = {
     "examples/testing/unittests/rust": True,
     "sdk/lib/c/rust": True,
     "sdk/lib/device-watcher/rust": True,
-    "sdk/rust/zx-types": True,
     "src/connectivity/overnet/lib/circuit": True,
     "src/developer/fastboot": True,
     "src/developer/ffx/command": True,

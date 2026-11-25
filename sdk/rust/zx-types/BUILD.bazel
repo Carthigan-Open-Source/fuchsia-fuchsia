@@ -2,18 +2,40 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+test_suite(
+    name = "tests",
+    tests = [":zx-types-tests"],
+    visibility = ["//sdk:__pkg__"],
+)
+
+# LINT.IfChange(zx_types)
+# TODO(https://fxbug.dev/570694755): Sync via bazel2gn once kernel toolchain
+# `if (is_kernel)` feature conditionals are supported.
 # @bazel2gn:skip
 rustc_library(
     name = "zx-types",
     srcs = ["src/lib.rs"],
     crate_features = ["zerocopy"],
     edition = "2024",
-    version = "0.1.0",
     visibility = ["//:__subpackages__"],
-    with_host_unit_tests = True,
     deps = ["//third_party/rust_crates/vendor:zerocopy"],
+)
+# LINT.ThenChange(BUILD.gn:zx_types)
+
+rustc_test(
+    name = "zx-types_test",
+    crate = ":zx-types",
+    crate_features = ["zerocopy"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "zx-types-tests",
+    unit_tests = [":zx-types_test"],
 )
