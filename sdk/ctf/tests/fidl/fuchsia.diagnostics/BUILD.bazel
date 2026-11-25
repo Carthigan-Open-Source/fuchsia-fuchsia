@@ -1,0 +1,169 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "inspect-publisher-bin",
+    testonly = True,
+    srcs = ["inspect_publisher.cc"],
+    gn_output_name = "inspect-publisher",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/inspect/component/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "inspect-publisher-bin_packaged",
+    testonly = True,
+    binary = ":inspect-publisher-bin",
+    binary_name = "inspect-publisher",
+)
+
+fx_cc_test_binary(
+    name = "diagnostics-test-bin",
+    srcs = ["accessor_test.cc"],
+    gn_output_name = "diagnostics-test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_hlcpp",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/cpp",
+        "//third_party/re2",
+        "//zircon/system/ulib/zxtest",
+        "@rapidjson",
+    ],
+)
+
+fx_packaged_binary(
+    name = "diagnostics-test-bin_packaged",
+    testonly = True,
+    binary = ":diagnostics-test-bin",
+    binary_name = "diagnostics-test",
+)
+
+fx_cc_test_binary(
+    name = "diagnostics-log-test-bin",
+    srcs = ["logging_test.cc"],
+    gn_output_name = "diagnostics-log-test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//third_party/re2",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zxtest",
+        "@rapidjson",
+    ],
+)
+
+fx_packaged_binary(
+    name = "diagnostics-log-test-bin_packaged",
+    testonly = True,
+    binary = ":diagnostics-log-test-bin",
+    binary_name = "diagnostics-log-test",
+)
+
+fx_component_manifest(
+    name = "diagnostics-test_manifest",
+    testonly = True,
+    component_name = "fuchsia-diagnostics-tests",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/diagnostics-test.cml",
+)
+
+fx_component(
+    name = "diagnostics-test",
+    testonly = True,
+    compiled_manifest = ":diagnostics-test_manifest",
+    deps = [":diagnostics-test-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "diagnostics-log-test_manifest",
+    testonly = True,
+    component_name = "fuchsia-diagnostics-log-tests",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/diagnostics-log-test.cml",
+)
+
+fx_component(
+    name = "diagnostics-log-test",
+    testonly = True,
+    compiled_manifest = ":diagnostics-log-test_manifest",
+    deps = [":diagnostics-log-test-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "inspect-publisher_manifest",
+    testonly = True,
+    component_name = "inspect-publisher",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/inspect-publisher.cml",
+)
+
+fx_component(
+    name = "inspect-publisher",
+    testonly = True,
+    compiled_manifest = ":inspect-publisher_manifest",
+    deps = [":inspect-publisher-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "fuchsia-diagnostics-tests",
+    testonly = True,
+    components = [
+        ":diagnostics-test",
+        ":inspect-publisher",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+)
+
+ctf_fx_package(
+    name = "fuchsia-diagnostics-log-tests",
+    testonly = True,
+    components = [
+        ":diagnostics-log-test",
+        ":inspect-publisher",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+)
