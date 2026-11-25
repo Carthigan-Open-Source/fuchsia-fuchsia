@@ -4,14 +4,11 @@
 
 # dma-buffer library that should eventually go into SDK
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "dma-buffer",
     srcs = [
         "dma-buffer.cc",
@@ -20,19 +17,24 @@ cc_library(
         "include/lib/dma-buffer/buffer.h",
         "include/lib/dma-buffer/phys-iter.h",
     ],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
     includes = [
         "include",
     ],
+    public_configs = [":include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
     deps = select({
-        # Targets built with the Bazel SDK rules use the SDK copies.
-        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            "@fuchsia_sdk//pkg/fbl_deprecated",
-            "@fuchsia_sdk//pkg/zx",
-        ],
-        "//conditions:default": [
+        "//build/bazel/platforms:is_fuchsia_platform": [
             "//zircon/system/ulib/fbl",
             "//zircon/system/ulib/zx",
         ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
     }),
 )

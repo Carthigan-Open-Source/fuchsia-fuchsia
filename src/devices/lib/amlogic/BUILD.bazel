@@ -4,23 +4,22 @@
 
 # amlogic library that can be shared across amlogic based drivers
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "amlogic",
     srcs = [
         "a1-hiu.cc",
+        "a1-pll-rates.cc",
         "a113-clocks.cc",
         "a5-hiu.cc",
         "a5-pll-rates.cc",
         "aml-audio.cc",
         "aml-loopback-audio.cc",
         "aml-meson-pll.cc",
+        "aml-pdm-audio.cc",
         "aml-tdm-audio.cc",
         "aml-tdm-in-audio.cc",
         "aml-tdm-out-audio.cc",
@@ -51,6 +50,7 @@ cc_library(
         "include/soc/aml-common/aml-g12-reset.h",
         "include/soc/aml-common/aml-guid.h",
         "include/soc/aml-common/aml-loopback-audio.h",
+        "include/soc/aml-common/aml-pdm-audio.h",
         "include/soc/aml-common/aml-power-domain.h",
         "include/soc/aml-common/aml-pwm-regs.h",
         "include/soc/aml-common/aml-rawnand.h",
@@ -77,23 +77,58 @@ cc_library(
         "include/soc/aml-s905d3/s905d3-hw.h",
         "include/soc/aml-s905d3/s905d3-pwm.h",
         "include/soc/aml-s905x/s905x-gpio.h",
+        "include/soc/aml-s912/s912-audio.h",
         "include/soc/aml-s912/s912-gpio.h",
         "include/soc/aml-s912/s912-hw.h",
         "include/soc/aml-t931/t931-gpio.h",
         "include/soc/aml-t931/t931-hw.h",
         "include/soc/aml-t931/t931-pwm.h",
-    ],
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "include/soc/aml-common/aml-thermal.h",
+        ],
+        "//conditions:default": [],
+    }),
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
+    implementation_deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//zircon/system/ulib/sync",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/sync",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
     includes = [
         "include",
     ],
+    public_configs = [":include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [
-        "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//pkg/fzl",
-        "@fuchsia_sdk//pkg/hwreg",
-        "@fuchsia_sdk//pkg/sync",
-        "@fuchsia_sdk//pkg/zx",
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+            "//sdk/lib/driver/mmio/cpp",
+            "//src/lib/ddk:ddk_metadata",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/fzl",
+            "//zircon/system/ulib/hwreg",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/driver_mmio_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/fzl",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/hwreg",
+        ],
+        "//conditions:default": [],
+    }),
 )
