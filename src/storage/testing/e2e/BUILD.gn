@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_host_test.gni")
+import("//build/python/python_library.gni")
+
+if (is_host) {
+  python_library("storage_e2e_testing") {
+    testonly = true
+    sources = [
+      "__init__.py",
+      "keymint.py",
+    ]
+    library_deps = [
+      "//sdk/fidl/fuchsia.fs:fuchsia.fs_python",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_python",
+      "//sdk/fidl/fuchsia.security.keymint:fuchsia.security.keymint_python",
+      "//src/developer/fuchsia-controller:fuchsia_controller_py",
+      "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_python",
+    ]
+  }
+
+  python_host_test("storage_e2e_testing_keymint_test") {
+    main_source = "keymint_test.py"
+    libraries = [
+      ":storage_e2e_testing",
+      "//sdk/fidl/fuchsia.fs:fuchsia.fs_python",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_python",
+      "//sdk/fidl/fuchsia.security.keymint:fuchsia.security.keymint_python",
+      "//sdk/fidl/fuchsia.unknown:fuchsia.unknown_python",
+      "//src/developer/fuchsia-controller:fuchsia_controller_py",
+      "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_python",
+    ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  public_deps = [ ":storage_e2e_testing_keymint_test($host_toolchain)" ]
+}

@@ -39,6 +39,7 @@ group("tests") {
     "minfs:tests",
     "stress-tests",
     "stressor:tests",
+    "testing/e2e:tests",
     "tools:tests",
     "type-fprint:tests",
     "volume_image:tests",
