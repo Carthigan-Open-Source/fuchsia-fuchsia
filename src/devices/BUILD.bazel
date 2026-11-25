@@ -36,6 +36,7 @@ test_suite(
         "//src/devices/i2c/lib/i2c-channel:i2c-channel-test",
         "//src/devices/lib/acpi/test:tests",
         "//src/devices/lib/bind:bind_tests",
+        "//src/devices/lib/dev-operation:tests",
         "//src/devices/lib/dma-buffer/rust:tests",
         "//src/devices/lib/dma-buffer/test:tests",
         "//src/devices/lib/fidl-metadata/test:tests",

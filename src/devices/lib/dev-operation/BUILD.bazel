@@ -1,0 +1,92 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":operation-test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+fx_cc_source_library_zx(
+    name = "dev-operation",
+    srcs = ["alloc_checker.cc"],
+    hdrs = [
+        "include/lib/operation/helpers/algorithm.h",
+        "include/lib/operation/helpers/alloc_checker.h",
+        "include/lib/operation/helpers/intrusive_container_node_utils.h",
+        "include/lib/operation/helpers/intrusive_container_utils.h",
+        "include/lib/operation/helpers/intrusive_double_list.h",
+        "include/lib/operation/helpers/intrusive_pointer_traits.h",
+        "include/lib/operation/helpers/macros.h",
+        "include/lib/operation/operation.h",
+    ],
+    implementation_deps = ["//zircon/system/ulib/zx"],
+    includes = ["include"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/wlan/drivers/wlansoftmac:__pkg__",
+        "//src/devices/block/drivers/sdmmc:__pkg__",
+        "//src/devices/lib:__pkg__",
+        "//src/devices/nand/drivers:__subpackages__",
+        "//src/devices/usb/lib/usb:__pkg__",
+    ],
+    deps = ["//src/lib/ddk"],
+)
+
+fx_cc_source_library_zx(
+    name = "dev-operation-dfv2-compat-logging",
+    srcs = ["alloc_checker.cc"],
+    hdrs = [
+        "include/lib/operation/helpers/algorithm.h",
+        "include/lib/operation/helpers/alloc_checker.h",
+        "include/lib/operation/helpers/intrusive_container_node_utils.h",
+        "include/lib/operation/helpers/intrusive_container_utils.h",
+        "include/lib/operation/helpers/intrusive_double_list.h",
+        "include/lib/operation/helpers/intrusive_pointer_traits.h",
+        "include/lib/operation/helpers/macros.h",
+        "include/lib/operation/operation.h",
+    ],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable-dfv2-compat-logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = ["//zircon/system/ulib/zx"],
+    includes = ["include"],
+    public_configs = [":enable-dfv2-compat-logging"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:__pkg__",
+        "//src/connectivity/ethernet/drivers/virtio:__pkg__",
+        "//src/devices/usb/lib/usb:__pkg__",
+        "//src/media/audio/drivers/usb-audio:__pkg__",
+    ],
+    deps = ["//sdk/lib/driver/compat/cpp:logging"],
+)
+
+fx_cc_test_binary(
+    name = "operation-test-bin",
+    srcs = [
+        "operation-list-test.cc",
+        "operation-pool-test.cc",
+        "operation-queue-test.cc",
+        "operation-test.cc",
+    ],
+    gn_output_name = "operation-test",
+    deps = [
+        ":dev-operation",
+        "//sdk/lib/fdio",
+        "//src/devices/testing/no_ddk",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "operation-test",
+    unit_tests = [":operation-test-bin"],
+)
