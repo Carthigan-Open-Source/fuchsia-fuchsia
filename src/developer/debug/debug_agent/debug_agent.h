@@ -243,7 +243,7 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   uint32_t ipc_version_ = 0;
   DebugAgentOptions options_;
 
-  DebuggedJob* root_job_ = nullptr;
+  std::unique_ptr<DebuggedJob> root_job_;
   std::map<zx_koid_t, std::unique_ptr<DebuggedProcess>> procs_;
   std::map<zx_koid_t, std::unique_ptr<DebuggedJob>> jobs_;
 

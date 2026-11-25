@@ -1,4 +1,4 @@
-<!--* freshness: { reviewed: '2026-10-12' } *-->
+<!--* freshness: { reviewed: '2026-11-18' } *-->
 
 # Debug Agent (`debug_agent`)
 
@@ -110,6 +110,8 @@ Callers and implementations must preserve these invariants:
   back-pointer to it.
 - Recursive filter matching creates new `kComponentMonikerPrefix` filters only
   for moniker patterns not already present in `DebugAgent::filters_`.
+- `DebugAgent` owns the system root job in `root_job_` separately from `jobs_`
+  so `jobs_` holds only client-attached jobs.
 - `DebuggedJob` and `AttachConfig` distinguish the exclusive `"job"` exception
   channel (crash exceptions) from the non-exclusive `"job debugger"` channel
   (`ZX_EXCP_PROCESS_STARTING`). Process attachment uses the process debugger

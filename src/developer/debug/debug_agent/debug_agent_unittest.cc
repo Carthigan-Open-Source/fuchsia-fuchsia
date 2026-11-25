@@ -1440,9 +1440,10 @@ TEST_F(DebugAgentTests, MonitorRootJobOption) {
     DebugAgent agent(MockSystemInterface::CreateWithData(), options);
     ASSERT_TRUE(agent.AttachToRootJob().ok());
     auto root_koid = agent.system_interface().GetRootJob()->GetKoid();
-    DebuggedJob* job = agent.GetDebuggedJob(root_koid);
-    ASSERT_NE(job, nullptr);
-    EXPECT_EQ(job->type(), JobExceptionChannelType::kNone);
+    EXPECT_EQ(agent.GetDebuggedJob(root_koid), nullptr);
+    ASSERT_NE(agent.root_job_, nullptr);
+    EXPECT_EQ(agent.root_job_->koid(), root_koid);
+    EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kNone);
   }
   {
     DebugAgentOptions options;
@@ -1450,9 +1451,10 @@ TEST_F(DebugAgentTests, MonitorRootJobOption) {
     DebugAgent agent(MockSystemInterface::CreateWithData(), options);
     ASSERT_TRUE(agent.AttachToRootJob().ok());
     auto root_koid = agent.system_interface().GetRootJob()->GetKoid();
-    DebuggedJob* job = agent.GetDebuggedJob(root_koid);
-    ASSERT_NE(job, nullptr);
-    EXPECT_EQ(job->type(), JobExceptionChannelType::kDebugger);
+    EXPECT_EQ(agent.GetDebuggedJob(root_koid), nullptr);
+    ASSERT_NE(agent.root_job_, nullptr);
+    EXPECT_EQ(agent.root_job_->koid(), root_koid);
+    EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kDebugger);
   }
 }
 

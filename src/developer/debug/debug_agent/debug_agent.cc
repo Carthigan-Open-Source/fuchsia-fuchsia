@@ -143,6 +143,7 @@ void DebugAgent::ClearState() {
   debug::LogBackend::Unset();
 
   // Detach from all jobs first so we stop getting process starting notifications.
+  root_job_.reset();
   jobs_.clear();
 
   // Removes breakpoints before we detach from the processes, although it should also be safe
@@ -993,6 +994,7 @@ debug::Status DebugAgent::AttachToExistingProcess(zx_koid_t process_koid,
 
 debug::Status DebugAgent::AttachToRootJob() {
   DebuggedJobCreateInfo info(system_interface().GetRootJob());
+  FX_DCHECK(info.handle);
   if (options_.monitor_root_job) {
     // Only ever attach to the root job's debugger channel.
     info.priority = debug_ipc::AttachConfig::Priority::kWeak;
@@ -1000,12 +1002,15 @@ debug::Status DebugAgent::AttachToRootJob() {
     info.priority = debug_ipc::AttachConfig::Priority::kMinimal;
   }
 
-  // The root job is otherwise treated just like any other job.
-  auto status = AddDebuggedJob(std::move(info), &root_job_);
+  auto job = std::make_unique<DebuggedJob>(this);
+  auto status = job->Init(std::move(info));
 
   // This function should only be called on Fuchsia, and we should always be able to get the
   // root job.
   FX_DCHECK(status.ok());
+  if (status.ok()) {
+    root_job_ = std::move(job);
+  }
   FX_DCHECK(root_job_ != nullptr);
 
   return status;
