@@ -25,7 +25,9 @@
 #include <zircon/syscalls/iommu.h>
 #include <zircon/system/public/zircon/syscalls-next.h>
 
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/platform/cpp/bind.h>
@@ -151,6 +153,23 @@ uint8_t PowerStateToSuspendReason(fss::SystemPowerState power_state) {
       return DEVICE_SUSPEND_REASON_REBOOT_KERNEL_INITIATED;
     default:
       return DEVICE_SUSPEND_REASON_SELECTIVE_SUSPEND;
+  }
+}
+
+std::optional<std::string_view> SoftwareDeviceCompatible(uint32_t did) {
+  switch (did) {
+    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO:
+      return "fuchsia,virtual-audio";
+    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_VIRTUAL_AUDIO_LEGACY:
+      return "fuchsia,virtual-audio-legacy";
+    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_DISK:
+      return "fuchsia,ram-disk";
+    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_RAM_NAND:
+      return "fuchsia,ram-nand";
+    case bind_fuchsia_platform::BIND_PLATFORM_DEV_DID_FAKE_BATTERY:
+      return "fuchsia,fake-battery";
+    default:
+      return std::nullopt;
   }
 }
 
@@ -394,11 +413,13 @@ void PlatformBus::RegisterSysSuspendCallback(RegisterSysSuspendCallbackRequestVi
 
 void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, fdf::Arena& arena,
                                        AddCompositeNodeSpecCompleter::Sync& completer) {
+  auto natural = fidl::ToNatural(request->node);
+
   // Create the pdev fragments
-  auto vid = request->node.has_vid() ? request->node.vid() : 0;
-  auto pid = request->node.has_pid() ? request->node.pid() : 0;
-  auto did = request->node.has_did() ? request->node.did() : 0;
-  auto instance_id = request->node.has_instance_id() ? request->node.instance_id() : 0;
+  auto vid = natural.vid().value_or(0);
+  auto pid = natural.pid().value_or(0);
+  auto did = natural.did().value_or(0);
+  auto instance_id = natural.instance_id().value_or(0);
 
   fuchsia_driver_framework::CompositeNodeSpec composite_node_spec = fidl::ToNatural(request->spec);
   if (!composite_node_spec.parents2().has_value()) {
@@ -422,6 +443,17 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
       parent.properties().push_back(fdf::MakeProperty2(bind_fuchsia::SERVICE, service_name));
     }
   }
+  std::vector<fuchsia_driver_framework::NodeProperty2> pdev_properties = {
+      fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
+      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, vid),
+      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pid),
+      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, did),
+      fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id),
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
+  };
+  if (const auto& node_props = natural.properties(); node_props.has_value()) {
+    pdev_properties.append_range(*node_props);
+  }
   composite_node_spec.parents2()->push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
@@ -432,16 +464,7 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
               fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_DID, did),
               fdf::MakeAcceptBindRule(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id),
           },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
-                                 bind_fuchsia_platform::BIND_PROTOCOL_DEVICE),
-              fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_VID, vid),
-              fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_PID, pid),
-              fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_DID, did),
-              fdf::MakeProperty2(bind_fuchsia::PLATFORM_DEV_INSTANCE_ID, instance_id),
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.platform.device.Service"),
-          },
+      .properties = std::move(pdev_properties),
   }});
   zx::result composite_node_manager =
       incoming()->Connect<fuchsia_driver_framework::CompositeNodeManager>();
@@ -463,7 +486,6 @@ void PlatformBus::AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request, 
   }
 
   // Create a platform device for the node.
-  auto natural = fidl::ToNatural(request->node);
   auto valid = ValidateResources(natural);
   if (valid.is_error()) {
     fdf::error("Failed to validate resources: {}", valid);
@@ -795,6 +817,10 @@ zx::result<> PlatformBus::Start(fdf::DriverContext context) {
     device.vid() = PDEV_VID_GENERIC;
     device.pid() = PDEV_PID_GENERIC;
     device.did() = config.software_device_ids()[i];
+    if (std::optional compatible = SoftwareDeviceCompatible(config.software_device_ids()[i]);
+        compatible.has_value()) {
+      device.properties() = {fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, *compatible)};
+    }
     if (zx::result result = NodeAddInternal(device); result.is_error()) {
       return result.take_error();
     }
