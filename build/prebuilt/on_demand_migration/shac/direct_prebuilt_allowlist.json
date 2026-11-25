@@ -230,7 +230,6 @@
     "tools/build/scripts/extract_pathspec_wheel.sh": 2,
     "tools/build/scripts/extract_protobuf_py3_wheel.sh": 2,
     "tools/build/scripts/extract_pydantic_core_wheel.sh": 3,
-    "tools/build/scripts/generate_prebuilt_versions.sh": 1,
     "tools/check-licenses/build/project_json.gni": 1,
     "tools/check-licenses/cmd/policy_test.go": 5,
     "tools/check-licenses/config/builder_test.go": 7,

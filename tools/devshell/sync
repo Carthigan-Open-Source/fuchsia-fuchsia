@@ -250,7 +250,6 @@ declare -ra platform_hooks=(
   "scripts/devshell/lib/add_symlink_to_bin.sh"
   "sdk/ctf/build/internal/create_ctf_releases_gni.sh"
   "build/info/create_jiri_hook_files.sh"
-  "tools/build/scripts/generate_prebuilt_versions.sh"
   "tools/build/scripts/extract_protobuf_py3_wheel.sh"
   "tools/build/scripts/extract_pydantic_core_wheel.sh"
   "tools/build/scripts/extract_pathspec_wheel.sh"
