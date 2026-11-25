@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -64,4 +65,20 @@ idk_cc_source_library(
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/driver/logging/cpp",
     ],
+)
+
+fx_cc_library(
+    name = "minimal_compat_environment",
+    hdrs = ["minimal_compat_environment.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # TODO(https://fxbug.dev/578180585): Use the drivers package_group() once
+    # available.
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":cpp",
+        "//sdk/lib/driver/compat/cpp",
+    ],
+    alwayslink = True,
 )

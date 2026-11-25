@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-source_set("minimal_compat_environment") {
-  sources = [ "minimal_compat_environment.h" ]
-  public_deps = [ "//sdk/lib/driver/compat/cpp" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -89,4 +84,15 @@ sdk_source_set("scoped_global_logger") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/logging/cpp",
   ]
+}
+if (is_fuchsia) {
+  source_set("minimal_compat_environment") {
+    public = [ "minimal_compat_environment.h" ]
+    public_configs = [ "//sdk/config" ]
+    visibility = [ "//*" ]
+    public_deps = [
+      ":cpp",
+      "//sdk/lib/driver/compat/cpp",
+    ]
+  }
 }
