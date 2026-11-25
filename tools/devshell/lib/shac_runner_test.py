@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import signal
 import subprocess
 import sys
@@ -833,6 +834,7 @@ class ShacRunnerTest(unittest.TestCase):
         ):
             mock_scm.get_repo_groups.return_value = repo_groups
             mock_subprocess.CalledProcessError = subprocess.CalledProcessError
+            mock_subprocess.DEVNULL = subprocess.DEVNULL
             mock_subprocess.run.side_effect = run_side_effect
             shac_runner.run_shac(
                 subcommand,
@@ -871,6 +873,9 @@ class ShacRunnerTest(unittest.TestCase):
         self.assertEqual(
             mock_run.call_args_list[0].args[0][0], str(self.shac_binary)
         )
+        self.assertEqual(
+            mock_run.call_args_list[0].kwargs["stdin"], subprocess.DEVNULL
+        )
         self.assertSequenceEqual(
             mock_run.call_args_list[1].args[0],
             (
@@ -881,9 +886,49 @@ class ShacRunnerTest(unittest.TestCase):
             ),
         )
         self.assertIs(mock_run.call_args_list[1].kwargs["stdout"], sys.stderr)
+        self.assertNotIn("stdin", mock_run.call_args_list[1].kwargs)
         self.assertEqual(
             mock_run.call_args_list[2].args[0][0], str(self.shac_binary)
         )
+        self.assertEqual(
+            mock_run.call_args_list[2].kwargs["stdin"], subprocess.DEVNULL
+        )
+
+    @mock.patch.object(shac_runner, "scm", autospec=True, spec_set=True)
+    def test_run_shac_fmt_emit_does_not_block_on_open_stdin(
+        self, mock_scm: mock.MagicMock
+    ) -> None:
+        self._populate_static_check_tools()
+        self.shac_binary.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -c "
+            "\"import signal, sys; signal.alarm(5); assert sys.stdin.read() == ''\"\n"
+        )
+        self.shac_binary.chmod(0o755)
+        mock_scm.get_repo_groups.return_value = (
+            scm.RepoGroup(
+                repo_root=self.fuchsia_dir,
+                has_shac=True,
+                files=("docs/foo.md",),
+            ),
+        )
+
+        read_fd, write_fd = os.pipe()
+        saved_stdin_fd = os.dup(0)
+        try:
+            os.dup2(read_fd, 0)
+            shac_runner.run_shac(
+                "fmt",
+                self.fuchsia_dir,
+                self.build_dir,
+                self.fuchsia_dir,
+                extra_args=("--emit",),
+            )
+        finally:
+            os.dup2(saved_stdin_fd, 0)
+            os.close(saved_stdin_fd)
+            os.close(read_fd)
+            os.close(write_fd)
 
     def test_run_shac_sarif_multiple_failures_deduplicates_and_filters_targets(
         self,

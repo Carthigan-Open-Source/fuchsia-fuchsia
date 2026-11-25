@@ -660,7 +660,11 @@ def run_shac(
 
             try:
                 subprocess.run(
-                    command, cwd=group.repo_root, env=shac_env, check=True
+                    command,
+                    cwd=group.repo_root,
+                    env=shac_env,
+                    stdin=subprocess.DEVNULL,
+                    check=True,
                 )
             except subprocess.CalledProcessError as exc:
                 if _STATIC_CHECKS_TARGET in rebuilt_targets:
@@ -710,7 +714,11 @@ def run_shac(
                 continue
 
             subprocess.run(
-                command, cwd=group.repo_root, env=shac_env, check=True
+                command,
+                cwd=group.repo_root,
+                env=shac_env,
+                stdin=subprocess.DEVNULL,
+                check=True,
             )
 
 
