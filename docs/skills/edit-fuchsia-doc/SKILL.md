@@ -306,6 +306,34 @@ When editing any Fuchsia documentation file, enforce the following standards:
 4.  **Validate & Review**:
     - Verify line lengths (all prose <= 80 chars).
     - Ensure all link reference tags match their definitions at the bottom.
+    - For documentation in `fuchsia.git` (`//docs`), run automated documentation
+      checks before finishing:
+        - Run `fx lint <path-to-target-md-file>` to execute SHAC documentation
+          checks (`doc_checker`, plus `mdlint` and `rfcmeta` for RFCs under
+          `docs/contribute/governance/rfcs/`) scoped to the edited file; `fx
+          lint` automatically builds any missing host check binaries.
+        - Or run `fx doc-checker` directly to validate `_toc.yaml` reachability,
+          internal links, code block fences, Mermaid diagrams, and image `alt`
+          text across `//docs` (build first with `fx build --host
+          //tools/doc_checker` if the binary is not yet built).
+    - Optionally run `fx mdlint` for targeted Markdown lint rules (80-column
+      width, heading hierarchy, blank lines before lists and fenced code blocks,
+      alphanumeric-hyphen anchors, ASCII punctuation, and inclusive language;
+      still verify trailing blank lines and lowercase anchors manually):
+        - Pass both `--root-dir` and `--enable all` (running `fx mdlint` without
+          `--enable` enables zero rules), and scope output with
+          `--filter-filenames` (build first with `fx build --host
+          //tools/mdlint` if needed):
+
+          ```posix-terminal
+          fx mdlint --root-dir <doc-parent-dir> --enable all --filter-filenames <path-to-target-md-file>
+          ```
+
+    - **Do NOT run `fx format-code` or `fx format-code --emit` on general
+      documentation prose**: SHAC (`//scripts/shac/docs.star`) registers lint
+      checks rather than a Markdown formatter for general `//docs/**/*.md` pages
+      (only `**/SKILL.md` files have a SHAC formatter). Use `fx lint` or `fx
+      doc-checker` instead.
 
 5.  **Stage & Preview Document**:
     - Run `fx doc-preview <path-to-target-md-file>` to stage the edited

@@ -275,7 +275,11 @@ explicit files it only formats modified files in the repository enclosing the
 current directory; pass `--all-repositories` to also cover every other active
 repository in the checkout. Do **not** use `--all` for routine formatting: it
 formats **all tracked files** in the repository, not just your modified files,
-and is slow. `fx lint` takes the same flags.
+and is slow. Do **not** pass `--emit` for routine formatting (it prints
+formatted output to `stdout` instead of updating files on disk), and note that
+general `//docs/**/*.md` documentation prose has no `fx format-code` formatter
+(validate docs with `fx lint` or `fx doc-checker` instead). `fx lint` takes the
+same repository and file flags.
 
 ### Linting
 
