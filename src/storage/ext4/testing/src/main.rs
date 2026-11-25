@@ -13,7 +13,7 @@ use log::info;
 use test_vmo_backed_block_server::VmoBackedServer;
 use vfs::execution_scope::ExecutionScope;
 
-#[fuchsia::main(threads = 10)]
+#[fuchsia::main]
 async fn main() -> Result<(), Error> {
     info!("Starting ext4 test server");
 
@@ -22,13 +22,18 @@ async fn main() -> Result<(), Error> {
     let (block_client_end, block_server_end) =
         fidl::endpoints::create_endpoints::<fblock::BlockMarker>();
 
-    // Serve the block device in a background task.
-    fasync::Task::spawn(async move {
-        if let Err(e) = server.serve(block_server_end.into_stream()).await {
-            log::error!("Block server error: {:?}", e);
-        }
-    })
-    .detach();
+    // Serve the block device on a dedicated thread because `ext4_parser` issues synchronous
+    // block-device calls during both `construct_fs` and file writes.
+    let server_thread = std::thread::Builder::new()
+        .name("ext4-block-server".to_string())
+        .spawn(move || {
+            fasync::LocalExecutor::default().run_singlethreaded(async move {
+                if let Err(error) = server.serve(block_server_end.into_stream()).await {
+                    log::error!(error:?; "Block server error");
+                }
+            });
+        })
+        .context("Failed to spawn block server thread")?;
 
     let inspector = fuchsia_inspect::component::inspector();
     let _inspect_server_task =
@@ -40,20 +45,23 @@ async fn main() -> Result<(), Error> {
         /* read_only= */ false,
         &inspector,
     )
-    .map_err(|e| format_err!("Failed to construct file system: {:?}", e))?;
+    .map_err(|e| format_err!("Failed to construct file system: {e:?}"))?;
 
     let export_handle = take_startup_handle(HandleType::DirectoryRequest.into())
         .context("Missing startup handle")?;
     let scope = ExecutionScope::new();
+    let root_dir = vfs::pseudo_directory! {
+        "root" => tree,
+    };
     vfs::directory::serve_on(
-        vfs::pseudo_directory! {
-            "root" => tree,
-        },
+        root_dir.clone(),
         fio::PERM_READABLE | fio::PERM_WRITABLE,
         scope.clone(),
         ServerEnd::new(export_handle.into()),
     );
 
     scope.wait().await;
+    drop(root_dir);
+    let _ = server_thread.join();
     Ok(())
 }
