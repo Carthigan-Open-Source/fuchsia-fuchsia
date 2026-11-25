@@ -2,12 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Lake build execution, `#print axioms` audit, and `lean4checker` replay.
+"""Lake build execution, `#print axioms` audit, and kernel replay.
 
 Executes `lake build <contract_target>` in the staged Lake overlay directory,
 inspects Lean compiler diagnostics for unauthorized `sorry` usage and
-`#print axioms` results, and runs `lake env lean4checker --fresh <checker_module>`
-when `lean4checker` is available in the Lean toolchain.
+`#print axioms` results, and runs `lake env leanchecker --fresh <checker_module>`
+(or `lean4checker --fresh`) whenever `checker_module` is non-empty.
 """
 
 import os
@@ -445,16 +445,21 @@ def run_lake_and_audit(
         f"(allow_sorry={allow_sorry_in_proof})."
     )
 
-    checker_bin = toolchains.lean4checker_bin
-    if checker_module and checker_bin.is_file():
+    if checker_module:
+        checker_bin = toolchains.lean4checker_bin
+        if not checker_bin.is_file():
+            raise ValueError(
+                f"Kernel replay requested for `{checker_module}`, but neither "
+                f"`lean4checker` nor `leanchecker` exists in "
+                f"`{toolchains.lean_bin_dir}`."
+            )
         checker_cmd = [
             str(toolchains.lake_bin),
             "env",
             str(checker_bin),
+            "--fresh",
+            checker_module,
         ]
-        if checker_bin.name == "lean4checker":
-            checker_cmd.append("--fresh")
-        checker_cmd.append(checker_module)
         print(f"Running `{' '.join(checker_cmd[2:])}`...")
         subprocess.run(
             checker_cmd,

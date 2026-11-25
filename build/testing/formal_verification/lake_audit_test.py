@@ -6,9 +6,12 @@
 """Unit tests for `lake_audit.py`."""
 
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
+import extraction
 import lake_audit
 
 
@@ -395,6 +398,126 @@ class LakeAuditTest(unittest.TestCase):
                 ("t_root", False),
             ],
         )
+
+    def _make_minimal_overlay(
+        self, root: pathlib.Path
+    ) -> tuple[pathlib.Path, extraction.ToolchainConfig]:
+        overlay = root / "overlay"
+        (overlay / "spec").mkdir(parents=True)
+        (overlay / "proof").mkdir(parents=True)
+        (overlay / "spec" / "Contract.lean").write_text(
+            "theorem t1 : True := trivial\n#print axioms t1\n",
+            encoding="utf-8",
+        )
+        lean_bin = root / "lean_bin"
+        lean_bin.mkdir(parents=True)
+        (lean_bin / "lean").write_text("")
+        (lean_bin / "lake").write_text("")
+        toolchains = extraction.ToolchainConfig(
+            lean_bin_dir=lean_bin,
+            aeneas_bin_dir=root / "aeneas",
+            aeneas_lean_dir=root / "aeneas" / "backends" / "lean",
+            charon_rust_toolchain_dir=root / "rust",
+        )
+        return overlay, toolchains
+
+    def test_run_lake_and_audit_passes_fresh_to_lean4checker_and_leanchecker(
+        self,
+    ) -> None:
+        lake_ok = subprocess.CompletedProcess(
+            args=("lake", "build", "TestContract"),
+            returncode=0,
+            stdout="info: spec/Contract.lean:2:0: 't1' does not depend on any axioms\n",
+        )
+        for checker_name in ("lean4checker", "leanchecker"):
+            with self.subTest(checker_name=checker_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    overlay, toolchains = self._make_minimal_overlay(
+                        pathlib.Path(tmp)
+                    )
+                    checker_bin = toolchains.lean_bin_dir / checker_name
+                    checker_bin.write_text("")
+                    with mock.patch.object(
+                        subprocess,
+                        "run",
+                        autospec=True,
+                        side_effect=(
+                            lake_ok,
+                            subprocess.CompletedProcess(args=(), returncode=0),
+                        ),
+                    ) as mock_run:
+                        lake_audit.run_lake_and_audit(
+                            overlay_dir=overlay,
+                            contract_target="TestContract",
+                            checker_module="Contract",
+                            allow_sorry_in_proof=False,
+                            toolchains=toolchains,
+                        )
+                    self.assertEqual(mock_run.call_count, 2)
+                    checker_cmd = mock_run.call_args_list[1].args[0]
+                    self.assertSequenceEqual(
+                        checker_cmd,
+                        (
+                            str(toolchains.lake_bin),
+                            "env",
+                            str(checker_bin),
+                            "--fresh",
+                            "Contract",
+                        ),
+                    )
+
+    def test_run_lake_and_audit_raises_when_checker_missing(self) -> None:
+        lake_ok = subprocess.CompletedProcess(
+            args=("lake", "build", "TestContract"),
+            returncode=0,
+            stdout="info: spec/Contract.lean:2:0: 't1' does not depend on any axioms\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay, toolchains = self._make_minimal_overlay(pathlib.Path(tmp))
+            with mock.patch.object(
+                subprocess,
+                "run",
+                autospec=True,
+                return_value=lake_ok,
+            ) as mock_run:
+                with self.assertRaisesRegex(
+                    ValueError, "neither `lean4checker` nor `leanchecker`"
+                ):
+                    lake_audit.run_lake_and_audit(
+                        overlay_dir=overlay,
+                        contract_target="TestContract",
+                        checker_module="Contract",
+                        allow_sorry_in_proof=False,
+                        toolchains=toolchains,
+                    )
+                mock_run.assert_called_once()
+
+    def test_run_lake_and_audit_skips_checker_when_opted_out(self) -> None:
+        lake_ok = subprocess.CompletedProcess(
+            args=("lake", "build", "TestContract"),
+            returncode=0,
+            stdout="info: spec/Contract.lean:2:0: 't1' does not depend on any axioms\n",
+        )
+        for checker_module in ("", None):
+            with self.subTest(checker_module=checker_module):
+                with tempfile.TemporaryDirectory() as tmp:
+                    overlay, toolchains = self._make_minimal_overlay(
+                        pathlib.Path(tmp)
+                    )
+                    with mock.patch.object(
+                        subprocess,
+                        "run",
+                        autospec=True,
+                        return_value=lake_ok,
+                    ) as mock_run:
+                        lake_audit.run_lake_and_audit(
+                            overlay_dir=overlay,
+                            contract_target="TestContract",
+                            checker_module=checker_module,
+                            allow_sorry_in_proof=False,
+                            toolchains=toolchains,
+                        )
+                        mock_run.assert_called_once()
 
 
 if __name__ == "__main__":

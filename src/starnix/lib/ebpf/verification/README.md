@@ -61,6 +61,15 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
 
 ## Running `:ebpf_verification_test`
 
+See [`//build/testing/formal_verification/TOOLCHAIN_SETUP.md`](../../../../../build/testing/formal_verification/TOOLCHAIN_SETUP.md)
+for pinned Charon, Aeneas, Lean 4, mathlib, and nightly Rust setup instructions.
+After exporting `LEAN_BIN_DIR`, `AENEAS_BIN_DIR`, `AENEAS_LEAN_DIR`, and
+`CHARON_RUST_TOOLCHAIN_DIR`, run with the full Bazel label (works in any build
+directory without `fx add-host-test`):
+
 ```bash
-fx test --host ebpf_verification_test
+fx test --host //src/starnix/lib/ebpf/verification:ebpf_verification_test
 ```
+
+Without toolchains configured locally, `fx test` runs static Lean construct
+checks and reports `SKIPPED` (exit code `77`).

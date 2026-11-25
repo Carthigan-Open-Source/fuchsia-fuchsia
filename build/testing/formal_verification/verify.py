@@ -20,6 +20,20 @@ from collections.abc import Sequence
 import extraction
 import lake_audit
 
+_LOCAL_SKIP_EXIT_CODE = 77
+_CI_ENV_VARS = (
+    "SWARMING_TASK_ID",
+    "LUCI_CONTEXT",
+    "TEST_OUTPUT_SUMMARY_PATH",
+)
+
+
+def _is_ci_environment() -> bool:
+    """Returns True when running under CQ/Swarming rather than a local `fx test` run."""
+    if os.environ.get("FUCHSIA_FX_TEST_RUN"):
+        return False
+    return any(os.environ.get(var) for var in _CI_ENV_VARS)
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -38,7 +52,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--proof-lean", action="append", dest="proof_leans", required=True
     )
     parser.add_argument("--contract-lean-target", required=True)
-    parser.add_argument("--checker-module", default=None)
+    parser.add_argument(
+        "--checker-module",
+        default="Contract",
+        help=(
+            "Lean module to replay with `leanchecker --fresh` / "
+            "`lean4checker --fresh` (default: 'Contract'; pass '' to opt out)."
+        ),
+    )
     parser.add_argument(
         "--extracted-lean-name",
         default=None,
@@ -67,7 +88,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--if-toolchains-present",
         action="store_true",
         default=False,
-        help="Skip extraction and Lake build if prebuilt toolchains are not configured.",
+        help=(
+            "When toolchains are absent, run static Lean construct checks and "
+            "exit 77 locally (SKIPPED under `fx test`) or 0 on CQ/Swarming."
+        ),
     )
     parser.add_argument(
         "--prepare-only",
@@ -191,17 +215,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 proof_paths=proof_paths,
                 allow_sorry=args.allow_sorry_in_proof,
             )
+            if _is_ci_environment():
+                print(
+                    "SKIPPED FULL FORMAL VERIFICATION ON CQ/SWARMING "
+                    "(https://fxbug.dev/583932648): prebuilt Charon, Aeneas, "
+                    "and Lean 4 toolchains are not configured in this CI "
+                    "environment.\n"
+                    "Static Lean construct checks passed; exiting 0 until "
+                    "prebuilt verification toolchains are rolled out."
+                )
+                return 0
             print(
-                "Prebuilt verification toolchains (Charon, Aeneas, Lean 4) are not "
-                "configured in this environment; skipping full extraction/Lake verification "
-                "after running static Lean construct checks.\n"
-                "To run full extraction + Lean 4 proof verification locally, set:\n"
-                "  LEAN_BIN_DIR=/path/to/lean/bin \\\n"
-                "  AENEAS_BIN_DIR=/path/to/aeneas \\\n"
-                "  AENEAS_LEAN_DIR=/path/to/aeneas/backends/lean \\\n"
-                "  CHARON_RUST_TOOLCHAIN_DIR=/path/to/rustup/toolchains/nightly-..."
+                "SKIPPED: Formal verification toolchains (Charon, Aeneas, "
+                "Lean 4) are not configured in this environment.\n"
+                "Static Lean construct checks passed, but full extraction and "
+                "Lean 4 proof verification did NOT run.\n"
+                "See //build/testing/formal_verification/TOOLCHAIN_SETUP.md to "
+                "install the pinned toolchains and export LEAN_BIN_DIR, "
+                "AENEAS_BIN_DIR, AENEAS_LEAN_DIR, and "
+                "CHARON_RUST_TOOLCHAIN_DIR."
             )
-            return 0
+            return _LOCAL_SKIP_EXIT_CODE
         raise ValueError(
             "Verification toolchains (LEAN_BIN_DIR, AENEAS_BIN_DIR, CHARON_RUST_TOOLCHAIN_DIR) "
             "must be configured unless `--if-toolchains-present` is passed."

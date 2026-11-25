@@ -5,6 +5,8 @@
 
 """Unit tests for `verify.py`."""
 
+import contextlib
+import io
 import os
 import pathlib
 import tempfile
@@ -47,50 +49,91 @@ class VerifyTest(unittest.TestCase):
             "StarnixEbpfContract",
         ]
 
-    def test_skips_cleanly_when_if_toolchains_present_and_unconfigured(
+    def _clean_env(self, fuchsia_dir: pathlib.Path) -> dict[str, str]:
+        return {
+            "LEAN_BIN_DIR": "",
+            "AENEAS_BIN_DIR": "",
+            "AENEAS_LEAN_DIR": "",
+            "CHARON_RUST_TOOLCHAIN_DIR": "",
+            "FUCHSIA_DIR": str(fuchsia_dir),
+            "SWARMING_TASK_ID": "",
+            "LUCI_CONTEXT": "",
+            "TEST_OUTPUT_SUMMARY_PATH": "",
+            "FUCHSIA_FX_TEST_RUN": "",
+        }
+
+    def test_skips_with_exit_77_locally_when_if_toolchains_present_and_unconfigured(
         self,
     ) -> None:
-        saved = {
-            k: os.environ.pop(k, None)
-            for k in (
-                "LEAN_BIN_DIR",
-                "AENEAS_BIN_DIR",
-                "AENEAS_LEAN_DIR",
-                "CHARON_RUST_TOOLCHAIN_DIR",
-            )
-        }
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                argv = self._create_placeholder_inputs(pathlib.Path(tmp)) + [
-                    "--if-toolchains-present"
-                ]
-                self.assertEqual(verify.main(argv), 0)
-        finally:
-            for k, v in saved.items():
-                if v is not None:
-                    os.environ[k] = v
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            argv = self._create_placeholder_inputs(root) + [
+                "--if-toolchains-present"
+            ]
+            stdout = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, self._clean_env(root), clear=False),
+                contextlib.redirect_stdout(stdout),
+            ):
+                self.assertEqual(verify.main(argv), 77)
+            self.assertIn("TOOLCHAIN_SETUP.md", stdout.getvalue())
+
+    def test_skips_with_exit_77_when_fx_test_overrides_ci_env_vars(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            argv = self._create_placeholder_inputs(root) + [
+                "--if-toolchains-present"
+            ]
+            env = self._clean_env(root) | {
+                "SWARMING_TASK_ID": "devbox",
+                "FUCHSIA_FX_TEST_RUN": "1",
+            }
+            stdout = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                contextlib.redirect_stdout(stdout),
+            ):
+                self.assertEqual(verify.main(argv), 77)
+            self.assertIn("TOOLCHAIN_SETUP.md", stdout.getvalue())
+
+    def test_exits_0_on_cq_swarming_when_if_toolchains_present_and_unconfigured(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            argv = self._create_placeholder_inputs(root) + [
+                "--if-toolchains-present"
+            ]
+            for ci_var in (
+                "SWARMING_TASK_ID",
+                "LUCI_CONTEXT",
+                "TEST_OUTPUT_SUMMARY_PATH",
+            ):
+                with self.subTest(ci_var=ci_var):
+                    env = self._clean_env(root) | {ci_var: "1"}
+                    stdout = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, env, clear=False),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        self.assertEqual(verify.main(argv), 0)
+                    self.assertIn(
+                        "https://fxbug.dev/583932648", stdout.getvalue()
+                    )
 
     def test_raises_when_toolchains_missing_without_flag(self) -> None:
-        saved = {
-            k: os.environ.pop(k, None)
-            for k in (
-                "LEAN_BIN_DIR",
-                "AENEAS_BIN_DIR",
-                "AENEAS_LEAN_DIR",
-                "CHARON_RUST_TOOLCHAIN_DIR",
-            )
-        }
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                argv = self._create_placeholder_inputs(pathlib.Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            argv = self._create_placeholder_inputs(root)
+            with mock.patch.dict(
+                os.environ, self._clean_env(root), clear=False
+            ):
                 with self.assertRaisesRegex(
                     ValueError, "Verification toolchains .* must be configured"
                 ):
                     verify.main(argv)
-        finally:
-            for k, v in saved.items():
-                if v is not None:
-                    os.environ[k] = v
 
     def test_orchestrates_extraction_and_lake_audit_when_toolchains_present(
         self,
@@ -128,7 +171,7 @@ class VerifyTest(unittest.TestCase):
                 mock_audit.assert_called_once_with(
                     overlay_dir=root / "overlay",
                     contract_target="StarnixEbpfContract",
-                    checker_module=None,
+                    checker_module="Contract",
                     allow_sorry_in_proof=True,
                     toolchains=fake_toolchains,
                 )
@@ -144,13 +187,16 @@ class VerifyTest(unittest.TestCase):
             (root / "Proof.lean").write_text(
                 "theorem t : True := by sorry\n", encoding="utf-8"
             )
-            with mock.patch.object(
-                extraction.ToolchainConfig, "resolve", return_value=None
+            with (
+                mock.patch.object(
+                    extraction.ToolchainConfig, "resolve", return_value=None
+                ),
+                mock.patch.dict(os.environ, self._clean_env(root), clear=False),
             ):
                 with self.assertRaisesRegex(ValueError, "Forbidden `sorry`"):
                     verify.main(argv)
                 self.assertEqual(
-                    verify.main(argv + ["--allow-sorry-in-proof"]), 0
+                    verify.main(argv + ["--allow-sorry-in-proof"]), 77
                 )
 
                 (root / "Spec.lean").write_text(
@@ -204,13 +250,17 @@ class VerifyTest(unittest.TestCase):
                 mock_prepare.assert_called_once()
                 mock_audit.assert_not_called()
 
-    def test_parse_args_uses_none_defaults_for_append_flags(self) -> None:
+    def test_parse_args_defaults_and_checker_module_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             argv = self._create_placeholder_inputs(pathlib.Path(tmp))
             args = verify.parse_args(argv)
             self.assertIsNone(args.charon_excludes)
             self.assertIsNone(args.charon_args)
             self.assertIsNone(args.aeneas_args)
+            self.assertEqual(args.checker_module, "Contract")
+
+            args_opt_out = verify.parse_args(argv + ["--checker-module="])
+            self.assertEqual(args_opt_out.checker_module, "")
 
     def test_resolve_input_path_uses_runfiles_env_vars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

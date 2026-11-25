@@ -26,17 +26,21 @@ def rust_lean_verification_test(
         charon_args = [],
         aeneas_max_recdepth = 8192,
         aeneas_args = [],
-        timeout = "long",
+        timeout = "eternal",
+        timeout_secs = 2400,
+        skipped_test_exit_code = 77,
         generate_test_suite = False,
         visibility = ["//:__subpackages__"]):
     """Defines a formal verification host test for a pure-safe-Rust core crate.
 
     When local or prebuilt Charon, Aeneas, and Lean 4 toolchains are provided
-    (via environment variables or CLI arguments), this test extracts
-    `Extracted.lean` on the fly via Charon + Aeneas, builds the Lake proof
-    package, audits `#print axioms`, and replays proofs with `lean4checker`.
-    When prebuilt toolchains are not configured in the environment, it skips
-    cleanly (`--if-toolchains-present`).
+    (via environment variables, CLI arguments, or in-tree prebuilts), this test
+    extracts `Extracted.lean` on the fly via Charon + Aeneas, builds the Lake
+    proof package, audits `#print axioms`, and replays proofs with
+    `leanchecker --fresh` / `lean4checker --fresh`. When toolchains are not
+    configured, it runs static Lean construct checks and exits with
+    `skipped_test_exit_code` locally (`SKIPPED` under `fx test`) or 0 on
+    CQ/Swarming (`--if-toolchains-present`).
 
     Args:
         name: Name of the generated `host_test` target.
@@ -49,7 +53,7 @@ def rust_lean_verification_test(
         spec_lean: Label for `spec/Spec.lean`.
         contract_lean: Label for `spec/Contract.lean`.
         proof_lean: List of labels for `proof/*.lean` files.
-        checker_module: Module name for `lean4checker --fresh` (default `"Contract"`).
+        checker_module: Module name for `leanchecker --fresh` / `lean4checker --fresh` (default `"Contract"`).
         allow_sorry_in_proof: Whether `sorry` placeholders are temporarily permitted in
             `proof/*.lean` while proofs are under active construction. Never permits
             `sorry` or `axiom` in `spec/*.lean` or `Extracted.lean`.
@@ -57,7 +61,11 @@ def rust_lean_verification_test(
         charon_args: Additional arguments for `charon rustc`.
         aeneas_max_recdepth: Recursion depth limit for Aeneas (default `8192`).
         aeneas_args: Additional arguments for `aeneas`.
-        timeout: Bazel test timeout category (default `"long"`).
+        timeout: Bazel test timeout category (default `"eternal"`, 3600s, since full
+            extraction + Lake build + `leanchecker --fresh` exceeds `"long"`'s 900s).
+        timeout_secs: Timeout in seconds emitted into `tests.json` for `fx test` / `botanist`
+            (default `2400`).
+        skipped_test_exit_code: Non-zero exit code emitted into `tests.json` indicating a skipped host test (default `77`).
         generate_test_suite: Whether to generate a `host_tests` `test_suite`
             wrapping the verification test target (default `False`).
         visibility: Target visibility.
@@ -119,8 +127,10 @@ def rust_lean_verification_test(
         host_test_wrapper_generator_args = [
             "--python-test-interpreter=test_data/python3",
         ],
+        skipped_test_exit_code = skipped_test_exit_code,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         timeout = timeout,
+        timeout_secs = timeout_secs,
         visibility = visibility,
     )
 

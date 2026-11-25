@@ -75,14 +75,27 @@ containing an explicit `**Informal**:` section written in clear, precise English
 
 ## Running Verification Tests
 
-When local `charon`, `aeneas`, and `lean` / `lake` binaries are available, set
-the toolchain environment variables to extract `Extracted.lean`, build the Lake
-package, and verify `#print axioms` and `lean4checker`:
+See [`TOOLCHAIN_SETUP.md`](./TOOLCHAIN_SETUP.md) for the exact pinned versions
+of Charon, Aeneas, Lean 4, mathlib, and nightly Rust, and instructions for
+downloading them into any directory of your choice.
+
+Once the toolchains are installed, export the four toolchain environment
+variables (`scripts/hermetic-env` forwards them automatically without `-e`) and
+run any verification target using its full Bazel label (which works in any
+build directory without `fx add-host-test`):
 
 ```bash
-LEAN_BIN_DIR=/path/to/lean/bin \
-AENEAS_BIN_DIR=/path/to/aeneas \
-AENEAS_LEAN_DIR=/path/to/aeneas/backends/lean \
-CHARON_RUST_TOOLCHAIN_DIR=/path/to/rustup/toolchains/nightly-... \
-fx test --host <verification_test_target>
+export LEAN_BIN_DIR="<LEAN_DIR>/bin"
+export AENEAS_BIN_DIR="<AENEAS_DIR>"
+export AENEAS_LEAN_DIR="<AENEAS_DIR>/backends/lean"
+export CHARON_RUST_TOOLCHAIN_DIR="<CHARON_RUST_TOOLCHAIN_DIR>"
+
+fx test --host //src/starnix/lib/ebpf/verification:ebpf_verification_test
+fx test --host //src/sys/pkg/lib/fuchsia-merkle/verification:fuchsia_merkle_verification_test
 ```
+
+When toolchains are configured, the runner extracts `Extracted.lean` on the fly
+via Charon + Aeneas, builds the Lake package, audits `#print axioms`, and
+replays `Contract` with `leanchecker --fresh` (or `lean4checker --fresh`). When
+toolchains are not configured locally, `fx test --host` runs static Lean
+construct checks and reports `SKIPPED` (exit code `77`), never `PASSED`.
