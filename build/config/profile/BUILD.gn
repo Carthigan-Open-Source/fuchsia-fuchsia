@@ -73,6 +73,13 @@ foreach(file, dont_profile_source_files) {
 
   # Clang uses a glob pattern matcher described in:
   # https://llvm.org/doxygen/classllvm_1_1GlobPattern.html
+  # Escape braces so template filenames (e.g. `{{...}}`) are matched literally
+  # instead of failing Clang's `llvm::GlobPattern` parser. Note that
+  # `//build/rbe/cxx.py` does not unescape `\{` / `\}` when parsing
+  # `-fprofile-list`, which is harmless today because template files are not
+  # compiled via RBE.
+  file = string_replace(file, "{", "\\{")
+  file = string_replace(file, "}", "\\}")
   _profile_source_files_lines += [ "source:$file=skip" ]
 }
 foreach(file, profile_source_files) {
@@ -88,6 +95,13 @@ foreach(file, profile_source_files) {
 
   # Clang uses a glob pattern matcher described in:
   # https://llvm.org/doxygen/classllvm_1_1GlobPattern.html
+  # Escape braces so template filenames (e.g. `{{...}}`) are matched literally
+  # instead of failing Clang's `llvm::GlobPattern` parser. Note that
+  # `//build/rbe/cxx.py` does not unescape `\{` / `\}` when parsing
+  # `-fprofile-list`, which is harmless today because template files are not
+  # compiled via RBE.
+  file = string_replace(file, "{", "\\{")
+  file = string_replace(file, "}", "\\}")
   _profile_source_files_lines += [ "source:$file" ]
 }
 
