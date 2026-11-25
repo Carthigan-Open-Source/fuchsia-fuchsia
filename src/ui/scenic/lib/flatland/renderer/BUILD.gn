@@ -24,6 +24,7 @@ source_set("renderer") {
 
   public_deps = [
     ":omitted_layer_tracker",
+    "//sdk/lib/fit",
     "//src/lib/fidl/contrib/fpromise",
     "//src/ui/lib/escher/geometry:escher_geometry",
     "//src/ui/scenic/lib/flatland:flatland_types",

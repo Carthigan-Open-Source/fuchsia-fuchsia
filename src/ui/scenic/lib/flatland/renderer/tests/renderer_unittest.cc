@@ -688,81 +688,6 @@ void RenderAfterImageReleasedTest(async::TestLoop& loop, Renderer* renderer,
   renderer->Render(render_target, {}, {});
 }
 
-// Test to make sure we can import `kRenderTarget` collections and call
-// `ImportBufferImage()` simultaneously from multiple threads and have it work.
-void MultithreadingTest(Renderer* renderer, bool use_vulkan) {
-  const uint32_t kNumThreads = 50;
-
-  std::set<allocation::GlobalBufferCollectionId> bcid_set;
-  std::mutex lock;
-
-  auto register_and_import_function = [&renderer, &bcid_set, &lock, use_vulkan]() {
-    // Make a test loop.
-    async::TestLoop loop;
-
-    // Make an extra sysmem allocator for tokens.
-    fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator =
-        utils::CreateSysmemAllocatorClient(loop.dispatcher(), "MultithreadingTest");
-
-    auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
-    auto bcid = allocation::GenerateUniqueBufferCollectionId();
-    auto image_id = allocation::GenerateUniqueImageId();
-    auto promise1 =
-        renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(dup_token),
-                                         BufferCollectionUsage::kRenderTarget, std::nullopt);
-    ASSERT_TRUE(RunPromise(loop, std::move(promise1)));
-
-    std::vector<fuchsia_images2::PixelFormatModifier> additional_format_modifiers;
-    if (escher::VulkanIsSupported() && escher::test::GlobalEscherUsesVirtualGpu()) {
-      additional_format_modifiers.push_back(
-          fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal);
-    }
-    SetClientConstraintsAndWaitForAllocated(sysmem_allocator, std::move(local_token),
-                                            /* image_count */ 1, /* width */ 64,
-                                            /* height */ 32,
-                                            use_vulkan ? get_none_usage() : get_cpu_usage_read(),
-                                            additional_format_modifiers);
-
-    // Add the bcid to the global vector in a thread-safe manner.
-    {
-      std::unique_lock<std::mutex> unique_lock(lock);
-      bcid_set.insert(bcid);
-    }
-
-    // The buffer collection *should* be valid here.
-    auto promise2 = renderer->ImportBufferImage(
-        {.collection_id = bcid, .identifier = image_id, .vmo_index = 0, .width = 1, .height = 1},
-        BufferCollectionUsage::kRenderTarget);
-    EXPECT_TRUE(RunPromise(loop, std::move(promise2)));
-  };
-
-  // Run threads that import render target collections and images concurrently.
-  std::vector<std::thread> threads;
-  for (uint32_t i = 0; i < kNumThreads; i++) {
-    threads.push_back(std::thread(register_and_import_function));
-  }
-
-  for (auto&& thread : threads) {
-    thread.join();
-  }
-
-  // Import the ids here one more time to make sure the renderer's internal
-  // state hasn't been corrupted. We use the values gathered in the bcid_vec
-  // to test with.
-  EXPECT_EQ(bcid_set.size(), kNumThreads);
-  async::TestLoop loop;
-  for (const auto& bcid : bcid_set) {
-    // The buffer collection *should* be valid here.
-    auto promise = renderer->ImportBufferImage({.collection_id = bcid,
-                                                .identifier = allocation::GenerateUniqueImageId(),
-                                                .vmo_index = 0,
-                                                .width = 1,
-                                                .height = 1},
-                                               BufferCollectionUsage::kRenderTarget);
-    EXPECT_TRUE(RunPromise(loop, std::move(promise)));
-  }
-}
-
 // This test checks to make sure that the Render() function properly signals
 // a zx::event which can be used by an async::Wait object to asynchronously
 // call a custom function.
@@ -865,11 +790,6 @@ TEST_F(NullRendererTest, RenderAfterImageReleasedTest) {
   NullRenderer renderer;
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   RenderAfterImageReleasedTest(loop, &renderer, sysmem_allocator, /*use_vulkan*/ false);
-}
-
-TEST_F(NullRendererTest, DISABLED_MultithreadingTest) {
-  NullRenderer renderer;
-  MultithreadingTest(&renderer, /*use_vulkan*/ false);
 }
 
 TEST_F(NullRendererTest, AsyncEventSignalTest) {
