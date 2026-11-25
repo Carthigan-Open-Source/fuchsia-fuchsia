@@ -1622,12 +1622,6 @@ class SocketFault : public FaultTest,
  protected:
   void SetUp() override {
     const auto [type, protocol] = GetParam();
-
-    // TODO(https://fxbug.dev/317285180) don't skip on baseline
-    if (type == SOCK_DGRAM && protocol == IPPROTO_ICMP && getuid() != 0) {
-      GTEST_SKIP() << "Ping sockets require root.";
-    }
-
     ASSERT_NO_FATAL_FAILURE(SetUpLoopbackSockets(type, protocol));
   }
 

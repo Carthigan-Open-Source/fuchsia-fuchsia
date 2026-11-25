@@ -149,13 +149,6 @@
                 // TODO(https://fxbug.dev/436979594)
                 "ProcTaskDirTest.SelfEnvironIsNotEmpty",
 
-                // TODO(https://fxbug.dev/437162553)
-                "SocketFault/SocketFault.ReadIntoInvalidAddressFails/1",
-                "SocketFault/SocketFault.WriteVFromInvalidAddressFails/1",
-                "SocketFault/SocketFault.SendmsgENOBUFS/1",
-                "SocketFault/SocketFault.ReadVIntoInvalidAddressFails/1",
-                "SocketFault/SocketFault.WriteFromInvalidAddressFails/1",
-
                 // TODO(https://fxbug.dev/478981256): These expectations don't match the Machina system.
                 "SysfsPowerTest.PowerDirectoryContainsExpectedContents",
                 "SysfsPowerTest.LastResumeReasonFileContainsExpectedContents",

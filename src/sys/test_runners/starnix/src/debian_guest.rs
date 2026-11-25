@@ -123,18 +123,49 @@ impl DebianGuest {
                     .set(proxy_mutex)
                     .expect("Unexpected race condition while bootstrapping the guest proxy.");
 
-                // The initialization of the mount requires interacting with the guest_proxy, and
-                // will recursively call interactive_guest() to obtain said proxy. Therefore, the
-                // mounting needs to be done only after self.guest_proxy has been set.
-                if let Some(mount_script) = mount_script {
-                    Box::pin(self.initialize_mount(mount_script))
-                        .await
-                        .expect("Failed to initialize guest data mount!");
-                }
+                // Post-boot guest initialization interacts with `guest_proxy` by recursively
+                // calling `interactive_guest()`, so it must run after `self.guest_proxy` is set.
+                Box::pin(self.initialize_environment(mount_script))
+                    .await
+                    .expect("Failed to initialize guest environment!");
 
                 return_proxy
             }
         }
+    }
+
+    /// Configures post-boot guest settings and executes any configured data-mount script during
+    /// lazy guest bootstrap.
+    async fn initialize_environment(
+        &self,
+        mount_script: Option<ClientEnd<fio::FileMarker>>,
+    ) -> Result<(), Error> {
+        // Allow all GIDs to create ICMP Echo (ping) sockets, matching standard Debian sysctl
+        // defaults and the Starnix Debian container configuration (`debian_container.base.cml`).
+        const SET_PING_GROUP_RANGE_CMD: &str =
+            "/sbin/sysctl -w net.ipv4.ping_group_range=\"0 4294967294\"";
+        let return_code = self
+            .execute(
+                SET_PING_GROUP_RANGE_CMD,
+                &[],
+                /* stdin = */ None,
+                /* stdout = */ None,
+                /* stderr = */ None,
+            )
+            .await?;
+        if return_code != 0 {
+            bail!(
+                "Command '{}' exited with non-zero return code {}",
+                SET_PING_GROUP_RANGE_CMD,
+                return_code
+            );
+        }
+
+        if let Some(mount_script) = mount_script {
+            self.initialize_mount(mount_script).await.context("initializing guest data mount")?;
+        }
+
+        Ok(())
     }
 
     /// Uploads and executes the guest data-mount script during lazy guest bootstrap.
