@@ -376,7 +376,7 @@ def parse_log(
 def _action_digest_eq(
     left: log_pb2.LogRecord, right: log_pb2.LogRecord
 ) -> bool:
-    return (
+    return bool(
         left.remote_metadata.action_digest
         == right.remote_metadata.action_digest
     )
@@ -502,7 +502,7 @@ def lookup_output_file_digest(log: Path, path: Path) -> str | None:
         msg(f"No record with output {path} found.")
         return None
 
-    digest = action_record.remote_metadata.output_file_digests[str(path)]
+    digest = str(action_record.remote_metadata.output_file_digests[str(path)])
     # lookup must succeed by construction, else would have failed above
     return digest
 
@@ -726,8 +726,13 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _MainArgs(argparse.Namespace):
+    func: Callable[[argparse.Namespace], int]
+
+
 def main(argv: Sequence[str]) -> int:
-    args = _MAIN_ARG_PARSER.parse_args(argv)
+    args = _MainArgs()
+    _MAIN_ARG_PARSER.parse_args(argv, namespace=args)
     return args.func(args)
 
 

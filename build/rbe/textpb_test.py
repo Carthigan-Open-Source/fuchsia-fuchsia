@@ -1010,6 +1010,50 @@ class ParseLazyTests(unittest.TestCase):
                     )
                 )
 
+    def test_get_message_and_get_text(self) -> None:
+        text = """
+        command: {
+            identifiers: {
+                execution_id: "exec-123"
+            }
+            args: "first"
+            args: "second"
+        }
+        completion_status: STATUS_CACHE_HIT
+        """
+        lazy = textpb.parse_lazy(text)
+        self.assertEqual(lazy.get_text("completion_status"), "STATUS_CACHE_HIT")
+        cmd = lazy.get_message("command")
+        self.assertEqual(
+            cmd.get_message("identifiers").get_text("execution_id"), "exec-123"
+        )
+        self.assertEqual(cmd.get_text("args"), "first")
+        self.assertEqual(cmd.get_text("args", index=1), "second")
+
+        # Missing message returns an empty LazyMapping.
+        missing = lazy.get_message("remote_metadata")
+        self.assertIsInstance(missing, textpb.LazyMapping)
+        self.assertEqual(len(missing), 0)
+
+        # Missing scalar raises KeyError.
+        with self.assertRaises(KeyError):
+            lazy.get_text("nonexistent")
+
+        # Type mismatches raise TypeError.
+        with self.assertRaises(TypeError):
+            lazy.get_message("completion_status")
+        with self.assertRaises(TypeError):
+            lazy.get_text("command")
+
+        # Module-level get_text also works on eager dicts from textpb.parse().
+        eager = textpb.parse(text.splitlines())
+        self.assertEqual(
+            textpb.get_text(eager, "completion_status"), "STATUS_CACHE_HIT"
+        )
+        self.assertEqual(
+            textpb.get_text(eager["command"][0], "args", index=1), "second"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

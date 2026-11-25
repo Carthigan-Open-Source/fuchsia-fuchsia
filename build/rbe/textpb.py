@@ -597,6 +597,21 @@ class LazyMapping(TextProtoMapping):
             return False
         return dict(self.items()) == dict(other.items())
 
+    def get_message(self, key: str, index: int = 0) -> "LazyMapping":
+        """Returns the submessage at key[index], or an empty LazyMapping if missing."""
+        if key not in self:
+            return LazyMapping("")
+        val = self[key][index]
+        if not isinstance(val, LazyMapping):
+            raise TypeError(
+                f"Expected message for field '{key}'[{index}], got {type(val).__name__}"
+            )
+        return val
+
+    def get_text(self, key: str, index: int = 0) -> str:
+        """Returns the unquoted text of the scalar token at key[index]."""
+        return get_text(self, key, index)
+
     def to_dict(self) -> TextProtoDict:
         """Recursively converts this LazyMapping into a standard Python dict."""
 
@@ -610,6 +625,16 @@ class LazyMapping(TextProtoMapping):
             return v
 
         return {k: _conv(self[k]) for k in self}
+
+
+def get_text(msg: TextProtoMapping, key: str, index: int = 0) -> str:
+    """Returns the unquoted text of the scalar token at msg[key][index]."""
+    val = msg[key][index]
+    if not isinstance(val, Token):
+        raise TypeError(
+            f"Expected scalar token for field '{key}'[{index}], got {type(val).__name__}"
+        )
+    return val.text.strip('"')
 
 
 def parse_lazy(text: str) -> LazyMapping:

@@ -28,7 +28,7 @@ def _write_file_contents(path: Path, contents: str) -> None:
 
 
 def _digests_equal(left: log_pb2.LogRecord, right: log_pb2.LogRecord) -> bool:
-    return (
+    return bool(
         left.remote_metadata.action_digest
         == right.remote_metadata.action_digest
     )

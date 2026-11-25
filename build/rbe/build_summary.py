@@ -92,7 +92,7 @@ def get_action_category_and_metric(text: str) -> tuple[str | None, str]:
 
 def _get_stat_name(stat: textpb.TextProtoMapping) -> str:
     # based on textpb structure and stats.Stat_pb2 proto
-    return stat["name"][0].text.strip('"')
+    return textpb.get_text(stat, "name")
 
 
 def _get_stat_count(stat: textpb.TextProtoMapping) -> int:

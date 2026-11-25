@@ -428,25 +428,25 @@ class ReproxyLogEntry(object):
         self._raw = textpb.parse_lazy(log_record)
 
     @property
-    def command(self) -> textpb.TextProtoMapping:
-        return self._raw.get("command", [dict()])[0]
+    def command(self) -> textpb.LazyMapping:
+        return self._raw.get_message("command")
 
     @property
-    def identifiers(self) -> textpb.TextProtoMapping:
-        return self.command["identifiers"][0]
+    def identifiers(self) -> textpb.LazyMapping:
+        return self.command.get_message("identifiers")
 
     @property
     def execution_id(self) -> str:
-        return self.identifiers["execution_id"][0].text.strip('"')
+        return self.identifiers.get_text("execution_id")
 
     @property
-    def remote_metadata(self) -> textpb.TextProtoMapping:
+    def remote_metadata(self) -> textpb.LazyMapping:
         # remote_metadata does not always exist in the action log
-        return self._raw.get("remote_metadata", [dict()])[0]
+        return self._raw.get_message("remote_metadata")
 
     @property
     def action_digest(self) -> str:
-        return self.remote_metadata["action_digest"][0].text.strip('"')
+        return self.remote_metadata.get_text("action_digest")
 
     @functools.cached_property
     def output_file_digests(self) -> dict[Path, str]:  # path, hash/size
@@ -460,7 +460,7 @@ class ReproxyLogEntry(object):
 
     @property
     def completion_status(self) -> str:
-        return self._raw["completion_status"][0].text
+        return self._raw.get_text("completion_status")
 
     @functools.cached_property
     def output_file_is_executable(self) -> dict[Path, bool]:
@@ -1464,10 +1464,11 @@ class RemoteAction(object):
             self.append_platform(self.worker_pools[self._remote_worker_pool])
 
         # Detect some known rewrapper options
-        (
-            self._rewrapper_known_options,
-            _,
-        ) = _REWRAPPER_ARG_PARSER.parse_known_args(self._options)
+        rewrapper_known_options = _RewrapperKnownOptions()
+        _REWRAPPER_ARG_PARSER.parse_known_args(
+            self._options, namespace=rewrapper_known_options
+        )
+        self._rewrapper_known_options = rewrapper_known_options
 
         # Inputs and outputs parameters are relative to current working dir,
         # but they will be relativized to exec_root for rewrapper.
@@ -3028,7 +3029,46 @@ def _rewrapper_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _RewrapperKnownOptions(argparse.Namespace):
+    """Typed namespace for flags parsed by _REWRAPPER_ARG_PARSER."""
+
+    exec_root: str | None
+    canonicalize_working_dir: bool | None
+
+
 _REWRAPPER_ARG_PARSER = _rewrapper_arg_parser()
+
+
+class MainArgs(argparse.Namespace):
+    """Typed namespace for flags added by inherit_main_arg_parser_flags."""
+
+    cfg: Path
+    exec_strategy: str | None
+    inputs: list[str]
+    input_list_paths: list[str]
+    output_files: list[str]
+    output_directories: list[str]
+    platform: str | None
+    download_outputs: bool
+    download_regex: str | None
+    remote_worker_pool: str | None
+    bindir: Path
+    local: bool
+    disable_xattr: bool
+    dry_run: bool
+    verbose: bool
+    label: str
+    check_determinism: bool
+    determinism_attempts: int
+    remote_log: str
+    save_temps: bool
+    auto_reproxy: bool
+    fsatrace_path: Path | None
+    compare: bool
+    miscomparison_export_dir: Path | None
+    diagnose_nonzero: bool
+    remote_debug_command: Sequence[str] | None
+    command: list[str]
 
 
 def _string_split(text: str) -> Sequence[str]:

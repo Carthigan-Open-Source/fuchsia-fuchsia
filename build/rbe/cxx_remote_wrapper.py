@@ -71,6 +71,10 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _CxxArgs(remote_action.MainArgs):
+    cpp_strategy: str
+
+
 def check_missing_remote_tools(
     compiler_type: cxx.Compiler, project_root: Path | None = None
 ) -> Iterable[Path]:
@@ -120,10 +124,11 @@ class CxxRemoteAction(object):
 
         # forward all unknown flags to rewrapper
         # --help here will result in early exit()
-        (
-            self._main_args,
-            self._main_remote_options,
-        ) = _MAIN_ARG_PARSER.parse_known_args(main_argv)
+        main_args = _CxxArgs()
+        _, self._main_remote_options = _MAIN_ARG_PARSER.parse_known_args(
+            main_argv, namespace=main_args
+        )
+        self._main_args = main_args
 
         # Re-launch with reproxy if needed.
         if auto_reproxy:

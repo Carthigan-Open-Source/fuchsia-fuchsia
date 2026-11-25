@@ -99,6 +99,18 @@ def _rustc_command_scanner() -> argparse.ArgumentParser:
 _RUSTC_COMMAND_SCANNER = _rustc_command_scanner()
 
 
+class _RustcAttributes(argparse.Namespace):
+    output: Path | None
+    crate_type: str | None
+    sysroot: Path | None
+    target: str | None
+    emit: list[str]
+    extern: list[str]
+    C_flags: list[str]
+    L_flags: list[str]
+    Z_flags: list[str]
+
+
 class CrateType(enum.Enum):
     UNKNOWN = 0
     RLIB = 1  # "rlib"
@@ -109,7 +121,9 @@ class CrateType(enum.Enum):
     STATICLIB = 6  # "staticlib"
 
 
-def parse_crate_type(crate_type: str) -> CrateType:
+def parse_crate_type(crate_type: str | None) -> CrateType:
+    if crate_type is None:
+        return CrateType.UNKNOWN
     return {
         "rlib": CrateType.RLIB,
         "bin": CrateType.BINARY,
@@ -510,16 +524,16 @@ class RustAction(object):
         self._response_files = set(rsp_files)
 
         # analyze response-file-expanded command using canonical expanded-flag form
-        (
-            self._attributes,
-            remaining_args,
-        ) = _RUSTC_COMMAND_SCANNER.parse_known_args(
+        attributes = _RustcAttributes()
+        _, remaining_args = _RUSTC_COMMAND_SCANNER.parse_known_args(
             list(
                 cl_utils.expand_fused_flags(
                     self.rsp_expanded_command, _RUSTC_FUSED_FLAGS
                 )
-            )
+            ),
+            namespace=attributes,
         )
+        self._attributes = attributes
         self._compiler = find_compiler_from_command(remaining_args)
         compiler_arg_index = remaining_args.index(str(self._compiler))
         self._env = [

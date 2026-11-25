@@ -51,6 +51,10 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _PrebuiltToolArgs(remote_action.MainArgs):
+    label_toolname: Path | None
+
+
 class PrebuiltToolAction(object):
     """Generic remote wrapper for running a tool in Fuchsia's prebuilts."""
 
@@ -79,10 +83,11 @@ class PrebuiltToolAction(object):
 
         # forward all unknown flags to rewrapper
         # --help here will result in early exit()
-        (
-            self._main_args,
-            self._main_remote_options,
-        ) = _MAIN_ARG_PARSER.parse_known_args(main_argv)
+        main_args = _PrebuiltToolArgs()
+        _, self._main_remote_options = _MAIN_ARG_PARSER.parse_known_args(
+            main_argv, namespace=main_args
+        )
+        self._main_args = main_args
 
         # Re-launch with reproxy if needed.
         if auto_reproxy:

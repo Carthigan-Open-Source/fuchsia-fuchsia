@@ -263,6 +263,26 @@ def _cxx_command_scanner() -> tuple[argparse.ArgumentParser, Sequence[str]]:
 _CXX_COMMAND_SCANNER, _SINGLE_DASH_LONGOPTS = _cxx_command_scanner()
 
 
+class _CxxAttributes(argparse.Namespace):
+    output: Path | None
+    crash_diagnostics_dir: Path | None
+    target: str
+    sysroot: Path | None
+    shared: bool
+    linker_scripts: list[Path]
+    driver_flags: list[str]
+    rtlib: str | None
+    static_libstdcxx: bool
+    save_temps: bool
+    sanitize: AbstractSet[str]
+    profile_lists: Sequence[Path]
+    profile_generate: Path | None
+    profile_instr_generate: Path | None
+    lto: str | None
+    use_ld: str | None
+    unwindlib: str | None
+
+
 class Compiler(enum.Enum):
     OTHER = 0
     CLANG = 1
@@ -489,6 +509,17 @@ def _c_preprocess_arg_parser() -> argparse.ArgumentParser:
 _C_PREPROCESS_ARG_PARSER = _c_preprocess_arg_parser()
 
 
+class _CppAttributes(argparse.Namespace):
+    depfile: Path | None
+    libdirs: Sequence[Path]
+    libs: Sequence[str]
+    includes: list[Path]
+    isystem: list[Path]
+    iquote: list[Path]
+    idirafter: list[Path]
+    include: list[Path]
+
+
 def _linker_driver_arg_parser() -> argparse.ArgumentParser:
     """Parse linker arguments that come from -Wl,"""
     parser = argparse.ArgumentParser(
@@ -542,6 +573,16 @@ def _linker_driver_arg_parser() -> argparse.ArgumentParser:
 
 
 _LINKER_DRIVER_PARSER = _linker_driver_arg_parser()
+
+
+class _LinkerAttributes(argparse.Namespace):
+    depfile: Path | None
+    mapfile: Path | None
+    just_symbols: Path | None
+    retain_symbols_file: Path | None
+    version_script: Path | None
+    linker_scripts: list[Path]
+
 
 # These are flags that are joined with their arguments with
 # no separator (no '=' or space).
@@ -663,17 +704,17 @@ class CxxAction(object):
         )
 
         # Parse the full compiler command.
-        (
-            self._attributes,
-            remaining_args,
-        ) = _CXX_COMMAND_SCANNER.parse_known_args(
+        attributes = _CxxAttributes()
+        _, remaining_args = _CXX_COMMAND_SCANNER.parse_known_args(
             list(
                 _interpret_single_dash_longopts(
                     _SINGLE_DASH_LONGOPTS,
                     _assign_explicit_flag_defaults(argparseable_args),
                 )
-            )
+            ),
+            namespace=attributes,
         )
+        self._attributes = attributes
         self._compiler = _find_compiler_from_command(argparseable_args)
         self._sources = list(_compile_action_sources(remaining_args))
         self._dialect = _infer_dialect_from_sources(self._sources)
@@ -707,10 +748,12 @@ class CxxAction(object):
         )
         self._linker_response_files = linker_rsp_files
 
-        (
-            self._linker_attributes,
-            unused_linker_args,
-        ) = _LINKER_DRIVER_PARSER.parse_known_args(expanded_linker_driver_flags)
+        linker_attributes = _LinkerAttributes()
+        _, unused_linker_args = _LINKER_DRIVER_PARSER.parse_known_args(
+            expanded_linker_driver_flags,
+            namespace=linker_attributes,
+        )
+        self._linker_attributes = linker_attributes
 
         # Infer the compiler command that would be used if preprocessing
         # were done separately.
@@ -719,12 +762,15 @@ class CxxAction(object):
         command_after_preprocessing = list(
             cl_utils.expand_fused_flags(self._command, _CPP_FUSED_FLAGS)
         )
+        cpp_attributes = _CppAttributes()
         (
-            self._cpp_attributes,
+            _,
             self._command_without_cpp_options,
         ) = _C_PREPROCESS_ARG_PARSER.parse_known_args(
-            command_after_preprocessing
+            command_after_preprocessing,
+            namespace=cpp_attributes,
         )
+        self._cpp_attributes = cpp_attributes
 
     @property
     def command(self) -> Sequence[str]:

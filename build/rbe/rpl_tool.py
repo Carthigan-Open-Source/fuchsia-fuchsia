@@ -178,8 +178,13 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _MainArgs(argparse.Namespace):
+    func: Callable[[argparse.Namespace], int]
+
+
 def main(argv: Sequence[str]) -> int:
-    args = _MAIN_ARG_PARSER.parse_args(argv)
+    args = _MainArgs()
+    _MAIN_ARG_PARSER.parse_args(argv, namespace=args)
     return args.func(args)
 
 

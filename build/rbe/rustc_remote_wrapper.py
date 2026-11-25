@@ -150,6 +150,13 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _RustcArgs(remote_action.MainArgs):
+    clang_target: str | None
+    cxx_stdlibdir: Path | None
+    rust_compilation_deps_path: Path | None
+    rust_sources_path: Path | None
+
+
 def relativize_paths(paths: Iterable[Path], start: Path) -> Iterable[Path]:
     for p in paths:
         if p.is_absolute():
@@ -256,10 +263,11 @@ class RustRemoteAction(object):
 
         # Forward all unknown flags to rewrapper
         # --help here will result in early exit()
-        (
-            self._main_args,
-            self._main_remote_options,
-        ) = _MAIN_ARG_PARSER.parse_known_args(main_argv)
+        main_args = _RustcArgs()
+        _, self._main_remote_options = _MAIN_ARG_PARSER.parse_known_args(
+            main_argv, namespace=main_args
+        )
+        self._main_args = main_args
 
         # Re-launch with reproxy if needed.
         if auto_reproxy:

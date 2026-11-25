@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,10 @@ class BuildBucketTool(object):
             for line in bb_result.stderr:
                 print(line)
             raise BBError(f"bb failed to lookup id {bbid}.")
-        return json.loads("\n".join(bb_result.stdout) + "\n")
+        data = json.loads("\n".join(bb_result.stdout) + "\n")
+        if not isinstance(data, dict):
+            raise BBError(f"Expected JSON object from bb for id {bbid}.")
+        return data
 
     def download_reproxy_log(self, build_id: str, reproxy_log_name: str) -> str:
         # 'bb log' prints log contents to stdout.  Capture it and write it out.
@@ -254,8 +257,16 @@ def _main_arg_parser() -> argparse.ArgumentParser:
 _MAIN_ARG_PARSER = _main_arg_parser()
 
 
+class _MainArgs(argparse.Namespace):
+    bb: Path
+    bbid: str
+    verbose: bool
+    func: Callable[[argparse.Namespace], int]
+
+
 def main(argv: Sequence[str]) -> int:
-    args = _MAIN_ARG_PARSER.parse_args(argv)
+    args = _MainArgs()
+    _MAIN_ARG_PARSER.parse_args(argv, namespace=args)
     args.bbid = args.bbid.lstrip("b")
     return args.func(args)
 
