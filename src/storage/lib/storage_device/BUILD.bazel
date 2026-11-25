@@ -28,7 +28,7 @@ rustc_library(
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = [
-        "//src/devices/block/drivers/cqhci:__pkg__",
+        "//src/devices/block/drivers:__subpackages__",
         "//src/firmware/paver:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/overlayfs:__pkg__",

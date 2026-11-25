@@ -71,8 +71,9 @@ pub enum DataDirection {
 /// The data that a command transfers.
 #[derive(Clone, Copy, Debug)]
 pub struct DataTransfer<'a> {
-    /// Backing unpinned VMO (`Arc::clone`d without a `zx_handle_duplicate` syscall when post-read
-    /// cache invalidation is needed on non-x86_64 architectures).
+    /// Backing VMO (either unpinned for [`prepare_unpinned_dma`] or pre-pinned by the caller for
+    /// [`prepare_pre_pinned_dma`]; `Arc::clone`d without a `zx_handle_duplicate` syscall when
+    /// post-read cache invalidation is needed on non-x86_64 architectures).
     pub vmo: &'a Arc<Vmo>,
 
     /// The byte offset of the data within `vmo`, which must be dword aligned.
@@ -87,7 +88,7 @@ pub struct DataTransfer<'a> {
 }
 
 impl<'a> DataTransfer<'a> {
-    /// Constructs a [`DataTransfer`] backed by an unpinned [`Vmo`].
+    /// Constructs a [`DataTransfer`] referencing `bytes` at `offset` within `vmo`.
     pub fn vmo(vmo: &'a Arc<Vmo>, offset: u64, bytes: usize, direction: DataDirection) -> Self {
         Self { vmo, offset, bytes, direction }
     }
@@ -141,9 +142,16 @@ impl Drop for CompletedTransfer {
 
 /// Pre-validated DMA transfer prepared outside the queue lock for [`QueuePair::submit_prepared`].
 ///
-/// Dropping [`PreparedDma`] before [`QueuePair::submit_prepared`] consumes it automatically
-/// unpins any newly pinned [`Pmt`].
+/// Transfers prepared via [`prepare_unpinned_dma`] own a per-command [`Pmt`] (`pmt: Some(...)`),
+/// which [`Drop`] automatically unpins if [`PreparedDma`] is dropped before
+/// [`QueuePair::submit_prepared`] consumes it. Transfers prepared via [`prepare_pre_pinned_dma`]
+/// reference caller-owned pre-pinned pages (`pmt: None`), so dropping [`PreparedDma`] leaves the
+/// caller's [`Pmt`] untouched.
 pub struct PreparedDma<'a> {
+    /// Per-command [`Pmt`] created by [`prepare_unpinned_dma`], or `None` when the transfer uses
+    /// caller-owned pre-pinned buffers via [`prepare_pre_pinned_dma`] (or after
+    /// [`QueuePair::submit_prepared`] moves the [`Pmt`] into `self.transactions`).
+    //
     // Safety invariant: when `pmt` is `Some(pmt)`, `pmt` was pinned by `prepare_unpinned_dma` and
     // its physical page addresses exist exclusively in the private `self.pages` slice (borrowed
     // from the caller's `&'a mut [zx_paddr_t; MAX_PINNED_PAGES]` scratch buffer, which remains
@@ -287,11 +295,91 @@ pub fn prepare_unpinned_dma<'a>(
     Ok(prepared)
 }
 
+/// Validates and expands pre-pinned physical page addresses (`paddrs`) into `scratch` and prepares
+/// CPU caches for DMA without calling [`Bti::pin`].
+///
+/// `paddrs[0]` must be the physical base address of the `contiguity`-aligned VMO region containing
+/// `data.offset` (`data.offset - (data.offset % contiguity)`), with subsequent entries covering
+/// `[data.offset - (data.offset % contiguity), data.offset + data.bytes)` at `contiguity`-byte
+/// granularity (matching `PinnedBufferAllocator::paddrs`).
+///
+/// The caller retains ownership of the [`Pmt`] backing `paddrs` and must keep those pages pinned
+/// (or quarantined on unclean hardware teardown) until the submitted command completes or DMA is
+/// halted.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGS` if `page_size` or `contiguity` is invalid, if the size or offset of
+/// `data` violates [`DataTransfer`] alignment/size bounds, if `data` spans multiple pages when
+/// `!has_prp_buffers`, if `paddrs` has fewer entries than required to cover `data`, or if any
+/// referenced entry in `paddrs` is not `page_size`-aligned; or returns the error from preparing CPU
+/// caches.
+pub fn prepare_pre_pinned_dma<'a>(
+    page_size: usize,
+    has_prp_buffers: bool,
+    data: &DataTransfer<'_>,
+    paddrs: &[zx_paddr_t],
+    contiguity: u64,
+    scratch: &'a mut [zx_paddr_t; MAX_PINNED_PAGES],
+) -> Result<PreparedDma<'a>, Status> {
+    let ValidatedTransfer { bytes_u64, byte_offset, page_count } =
+        validate_transfer_geometry(page_size, has_prp_buffers, data.offset, data.bytes)?;
+
+    if !contiguity.is_power_of_two() || contiguity < page_size as u64 {
+        error!("Invalid pre-pinned contiguity {contiguity} for page size {page_size}");
+        return Err(Status::INVALID_ARGS);
+    }
+    let contiguity_usize = usize::try_from(contiguity).map_err(|_| Status::INVALID_ARGS)?;
+    let offset_in_contig = (data.offset % contiguity) as usize;
+    let needed_contig = offset_in_contig
+        .checked_add(data.bytes)
+        .ok_or(Status::INVALID_ARGS)?
+        .div_ceil(contiguity_usize);
+    if paddrs.len() < needed_contig {
+        error!(
+            "Pre-pinned paddrs length {} is smaller than required {needed_contig}",
+            paddrs.len()
+        );
+        return Err(Status::INVALID_ARGS);
+    }
+
+    let pages_per_contig = contiguity_usize / page_size;
+    let first_page = offset_in_contig / page_size;
+    let pages = &mut scratch[..page_count];
+    for (k, slot) in pages.iter_mut().enumerate() {
+        let global_page = first_page + k;
+        let base = paddrs[global_page / pages_per_contig];
+        if base & (page_size - 1) != 0 {
+            error!("Pre-pinned physical address {base:#x} is not aligned to page size {page_size}");
+            return Err(Status::INVALID_ARGS);
+        }
+        let step = (global_page % pages_per_contig) * page_size;
+        let paddr = base.checked_add(step).ok_or(Status::INVALID_ARGS)?;
+        *slot = paddr;
+    }
+
+    prepare_vmo_cache(data.vmo, data.offset, bytes_u64, data.direction)
+        .inspect_err(|status| error!("Failed to prepare pre-pinned data cache: {status}"))?;
+
+    Ok(PreparedDma {
+        pmt: None,
+        page_size,
+        byte_offset,
+        pages,
+        post_read_invalidate: post_read_cache_invalidate(
+            data.vmo,
+            data.offset,
+            bytes_u64,
+            data.direction,
+        ),
+    })
+}
+
 /// An entry that the controller added to the completion queue.
 #[derive(Debug)]
 pub enum CompletionEvent {
     /// An in-flight command completed and its command ID is available for reuse. Dropping
-    /// `cleanup` performs any post-read cache invalidation and unpins the command's `Pmt`.
+    /// `cleanup` performs any post-read cache invalidation and unpins any per-command `Pmt`.
     Completed {
         /// The command ID of the completed command.
         cid: u16,
@@ -299,7 +387,7 @@ pub enum CompletionEvent {
         /// The completion queue entry.
         completion: Completion,
 
-        /// Deferred post-DMA cleanup token (`Some` when the command had a [`DataTransfer`]).
+        /// Deferred post-DMA cleanup token (`Some` when the command transferred data).
         cleanup: Option<CompletedTransfer>,
     },
 
@@ -312,10 +400,12 @@ pub enum CompletionEvent {
 
 /// Data buffer metadata retained for an in-flight DMA transfer.
 struct PinnedTransfer {
-    /// Keeps the data of the command pinned via `QueuePair`'s BTI.
-    // Safety invariant: the addresses of the pages that `pmt` pins have been given to the
-    // controller of this queue pair in the PRP entries of this one command, and to nothing else.
-    pmt: Pmt,
+    /// Keeps the data of an unpinned-VMO command pinned via `QueuePair`'s BTI (`None` when the
+    /// caller owns a pre-pinned buffer that remains pinned for the lifetime of the command).
+    // Safety invariant: when `pmt` is `Some(pmt)`, the addresses of the pages that `pmt` pins have
+    // been given to the controller of this queue pair in the PRP entries of this one command, and
+    // to nothing else.
+    pmt: Option<Pmt>,
 
     /// Retained on non-x86_64 architectures iff `direction == DataDirection::FromDevice` so CPU
     /// cache lines covering `[offset, offset + bytes)` can be invalidated after DMA completes.
@@ -662,7 +752,7 @@ impl<M: Mmio> QueuePair<M> {
         // or `self.prp_buffers`, upholding `PreparedDma::pmt` and `PinnedTransfer::pmt` safety
         // invariants.
         let transfer = prepared.map(|mut prep| {
-            let pmt = prep.pmt.take().expect("PreparedDma owns pmt");
+            let pmt = prep.pmt.take();
             let post_read_invalidate = prep.post_read_invalidate.take();
             submission.data_pointer = self.setup_prps(command_index, prep.byte_offset, prep.pages);
             PinnedTransfer { pmt, post_read_invalidate }
@@ -722,7 +812,7 @@ impl<M: Mmio> QueuePair<M> {
         }
 
         let cleanup = transfer.map(|PinnedTransfer { pmt, post_read_invalidate }| {
-            CompletedTransfer { command_id, pmt: Some(pmt), post_read_invalidate }
+            CompletedTransfer { command_id, pmt, post_read_invalidate }
         });
 
         Some(CompletionEvent::Completed { cid: command_id, completion, cleanup })
@@ -736,7 +826,8 @@ impl<M: Mmio> QueuePair<M> {
         self.doorbells.store32(self.completion_doorbell_offset, self.completion.next_index());
     }
 
-    /// Cancels every in-flight command: unpins its data, makes its command ID available for
+    /// Cancels every in-flight command: unpins any per-command [`Pmt`] owned by the queue
+    /// (leaving caller-owned pre-pinned buffers untouched), makes its command ID available for
     /// reuse, and returns the number of cancelled commands.
     ///
     /// The queue pair must not be used to submit commands afterwards, as the controller may still
@@ -754,7 +845,7 @@ impl<M: Mmio> QueuePair<M> {
             let Some(Transaction { transfer }) = transaction.take() else {
                 continue;
             };
-            if let Some(PinnedTransfer { pmt, .. }) = transfer {
+            if let Some(PinnedTransfer { pmt: Some(pmt), .. }) = transfer {
                 // SAFETY: `Pmt::unpin` requires that the device no longer accesses the pinned
                 // pages. By the invariant of `PinnedTransfer::pmt`, only the controller was given
                 // the addresses of these pages, as the data of a command that was submitted to
@@ -772,8 +863,8 @@ impl<M: Mmio> QueuePair<M> {
         cancelled
     }
 
-    /// Unpins the memory of both queues, of the PRP lists, and of any command that is still in
-    /// flight.
+    /// Unpins the memory of both queues, of the PRP lists, and any per-command [`Pmt`]s of
+    /// commands still in flight (caller-owned pre-pinned buffers remain managed by their owner).
     ///
     /// # Safety
     ///
@@ -1859,5 +1950,340 @@ mod tests {
         drop(err);
         assert_eq!(fixture.pinned_count(), two_queue_baseline);
         assert_eq!(fixture.quarantine_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn submit_pre_pinned_dma_with_page_contiguity() {
+        let fixture = Fixture::new();
+        let mut pair = fixture.queue_pair(1, MAX_ENTRIES, true);
+        let page_size = pair.page_size();
+        let contiguity = page_size as u64;
+        let baseline_pmos = fixture.pinned_count();
+
+        let vmo = fixture.data_vmo(6);
+        let expected_paddrs: [zx_paddr_t; 6] =
+            [0x10_0000, 0x30_0000, 0x70_0000, 0xb0_0000, 0xf0_0000, 0x130_0000];
+        let mut scratch = [0 as zx_paddr_t; MAX_PINNED_PAGES];
+
+        // 1-page transfer with a non-zero dword-aligned `byte_offset` inside page 2.
+        let prepared_1p = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (2 * page_size + 516) as u64, page_size - 516),
+            &expected_paddrs[2..3],
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        let cid_1p = pair.submit_prepared(Submission::new(OPCODE), Some(prepared_1p)).unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(pair.submission.read(0).data_pointer, [0x70_0000 + 516, 0]);
+        post_completion(&pair, 0, cid_1p, true, 1);
+        let event = pair.check_for_new_completion();
+        assert_matches!(
+            event,
+            Some(CompletionEvent::Completed { cid, cleanup: Some(_), .. }) if cid == cid_1p
+        );
+        drop(event);
+        pair.ring_completion_db();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(fixture.quarantine_count(), 0);
+
+        // 2-page transfer spanning pages 1 and 2 (PRP2 holds page 2 directly).
+        let prepared_2p = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (page_size + 256) as u64, page_size),
+            &expected_paddrs[1..3],
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        let cid_2p = pair.submit_prepared(Submission::new(OPCODE), Some(prepared_2p)).unwrap();
+        assert_eq!(pair.submission.read(1).data_pointer, [0x30_0000 + 256, 0x70_0000]);
+        post_completion(&pair, 1, cid_2p, true, 2);
+        drop(pair.check_for_new_completion());
+        pair.ring_completion_db();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+
+        // Multi-page (>2 pages: 4 pages touched across pages 1..5, writing `prp_buffers[cid]`).
+        let prepared_4p = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (page_size + 128) as u64, 3 * page_size),
+            &expected_paddrs[1..5],
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        let cid_4p = pair.submit_prepared(Submission::new(OPCODE), Some(prepared_4p)).unwrap();
+        let command_index = usize::from(cid_4p);
+        let prp_list_paddr = pair.prp_buffers.as_ref().unwrap().phys()[command_index] as u64;
+        assert_eq!(pair.submission.read(2).data_pointer, [0x30_0000 + 128, prp_list_paddr]);
+        assert_eq!(pair.read_prp_entry(command_index, 0), 0x70_0000);
+        assert_eq!(pair.read_prp_entry(command_index, 1), 0xb0_0000);
+        assert_eq!(pair.read_prp_entry(command_index, 2), 0xf0_0000);
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+
+        post_completion(&pair, 2, cid_4p, true, 3);
+        drop(pair.check_for_new_completion());
+        pair.ring_completion_db();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(fixture.quarantine_count(), 0);
+
+        // Cancelling an in-flight pre-pinned command also leaves `FakeBti` untouched.
+        let prep_cancel = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, 0, page_size),
+            &expected_paddrs[0..1],
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        pair.submit_prepared(Submission::new(OPCODE), Some(prep_cancel)).unwrap();
+        // SAFETY: No hardware controller is attached to this test queue pair.
+        assert_eq!(unsafe { pair.cancel_all() }, 1);
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(fixture.quarantine_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn submit_pre_pinned_dma_with_coarse_contiguity_crossing_chunk_boundary() {
+        let fixture = Fixture::new();
+        let mut pair = fixture.queue_pair(1, MAX_ENTRIES, true);
+        let page_size = pair.page_size();
+        let contiguity = (16 * page_size) as u64;
+        let baseline_pmos = fixture.pinned_count();
+
+        let vmo = fixture.data_vmo(32);
+        let chunk_paddrs: [zx_paddr_t; 2] = [0x40_0000, 0xc0_0000];
+        let mut scratch = [0 as zx_paddr_t; MAX_PINNED_PAGES];
+
+        // 1. Single-page transfer at page index 5 inside chunk 0 (`offset_in_contig = 5 * page`).
+        let prep_in_chunk = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (5 * page_size) as u64, page_size),
+            &chunk_paddrs[0..1],
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        let cid0 = pair.submit_prepared(Submission::new(OPCODE), Some(prep_in_chunk)).unwrap();
+        assert_eq!(
+            pair.submission.read(0).data_pointer,
+            [(chunk_paddrs[0] + 5 * page_size) as u64, 0]
+        );
+        post_completion(&pair, 0, cid0, true, 1);
+        drop(pair.check_for_new_completion());
+        pair.ring_completion_db();
+
+        // 2. 2-page transfer crossing the `16 * page_size` chunk boundary from page 15 of chunk 0
+        //    into page 0 of chunk 1.
+        let prep_2p_cross = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (15 * page_size) as u64, 2 * page_size),
+            &chunk_paddrs,
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        let cid1 = pair.submit_prepared(Submission::new(OPCODE), Some(prep_2p_cross)).unwrap();
+        assert_eq!(
+            pair.submission.read(1).data_pointer,
+            [(chunk_paddrs[0] + 15 * page_size) as u64, chunk_paddrs[1] as u64]
+        );
+        post_completion(&pair, 1, cid1, true, 2);
+        drop(pair.check_for_new_completion());
+        pair.ring_completion_db();
+
+        // 3. 4-page transfer (3 pages + non-zero `byte_offset`) crossing the `16 * page_size` chunk
+        //    boundary from pages 14..16 of chunk 0 into pages 0..2 of chunk 1.
+        let prep_cross = prepare_pre_pinned_dma(
+            page_size,
+            pair.has_prp_buffers(),
+            &transfer(&vmo, (14 * page_size + 512) as u64, 3 * page_size),
+            &chunk_paddrs,
+            contiguity,
+            &mut scratch,
+        )
+        .unwrap();
+        let cid = pair.submit_prepared(Submission::new(OPCODE), Some(prep_cross)).unwrap();
+        let command_index = usize::from(cid);
+        let prp_list_paddr = pair.prp_buffers.as_ref().unwrap().phys()[command_index] as u64;
+        assert_eq!(
+            pair.submission.read(2).data_pointer,
+            [(chunk_paddrs[0] + 14 * page_size + 512) as u64, prp_list_paddr]
+        );
+        assert_eq!(
+            pair.read_prp_entry(command_index, 0),
+            (chunk_paddrs[0] + 15 * page_size) as u64
+        );
+        assert_eq!(pair.read_prp_entry(command_index, 1), chunk_paddrs[1] as u64);
+        assert_eq!(pair.read_prp_entry(command_index, 2), (chunk_paddrs[1] + page_size) as u64);
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+
+        post_completion(&pair, 2, cid, true, 3);
+        drop(pair.check_for_new_completion());
+        pair.ring_completion_db();
+        assert_eq!(fixture.pinned_count(), baseline_pmos);
+        assert_eq!(fixture.quarantine_count(), 0);
+    }
+
+    #[fuchsia::test]
+    fn prepare_pre_pinned_dma_rejects_invalid_contiguity_alignment_or_short_paddrs() {
+        let fixture = Fixture::new();
+        let page_size = fixture.page_size;
+        let vmo = fixture.data_vmo(4);
+        let paddrs: [zx_paddr_t; 2] = [0x10_0000, 0x30_0000];
+        let mut scratch = [0 as zx_paddr_t; MAX_PINNED_PAGES];
+
+        // Reject zero, `< page_size`, or non-power-of-two `contiguity`.
+        let invalid_contiguities = [
+            0,
+            (page_size / 2) as u64,
+            (page_size - 1) as u64,
+            (3 * page_size) as u64,
+            (17 * page_size) as u64,
+        ];
+        for bad_contiguity in invalid_contiguities {
+            let err = prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, 0, page_size),
+                &paddrs,
+                bad_contiguity,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(err, Status::INVALID_ARGS, "contiguity={bad_contiguity}");
+        }
+
+        // Reject non-page-aligned physical base addresses (NVMe Base Spec 2.0, section 4.1.1).
+        for bad_base in [0x10_0004usize, 0x10_0000 + page_size / 2] {
+            assert_eq!(
+                prepare_pre_pinned_dma(
+                    page_size,
+                    true,
+                    &transfer(&vmo, 0, page_size),
+                    &[bad_base],
+                    page_size as u64,
+                    &mut scratch,
+                )
+                .unwrap_err(),
+                Status::INVALID_ARGS
+            );
+            assert_eq!(
+                prepare_pre_pinned_dma(
+                    page_size,
+                    true,
+                    &transfer(&vmo, 0, 2 * page_size),
+                    &[0x10_0000, bad_base],
+                    page_size as u64,
+                    &mut scratch,
+                )
+                .unwrap_err(),
+                Status::INVALID_ARGS
+            );
+        }
+
+        // Empty `paddrs` for a 1-page transfer.
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, 0, page_size),
+                &[],
+                page_size as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
+
+        // 1 `paddrs` entry when 2 pages are touched at `contiguity == page_size`.
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, 512, page_size),
+                &paddrs[..1],
+                page_size as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
+
+        // 1 `paddrs` entry when a transfer crosses a `16 * page_size` chunk boundary.
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, (15 * page_size + 512) as u64, page_size),
+                &paddrs[..1],
+                (16 * page_size) as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
+
+        // Invalid `page_size`, multi-page without PRP buffers, and `paddr` overflow.
+        for bad_page_size in [0, MIN_PAGE_SIZE / 2, page_size + 512] {
+            assert_eq!(
+                prepare_pre_pinned_dma(
+                    bad_page_size,
+                    true,
+                    &transfer(&vmo, 0, 512),
+                    &paddrs,
+                    (16 * page_size) as u64,
+                    &mut scratch,
+                )
+                .unwrap_err(),
+                Status::INVALID_ARGS
+            );
+        }
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                false,
+                &transfer(&vmo, 512, page_size),
+                &paddrs,
+                page_size as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
+        let max_aligned_paddr = usize::MAX & !(page_size - 1);
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, page_size as u64, 4),
+                &[max_aligned_paddr],
+                (2 * page_size) as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
+        assert_eq!(
+            prepare_pre_pinned_dma(
+                page_size,
+                true,
+                &transfer(&vmo, 0, 2 * page_size),
+                &[max_aligned_paddr],
+                (2 * page_size) as u64,
+                &mut scratch,
+            )
+            .unwrap_err(),
+            Status::INVALID_ARGS
+        );
     }
 }

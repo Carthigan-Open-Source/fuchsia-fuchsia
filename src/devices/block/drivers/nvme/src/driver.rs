@@ -245,6 +245,7 @@ impl Driver for NvmeDriver {
                     controller.teardown().await;
                     service_scope.cancel().await;
                     Self::terminate_all_namespaces(controller.namespaces()).await;
+                    controller.release_bti_quarantine();
                     return Err(status.into());
                 }
             }
@@ -318,5 +319,10 @@ impl Driver for NvmeDriver {
         //    step 4 (matching `ufs`). Because submissions were closed in step 2, any such session
         //    cannot have hardware I/O in flight and terminates immediately.
         Self::terminate_all_namespaces(self.controller.namespaces()).await;
+
+        // 6. Sweep BTI quarantine again once `service_scope` and all namespace sessions have
+        //    completed teardown, releasing any quarantined `PinnedBufferAllocator` PMTs dropped
+        //    during step 4 or step 5 after `stop_controller` confirmed DMA halted.
+        self.controller.release_bti_quarantine();
     }
 }

@@ -126,7 +126,7 @@ rustc_library("storage_device") {
   proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
     ":*",
-    "//src/devices/block/drivers/cqhci:*",
+    "//src/devices/block/drivers/*",
     "//src/firmware/paver/*",
     "//src/starnix/kernel/core:*",
     "//src/starnix/modules/overlayfs:*",

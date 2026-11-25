@@ -37,7 +37,7 @@ rustc_library("units") {
   edition = "2024"
   visibility = [
     ":*",
-    "//src/devices/block/drivers/cqhci:*",
+    "//src/devices/block/drivers/*",
     "//src/storage/*",
   ]
   if (is_fuchsia) {

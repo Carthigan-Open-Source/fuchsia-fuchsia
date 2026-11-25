@@ -21,11 +21,14 @@ use fidl_fuchsia_storage_block::{BlockRequestStream, DeviceFlag, MapperRequestSt
 use fuchsia_inspect::Node as InspectNode;
 use futures::TryStreamExt;
 use log::{error, warn};
+use mapping::reader::{BlockService, MAX_READ_BUFFER_SIZE};
 use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Weak};
 use std::thread::Builder;
+use storage_device::buffer::OwnedBuffer;
+use storage_units::BlockSize;
 use zx::{Event, Rights, Status, Vmo, system_get_page_size};
 
 /// Scheduler role applied to per-session FIFO worker threads.
@@ -120,6 +123,20 @@ pub trait IoDispatcher: Send + Sync + 'static {
     /// Implementations may block the calling session thread when all hardware commands are occupied
     /// (pushback) and must eventually complete `request_id` on the namespace's [`SessionManager`].
     fn submit_io(&self, namespace_id: u32, operation: IoOperation, request_id: RequestId);
+
+    /// Allocates a pre-pinned [`OwnedBuffer`] of at most `max_len` bytes for `Mapper` reads.
+    fn allocate_mapper_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Status>;
+
+    /// Submits a validated `Mapper` read into a pre-pinned [`OwnedBuffer`] for `namespace_id`,
+    /// invoking `on_complete` once DMA completes or fails.
+    fn submit_read_pre_pinned(
+        &self,
+        namespace_id: u32,
+        start_lba: u64,
+        block_count: u32,
+        buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Status>) + Send>,
+    );
 }
 
 /// Controller-wide limits that apply to every namespace on the controller.
@@ -335,6 +352,68 @@ impl Interface for Namespace {
                 self.complete_rejected(request.request_id, status);
             }
         }
+    }
+
+    fn into_block_service(
+        self: Arc<Self>,
+        _orchestrator: &Arc<Self::Orchestrator>,
+    ) -> Arc<dyn BlockService> {
+        const MAPPING_BLOCK_SIZE: BlockSize = BlockSize::new(mapping::BLOCK_SIZE).unwrap();
+        let block_size = BlockSize::new(u64::from(self.block_size))
+            .expect("block_size validated as power of two in NamespaceServer::new");
+        let max_transfer_bytes = MAPPING_BLOCK_SIZE
+            .align_down(block_size.saturating_mul(u64::from(self.max_transfer_blocks.get())))
+            .clamp(mapping::BLOCK_SIZE, MAX_READ_BUFFER_SIZE as u64)
+            as usize;
+        Arc::new(NvmeBlockService { namespace: self, block_size, max_transfer_bytes })
+    }
+}
+
+/// [`BlockService`] backed by [`IoDispatcher::allocate_mapper_buffer`] so `Mapper` page-in reads
+/// reuse the controller's pre-pinned DMA buffer pool without per-I/O `zx_bti_pin` / `zx_pmt_unpin`
+/// syscalls.
+struct NvmeBlockService {
+    namespace: Arc<Namespace>,
+    block_size: BlockSize,
+    max_transfer_bytes: usize,
+}
+
+impl BlockService for NvmeBlockService {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, anyhow::Error> {
+        let max_len = max_len.min(self.max_transfer_bytes);
+        self.namespace.dispatcher.allocate_mapper_buffer(max_len).map_err(anyhow::Error::from)
+    }
+
+    fn read_blocks(
+        &self,
+        device_offset: u64,
+        dest_buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, anyhow::Error>) + Send>,
+    ) -> Result<(), anyhow::Error> {
+        let buf_len = dest_buffer.len() as u64;
+        let vmo_offset = dest_buffer.range().start as u64;
+        if !self.block_size.is_aligned(device_offset)
+            || !self.block_size.is_aligned(buf_len)
+            || !self.block_size.is_aligned(vmo_offset)
+        {
+            return Err(anyhow::Error::from(Status::INVALID_ARGS));
+        }
+
+        let start_lba = device_offset / self.block_size;
+        let block_count = u32::try_from(buf_len / self.block_size)
+            .map_err(|_| anyhow::Error::from(Status::INVALID_ARGS))?;
+        self.namespace.validate_range(start_lba, block_count)?;
+
+        self.namespace.dispatcher.submit_read_pre_pinned(
+            self.namespace.namespace_id,
+            start_lba,
+            block_count,
+            dest_buffer,
+            Box::new(move |result| {
+                on_complete(result.map_err(anyhow::Error::from));
+            }),
+        );
+        Ok(())
     }
 }
 
@@ -620,10 +699,12 @@ mod tests {
     use fuchsia_async::{Scope, unblock};
     use fuchsia_inspect::Inspector;
     use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+    use futures::channel::oneshot;
     use futures::{StreamExt, join};
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 
     const NAMESPACE_ID: u32 = 1;
     const BLOCK_SIZE: u32 = 512;
@@ -689,6 +770,21 @@ mod tests {
             if let Err(err) = self.sender.unbounded_send(req) {
                 err.into_inner().complete(Err(Status::PEER_CLOSED));
             }
+        }
+
+        fn allocate_mapper_buffer(&self, _max_len: usize) -> Result<OwnedBuffer, Status> {
+            unimplemented!()
+        }
+
+        fn submit_read_pre_pinned(
+            &self,
+            _namespace_id: u32,
+            _start_lba: u64,
+            _block_count: u32,
+            _buffer: OwnedBuffer,
+            _on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Status>) + Send>,
+        ) {
+            unimplemented!()
         }
     }
 
@@ -1379,5 +1475,176 @@ mod tests {
                 None => assert_eq!(result.unwrap_err(), Status::NOT_FOUND.into_raw()),
             }
         }
+    }
+
+    struct PrePinnedTestDispatcher {
+        allocator: Mutex<Option<Arc<BufferAllocator>>>,
+        dispatched_reads: AtomicUsize,
+        last_read: Mutex<Option<(u32, u64, u32, usize)>>,
+    }
+
+    impl IoDispatcher for PrePinnedTestDispatcher {
+        fn register_namespace(
+            &self,
+            _namespace_id: u32,
+            _session_manager: Weak<SessionManager<Namespace>>,
+        ) {
+        }
+
+        fn submit_io(&self, _namespace_id: u32, _operation: IoOperation, _request_id: RequestId) {
+            panic!("NvmeBlockService must not fall back to submit_io");
+        }
+
+        fn allocate_mapper_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Status> {
+            let alloc = self.allocator.lock().unwrap().clone().ok_or(Status::PEER_CLOSED)?;
+            let max_len = max_len.min(alloc.buffer_source().size());
+            Ok(alloc.allocate_buffer_sync_owned(max_len))
+        }
+
+        fn submit_read_pre_pinned(
+            &self,
+            namespace_id: u32,
+            start_lba: u64,
+            block_count: u32,
+            mut buffer: OwnedBuffer,
+            on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Status>) + Send>,
+        ) {
+            self.dispatched_reads.fetch_add(1, Ordering::SeqCst);
+            *self.last_read.lock().unwrap() =
+                Some((namespace_id, start_lba, block_count, buffer.len()));
+            buffer.fill(0xcd);
+            on_complete(Ok(buffer));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn nvme_block_service_validates_alignment_bounds_and_teardown() {
+        let allocator = Arc::new(BufferAllocator::new(
+            BlockSize::new(page_size()).unwrap(),
+            BufferSource::new(65536),
+        ));
+        let dispatcher = Arc::new(PrePinnedTestDispatcher {
+            allocator: Mutex::new(Some(Arc::clone(&allocator))),
+            dispatched_reads: AtomicUsize::new(0),
+            last_read: Mutex::new(None),
+        });
+
+        let max_transfer_blocks = NonZeroU32::new(16).expect("non-zero");
+        let make_service =
+            |block_size: u32, block_count: u64, dispatcher: Arc<dyn IoDispatcher>| {
+                let sm = Arc::new_cyclic(|weak_sm| {
+                    let namespace = Arc::new(Namespace {
+                        namespace_id: NAMESPACE_ID,
+                        block_size,
+                        block_count,
+                        max_transfer_blocks,
+                        device_flags: DeviceFlag::FUA_SUPPORT,
+                        device_info: DeviceInfo::Block(BlockInfo {
+                            device_flags: DeviceFlag::FUA_SUPPORT,
+                            block_count,
+                            max_transfer_blocks: Some(max_transfer_blocks),
+                        }),
+                        dispatcher,
+                        session_manager: weak_sm.clone(),
+                    });
+                    SessionManager::new(namespace, block_size)
+                });
+                sm.into_block_service(&sm)
+            };
+
+        let service =
+            make_service(BLOCK_SIZE, 64, Arc::clone(&dispatcher) as Arc<dyn IoDispatcher>);
+
+        // `allocate_buffer` clamps `65536` down to `max_transfer_bytes` (`16 * 512 = 8192`).
+        let buf = service.allocate_buffer(65536).expect("allocate buffer");
+        assert_eq!(buf.len(), 8192);
+
+        let (done_tx, done_rx) = oneshot::channel();
+        service
+            .read_blocks(
+                1024,
+                buf,
+                Box::new(move |res| {
+                    let _: Result<(), _> = done_tx.send(res);
+                }),
+            )
+            .expect("aligned in-range read_blocks");
+        let completed = done_rx.await.expect("callback invoked").expect("read succeeded");
+        assert_eq!(*dispatcher.last_read.lock().unwrap(), Some((NAMESPACE_ID, 2, 16, 8192)));
+        assert_eq!(completed.to_vec(), vec![0xcd; 8192]);
+        drop(completed);
+
+        // Unaligned device offset and out-of-range LBA are rejected synchronously.
+        let unaligned_err = service
+            .read_blocks(513, service.allocate_buffer(4096).unwrap(), Box::new(|_| {}))
+            .expect_err("unaligned device_offset rejected");
+        assert_eq!(unaligned_err.downcast_ref::<Status>(), Some(&Status::INVALID_ARGS));
+
+        let oor_err = service
+            .read_blocks(64 * 512, service.allocate_buffer(4096).unwrap(), Box::new(|_| {}))
+            .expect_err("out-of-range device_offset rejected");
+        assert_eq!(oor_err.downcast_ref::<Status>(), Some(&Status::OUT_OF_RANGE));
+
+        // `start_lba.checked_add(block_count)` `u64` overflow is rejected with `OUT_OF_RANGE`.
+        let overflow_offset = (u64::MAX / u64::from(BLOCK_SIZE)) * u64::from(BLOCK_SIZE);
+        let overflow_err = service
+            .read_blocks(overflow_offset, service.allocate_buffer(4096).unwrap(), Box::new(|_| {}))
+            .expect_err("u64 LBA overflow rejected");
+        assert_eq!(overflow_err.downcast_ref::<Status>(), Some(&Status::OUT_OF_RANGE));
+
+        // `block_count > max_transfer_blocks` (`32 > 16`) is rejected with `INVALID_ARGS`.
+        let oversized_err = service
+            .read_blocks(0, allocator.allocate_buffer_sync_owned(32 * 512), Box::new(|_| {}))
+            .expect_err("oversized block_count rejected");
+        assert_eq!(oversized_err.downcast_ref::<Status>(), Some(&Status::INVALID_ARGS));
+        assert_eq!(dispatcher.dispatched_reads.load(Ordering::SeqCst), 1);
+
+        // Unaligned `buf_len` and unaligned `vmo_offset` on a 4 KiB-block namespace are rejected
+        // synchronously with `INVALID_ARGS`.
+        let dispatcher_4k = Arc::new(PrePinnedTestDispatcher {
+            allocator: Mutex::new(Some(allocator)),
+            dispatched_reads: AtomicUsize::new(0),
+            last_read: Mutex::new(None),
+        });
+        let service_4k =
+            make_service(4096, u64::MAX, Arc::clone(&dispatcher_4k) as Arc<dyn IoDispatcher>);
+        let pool_512 =
+            Arc::new(BufferAllocator::new(BlockSize::SIZE_512B, BufferSource::new(16384)));
+
+        let unaligned_len_err = service_4k
+            .read_blocks(0, pool_512.allocate_buffer_sync_owned(512), Box::new(|_| {}))
+            .expect_err("unaligned buf_len rejected");
+        assert_eq!(unaligned_len_err.downcast_ref::<Status>(), Some(&Status::INVALID_ARGS));
+
+        pool_512
+            .allocate_buffer_sync_owned(8192)
+            .split(
+                |splittable| {
+                    let (_prefix, sub0) = splittable.take_prefix(512);
+                    let (misaligned_4k, sub1) = splittable.take_prefix(4096);
+                    assert_eq!(misaligned_4k.range().start, 512);
+                    let unaligned_vmo_offset_err = service_4k
+                        .read_blocks(0, misaligned_4k, Box::new(|_| {}))
+                        .expect_err("unaligned vmo_offset rejected");
+                    assert_eq!(
+                        unaligned_vmo_offset_err.downcast_ref::<Status>(),
+                        Some(&Status::INVALID_ARGS)
+                    );
+                    sub0.merge(|| Ok(()));
+                    sub1.merge(|| Ok(()));
+                    Ok(())
+                },
+                |_| {},
+            )
+            .expect("split buffer");
+        assert_eq!(dispatcher_4k.dispatched_reads.load(Ordering::SeqCst), 0);
+
+        // Releasing/quarantining the dispatcher's allocator during teardown fails subsequent
+        // `allocate_buffer` calls directly with `Status::PEER_CLOSED`.
+        *dispatcher.allocator.lock().unwrap() = None;
+        let teardown_err =
+            service.allocate_buffer(4096).expect_err("allocate_buffer fails after teardown");
+        assert_eq!(teardown_err.downcast_ref::<Status>(), Some(&Status::PEER_CLOSED));
+        assert_eq!(dispatcher.dispatched_reads.load(Ordering::SeqCst), 1);
     }
 }

@@ -14,6 +14,7 @@ use crate::commands::{
 };
 use crate::controller::{AcquiredResources, NvmeController};
 use crate::driver::NvmeDriver;
+use crate::namespace::IoDispatcher;
 use block_client::{
     BlockClient, BlockFifoCommand, BlockFifoRequest, BlockFifoResponse, BufferSlice,
     MutableBufferSlice, RemoteBlockClient, WriteFlags, WriteOptions,
@@ -33,8 +34,10 @@ use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
 use futures::future::join_all;
 use futures::stream::StreamExt;
+use mapping::{Extent, Extents, MAPPINGS_COMMAND, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use vmo_fifo::{Alignment, SyncSender};
 use zx::{
     BootDuration, BootInstant, Event, Rights, Signals, Status, Vmo, ok as zx_ok,
     system_get_page_size,
@@ -1628,6 +1631,57 @@ async fn namespace_mapper_open_session_succeeds() {
     started.stop_driver().await;
 }
 
+async fn open_test_mapper_session(
+    started: &DriverUnderTest<'_, NvmeDriver>,
+    instance: &str,
+) -> (fblock::MapperProxy, fblock::MapperSessionProxy, SyncSender<RawMappingCommand>) {
+    let mapper_proxy = connect_namespace_mapper(started, instance);
+    let (session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+    let mapping_vmo = Vmo::create(512 * 1024).expect("create mapping vmo");
+    let mapping_vmo_dup =
+        mapping_vmo.duplicate_handle(Rights::SAME_RIGHTS).expect("dup mapping vmo");
+    assert_eq!(
+        mapper_proxy
+            .open_session(session_server, mapping_vmo_dup, None, None)
+            .await
+            .expect("open_session fidl"),
+        Ok(())
+    );
+    let sender = SyncSender::<RawMappingCommand>::new(
+        mapping_vmo,
+        Alignment::SIZE_8B,
+        PENDING_COMMANDS_CAPACITY,
+    )
+    .expect("SyncSender::new");
+    (mapper_proxy, session_proxy, sender)
+}
+
+fn commit_mapper_extents(
+    sender: &mut SyncSender<RawMappingCommand>,
+    key: u64,
+    stored_size: u64,
+    extents_slice: &[Extent],
+) {
+    let extents = Extents::try_new(extents_slice, 0).expect("Extents::try_new");
+    let encoded: Vec<u64> = Extents::encode_extents(&extents).collect();
+    let payload_bytes = encoded.len() * size_of::<u64>();
+    let mut payload = sender.reserve_payload(payload_bytes).expect("reserve_payload");
+    for (mut chunk, val) in payload.data().chunks_mut(size_of::<u64>()).zip(encoded.iter().copied())
+    {
+        chunk.copy_from_slice(&val.to_le_bytes());
+    }
+    let cmd = RawMappingCommand {
+        opcode: MAPPINGS_COMMAND,
+        offset: payload.offset(),
+        key,
+        stored_size,
+        device_offset: 0,
+        metadata_count: 0,
+        extent_count: u32::try_from(encoded.len()).expect("extent_count fits"),
+    };
+    payload.commit(cmd).expect("commit mapping command");
+}
+
 #[fuchsia::test]
 async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
     let ctrl = FakeController::new();
@@ -1644,19 +1698,8 @@ async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
     let (mut harness, _inspect_rx) = ctrl.make_harness(None);
     let started = harness.start_driver().await.expect("start driver");
 
-    let mapper_proxy = connect_namespace_mapper(&started, "namespace-1");
-    let (session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
-    let mapping_vmo = Vmo::create(512 * 1024).expect("create mapping vmo");
-    let mapping_vmo_dup =
-        mapping_vmo.duplicate_handle(Rights::SAME_RIGHTS).expect("dup mapping vmo");
-
-    assert_eq!(
-        mapper_proxy
-            .open_session(session_server, mapping_vmo_dup, None, None)
-            .await
-            .expect("open_session fidl"),
-        Ok(())
-    );
+    let (mapper_proxy, session_proxy, mut sender) =
+        open_test_mapper_session(&started, "namespace-1").await;
     let (key, paged_vmo) = session_proxy
         .create_vmo(8192, fblock::CreateVmoOptions::empty())
         .await
@@ -1665,33 +1708,12 @@ async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
 
     // Push a single `MAPPINGS_COMMAND` into `mapping_vmo` mapping `[0..8192)` to device offset 0
     // so faulting `paged_vmo` triggers an internal `Read` on hardware SQ 1 from `PagerThread`.
-    let extents = mapping::Extents::try_new(
-        &[mapping::Extent::try_new(0..8192, Some(0)).expect("Extent::try_new")],
-        0,
-    )
-    .expect("Extents::try_new");
-    let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
-        mapping_vmo,
-        vmo_fifo::Alignment::SIZE_8B,
-        mapping::PENDING_COMMANDS_CAPACITY,
-    )
-    .expect("SyncSender::new");
-    let mut payload = sender.reserve_payload(8).expect("reserve_payload");
-    for (mut chunk, val) in
-        payload.data().chunks_mut(8).zip(mapping::Extents::encode_extents(&extents))
-    {
-        chunk.copy_from_slice(&val.to_le_bytes());
-    }
-    let cmd = mapping::RawMappingCommand {
-        opcode: mapping::MAPPINGS_COMMAND,
-        offset: payload.offset(),
+    commit_mapper_extents(
+        &mut sender,
         key,
-        stored_size: 8192,
-        device_offset: 0,
-        metadata_count: 0,
-        extent_count: 1,
-    };
-    payload.commit(cmd).expect("commit mapping command");
+        8192,
+        &[Extent::try_new(0..8192, Some(0)).expect("Extent::try_new")],
+    );
 
     let fault_task = fasync::unblock(move || {
         let mut buf = [0u8; 4096];
@@ -1715,7 +1737,12 @@ async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
 
     stop_fut.await;
     assert!(fault_task.await.is_err());
-    assert_eq!(ctrl.bti().info().expect("bti info").pmo_count, 0);
+    // All 5 queue PMTs are unpinned once PCI BME disable confirms DMA halted, while the shared
+    // `PinnedBufferAllocator` (quarantined immediately on surprise removal) closes its chunk-0 PMT
+    // into BTI quarantine and `NvmeDriver::stop` sweeps it via `release_bti_quarantine`.
+    let bti_info = ctrl.bti().info().expect("bti info");
+    assert_eq!(bti_info.pmo_count, 0);
+    assert_eq!(bti_info.quarantine_count, 0);
     drop(session_proxy);
     drop(mapper_proxy);
 }
@@ -1899,4 +1926,232 @@ async fn concurrent_multi_session_fifo_io_with_lock_free_pin_and_pushback() {
 
     started.stop_driver().await;
     assert_eq!(ctrl.bti().info().expect("bti info after stop").pmo_count, 0);
+}
+
+#[fuchsia::test]
+async fn mapper_pager_reads_use_pre_pinned_buffers_without_per_io_bti_pin_churn() {
+    let ctrl = FakeController::new();
+    ctrl.add_namespace_with_config(
+        1,
+        FakeNamespaceConfig { block_count: 4096, ..FakeNamespaceConfig::default() },
+    );
+
+    let observed_read_pmos: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_bg = Arc::clone(&observed_read_pmos);
+    ctrl.add_io_command(IoCommandOpcode::Read, move |ctrl, sub, cqe| {
+        let active_pmos = ctrl.bti().info().expect("bti info during active SQ 1 read").pmo_count;
+        observed_bg.lock().push(active_pmos);
+
+        let nlb = usize::try_from(sub.nlb_block_count()).expect("nlb fits");
+        let payload = synthetic_lba_bytes(sub.start_lba(), nlb);
+        ctrl.dma_write_prp(sub.prp1(), sub.prp2(), &payload);
+        cqe.set_status_code(GenericStatus::Success as u8);
+    });
+
+    let (mut harness, _inspect_rx) = ctrl.make_harness(None);
+    let started = harness.start_driver().await.expect("start driver");
+    let baseline_pmos = ctrl.bti().info().expect("baseline bti info").pmo_count;
+
+    let (mapper_proxy, session_proxy, mut sender) =
+        open_test_mapper_session(&started, "namespace-1").await;
+
+    // 1. First page-in across a 64 KiB extent (four 16 KiB 4-page PRP-list reads across
+    //    non-adjacent `FakeBti` pages) uses chunk 0 (`1 MiB`) pinned once at allocator creation.
+    let (key1, paged_vmo1) = session_proxy
+        .create_vmo(65536, fblock::CreateVmoOptions::empty())
+        .await
+        .expect("create_vmo fidl")
+        .expect("create_vmo 1");
+    commit_mapper_extents(
+        &mut sender,
+        key1,
+        65536,
+        &[Extent::try_new(0..65536, Some(16 * 512)).expect("extent 1")],
+    );
+
+    let read1 = fasync::unblock(move || {
+        let mut buf = vec![0u8; 65536];
+        paged_vmo1.read(&mut buf, 0).expect("paged_vmo1 read");
+        buf
+    })
+    .await;
+    assert_eq!(read1, synthetic_lba_bytes(16, 128));
+
+    let steady_pmos = ctrl.bti().info().expect("steady bti info").pmo_count;
+    assert_eq!(steady_pmos, baseline_pmos + 1);
+    {
+        let recorded = observed_read_pmos.lock();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&count| count == steady_pmos));
+    }
+
+    // 2. Subsequent page-ins across discontiguous multi-extent VMOs and sparse holes keep
+    //    `pmo_count` completely constant both during active SQ 1 DMA and across reads.
+    observed_read_pmos.lock().clear();
+
+    let (key2, paged_vmo2) = session_proxy
+        .create_vmo(32768, fblock::CreateVmoOptions::empty())
+        .await
+        .expect("create_vmo fidl")
+        .expect("create_vmo 2");
+    commit_mapper_extents(
+        &mut sender,
+        key2,
+        32768,
+        &[
+            Extent::try_new(0..16384, Some(200 * 512)).expect("extent 2a"),
+            Extent::try_new(16384..32768, Some(504 * 512)).expect("extent 2b"),
+        ],
+    );
+
+    let (key3, paged_vmo3) = session_proxy
+        .create_vmo(49152, fblock::CreateVmoOptions::empty())
+        .await
+        .expect("create_vmo fidl")
+        .expect("create_vmo 3");
+    commit_mapper_extents(
+        &mut sender,
+        key3,
+        49152,
+        &[
+            Extent::try_new(0..16384, Some(800 * 512)).expect("extent 3a"),
+            Extent::try_new(16384..32768, None).expect("sparse hole 3b"),
+            Extent::try_new(32768..49152, Some(904 * 512)).expect("extent 3c"),
+        ],
+    );
+
+    let read2 = fasync::unblock(move || {
+        let mut buf = vec![0u8; 32768];
+        paged_vmo2.read(&mut buf, 0).expect("paged_vmo2 read");
+        buf
+    })
+    .await;
+    let mut expected2 = synthetic_lba_bytes(200, 32);
+    expected2.extend_from_slice(&synthetic_lba_bytes(504, 32));
+    assert_eq!(read2, expected2);
+    assert_eq!(ctrl.bti().info().expect("bti info after read2").pmo_count, steady_pmos);
+
+    let read3 = fasync::unblock(move || {
+        let mut buf = vec![0u8; 49152];
+        paged_vmo3.read(&mut buf, 0).expect("paged_vmo3 read");
+        buf
+    })
+    .await;
+    let mut expected3 = synthetic_lba_bytes(800, 32);
+    expected3.extend(std::iter::repeat_n(0u8, 16384));
+    expected3.extend_from_slice(&synthetic_lba_bytes(904, 32));
+    assert_eq!(read3, expected3);
+    assert_eq!(ctrl.bti().info().expect("bti info after read3").pmo_count, steady_pmos);
+
+    {
+        let recorded = observed_read_pmos.lock();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&count| count == steady_pmos));
+    }
+
+    assert_eq!(session_proxy.close().await.expect("close fidl"), Ok(()));
+    drop(session_proxy);
+    drop(mapper_proxy);
+
+    started.stop_driver().await;
+    let bti_info = ctrl.bti().info().expect("bti info after stop");
+    assert_eq!(bti_info.pmo_count, 0);
+    assert_eq!(bti_info.quarantine_count, 0);
+}
+
+#[fuchsia::test]
+async fn surprise_removal_with_failed_bme_disable_quarantines_mapper_pinned_buffers() {
+    let ctrl = FakeController::new();
+    ctrl.add_namespace(1);
+
+    let (in_flight_tx, in_flight_rx) = oneshot::channel::<u64>();
+    let in_flight_tx = Mutex::new(Some(in_flight_tx));
+    ctrl.add_async_io_command(IoCommandOpcode::Read, move |_ctrl, sub| {
+        if let Some(tx) = in_flight_tx.lock().take() {
+            let _: Result<(), u64> = tx.send(sub.prp1());
+        }
+    });
+
+    let (mut harness, _inspect_rx) = ctrl.make_harness(None);
+    let started = harness.start_driver().await.expect("start driver");
+
+    let (mapper_proxy, session_proxy, mut sender) =
+        open_test_mapper_session(&started, "namespace-1").await;
+    let (key, paged_vmo) = session_proxy
+        .create_vmo(8192, fblock::CreateVmoOptions::empty())
+        .await
+        .expect("create_vmo fidl")
+        .expect("create_vmo");
+    commit_mapper_extents(
+        &mut sender,
+        key,
+        8192,
+        &[Extent::try_new(0..8192, Some(0)).expect("extent")],
+    );
+
+    let fault_task = fasync::unblock(move || {
+        let mut buf = [0u8; 4096];
+        paged_vmo.read(&mut buf, 0)
+    });
+
+    let prp1 = in_flight_rx.await.expect("Mapper pager read reached SQ 1");
+    let pinned_before = ctrl.bti().info().expect("bti info before removal").pmo_count;
+    assert!(pinned_before >= 6);
+    assert!(ctrl.bti().get_pinned_vmo().find_phys(prp1 as usize).is_some());
+
+    // Simulate PCIe surprise removal with failed `set_bus_mastering(false)` so
+    // `dma_halted == false`.
+    ctrl.set_simulate_removed(true, true);
+
+    started.stop_driver().await;
+    assert!(fault_task.await.is_err());
+    drop(session_proxy);
+    drop(mapper_proxy);
+
+    assert!(ctrl.registers().shutdown_events().is_empty());
+    let bti_info = ctrl.bti().info().expect("bti info after removal");
+    assert_eq!(bti_info.pmo_count, pinned_before);
+    assert_eq!(bti_info.quarantine_count, pinned_before);
+    assert!(
+        ctrl.bti().get_pinned_vmo().find_phys(prp1 as usize).is_some(),
+        "PinnedBufferAllocator PMT backing wedged Mapper read must remain quarantined"
+    );
+}
+
+#[fuchsia::test]
+async fn teardown_sweeps_quarantined_allocator_pmts_when_dma_halt_later_succeeds() {
+    let ctrl = FakeController::new();
+    ctrl.add_namespace_with_config(
+        1,
+        FakeNamespaceConfig { block_count: 1024, ..FakeNamespaceConfig::default() },
+    );
+
+    let (mut harness, _inspect_rx) = ctrl.make_harness(None);
+    let started = harness.start_driver().await.expect("start driver");
+    let nvme_ctrl = Arc::clone(started.get_driver().expect("driver").controller());
+
+    // Simulate a `Mapper` buffer allocated on `io_processor` inside `service_scope` whose shared
+    // allocator gets quarantined during an earlier `!dma_halted` fault and only drops after
+    // `stop_controller` has completed with `dma_halted == true`.
+    let held_buf =
+        nvme_ctrl.io_processor().allocate_mapper_buffer(4096).expect("allocate mapper buffer");
+    nvme_ctrl.io_processor().quarantine_mapper_allocator();
+
+    // Stop the controller cleanly (`dma_halted == true`), then drop `held_buf` (putting chunk 0's
+    // PMT into BTI quarantine after `stop_controller`'s initial sweep), and verify
+    // `NvmeDriver::stop` sweeps the newly quarantined PMT after `service_scope` teardown.
+    nvme_ctrl.stop_controller(true).await;
+    let info_after_ctrl_stop = ctrl.bti().info().expect("bti info after stop_controller");
+    assert_eq!(info_after_ctrl_stop.pmo_count, 1);
+    assert_eq!(info_after_ctrl_stop.quarantine_count, 0);
+
+    drop(held_buf);
+    let info_before_final_sweep = ctrl.bti().info().expect("bti info before final sweep");
+    assert_eq!(info_before_final_sweep.pmo_count, 1);
+    assert_eq!(info_before_final_sweep.quarantine_count, 1);
+
+    started.stop_driver().await;
+    let info_after_driver_stop = ctrl.bti().info().expect("bti info after stop_driver");
+    assert_eq!(info_after_driver_stop.pmo_count, 0);
+    assert_eq!(info_after_driver_stop.quarantine_count, 0);
 }

@@ -17,7 +17,7 @@ rustc_library(
     crate_name = "storage_units",
     edition = "2024",
     visibility = [
-        "//src/devices/block/drivers/cqhci:__pkg__",
+        "//src/devices/block/drivers:__subpackages__",
         "//src/storage:__subpackages__",
     ],
     deps = select({

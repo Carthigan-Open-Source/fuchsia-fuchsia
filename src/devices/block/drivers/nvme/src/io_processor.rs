@@ -9,7 +9,7 @@ use crate::commands::Submission;
 use crate::namespace::{IoDispatcher, IoOperation, Namespace, WORKER_SCHEDULER_ROLE};
 use crate::queue_pair::{
     CompletedTransfer, CompletionEvent, DataDirection, DataTransfer, MAX_PINNED_PAGES, PreparedDma,
-    QueuePair, SubmitPreparedError, prepare_unpinned_dma,
+    QueuePair, SubmitPreparedError, prepare_pre_pinned_dma, prepare_unpinned_dma,
 };
 use crate::registers::{
     CapabilityReg, InterruptMaskClearReg, InterruptMaskSetReg, NvmeRegisterBlock,
@@ -27,6 +27,7 @@ use futures::future::FutureExt;
 use futures::select_biased;
 use futures::task::AtomicWaker;
 use log::{debug, error, info, trace, warn};
+use mapping::reader::MAX_READ_BUFFER_SIZE;
 use mmio::Mmio;
 use std::future::poll_fn;
 use std::pin::pin;
@@ -34,8 +35,17 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::thread::{Builder, JoinHandle};
+use storage_device::buffer::OwnedBuffer;
+use storage_device::buffer_allocator::BufferSource;
+use storage_device::pinned_buffer_allocator::PinnedBufferAllocator;
+use storage_units::{BlockSize, page_size};
 use zx::sys::zx_paddr_t;
-use zx::{BootDuration, BootInstant, Bti, Interrupt, Status};
+use zx::{BootDuration, BootInstant, Bti, Interrupt, Rights, Status};
+
+/// Shared controller-wide `Mapper` read buffer pool capacity (`16 MiB`; chunk 0 `1 MiB` is pinned
+/// upfront when the first `Mapper` read allocates a buffer, and additional `1 MiB` chunks pin
+/// dynamically on demand).
+const MAPPER_BUFFER_POOL_CAPACITY: usize = MAX_READ_BUFFER_SIZE * 16;
 
 /// Minimum controller ready/shutdown timeout floor in milliseconds (`500 ms`).
 pub const MIN_CONTROLLER_TIMEOUT_MS: u64 = 500;
@@ -105,34 +115,45 @@ pub async fn wait_for_reset<M: Mmio>(
     }
 }
 
+/// Completion target of an active hardware I/O command.
+pub enum InFlightCompletion {
+    /// Block session or internal callback request tracked by [`SessionManager`].
+    Request(RequestId),
+
+    /// Direct callback completion (used by pre-pinned `Mapper` pager reads).
+    Callback(Box<dyn FnOnce(Result<(), Status>) + Send>),
+}
+
 /// Metadata tracked per active hardware command in [`IoProcessor`].
 struct InFlightIo {
     namespace_id: u32,
-    request_id: RequestId,
+    completion: InFlightCompletion,
     submitted_at: BootInstant,
     logged_overdue: bool,
 }
 
 /// Completion item moved out of [`IoProcessorState`] so `Pmt::unpin` / cache invalidation and
-/// `SessionManager::complete_request` execute without holding the queue lock.
+/// completion callbacks execute without holding the queue lock.
 pub struct CompletedIo {
     namespace_id: u32,
-    request_id: RequestId,
+    completion: InFlightCompletion,
     outcome: Result<(), Status>,
     cleanup: Option<CompletedTransfer>,
 }
 
 impl CompletedIo {
-    /// Unpins and cache-invalidates any completed DMA transfer before returning request metadata.
-    pub fn take(self) -> (u32, RequestId, Result<(), Status>) {
-        let Self { namespace_id, request_id, outcome, cleanup } = self;
+    /// Unpins and cache-invalidates any completed DMA transfer before invoking the completion
+    /// target.
+    fn complete<M: Mmio>(self, processor: &IoProcessor<M>) {
+        let Self { namespace_id, completion, outcome, cleanup } = self;
         drop(cleanup);
-        (namespace_id, request_id, outcome)
+        processor.complete_in_flight(namespace_id, completion, outcome);
     }
 }
 
 struct QueuePinConfig {
     bti: Bti,
+    alloc_block_size: BlockSize,
     page_size: usize,
     has_prp_buffers: bool,
 }
@@ -151,11 +172,11 @@ impl<M: Mmio> IoProcessorState<M> {
         self.io_queue.as_ref().map_or(0, QueuePair::in_flight_count)
     }
 
-    fn take_all_in_flight(&mut self) -> Vec<(u32, RequestId)> {
+    fn take_all_in_flight(&mut self) -> Vec<(u32, InFlightCompletion)> {
         let mut out = Vec::new();
         for slot in &mut self.in_flight {
             if let Some(entry) = slot.take() {
-                out.push((entry.namespace_id, entry.request_id));
+                out.push((entry.namespace_id, entry.completion));
             }
         }
         out
@@ -163,6 +184,12 @@ impl<M: Mmio> IoProcessorState<M> {
 }
 
 type NamespaceEntry = (u32, Weak<SessionManager<Namespace>>);
+
+enum MapperAllocatorState {
+    Uninitialized,
+    Ready(Arc<PinnedBufferAllocator>),
+    Closed,
+}
 
 fn map_dma_error(status: Status) -> Status {
     if status == Status::INVALID_ARGS { Status::INVALID_ARGS } else { Status::INTERNAL }
@@ -174,6 +201,7 @@ pub struct IoProcessor<M: Mmio> {
     namespaces: OnceLock<Box<[NamespaceEntry]>>,
     pending_namespaces: Mutex<Vec<NamespaceEntry>>,
     pin_config: OnceLock<QueuePinConfig>,
+    mapper_allocator: Mutex<MapperAllocatorState>,
     state: Mutex<IoProcessorState<M>>,
     accepting_submissions: AtomicBool,
     slot_available: Condvar,
@@ -192,6 +220,7 @@ impl<M: Mmio> IoProcessor<M> {
             namespaces: OnceLock::new(),
             pending_namespaces: Mutex::new(Vec::new()),
             pin_config: OnceLock::new(),
+            mapper_allocator: Mutex::new(MapperAllocatorState::Uninitialized),
             state: Mutex::new(IoProcessorState {
                 io_queue: None,
                 in_flight: Vec::new(),
@@ -219,16 +248,26 @@ impl<M: Mmio> IoProcessor<M> {
     /// Freezes the registered namespace table and installs `io_queue` before IRQ or FIDL serving
     /// begins. Returns the queue's maximum in-flight command capacity.
     pub fn install_queue(&self, io_queue: QueuePair<M>, bti: Bti) -> usize {
+        let alloc_block_size = {
+            let registered =
+                std::mem::take(&mut *self.pending_namespaces.lock()).into_boxed_slice();
+            let mut max_bs: BlockSize = page_size().into();
+            for (_, sm) in &registered {
+                if let Some(sm) = sm.upgrade()
+                    && let Some(bs) = BlockSize::new(u64::from(sm.block_size()))
+                {
+                    max_bs = max_bs.max(bs);
+                }
+            }
+            assert!(self.namespaces.set(registered).is_ok(), "install_queue called more than once");
+            max_bs
+        };
         let pin_cfg = QueuePinConfig {
             bti,
+            alloc_block_size,
             page_size: io_queue.page_size(),
             has_prp_buffers: io_queue.has_prp_buffers(),
         };
-        {
-            let mut pending = self.pending_namespaces.lock();
-            let registered = std::mem::take(&mut *pending).into_boxed_slice();
-            assert!(self.namespaces.set(registered).is_ok(), "install_queue called more than once");
-        }
         assert!(self.pin_config.set(pin_cfg).is_ok(), "install_queue called more than once");
 
         let capacity = io_queue.capacity();
@@ -286,16 +325,48 @@ impl<M: Mmio> IoProcessor<M> {
         }
     }
 
-    /// Fails every `(namespace_id, request_id)` in `items` with `status`.
-    #[inline(never)]
-    pub fn complete_failed_batch(&self, items: Vec<(u32, RequestId)>, status: Status) {
-        for (namespace_id, request_id) in items {
-            self.complete_request(namespace_id, request_id, Err(status));
+    fn complete_in_flight(
+        &self,
+        namespace_id: u32,
+        completion: InFlightCompletion,
+        outcome: Result<(), Status>,
+    ) {
+        match completion {
+            InFlightCompletion::Request(request_id) => {
+                self.complete_request(namespace_id, request_id, outcome);
+            }
+            InFlightCompletion::Callback(callback) => {
+                callback(outcome);
+            }
         }
     }
 
+    /// Fails every `(namespace_id, completion)` in `items` with `status`.
+    #[inline(never)]
+    pub fn complete_failed_batch(&self, items: Vec<(u32, InFlightCompletion)>, status: Status) {
+        for (namespace_id, completion) in items {
+            self.complete_in_flight(namespace_id, completion, Err(status));
+        }
+    }
+
+    /// Quarantines and closes the shared `Mapper` [`PinnedBufferAllocator`], if initialized, so
+    /// subsequent buffer drops leave active DMA mappings quarantined and parked allocation waiters
+    /// wake immediately.
+    pub fn quarantine_mapper_allocator(&self) {
+        let prev =
+            std::mem::replace(&mut *self.mapper_allocator.lock(), MapperAllocatorState::Closed);
+        if let MapperAllocatorState::Ready(alloc) = prev {
+            alloc.quarantine();
+        }
+    }
+
+    /// Clears the stored shared `Mapper` [`PinnedBufferAllocator`] reference during teardown.
+    pub fn release_mapper_allocator(&self) {
+        *self.mapper_allocator.lock() = MapperAllocatorState::Closed;
+    }
+
     /// Drains all ready CQEs into `completed`, rings `CQHDBL`, wakes slot/drain waiters, and runs
-    /// DMA unpin + request completion outside the queue lock.
+    /// DMA unpin + completion callbacks outside the queue lock.
     pub fn drain_completions(&self, completed: &mut Vec<CompletedIo>) {
         completed.clear();
         let mut untracked_cleanups: Vec<CompletedTransfer> = Vec::new();
@@ -323,7 +394,8 @@ impl<M: Mmio> IoProcessor<M> {
                             Ok(())
                         } else {
                             warn!(
-                                "Completed IO transaction cid={cid} with error: status_type={:#x}, status={:#x}",
+                                "Completed IO transaction cid={cid} with error: \
+                                 status_type={:#x}, status={:#x}",
                                 u8::from(completion.dw3.status_code_type()),
                                 completion.dw3.status_code()
                             );
@@ -332,7 +404,7 @@ impl<M: Mmio> IoProcessor<M> {
                         match in_flight.get_mut(usize::from(cid)).and_then(Option::take) {
                             Some(entry) => completed.push(CompletedIo {
                                 namespace_id: entry.namespace_id,
-                                request_id: entry.request_id,
+                                completion: entry.completion,
                                 outcome,
                                 cleanup,
                             }),
@@ -363,8 +435,7 @@ impl<M: Mmio> IoProcessor<M> {
         }
 
         for item in completed.drain(..) {
-            let (namespace_id, request_id, outcome) = item.take();
-            self.complete_request(namespace_id, request_id, outcome);
+            item.complete(self);
         }
     }
 
@@ -440,8 +511,8 @@ impl<M: Mmio> IoProcessor<M> {
         }
     }
 
-    /// Removes the installed I/O queue and any remaining in-flight request IDs during teardown.
-    pub fn take_for_teardown(&self) -> (Option<QueuePair<M>>, Vec<(u32, RequestId)>) {
+    /// Removes the installed I/O queue and any remaining in-flight completions during teardown.
+    pub fn take_for_teardown(&self) -> (Option<QueuePair<M>>, Vec<(u32, InFlightCompletion)>) {
         let mut guard = self.state.lock();
         self.accepting_submissions.store(false, Ordering::Release);
         (guard.io_queue.take(), guard.take_all_in_flight())
@@ -460,9 +531,10 @@ impl<M: Mmio> IoProcessor<M> {
     /// Failsafe invoked by [`IoProcessorDropGuard`] when the driver is dropped without awaiting
     /// graceful `stop()`.
     ///
-    /// Wakes any session threads parked in `submit_io` and fails any uncompleted request tokens
-    /// (unblocking internal barrier/mapper waiters) WITHOUT unpinning `io_queue`, so live DMA
-    /// mappings remain safely quarantined on the BTI when the controller drops.
+    /// Wakes any session threads parked in `submit_io`, quarantines the shared `Mapper`
+    /// [`PinnedBufferAllocator`] pool, and fails any uncompleted request or `Mapper` tokens
+    /// WITHOUT unpinning `io_queue`, so live DMA mappings remain safely quarantined on the BTI
+    /// when the controller drops.
     pub fn abort_for_unclean_drop(&self) {
         let pending = {
             let mut guard = self.state.lock();
@@ -474,6 +546,7 @@ impl<M: Mmio> IoProcessor<M> {
             self.drain_waker.wake();
             pending
         };
+        self.quarantine_mapper_allocator();
         self.complete_failed_batch(pending, Status::PEER_CLOSED);
     }
 
@@ -555,6 +628,13 @@ impl<M: Mmio> IoProcessor<M> {
                 true
             }
         };
+        // Quarantine the shared `Mapper` allocator immediately upon latching `halted_status`
+        // (before any early return or asynchronous reset/BME wait) so any `OwnedBuffer` dropped by
+        // a pager thread whose `submit_read_pre_pinned` is rejected while DMA halt is still
+        // unconfirmed closes its PMT into Zircon BTI quarantine rather than calling `pmt.unpin()`
+        // or zeroing pages. If `stop_controller` later confirms DMA halted,
+        // `release_bti_quarantine` sweeps all quarantined PMTs cleanly.
+        self.quarantine_mapper_allocator();
         if !should_halt_dma {
             return;
         }
@@ -625,6 +705,8 @@ impl<M: Mmio> IoProcessor<M> {
         self.complete_failed_batch(failed_items, status_to_report);
     }
 
+    /// Returns the queue's DMA pinning configuration if submissions are still accepted, or the
+    /// halt/teardown status otherwise.
     fn check_accepting_submissions(&self) -> Result<&QueuePinConfig, Status> {
         if !self.accepting_submissions.load(Ordering::Acquire) {
             let guard = self.state.lock();
@@ -637,67 +719,62 @@ impl<M: Mmio> IoProcessor<M> {
         }
         self.pin_config.get().ok_or(Status::PEER_CLOSED)
     }
-}
 
-impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
-    fn register_namespace(
+    /// Builds a [`PreparedDma`] descriptor from a caller-owned pre-pinned [`OwnedBuffer`] without
+    /// invoking `zx_bti_pin`.
+    fn prepare_pre_pinned_read<'a>(
         &self,
-        namespace_id: u32,
-        session_manager: Weak<SessionManager<Namespace>>,
-    ) {
-        let mut pending = self.pending_namespaces.lock();
-        assert!(
-            self.namespaces.get().is_none(),
-            "register_namespace called after install_queue froze namespaces"
+        buffer: &OwnedBuffer,
+        scratch: &'a mut [zx_paddr_t; MAX_PINNED_PAGES],
+    ) -> Result<PreparedDma<'a>, Status> {
+        let pin_cfg = self.check_accepting_submissions()?;
+        let (Some(vmo), Some(paddrs), Some(contiguity)) =
+            (buffer.vmo(), buffer.paddrs(), buffer.contiguity())
+        else {
+            return Err(Status::INVALID_ARGS);
+        };
+        let data = DataTransfer::vmo(
+            &vmo,
+            buffer.range().start as u64,
+            buffer.len(),
+            DataDirection::FromDevice,
         );
-        pending.push((namespace_id, session_manager));
+        prepare_pre_pinned_dma(
+            pin_cfg.page_size,
+            pin_cfg.has_prp_buffers,
+            &data,
+            paddrs,
+            contiguity,
+            scratch,
+        )
+        .map_err(|status| {
+            error!("Failed to prepare pre-pinned Mapper read DMA transfer: {status}");
+            map_dma_error(status)
+        })
     }
 
-    fn submit_io(&self, namespace_id: u32, operation: IoOperation, request_id: RequestId) {
-        let pin_cfg = match self.check_accepting_submissions() {
-            Ok(pin_cfg) => pin_cfg,
-            Err(status) => {
-                self.complete_request(namespace_id, request_id, Err(status));
-                return;
-            }
-        };
-
-        let (submission, transfer) = Self::prepare_submission(namespace_id, &operation);
-        let mut scratch: [zx_paddr_t; MAX_PINNED_PAGES];
-        let mut prepared: Option<PreparedDma<'_>> = match transfer {
-            Some(data) => {
-                scratch = [0; MAX_PINNED_PAGES];
-                match prepare_unpinned_dma(
-                    &pin_cfg.bti,
-                    pin_cfg.page_size,
-                    pin_cfg.has_prp_buffers,
-                    &data,
-                    &mut scratch,
-                ) {
-                    Ok(dma) => Some(dma),
-                    Err(status) => {
-                        error!("Failed to prepare IO DMA transfer: {status}");
-                        self.complete_request(namespace_id, request_id, Err(map_dma_error(status)));
-                        return;
-                    }
-                }
-            }
-            None => None,
-        };
-
+    /// Submits an NVMe I/O command with an optional pre-prepared DMA transfer, parking on
+    /// `slot_available` if all hardware command slots are currently occupied.
+    fn submit_prepared_io(
+        &self,
+        namespace_id: u32,
+        submission: Submission,
+        mut prepared: Option<PreparedDma<'_>>,
+        completion: InFlightCompletion,
+    ) {
         let mut guard = self.state.lock();
 
         loop {
             if let Some(status) = guard.halted_status {
                 drop(guard);
                 drop(prepared);
-                self.complete_request(namespace_id, request_id, Err(status));
+                self.complete_in_flight(namespace_id, completion, Err(status));
                 return;
             }
             if guard.closed || guard.io_queue.is_none() {
                 drop(guard);
                 drop(prepared);
-                self.complete_request(namespace_id, request_id, Err(Status::PEER_CLOSED));
+                self.complete_in_flight(namespace_id, completion, Err(Status::PEER_CLOSED));
                 return;
             }
 
@@ -717,7 +794,7 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
                         == 1;
                     let prev = guard.in_flight[usize::from(cid)].replace(InFlightIo {
                         namespace_id,
-                        request_id,
+                        completion,
                         submitted_at: BootInstant::get(),
                         logged_overdue: false,
                     });
@@ -742,7 +819,7 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
                         );
                         drop(guard);
                         drop(prepared);
-                        self.complete_request(namespace_id, request_id, Err(Status::IO));
+                        self.complete_in_flight(namespace_id, completion, Err(Status::IO));
                         return;
                     }
                     self.slot_available.wait(&mut guard);
@@ -752,11 +829,121 @@ impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
                     let reply_status = map_dma_error(status);
                     drop(guard);
                     drop(ret);
-                    self.complete_request(namespace_id, request_id, Err(reply_status));
+                    self.complete_in_flight(namespace_id, completion, Err(reply_status));
                     return;
                 }
             }
         }
+    }
+}
+
+impl<M: Mmio + Send + 'static> IoDispatcher for IoProcessor<M> {
+    fn register_namespace(
+        &self,
+        namespace_id: u32,
+        session_manager: Weak<SessionManager<Namespace>>,
+    ) {
+        let mut pending = self.pending_namespaces.lock();
+        assert!(
+            self.namespaces.get().is_none(),
+            "register_namespace called after install_queue froze namespaces"
+        );
+        pending.push((namespace_id, session_manager));
+    }
+
+    fn submit_io(&self, namespace_id: u32, operation: IoOperation, request_id: RequestId) {
+        let pin_cfg = match self.check_accepting_submissions() {
+            Ok(cfg) => cfg,
+            Err(status) => {
+                self.complete_request(namespace_id, request_id, Err(status));
+                return;
+            }
+        };
+
+        let (submission, transfer) = Self::prepare_submission(namespace_id, &operation);
+        let mut scratch: [zx_paddr_t; MAX_PINNED_PAGES];
+        let prepared = match transfer {
+            Some(data) => {
+                scratch = [0; MAX_PINNED_PAGES];
+                match prepare_unpinned_dma(
+                    &pin_cfg.bti,
+                    pin_cfg.page_size,
+                    pin_cfg.has_prp_buffers,
+                    &data,
+                    &mut scratch,
+                ) {
+                    Ok(dma) => Some(dma),
+                    Err(status) => {
+                        error!("Failed to prepare IO DMA transfer: {status}");
+                        self.complete_request(namespace_id, request_id, Err(map_dma_error(status)));
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+
+        self.submit_prepared_io(
+            namespace_id,
+            submission,
+            prepared,
+            InFlightCompletion::Request(request_id),
+        );
+    }
+
+    fn allocate_mapper_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Status> {
+        let allocator = {
+            let mut slot = self.mapper_allocator.lock();
+            let pin_cfg = self.check_accepting_submissions()?;
+            match &*slot {
+                MapperAllocatorState::Ready(alloc) => Arc::clone(alloc),
+                MapperAllocatorState::Closed => return Err(Status::PEER_CLOSED),
+                MapperAllocatorState::Uninitialized => {
+                    let bti = pin_cfg.bti.duplicate_handle(Rights::SAME_RIGHTS)?;
+                    let minimum_contiguity = bti.info()?.minimum_contiguity;
+                    let alloc = Arc::new(PinnedBufferAllocator::new(
+                        pin_cfg.alloc_block_size,
+                        BufferSource::new(MAPPER_BUFFER_POOL_CAPACITY),
+                        bti,
+                        minimum_contiguity,
+                    ));
+                    *slot = MapperAllocatorState::Ready(Arc::clone(&alloc));
+                    alloc
+                }
+            }
+        };
+        let max_len = max_len.min(allocator.buffer_source().size());
+        allocator
+            .allocate_buffer_sync_owned(max_len)
+            .map_err(|_| self.check_accepting_submissions().err().unwrap_or(Status::PEER_CLOSED))
+    }
+
+    fn submit_read_pre_pinned(
+        &self,
+        namespace_id: u32,
+        start_lba: u64,
+        block_count: u32,
+        buffer: OwnedBuffer,
+        on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Status>) + Send>,
+    ) {
+        let mut scratch = [0; MAX_PINNED_PAGES];
+        let prepared = match self.prepare_pre_pinned_read(&buffer, &mut scratch) {
+            Ok(dma) => dma,
+            Err(status) => {
+                drop(buffer);
+                on_complete(Err(status));
+                return;
+            }
+        };
+
+        self.submit_prepared_io(
+            namespace_id,
+            Submission::nvm_read(namespace_id, start_lba, block_count),
+            Some(prepared),
+            InFlightCompletion::Callback(Box::new(move |outcome| {
+                on_complete(outcome.map(|()| buffer));
+            })),
+        );
     }
 }
 
@@ -1022,7 +1209,7 @@ mod tests {
         Completion, GenericStatus, IdentifyNamespace, LbaFormat, StatusCodeType,
     };
     use crate::namespace::{ControllerLimits, NamespaceServer};
-    use crate::registers::{NVME_REG_CSTS, NVME_REG_DOORBELL_BASE};
+    use crate::registers::{NVME_REG_CC, NVME_REG_CSTS, NVME_REG_DOORBELL_BASE};
     use block_client::{BlockClient, BufferSlice, RemoteBlockClient};
     use diagnostics_assertions::assert_data_tree;
     use fake_bti::FakeBti;
@@ -1039,6 +1226,7 @@ mod tests {
     use std::mem::size_of;
     use std::sync::atomic::AtomicUsize;
     use std::task::Context;
+    use storage_device::buffer_allocator::BufferAllocator;
     use zerocopy::transmute;
     use zx::sys::zx_paddr_t;
     use zx::{NullableHandle, Rights, VirtualInterrupt, Vmo, system_get_page_size};
@@ -1183,6 +1371,7 @@ mod tests {
         bti: FakeBti,
         processor: Arc<IoProcessor<TestMmio>>,
         ns_server: Arc<NamespaceServer>,
+        _extra_ns_servers: Vec<Arc<NamespaceServer>>,
         regs: Arc<Mutex<NvmeRegisterBlock<TestMmio>>>,
         bar_vmo: Vmo,
         cq_phys: usize,
@@ -1190,9 +1379,17 @@ mod tests {
     }
 
     fn setup_processor(entries: u32) -> TestProcessorSetup {
+        setup_processor_with_options(entries, false, &[])
+    }
+
+    fn setup_processor_with_options(
+        entries: u32,
+        preallocate_prp: bool,
+        extra_namespaces: &[(u32, IdentifyNamespace)],
+    ) -> TestProcessorSetup {
         let page = system_get_page_size() as usize;
         let bti = FakeBti::create().expect("create fake bti");
-        let paddrs: Vec<zx_paddr_t> = (1..256).map(|i| i * 16 * page).collect();
+        let paddrs: Vec<zx_paddr_t> = (1..=1024).map(|i| i * 16 * page).collect();
         bti.set_paddrs(&paddrs);
 
         let bar_vmo = Vmo::create(0x2000).expect("bar vmo");
@@ -1211,18 +1408,60 @@ mod tests {
             1,
             &make_namespace_identify(),
             &ControllerLimits::default(),
-            dispatcher,
+            Arc::clone(&dispatcher),
             None,
         )
         .expect("create namespace");
+        let mut extra_ns_servers = Vec::with_capacity(extra_namespaces.len());
+        for (nsid, identify) in extra_namespaces {
+            extra_ns_servers.push(
+                NamespaceServer::new(
+                    *nsid,
+                    identify,
+                    &ControllerLimits::default(),
+                    Arc::clone(&dispatcher),
+                    None,
+                )
+                .expect("create extra namespace"),
+            );
+        }
 
         let bti_handle = bti.duplicate_handle(Rights::SAME_RIGHTS).expect("dup bti");
         let io_bti = bti.duplicate_handle(Rights::SAME_RIGHTS).expect("dup io bti");
-        let io_queue =
-            QueuePair::new(&bti_handle, 1, entries, io_db, 4, false).expect("create io queue");
+        let io_queue = QueuePair::new(&bti_handle, 1, entries, io_db, 4, preallocate_prp)
+            .expect("create io queue");
         let cq_phys = io_queue.completion_queue().device_address();
         let capacity = processor.install_queue(io_queue, io_bti);
-        TestProcessorSetup { bti, processor, ns_server, regs, bar_vmo, cq_phys, capacity }
+        TestProcessorSetup {
+            bti,
+            processor,
+            ns_server,
+            _extra_ns_servers: extra_ns_servers,
+            regs,
+            bar_vmo,
+            cq_phys,
+            capacity,
+        }
+    }
+
+    fn submit_pre_pinned_oneshot(
+        dispatcher: &dyn IoDispatcher,
+        namespace_id: u32,
+        start_lba: u64,
+        block_count: u32,
+        buffer: OwnedBuffer,
+    ) -> oneshot::Receiver<Result<OwnedBuffer, Status>> {
+        let (tx, rx) = oneshot::channel();
+        dispatcher.submit_read_pre_pinned(
+            namespace_id,
+            start_lba,
+            block_count,
+            buffer,
+            Box::new(move |res| {
+                let _: Result<(), _> = tx.send(res);
+            }),
+        );
+        rx
     }
 
     fn write_cqe(bti: &FakeBti, cq_phys: usize, slot: usize, cid: u16, phase: bool) {
@@ -1256,7 +1495,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn irq_thread_drains_completions_and_updates_interrupt_count() {
-        let TestProcessorSetup { bti, processor, ns_server, regs, bar_vmo: _, cq_phys, capacity } =
+        let TestProcessorSetup { bti, processor, ns_server, regs, cq_phys, capacity, .. } =
             setup_processor(8);
         let bti = Arc::new(bti);
         let inspector = Inspector::default();
@@ -1552,5 +1791,179 @@ mod tests {
             }
         }
         assert_eq!(bti.info().expect("bti info").pmo_count, 0);
+    }
+
+    #[fuchsia::test]
+    async fn pre_pinned_read_and_lazy_mapper_allocator_lifecycle() {
+        let page = system_get_page_size() as usize;
+        // Register a 512B namespace (`ns 1`) and a 16 KiB namespace (`ns 2`); the lazy shared
+        // allocator must align offsets to `max(page_size, 16384)`.
+        let mut id_16k =
+            IdentifyNamespace { nsze: 64, ncap: 64, nuse: 64, ..IdentifyNamespace::default() };
+        id_16k.lba_formats[0] = LbaFormat::from_parts(14, 0, 0);
+        let TestProcessorSetup { bti, processor, cq_phys, .. } =
+            setup_processor_with_options(8, true, &[(2, id_16k)]);
+        let dispatcher: Arc<dyn IoDispatcher> = Arc::clone(&processor) as Arc<dyn IoDispatcher>;
+
+        let queue_pmo_count = bti.info().expect("bti info").pmo_count;
+
+        // 1. Lazy allocation creates a single shared `PinnedBufferAllocator` (1 chunk-0 PMT)
+        //    aligned to `16384`.
+        let buf_a = dispatcher.allocate_mapper_buffer(4096).expect("alloc a");
+        let buf_b = dispatcher.allocate_mapper_buffer(4096).expect("alloc b");
+        assert_eq!(buf_a.range().start, 0);
+        assert_eq!(buf_b.range().start, 16384);
+        drop(buf_b);
+        let steady_pmo_count = bti.info().expect("bti info").pmo_count;
+        assert_eq!(steady_pmo_count, queue_pmo_count + 1);
+
+        let done_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 4, 8, buf_a);
+        assert_eq!(bti.info().expect("bti info").pmo_count, steady_pmo_count);
+
+        write_cqe(&bti, cq_phys, 0, 0, true);
+        let mut completed = Vec::new();
+        processor.drain_completions(&mut completed);
+        let returned_buf = done_rx.await.expect("rx").expect("pre-pinned read ok");
+        assert_eq!(returned_buf.len(), 4096);
+        drop(returned_buf);
+
+        // 2. Unpinned buffer passed to `submit_read_pre_pinned` fails with `INVALID_ARGS`.
+        let unpinned_pool = Arc::new(BufferAllocator::new(
+            BlockSize::new(page as u64).unwrap(),
+            BufferSource::new(16384),
+        ));
+        let unpinned_buf = unpinned_pool.allocate_buffer_sync_owned(4096);
+        let inv_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 0, 8, unpinned_buf);
+        assert_eq!(inv_rx.await.expect("inv rx").unwrap_err(), Status::INVALID_ARGS);
+
+        // 3. Unclean drop via `IoProcessorDropGuard` quarantines the shared allocator and fails
+        //    both in-flight reads and subsequent `allocate_mapper_buffer` calls.
+        let guard = IoProcessorDropGuard::new(Arc::clone(&processor));
+        let wedged_buf = dispatcher.allocate_mapper_buffer(4096).expect("alloc wedged");
+        let wedged_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 16, 8, wedged_buf);
+        drop(guard);
+
+        assert_eq!(wedged_rx.await.expect("wedged rx").unwrap_err(), Status::PEER_CLOSED);
+        assert_eq!(dispatcher.allocate_mapper_buffer(4096).unwrap_err(), Status::PEER_CLOSED);
+        assert_eq!(bti.info().expect("bti info").pmo_count, steady_pmo_count);
+    }
+
+    #[fuchsia::test]
+    async fn halt_on_fatal_or_removed_quarantines_mapper_allocator_before_reset_completes() {
+        // Case A: `in_flight_count() > 0` while `halt_on_fatal_or_removed` is suspended inside
+        // `wait_for_reset`. A pager thread holding an already-allocated dynamic chunk (`chunk 1`)
+        // buffer that calls `submit_read_pre_pinned` during that `.await` window must NOT unpin or
+        // zero `chunk 1` before DMA halt is confirmed.
+        {
+            let TestProcessorSetup { bti, processor, ns_server, regs, bar_vmo, .. } =
+                setup_processor(8);
+            let dispatcher: Arc<dyn IoDispatcher> = Arc::clone(&processor) as Arc<dyn IoDispatcher>;
+
+            // Fill chunk 0 (`1 MiB`) so `buf_chunk1` allocates in dynamic `chunk 1` (`1 MiB`).
+            let hold_chunk0 =
+                dispatcher.allocate_mapper_buffer(MAX_READ_BUFFER_SIZE).expect("alloc chunk 0");
+            let mut buf_chunk1 = dispatcher.allocate_mapper_buffer(4096).expect("alloc chunk 1");
+            assert_eq!(buf_chunk1.range().start, MAX_READ_BUFFER_SIZE);
+            buf_chunk1.fill(0xab);
+            let vmo = buf_chunk1.vmo().expect("vmo");
+            let chunk1_paddr = buf_chunk1.paddrs().expect("paddrs")[0];
+            let pmos_with_chunk1 = bti.info().expect("bti info").pmo_count;
+
+            // Put 1 command in flight on SQ 1 so `halt_on_fatal_or_removed` enters
+            // `wait_for_reset`.
+            let held_read = dispatcher.allocate_mapper_buffer(512).expect("alloc held");
+            let held_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 0, 1, held_read);
+
+            // Set `CC.EN = 1` and `CSTS.RDY = 1 | CSTS.CFS = 1` (`0x3`) so
+            // `halt_on_fatal_or_removed` writes `CC.EN = 0` and suspends inside `wait_for_reset`.
+            bar_vmo.write(&1u32.to_le_bytes(), NVME_REG_CC as u64).expect("set CC.EN=1");
+            bar_vmo.write(&3u32.to_le_bytes(), NVME_REG_CSTS as u64).expect("set CSTS=RDY|CFS");
+
+            let pci_scope = Scope::new_with_name("pci-halt-test");
+            let (pci_client, pci_server) = fidl_next::fuchsia::create_channel();
+            pci_server.spawn_on(
+                MinimalPciServer { bme_disabled: Arc::new(AtomicBool::new(false)) },
+                &pci_scope,
+            );
+            let pci = pci_client.spawn();
+
+            let mut halt_fut =
+                pin!(processor.halt_on_fatal_or_removed(false, &regs, &pci, CapabilityReg(0)));
+            let mut noop_cx = Context::from_waker(noop_waker_ref());
+            assert!(
+                halt_fut.as_mut().poll(&mut noop_cx).is_pending(),
+                "halt_on_fatal_or_removed must suspend in wait_for_reset while CSTS.RDY=1"
+            );
+
+            // Reject `submit_read_pre_pinned` during the reset window: dropping `buf_chunk1` must
+            // close `chunk 1`'s PMT into quarantine without calling `pmt.unpin()` or `clean_range`.
+            let late_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 8, 8, buf_chunk1);
+            assert_eq!(late_rx.await.expect("late rx").unwrap_err(), Status::IO);
+            assert_eq!(bti.info().expect("bti info mid-reset").pmo_count, pmos_with_chunk1);
+            assert!(bti.get_pinned_vmo().find_phys(chunk1_paddr).is_some());
+            let mut bytes = vec![0u8; 4096];
+            vmo.read(&mut bytes, MAX_READ_BUFFER_SIZE as u64).expect("vmo read");
+            assert_eq!(bytes, vec![0xab; 4096]);
+
+            // Clear `CSTS.RDY = 0` so `halt_on_fatal_or_removed` finishes cleanly.
+            drop(hold_chunk0);
+            bar_vmo.write(&0u32.to_le_bytes(), NVME_REG_CSTS as u64).expect("clear CSTS.RDY=0");
+            halt_fut.await;
+            assert_eq!(held_rx.await.expect("held rx").unwrap_err(), Status::IO);
+
+            pci_scope.cancel().await;
+            fasync::unblock(move || ns_server.terminate()).await;
+            let (io_queue, _) = processor.take_for_teardown();
+            if let Some(q) = io_queue {
+                // SAFETY: Reset completed in unit test.
+                unsafe {
+                    q.unpin();
+                }
+            }
+        }
+
+        // Case B: `in_flight_count() == 0` early return in `halt_on_fatal_or_removed` also
+        // quarantines the shared allocator before returning.
+        {
+            let TestProcessorSetup { bti, processor, ns_server, regs, .. } = setup_processor(8);
+            let dispatcher: Arc<dyn IoDispatcher> = Arc::clone(&processor) as Arc<dyn IoDispatcher>;
+
+            let hold_chunk0 =
+                dispatcher.allocate_mapper_buffer(MAX_READ_BUFFER_SIZE).expect("alloc chunk 0");
+            let mut buf_chunk1 = dispatcher.allocate_mapper_buffer(4096).expect("alloc chunk 1");
+            buf_chunk1.fill(0xcd);
+            let vmo = buf_chunk1.vmo().expect("vmo");
+            let chunk1_paddr = buf_chunk1.paddrs().expect("paddrs")[0];
+            let pmos_with_chunk1 = bti.info().expect("bti info").pmo_count;
+
+            let pci_scope = Scope::new_with_name("pci-idle-halt-test");
+            let (pci_client, pci_server) = fidl_next::fuchsia::create_channel();
+            pci_server.spawn_on(
+                MinimalPciServer { bme_disabled: Arc::new(AtomicBool::new(false)) },
+                &pci_scope,
+            );
+            let pci = pci_client.spawn();
+
+            processor.halt_on_fatal_or_removed(true, &regs, &pci, CapabilityReg(0)).await;
+
+            let late_rx = submit_pre_pinned_oneshot(&*dispatcher, 1, 0, 8, buf_chunk1);
+            assert_eq!(late_rx.await.expect("late rx").unwrap_err(), Status::IO_NOT_PRESENT);
+            assert_eq!(bti.info().expect("bti info").pmo_count, pmos_with_chunk1);
+            assert!(bti.get_pinned_vmo().find_phys(chunk1_paddr).is_some());
+            let mut bytes = vec![0u8; 4096];
+            vmo.read(&mut bytes, MAX_READ_BUFFER_SIZE as u64).expect("vmo read");
+            assert_eq!(bytes, vec![0xcd; 4096]);
+
+            drop(hold_chunk0);
+            pci_scope.cancel().await;
+            fasync::unblock(move || ns_server.terminate()).await;
+            let (io_queue, _) = processor.take_for_teardown();
+            if let Some(q) = io_queue {
+                // SAFETY: Idle test queue.
+                unsafe {
+                    q.unpin();
+                }
+            }
+        }
     }
 }

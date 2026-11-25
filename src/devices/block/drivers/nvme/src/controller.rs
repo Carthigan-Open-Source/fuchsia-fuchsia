@@ -121,6 +121,7 @@ pub struct NvmeController {
     lifecycle: futures::lock::Mutex<LifecycleState>,
     driver_shutdown: AtomicBool,
     hw_halted: AtomicBool,
+    dma_halted_on_teardown: AtomicBool,
     admin_timeout: BootDuration,
     limits: ControllerLimits,
     irq_mode: InterruptMode,
@@ -487,6 +488,7 @@ impl NvmeController {
             }),
             driver_shutdown: AtomicBool::new(false),
             hw_halted: AtomicBool::new(false),
+            dma_halted_on_teardown: AtomicBool::new(false),
             admin_timeout,
             limits: ControllerLimits {
                 max_data_transfer_bytes: None,
@@ -963,6 +965,9 @@ impl NvmeController {
         }
         lifecycle.torn_down = true;
         self.io_processor.close_submissions();
+        if !delete_io_queues_if_healthy {
+            self.io_processor.quarantine_mapper_allocator();
+        }
 
         if let Some(worker) = lifecycle.io_worker.take() {
             worker.irq_thread.stop().await;
@@ -981,6 +986,9 @@ impl NvmeController {
         } else {
             None
         };
+        if io_qid_for_delete.is_none() {
+            self.io_processor.quarantine_mapper_allocator();
+        }
 
         if let Some(io_qid) = io_qid_for_delete {
             let healthy = {
@@ -1144,7 +1152,11 @@ impl NvmeController {
                 drop(io_queue);
             }
         }
+        if !dma_halted {
+            self.io_processor.quarantine_mapper_allocator();
+        }
         self.io_processor.complete_failed_batch(remaining_in_flight, Status::PEER_CLOSED);
+        self.io_processor.release_mapper_allocator();
 
         if let Some(pending_io_queue) = lifecycle.pending_io_queue.take() {
             if dma_halted {
@@ -1156,7 +1168,8 @@ impl NvmeController {
                 }
             } else {
                 error!(
-                    "Skipping pending IO queue unpin because DMA halt could not be confirmed; quarantining PMTs"
+                    "Skipping pending IO queue unpin because DMA halt could not be confirmed; \
+                     quarantining PMTs"
                 );
                 drop(pending_io_queue);
             }
@@ -1173,19 +1186,31 @@ impl NvmeController {
                 }
             } else {
                 error!(
-                    "Skipping Admin queue unpin because neither CSTS.RDY clear nor PCI BME disable succeeded; quarantining PMTs"
+                    "Skipping Admin queue unpin because neither CSTS.RDY clear nor PCI BME \
+                     disable succeeded; quarantining PMTs"
                 );
                 drop(admin_queue);
             }
         }
 
         if dma_halted {
-            // SAFETY: Controller DMA has ceased (`rdy_cleared || bme_disabled`) and all
-            // driver-owned queues/transactions have been unpinned, so hardware is no longer
-            // accessing any pages on `self.bti`.
-            if let Err(status) = unsafe { self.bti.release_quarantine() } {
-                warn!("Failed to release BTI quarantine during teardown: {status}");
-            }
+            self.dma_halted_on_teardown.store(true, Ordering::Release);
+            self.release_bti_quarantine();
+        }
+    }
+
+    /// Sweeps any quarantined PMTs on `self.bti` once [`Self::stop_controller`] has confirmed that
+    /// hardware DMA ceased (`rdy_cleared || bme_disabled`). No-op if DMA halt was not confirmed.
+    pub fn release_bti_quarantine(&self) {
+        if !self.dma_halted_on_teardown.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `self.dma_halted_on_teardown` is stored as `true` (with `Release` ordering) only
+        // in `stop_controller` after confirming `rdy_cleared || bme_disabled` and closing/unpinning
+        // all queues and submissions, so hardware is permanently halted and cannot perform DMA to
+        // any pages on `self.bti`.
+        if let Err(status) = unsafe { self.bti.release_quarantine() } {
+            warn!("Failed to release BTI quarantine during teardown: {status}");
         }
     }
 
