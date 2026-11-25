@@ -11,9 +11,13 @@
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <utility>
 
+#include <fbl/auto_lock.h>
+#include <fbl/mutex.h>
 #include <fbl/ref_counted.h>
 #include <usb/request-cpp.h>
 
@@ -47,6 +51,37 @@ constexpr size_t kRequestSize = 272;
 extern const char16_t* kStringDescriptors[][2];
 
 constexpr usb_speed_t kDeviceSpeed = USB_SPEED_FULL;
+
+// A replaceable `fit::function` hook that tests may set while other threads invoke it.
+//
+// `Load()` returns a snapshot that keeps the loaded function alive while the caller invokes it,
+// even if another thread concurrently replaces the hook. `Set()` does not wait for invocations of
+// the previous hook to finish, so clearing a hook is not a quiescence point: tests must join or
+// otherwise quiesce threads that may still be running a hook before destroying state that it
+// captures by reference.
+template <typename Signature>
+class ThreadSafeHook {
+ public:
+  using Fn = fit::function<Signature>;
+
+  void Set(Fn hook) {
+    std::shared_ptr<const Fn> next = hook ? std::make_shared<const Fn>(std::move(hook)) : nullptr;
+    {
+      fbl::AutoLock lock(&lock_);
+      hook_.swap(next);
+    }
+    // `next` now holds the previous hook, which is released outside `lock_`.
+  }
+
+  std::shared_ptr<const Fn> Load() const {
+    fbl::AutoLock lock(&lock_);
+    return hook_;
+  }
+
+ private:
+  mutable fbl::Mutex lock_;
+  std::shared_ptr<const Fn> hook_ __TA_GUARDED(lock_);
+};
 
 class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
                 public fidl::Server<fuchsia_hardware_usb_hci::UsbHci> {
@@ -125,24 +160,26 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
 
-  void SetEmptyState(bool should_return_empty) { should_return_empty_ = should_return_empty; }
-  void SetErrorState(zx_status_t error) { error_state_ = error; }
+  void SetEmptyState(bool should_return_empty) { should_return_empty_.store(should_return_empty); }
+  void SetErrorState(zx_status_t error) { error_state_.store(error); }
 
   const usb_hci_protocol_t* proto() { return &proto_; }
-  uint8_t configuration() { return selected_configuration_; }
+  uint8_t configuration() const { return selected_configuration_.load(); }
   usb::BorrowedRequestQueue<void> pending_requests() { return std::move(pending_requests_); }
-  void set_custom_control_handling(bool enabled) { custom_control_ = enabled; }
-  void set_include_endpoints_in_config(bool enabled) { include_endpoints_in_config_ = enabled; }
+  void set_custom_control_handling(bool enabled) { custom_control_.store(enabled); }
+  void set_include_endpoints_in_config(bool enabled) {
+    include_endpoints_in_config_.store(enabled);
+  }
 
   void set_enable_endpoint_hook(
       fit::function<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
                                 const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>
           hook) {
-    enable_endpoint_hook_ = std::move(hook);
+    enable_endpoint_hook_.Set(std::move(hook));
   }
 
-  uint8_t reset_endpoint() { return reset_endpoint_; }
-  bool device_reset() { return device_reset_; }
+  uint8_t reset_endpoint() const { return reset_endpoint_.load(); }
+  bool device_reset() const { return device_reset_.load(); }
   ddk::UsbBusInterfaceProtocolClient& bus_intf() { return bus_intf_; }
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>& hci_interface_client() {
     return hci_interface_client_;
@@ -159,21 +196,23 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 
  private:
   async_dispatcher_t* dispatcher_;
-  bool should_return_empty_ = false;
-  zx_status_t error_state_ = ZX_OK;
-  bool device_reset_ = false;
-  bool custom_control_ = false;
-  bool include_endpoints_in_config_ = false;
-  uint8_t selected_configuration_ = 0;
+  std::atomic<bool> should_return_empty_ = false;
+  std::atomic<zx_status_t> error_state_ = ZX_OK;
+  std::atomic<bool> device_reset_ = false;
+  std::atomic<bool> custom_control_ = false;
+  std::atomic<bool> include_endpoints_in_config_ = false;
+  std::atomic<uint8_t> selected_configuration_ = 0;
   usb_hci_protocol_t proto_;
-  uint8_t reset_endpoint_ = 0;
+  std::atomic<uint8_t> reset_endpoint_ = 0;
+  ThreadSafeHook<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
+                             const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>
+      enable_endpoint_hook_;
+  // Internally synchronized.
+  usb::BorrowedRequestQueue<void> pending_requests_;
+  // Not synchronized: tests read these only after the synchronous calls that write them return.
   std::optional<uint32_t> configured_hub_id_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_added_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_removed_;
-  fit::function<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
-                            const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>
-      enable_endpoint_hook_;
-  usb::BorrowedRequestQueue<void> pending_requests_;
   ddk::UsbBusInterfaceProtocolClient bus_intf_;
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface> hci_interface_client_;
 };
@@ -181,15 +220,21 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 class FakeTimer : public UsbWaiterInterface {
  public:
   zx_status_t Wait(sync_completion_t* completion, zx_duration_t duration) override {
-    return timeout_handler_(completion, duration);
+    auto handler = timeout_handler_.Load();
+    if (!handler) {
+      // Without a handler, behave like the production waiter.
+      return sync_completion_wait(completion, duration);
+    }
+    return (*handler)(completion, duration);
   }
 
+  // Passing `nullptr` restores the default, real wait on the completion.
   void set_timeout_handler(fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> handler) {
-    timeout_handler_ = std::move(handler);
+    timeout_handler_.Set(std::move(handler));
   }
 
  private:
-  fit::function<zx_status_t(sync_completion_t*, zx_duration_t)> timeout_handler_;
+  ThreadSafeHook<zx_status_t(sync_completion_t*, zx_duration_t)> timeout_handler_;
 };
 
 }  // namespace usb_bus

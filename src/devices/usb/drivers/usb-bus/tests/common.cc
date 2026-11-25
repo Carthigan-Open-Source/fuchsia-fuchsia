@@ -19,14 +19,14 @@ FakeHci::FakeHci(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {
 
 zx_status_t FakeHci::UsbHciResetEndpoint(uint32_t device_id, uint8_t ep_address) {
   if (device_id == kDeviceId) {
-    reset_endpoint_ = ep_address;
+    reset_endpoint_.store(ep_address);
   }
   return ZX_OK;
 }
 
 zx_status_t FakeHci::UsbHciResetDevice(uint32_t hub_address, uint32_t device_id) {
   if (device_id == kDeviceId) {
-    device_reset_ = true;
+    device_reset_.store(true);
   }
   return ZX_OK;
 }
@@ -40,15 +40,16 @@ zx_status_t FakeHci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
 void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
                                  const usb_request_complete_callback_t* complete_cb_) {
   usb::BorrowedRequest<void> request(usb_request_, *complete_cb_, sizeof(usb_request_t));
-  if (error_state_ != ZX_OK) {
-    request.Complete(error_state_, 0);
+  zx_status_t err = error_state_.load();
+  if (err != ZX_OK) {
+    request.Complete(err, 0);
     return;
   }
-  if (should_return_empty_) {
+  if (should_return_empty_.load()) {
     request.Complete(ZX_OK, 0);
     return;
   }
-  if ((request.request()->header.ep_address == 0) && !custom_control_) {
+  if ((request.request()->header.ep_address == 0) && !custom_control_.load()) {
     if (request.request()->setup.bm_request_type == kStandardDeviceIn &&
         request.request()->setup.b_request == fdescriptor::StandardRequest::kGetDescriptor) {
       auto type = usb_descriptor_type_from_w_value(request.request()->setup.w_value);
@@ -70,7 +71,7 @@ void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
         }
           return;
         case fdescriptor::DescriptorType::kConfiguration: {
-          if (include_endpoints_in_config_) {
+          if (include_endpoints_in_config_.load()) {
             // Full USB Configuration descriptor bundle (USB 2.0 §9.4.3 & §9.6.3).
             // A USB configuration response concatenates the Configuration descriptor
             // followed by all Interface and Endpoint descriptors.
@@ -215,7 +216,7 @@ void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
     if ((request.request()->setup.bm_request_type == kStandardDeviceOut) &&
         (request.request()->setup.b_request ==
          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration))) {
-      selected_configuration_ = static_cast<uint8_t>(request.request()->setup.w_value);
+      selected_configuration_.store(static_cast<uint8_t>(request.request()->setup.w_value));
       request.Complete(ZX_OK, 0);
       return;
     }
@@ -229,10 +230,10 @@ zx_status_t FakeHci::UsbHciEnableEndpoint(uint32_t device_id,
                                           const usb_endpoint_descriptor_t* ep_desc,
                                           const usb_ss_ep_comp_descriptor_t* ss_com_desc,
                                           bool enable) {
-  if (!enable_endpoint_hook_) {
-    return ZX_ERR_BAD_STATE;
+  if (auto hook = enable_endpoint_hook_.Load()) {
+    return (*hook)(device_id, ep_desc, ss_com_desc, enable);
   }
-  return enable_endpoint_hook_(device_id, ep_desc, ss_com_desc, enable);
+  return ZX_ERR_BAD_STATE;
 }
 
 void FakeHci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {

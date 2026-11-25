@@ -41,9 +41,6 @@ class DeviceTest : public zxtest::Test {
     hci_ = std::make_unique<FakeHci>((*dispatcher_)->async_dispatcher());
 
     timer_ = fbl::MakeRefCounted<FakeTimer>();
-    timer_->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-      return sync_completion_wait(completion, duration);
-    });
 
     auto hci_endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
     auto usb_endpoints = fidl::Endpoints<fuchsia_hardware_usb::Usb>::Create();
@@ -978,9 +975,6 @@ TEST_F(DeviceTest, UsbServiceEnableAndConnectToEndpoint) {
   });
 
   auto timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   std::shared_ptr<MockDevice> custom_root = MockDevice::FakeRootParent();
   fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci> hci_endpoints =
@@ -1301,9 +1295,6 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorTooShortRejected) {
   // such a response is invalid.
   hci_ = std::make_unique<EvilFakeHci>((*dispatcher_)->async_dispatcher(), 1, 1);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHci>::Create();
@@ -1321,9 +1312,6 @@ TEST_F(EvilDeviceTest, GetConfigurationDescriptorDifferentSizesAreRejected) {
   hci_ = std::make_unique<EvilFakeHci>((*dispatcher_)->async_dispatcher(),
                                        sizeof(usb_configuration_descriptor_t), 65535);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
@@ -1490,9 +1478,6 @@ TEST_F(EvilDeviceTest, InitRetriesTransientDescriptorFailures) {
                                                       /*config_full_failures=*/2,
                                                       /*set_config_failures=*/0);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
   auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_hci::UsbHci>();
@@ -1529,9 +1514,6 @@ TEST_F(EvilDeviceTest, InitDoesNotRetrySetConfigurationStall) {
                                                       /*config_full_failures=*/0,
                                                       /*set_config_failures=*/1);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
@@ -1551,9 +1533,6 @@ TEST_F(EvilDeviceTest, InitFailsAfterExhaustingDescriptorRetries) {
                                                       /*config_full_failures=*/0,
                                                       /*set_config_failures=*/0);
   fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-  timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-    return sync_completion_wait(completion, duration);
-  });
 
   async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
   std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
@@ -1600,9 +1579,6 @@ TEST_F(EvilDeviceTest, InitDoesNotRetryNonStallTransferErrors) {
     auto error_hci = std::make_unique<TransferErrorFakeHci>((*dispatcher_)->async_dispatcher(),
                                                             fail_only_set_config);
     fbl::RefPtr<FakeTimer> timer = fbl::MakeRefCounted<FakeTimer>();
-    timer->set_timeout_handler([=](sync_completion_t* completion, zx_duration_t duration) {
-      return sync_completion_wait(completion, duration);
-    });
 
     async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
     std::shared_ptr<MockDevice> root = MockDevice::FakeRootParent();
@@ -1615,4 +1591,62 @@ TEST_F(EvilDeviceTest, InitDoesNotRetryNonStallTransferErrors) {
     EXPECT_EQ(error_hci->attempts(), 1u);
   }
 }
+
+namespace {
+
+TEST(TestFakes, FakeTimerWaitsOnCompletionWithoutHandler) {
+  auto timer = fbl::MakeRefCounted<FakeTimer>();
+  sync_completion_t completion;
+  EXPECT_EQ(timer->Wait(&completion, 0), ZX_ERR_TIMED_OUT);
+  sync_completion_signal(&completion);
+  EXPECT_OK(timer->Wait(&completion, 0));
+
+  timer->set_timeout_handler([](sync_completion_t*, zx_duration_t) { return ZX_ERR_INTERNAL; });
+  EXPECT_EQ(timer->Wait(&completion, 0), ZX_ERR_INTERNAL);
+  timer->set_timeout_handler(nullptr);
+  EXPECT_OK(timer->Wait(&completion, 0));
+}
+
+TEST(TestFakes, FakeHciEnableEndpointWithoutHookReturnsBadState) {
+  FakeHci hci(nullptr);
+  usb_endpoint_descriptor_t ep_desc = {};
+  EXPECT_EQ(hci.UsbHciEnableEndpoint(kDeviceId, &ep_desc, nullptr, true), ZX_ERR_BAD_STATE);
+  hci.set_enable_endpoint_hook([](uint32_t, const usb_endpoint_descriptor_t*,
+                                  const usb_ss_ep_comp_descriptor_t*, bool) { return ZX_OK; });
+  EXPECT_OK(hci.UsbHciEnableEndpoint(kDeviceId, &ep_desc, nullptr, true));
+  hci.set_enable_endpoint_hook(nullptr);
+  EXPECT_EQ(hci.UsbHciEnableEndpoint(kDeviceId, &ep_desc, nullptr, true), ZX_ERR_BAD_STATE);
+}
+
+TEST(TestFakes, ThreadSafeHookKeepsReplacedHookAliveWhileRunning) {
+  ThreadSafeHook<int()> hook;
+  sync_completion_t entered;
+  sync_completion_t release;
+  hook.Set([&entered, &release, value = std::make_unique<int>(1)] {
+    sync_completion_signal(&entered);
+    sync_completion_wait(&release, ZX_TIME_INFINITE);
+    return *value;
+  });
+  int old_result = 0;
+  std::thread caller([&] {
+    std::shared_ptr<const fit::function<int()>> snapshot = hook.Load();
+    if (snapshot) {
+      old_result = (*snapshot)();
+    }
+  });
+  EXPECT_OK(sync_completion_wait(&entered, ZX_TIME_INFINITE));
+  // Replace the hook while `caller` is still running the previous one.
+  hook.Set([] { return 2; });
+  sync_completion_signal(&release);
+  caller.join();
+  EXPECT_EQ(old_result, 1);
+
+  std::shared_ptr<const fit::function<int()>> current = hook.Load();
+  ASSERT_TRUE(current != nullptr);
+  EXPECT_EQ((*current)(), 2);
+  hook.Set(nullptr);
+  EXPECT_TRUE(hook.Load() == nullptr);
+}
+
+}  // namespace
 }  // namespace usb_bus
