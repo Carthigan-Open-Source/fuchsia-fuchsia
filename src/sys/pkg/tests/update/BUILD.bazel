@@ -2,16 +2,34 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":update-integration-tests"],
+    visibility = ["//src/sys/pkg:__pkg__"],
+)
 
 rustc_test(
     name = "update_integration_test",
     srcs = ["src/lib.rs"],
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
-    visibility = ["//visibility:private"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
@@ -34,4 +52,41 @@ rustc_test(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:pretty_assertions",
     ],
+)
+
+fx_packaged_binary(
+    name = "update_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":update_integration_test",
+    binary_name = "update_integration_test",
+)
+
+fx_component_manifest(
+    name = "update-integration-test-manifest",
+    testonly = True,
+    component_name = "update-integration-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/update-integration-test.cml",
+)
+
+fx_test_component(
+    name = "update-integration-test-component",
+    compiled_manifest = ":update-integration-test-manifest",
+    deps = [":update_integration_test_packaged_bin"],
+)
+
+fx_package(
+    name = "update-integration-tests-package",
+    package_name = "update-integration-tests",
+    testonly = True,
+    resources = ["//src/sys/pkg/bin/update:update_packaged_bin"],
+    test_components = [":update-integration-test-component"],
+)
+
+fx_test(
+    name = "update-integration-tests",
+    package = ":update-integration-tests-package",
 )

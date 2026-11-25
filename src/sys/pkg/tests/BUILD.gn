@@ -11,7 +11,6 @@ if (is_fuchsia) {
       "pkg-resolver:hermetic_tests",
       "pkgdir:hermetic_tests",
       "system-updater:hermetic_tests",
-      "update:hermetic_tests",
     ]
 
     if (current_cpu == "riscv64") {

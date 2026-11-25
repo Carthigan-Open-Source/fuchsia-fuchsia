@@ -59,6 +59,7 @@ fx_packaged_binary(
     name = "update_packaged_bin",
     binary = "//src/sys/pkg/bin/multi-universal-tool",
     binary_name = "update",
+    visibility = ["//src/sys/pkg/tests/update:__pkg__"],
 )
 
 # @bazel2gn:skip
@@ -67,6 +68,7 @@ rustc_test(
     crate = ":lib",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
     deps = [
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-sync",

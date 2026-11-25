@@ -19,6 +19,7 @@ test_suite(
         "//src/sys/pkg/tests/null-update-checker:tests",
         "//src/sys/pkg/tests/system-update-checker:tests",
         "//src/sys/pkg/tests/system-update-committer:tests",
+        "//src/sys/pkg/tests/update:tests",
     ],
 )
 
