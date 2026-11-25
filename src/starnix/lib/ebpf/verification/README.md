@@ -39,11 +39,19 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
     `atomic_rmw32`/`64`, `atomic_cmpxchg32`/`64`, `call_helper`,
     `load_from_packet`).
 - **[`spec/Contract.lean`](spec/Contract.lean) - Top-Level Verified Theorems**:
-  - Soundness of `verify_program_core` (`verify_program_core_implies_safe_and_terminating`,
-    `verify_program_core_implies_non_interfering`).
+  - Soundness of `verify_program_core`
+    (`verify_program_core_implies_safe_and_terminating`,
+    `verify_program_core_implies_non_interfering`): these theorems currently
+    prove **partial correctness** (`= .ok (.Ok verified, logger') -> ...`),
+    guaranteeing safety, bounded termination, and non-interference of any
+    accepted program; they do not yet prove verifier panic-freedom,
+    arithmetic-overflow-freedom, or termination (tracked in
+    [https://fxbug.dev/589873254](https://fxbug.dev/589873254)).
   - Simulation of `execute_core_loop1` (`execute_core_simulates_run_steps`).
   - Structural invariants of `link_instructions` (`link_instructions_preserves_length`)
-    and `cbpf_to_ebpf_core` (`cbpf_to_ebpf_core_nonempty_on_ok`).
+    and `cbpf_to_ebpf_core` (`cbpf_to_ebpf_core_nonempty_on_ok`), which also
+    prove **partial correctness** (taking `= .ok (.Ok ...)` as a hypothesis
+    rather than proving `.ok` in their conclusions).
   - Abstract domain and instruction helper soundness (`u64_range_add_sound`,
     `u64_scalar_add_sound`, `u64_scalar_bitand_sound`,
     `ebpf_instruction_set_code_roundtrip`, `apply_endianness_be_involutive`).

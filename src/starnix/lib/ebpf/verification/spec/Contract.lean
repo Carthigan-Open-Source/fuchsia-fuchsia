@@ -17,6 +17,17 @@ and audits the axioms of every theorem using `#print axioms`.
 
 Every theorem in this file must be preceded by a `/-- **Informal**: ... -/`
 docstring explaining the theorem in clear, precise English.
+
+Note on partial correctness: `verify_program_core_implies_safe_and_terminating`,
+`verify_program_core_implies_non_interfering`,
+`cbpf_to_ebpf_core_nonempty_on_ok`, and `link_instructions_preserves_length`
+currently prove **partial correctness**: they take `= .ok (.Ok ...)` as a
+hypothesis rather than proving `.ok` in their conclusions (unlike the scalar,
+instruction-helper, and `execute_core_loop1` theorems). In particular, the two
+`verify_program_core` theorems establish safety, bounded termination, and
+non-interference of any program accepted without error by `verify_program_core`,
+and do not yet prove verifier panic-freedom, arithmetic-overflow-freedom, or
+termination (tracked in https://fxbug.dev/589873254).
 -/
 
 namespace StarnixEbpf.Contract
@@ -125,14 +136,30 @@ theorem cbpf_to_ebpf_core_nonempty_on_ok
 #print axioms cbpf_to_ebpf_core_nonempty_on_ok
 
 /--
-**Informal**: Single-Execution Safety & Termination of `verify_program_core`:
-if `verify_program_core` accepts `rawCode` under calling context `cctx` and a
-valid logger, then `verified.code` decodes to a well-formed `Program` of the
-same length and executing `prog` from any conforming initial machine state
-terminates in at most `VERIFIER_MAX_STEPS` (`655,361`) steps without triggering
-any `SafetyViolation` (no out-of-bounds or misaligned stack/memory/packet
-accesses, no uninitialized stack reads, no invalid register accesses or writes
-to `r10`, no helper contract violations, and zero leaked resources on exit).
+**Informal**: Single-Execution Safety & Termination of `verify_program_core`
+(partial correctness): under a valid logger (`ValidVerifierLogger`) and
+conforming entry states (`EntryStatesConform`), whenever `verify_program_core`
+terminates without panicking or overflowing integer arithmetic and accepts
+`rawCode` under calling context `cctx` (`= .ok (.Ok verified, logger')`),
+`verified.code` decodes to a well-formed `Program` `prog` of the same length
+and executing `prog` from any conforming initial machine state (for any valid
+host layout and arbitrary initial uninitialized stack/register bits) terminates
+in at most `VERIFIER_MAX_STEPS` (`655,361`) steps without triggering any
+`SafetyViolation` (no out-of-bounds or misaligned stack/memory/packet accesses,
+no uninitialized stack reads, no invalid register accesses or writes to `r10`,
+no helper contract violations, and zero leaked resources on exit).
+
+**Partial-correctness scope**: Because `h_verif` is conditional on
+`verify_program_core ... = .ok (.Ok verified, logger')`, this theorem proves
+partial correctness (`= .ok (.Ok verified, logger') → ...`) and does not yet
+prove verifier panic-freedom, arithmetic-overflow-freedom, or termination. In
+Aeneas, unchecked Rust `+`/`-`/`*` operations fail with
+`Result.fail .arithmeticOverflow`, whereas Fuchsia release builds
+(`-Cdebug-assertions=no`) wrap without panicking; until totality is proved, a
+wrapping overflow inside `verify_program_core` could return `Ok(verified)` at
+runtime while leaving `h_verif : ... = .ok (.Ok verified, logger')` vacuously
+false. Proving totality of `verify_program_core` is tracked in
+https://fxbug.dev/589873254.
 -/
 theorem verify_program_core_implies_safe_and_terminating
     {L : Type} (loggerInst : ebpf_core.verifier.CoreVerifierLogger L)
@@ -156,15 +183,31 @@ theorem verify_program_core_implies_safe_and_terminating
 #print axioms verify_program_core_implies_safe_and_terminating
 
 /--
-**Informal**: Relational 2-Safety Non-Interference of `verify_program_core`:
-if `verify_program_core` accepts `rawCode` with pointer leaks disabled
-(`cctx.allow_ptr_leaks = false`), then `verified.code` decodes to a well-formed
-`Program` `prog` of the same length, and for any two valid host pointer layouts
-`layout₁, layout₂` and any two initial uninitialized stack/register bit
-assignments `secret₁, secret₂`, both executions terminate in at most
-`VERIFIER_MAX_STEPS` (`655,361`) steps without safety violations and produce the
-exact same scalar return value and observable world state. Neither KASLR pointer
-values nor uninitialized host stack/register bits can leak.
+**Informal**: Relational 2-Safety Non-Interference of `verify_program_core`
+(partial correctness): under a valid logger (`ValidVerifierLogger`), conforming
+entry states (`EntryStatesConform`), and pointer leaks disabled
+(`cctx.allow_ptr_leaks = false`), whenever `verify_program_core` terminates
+without panicking or overflowing integer arithmetic and accepts `rawCode` under
+calling context `cctx` (`= .ok (.Ok verified, logger')`), `verified.code`
+decodes to a well-formed `Program` `prog` of the same length, and for any two
+valid host pointer layouts `layout₁, layout₂` and any two initial uninitialized
+stack/register bit assignments `secret₁, secret₂`, both executions terminate in
+at most `VERIFIER_MAX_STEPS` (`655,361`) steps without safety violations, leave
+zero leaked resources on exit, and produce the exact same scalar return value
+and observable world state. Neither KASLR pointer values nor uninitialized host
+stack/register bits can leak.
+
+**Partial-correctness scope**: Because `h_verif` is conditional on
+`verify_program_core ... = .ok (.Ok verified, logger')`, this theorem proves
+partial correctness (`= .ok (.Ok verified, logger') → ...`) and does not yet
+prove verifier panic-freedom, arithmetic-overflow-freedom, or termination. In
+Aeneas, unchecked Rust `+`/`-`/`*` operations fail with
+`Result.fail .arithmeticOverflow`, whereas Fuchsia release builds
+(`-Cdebug-assertions=no`) wrap without panicking; until totality is proved, a
+wrapping overflow inside `verify_program_core` could return `Ok(verified)` at
+runtime while leaving `h_verif : ... = .ok (.Ok verified, logger')` vacuously
+false. Proving totality of `verify_program_core` is tracked in
+https://fxbug.dev/589873254.
 -/
 theorem verify_program_core_implies_non_interfering
     {L : Type} (loggerInst : ebpf_core.verifier.CoreVerifierLogger L)
