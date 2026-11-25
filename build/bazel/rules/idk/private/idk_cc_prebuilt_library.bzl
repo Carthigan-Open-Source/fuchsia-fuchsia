@@ -59,22 +59,60 @@ def get_shared_library_output_name(name, output_name):
 def get_ifs_golden_file_name(output_name):
     return "lib" + output_name + ".ifs"
 
+def _is_dynamic_only(library):
+    """Returns True if `library` represents a dynamic-only `LibraryToLink`.
+
+    Such an entry provides only a dynamic or interface library (for example,
+    from `cc_import()`, including `system_provided = True` stubs where
+    `dynamic_library` is `None` and `interface_library` is set). Checking only
+    whether `dynamic_library` or `interface_library` is set would falsely match
+    `cc_library()` targets: when dynamic linking is enabled
+    (`linkstatic = False`), `@rules_cc`'s `cc_library()` emits both static
+    archives (`static_library` / `pic_static_library`) and a nodeps
+    `dynamic_library` on the same `LibraryToLink`, and that code is already
+    statically linked into the shared library.
+
+    `objects` and `pic_objects` are included as a defensive guard for internal
+    `@rules_cc` entries; they cannot be set without `static_library` /
+    `pic_static_library` via public `@rules_cc` APIs and therefore cannot
+    easily be exercised in tests.
+    """
+    return not (
+        library.static_library or
+        library.pic_static_library or
+        library.objects or
+        library.pic_objects
+    )
+
 def _shared_library_filtered_public_deps_impl(ctx):
     # The merged `CcInfo` of the public `deps` contains:
     # * `compilation_context`: The headers, include directories, and `defines`
     #   of the `deps` and their transitive public dependencies. This is exactly
     #   what a `cc_library()` would propagate to its dependents, so it is
-    #   forwarded as is. (`copts` are not part of `CcInfo`, and `local_defines`
-    #   are not propagated to dependents.)
+    #   forwarded as is, merged with `hdrs_for_internal_use` so internal headers
+    #   included by `hdrs` are available in dependents' compilation sandboxes.
+    #   (`copts` are not part of `CcInfo`, and `local_defines` are not
+    #   propagated to dependents.)
     # * `linking_context`: The libraries and link flags needed to link the
     #   `deps`. Only the shared libraries are forwarded (see below).
     cc_info = cc_common.merge_cc_infos(cc_infos = [dep[CcInfo] for dep in ctx.attr.deps])
+    compilation_context = cc_info.compilation_context
+    if ctx.files.hdrs_for_internal_use:
+        compilation_context = cc_common.merge_compilation_contexts(
+            compilation_contexts = [
+                cc_common.create_compilation_context(
+                    headers = depset(ctx.files.hdrs_for_internal_use),
+                ),
+                compilation_context,
+            ],
+        )
 
-    # Static libraries in `deps` are already linked into the shared library, so
-    # forwarding them would link second copies into dependents. Shared
-    # libraries (e.g., the `cc_import()` of another `idk_cc_shared_library()`)
-    # must be forwarded so that dependents link against them and have them
-    # available at runtime, as they would for a `cc_library()`.
+    # Static libraries and object files in `deps` are already linked into the
+    # shared library, so forwarding them would link second copies into
+    # dependents. Shared libraries (e.g., the `cc_import()` of another
+    # `idk_cc_shared_library()`) must be forwarded so that dependents link
+    # against them and have them available at runtime, as they would for a
+    # `cc_library()`.
     # `user_link_flags` (e.g., `linkopts`) and `additional_inputs` are
     # intentionally dropped. They apply to the link of the shared library
     # itself, which has already happened.
@@ -83,7 +121,7 @@ def _shared_library_filtered_public_deps_impl(ctx):
         shared_libraries = [
             library
             for library in linker_input.libraries
-            if not (library.static_library or library.pic_static_library)
+            if _is_dynamic_only(library)
         ]
         if shared_libraries:
             linker_inputs.append(cc_common.create_linker_input(
@@ -92,21 +130,32 @@ def _shared_library_filtered_public_deps_impl(ctx):
             ))
 
     return [CcInfo(
-        compilation_context = cc_info.compilation_context,
-        linking_context = cc_common.create_linking_context(linker_inputs = depset(linker_inputs)),
+        compilation_context = compilation_context,
+        linking_context = cc_common.create_linking_context(
+            linker_inputs = depset(linker_inputs, order = "topological"),
+        ),
     )]
 
 _shared_library_filtered_public_deps = rule(
     implementation = _shared_library_filtered_public_deps_impl,
-    doc = """Forwards a filtered `CcInfo` of the public `deps` of a shared library to its in-tree `cc_import()`.
+    doc = """Forwards a filtered `CcInfo` of a shared library's public `deps` and internal headers to its in-tree `cc_import()`.
 
-The shared library already contains any static libraries in its `deps`, so only
-their compilation information (e.g., headers) and any shared libraries are
-forwarded. Such shared libraries are other `idk_cc_shared_library()` targets,
-which are needed to link and run dependents. Forwarding the full `CcInfo` would
-link second copies of the static libraries into dependents.""",
+The shared library already contains any static libraries and object files in its
+`deps`, so only their compilation information (e.g., headers), the library's own
+`hdrs_for_internal_use`, and any shared libraries are forwarded. Such shared
+libraries are other `idk_cc_shared_library()` targets, which are needed to link
+and run dependents. Forwarding the full `CcInfo` would link second copies of the
+static libraries into dependents.
+""",
     attrs = {
-        "deps": attr.label_list(providers = [CcInfo]),
+        "deps": attr.label_list(
+            doc = "Public dependencies of the shared library.",
+            providers = [CcInfo],
+        ),
+        "hdrs_for_internal_use": attr.label_list(
+            doc = "Internal headers included by the shared library's public headers.",
+            allow_files = True,
+        ),
     },
     provides = [CcInfo],
 )
@@ -346,6 +395,7 @@ def _idk_cc_prebuilt_library_impl(
             # incorrectly exposing public headers from those deps to in-tree
             # consumers of this library.
             deps = deps_for_bazel_library + runtime_deps,
+            hdrs_for_internal_use = hdrs_for_internal_use,
             testonly = testonly,
             visibility = ["//visibility:private"],
         )
@@ -574,6 +624,9 @@ When True, a `.api` file is generated. When False, the atom is marked as unstabl
 GN equivalent: `sdk_area`""",
             mandatory = True,
         ),
+        # TODO(https://fxbug.dev/417307356): Allow `select()` on `hdrs`,
+        # `hdrs_for_internal_use`, and `srcs` (here and in the wrapper macros
+        # below) via `ConfigurableInfo` as in `idk_cc_source_library()`.
         "hdrs": attr.label_list(
             doc = """The list of C and C++ header files published by this library to be directly
 included by sources in dependent rules. Does not include internal headers that are included from

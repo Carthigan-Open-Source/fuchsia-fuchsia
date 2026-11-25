@@ -255,7 +255,10 @@ idk_cc_shared_library(
         "internal/helper.cc",
         "some_library.cc",
     ],
-    hdrs = ["include/lib/test_lib/test_header.h"],
+    hdrs = [
+        "include/lib/test_lib/platform_dependent_header.h",
+        "include/lib/test_lib/test_header.h",
+    ],
     api_area = "Developer",
     # TODO(https://fxbug.dev/449812165): Also test an `api_file_path` in another
     # package, from which the "PLATFORM" `.ifs` golden file is resolved.
@@ -265,6 +268,15 @@ idk_cc_shared_library(
         # This target defines `RequiredFunction()`. This library would
         # fail to link if this dependency is not included in the `cc_library()`.
         ":test_source_set_dependency",
+    ],
+    hdrs_for_internal_use = [
+        # TODO(https://fxbug.dev/417307356): Move to a `@platforms//os:fuchsia`
+        # `select()` branch (with
+        # `non_fuchsia_internal_header_does_not_appear_in_api_file.h` in
+        # `//conditions:default`) once `_idk_cc_prebuilt_library()` supports
+        # `select()` on `hdrs_for_internal_use`.
+        "include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h",
+        "include/lib/test_lib/internal/internal_header_appears_in_api_file.h",
     ],
     idk_name = "test_shared_library",
     output_name = "my_test_shared_library",
@@ -284,7 +296,7 @@ create_test_atom_info(
     additional_prebuild_info = {
         "format": '"shared"',
         "include_dir": '"pkg/test_shared_library/include"',
-        "headers": '["pkg/test_shared_library/include/lib/test_lib/test_header.h"]',
+        "headers": '["pkg/test_shared_library/include/lib/test_lib/platform_dependent_header.h","pkg/test_shared_library/include/lib/test_lib/test_header.h","pkg/test_shared_library/include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h","pkg/test_shared_library/include/lib/test_lib/internal/internal_header_appears_in_api_file.h"]',
         "file_base": '"pkg/test_shared_library"',
         "binaries": (
             '{"api_level":"PLATFORM",' +
@@ -298,7 +310,10 @@ create_test_atom_info(
     },
     api_area = "Developer",
     api_contents_map = {
+        "pkg/test_shared_library/include/lib/test_lib/platform_dependent_header.h": "//build/bazel/bazel_idk/tests:include/lib/test_lib/platform_dependent_header.h",
         "pkg/test_shared_library/include/lib/test_lib/test_header.h": "//build/bazel/bazel_idk/tests:include/lib/test_lib/test_header.h",
+        "pkg/test_shared_library/include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h": "//build/bazel/bazel_idk/tests:include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h",
+        "pkg/test_shared_library/include/lib/test_lib/internal/internal_header_appears_in_api_file.h": "//build/bazel/bazel_idk/tests:include/lib/test_lib/internal/internal_header_appears_in_api_file.h",
     },
     api_file_path = "//build/bazel/bazel_idk/tests:different_file_name_shared_library.api",
     atom_build_deps = [
@@ -314,7 +329,10 @@ create_test_atom_info(
         "arch/x64/dist/libmy_test_shared_library.so": ":test_shared_library_stripped_file",
     },
     atom_files_map_source_files = {
+        "pkg/test_shared_library/include/lib/test_lib/platform_dependent_header.h": "include/lib/test_lib/platform_dependent_header.h",
         "pkg/test_shared_library/include/lib/test_lib/test_header.h": "include/lib/test_lib/test_header.h",
+        "pkg/test_shared_library/include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h": "include/lib/test_lib/internal/fuchsia_only_internal_header_appears_in_api_file.h",
+        "pkg/test_shared_library/include/lib/test_lib/internal/internal_header_appears_in_api_file.h": "include/lib/test_lib/internal/internal_header_appears_in_api_file.h",
     },
     atoms_depset_as_list = [
         "//build/bazel/bazel_idk/tests:test_source_set_subdependency_idk",
@@ -908,8 +926,8 @@ cc_binary(
     deps = [":test-shared-library"],
 )
 
-# Tests that the headers of a shared library's public `deps` (dependency.h) are
-# available to in-tree dependents of the library.
+# Tests that the headers of a shared library's public `deps` (`dependency.h`)
+# and its own `hdrs_for_internal_use` are available to in-tree dependents.
 fx_cc_binary(
     name = "test_executable_using_cc_shared_library_public_deps_headers",
     testonly = True,

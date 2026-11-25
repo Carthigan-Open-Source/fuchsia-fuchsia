@@ -4,6 +4,8 @@
 
 // dependency.h is only available via the public `deps` of the library.
 #include <dependency.h>
+// platform_dependent_header.h includes headers from `hdrs_for_internal_use`.
+#include <lib/test_lib/platform_dependent_header.h>
 #include <lib/test_lib/test_header.h>
 
-int main() { return SomeFunction(); }
+int main() { return SomeFunction() + GetPlatformSpecificValue(); }
