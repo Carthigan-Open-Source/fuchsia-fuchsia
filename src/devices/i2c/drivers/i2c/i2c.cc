@@ -17,7 +17,7 @@
 namespace i2c {
 
 namespace {
-fuchsia_hardware_i2c_businfo::I2CBusMetadata ConvertMetadata(i2c_metadata::I2cMetadata generic) {
+fuchsia_hardware_i2c_businfo::I2CBusMetadata ConvertMetadata(i2c_metadata::I2CBusMetadata generic) {
   std::vector<fuchsia_hardware_i2c_businfo::I2CChannel> channels;
   for (auto& c : generic.channels) {
     fuchsia_hardware_i2c_businfo::I2CChannel channel;
@@ -51,11 +51,12 @@ zx::result<> I2cDriver::Start(fdf::DriverContext context) {
       fdf_metadata::GetMetadataFromFidlServiceIfExists<fuchsia_driver_metadata::Dictionary>(
           incoming->svc_dir(), "fuchsia.hardware.i2c.businfo.I2CBusMetadata");
   if (generic_res.is_ok() && generic_res.value().has_value()) {
-    auto parsed = i2c_metadata::I2cMetadata::Parse(*generic_res.value());
+    auto parsed = i2c_metadata::I2CBusMetadata::Parse(*generic_res.value());
     if (parsed) {
       metadata = ConvertMetadata(std::move(*parsed));
     } else {
       fdf::error("Failed to parse generic I2C metadata");
+      return zx::error(ZX_ERR_INTERNAL);
     }
   }
 
