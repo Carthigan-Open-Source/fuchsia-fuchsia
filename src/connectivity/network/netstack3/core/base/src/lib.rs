@@ -71,7 +71,9 @@ pub use frame::{
     RecvIpFrameMeta, SendFrameContext, SendFrameError, SendFrameErrorReason, SendableFrameMeta,
     TxMetadata, TxMetadataBindingsTypes,
 };
-pub use gso::{MaybeSegmentableTransportSerializer, SegmentableTransportBuilder};
+pub use gso::{
+    MaybeSegmentableTransportSerializer, SegmentableTransportBuilder, TransportSegmentInfo,
+};
 pub use inspect::{Inspectable, InspectableValue, Inspector, InspectorDeviceExt, InspectorExt};
 pub use ip::{
     BroadcastIpExt, IcmpErrorCode, IcmpIpExt, Icmpv4ErrorCode, Icmpv6ErrorCode, IpExt,

@@ -3544,8 +3544,9 @@ where
 
     let mut device_ip_layer_metadata = device_ip_layer_metadata;
     let mut proof = proof;
+    let mut segmenter = segmenter;
 
-    for (segment, has_more) in segmenter {
+    while let Some((segment, has_more)) = segmenter.next_segment() {
         let (segment_metadata, segment_proof, remaining) = if has_more {
             let SplitDeviceIpLayerMetadata { primary, secondary } =
                 device_ip_layer_metadata.split_for_multiple_frames();

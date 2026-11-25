@@ -11,7 +11,7 @@ use net_types::ip::{IpAddress, Ipv4, Ipv6};
 use netstack3_base::{
     ChecksumRxOffloading, Counter, GsoInfo, Ipv4IdMode, MAX_GSO_PAYLOAD_LEN,
     MaybeSegmentableTransportSerializer, NetworkParsingContext, NetworkSerializationContext,
-    Payload, SegmentableTransportBuilder,
+    Payload, SegmentableTransportBuilder, TransportSegmentInfo,
 };
 use netstack3_filter::ForwardedPacket;
 use packet::{
@@ -406,30 +406,56 @@ pub enum ParsedForwardedTransport<'a, A: IpAddress> {
 }
 
 impl<A: IpAddress> SegmentableTransportBuilder for ParsedForwardedTransport<'_, A> {
-    type SegmentBuilder = Self;
-
-    fn segment_builder(&self, offset: u16, has_more: bool) -> Self {
+    fn segment_constraints(&self, segment: TransportSegmentInfo) -> PacketConstraints {
         match self {
-            Self::Tcp(builder) => Self::Tcp(builder.segment_builder(offset, has_more)),
+            Self::Tcp(builder) => builder.segment_constraints(segment),
+        }
+    }
+
+    fn segment_context_state(
+        &self,
+        segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
+        match self {
+            Self::Tcp(builder) => builder.segment_context_state(segment),
+        }
+    }
+
+    fn serialize_segment(
+        &self,
+        segment: TransportSegmentInfo,
+        context: &mut NetworkSerializationContext,
+        target: &mut SerializeTarget<'_>,
+        body: FragmentedBytesMut<'_, '_>,
+    ) {
+        match self {
+            Self::Tcp(builder) => builder.serialize_segment(segment, context, target, body),
         }
     }
 }
 
-impl<A: IpAddress> NestablePacketBuilder for ParsedForwardedTransport<'_, A> {
+/// The transport header builder for a single segment, stamped from a
+/// [`SegmentableTransportBuilder`] template.
+pub(crate) struct TransportSegmentBuilder<'a, B: ?Sized> {
+    template: &'a B,
+    segment: TransportSegmentInfo,
+}
+
+impl<B: SegmentableTransportBuilder + ?Sized> NestablePacketBuilder
+    for TransportSegmentBuilder<'_, B>
+{
     fn constraints(&self) -> PacketConstraints {
-        match self {
-            Self::Tcp(builder) => builder.constraints(),
-        }
+        let Self { template, segment } = self;
+        template.segment_constraints(*segment)
     }
 }
 
-impl<A: IpAddress> PacketBuilder<NetworkSerializationContext> for ParsedForwardedTransport<'_, A> {
+impl<B: SegmentableTransportBuilder + ?Sized> PacketBuilder<NetworkSerializationContext>
+    for TransportSegmentBuilder<'_, B>
+{
     fn context_state(&self) -> <NetworkSerializationContext as SerializationContext>::ContextState {
-        match self {
-            Self::Tcp(builder) => {
-                PacketBuilder::<NetworkSerializationContext>::context_state(builder)
-            }
-        }
+        let Self { template, segment } = self;
+        template.segment_context_state(*segment)
     }
 
     fn serialize(
@@ -438,9 +464,8 @@ impl<A: IpAddress> PacketBuilder<NetworkSerializationContext> for ParsedForwarde
         target: &mut SerializeTarget<'_>,
         body: FragmentedBytesMut<'_, '_>,
     ) {
-        match self {
-            Self::Tcp(builder) => builder.serialize(context, target, body),
-        }
+        let Self { template, segment } = self;
+        template.serialize_segment(*segment, context, target, body)
     }
 }
 
@@ -468,6 +493,10 @@ pub struct GsoSegmenter<I: GsoIpExt, IB, B, P> {
     gso_info: GsoInfo,
     _marker: PhantomData<I>,
 }
+
+/// The serializer for a single segment produced by a [`GsoSegmenter`].
+type SegmentSerializer<'a, P, B, IB> =
+    Nested<Nested<InnerSerializer<P, EmptyBuf>, TransportSegmentBuilder<'a, B>>, IB>;
 
 impl<I, IB, B, P> GsoSegmenter<I, IB, B, P>
 where
@@ -498,23 +527,15 @@ where
             _marker: PhantomData,
         })
     }
-}
 
-/// The serializer for a single segment produced by a [`GsoSegmenter`].
-type SegmentSerializer<P, TB, IB> = Nested<Nested<InnerSerializer<P, EmptyBuf>, TB>, IB>;
-
-impl<I, IB, B, P> Iterator for GsoSegmenter<I, IB, B, P>
-where
-    I: GsoIpExt,
-    IB: SegmentableIpPacketBuilder<I>,
-    B: SegmentableTransportBuilder,
-    P: Payload + InnerPacketBuilder + Copy,
-{
-    /// The serializer for the next segment and whether more segments are
-    /// pending.
-    type Item = (SegmentSerializer<P, B::SegmentBuilder, IB::SegmentBuilder>, bool);
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Returns the serializer for the next segment and whether more segments
+    /// are pending, or `None` once every segment has been emitted.
+    ///
+    /// Segments borrow the transport header template from the segmenter, so
+    /// this isn't an [`Iterator`].
+    pub(crate) fn next_segment(
+        &mut self,
+    ) -> Option<(SegmentSerializer<'_, P, B, IB::SegmentBuilder>, bool)> {
         let Self {
             ip_builder,
             transport_builder,
@@ -535,7 +556,10 @@ where
         let has_more = take < remaining;
         let segment_body = payload.slice(u32::from(*consumed)..u32::from(*consumed + take));
 
-        let transport_builder = transport_builder.segment_builder(*consumed, has_more);
+        let transport_builder = TransportSegmentBuilder {
+            template: &*transport_builder,
+            segment: TransportSegmentInfo { offset: *consumed, has_more },
+        };
         let ip_builder = ip_builder.segment_builder(*index, *gso_info);
 
         *consumed += take;
@@ -678,17 +702,19 @@ pub(crate) mod testutil {
         packet_bytes: &[u8],
         gso_info: GsoInfo,
     ) -> Result<Vec<Vec<u8>>, GsoError> {
-        let segmenter = segmenter_from_packet_bytes::<I>(packet_bytes, gso_info)?;
-        Ok(segmenter
-            .map(|(segment, _has_more)| {
+        let mut segmenter = segmenter_from_packet_bytes::<I>(packet_bytes, gso_info)?;
+        let mut segments = Vec::new();
+        while let Some((segment, _has_more)) = segmenter.next_segment() {
+            segments.push(
                 segment
                     .serialize_vec_outer(&mut NetworkSerializationContext::default())
                     .map_err(|(err, _serializer)| err)
                     .expect("serialize segment")
                     .unwrap_b()
-                    .into_inner()
-            })
-            .collect())
+                    .into_inner(),
+            );
+        }
+        Ok(segments)
     }
 }
 
@@ -840,7 +866,7 @@ mod tests {
     {
         let mut segments = Vec::new();
         let mut expect_more = true;
-        while let Some((segment, has_more)) = segmenter.next() {
+        while let Some((segment, has_more)) = segmenter.next_segment() {
             // `has_more` must agree with the segmenter running out of segments.
             assert!(expect_more);
             expect_more = has_more;
@@ -1131,5 +1157,47 @@ mod tests {
             segmenter_from_packet_bytes::<Ipv6>(&packet, gso_info::<Ipv6>(Ipv4IdMode::Fixed)).err(),
             Some(GsoError::UnsupportedHeaders)
         );
+    }
+
+    #[ip_test(I)]
+    #[test_case(0, true; "first")]
+    #[test_case(50, false; "last")]
+    fn dyn_transport_segment_builder_matches_concrete<I: TestIpExt>(offset: u16, has_more: bool) {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        let mut prefix_builder =
+            TcpSegmentBuilder::new(src_ip, dst_ip, SRC_PORT, DST_PORT, SEQ_NUM, None, u16::MAX);
+        prefix_builder.fin(true);
+        prefix_builder.psh(true);
+        let template = TcpSegmentBuilderWithOptions::new(
+            prefix_builder,
+            TcpOptionsBuilder { timestamp: Some(TIMESTAMP), ..Default::default() },
+        )
+        .expect("create builder");
+        let dyn_template: &dyn SegmentableTransportBuilder = &template;
+
+        let segment = TransportSegmentInfo { offset, has_more };
+        let concrete_segment = TransportSegmentBuilder { template: &template, segment };
+        let dyn_segment = TransportSegmentBuilder { template: dyn_template, segment };
+        assert_eq!(concrete_segment.constraints(), dyn_segment.constraints());
+        assert_eq!(
+            PacketBuilder::<NetworkSerializationContext>::context_state(&concrete_segment),
+            PacketBuilder::<NetworkSerializationContext>::context_state(&dyn_segment)
+        );
+
+        let payload = test_payload(10);
+        let concrete = Buf::new(payload.clone(), ..)
+            .wrap_in(concrete_segment)
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .map_err(|(err, _serializer)| err)
+            .expect("serialize segment")
+            .unwrap_b();
+        let dynamic = Buf::new(payload, ..)
+            .wrap_in(dyn_segment)
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .map_err(|(err, _serializer)| err)
+            .expect("serialize segment")
+            .unwrap_b();
+        assert_eq!(concrete.as_ref(), dynamic.as_ref());
     }
 }

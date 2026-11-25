@@ -10,7 +10,10 @@
 //! serializer implements to hand out its header template and payload.
 
 use net_types::ip::IpAddress;
-use packet::{InnerPacketBuilder, InnerSerializer, NestablePacketBuilder, Nested, PacketBuilder};
+use packet::{
+    FragmentedBytesMut, InnerPacketBuilder, InnerSerializer, NestablePacketBuilder, Nested,
+    PacketBuilder, PacketConstraints, SerializationContext, SerializeTarget,
+};
 use packet_formats::icmp::{
     IcmpIpExt, IcmpMessage, IcmpPacketBuilder, IcmpSimpleErrorPacketBuilder,
 };
@@ -93,28 +96,67 @@ impl_not_segmentable_transport_serializer!([P, B] InnerSerializer<P, B>);
 #[cfg(any(test, feature = "testutils"))]
 impl_not_segmentable_transport_serializer!([S, A: IpAddress] Nested<S, TcpSegmentBuilder<A>>);
 
+/// Identifies a single segment emitted during software transport segmentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransportSegmentInfo {
+    /// The byte offset of the first payload byte carried by this segment.
+    pub offset: u16,
+    /// Whether further segments follow this one.
+    pub has_more: bool,
+}
+
 /// A template for the transport header of each of the segments a packet is
 /// split into.
 ///
-/// Implemented both for owned builders and for references to them, so a
-/// template the stack already holds can be used without copying it up front.
+/// Dyn-compatible, so a template can be type-erased behind
+/// `&dyn SegmentableTransportBuilder`. Implemented both for owned templates
+/// and for references to them, so a template the stack already holds can be
+/// used without copying it up front.
 pub trait SegmentableTransportBuilder {
-    /// The builder for a single segment's transport header.
-    type SegmentBuilder: PacketBuilder<NetworkSerializationContext> + NestablePacketBuilder;
+    /// The [`NestablePacketBuilder::constraints`] of the segment's header.
+    fn segment_constraints(&self, segment: TransportSegmentInfo) -> PacketConstraints;
 
-    /// Returns the header builder for the segment carrying the payload bytes
-    /// starting at `offset`.
-    ///
-    /// `has_more` indicates that further segments follow this one.
-    fn segment_builder(&self, offset: u16, has_more: bool) -> Self::SegmentBuilder;
+    /// The [`PacketBuilder::context_state`] of the segment's header.
+    fn segment_context_state(
+        &self,
+        segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState;
+
+    /// Serializes the segment's header, as [`PacketBuilder::serialize`] would.
+    fn serialize_segment(
+        &self,
+        segment: TransportSegmentInfo,
+        context: &mut NetworkSerializationContext,
+        target: &mut SerializeTarget<'_>,
+        body: FragmentedBytesMut<'_, '_>,
+    );
 }
 
 impl<A: IpAddress, O: InnerPacketBuilder + Clone> SegmentableTransportBuilder
     for TcpSegmentBuilderWithOptions<A, O>
 {
-    type SegmentBuilder = Self;
+    // Segments only differ from the template in their sequence number and
+    // flags, neither of which affects the header's layout.
+    fn segment_constraints(&self, _segment: TransportSegmentInfo) -> PacketConstraints {
+        NestablePacketBuilder::constraints(self)
+    }
 
-    fn segment_builder(&self, offset: u16, has_more: bool) -> Self {
+    // Segments only differ from the template in their sequence number and
+    // flags, neither of which affects checksum handling.
+    fn segment_context_state(
+        &self,
+        _segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
+        PacketBuilder::<NetworkSerializationContext>::context_state(self)
+    }
+
+    fn serialize_segment(
+        &self,
+        TransportSegmentInfo { offset, has_more }: TransportSegmentInfo,
+        context: &mut NetworkSerializationContext,
+        target: &mut SerializeTarget<'_>,
+        body: FragmentedBytesMut<'_, '_>,
+    ) {
         let mut builder = self.clone();
         let prefix_builder = builder.prefix_builder_mut();
         let seq_num = prefix_builder.seq_num().wrapping_add(u32::from(offset));
@@ -130,22 +172,52 @@ impl<A: IpAddress, O: InnerPacketBuilder + Clone> SegmentableTransportBuilder
             prefix_builder.psh(false);
             prefix_builder.fin(false);
         }
-        builder
+        builder.serialize(context, target, body)
     }
 }
 
-impl<T: SegmentableTransportBuilder> SegmentableTransportBuilder for &T {
-    type SegmentBuilder = T::SegmentBuilder;
+impl<T: SegmentableTransportBuilder + ?Sized> SegmentableTransportBuilder for &T {
+    fn segment_constraints(&self, segment: TransportSegmentInfo) -> PacketConstraints {
+        T::segment_constraints(*self, segment)
+    }
 
-    fn segment_builder(&self, offset: u16, has_more: bool) -> T::SegmentBuilder {
-        T::segment_builder(*self, offset, has_more)
+    fn segment_context_state(
+        &self,
+        segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
+        T::segment_context_state(*self, segment)
+    }
+
+    fn serialize_segment(
+        &self,
+        segment: TransportSegmentInfo,
+        context: &mut NetworkSerializationContext,
+        target: &mut SerializeTarget<'_>,
+        body: FragmentedBytesMut<'_, '_>,
+    ) {
+        T::serialize_segment(*self, segment, context, target, body)
     }
 }
 
 impl SegmentableTransportBuilder for ! {
-    type SegmentBuilder = !;
+    fn segment_constraints(&self, _segment: TransportSegmentInfo) -> PacketConstraints {
+        match *self {}
+    }
 
-    fn segment_builder(&self, _offset: u16, _has_more: bool) -> ! {
+    fn segment_context_state(
+        &self,
+        _segment: TransportSegmentInfo,
+    ) -> <NetworkSerializationContext as SerializationContext>::ContextState {
+        match *self {}
+    }
+
+    fn serialize_segment(
+        &self,
+        _segment: TransportSegmentInfo,
+        _context: &mut NetworkSerializationContext,
+        _target: &mut SerializeTarget<'_>,
+        _body: FragmentedBytesMut<'_, '_>,
+    ) {
         match *self {}
     }
 }
