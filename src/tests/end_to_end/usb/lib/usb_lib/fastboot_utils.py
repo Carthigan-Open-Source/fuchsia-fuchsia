@@ -141,6 +141,7 @@ async def recover_to_fuchsia_mode(
     dut: fuchsia_device.FuchsiaDevice,
     usb_power_hub: usb_power_hub.UsbPowerHub | None = None,
     timeout_sec: int = 120,
+    allow_fallback_reboot: bool = True,
 ) -> None:
     """Ensures DUT is rebooted out of Fastboot and restored back to Fuchsia.
 
@@ -153,6 +154,10 @@ async def recover_to_fuchsia_mode(
             rescue and fallback REBOOT, extending the total wait budget up to
             `2 * timeout_sec + 4`s plus settling delays. Callers should size
             GN test target timeout_secs accordingly.
+        allow_fallback_reboot: If True, falls back to VBUS cycle + cold
+            `fastboot reboot` when `fastboot continue` fails. Set False in
+            tests specifically validating the `fastboot continue` PHY handoff
+            so a handoff failure is not silently masked by a cold reboot.
     """
     _LOGGER.info("Ensuring device is booted back to Fuchsia...")
     if usb_power_hub:
@@ -196,6 +201,10 @@ async def recover_to_fuchsia_mode(
             _LOGGER.info("Device is successfully back online in Fuchsia.")
             return
         except (errors.HoneydewError, asyncio.TimeoutError) as e:
+            if not allow_fallback_reboot:
+                raise errors.FuchsiaDeviceError(
+                    f"fastboot continue failed with fallback reboot disabled: {e}"
+                ) from e
             _LOGGER.warning(
                 "fastboot continue failed (%s); attempting fallback reboot...",
                 e,

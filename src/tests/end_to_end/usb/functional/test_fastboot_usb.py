@@ -3,14 +3,18 @@
 # found in the LICENSE file.
 """Mobly test for Fastboot USB bulk payload staging and PHY state handoff."""
 
+import json
 import logging
 import os
 import re
 import tempfile
+from collections.abc import Sequence
 from typing import Tuple
 
 import usb_lib
+from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import errors as ffx_errors
+from honeydew.transports.ffx import types as ffx_types
 from mobly import asserts, test_runner
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -20,6 +24,40 @@ _USB_PERIPHERAL_API_NAME = "fuchsia.hardware.usb.dci.UsbDciService"
 _GETVAR_REGEX = re.compile(
     r"(\(bootloader\) )?(?P<name>[a-zA-Z0-9_\-:]+): ?(?P<val>.*)"
 )
+
+
+def _discover_service_monikers(
+    dut: fuchsia_device.FuchsiaDevice, service_capability: str
+) -> Sequence[str]:
+    """Finds component monikers declaring or exposing service_capability."""
+    output = dut.ffx.run(
+        ["component", "capability", service_capability],
+        machine=ffx_types.MachineFormat.JSON,
+    )
+    entries = json.loads(output)
+    monikers: list[str] = []
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("capability") != service_capability:
+                continue
+            entry_type = entry.get("type")
+            is_provider = entry_type == "declare_by" or (
+                entry_type == "expose_by"
+                and entry.get("source") == "self"
+                and entry.get("target") == "parent"
+            )
+            moniker = entry.get("moniker")
+            if (
+                is_provider
+                and isinstance(moniker, str)
+                and moniker
+                and "devfs_driver" not in moniker
+                and moniker not in monikers
+            ):
+                monikers.append(moniker)
+    return tuple(monikers)
 
 
 def _parse_getvar_line(line: str) -> Tuple[str, str] | None:
@@ -141,6 +179,15 @@ class UsbFastbootTest(usb_lib.UsbPowerHubBaseTest):
             msg=f"{self.dut.device_name} failed to enter fastboot mode.",
         )
 
+        # Exercise a live Fastboot USB transaction immediately before handoff
+        # so the bootloader's USB peripheral controller is actively running
+        # (DCTL.RUN_STOP=1) when transitioning to Zircon via fastboot continue.
+        getvar_lines = self.dut.fastboot.run(["getvar", "max-download-size"])
+        asserts.assert_true(
+            any(_parse_getvar_line(line) is not None for line in getvar_lines),
+            msg=f"Fastboot getvar failed prior to PHY handoff: {getvar_lines}",
+        )
+
         _LOGGER.info(
             "Rebooting DUT out of Fastboot to trigger PHY handoff to Zircon..."
         )
@@ -148,6 +195,7 @@ class UsbFastbootTest(usb_lib.UsbPowerHubBaseTest):
             self.dut,
             usb_power_hub=self._usb_power_hub,
             timeout_sec=60,
+            allow_fallback_reboot=False,
         )
 
         _LOGGER.info("Verifying DUT is online in Fuchsia mode...")
@@ -188,9 +236,108 @@ class UsbFastbootTest(usb_lib.UsbPowerHubBaseTest):
             cli_output,
             msg="Expected usb_state_history in ffx inspect show after PHY handoff",
         )
+        dci_monikers = _discover_service_monikers(
+            self.dut, _USB_PERIPHERAL_API_NAME
+        )
+        asserts.assert_true(
+            dci_monikers,
+            msg=(
+                f"Expected a component exposing {_USB_PERIPHERAL_API_NAME} "
+                "after PHY handoff"
+            ),
+        )
+        self._verify_dwc3_handoff_health(dci_monikers=dci_monikers)
         _LOGGER.info(
             "Successfully verified USB PHY state handoff and re-enumeration."
         )
+
+    def _verify_dwc3_handoff_health(
+        self, *, dci_monikers: Sequence[str]
+    ) -> None:
+        """Asserts DWC3 controller and EP0 health after Fastboot handoff.
+
+        Skips gracefully on boards whose USB peripheral controller is not DWC3,
+        while failing loudly if the discovered DCI component returns no Inspect
+        data.
+        """
+        inspect_collection = self.dut.get_inspect_data(
+            monikers=list(dci_monikers)
+        )
+        asserts.assert_true(
+            inspect_collection.data,
+            msg=f"No Inspect data returned for USB DCI monikers {dci_monikers}",
+        )
+        dwc3_nodes = tuple(
+            dwc3_node
+            for data in inspect_collection.data
+            if isinstance(
+                dwc3_node := (data.payload or {}).get("root", {}).get("dwc3"),
+                dict,
+            )
+        )
+        if not dwc3_nodes:
+            _LOGGER.info(
+                "No DWC3 Inspect node present on %s; skipping DWC3-specific handoff checks.",
+                dci_monikers,
+            )
+            return
+
+        for dwc3_node in dwc3_nodes:
+            dctl = dwc3_node.get("DCTL")
+            asserts.assert_is_instance(
+                dctl,
+                dict,
+                f"Expected active DCTL Inspect node after handoff: {dwc3_node}",
+            )
+            assert isinstance(dctl, dict)
+            asserts.assert_true(
+                dctl.get("RUN_STOP"),
+                f"Expected DCTL.RUN_STOP=true after handoff, got {dctl}",
+            )
+
+            suspend_metrics = dwc3_node.get("suspend_metrics")
+            asserts.assert_is_instance(
+                suspend_metrics,
+                dict,
+                f"Expected suspend_metrics in DWC3 Inspect: {dwc3_node}",
+            )
+            assert isinstance(suspend_metrics, dict)
+            for counter in (
+                "connect_failures",
+                "hw_reset_timeouts",
+                "cmd_act_timeouts",
+            ):
+                asserts.assert_equal(
+                    suspend_metrics.get(counter),
+                    0,
+                    f"Unexpected non-zero DWC3 {counter} after Fastboot handoff: "
+                    f"{suspend_metrics}",
+                )
+
+            endpoints = dwc3_node.get("endpoints")
+            asserts.assert_is_instance(
+                endpoints,
+                dict,
+                f"Expected endpoints in DWC3 Inspect: {dwc3_node}",
+            )
+            assert isinstance(endpoints, dict)
+            for ep_name in ("endpoint-0x00", "endpoint-0x01"):
+                ep = endpoints.get(ep_name)
+                asserts.assert_is_instance(
+                    ep,
+                    dict,
+                    f"Missing {ep_name} in DWC3 Inspect after handoff: {endpoints}",
+                )
+                assert isinstance(ep, dict)
+                asserts.assert_true(
+                    ep.get("enabled"),
+                    f"Expected {ep_name} enabled after Fastboot handoff: {ep}",
+                )
+                asserts.assert_equal(
+                    ep.get("command_failures"),
+                    0,
+                    f"Expected zero {ep_name} command_failures after Fastboot handoff: {ep}",
+                )
 
 
 if __name__ == "__main__":

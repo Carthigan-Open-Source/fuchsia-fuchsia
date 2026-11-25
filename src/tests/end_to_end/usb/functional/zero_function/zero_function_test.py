@@ -7,14 +7,34 @@
 Verifies functional correctness of USB test cases (0..31) in Source/Sink mode.
 """
 
+import errno
 import logging
 import os
+import threading
+from typing import Callable
 
 import zero_function
 from mobly import asserts, test_runner
 from testusb import TestParams, USBTestIoctlBackend, UsbTestModeSelector
+from testusb.ioctl import reset_usb_device
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+_BUS_RESET_ITERATIONS: int = 5
+_BUS_RESET_BULK_LEN: int = 16384
+_BUS_RESET_STREAM_START_TIMEOUT_SEC: float = 5.0
+_BUS_RESET_WORKER_JOIN_TIMEOUT_SEC: float = 10.0
+_BUS_RESET_ABORT_ERRNOS = frozenset(
+    {
+        errno.ECONNRESET,
+        errno.ESHUTDOWN,
+        errno.ENODEV,
+        errno.ENOENT,
+        errno.EPROTO,
+        errno.EPIPE,
+        errno.EIO,
+    }
+)
 
 
 class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
@@ -363,6 +383,245 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
         )
         self.assert_testusb_success(
             results, "Userspace Bulk Loopback Round-trips failed"
+        )
+
+    def test_bus_reset_during_active_bulk_transfers(self) -> None:
+        """Verifies EP0 stays armed and recovers across bus resets under bulk I/O.
+
+        Regression test for DWC3 HandleResetEvent()/HandleConnectionDoneEvent()
+        keeping EP0 enabled and armed (and updating EP0 MPS immediately) while
+        active user bulk endpoints are canceling.
+        """
+        aborted_inflight_count = 0
+        try:
+            for iteration in range(1, _BUS_RESET_ITERATIONS + 1):
+                dev_node = self.require_dev_node()
+                _LOGGER.info(
+                    "Bus-reset-under-bulk-I/O iteration %d/%d on %s...",
+                    iteration,
+                    _BUS_RESET_ITERATIONS,
+                    dev_node,
+                )
+
+                stop_event = threading.Event()
+                reset_initiated = threading.Event()
+                aborted_by_reset = threading.Event()
+                worker_error: list[BaseException] = []
+                payload = bytes(
+                    ((iteration * 31 + idx) & 0xFF)
+                    for idx in range(_BUS_RESET_BULK_LEN)
+                )
+
+                with self.open_loopback_device() as dev:
+                    ep_out = dev.ep_out.bEndpointAddress
+                    ep_in = dev.ep_in.bEndpointAddress
+
+                    # Verify an initial loopback round-trip before starting
+                    # continuous full-duplex bulk OUT + IN streaming.
+                    dev.bulk(ep_out, payload, timeout=5000)
+                    initial_rx = dev.bulk(
+                        ep_in, _BUS_RESET_BULK_LEN, timeout=5000
+                    )
+                    asserts.assert_equal(
+                        initial_rx,
+                        payload,
+                        "Pre-reset bulk loopback mismatch on iteration "
+                        f"{iteration}",
+                    )
+
+                    out_started = threading.Event()
+                    in_started = threading.Event()
+                    out_aborted = threading.Event()
+
+                    def _stream_bulk(
+                        started_event: threading.Event,
+                        transfer_fn: Callable[[], object],
+                        worker_aborted: threading.Event | None = None,
+                    ) -> None:
+                        try:
+                            while (
+                                not stop_event.is_set()
+                                and not reset_initiated.is_set()
+                            ):
+                                started_event.set()
+                                transfer_fn()
+                        except OSError as err:
+                            if (
+                                reset_initiated.is_set()
+                                and err.errno in _BUS_RESET_ABORT_ERRNOS
+                            ):
+                                if worker_aborted is not None:
+                                    worker_aborted.set()
+                                aborted_by_reset.set()
+                            elif (
+                                reset_initiated.is_set()
+                                and err.errno == errno.ETIMEDOUT
+                            ):
+                                # Linux usbdevfs serializes ioctl(USBDEVFS_BULK)
+                                # behind USBDEVFS_RESET via usb_lock_device().
+                                # If the peer worker was aborted by the reset, a
+                                # serialized worker may time out waiting for it.
+                                pass
+                            else:
+                                worker_error.append(err)
+                        except Exception as err:  # pylint: disable=broad-except
+                            worker_error.append(err)
+                        finally:
+                            started_event.set()
+
+                    out_worker = threading.Thread(
+                        target=_stream_bulk,
+                        args=(
+                            out_started,
+                            lambda: dev.bulk(ep_out, payload, timeout=2000),
+                            out_aborted,
+                        ),
+                        name=f"zero-fn-bulk-out-reset-{iteration}",
+                        daemon=True,
+                    )
+                    in_worker = threading.Thread(
+                        target=_stream_bulk,
+                        args=(
+                            in_started,
+                            lambda: dev.bulk(
+                                ep_in, _BUS_RESET_BULK_LEN, timeout=2000
+                            ),
+                        ),
+                        name=f"zero-fn-bulk-in-reset-{iteration}",
+                        daemon=True,
+                    )
+                    out_worker.start()
+                    in_worker.start()
+                    try:
+                        asserts.assert_true(
+                            out_started.wait(
+                                timeout=_BUS_RESET_STREAM_START_TIMEOUT_SEC
+                            )
+                            and in_started.wait(
+                                timeout=_BUS_RESET_STREAM_START_TIMEOUT_SEC
+                            ),
+                            "Bulk loopback workers did not start streaming "
+                            f"before reset (errors={worker_error})",
+                        )
+                        asserts.assert_equal(
+                            worker_error,
+                            [],
+                            f"Bulk loopback worker failed before reset: {worker_error}",
+                        )
+                        # Drive an in-band USB bus reset while both bulk OUT and
+                        # bulk IN URBs are actively streaming on DWC3 endpoints.
+                        reset_initiated.set()
+                        reenumerated = reset_usb_device(dev_node)
+                        _LOGGER.info(
+                            "USBDEVFS_RESET iteration %d completed "
+                            "(reenumerated=%s)",
+                            iteration,
+                            reenumerated,
+                        )
+                    finally:
+                        stop_event.set()
+                        out_worker.join(
+                            timeout=_BUS_RESET_WORKER_JOIN_TIMEOUT_SEC
+                        )
+                        in_worker.join(
+                            timeout=_BUS_RESET_WORKER_JOIN_TIMEOUT_SEC
+                        )
+
+                    asserts.assert_false(
+                        out_worker.is_alive() or in_worker.is_alive(),
+                        "Bulk loopback worker threads did not exit after "
+                        "bus reset",
+                    )
+
+                asserts.assert_equal(
+                    worker_error,
+                    [],
+                    f"Bulk loopback worker failed: {worker_error}",
+                )
+                if aborted_by_reset.is_set():
+                    aborted_inflight_count += 1
+
+                if reenumerated or not os.path.exists(dev_node):
+                    dev_node = zero_function.wait_for_zero_function(
+                        dut=self.dut,
+                        target_serial=self.target_serial,
+                    )
+                    self.dev_node = dev_node
+
+                # Immediately verify both EP0 control loopback (Test 36:
+                # bidirectional 63/64/65/512B control OUT/IN via usbdevfs) and
+                # bulk loopback data integrity recover cleanly after the reset.
+                ctrl_results = self.execute_testusb(
+                    dev_node=dev_node,
+                    test_ids=[36],
+                    mode="loopback",
+                    iterations=2,
+                )
+                self.assert_testusb_success(
+                    ctrl_results,
+                    f"Post-reset EP0 control tests failed on iteration {iteration}",
+                )
+
+                with self.open_loopback_device() as dev:
+                    post_payload = bytes(
+                        ((iteration * 73 + idx) & 0xFF)
+                        for idx in range(_BUS_RESET_BULK_LEN)
+                    )
+                    dev.bulk(
+                        dev.ep_out.bEndpointAddress, post_payload, timeout=5000
+                    )
+                    rx = dev.bulk(
+                        dev.ep_in.bEndpointAddress,
+                        _BUS_RESET_BULK_LEN,
+                        timeout=5000,
+                    )
+                    if rx == payload and not out_aborted.is_set():
+                        # Linux usbdevfs serializes ioctl(USBDEVFS_BULK) behind
+                        # USBDEVFS_RESET via usb_lock_device(), so an out_worker
+                        # call that entered the kernel right as reset began can
+                        # deliver one streaming payload after reset completes
+                        # while in_worker was already aborted. Read the next
+                        # chunk to verify post_payload.
+                        _LOGGER.info(
+                            "Drained 1 post-reset serialized streaming payload "
+                            "on iteration %d",
+                            iteration,
+                        )
+                        rx = dev.bulk(
+                            dev.ep_in.bEndpointAddress,
+                            _BUS_RESET_BULK_LEN,
+                            timeout=5000,
+                        )
+                    asserts.assert_equal(
+                        rx,
+                        post_payload,
+                        f"Post-reset bulk loopback mismatch on iteration {iteration}",
+                    )
+        finally:
+            if not self.dev_node or not os.path.exists(self.dev_node):
+                try:
+                    self.dev_node = zero_function.wait_for_zero_function(
+                        dut=self.dut,
+                        target_serial=self.target_serial,
+                    )
+                except Exception as err:  # pylint: disable=broad-except
+                    _LOGGER.warning(
+                        "Failed to refresh Zero Function dev_node in finally: %s",
+                        err,
+                    )
+
+        _LOGGER.info(
+            "Completed %d bus-reset-under-bulk-I/O iterations "
+            "(in-flight bulk URBs aborted by reset: %d/%d).",
+            _BUS_RESET_ITERATIONS,
+            aborted_inflight_count,
+            _BUS_RESET_ITERATIONS,
+        )
+        asserts.assert_greater(
+            aborted_inflight_count,
+            0,
+            "Expected USBDEVFS_RESET to interrupt at least one in-flight bulk "
+            "transfer across all iterations",
         )
 
     def test_full_suite_sweep(self) -> None:
