@@ -178,7 +178,6 @@ _ALLOWED_PACKAGES = {
     "src/starnix/lib/extended_pstate": True,
     "src/starnix/lib/features": True,
     "src/starnix/lib/line_discipline": True,
-    "src/starnix/lib/linux_uapi": True,
     "src/starnix/lib/memory_pinning": True,
     "src/starnix/lib/seq_lock": True,
     "src/starnix/lib/starnix_c_file_buffer": True,

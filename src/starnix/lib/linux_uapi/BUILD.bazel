@@ -2,11 +2,28 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+# The KGSL strings and manual UAPI generators parse the arm64 UAPI bindings.
+exports_files(
+    [
+        "src/arm64.rs",
+        "src/arm_manual_kgsl.rs",
+    ],
+    visibility = [
+        "//src/starnix/modules/kgsl/strings:__pkg__",
+        "//src/starnix/modules/kgsl/uapi_manual:__pkg__",
+    ],
+)
+
+test_suite(
+    name = "tests",
+    tests = [":linux_uapi-tests"],
+    visibility = ["//src/starnix/lib:__pkg__"],
 )
 
 rustc_library(
@@ -32,13 +49,33 @@ rustc_library(
             "src/riscv64.rs",
         ],
     }),
-    crate_name = "linux_uapi",
     disable_clippy = True,
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
-    with_unit_tests = True,
+    visibility = [
+        "//src/connectivity/network/lib/pcap:__pkg__",
+        "//src/connectivity/network/netlink:__subpackages__",
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/lib:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+        "//src/starnix/tests:__subpackages__",
+        "//src/storage/benchmarks/verity:__pkg__",
+        "//src/storage/crypt/starnix:__pkg__",
+    ],
     deps = [
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+rustc_test(
+    name = "linux_uapi_test",
+    crate = ":linux_uapi",
+    disable_clippy = True,
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "linux_uapi-tests",
+    unit_tests = [":linux_uapi_test"],
 )
