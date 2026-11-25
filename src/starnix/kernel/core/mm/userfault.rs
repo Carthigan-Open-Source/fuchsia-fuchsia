@@ -92,6 +92,13 @@ impl UserFault {
             track_stub!(TODO("https://fxbug.dev/391599171"), "userfault without SIGBUS feature");
             return error!(ENOTSUP);
         }
+        if mode.is_empty() {
+            return error!(EINVAL);
+        }
+        if mode != FaultRegisterMode::MISSING {
+            track_stub!(TODO("https://fxbug.dev/391599171"), "uffd non-missing registration modes");
+            return error!(EINVAL);
+        }
         check_op_range(start, len)?;
         let mm = self.mm.upgrade().ok_or_else(|| errno!(EINVAL))?;
 

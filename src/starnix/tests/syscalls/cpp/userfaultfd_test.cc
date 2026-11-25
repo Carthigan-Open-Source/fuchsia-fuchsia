@@ -43,6 +43,10 @@
 #define UFFD_USER_MODE_ONLY 1
 #endif
 
+#ifndef UFFDIO_REGISTER_MODE_MINOR
+#define UFFDIO_REGISTER_MODE_MINOR (1ULL << 2)
+#endif
+
 class UffdWrapper {
  public:
   UffdWrapper() {
@@ -935,4 +939,43 @@ TEST(UffdTest, UnmapClearsRegisteredRangeForRemap) {
   }
   EXPECT_THAT(uffd_b.zero_one_page(start), SyscallSucceeds());
   EXPECT_EQ(reinterpret_cast<char *>(remapped->mapping())[0], '\0');
+}
+
+TEST(UffdTest, RegisterRejectsInvalidModeFlags) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  UffdWrapper uffd;
+  uffd.api(UFFD_FEATURE_SIGBUS);
+
+  auto range = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  uintptr_t start = reinterpret_cast<uintptr_t>(range.mapping());
+
+  uffdio_register reg_zero = {
+      .range = {.start = start, .len = page_size},
+      .mode = 0,
+      .ioctls = 0,
+  };
+  EXPECT_THAT(ioctl(uffd.fd(), UFFDIO_REGISTER, &reg_zero), SyscallFailsWithErrno(EINVAL));
+
+  uffdio_register reg_unknown = {
+      .range = {.start = start, .len = page_size},
+      .mode = UFFDIO_REGISTER_MODE_MISSING | (1ULL << 16),
+      .ioctls = 0,
+  };
+  EXPECT_THAT(ioctl(uffd.fd(), UFFDIO_REGISTER, &reg_unknown), SyscallFailsWithErrno(EINVAL));
+
+  uffdio_register reg_minor = {
+      .range = {.start = start, .len = page_size},
+      .mode = UFFDIO_REGISTER_MODE_MINOR,
+      .ioctls = 0,
+  };
+  EXPECT_THAT(ioctl(uffd.fd(), UFFDIO_REGISTER, &reg_minor), SyscallFailsWithErrno(EINVAL));
+
+  uffdio_register reg_missing_and_minor = {
+      .range = {.start = start, .len = page_size},
+      .mode = UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_MINOR,
+      .ioctls = 0,
+  };
+  EXPECT_THAT(ioctl(uffd.fd(), UFFDIO_REGISTER, &reg_missing_and_minor),
+              SyscallFailsWithErrno(EINVAL));
 }

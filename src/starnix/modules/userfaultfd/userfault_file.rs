@@ -209,16 +209,16 @@ impl FileOps for UserFaultFile {
             UFFDIO_REGISTER => {
                 let arg: UserRef<uffdio_register> = arg.into();
                 let mut request = current_task.read_object(arg)?;
+                let mode = request
+                    .mode
+                    .try_into()
+                    .ok()
+                    .and_then(FaultRegisterMode::from_bits)
+                    .ok_or_else(|| errno!(EINVAL))?;
 
                 request.ioctls = self
                     .inner
-                    .op_register(
-                        request.range.start.into(),
-                        request.range.len,
-                        FaultRegisterMode::from_bits_truncate(
-                            request.mode.try_into().map_err(|_| errno!(EINVAL))?,
-                        ),
-                    )?
+                    .op_register(request.range.start.into(), request.range.len, mode)?
                     .bits();
                 current_task.write_object(arg, &request)?;
                 Ok(0.into())
