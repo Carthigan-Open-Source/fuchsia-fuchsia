@@ -174,7 +174,6 @@ hlcpp_visibility = [
     "//src/media/codec/examples/use_media_decoder:__pkg__",
     "//src/media/codec/factory:__pkg__",
     "//src/media/drivers/amlogic_decoder:__pkg__",
-    "//src/media/lib/codec_impl:__subpackages__",
     "//src/media/lib/internal_buffer:__pkg__",
     "//src/media/lib/test:__pkg__",
     "//src/media/sounds/soundplayer:__pkg__",
