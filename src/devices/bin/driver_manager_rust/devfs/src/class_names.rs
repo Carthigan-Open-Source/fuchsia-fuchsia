@@ -194,11 +194,7 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.hardware.spi.ControllerService",
         member_name: "device",
     },
-    "tee" => ServiceEntry {
-        state: State::DevfsAndService,
-        service_name: "fuchsia.hardware.tee.Service",
-        member_name: "device_connector",
-    },
+    "tee" => ServiceEntry { state: State::Devfs, service_name: "", member_name: "" },
     "temperature" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.temperature.Service",

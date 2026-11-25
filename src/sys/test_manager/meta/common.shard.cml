@@ -629,10 +629,17 @@
 
         // optee_test requires access to /dev/class/tee.
         {
+            // TODO(https://fxbug.dev/499208447): Remove once vendor tests drop dev-tee.
             directory: "dev-tee",
             from: "parent",
             to: [ "#system-tests" ],
             rights: [ "r*" ],
+        },
+        {
+            // This service replaces the directory capability above.
+            service: "fuchsia.hardware.tee.Service",
+            from: "parent",
+            to: [ "#system-tests" ],
         },
 
         // Tests of the media system want to test against the real hardware

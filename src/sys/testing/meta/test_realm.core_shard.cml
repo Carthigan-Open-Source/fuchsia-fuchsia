@@ -556,11 +556,18 @@
             to: "#testing",
         },
         {
+            // TODO(https://fxbug.dev/499208447): Remove once vendor tests drop dev-tee.
             directory: "dev-class",
             from: "parent",
             as: "dev-tee",
             to: "#testing",
             subdir: "tee",
+        },
+        {
+            // This service replaces the directory capability above.
+            service: "fuchsia.hardware.tee.Service",
+            from: "parent",
+            to: "#testing",
         },
         {
             // TODO(https://fxbug.dev/324273348): Remove this capability once the clients have
