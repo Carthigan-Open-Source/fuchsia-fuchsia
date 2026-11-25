@@ -53,6 +53,7 @@ fx_cc_library(
         "include/soc/aml-common/aml-pdm-audio.h",
         "include/soc/aml-common/aml-power-domain.h",
         "include/soc/aml-common/aml-pwm-regs.h",
+        "include/soc/aml-common/aml-ram.h",
         "include/soc/aml-common/aml-rawnand.h",
         "include/soc/aml-common/aml-registers.h",
         "include/soc/aml-common/aml-sdmmc.h",

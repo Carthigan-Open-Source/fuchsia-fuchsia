@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [":ram-info-test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = ["ram-info.cc"],
+    hdrs = ["ram-info.h"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//src/devices/lib/amlogic",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.ram.metrics:fuchsia.hardware.ram.metrics_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "ram-info",
+    srcs = ["main.cc"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":lib",
+        "//sdk/lib/component/incoming/cpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ram-info-test-bin",
+    srcs = ["ram-info-test.cc"],
+    gn_output_name = "ram-info-test",
+    deps = [
+        ":lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "ram-info-test",
+    unit_tests = [":ram-info-test-bin"],
+)

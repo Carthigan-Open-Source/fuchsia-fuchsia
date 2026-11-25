@@ -60,6 +60,7 @@ test_suite(
         "//src/devices/radar/bin/radarutil:radarutil-test",
         "//src/devices/radar/lib/vmo-manager:vmo-manager-test",
         "//src/devices/radar/tests/radar-integration-test:tests",
+        "//src/devices/ram/bin/ram-info:tests",
         "//src/devices/registers/bin/register-util:tests",
         "//src/devices/registers/testing/mock-registers:mock-registers-test-package",
         "//src/devices/rtc/lib/rtc:fuchsia-rtc-test",
