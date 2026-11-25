@@ -118,7 +118,11 @@ pub fn fuzz(_attr: TokenStream, item: TokenStream) -> TokenStream {
         let first_input_pat = input_pats.next();
         quote! {
             // Data must not be modified; make an immutable slice.
-            let #first_input_pat = unsafe { std::slice::from_raw_parts(data, size) };
+            let #first_input_pat = if data.is_null() || size == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data, size) }
+            };
             let _ = #sig_ident(#first_input_pat);
         }
     } else {
@@ -148,7 +152,11 @@ pub fn fuzz(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
         quote! {
             // Data must not be modified; make an immutable slice.
-            let data = unsafe { std::slice::from_raw_parts(data, size) };
+            let data = if data.is_null() || size == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data, size) }
+            };
             // Early exit if not enough input bytes.
             if data.len() < #min_size {
                 return 0;

@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# TODO(https://fxbug.dev/590211961): Replace this static list (e.g., by serving
+# fuzzer packages dynamically in ClusterFuzz so vendored fuzzers are also
+# supported without a duplicate in-tree list).
+#
+# Curated list of `fuchsia_fuzzer_package` targets included across all CPUs in
+# `//bundles/buildbot/core` that are baked into `base_packages` for offline
+# QEMU execution on ClusterFuzz.
+#
+# `template("fuchsia_fuzzer_package")` in
+# `//build/fuzzing/fuchsia_fuzzer_package.gni` asserts at `gn gen` time that
+# every in-tree fuzzer package (outside `//vendor/*` and unless opted out via
+# `exclude_from_clusterfuzz = true`) is listed here.
+core_common_fuzzer_base_packages = [
+  "//examples/fuzzers:example-fuzzers_package",
+  "//sdk/lib/c/test:libc-fuzzers_package",
+  "//sdk/lib/utf-utils:utf-utils-fuzzers_package",
+  "//src/connectivity/ethernet/drivers/usb-cdc-ecm:usb-cdc-ecm-fuzzers_package",
+  "//src/connectivity/lib/packet-formats:packet-formats-fuzzers_package",
+  "//src/connectivity/network/mdns/service:mdns-fuzzers_package",
+  "//src/connectivity/network/netstack3/core:netstack3-core-fuzzers_package",
+  "//src/connectivity/wlan/wlancfg:wlancfg-fuzzers_package",
+  "//src/devices/lib/bind:bind-fuzzers_package",
+  "//src/devices/testing/syslog:sdk-fuzzers_package",
+  "//src/devices/testing/syslog:syslog-fuzzers-legacy_package",
+  "//src/devices/testing/syslog:syslog-fuzzers_package",
+  "//src/diagnostics/archivist:archivist-fuzzers_package",
+  "//src/firmware/paver/test:paver-fuzzers_package",
+  "//src/graphics/display:display-fuzzers_package",
+  "//src/lib/chunked-compression:chunked-compression-fuzzers_package",
+  "//src/lib/cmdline/test:cmdline-fuzzers_package",
+  "//src/lib/diagnostics/log/encoding/rust:diagnostics-log-encoding-fuzzers_package",
+  "//src/lib/digest/test:digest-fuzzers_package",
+  "//src/lib/elfldltl/test:elfldltl-fuzzers_package",
+  "//src/lib/elflib:elflib-fuzzers_package",
+  "//src/lib/rust_url:rust-url-fuzzers_package",
+  "//src/lib/utf_conversion:utf-conversion-fuzzers_package",
+  "//src/lib/zbitl/tests:zbitl-fuzzers_package",
+  "//src/media/audio:audio_fuzzers_package",
+  "//src/media/audio/drivers/intel-hda/controller:intel-hda-controller-fuzzers_package",
+  "//src/media/codec/codecs/vaapi/test:vaapi-fuzzers_package",
+  "//src/security/lib/fcrypto/test:fcrypto-fuzzers_package",
+  "//src/storage/blobfs/test:blobfs-fuzzers_package",
+  "//src/storage/f2fs_reader/fuzzers:f2fs_reader-fuzzers_package",
+  "//src/storage/fuchsia-fatfs:fuchsia-fatfs-fuzzer_package",
+  "//src/storage/fuzzers:ftl-fuzzers_package",
+  "//src/storage/fxfs:fxfs-fuzzers_package",
+  "//src/storage/lib/vfs/cpp:fs-fuzzers_package",
+  "//src/storage/lib/vfs/cpp/journal:journal-fuzzers_package",
+  "//src/storage/minfs/test:minfs-fuzzers_package",
+  "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle-fuzzers_package",
+  "//src/sysmem/tests/sysmem/fuzz:sysmem-fuzz_package",
+  "//src/ui/input/lib/hid-parser/test:hid-fuzzers_package",
+  "//src/ui/scenic/lib/scheduling/tests/fuzzers:frame-scheduling-fuzzers_package",
+  "//third_party/boringssl:boringssl-fuzzers_package",
+  "//third_party/lz4/test:lz4-fuzzers_package",
+  "//zircon/kernel/lib/acpi_lite:acpi-lite-fuzzer_package",
+  "//zircon/kernel/lib/boot-options/tests:boot-options-fuzzers_package",
+  "//zircon/kernel/lib/sched:sched-fuzzers_package",
+  "//zircon/kernel/phys/lib/memalloc:memalloc-fuzzers_package",
+  "//zircon/system/ulib/affine/rust:affine-fuzzers-rust_package",
+  "//zircon/system/ulib/affine/test:affine-fuzzers-pkg_package",
+  "//zircon/system/ulib/bitmap/rust:bitmap-rust-fuzzers_package",
+  "//zircon/system/ulib/bitmap/test:bitmap-fuzzers_package",
+  "//zircon/system/ulib/ldmsg/test:ldmsg-fuzzers_package",
+  "//zircon/system/ulib/trace-reader/test:trace-reader-fuzzer_package",
+]
+
+core_x64_fuzzer_base_packages =
+    core_common_fuzzer_base_packages +
+    [ "//src/virtualization/bin/vmm:decode-fuzzer_package" ]
+
+# In-tree `fuchsia_fuzzer_package` targets intentionally excluded from the
+# `core` ClusterFuzz base-package set (either not part of
+# `//bundles/buildbot/core` or test-only fixtures).
+excluded_fuzzer_packages = [
+  "//src/cobalt/bin:cobalt-fuzzers_package",
+  "//src/lib/pkg_url:pkg_url_fuzzers_package",
+  "//src/starnix/tests/netlink_sock_diag:netlink_packet_sock_diag_fuzzers_package",
+  "//tools/fuzz/testing:undercoat-test-fuzzers_package",
+]
+
+all_known_fuzzer_packages =
+    core_x64_fuzzer_base_packages + excluded_fuzzer_packages

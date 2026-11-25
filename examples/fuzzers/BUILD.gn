@@ -8,9 +8,26 @@ group("fuzzers") {
   testonly = true
   deps = [
     ":hermetic_tests",
+    ":host_tests",
 
     # This is an example, but doesn't have a test spec.
     "rust:toy-example",
+  ]
+}
+
+group("host_tests") {
+  testonly = true
+  deps = [
+    "cpp:corpus_fuzzer($host_toolchain)",
+    "cpp:crash_fuzzer($host_toolchain)",
+    "cpp:dictionary_fuzzer($host_toolchain)",
+    "cpp:fuzzed_data_provider_fuzzer($host_toolchain)",
+    "cpp:noop_fuzzer($host_toolchain)",
+    "cpp:out_of_memory_fuzzer($host_toolchain)",
+    "cpp:overflow_fuzzer($host_toolchain)",
+    "rust:toy_example_arbitrary($host_toolchain)",
+    "rust:toy_example_raw_bytes($host_toolchain)",
+    "rust:toy_example_with_main($host_toolchain)",
   ]
 }
 

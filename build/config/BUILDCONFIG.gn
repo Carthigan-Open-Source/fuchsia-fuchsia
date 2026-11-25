@@ -931,6 +931,16 @@ if (in_default_toolchain) {
         {
           forward_variables_from(_selector_defaults, "*")
           forward_variables_from(selector, "*")
+
+          # TODO(https://fxbug.dev/590211961): Remove custom fuzzer selector
+          # target types once `executable` (via `fuzzable`), `fx set`, and
+          # `fint_params` select fuzzers directly via `executable`.
+          if (target_type + [ "fuzzed_executable" ] - [ "fuzzed_executable" ] !=
+              target_type &&
+              target_type + [ "fuzzer_engine" ] - [ "fuzzer_engine" ] ==
+              target_type) {
+            target_type += [ "fuzzer_engine" ]
+          }
           variant_tags = []
           foreach(selected_tags, [ false ]) {
             foreach(variant, all_toolchain_variants) {
@@ -1254,6 +1264,10 @@ is_toolchain_ubsan =
 # Deprecated alias for is_toolchain_ubsan
 is_ubsan = is_toolchain_ubsan
 
+# Whether we are in the context of a fuzzer toolchain.
+is_fuzzer_toolchain = toolchain_variant.tags + [ "fuzzer" ] - [ "fuzzer" ] !=
+                      toolchain_variant.tags
+
 # Base toolchain with its variant suffix.
 variant_base_toolchain = "${toolchain_variant.base}${toolchain_variant.suffix}"
 
@@ -1426,8 +1440,8 @@ is_fuchsia_fuzzer = fuchsia_toolchain_tags + [ "fuzzer" ] - [ "fuzzer" ] !=
 is_host_fuzzer =
     host_toolchain_tags + [ "fuzzer" ] - [ "fuzzer" ] != host_toolchain_tags
 
-# Deprecated alias for is_fuchsia_fuzzer
-is_fuzzer = is_fuchsia_fuzzer
+# Deprecated alias for is_fuzzer_toolchain
+is_fuzzer = is_fuzzer_toolchain
 
 is_fuchsia_instrumented = fuchsia_toolchain_tags + [ "instrumented" ] -
                           [ "instrumented" ] != fuchsia_toolchain_tags

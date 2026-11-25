@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/fuzzing/internal/library_fuzzer.gni")
-import("//build/host.gni")
 import("//build/testing/host_test.gni")
 import("//build/testing/host_test_data.gni")
 
@@ -27,10 +26,12 @@ template("host_library_fuzzer") {
     library_fuzzer(fuzzer_target) {
       target_type = "executable"
       output_name = fuzzer_name
+      emit_tool_path = is_fuzzer
       forward_variables_from(invoker,
                              "*",
                              [
                                "configs",
+                               "emit_tool_path",
                                "output_name",
                                "target_type",
                                "visibility",
@@ -72,20 +73,6 @@ template("host_library_fuzzer") {
       }
     }
     group_deps += [ ":$test_target" ]
-
-    # If the toolchain variant supports fuzzing, also register the fuzzer binary
-    # as a host tool and allow users to fuzz by calling it via `fx host-tool`
-    if (is_fuzzer) {
-      tool_target = "${fuzzer_name}_tool"
-
-      install_host_tools(tool_target) {
-        testonly = true
-        visibility = [ ":*" ]
-        outputs = [ fuzzer_name ]
-        deps = [ ":$fuzzer_target" ]
-      }
-      group_deps += [ ":$tool_target" ]
-    }
 
     group(target_name) {
       testonly = true

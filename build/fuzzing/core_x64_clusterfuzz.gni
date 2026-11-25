@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# GN args preset for `core.x64` ClusterFuzz builds (`args.gn`).
+#
+# Imports `fuzzer_packages.gni` into a private (`_`-prefixed) scope so GN's
+# `--fail-on-unused-args` check only sees declared build arguments.
+_fuzzer_packages = {
+  import("//build/fuzzing/fuzzer_packages.gni")
+}
+
+build_clusterfuzz_bundle = true
+
+product_assembly_overrides_contents = {
+  testonly = true
+  base_packages = _fuzzer_packages.core_x64_fuzzer_base_packages
+}

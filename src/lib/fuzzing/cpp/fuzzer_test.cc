@@ -42,7 +42,7 @@ TEST(LlvmFuzzerTest, SeedCorpus) {
     SCOPED_TRACE(pathname);
     std::vector<uint8_t> data;
     ASSERT_TRUE(files::ReadFileToVector(pathname, &data));
-    EXPECT_EQ(0, LLVMFuzzerTestOneInput(&data[0], data.size()));
+    EXPECT_EQ(0, LLVMFuzzerTestOneInput(data.data(), data.size()));
   }
 }
 

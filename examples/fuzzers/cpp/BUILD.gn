@@ -4,44 +4,44 @@
 
 import("//build/fuzz.gni")
 
-fuchsia_library_fuzzer("crash_fuzzer") {
+cpp_fuzzer("crash_fuzzer") {
   sources = [ "crash.cc" ]
 }
 
-fuchsia_library_fuzzer("overflow_fuzzer") {
+cpp_fuzzer("overflow_fuzzer") {
   sources = [ "overflow.cc" ]
 }
 
-fuchsia_library_fuzzer("corpus_fuzzer") {
+cpp_fuzzer("corpus_fuzzer") {
   sources = [ "corpus.cc" ]
 }
 
 # Same as `corpus_fuzzer`, but without the seed corpus. This can be used to
 # illustrate the difference providing a seed corpus can make on fuzzer coverage.
-fuchsia_library_fuzzer("corpus_fuzzer_without_corpus") {
+cpp_fuzzer("corpus_fuzzer_without_corpus") {
   sources = [ "corpus.cc" ]
 }
 
-fuchsia_library_fuzzer("dictionary_fuzzer") {
+cpp_fuzzer("dictionary_fuzzer") {
   sources = [ "dictionary.cc" ]
 }
 
 # Same as `dictionary_fuzzer`, but without the dictionary. This can be used to
 # illustrate the difference providing a dictionary can make on fuzzer
 # performance.
-fuchsia_library_fuzzer("dictionary_fuzzer_without_dictionary") {
+cpp_fuzzer("dictionary_fuzzer_without_dictionary") {
   sources = [ "corpus.cc" ]
 }
 
-fuchsia_library_fuzzer("fuzzed_data_provider_fuzzer") {
+cpp_fuzzer("fuzzed_data_provider_fuzzer") {
   sources = [ "fuzzed-data-provider.cc" ]
 }
 
-fuchsia_library_fuzzer("noop_fuzzer") {
+cpp_fuzzer("noop_fuzzer") {
   sources = [ "noop.cc" ]
 }
 
-fuchsia_library_fuzzer("out_of_memory_fuzzer") {
+cpp_fuzzer("out_of_memory_fuzzer") {
   sources = [ "oom.cc" ]
 }
 
