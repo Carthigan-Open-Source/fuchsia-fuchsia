@@ -15,6 +15,7 @@ load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
 load("//build/bazel/rules/cc:providers.bzl", "PrebuiltLibraryInfo")
 
 visibility([
+    "//build/bazel/rules/cc/tests/...",
     "//build/bazel/rules/idk/...",
     "//src/devices/lib/driver/...",
     "//src/lib/trace/rust/...",
@@ -404,9 +405,17 @@ file (usually named `[lib]${library_name}.ifs`), run the build, then run the
 
 def _link_stub_from_ifs_file_impl(ctx):
     ifs_file = ctx.file.ifs_file
-    link_stub_file_name = ctx.attr.stub_name + ".so" if ctx.attr.stub_name else (
-        ifs_file.basename.removesuffix(ifs_file.extension) + "so"
-    )
+    if ctx.attr.stub_name:
+        stub_name = ctx.attr.stub_name
+    else:
+        # Like GN's `ifs_shared_library()`, always name the stub
+        # `lib<name>.so` so that `-l<name>` (e.g., as passed by @rules_rust)
+        # finds it. The DT_NEEDED entry comes from the `.ifs` file's `SoName`,
+        # not from this file name.
+        stub_name = ifs_file.basename.removesuffix("." + ifs_file.extension)
+        if not stub_name.startswith("lib"):
+            stub_name = "lib" + stub_name
+    link_stub_file_name = stub_name + ".so"
 
     link_stub_output = ctx.actions.declare_file(link_stub_file_name)
 
@@ -432,9 +441,10 @@ def _link_stub_from_ifs_file_impl(ctx):
     return [DefaultInfo(files = depset([link_stub_output]))]
 
 link_stub_from_ifs_file = rule(
-    doc = "Generates link stub `.so` file from an `.ifs` file." +
-          "The stub file will have the same base name as the `.ifs` file." +
-          "The file is not usable with Bazel cc rules/macros." +
+    doc = "Generates link stub `.so` file from an `.ifs` file. " +
+          "By default, the stub file is named `lib<name>.so`, where `<name>` " +
+          "is the base name of the `.ifs` file without any `lib` prefix. " +
+          "The file is not usable with Bazel cc rules/macros. " +
           "For that, use cc_link_stub_from_ifs_file().",
     implementation = _link_stub_from_ifs_file_impl,
     attrs = {
@@ -444,8 +454,9 @@ link_stub_from_ifs_file = rule(
             mandatory = True,
         ),
         "stub_name": attr.string(
-            doc = "The base name of the stub file. `.so` will be appended." +
-                  "If not specified, the base name of the `.ifs` file will be used.",
+            doc = "The base name of the stub file. `.so` will be appended. " +
+                  "If not specified, the base name of the `.ifs` file will be " +
+                  "used, with a `lib` prefix added if not already present.",
             mandatory = False,
         ),
         "_llvm_ifs": attr.label(
@@ -486,8 +497,8 @@ def _cc_link_stub_from_ifs_file_impl(
     )
 
 cc_link_stub_from_ifs_file = macro(
-    doc = "Generates link stub `.so` file from an `.ifs` file and imports it for use in cc rules." +
-          "The stub file will have the same base name as the `.ifs` file.",
+    doc = "Generates link stub `.so` file from an `.ifs` file and imports it for use in cc rules. " +
+          "See `link_stub_from_ifs_file()` for how the stub file is named.",
     inherit_attrs = link_stub_from_ifs_file,
     implementation = _cc_link_stub_from_ifs_file_impl,
     attrs = {

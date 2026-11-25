@@ -4,10 +4,13 @@
 
 """Tests for the platform Bazel C++ rules and macros."""
 
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
 load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
 load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -76,6 +79,86 @@ fx_cc_shared_library(
     deps = [],
 )
 
+# `cc_link_stub_from_ifs_file()` tests. Each `.ifs` file declares a single
+# function so that the generated link stub is a valid ELF shared library.
+[
+    write_file(
+        name = ifs_name + "_ifs",
+        testonly = True,
+        out = ifs_name + ".ifs",
+        content = [
+            "--- !ifs-v1",
+            "IfsVersion:      3.0",
+            "SoName:          " + ifs_name + ".so.1",
+            "Symbols:",
+            "  - { Name: test_stub_function, Type: Func }",
+            "...",
+            "",
+        ],
+    )
+    for ifs_name in [
+        "test_stub",
+        "libtest_prefixed_stub",
+    ]
+]
+
+# The `.ifs` file name lacks a `lib` prefix, so one is added.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_without_lib_prefix",
+    testonly = True,
+    ifs_file = ":test_stub.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_without_lib_prefix_name_test",
+    expected_stub_basename = "libtest_stub.so",
+    target_under_test = ":test_stub_without_lib_prefix",
+)
+
+# The `.ifs` file name already has a `lib` prefix, so it is used as is.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_with_lib_prefix",
+    testonly = True,
+    ifs_file = ":libtest_prefixed_stub.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_with_lib_prefix_name_test",
+    expected_stub_basename = "libtest_prefixed_stub.so",
+    target_under_test = ":test_stub_with_lib_prefix",
+)
+
+# An explicit `stub_name` is used as is.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_with_stub_name",
+    testonly = True,
+    ifs_file = ":test_stub.ifs",
+    stub_name = "libtest_explicit_stub",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_with_stub_name_name_test",
+    expected_stub_basename = "libtest_explicit_stub.so",
+    target_under_test = ":test_stub_with_stub_name",
+)
+
+# Analysis tests to be run in the Fuchsia configuration.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":test_stub_with_lib_prefix_name_test",
+        ":test_stub_with_stub_name_name_test",
+        ":test_stub_without_lib_prefix_name_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
 filegroup(
     name = "build_only_tests",
     testonly = True,
@@ -87,6 +170,9 @@ filegroup(
         ":test_source_library_platform_deps_zx",
         ":test_source_library_zx",
         ":test_static_library_zx",
+        ":test_stub_with_lib_prefix.link_stub",
+        ":test_stub_with_stub_name.link_stub",
+        ":test_stub_without_lib_prefix.link_stub",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

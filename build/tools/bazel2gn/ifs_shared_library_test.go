@@ -73,6 +73,35 @@ cc_link_stub_from_ifs_file(
 	abi = "libfoo.ifs"
 }`,
 		},
+		{
+			name: "output name from an ifs file without lib prefix",
+			bazel: `load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+
+cc_link_stub_from_ifs_file(
+    name = "foo_stub",
+    ifs_file = ":foo.ifs",
+    system_provided = True,
+)
+`,
+			wantGN: `ifs_shared_library("foo_stub") {
+	output_name = "foo"
+	abi = "foo.ifs"
+}`,
+		},
+		{
+			name: "target named after an ifs file without lib prefix",
+			bazel: `load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+
+cc_link_stub_from_ifs_file(
+    name = "ld",
+    ifs_file = "ld.ifs",
+    system_provided = True,
+)
+`,
+			wantGN: `ifs_shared_library("ld") {
+	abi = "ld.ifs"
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -113,14 +142,36 @@ func TestCcLinkStubFromIfsFileErrors(t *testing.T) {
 			wantErr: "must set `system_provided = True`",
 		},
 		{
-			name: "stub name without lib prefix",
+			name: "stub_name without lib prefix",
 			bazel: `cc_link_stub_from_ifs_file(
     name = "foo",
-    ifs_file = "foo.ifs",
+    ifs_file = "libfoo.ifs",
+    stub_name = "foo",
     system_provided = True,
 )
 `,
 			wantErr: "names it `lib<output_name>.so`",
+		},
+		{
+			name: "stub_name is lib",
+			bazel: `cc_link_stub_from_ifs_file(
+    name = "foo",
+    ifs_file = "libfoo.ifs",
+    stub_name = "lib",
+    system_provided = True,
+)
+`,
+			wantErr: "names it `lib<output_name>.so`",
+		},
+		{
+			name: "ifs file named lib.ifs",
+			bazel: `cc_link_stub_from_ifs_file(
+    name = "foo",
+    ifs_file = "lib.ifs",
+    system_provided = True,
+)
+`,
+			wantErr: "leaves an empty GN ifs_shared_library() `output_name`",
 		},
 		{
 			name: "raw output_name",

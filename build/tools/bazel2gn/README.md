@@ -306,10 +306,11 @@ provided at runtime by something else:
     propagate to dependents like the `deps` of `cc_import()`.
 *   `system_provided = True` is required, because GN never ships the stub as the
     runtime library.
-*   The stub is named `<stub_name>.so`, or after the `.ifs` file if `stub_name`
-    is not set, in Bazel, and `lib<output_name>.so` in GN. The name must start
-    with `lib`, and `bazel2gn` sets GN `output_name` to the rest of it when that
-    is not the target name.
+*   The stub is named `lib<output_name>.so` in GN. In Bazel, it is named
+    `<stub_name>.so` if `stub_name` is set, and `lib<name>.so` otherwise, where
+    `<name>` is the `.ifs` file's base name without any `lib` prefix. So
+    `stub_name` must start with `lib`, and `bazel2gn` sets GN `output_name` to
+    the rest of `stub_name`, or to `<name>`, when that is not the target name.
 
 #### Components
 

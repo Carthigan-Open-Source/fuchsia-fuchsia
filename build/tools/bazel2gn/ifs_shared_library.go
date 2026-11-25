@@ -27,10 +27,11 @@ const ccLinkStubFromIfsFileRule = "cc_link_stub_from_ifs_file"
 //
 //   - `system_provided` must be `True`. Otherwise Bazel's `cc_import()` would
 //     ship the stub as the runtime library, which GN never does.
-//   - The stub is named after `stub_name` if set and after the `.ifs` file
-//     otherwise, in Bazel, and after `output_name` (which defaults to the target
-//     name) in GN. That name must start with `lib`, and the GN `output_name` is
-//     the rest of it.
+//   - In GN, the stub is named after `output_name`, which defaults to the
+//     target name. In Bazel, it is named `<stub_name>.so` if `stub_name` is
+//     set, and `lib<name>.so` otherwise, where `<name>` is the `.ifs` base name
+//     without any `lib` prefix. So `stub_name` must start with `lib`, and the
+//     GN `output_name` is the rest of `stub_name`, or `<name>`.
 func ccLinkStubFromIfsFileOutputName(expr *syntax.CallExpr) (string, error) {
 	var name, ifsFile, stubName string
 	systemProvided := false
@@ -66,18 +67,24 @@ func ccLinkStubFromIfsFileOutputName(expr *syntax.CallExpr) (string, error) {
 		return "", fmt.Errorf("%s must set `ifs_file`", ccLinkStubFromIfsFileRule)
 	}
 
-	stubBaseName := stubName
-	if stubBaseName == "" {
+	var outputName string
+	if stubName != "" {
+		var ok bool
+		outputName, ok = strings.CutPrefix(stubName, "lib")
+		if !ok || outputName == "" {
+			return "", fmt.Errorf("the link stub of %s %q is named %q, but GN ifs_shared_library() names it `lib<output_name>.so`; set `stub_name` to `lib<name>`", ccLinkStubFromIfsFileRule, name, stubName+".so")
+		}
+	} else {
 		ifsPath, err := bazelFileLabelToGNPath(ifsFile)
 		if err != nil {
 			return "", err
 		}
 		base := path.Base(ifsPath)
-		stubBaseName = strings.TrimSuffix(base, path.Ext(base))
-	}
-	outputName, ok := strings.CutPrefix(stubBaseName, "lib")
-	if !ok || outputName == "" {
-		return "", fmt.Errorf("the link stub of %s %q is named %q, but GN ifs_shared_library() names it `lib<output_name>.so`; set `stub_name` to `lib<name>`", ccLinkStubFromIfsFileRule, name, stubBaseName+".so")
+		// Bazel adds a `lib` prefix to the `.ifs` base name if missing.
+		outputName = strings.TrimPrefix(strings.TrimSuffix(base, path.Ext(base)), "lib")
+		if outputName == "" {
+			return "", fmt.Errorf("the link stub of %s %q is named after `ifs_file` %q, which leaves an empty GN ifs_shared_library() `output_name`; set `stub_name` to `lib<name>`", ccLinkStubFromIfsFileRule, name, ifsFile)
+		}
 	}
 	if outputName == name {
 		return "", nil
