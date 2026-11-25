@@ -7,11 +7,14 @@
 #[cfg(all(test, not(feature = "std")))]
 compile_error!("tests require the `std` feature");
 
+mod crc32;
 mod decompress;
 mod storage;
 
 pub use decompress::*;
 pub use storage::*;
+
+use crc32::ItemCrc32;
 
 use core::alloc::Layout;
 use core::iter::FusedIterator;
@@ -189,7 +192,9 @@ pub enum Error<StorageError> {
     /// Container header illegally set `zbi::Flags::CRC32`.
     UnexpectedCrc32Flag { offset: u32 },
 
-    /// Non-CRC32 header has a non-default `crc32` field.
+    /// Header `crc32` field was not as expected: `ITEM_NO_CRC32` for an item
+    /// without `Flags::CRC32`, or (when checked) the computed CRC32 of an item
+    /// with it.
     InvalidCrc32 { offset: u32, actual: u32, expected: u32 },
 
     /// Container header type was not `zbi::Type::CONTAINER`.
@@ -398,20 +403,71 @@ impl<S: Storage> View<S> {
         dest_offset: u32,
     ) -> Result<(), CopyError<S::Error, Dest::Error>> {
         ensure_dest_capacity(dest, dest_offset, length)?;
+        self.for_each_chunk(
+            offset,
+            length,
+            |offset, error| CopyError::Read { offset, error },
+            |chunk_offset, buf| {
+                let dst_offset = dest_offset + (chunk_offset - offset);
+                dest.write_exact(dst_offset, buf)
+                    .map_err(|error| CopyError::Write { offset: dst_offset, error })
+            },
+        )
+    }
 
+    /// Reads `length` bytes at `offset` through a fixed-size intermediate
+    /// buffer, calling `f` with each chunk and its offset in turn. Read
+    /// failures are converted by `read_error`, given the offset at which they
+    /// occurred.
+    fn for_each_chunk<E>(
+        &self,
+        offset: u32,
+        length: u32,
+        read_error: impl Fn(u32, S::Error) -> E,
+        mut f: impl FnMut(u32, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut buf = [0u8; COPY_CHUNK_SIZE];
-        let mut copied = 0;
-        while copied < length {
-            let chunk = (length - copied).min(COPY_CHUNK_SIZE as u32);
+        let mut done = 0;
+        while done < length {
+            let chunk = (length - done).min(COPY_CHUNK_SIZE as u32);
             let buf = &mut buf[..chunk as usize];
-            let src_offset = offset + copied;
-            let dst_offset = dest_offset + copied;
+            let chunk_offset = offset + done;
             self.storage
-                .read_exact(src_offset, buf)
-                .map_err(|error| CopyError::Read { offset: src_offset, error })?;
-            dest.write_exact(dst_offset, buf)
-                .map_err(|error| CopyError::Write { offset: dst_offset, error })?;
-            copied += chunk;
+                .read_exact(chunk_offset, buf)
+                .map_err(|error| read_error(chunk_offset, error))?;
+            f(chunk_offset, buf)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Verifies the item's CRC32, if its header has `Flags::CRC32` set;
+    /// items without the flag trivially pass.
+    ///
+    /// An item's CRC32 covers its header, with the `crc32` field zeroed,
+    /// followed by its payload. Iteration does not verify CRC32s; this is
+    /// opt-in, per item.
+    pub fn check_crc32(&self, item: &Item<'_, S>) -> Result<(), Error<S::Error>> {
+        if !item.header.flags.contains(zbi::Flags::CRC32) {
+            return Ok(());
+        }
+        let mut crc = ItemCrc32::new(&item.header);
+        self.for_each_chunk(
+            item.payload_offset(),
+            item.header.length,
+            |offset, error| Error::Storage { offset, error },
+            |_, buf| {
+                crc.update(buf);
+                Ok(())
+            },
+        )?;
+        let crc = crc.finish();
+        if crc != item.header.crc32 {
+            return Err(Error::InvalidCrc32 {
+                offset: item.item_offset(),
+                actual: item.header.crc32,
+                expected: crc,
+            });
         }
         Ok(())
     }
@@ -591,6 +647,26 @@ impl<'storage, S: Storage> Iterator for Iter<'storage, S> {
 
 impl<'storage, S: Storage> FusedIterator for Iter<'storage, S> {}
 
+/// Fills in the item header fields that are fixed by the format, so that a
+/// header minted from a partial initializer passes validation:
+///
+/// * `magic` is set to [`zbi::ITEM_MAGIC`];
+/// * [`zbi::Flags::VERSION`] is added to `flags`;
+/// * `crc32` is set to [`zbi::ITEM_NO_CRC32`] unless [`zbi::Flags::CRC32`]
+///   is set, in which case it is left for the caller to compute.
+///
+/// All other fields (`type`, `length`, `extra`, and the remaining flags) are
+/// kept as given. Headers written by this crate are always sanitized, and an
+/// item's CRC32 covers its sanitized header.
+pub const fn sanitize_item_header(mut header: zbi::Header) -> zbi::Header {
+    header.magic = zbi::ITEM_MAGIC;
+    header.flags = header.flags.union(zbi::Flags::VERSION);
+    if !header.flags.contains(zbi::Flags::CRC32) {
+        header.crc32 = zbi::ITEM_NO_CRC32;
+    }
+    header
+}
+
 const fn check_item_header<StorageError>(
     offset: u32,
     header: &zbi::Header,
@@ -647,6 +723,7 @@ mod tests {
         include_bytes!("../tests/data/second-item-on-page-boundary.zbi");
     const COMPRESSED_ITEM_ZBI: &[u8] = include_bytes!("../tests/data/compressed-item.zbi");
     const BOOTFS_ZBI: &[u8] = include_bytes!("../tests/data/bootfs.zbi");
+    const BAD_CRC_ITEM_ZBI: &[u8] = include_bytes!("../tests/data/bad-crc-item.zbi");
 
     /// A scratch allocator that always fails.
     fn no_scratch(_layout: Layout) -> Option<HeapScratch> {
@@ -1000,6 +1077,63 @@ mod tests {
                 }
                 assert_eq!(count, 10);
                 assert!(total_payload_len > 0);
+            }
+
+            #[test]
+            fn check_crc32() {
+                // Items emitted by the `zbi` tool carry CRC32s.
+                let mut ctx = $context_type::new(ONE_ITEM_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(item.header.flags.contains(zbi::Flags::CRC32));
+                assert_eq!(view.check_crc32(&item), Ok(()));
+
+                // A payload larger than the intermediate buffer.
+                let mut ctx = $context_type::new(PAGE_BOUNDARY_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                for item in &view {
+                    let item = item.expect("item valid");
+                    assert!(item.header.flags.contains(zbi::Flags::CRC32));
+                    assert_eq!(view.check_crc32(&item), Ok(()));
+                }
+
+                // A bad CRC is reported.
+                let mut ctx = $context_type::new(BAD_CRC_ITEM_ZBI);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(matches!(
+                    view.check_crc32(&item),
+                    Err(Error::InvalidCrc32 { offset, actual, .. })
+                        if offset == item.item_offset() && actual == item.header.crc32
+                ));
+
+                // The header is covered too: corrupting `extra` without
+                // recomputing the CRC fails.
+                let mut bytes = *ONE_ITEM_ZBI;
+                let extra_offset = (HEADER_SIZE + 8) as usize;
+                bytes[extra_offset..extra_offset + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(matches!(view.check_crc32(&item), Err(Error::InvalidCrc32 { .. })));
+
+                // Items without the flag trivially pass.
+                let mut bytes = *ONE_ITEM_ZBI;
+                let flags_offset = (HEADER_SIZE + 12) as usize;
+                bytes[flags_offset..flags_offset + 4]
+                    .copy_from_slice(&zbi::Flags::VERSION.bits().to_le_bytes());
+                let crc_offset = (HEADER_SIZE + 28) as usize;
+                bytes[crc_offset..crc_offset + 4].copy_from_slice(&zbi::ITEM_NO_CRC32.to_le_bytes());
+                let mut ctx = $context_type::new(&bytes);
+                let storage = ctx.storage();
+                let view = View::new(&storage);
+                let item = view.iter().next().unwrap().expect("item valid");
+                assert!(!item.header.flags.contains(zbi::Flags::CRC32));
+                assert_eq!(view.check_crc32(&item), Ok(()));
             }
         };
     }

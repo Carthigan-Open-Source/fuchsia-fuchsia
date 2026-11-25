@@ -108,6 +108,7 @@ rustc_library("zbitl-rs") {
   edition = "2024"
 
   sources = [
+    "src/crc32.rs",
     "src/decompress/heap.rs",
     "src/decompress/mod.rs",
     "src/lib.rs",
@@ -121,7 +122,10 @@ rustc_library("zbitl-rs") {
     "//sdk/rust/zbi",
     "//third_party/rust_crates:zerocopy",
   ]
-  non_rust_deps = [ "//third_party/zstd:zstd-decompress-standalone" ]
+  non_rust_deps = [
+    "//third_party/zstd:zstd-decompress-standalone",
+    "//zircon/third_party/ulib/cksum",
+  ]
 
   features = []
   if (_has_std) {
@@ -139,6 +143,7 @@ rustc_library("zbitl-rs") {
     with_unit_tests = true
     test_vars = {
       inputs = [
+        "tests/data/bad-crc-item.zbi",
         "tests/data/bootfs.zbi",
         "tests/data/compressed-item.zbi",
         "tests/data/empty.zbi",
