@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    hdrs = [
+        "include/wlan/drivers/fidl_bridge.h",
+    ],
+    includes = ["include"],
+    public_configs = [":config"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/lib/fidl_driver",
+        "//sdk/lib/stdcompat",
+        "//src/connectivity/wlan/drivers/lib/log/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "dfv2",
+    hdrs = [
+        "include/wlan/drivers/fidl_bridge.h",
+    ],
+    includes = ["include"],
+    public_configs = [":config"],
+    visibility = [
+        "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp/test:__pkg__",
+        "//src/connectivity/wlan/drivers/wlansoftmac:__pkg__",
+        "//src/connectivity/wlan/tests/helpers/testcontroller-driver:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/fidl_driver",
+        "//sdk/lib/stdcompat",
+        "//src/connectivity/wlan/drivers/lib/log/cpp:dfv2",
+    ],
+    alwayslink = True,
+)
