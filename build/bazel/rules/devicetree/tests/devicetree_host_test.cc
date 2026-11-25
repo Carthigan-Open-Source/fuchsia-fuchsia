@@ -39,6 +39,9 @@ TEST(DevicetreeTest, SimpleDtbHasValidFdtMagic) {
   EXPECT_EQ(bytes[1], 0x0d);
   EXPECT_EQ(bytes[2], 0xfe);
   EXPECT_EQ(bytes[3], 0xed);
+
+  std::string content(bytes.begin(), bytes.end());
+  EXPECT_NE(content.find("subdir-fragment-node@5000"), std::string::npos);
 }
 
 TEST(DevicetreeTest, PreprocessedDtbHasValidMagicAndDefine) {
@@ -49,10 +52,29 @@ TEST(DevicetreeTest, PreprocessedDtbHasValidMagicAndDefine) {
   EXPECT_EQ(bytes[2], 0xfe);
   EXPECT_EQ(bytes[3], 0xed);
 
-  // Verify the TEST_DEP_DEFINE preprocessor branch and /include/ fragment were included in the DTB.
+  // Verify the TEST_DEP_DEFINE preprocessor branch and /include/ fragments were included in the
+  // DTB.
   std::string content(bytes.begin(), bytes.end());
   EXPECT_NE(content.find("okay"), std::string::npos);
   EXPECT_NE(content.find("fragment-node"), std::string::npos);
+  EXPECT_NE(content.find("subdir-fragment-node@5000"), std::string::npos);
+}
+
+TEST(DevicetreeTest, BoardDevicetreeIncludesChainedFragmentsAndTargetNamedOutput) {
+  const std::vector<uint8_t> bytes = ReadFileBytes("test_data/board_dt.dtb");
+  ASSERT_GT(bytes.size(), 4u);
+  EXPECT_EQ(bytes[0], 0xd0);
+  EXPECT_EQ(bytes[1], 0x0d);
+  EXPECT_EQ(bytes[2], 0xfe);
+  EXPECT_EQ(bytes[3], 0xed);
+
+  std::string content(bytes.begin(), bytes.end());
+  EXPECT_NE(content.find("fuchsia,test-board"), std::string::npos);
+  EXPECT_NE(content.find("board-node@1000"), std::string::npos);
+  EXPECT_NE(content.find("preprocessed-fragment-node@4000"), std::string::npos);
+  EXPECT_NE(content.find("local-addr"), std::string::npos);
+  EXPECT_NE(content.find("fragment-node@3000"), std::string::npos);
+  EXPECT_NE(content.find("subdir-fragment-node@5000"), std::string::npos);
 }
 
 }  // namespace

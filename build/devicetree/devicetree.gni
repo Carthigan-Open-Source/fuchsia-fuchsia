@@ -99,6 +99,7 @@ template("devicetree_fragment") {
                              [
                                "sources",
                                "deps",
+                               "testonly",
                              ])
     }
     processed_dts_outputs = get_target_outputs(":$processed_dts_target")
@@ -115,7 +116,13 @@ template("devicetree_fragment") {
   }
 
   group(target_name) {
-    forward_variables_from(invoker, [ "deps" ])
+    forward_variables_from(invoker,
+                           [
+                             "assert_no_deps",
+                             "deps",
+                             "testonly",
+                             "visibility",
+                           ])
     if (!defined(deps)) {
       deps = []
     }
@@ -378,7 +385,7 @@ template("devicetree") {
                              "deps",
                              "public_deps",
                              "dtcflags",
-                             "release_output",
+                             "testonly",
                            ])
     outputs = _dtb_path
 
@@ -389,7 +396,7 @@ template("devicetree") {
     ]
 
     metadata = {
-      if (defined(release_output) && release_output) {
+      if (defined(invoker.release_output) && invoker.release_output) {
         exported_files = [
           {
             name = compiled_dtb_target
@@ -404,13 +411,18 @@ template("devicetree") {
   # We use the decompiled DTS instead of the original DTS as all includes and
   # C headers are resolved in the final dtb.
   dts(decompiled_dts_target) {
-    forward_variables_from(invoker, [ "dtcflags" ])
+    forward_variables_from(invoker,
+                           [
+                             "dtcflags",
+                             "testonly",
+                           ])
     deps = [ ":$compiled_dtb_target" ]
     sources = get_target_outputs(":$compiled_dtb_target")
   }
 
   # Compare golden dts and decompiled dts file.
   golden_files(golden_dts_target) {
+    forward_variables_from(invoker, [ "testonly" ])
     deps = [ ":$decompiled_dts_target" ]
     dts_outputs = get_target_outputs(":$decompiled_dts_target")
     comparisons = [
@@ -424,6 +436,7 @@ template("devicetree") {
   }
 
   generated_file(assembly_inputs_target) {
+    forward_variables_from(invoker, [ "testonly" ])
     contents = [
       {
         source = rebase_path(_dtb_path[0], root_build_dir)
@@ -445,6 +458,12 @@ template("devicetree") {
   }
 
   group(main_target) {
+    forward_variables_from(invoker,
+                           [
+                             "assert_no_deps",
+                             "testonly",
+                             "visibility",
+                           ])
     public_deps = [
       ":${compiled_dtb_target}",
       ":${golden_dts_target}",

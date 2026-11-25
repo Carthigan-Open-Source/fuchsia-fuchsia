@@ -402,6 +402,29 @@ Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
     and `dml_parser_rust_library()` sync to `fuchsia_driver_dml_cpp_parser()`
     and `fuchsia_driver_dml_rust_parser()`, mapping `dml` to `dml_label`.
 
+#### Devicetree rules
+
+Devicetree rules (from `//build/bazel/rules/devicetree:*`) sync to their GN
+counterparts in `//build/devicetree/devicetree.gni` and
+`//build/devicetree/devicetree_visitor.gni`:
+
+*   `devicetree_fragment()`, `dtb()`, and `devicetree()` map `srcs` to
+    `sources` and omit `hdrs` (which declares sandboxed header/fragment inputs
+    in Bazel; GN tracks includes via depfiles). Neither build adds `hdrs`
+    directories to the `dtc` include path, so `.dtsi` files in other
+    directories that are included by basename must be their own
+    `devicetree_fragment()` deps. `devicetree()` converts its `golden` file
+    label to a GN file path, passes `dtcflags` through, and maps
+    `gn_release_output` to `release_output`.
+*   When a `resource()` or `resource_group()` references
+    a same-file `dtb()` or `devicetree()` target label, `bazel2gn` rewrites it
+    to `"$target_out_dir/<src_stem>.dtb"` (for `dtb()`) or
+    `"$target_out_dir/<name>.dtb"` (for `devicetree()`) and appends the
+    generating target to `deps`.
+*   `devicetree_visitor()` uses the same attribute mappings as
+    `fx_cc_library()`, maps `linkopts` to `ldflags`, and passes `non_sdk_deps`,
+    `output_name`, `enable_sdk_source_set`, and `category` through.
+
 #### Package resources
 
 `resource()` (and `fuchsia_package_resource()`), `resource_group()`,
@@ -415,8 +438,9 @@ Fuchsia driver and bind rules (from `//build/bazel/rules/bind:*` and
 *   `resource()` supports both `src` + `dest` (converted to single-element
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
-    refers to an output of a `compiled_action()` or `write_file()` in the same
-    `BUILD.bazel`, `bazel2gn` rewrites it to `"$target_gen_dir/<out>"` and adds
+    refers to an output of a `compiled_action()`, `write_file()`, `dtb()`, or
+    `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites it to the
+    corresponding `$target_gen_dir/...` or `$target_out_dir/...` path and adds
     the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or

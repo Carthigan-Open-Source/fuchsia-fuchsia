@@ -1237,6 +1237,12 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 			if bazelRule == "dml_outputs" {
 				transformers = append(transformers, bazelFilePathsToGN)
 			}
+		case "golden":
+			// `devicetree()` takes a file label for `golden` in Bazel and a file
+			// path in GN.
+			if bazelRule == "devicetree" {
+				transformers = append(transformers, bazelFilePathsToGN)
+			}
 		case "ldflags":
 			transformers = append(transformers, bazelLdflagsToGN)
 		}

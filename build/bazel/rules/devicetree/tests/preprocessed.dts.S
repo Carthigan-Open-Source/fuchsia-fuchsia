@@ -26,3 +26,4 @@
 };
 
 /include/ "local_fragment.dtsi"
+/include/ "subdir_helper.dtsi"

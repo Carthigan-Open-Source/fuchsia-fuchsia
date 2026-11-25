@@ -14,3 +14,5 @@
 		reg = <0x1000 0x100>;
 	};
 };
+
+/include/ "subdir_helper.dtsi"

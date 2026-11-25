@@ -89,7 +89,8 @@ motivation, and comment annotations.
     `fuchsia_package_resource_group`, `resource_tree`, and
     `fuchsia_package_resource_collection` into GN `resource`, `resource_group`,
     `resource_tree`, and `group` targets, and rewrites same-file
-    `compiled_action` output references into `$target_gen_dir/...` with `deps`.
+    `compiled_action`, `write_file`, `dtb`, and `devicetree` output references
+    into `$target_gen_dir/...` or `$target_out_dir/...` with `deps`.
 -   [`rust_check_cfg.go`](./rust_check_cfg.go): Converts
     `rustc_check_cfg_build_flags` macro calls into GN `config` targets with
     `--check-cfg=cfg(...)` in `rustflags`.

@@ -145,8 +145,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	"rust_driver":             "fuchsia_rust_driver",
 
 	// Devicetree
-	"devicetree_visitor": "devicetree_visitor",
-	"dtb":                "dtb",
+	"devicetree":          "devicetree",
+	"devicetree_fragment": "devicetree_fragment",
+	"devicetree_visitor":  "devicetree_visitor",
+	"dtb":                 "dtb",
 
 	// Components
 	"cmc_merge":                                 "cmc_merge",
@@ -350,9 +352,11 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// GN `vulkan_test()` defaults `testonly = true` inside the template.
 	"vulkan_test": {"testonly": true},
 	// `hdrs` lists `.dtsi` and header inputs needed in the Bazel action sandbox.
-	// GN discovers includes via depfiles instead, and `dtb()` does not accept
-	// `public`.
-	"dtb": {"hdrs": true},
+	// GN discovers includes via depfiles instead, and `dtb()`, `devicetree()`,
+	// and `devicetree_fragment()` do not accept `public`.
+	"devicetree":          {"hdrs": true},
+	"devicetree_fragment": {"hdrs": true},
+	"dtb":                 {"hdrs": true},
 	// AIDL GN templates automatically read `<base>/.hash` when `version` is
 	// defined and do not accept `hash_files`, whereas Bazel requires explicit
 	// input file declarations.
@@ -833,6 +837,11 @@ var attrMapsByRules = map[string]map[string]string{
 
 	// Others
 	"compiled_action": compiledActionAttrMap,
+	// `gn_release_output` only exists on Bazel `devicetree()` to set GN
+	// `release_output`; Bazel ignores it.
+	"devicetree": {
+		"gn_release_output": "release_output",
+	},
 	"devicetree_visitor": mustMergeMaps(fxCcLibAttrMap, map[string]string{
 		"linkopts": "ldflags",
 	}),

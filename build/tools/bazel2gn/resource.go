@@ -98,8 +98,8 @@ type compiledActionOutputRecord struct {
 }
 
 // resolveResourceTargets rewrites references to outputs of same-file
-// `compiled_action()`, `dtb()`, and `write_file()` targets in `resource()`,
-// `fuchsia_package_resource()`, `resource_group()`,
+// `compiled_action()`, `devicetree()`, `dtb()`, and `write_file()` targets in
+// `resource()`, `fuchsia_package_resource()`, `resource_group()`,
 // `fuchsia_package_resource_group()`, and `resource_tree()` targets into
 // `$target_gen_dir/...` or `$target_out_dir/...` paths and adds the generating
 // targets to `deps`.
@@ -146,6 +146,11 @@ func resolveResourceTargets(f *syntax.File) error {
 				for _, rec := range bareRecs {
 					actionOuts[":"+actionName] = rec
 				}
+			}
+		case "devicetree":
+			actionOuts[":"+actionName] = compiledActionOutputRecord{
+				actionName: actionName,
+				gnPath:     "$target_out_dir/" + actionName + ".dtb",
 			}
 		case "dtb":
 			if gnPath, ok := dtbOutGNPath(call); ok {
@@ -757,6 +762,9 @@ func resourceGroupDestRelPath(label, stripPrefix, pkgPath string, hasPkgPath boo
 		rel = strings.TrimPrefix(rel, stripPrefix)
 		rel = strings.TrimPrefix(rel, "/")
 		return rel, nil
+	}
+	if strings.HasPrefix(label, "$target_out_dir/") {
+		return "", errors.New("non-basename_only resource_group does not support same-file dtb()/devicetree() outputs (Bazel places them under a <name>/ subdirectory); set basename_only = True or use files/resource()")
 	}
 	var rel string
 	if strings.HasPrefix(label, "//") {

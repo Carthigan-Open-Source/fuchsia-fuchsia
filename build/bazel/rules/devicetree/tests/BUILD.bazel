@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for `devicetree_visitor()` and `dtb()`."""
+"""Tests for `devicetree()`, `devicetree_fragment()`, `devicetree_visitor()`, and `dtb()`."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/devicetree:devicetree.bzl", "devicetree")
+load("//build/bazel/rules/devicetree:devicetree_fragment.bzl", "devicetree_fragment")
 load("//build/bazel/rules/devicetree:devicetree_visitor.bzl", "devicetree_visitor")
 load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
@@ -16,8 +18,9 @@ load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
 load(
     ":devicetree_tests.bzl",
+    "devicetree_actions_test",
+    "devicetree_fragment_actions_test",
     "dtb_actions_test",
-    "stub_devicetree_fragment",
     "verify_devicetree_package",
     "visitor_link_action_test",
 )
@@ -37,9 +40,17 @@ test_suite(
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":board_devicetree_actions_test",
+        ":devicetree_empty_srcs_failure_test",
+        ":devicetree_fragment_empty_srcs_failure_test",
+        ":devicetree_fragment_multiple_srcs_failure_test",
+        ":devicetree_multiple_srcs_failure_test",
         ":dtb_empty_srcs_failure_test",
         ":dtb_multiple_srcs_failure_test",
+        ":local_fragment_actions_test",
+        ":preprocessed_devicetree_actions_test",
         ":preprocessed_dtb_actions_test",
+        ":preprocessed_fragment_actions_test",
         ":simple_dtb_actions_test",
         ":test_visitor_link_action_test",
     ],
@@ -51,6 +62,8 @@ filegroup(
     name = "build_only_tests",
     testonly = True,
     srcs = [
+        ":board_dt",
+        ":preprocessed_dt",
         ":verify_test_visitor_exports",
         ":verify_test_visitor_package",
     ],
@@ -76,25 +89,69 @@ dtb(
     name = "simple_dtb",
     testonly = True,
     srcs = ["simple.dts"],
+    deps = [":subdir_helper_fragment_dep"],
 )
 
-stub_devicetree_fragment(
+devicetree_fragment(
     name = "local_fragment_dep",
     testonly = True,
-    src = "local_fragment.dtsi",
+    srcs = ["local_fragment.dtsi"],
+)
+
+# `.dtsi` files in subdirectories are modeled as their own
+# `devicetree_fragment()` targets rather than listed in `hdrs`, so that a
+# basename `/include/` resolves the same way in Bazel and in the GN build
+# synced by bazel2gn (which omits `hdrs`).
+devicetree_fragment(
+    name = "subdir_helper_fragment_dep",
+    testonly = True,
+    srcs = ["dtsi_subdir/subdir_helper.dtsi"],
+)
+
+devicetree_fragment(
+    name = "preprocessed_fragment_dep",
+    testonly = True,
+    srcs = ["preprocessed_fragment.dtsi.S"],
+    hdrs = ["local_header.h"],
+    deps = [
+        ":local_fragment_dep",
+        ":subdir_helper_fragment_dep",
+        ":test_dep_headers",
+    ],
 )
 
 dtb(
     name = "preprocessed_dtb",
     testonly = True,
     srcs = ["preprocessed.dts.S"],
-    hdrs = [
-        "local_fragment.dtsi",
-        "local_header.h",
-    ],
+    hdrs = ["local_header.h"],
     dtcflags = ["-Wno-unique_unit_address"],
     deps = [
         ":local_fragment_dep",
+        ":subdir_helper_fragment_dep",
+        ":test_dep_headers",
+    ],
+)
+
+devicetree(
+    name = "board_dt",
+    testonly = True,
+    srcs = ["board.dts"],
+    gn_release_output = True,
+    golden = "board.golden.dts",
+    deps = [":preprocessed_fragment_dep"],
+)
+
+devicetree(
+    name = "preprocessed_dt",
+    testonly = True,
+    srcs = ["preprocessed.dts.S"],
+    hdrs = ["local_header.h"],
+    dtcflags = ["-Wno-unique_unit_address"],
+    golden = "preprocessed.golden.dts",
+    deps = [
+        ":local_fragment_dep",
+        ":subdir_helper_fragment_dep",
         ":test_dep_headers",
     ],
 )
@@ -113,10 +170,61 @@ dtb_actions_test(
     expected_output_short_path = "build/bazel/rules/devicetree/tests/preprocessed_dtb/preprocessed.dtb",
     expected_preprocess_flags = [
         "-DTEST_DEP_DEFINE=1",
-        "-I build/bazel/rules/devicetree/tests",
         "-iquote build/bazel/rules/devicetree/tests",
     ],
     target_under_test = ":preprocessed_dtb",
+)
+
+devicetree_fragment_actions_test(
+    name = "local_fragment_actions_test",
+    expect_preprocess = False,
+    expected_segment_file_basenames = ["local_fragment.dtsi"],
+    target_under_test = ":local_fragment_dep",
+)
+
+devicetree_fragment_actions_test(
+    name = "preprocessed_fragment_actions_test",
+    expect_preprocess = True,
+    expected_preprocess_flags = [
+        "-DTEST_DEP_DEFINE=1",
+        "-iquote build/bazel/rules/devicetree/tests",
+    ],
+    expected_segment_file_basenames = [
+        "local_fragment.dtsi",
+        "preprocessed_fragment.dtsi",
+        "subdir_helper.dtsi",
+    ],
+    target_under_test = ":preprocessed_fragment_dep",
+    unexpected_segment_file_basenames = [
+        "local_header.h",
+    ],
+    unexpected_segment_includes = [
+        "build/bazel/rules/devicetree/tests",
+        "build/bazel/rules/devicetree/tests/dtsi_subdir",
+    ],
+)
+
+devicetree_actions_test(
+    name = "board_devicetree_actions_test",
+    expect_preprocess = False,
+    expected_decompiled_basename = "board_dt.decompiled.dts",
+    expected_output_short_path = "build/bazel/rules/devicetree/tests/board_dt/board_dt.dtb",
+    expected_validation_basename = "board_dt.golden.verified",
+    target_under_test = ":board_dt",
+)
+
+devicetree_actions_test(
+    name = "preprocessed_devicetree_actions_test",
+    expect_preprocess = True,
+    expected_decompiled_basename = "preprocessed_dt.decompiled.dts",
+    expected_dtcflags = ["-Wno-unique_unit_address"],
+    expected_output_short_path = "build/bazel/rules/devicetree/tests/preprocessed_dt/preprocessed_dt.dtb",
+    expected_preprocess_flags = [
+        "-DTEST_DEP_DEFINE=1",
+        "-iquote build/bazel/rules/devicetree/tests",
+    ],
+    expected_validation_basename = "preprocessed_dt.golden.verified",
+    target_under_test = ":preprocessed_dt",
 )
 
 dtb(
@@ -144,6 +252,62 @@ analysis_failure_test(
     name = "dtb_multiple_srcs_failure_test",
     expected_message = "requires exactly one `.dts` or `.dts.S` file",
     target_under_test = ":dtb_multiple_srcs",
+)
+
+devicetree_fragment(
+    name = "devicetree_fragment_empty_srcs",
+    srcs = [],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "devicetree_fragment_empty_srcs_failure_test",
+    expected_message = "requires exactly one `.dtsi` or `.dtsi.S` file",
+    target_under_test = ":devicetree_fragment_empty_srcs",
+)
+
+devicetree_fragment(
+    name = "devicetree_fragment_multiple_srcs",
+    srcs = [
+        "local_fragment.dtsi",
+        "preprocessed_fragment.dtsi.S",
+    ],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "devicetree_fragment_multiple_srcs_failure_test",
+    expected_message = "requires exactly one `.dtsi` or `.dtsi.S` file",
+    target_under_test = ":devicetree_fragment_multiple_srcs",
+)
+
+devicetree(
+    name = "devicetree_empty_srcs",
+    srcs = [],
+    golden = "board.golden.dts",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "devicetree_empty_srcs_failure_test",
+    expected_message = "requires exactly one `.dts` or `.dts.S` file",
+    target_under_test = ":devicetree_empty_srcs",
+)
+
+devicetree(
+    name = "devicetree_multiple_srcs",
+    srcs = [
+        "board.dts",
+        "simple.dts",
+    ],
+    golden = "board.golden.dts",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "devicetree_multiple_srcs_failure_test",
+    expected_message = "requires exactly one `.dts` or `.dts.S` file",
+    target_under_test = ":devicetree_multiple_srcs",
 )
 
 devicetree_visitor(
@@ -174,6 +338,8 @@ host_test_data_files(
     name = "test_dtb_data",
     testonly = True,
     srcs = [
+        ":board_dt",
+        ":preprocessed_dt",
         ":preprocessed_dtb",
         ":simple_dtb",
     ],
@@ -201,6 +367,8 @@ resource(
     name = "test_dtb_resources",
     testonly = True,
     srcs = [
+        ":board_dt",
+        ":preprocessed_dt",
         ":preprocessed_dtb",
         ":simple_dtb",
     ],
@@ -224,7 +392,9 @@ verify_devicetree_package(
     expected_dests = [
         "lib/visitors/custom_visitor_name.so",
         "lib/visitors/test_visitor.so",
+        "test-data/board_dt.dtb",
         "test-data/preprocessed.dtb",
+        "test-data/preprocessed_dt.dtb",
         "test-data/simple.dtb",
     ],
     package = ":test_visitor_package",
