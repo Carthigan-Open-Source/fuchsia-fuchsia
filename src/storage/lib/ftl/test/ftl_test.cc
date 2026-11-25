@@ -344,6 +344,106 @@ TEST(FtlTest, MapPageEccFailure) {
   ASSERT_EQ(phys_page1_new, kInvalidPage);
 }
 
+// An uncorrectable ECC error on the first page of a volume block must not cause the block to be
+// classified using stale spare data from the previously scanned block: if the previous block was
+// free or a map block (where map_page_check() sees NDM_PAGE_INVALID on the unreadable page), the
+// volume block would be marked free at mount, causing build_map() to fail the mount (or erasing
+// the block if its pages were unmapped).
+TEST(FtlTest, VolumeBlockFirstPageEccFailureAtMount) {
+  FtlShell ftl_shell;
+  auto driver_owned = std::make_unique<NdmRamDriver>(kDefaultOptions, kBoringTestOptions);
+  ASSERT_EQ(nullptr, driver_owned->Init());
+  NdmRamDriver* driver_unowned = driver_owned.get();
+  ASSERT_TRUE(ftl_shell.InitWithDriver(std::move(driver_owned)));
+  ftl::Volume* volume = ftl_shell.volume();
+  FTLN ftl = reinterpret_cast<FTLN>(
+      reinterpret_cast<ftl::VolumeImpl*>(volume)->GetInternalVolumeForTest());
+
+  // Fill 4 volume blocks (blocks 0..3), then flush so a map block is allocated at block 4.
+  constexpr uint32_t kInitialPages = kPagesPerBlock * 4;
+  uint8_t buf[kPageSize] = {};
+  for (uint32_t vpn = 0; vpn < kInitialPages; ++vpn) {
+    memcpy(buf, &vpn, sizeof(vpn));
+    ASSERT_EQ(ZX_OK, volume->Write(vpn, 1, buf));
+  }
+  ASSERT_EQ(ZX_OK, volume->Flush());
+
+  // Write 1 more volume block (block 5, right after the map block at block 4), then overwrite
+  // block 0's pages in block 6 and erase block 0 so block 1 is preceded by a free block (block 0)
+  // while block 5 is preceded by a map block (block 4).
+  constexpr uint32_t kNumPages = kPagesPerBlock * 5;
+  for (uint32_t vpn = kInitialPages; vpn < kNumPages; ++vpn) {
+    memcpy(buf, &vpn, sizeof(vpn));
+    ASSERT_EQ(ZX_OK, volume->Write(vpn, 1, buf));
+  }
+  for (uint32_t vpn = 0; vpn < kPagesPerBlock; ++vpn) {
+    memcpy(buf, &vpn, sizeof(vpn));
+    ASSERT_EQ(ZX_OK, volume->Write(vpn, 1, buf));
+  }
+  ASSERT_EQ(0u, NUM_USED(ftl->bdata[0]));
+  ASSERT_EQ(0, FtlnEraseBlk(ftl, 0));
+  ASSERT_EQ(ZX_OK, volume->Flush());
+
+  uint32_t after_free_block = kInvalidPage;
+  uint32_t after_map_block = kInvalidPage;
+  for (uint32_t b = 1; b < ftl->num_blks; ++b) {
+    if (!IS_FREE(ftl->bdata[b]) && !IS_MAP_BLK(ftl->bdata[b]) &&
+        NUM_USED(ftl->bdata[b]) == kPagesPerBlock) {
+      if (IS_FREE(ftl->bdata[b - 1]) && after_free_block == kInvalidPage) {
+        after_free_block = b;
+      } else if (IS_MAP_BLK(ftl->bdata[b - 1]) && after_map_block == kInvalidPage) {
+        after_map_block = b;
+      }
+    }
+  }
+  ASSERT_NE(kInvalidPage, after_free_block);
+  ASSERT_NE(kInvalidPage, after_map_block);
+
+  // Make both blocks' first pages unreadable.
+  const uint32_t free_pred_first_page = after_free_block * kPagesPerBlock;
+  const uint32_t map_pred_first_page = after_map_block * kPagesPerBlock;
+  driver_unowned->SetFailEcc(free_pred_first_page, true);
+  driver_unowned->SetFailEcc(map_pred_first_page, true);
+
+  // Verify ndmReadSpare clears the caller's spare buffer on ECC failure rather than leaving stale
+  // bytes behind.
+  uint8_t spare_check[kSpareSize];
+  memset(spare_check, 0xFF, sizeof(spare_check));
+  EXPECT_LT(
+      ndmReadSpare(ftl->start_pn + free_pred_first_page, spare_check, static_cast<NDM>(ftl->ndm)),
+      0);
+  for (uint8_t byte : spare_check) {
+    EXPECT_EQ(0u, byte);
+  }
+
+  ASSERT_EQ(nullptr, volume->ReAttach());
+  ftl = reinterpret_cast<FTLN>(
+      reinterpret_cast<ftl::VolumeImpl*>(volume)->GetInternalVolumeForTest());
+
+  // Both blocks must still be volume blocks, and every page other than the unreadable first page
+  // of each block must still be readable with its original contents.
+  for (uint32_t target_block : {after_free_block, after_map_block}) {
+    const uint32_t first_page = target_block * kPagesPerBlock;
+    EXPECT_FALSE(IS_FREE(ftl->bdata[target_block])) << "block " << target_block;
+    EXPECT_FALSE(IS_MAP_BLK(ftl->bdata[target_block])) << "block " << target_block;
+    uint32_t checked = 0;
+    for (uint32_t vpn = 0; vpn < kNumPages; ++vpn) {
+      uint32_t ppn = kInvalidPage;
+      ASSERT_EQ(0, FtlnMapGetPpn(ftl, vpn, &ppn));
+      if (ppn / kPagesPerBlock != target_block || ppn == first_page) {
+        continue;
+      }
+      uint8_t read_buf[kPageSize];
+      ASSERT_EQ(ZX_OK, volume->Read(vpn, 1, read_buf)) << "vpn " << vpn;
+      uint32_t tag;
+      memcpy(&tag, read_buf, sizeof(tag));
+      EXPECT_EQ(vpn, tag);
+      ++checked;
+    }
+    EXPECT_EQ(kPagesPerBlock - 1, checked) << "block " << target_block;
+  }
+}
+
 // Purposely generates a high garbage level by interleaving which vpages get written, stops after
 // partial volume and map blocks to waste that space as well.
 void FillWithGarbage(FtlShell* ftl, uint32_t num_blocks) {

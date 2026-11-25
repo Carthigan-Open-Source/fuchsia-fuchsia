@@ -1029,10 +1029,13 @@ int ndmReadSpare(uint32_t vpn, ui8* spare, NDM ndm) {
   // Compute physical page number.
   pn = bn * ndm->pgs_per_blk + vpn % ndm->pgs_per_blk;
 
-  // Read and decode spare. Call FsError2() if error.
+  // Read and decode spare. Clear buffer and call FsError2() if error so
+  // callers cannot accidentally inspect stale spare metadata.
   status = ndm->read_decode_spare(pn, spare, ndm->dev);
-  if (status < 0)
+  if (status < 0) {
+    memset(spare, 0, ndm->eb_size);
     FsError2(NDM_EIO, EIO);
+  }
 
   // Release exclusive access to NDM and return status.
   semPostBin(ndm->sem);

@@ -620,6 +620,18 @@ static int format_status(FTLN ftl) {
       return FtlnFatErr(ftl);
     }
 
+    // On an uncorrectable ECC error the spare buffer is not populated. A map block or interrupted
+    // volume transfer requires a readable first page anyway, so treat the block as a volume block
+    // with average wear count to preserve any readable pages (and reclaim it on recycle if empty).
+    if (rc < 0) {
+      ftl->logger.warn(__FILE__, __LINE__,
+                       "ECC error reading first page spare of block %u, treating as volume block",
+                       b);
+      PfAssert(GET_RC(ftl->bdata[b]) != 100);
+      SET_RC(ftl->bdata[b], 100);  // flag to use average wear count
+      continue;
+    }
+
     // Read metadata from spare area.
     bc = GET_SA_BC(ftl->spare_buf);
     wc = GET_SA_WC(ftl->spare_buf);

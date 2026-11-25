@@ -128,6 +128,19 @@ int IsEmpty(uint32_t page, uint8_t* data, uint8_t* spare, void* dev) {
     return kFalse;
   }
 
+  // On an uncorrectable ECC error, the underlying driver does not populate |data| or |spare|.
+  // Poison the buffers before calling IsEmptyPage() so implementations that inspect buffer
+  // contents (rather than out-of-band written state like NdmRamDriver) cannot mistake stale 0xFF
+  // bytes from an earlier erased page for an empty page.
+  if (result == kNdmUncorrectableEcc) {
+    if (data != nullptr) {
+      data[0] = 0;
+    }
+    if (spare != nullptr) {
+      spare[0] = 0;
+    }
+  }
+
   const NdmDriver* device = reinterpret_cast<const NdmDriver*>(dev);
   return device->IsEmptyPage(page, data, spare) ? kTrue : kFalse;
 }

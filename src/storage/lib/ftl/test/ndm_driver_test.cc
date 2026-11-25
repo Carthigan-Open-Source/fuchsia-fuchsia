@@ -55,6 +55,9 @@ int MockDriver::NandWrite(uint32_t start_page, uint32_t page_count, const void* 
 int MockDriver::NandErase(uint32_t page_num) { return result_; }
 
 bool MockDriver::IsEmptyPage(uint32_t page_num, const uint8_t* data, const uint8_t* spare) const {
+  if (data != nullptr && spare != nullptr) {
+    return IsEmptyPageImpl(data, PageSize(), spare, SpareSize());
+  }
   return empty_;
 }
 
@@ -131,6 +134,15 @@ TEST_F(NdmDriverTest, ReadSpareEccError) {
 TEST_F(NdmDriverTest, ReadSpareUnsafeEcc) {
   driver.set_result(ftl::kNdmUnsafeEcc);
   EXPECT_EQ(ftl::kNdmOk, ndm.read_decode_spare(0, nullptr, &driver));
+}
+
+TEST_F(NdmDriverTest, IsEmptyEccErrorDoesNotUseStaleBuffer) {
+  alignas(int64_t) uint8_t data[4096];
+  alignas(int64_t) uint8_t spare[16];
+  memset(data, 0xFF, sizeof(data));
+  memset(spare, 0xFF, sizeof(spare));
+  driver.set_result(ftl::kNdmUncorrectableEcc);
+  EXPECT_EQ(ftl::kFalse, ndm.data_and_spare_erased(0, data, spare, &driver));
 }
 
 }  // namespace
