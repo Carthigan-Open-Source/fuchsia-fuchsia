@@ -12,7 +12,6 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-import("//build/bind/bind.gni")
 import("//build/components.gni")
 import("//build/testing/cc_test_executable.gni")
 
@@ -237,20 +236,4 @@ fuchsia_test_package("brcmfmac_test") {
       max_severity = "ERROR"
     }
   }
-}
-
-bind_test("brcmfmac_sdio_bind_test") {
-  rules = "../meta/brcmfmac.bind"
-  tests = "meta/bind_sdio_tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.broadcom.platform",
-    "//src/devices/bind/fuchsia.gpio",
-    "//src/devices/bind/fuchsia.platform",
-  ]
-}
-
-group("brcmfmac_host_tests") {
-  testonly = true
-  deps = [ ":brcmfmac_sdio_bind_test" ]
 }

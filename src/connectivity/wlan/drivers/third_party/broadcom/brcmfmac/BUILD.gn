@@ -218,6 +218,7 @@ fuchsia_driver_dml("brcmfmac-test-dml") {
 driver_bind_rules("brcmfmac_sdio_bind") {
   dml_label = ":brcmfmac-dml"
   bind_output = "brcmfmac_sdio.bindbc"
+  tests = "test/meta/bind_sdio_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.broadcom.platform",
@@ -310,7 +311,7 @@ group("brcmfmac_tests") {
 }
 
 group("brcmfmac_host_tests") {
-  deps = [ "test:brcmfmac_host_tests" ]
+  deps = [ ":brcmfmac_sdio_bind_test" ]
   testonly = true
   visibility += [ "*" ]
 }
