@@ -1314,7 +1314,7 @@ mod test {
 
             let response_guard = response.lock();
             let response_data = response_guard.data.as_ref().expect("data");
-            assert_eq!(response_data.len(), 512); // The AVC packet should be 512
+            assert_eq!(response_data.len(), AVC_MAX_FRAME_SIZE - AVC_VENDOR_HEADER_SIZE);
             assert_eq!(response_data[1], 0x01); // packet should be marked as the first packet in the preamble.
         }
 
@@ -1342,7 +1342,7 @@ mod test {
 
             let response_guard = response.lock();
             let response_data = response_guard.data.as_ref().expect("data");
-            assert_eq!(response_data.len(), 512); // The AVC packet should be 512
+            assert_eq!(response_data.len(), AVC_MAX_FRAME_SIZE - AVC_VENDOR_HEADER_SIZE);
             assert_eq!(response_data[2], 0x01); // packet should be marked as a middle packet in the preamble.
         }
 

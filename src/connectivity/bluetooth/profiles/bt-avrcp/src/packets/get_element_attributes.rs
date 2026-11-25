@@ -5,8 +5,8 @@
 use packet_encoding::{Decodable, Encodable};
 
 use crate::packets::{
-    AdvancedDecodable, AvcCommandType, Error, MediaAttributeEntries, MediaAttributeId,
-    PacketResult, PduId, VendorCommand, VendorDependentPdu, ATTRIBUTE_ID_LEN,
+    ATTRIBUTE_ID_LEN, AdvancedDecodable, AvcCommandType, Error, MediaAttributeEntries,
+    MediaAttributeId, PacketResult, PduId, VendorCommand, VendorDependentPdu,
 };
 
 // See AVRCP 1.6.1 section 6.6 Media Information PDUs - GetElementAttributes for format.
@@ -173,7 +173,9 @@ impl Encodable for GetElementAttributesResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packets::{PacketEncodable, VendorDependentRawPdu};
+    use crate::packets::{
+        AVC_MAX_FRAME_SIZE, AVC_VENDOR_HEADER_SIZE, PacketEncodable, VendorDependentRawPdu,
+    };
 
     #[test]
     fn test_get_element_attributes_command_encode_all_attributes() {
@@ -365,7 +367,7 @@ mod tests {
         assert_eq!(packets[packets.len() - 1][1], 0b11); // last packet should be a stop packet.
 
         for p in packets {
-            assert!(p.len() <= 512);
+            assert!(p.len() <= AVC_MAX_FRAME_SIZE - AVC_VENDOR_HEADER_SIZE);
         }
     }
 }

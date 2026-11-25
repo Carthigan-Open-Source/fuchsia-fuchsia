@@ -33,6 +33,20 @@ pub use self::player_application_settings::*;
 pub use self::rejected::*;
 pub use self::set_absolute_volume::*;
 
+/// Maximum size of an AV/C frame in octets.
+/// See AVRCP 1.6.2 Sections 5.6, 6.3.1, and 30.1.2.
+pub(crate) const AVC_MAX_FRAME_SIZE: usize = 512;
+
+/// Size of the AV/C vendor-dependent header (ctype/response, subunit, opcode, and 3-byte
+/// Bluetooth SIG Company ID).
+/// See AVRCP 1.6.2 Section 6.3.1, Table 6.2.
+pub(crate) const AVC_VENDOR_HEADER_SIZE: usize = 6;
+
+/// Maximum payload size per fragmented AVRCP-specific AV/C PDU.
+/// See AVRCP 1.6.2 Section 25.9.
+const AVC_PAYLOAD_SIZE: usize =
+    AVC_MAX_FRAME_SIZE - AVC_VENDOR_HEADER_SIZE - VendorDependentPreamble::SIZE;
+
 /// The error types for packet parsing.
 #[derive(Error, Debug, PartialEq)]
 pub enum Error {
@@ -409,6 +423,11 @@ pub struct VendorDependentPreamble {
 }
 
 impl VendorDependentPreamble {
+    /// Size of the AVRCP-specific AV/C PDU preamble (PDU ID, Reserved/Packet Type, and 2-byte
+    /// Parameter Length).
+    /// See AVRCP 1.6.2 Section 6.3.1, Table 6.1.
+    const SIZE: usize = 4;
+
     pub fn new(
         pdu_id: u8,
         packet_type: PacketType,
@@ -430,7 +449,7 @@ impl Decodable for VendorDependentPreamble {
     type Error = Error;
 
     fn decode(buf: &[u8]) -> PacketResult<Self> {
-        if buf.len() < 4 {
+        if buf.len() < Self::SIZE {
             return Err(Error::InvalidMessage);
         }
         Ok(Self {
@@ -445,7 +464,7 @@ impl Encodable for VendorDependentPreamble {
     type Error = Error;
 
     fn encoded_len(&self) -> usize {
-        4
+        Self::SIZE
     }
 
     fn encode(&self, buf: &mut [u8]) -> PacketResult<()> {
@@ -456,8 +475,6 @@ impl Encodable for VendorDependentPreamble {
         Ok(())
     }
 }
-
-const AVC_PAYLOAD_SIZE: usize = 508; // 512 - 4 byte preamble
 
 pub trait VendorDependentRawPdu {
     /// Protocol Data Unit type.
@@ -1080,5 +1097,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(expected, attributes.into());
+    }
+
+    #[fuchsia::test]
+    fn encode_packets_fragments_at_avc_502_byte_payload_limit() {
+        // 502 payload bytes fits in a single AV/C frame (6 AV/C header + 4 preamble + 502 = 512).
+        let exact = vec![0xAA; AVC_PAYLOAD_SIZE];
+        let pkt = RawVendorDependentPacket::new(PduId::GetElementAttributes, &exact);
+        let single = pkt.encode_packets().expect("should encode single packet");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].len(), VendorDependentPreamble::SIZE + AVC_PAYLOAD_SIZE);
+        assert_eq!(single[0][1], u8::from(&PacketType::Single));
+
+        // 503 payload bytes must split into Start (502 payload) + Stop (1 payload).
+        let split = vec![0xBB; AVC_PAYLOAD_SIZE + 1];
+        let pkt = RawVendorDependentPacket::new(PduId::GetElementAttributes, &split);
+        let fragments = pkt.encode_packets().expect("should encode fragmented packets");
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].len(), VendorDependentPreamble::SIZE + AVC_PAYLOAD_SIZE);
+        assert_eq!(fragments[0][1], u8::from(&PacketType::Start));
+        assert_eq!(fragments[1].len(), VendorDependentPreamble::SIZE + 1);
+        assert_eq!(fragments[1][1], u8::from(&PacketType::Stop));
     }
 }
