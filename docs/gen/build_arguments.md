@@ -9286,7 +9286,7 @@ configuration mechanism.
 
 **Current value (from the default):** `1`
 
-From //src/devices/mcu/drivers/vim3-mcu/BUILD.gn:18
+From //src/devices/mcu/drivers/vim3-mcu/args.gni:15
 
 ### virtio_gpu_display_flavor
 
