@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mock-ddk",
+    srcs = [
+        "libdriver-api.cc",
+        "mock-device.cc",
+    ],
+    hdrs = ["mock-device.h"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/devices/bin/driver_runtime",
+    ],
+    # Shared DFv1 driver test support library used across 70+ packages in 8 areas.
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/stdcompat",
+        # mock_ddk.h has #include <ddk/device.h>.
+        "//src/lib/ddk",
+        "//zircon/system/ulib/svc",
+        # mock_ddk.h has #include <lib/sync/completion.h>.
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
