@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.85.0"
 name = "bit-vec"
-version = "0.10.1"
+version = "0.10.2"
 authors = ["Alexis Beingessner <a.beingessner@gmail.com>"]
 build = false
 autolib = false
@@ -22,7 +22,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "A vector of bits"
-homepage = "https://github.com/contain-rs/bit-vec"
 documentation = "https://docs.rs/bit-vec/"
 readme = "README.md"
 keywords = [

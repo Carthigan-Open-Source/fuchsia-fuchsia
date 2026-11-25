@@ -212,11 +212,11 @@ group("bit-set-0.11.1") {
 }
 
 group("bit-vec") {
-  public_deps = [ ":bit-vec-v0_10_1" ]
+  public_deps = [ ":bit-vec-v0_10_2" ]
 }
 
-group("bit-vec-0.10.1") {
-  public_deps = [ ":bit-vec-v0_10_1" ]
+group("bit-vec-0.10.2") {
+  public_deps = [ ":bit-vec-v0_10_2" ]
 }
 
 group("bitfield") {
@@ -4586,7 +4586,7 @@ rustc_library("bit-set-v0_11_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bit-vec-v0_10_1" ]
+  deps += [ ":bit-vec-v0_10_2" ]
 
   rustenv = []
 
@@ -4638,18 +4638,18 @@ rustc_library("bit-set-v0_5_3") {
   applicable_licenses = [ ":bit-set-v0_5_3.license" ]
 }
 
-license("bit-vec-v0_10_1.license") {
+license("bit-vec-v0_10_2.license") {
   public_package_name = "bit_vec"
   license_files = [
-    "//third_party/rust_crates/vendor/bit-vec-0.10.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/bit-vec-0.10.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/bit-vec-0.10.2/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/bit-vec-0.10.2/LICENSE-MIT",
   ]
 }
 
-rustc_library("bit-vec-v0_10_1") {
+rustc_library("bit-vec-v0_10_2") {
   crate_name = "bit_vec"
-  source_root = "//third_party/rust_crates/vendor/bit-vec-0.10.1/src/lib.rs"
-  output_name = "bit_vec-eed5292f94fa806"
+  source_root = "//third_party/rust_crates/vendor/bit-vec-0.10.2/src/lib.rs"
+  output_name = "bit_vec-5bcf931265b0660a"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -4663,8 +4663,8 @@ rustc_library("bit-vec-v0_10_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=eed5292f94fa806",
-    "-Cextra-filename=-eed5292f94fa806",
+    "-Cmetadata=5bcf931265b0660a",
+    "-Cextra-filename=-5bcf931265b0660a",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"serde\"",
     "--cfg=feature=\"std\"",
@@ -4672,7 +4672,7 @@ rustc_library("bit-vec-v0_10_1") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":bit-vec-v0_10_1.license" ]
+  applicable_licenses = [ ":bit-vec-v0_10_2.license" ]
 }
 
 license("bit-vec-v0_6_3.license") {
@@ -16929,7 +16929,7 @@ rustc_library("proptest-v1_12_0") {
 
   deps = []
   deps += [ ":bit-set-v0_11_1" ]
-  deps += [ ":bit-vec-v0_10_1" ]
+  deps += [ ":bit-vec-v0_10_2" ]
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":chacha20-v0_10_2" ]
   deps += [ ":core_detect-v1_0_0" ]
