@@ -329,9 +329,6 @@ pub(crate) fn convert_start_args(
             runner_server: p
                 .runner_server
                 .map(|s| fidl_next::ServerEnd::from_untyped(s.into_channel())),
-            lessor_client: p
-                .lessor_client
-                .map(|c| fidl_next::ClientEnd::from_untyped(c.into_channel())),
             token: p.token,
         }),
         log_sink: args.log_sink.map(|c| fidl_next::ClientEnd::from_untyped(c.into_channel())),

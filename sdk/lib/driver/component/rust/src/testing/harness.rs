@@ -289,9 +289,6 @@ impl IntoPowerElementArgs for fidl_fuchsia_driver_framework::PowerElementArgs {
             runner_server: self
                 .runner_server
                 .map(|s| NextServerEnd::from_untyped(s.into_channel())),
-            lessor_client: self
-                .lessor_client
-                .map(|c| NextClientEnd::from_untyped(c.into_channel())),
             token: self.token,
         }
     }
