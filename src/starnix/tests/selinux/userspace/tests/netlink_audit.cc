@@ -50,6 +50,7 @@ TEST(NetlinkAuditTest, GetStatusReportsPid) {
   ASSERT_TRUE(initial_status.is_ok()) << strerror(initial_status.error_value());
   EXPECT_EQ(initial_status.value().enabled, 1u);
   EXPECT_EQ(initial_status.value().pid, 0u);
+  EXPECT_EQ(initial_status.value().rate_limit, 0u);
 
   ASSERT_TRUE(RegisterAsAuditDaemon(fd.get()).is_ok());
 
@@ -206,6 +207,93 @@ TEST(NetlinkAuditTest, ForkedChildUnregistersParentOnOneSocket) {
   // Parent process: wait for child and check its exit code.
   ASSERT_TRUE(fork_helper.WaitForChildren());
   EXPECT_TRUE(UnregisterAuditDaemon(fd.get()).is_ok());
+}
+
+TEST(NetlinkAuditTest, SetInvalidFailureAction) {
+  fbl::unique_fd fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(fd.is_valid());
+
+  auto initial_status = GetAuditStatus(fd.get());
+  ASSERT_THAT(initial_status, SyscallResultIsOk());
+
+  constexpr uint32_t kInvalidFailureAction = 99;
+  audit_utils::audit_status status{};
+  status.mask = AUDIT_STATUS_FAILURE | AUDIT_STATUS_RATE_LIMIT | AUDIT_STATUS_BACKLOG_LIMIT;
+  status.failure = kInvalidFailureAction;
+  status.rate_limit = 5;
+  status.backlog_limit = 10;
+  EXPECT_THAT(SetAuditStatus(fd.get(), status), SyscallResultIsErrno(EINVAL));
+
+  auto after_status = GetAuditStatus(fd.get());
+  ASSERT_THAT(after_status, SyscallResultIsOk());
+  EXPECT_EQ(after_status.value().failure, initial_status.value().failure);
+  EXPECT_EQ(after_status.value().rate_limit, initial_status.value().rate_limit);
+  EXPECT_EQ(after_status.value().backlog_limit, initial_status.value().backlog_limit);
+}
+
+TEST(NetlinkAuditTest, SetRateLimit) {
+  fbl::unique_fd daemon_fd = OpenNetlinkAuditSocket();
+  fbl::unique_fd sender_fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(daemon_fd.is_valid());
+  ASSERT_TRUE(sender_fd.is_valid());
+
+  ASSERT_THAT(RegisterAsAuditDaemon(daemon_fd.get()), SyscallResultIsOk());
+  auto unregister =
+      fit::defer([&] { EXPECT_THAT(UnregisterAuditDaemon(daemon_fd.get()), SyscallResultIsOk()); });
+
+  // Reset the rate limit unconditionally so subsequent tests are not throttled.
+  auto reset_rate_limit = fit::defer([&] {
+    audit_utils::audit_status reset{};
+    reset.mask = AUDIT_STATUS_RATE_LIMIT;
+    reset.rate_limit = 0;
+    EXPECT_THAT(SetAuditStatus(sender_fd.get(), reset), SyscallResultIsOk());
+  });
+
+  // Drain any queued messages before enabling rate limiting.
+  char buf[NETLINK_BUF_SIZE]{};
+  while (ReceiveNetlinkMessage(daemon_fd.get(), buf, sizeof(buf), /*wait=*/false).is_ok()) {
+  }
+
+  audit_utils::audit_status set_rate{};
+  set_rate.mask = AUDIT_STATUS_RATE_LIMIT;
+  set_rate.rate_limit = 2;
+  ASSERT_THAT(SetAuditStatus(sender_fd.get(), set_rate), SyscallResultIsOk());
+
+  auto status_before = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(status_before, SyscallResultIsOk());
+  EXPECT_EQ(status_before.value().rate_limit, 2u);
+
+  constexpr int kBurstSize = 15;
+  for (int i = 0; i < kBurstSize; ++i) {
+    ASSERT_THAT(
+        SendUserAuditMessage(sender_fd.get(), i + 1, "rate_limit_burst_" + std::to_string(i)),
+        SyscallResultIsOk());
+  }
+
+  auto status_after = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(status_after, SyscallResultIsOk());
+  EXPECT_GT(status_after.value().lost, status_before.value().lost);
+
+  int received_user_avc = 0;
+  while (true) {
+    auto recv_res = ReceiveNetlinkMessage(daemon_fd.get(), buf, sizeof(buf), /*wait=*/false);
+    if (recv_res.is_error()) {
+      EXPECT_THAT(recv_res, SyscallResultIsErrno(EAGAIN));
+      break;
+    }
+    ASSERT_GE(recv_res.value(), static_cast<ssize_t>(sizeof(struct nlmsghdr)));
+    struct nlmsghdr nlh{};
+    memcpy(&nlh, buf, sizeof(nlh));
+    if (nlh.nlmsg_type == AUDIT_USER_AVC) {
+      ++received_user_avc;
+    }
+  }
+  EXPECT_LT(received_user_avc, kBurstSize);
+
+  reset_rate_limit.call();
+  auto status_reset = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(status_reset, SyscallResultIsOk());
+  EXPECT_EQ(status_reset.value().rate_limit, 0u);
 }
 
 TEST(NetlinkAuditTest, SocketCreateAllowed) {

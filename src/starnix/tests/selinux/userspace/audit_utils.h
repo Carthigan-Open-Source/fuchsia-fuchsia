@@ -50,6 +50,11 @@ fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd,
                                                 std::deque<std::vector<char>>& buffered_messages,
                                                 void* buf, size_t len, bool wait = true);
 
+/// Applies `status` via `AUDIT_SET`, appending any non-ACK netlink messages received before the
+/// ACK to `buffered_messages` when non-null.
+fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
+                                std::deque<std::vector<char>>* buffered_messages = nullptr);
+
 /// Registers `fd` as the audit daemon for `pid`, appending any non-ACK netlink messages
 /// received before the ACK to `buffered_messages` when non-null.
 fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid = getpid(),

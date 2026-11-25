@@ -75,9 +75,9 @@ fit::result<int, ssize_t> ReceiveNetlinkMessage(int fd,
   return ReceiveNetlinkMessage(fd, buf, len, wait);
 }
 
-// Helper to register the calling process as the audit daemon on a given socket.
-fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
-                                       std::deque<std::vector<char>>* buffered_messages) {
+// Helper to apply `status` via `AUDIT_SET`.
+fit::result<int> SetAuditStatus(int fd, const audit_utils::audit_status& status,
+                                std::deque<std::vector<char>>* buffered_messages) {
   audit_request req;
   char buf[NETLINK_BUF_SIZE]{};
 
@@ -86,8 +86,7 @@ fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
   req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
   req.nlh.nlmsg_seq = 1;
   req.nlh.nlmsg_type = AUDIT_SET;
-  req.status.pid = pid;
-  req.status.mask = AUDIT_STATUS_PID;
+  req.status = status;
 
   auto send_res = SendNetlinkMessage(fd, &req, req.nlh.nlmsg_len);
   if (send_res.is_error()) {
@@ -107,8 +106,7 @@ fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
     }
     bytes_received = recv_res.value();
     nlh = reinterpret_cast<struct nlmsghdr*>(buf);
-    // Preserve non-ACK audit messages flushed onto `fd` once the kernel associates it with `pid`
-    // before the `NLMSG_ERROR` ACK is dequeued.
+    // Preserve non-ACK audit messages received on `fd` before the `NLMSG_ERROR` ACK is dequeued.
     if (nlh->nlmsg_type != NLMSG_ERROR && buffered_messages != nullptr) {
       size_t msg_len = std::min(static_cast<size_t>(bytes_received), sizeof(buf));
       pending.emplace_back(buf, buf + msg_len);
@@ -127,6 +125,15 @@ fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
                               std::make_move_iterator(pending.end()));
   }
   return fit::ok();
+}
+
+// Helper to register the calling process as the audit daemon on a given socket.
+fit::result<int> RegisterAsAuditDaemon(int fd, pid_t pid,
+                                       std::deque<std::vector<char>>* buffered_messages) {
+  audit_utils::audit_status status{};
+  status.mask = AUDIT_STATUS_PID;
+  status.pid = pid;
+  return SetAuditStatus(fd, status, buffered_messages);
 }
 
 // Helper to unregister the current audit daemon.

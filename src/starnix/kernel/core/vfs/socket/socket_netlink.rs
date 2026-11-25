@@ -1590,7 +1590,7 @@ pub struct AuditNetlinkClient {
 }
 
 impl AuditNetlinkClient {
-    fn new(audit_logger: Arc<AuditLogger>) -> Self {
+    pub(crate) fn new(audit_logger: Arc<AuditLogger>) -> Self {
         Self { audit_logger, waiters: Default::default(), audit_response: Default::default() }
     }
 
@@ -1681,7 +1681,7 @@ impl AuditNetlinkClient {
         let Some(status) = audit_status::read_from_bytes(nl_payload.as_bytes()).ok() else {
             return error!(EINVAL);
         };
-        self.audit_logger.set_status(current_task, status, self)?;
+        self.audit_logger.set_status(current_task.get_pid(), status, self)?;
         Ok(AuditNetlinkClient::build_audit_ack(Ok(()), nl_hdr))
     }
 
