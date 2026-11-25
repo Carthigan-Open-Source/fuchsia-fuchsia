@@ -41,7 +41,7 @@ impl DeviceBlockService {
 }
 
 impl BlockService for DeviceBlockService {
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
         let block_size = BlockSize::new(self.device.block_size() as u64)
             .expect("block_size must be a non-zero power of two");
         let nblocks =
@@ -50,7 +50,7 @@ impl BlockService for DeviceBlockService {
         let pool_size = (nblocks.next_power_of_two() * block_size) as usize;
         let buffer_source = BufferSource::new(pool_size);
         let allocator = BufferAllocator::new(block_size, buffer_source);
-        Arc::new(allocator).allocate_buffer_sync_owned(aligned_len)
+        Ok(Arc::new(allocator).allocate_buffer_sync_owned(aligned_len))
     }
 
     fn read_blocks(
@@ -689,8 +689,8 @@ mod tests {
     }
 
     impl BlockService for FakeBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
-            self.allocator.allocate_buffer_sync_owned(max_len)
+        fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+            Ok(self.allocator.allocate_buffer_sync_owned(max_len))
         }
 
         fn read_blocks(

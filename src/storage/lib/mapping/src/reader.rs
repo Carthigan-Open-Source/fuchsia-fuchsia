@@ -20,10 +20,10 @@ pub use storage_device::buffer::OwnedBuffer;
 pub trait BlockService: Send + Sync {
     /// Allocates a read buffer of at most `max_len` bytes (`OwnedBuffer`).
     ///
-    /// `max_len` must be greater than zero. Implementations must guarantee that the returned
-    /// buffer satisfies `0 < buffer.len() <= max_len` and that `buffer.len()` is a multiple of
+    /// `max_len` must be greater than zero. Implementations must guarantee that any `Ok(buffer)`
+    /// satisfies `0 < buffer.len() <= max_len` and that `buffer.len()` is a multiple of
     /// `BLOCK_SIZE`.
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer;
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error>;
 
     /// Submits a read for the specified range from `device_offset` into `dest_buffer`.
     /// When the read completes, `on_complete` is invoked with the result containing the buffer.
@@ -252,7 +252,13 @@ pub fn read_aligned_range_with_precommit<F>(
         }
 
         let total_len = min(end - offset, MAX_READ_BUFFER_SIZE as u64) as usize;
-        let buffer = service.allocate_buffer(total_len);
+        let buffer = match service.allocate_buffer(total_len) {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                ReadContext::on_block_read_completed(&context, next_chunk_index, Err(e));
+                return;
+            }
+        };
         let actual_len = buffer.len();
         assert!(actual_len > 0 && actual_len <= total_len && actual_len % BLOCK_SIZE as usize == 0);
 
@@ -473,7 +479,7 @@ impl<'a, S: BlockService + ?Sized, G> GuardedBlockService<'a, S, G> {
 impl<S: BlockService + ?Sized, G: Clone + Send + Sync + 'static> BlockService
     for GuardedBlockService<'_, S, G>
 {
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
         self.inner.allocate_buffer(max_len)
     }
 
@@ -516,7 +522,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> ChildBlockService<S
 impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> BlockService
     for ChildBlockService<S, D>
 {
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
         self.parent_service.allocate_buffer(max_len)
     }
 
@@ -588,13 +594,13 @@ pub(crate) mod tests {
     }
 
     impl BlockService for FakeBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+        fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
             assert!(max_len > 0, "FakeBlockService::allocate_buffer: max_len must be > 0");
             let len = match self.cap {
                 Some(cap) => min(max_len, cap),
                 None => max_len,
             };
-            self.allocator.allocate_buffer_sync_owned(len)
+            Ok(self.allocator.allocate_buffer_sync_owned(len))
         }
 
         fn read_blocks(
@@ -786,7 +792,7 @@ pub(crate) mod tests {
     }
 
     impl BlockService for OutOfOrderBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+        fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
             self.inner.allocate_buffer(max_len)
         }
 
@@ -867,7 +873,7 @@ pub(crate) mod tests {
     }
 
     impl BlockService for ThreadedBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+        fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
             self.inner.allocate_buffer(max_len)
         }
 
@@ -946,7 +952,7 @@ pub(crate) mod tests {
         }
 
         impl BlockService for CapturingBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.requested_lens.lock().push(max_len);
                 self.inner.allocate_buffer(max_len)
             }
@@ -978,7 +984,7 @@ pub(crate) mod tests {
     fn test_read_aligned_range_sync_read_blocks_error() {
         struct SyncErrorBlockService(FakeBlockService);
         impl BlockService for SyncErrorBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.0.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1004,10 +1010,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_read_aligned_range_allocate_buffer_error() {
+        struct FailingAllocBlockService {
+            inner: FakeBlockService,
+            fail_on_call: usize,
+            calls: AtomicUsize,
+            pending: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        }
+        impl BlockService for FailingAllocBlockService {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_on_call {
+                    return Err(anyhow!("allocator quarantined"));
+                }
+                self.inner.allocate_buffer(max_len)
+            }
+            fn read_blocks(
+                &self,
+                device_offset: u64,
+                mut dest_buffer: OwnedBuffer,
+                on_complete: Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>,
+            ) -> Result<(), Error> {
+                let start = device_offset as usize;
+                let end = start + dest_buffer.len();
+                let data = self.inner.device_data.lock();
+                dest_buffer.copy_from_slice(&data[start..end]);
+                drop(data);
+                self.pending.lock().push(Box::new(move || on_complete(Ok(dest_buffer))));
+                Ok(())
+            }
+        }
+
+        // 1. Failure on chunk 0 delivers error immediately without calling `read_blocks`.
+        let mappings = Extents::try_new([Extent::new(0..8192, Some(0))], 0).unwrap();
+        let service0 = FailingAllocBlockService {
+            inner: FakeBlockService::new_with_cap(vec![0xaa; 8192], Some(4096)),
+            fail_on_call: 0,
+            calls: AtomicUsize::new(0),
+            pending: Mutex::new(Vec::new()),
+        };
+        let err0 = Arc::new(AtomicUsize::new(0));
+        let err0_clone = err0.clone();
+        read_aligned_range(&mappings, 0..8192, &service0, move |res| {
+            assert!(res.is_err());
+            err0_clone.fetch_add(1, Ordering::SeqCst);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(err0.load(Ordering::SeqCst), 1);
+        assert!(service0.pending.lock().is_empty());
+
+        // 2. Failure on chunk 1 while chunk 0 is still in flight delivers error once and ignores
+        //    the late completion of chunk 0.
+        let service1 = FailingAllocBlockService {
+            inner: FakeBlockService::new_with_cap(vec![0xbb; 8192], Some(4096)),
+            fail_on_call: 1,
+            calls: AtomicUsize::new(0),
+            pending: Mutex::new(Vec::new()),
+        };
+        let callbacks1 = Arc::new(AtomicUsize::new(0));
+        let callbacks1_clone = callbacks1.clone();
+        read_aligned_range(&mappings, 0..8192, &service1, move |res| {
+            assert!(res.is_err());
+            callbacks1_clone.fetch_add(1, Ordering::SeqCst);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(callbacks1.load(Ordering::SeqCst), 1);
+        for cb in service1.pending.lock().drain(..) {
+            cb();
+        }
+        assert_eq!(callbacks1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn test_read_aligned_range_async_callback_errors() {
         struct AsyncErrorBlockService(FakeBlockService, u64);
         impl BlockService for AsyncErrorBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.0.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1046,7 +1123,7 @@ pub(crate) mod tests {
         // We wrap OutOfOrderBlockService to make chunk 0 fail when drained.
         struct FailingDelayedService(Arc<OutOfOrderBlockService>);
         impl BlockService for FailingDelayedService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.0.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1090,7 +1167,7 @@ pub(crate) mod tests {
     fn test_read_context_dropped_before_completion() {
         struct DroppingBlockService(Mutex<Vec<Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>>>);
         impl BlockService for DroppingBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 FakeBlockService::new(vec![0u8; max_len]).allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1122,7 +1199,7 @@ pub(crate) mod tests {
     fn test_read_aligned_range_multi_iteration_error_break() {
         struct FirstIterSyncErrorService(FakeBlockService);
         impl BlockService for FirstIterSyncErrorService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.0.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1231,7 +1308,7 @@ pub(crate) mod tests {
         // Logical 0..4096 maps to device 4096..8192.
         let mappings = Extents::try_new([Extent::new(0..4096, Some(4096))], 0).unwrap();
 
-        let dest = service.allocate_buffer(4096);
+        let dest = service.allocate_buffer(4096).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         read_buffer_from_extents(&mappings, 0, dest, service.as_ref(), move |res| {
             tx.send(res).unwrap();
@@ -1250,7 +1327,7 @@ pub(crate) mod tests {
         // Logical 0..4096 is a sparse hole (None).
         let mappings = Extents::try_new([Extent::new(0..4096, None)], 0).unwrap();
 
-        let dest = service.allocate_buffer(4096);
+        let dest = service.allocate_buffer(4096).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         read_buffer_from_extents(&mappings, 0, dest, service.as_ref(), move |res| {
             tx.send(res).unwrap();
@@ -1283,7 +1360,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let dest = service.allocate_buffer(12288);
+        let dest = service.allocate_buffer(12288).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         read_buffer_from_extents(&mappings, 0, dest, service.as_ref(), move |res| {
             tx.send(res).unwrap();
@@ -1303,7 +1380,7 @@ pub(crate) mod tests {
             inner: FakeBlockService,
         }
         impl BlockService for SecondChunkSyncErrorService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.inner.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1330,7 +1407,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let dest = service.allocate_buffer(8192);
+        let dest = service.allocate_buffer(8192).unwrap();
         let completed = Arc::new(AtomicBool::new(false));
         let completed_clone = completed.clone();
 
@@ -1353,7 +1430,7 @@ pub(crate) mod tests {
                 Mutex<Option<(OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>)>>,
         }
         impl BlockService for InFlightFirstChunkService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.inner.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1386,7 +1463,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let dest = service.allocate_buffer(8192);
+        let dest = service.allocate_buffer(8192).unwrap();
         let completed = Arc::new(AtomicBool::new(false));
         let completed_clone = completed.clone();
 
@@ -1414,7 +1491,7 @@ pub(crate) mod tests {
                 Mutex<Vec<(OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>, u64)>>,
         }
         impl BlockService for AsyncErrorService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.inner.allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -1437,7 +1514,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let dest = service.allocate_buffer(8192);
+        let dest = service.allocate_buffer(8192).unwrap();
         let err_count = Arc::new(AtomicUsize::new(0));
         let ok_count = Arc::new(AtomicUsize::new(0));
         let err_count_clone = err_count.clone();
@@ -1486,7 +1563,7 @@ pub(crate) mod tests {
         let child_service = ChildBlockService::new(parent_service.clone(), parent_files.clone(), 1);
         assert_eq!(child_service.file().expect("parent file").extents().iter_extents(0).count(), 1);
 
-        let dest = child_service.allocate_buffer(4096);
+        let dest = child_service.allocate_buffer(4096).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         child_service
             .read_blocks(
@@ -1509,7 +1586,7 @@ pub(crate) mod tests {
         let new_file = Arc::new(File::new(new_mappings, 4096, Transform::None));
         parent_files.insert(1, new_file);
 
-        let dest2 = child_service.allocate_buffer(4096);
+        let dest2 = child_service.allocate_buffer(4096).unwrap();
         let (tx2, rx2) = std::sync::mpsc::channel();
         child_service
             .read_blocks(
@@ -1537,7 +1614,7 @@ pub(crate) mod tests {
             Extents::try_new([Extent::new(0..4096, Some(base_device_offset))], base_device_offset)
                 .unwrap();
 
-        let dest = service.allocate_buffer(4096);
+        let dest = service.allocate_buffer(4096).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         read_buffer_from_extents(&mappings, 0, dest, service.as_ref(), move |res| {
             tx.send(res).unwrap();

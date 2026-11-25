@@ -72,12 +72,12 @@ impl<I: Interface + ?Sized> DefaultCallbackBlockService<I> {
 }
 
 impl<I: Interface + ?Sized> BlockService for DefaultCallbackBlockService<I> {
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
         let max_len = max_len
             .min(MAX_READ_BUFFER_SIZE)
             .min(self.max_transfer_bytes)
             .min(self.allocator.buffer_source().size());
-        self.allocator.allocate_buffer_sync_owned(max_len)
+        Ok(self.allocator.allocate_buffer_sync_owned(max_len))
     }
 
     fn read_blocks(
@@ -167,7 +167,7 @@ mod tests {
 
     struct CustomBlockService;
     impl BlockService for CustomBlockService {
-        fn allocate_buffer(&self, _max_len: usize) -> OwnedBuffer {
+        fn allocate_buffer(&self, _max_len: usize) -> Result<OwnedBuffer, Error> {
             unimplemented!()
         }
         fn read_blocks(
@@ -322,7 +322,7 @@ mod tests {
         let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
         let service = session_manager.into_block_service(&session_manager);
 
-        let buf = service.allocate_buffer(64 * 1024);
+        let buf = service.allocate_buffer(64 * 1024).unwrap();
         assert_eq!(buf.len(), 8192);
     }
 
@@ -336,7 +336,7 @@ mod tests {
             4096,
         );
 
-        let buf = service.allocate_buffer(4096);
+        let buf = service.allocate_buffer(4096).unwrap();
         assert!(service.allocator().try_allocate_buffer(4096).is_err());
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();

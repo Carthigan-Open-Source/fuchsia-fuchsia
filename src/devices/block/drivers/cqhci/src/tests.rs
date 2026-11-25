@@ -1484,7 +1484,7 @@ async fn test_into_block_service_success() {
     let session_manager = Arc::new(SessionManager::new(partition, 512));
     let block_service = session_manager.into_block_service(&session_manager);
 
-    let dest_buffer = block_service.allocate_buffer(4096);
+    let dest_buffer = block_service.allocate_buffer(4096).unwrap();
     assert!(dest_buffer.len() >= 512);
     assert!(dest_buffer.paddrs().is_some());
 
@@ -1527,7 +1527,7 @@ async fn test_into_block_service_fallback() {
     let session_manager = Arc::new(SessionManager::new(partition, 512));
     let block_service = session_manager.into_block_service(&session_manager);
 
-    let dest_buffer = block_service.allocate_buffer(4096);
+    let dest_buffer = block_service.allocate_buffer(4096).unwrap();
     // The fallback DefaultCallbackBlockService allocates unpinned buffers.
     assert!(dest_buffer.paddrs().is_none());
 }

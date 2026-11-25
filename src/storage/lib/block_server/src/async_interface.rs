@@ -971,12 +971,12 @@ impl<I: Interface + ?Sized> AsyncBlockService<I> {
 }
 
 impl<I: Interface + ?Sized> BlockService for AsyncBlockService<I> {
-    fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+    fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
         let max_len = max_len
             .min(MAX_READ_BUFFER_SIZE)
             .min(self.max_transfer_bytes)
             .min(self.allocator.buffer_source().size());
-        self.allocator.allocate_buffer_sync_owned(max_len)
+        Ok(self.allocator.allocate_buffer_sync_owned(max_len))
     }
 
     fn read_blocks(

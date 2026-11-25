@@ -2171,7 +2171,10 @@ mod tests {
     fn test_read_range_block_service_error_returns_err() {
         struct FailingBlockService;
         impl BlockService for FailingBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> storage_device::buffer::OwnedBuffer {
+            fn allocate_buffer(
+                &self,
+                max_len: usize,
+            ) -> Result<storage_device::buffer::OwnedBuffer, Error> {
                 FakeBlockService::new(vec![0u8; max_len]).allocate_buffer(max_len)
             }
             fn read_blocks(
@@ -2512,13 +2515,13 @@ mod tests {
     }
 
     impl BlockService for DelayedBlockService {
-        fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+        fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
             if let Some(allocator) = &self.allocator {
                 let max_len = std::cmp::min(
                     std::cmp::min(max_len, MAX_READ_BUFFER_SIZE),
                     allocator.buffer_source().size(),
                 );
-                allocator.allocate_buffer_sync_owned(max_len)
+                Ok(allocator.allocate_buffer_sync_owned(max_len))
             } else {
                 FakeBlockService::new(vec![0u8; max_len]).allocate_buffer(max_len)
             }
@@ -4501,9 +4504,9 @@ mod tests {
         }
 
         impl BlockService for OrderingBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
                 self.steps.lock().push(Step::AllocateMetadataBuffer { max_len });
-                self.allocator.allocate_buffer_sync_owned(max_len)
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
             }
 
             fn read_blocks(
@@ -4751,8 +4754,8 @@ mod tests {
         }
 
         impl BlockService for ConfigurableMetadataBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
-                self.allocator.allocate_buffer_sync_owned(max_len)
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
             }
 
             fn read_blocks(
@@ -5085,8 +5088,8 @@ mod tests {
                 Mutex<Vec<(u64, OwnedBuffer, Box<dyn FnOnce(Result<OwnedBuffer, Error>) + Send>)>>,
         }
         impl BlockService for PerReadBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
-                self.allocator.allocate_buffer_sync_owned(max_len)
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, Error> {
+                Ok(self.allocator.allocate_buffer_sync_owned(max_len))
             }
             fn read_blocks(
                 &self,
@@ -5961,7 +5964,7 @@ mod tests {
 
         let child_service = crate::ChildBlockService::new(service.clone(), files.clone(), blob_key);
         service.fail_at_offset(0);
-        let child_buf = child_service.allocate_buffer((2 * BLOCK_SIZE) as usize);
+        let child_buf = child_service.allocate_buffer((2 * BLOCK_SIZE) as usize).unwrap();
         child_service
             .read_blocks(0, child_buf, Box::new(|res| assert!(res.is_err())))
             .expect("child read_blocks failed");

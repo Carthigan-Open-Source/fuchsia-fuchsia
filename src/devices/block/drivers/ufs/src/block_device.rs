@@ -731,7 +731,7 @@ mod tests {
         }
         let (done_tx, done_rx) = oneshot::channel();
         let submit_task = fasync::unblock(move || {
-            let buffer = service.allocate_buffer(4096);
+            let buffer = service.allocate_buffer(4096).unwrap();
             service
                 .read_blocks(
                     3 * 4096,

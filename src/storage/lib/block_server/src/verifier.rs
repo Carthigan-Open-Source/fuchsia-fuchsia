@@ -988,9 +988,9 @@ mod tests {
         }
 
         impl BlockService for ContendedBlockService {
-            fn allocate_buffer(&self, max_len: usize) -> OwnedBuffer {
+            fn allocate_buffer(&self, max_len: usize) -> Result<OwnedBuffer, anyhow::Error> {
                 let len = std::cmp::min(max_len, BLOCK_SIZE as usize);
-                self.allocator.allocate_buffer_sync_owned(len)
+                Ok(self.allocator.allocate_buffer_sync_owned(len))
             }
 
             fn read_blocks(
