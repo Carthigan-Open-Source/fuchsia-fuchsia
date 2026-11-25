@@ -40,6 +40,7 @@ test_suite(
         "//src/devices/lib/dma-buffer/rust:tests",
         "//src/devices/lib/dma-buffer/test:tests",
         "//src/devices/lib/fidl-metadata/test:tests",
+        "//src/devices/lib/fragment-irq:tests",
         "//src/devices/lib/goldfish/pipe_io:tests",
         "//src/devices/lib/io-buffer/tests:phys-iter-test",
         "//src/devices/lib/synchronous-executor/test:tests",

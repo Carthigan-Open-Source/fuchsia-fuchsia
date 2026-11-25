@@ -21,7 +21,6 @@ group("tests") {
     "dma-buffer:tests",
     "driver:tests",
     "fidl-ir:tests",
-    "fragment-irq:tests",
     "goldfish/pipe_io:tests",
     "io-buffer:tests",
     "parsed_board_dump:tests",
