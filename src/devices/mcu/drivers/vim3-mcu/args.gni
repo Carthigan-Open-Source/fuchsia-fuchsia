@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+declare_args() {
+  # LINT.IfChange(vim3_mcu_fan_default_level)
+
+  # The default fan level used by the VIM3 MCU driver.
+  #
+  # Valid values are between 0 (completely off) and 3 (full power).
+  #
+  # Do not depend on this setting in checked-in code. This setting is intended
+  # to facilitate at-desk development, and will be replaced by a more robust
+  # configuration mechanism.
+  vim3_mcu_fan_default_level = 1
+
+  # LINT.ThenChange(//build/bazel/BUILD.gn:vim3_mcu_fan_default_level)
+}

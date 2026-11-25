@@ -769,6 +769,20 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//build/config/fuchsia/elf_page_size.gni:experimental_elf_page_size)
+
+  # LINT.IfChange(vim3_mcu_fan_default_level)
+  declaration = "//src/devices/mcu/drivers/vim3-mcu/args.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "vim3_mcu_fan_default_level"
+      value = "${vim3_mcu_fan_default_level}"
+      type = "string"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//src/devices/mcu/drivers/vim3-mcu/args.gni:vim3_mcu_fan_default_level)
 }
 
 if (current_toolchain == default_toolchain) {
