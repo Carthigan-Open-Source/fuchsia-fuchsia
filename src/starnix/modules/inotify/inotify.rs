@@ -417,30 +417,27 @@ impl starnix_core::vfs::inotify_hook::NotifyHook for InotifyImpl {
             should_remove: bool,
         }
         let mut watches: Vec<InotifyWatch> = vec![];
-        {
-            let mut watchers = watchers.watchers.lock();
-            watchers.retain(|inotify, watcher| {
-                let mut should_remove = event_mask.contains(InotifyMask::DELETE_SELF);
-                let should_send_event = watcher.mask.contains(event_mask)
-                    && !(is_dead && watcher.mask.contains(InotifyMask::EXCL_UNLINK));
-                if should_send_event {
-                    should_remove = should_remove || watcher.mask.contains(InotifyMask::ONESHOT);
+        watchers.retain(|inotify, watcher| {
+            let mut should_remove = event_mask.contains(InotifyMask::DELETE_SELF);
+            let should_send_event = watcher.mask.contains(event_mask)
+                && !(is_dead && watcher.mask.contains(InotifyMask::EXCL_UNLINK));
+            if should_send_event {
+                should_remove = should_remove || watcher.mask.contains(InotifyMask::ONESHOT);
+            }
+            if should_send_event || should_remove {
+                if let Some(file) = inotify.0.upgrade() {
+                    watches.push(InotifyWatch {
+                        watch_id: watcher.watch_id,
+                        file,
+                        should_send_event,
+                        should_remove,
+                    });
+                } else {
+                    should_remove = true;
                 }
-                if should_send_event || should_remove {
-                    if let Some(file) = inotify.0.upgrade() {
-                        watches.push(InotifyWatch {
-                            watch_id: watcher.watch_id,
-                            file,
-                            should_send_event,
-                            should_remove,
-                        });
-                    } else {
-                        should_remove = true;
-                    }
-                }
-                !should_remove
-            });
-        }
+            }
+            !should_remove
+        });
 
         if mode.is_dir() {
             // Linux does not report IN_ISDIR with IN_DELETE_SELF or IN_MOVE_SELF for directories.
@@ -479,7 +476,7 @@ pub fn inotify_init(kernel: &Kernel) {
 mod tests {
     use super::*;
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_and_run_with_pkgfs};
-    use starnix_core::vfs::buffers::VecOutputBuffer;
+    use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use starnix_core::vfs::{DirectoryMode, UnlinkKind};
 
     #[::fuchsia::test]
@@ -611,10 +608,7 @@ mod tests {
             let root = current_task.fs().root().entry;
             assert!(inotify.add_watch(root.clone(), InotifyMask::ALL_EVENTS, &file).is_ok());
 
-            {
-                let watchers = root.node.ensure_watchers().watchers.lock();
-                assert_eq!(watchers.len(), 1);
-            }
+            assert_eq!(root.node.ensure_watchers().len(), 1);
 
             // Generate 1 event.
             root.node.notify(InotifyMask::ACCESS, 0, Default::default(), FileMode::IFREG, false);
@@ -672,10 +666,7 @@ mod tests {
             let root = current_task.fs().root().entry;
             assert!(inotify.add_watch(root.clone(), InotifyMask::ALL_EVENTS, &file).is_ok());
 
-            {
-                let watchers = root.node.ensure_watchers().watchers.lock();
-                assert_eq!(watchers.len(), 1);
-            }
+            assert_eq!(root.node.ensure_watchers().len(), 1);
 
             root.node.notify(
                 InotifyMask::DELETE_SELF,
@@ -685,10 +676,7 @@ mod tests {
                 false,
             );
 
-            {
-                let watchers = root.node.ensure_watchers().watchers.lock();
-                assert_eq!(watchers.len(), 0);
-            }
+            assert_eq!(root.node.ensure_watchers().len(), 0);
 
             {
                 let state = inotify.state.lock();
@@ -730,10 +718,7 @@ mod tests {
                 false,
             );
 
-            {
-                let watchers = root.node.ensure_watchers().watchers.lock();
-                assert_eq!(watchers.len(), 0);
-            }
+            assert_eq!(root.node.ensure_watchers().len(), 0);
 
             {
                 let state = inotify.state.lock();
@@ -782,7 +767,7 @@ mod tests {
             )
             .expect("unlink dir");
 
-            assert_eq!(subdir.entry.node.ensure_watchers().watchers.lock().len(), 0);
+            assert_eq!(subdir.entry.node.ensure_watchers().len(), 0);
             let state = inotify.state.lock();
             assert_eq!(state.watches.len(), 0);
             assert_eq!(state.events.queue.len(), 2);
@@ -822,7 +807,7 @@ mod tests {
             );
 
             {
-                let watchers = root.node.ensure_watchers().watchers.lock();
+                let watchers = root.node.ensure_watchers();
                 assert_eq!(watchers.len(), 1);
                 assert!(watchers.get(&file_key).unwrap().mask.contains(InotifyMask::MODIFY));
             }
@@ -831,7 +816,7 @@ mod tests {
             assert!(inotify.add_watch(root.clone(), InotifyMask::ACCESS, &file).is_ok());
 
             {
-                let watchers = root.node.ensure_watchers().watchers.lock();
+                let watchers = root.node.ensure_watchers();
                 assert_eq!(watchers.len(), 1);
                 assert!(watchers.get(&file_key).unwrap().mask.contains(InotifyMask::ACCESS));
                 assert!(!watchers.get(&file_key).unwrap().mask.contains(InotifyMask::MODIFY));
@@ -845,7 +830,7 @@ mod tests {
             );
 
             {
-                let watchers = root.node.ensure_watchers().watchers.lock();
+                let watchers = root.node.ensure_watchers();
                 assert_eq!(watchers.len(), 1);
                 assert!(watchers.get(&file_key).unwrap().mask.contains(InotifyMask::ACCESS));
                 assert!(watchers.get(&file_key).unwrap().mask.contains(InotifyMask::MODIFY));
@@ -866,10 +851,7 @@ mod tests {
             let root = current_task.fs().root().entry;
             assert!(inotify.add_watch(root.clone(), InotifyMask::ALL_EVENTS, &file).is_ok());
 
-            {
-                let watchers = root.node.ensure_watchers().watchers.lock();
-                assert_eq!(watchers.len(), 1);
-            }
+            assert_eq!(root.node.ensure_watchers().len(), 1);
 
             // Generate 2 identical events. They should combine into 1.
             root.node.notify(InotifyMask::ACCESS, 0, Default::default(), FileMode::IFREG, false);
@@ -881,6 +863,130 @@ mod tests {
                 assert_eq!(state.watches.len(), 1);
                 assert_eq!(state.events.queue.len(), 1);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn fs_watch_count_tracks_lifecycle() {
+        spawn_kernel_and_run(async |current_task| {
+            inotify_init(current_task.kernel());
+            let root = current_task.fs().root();
+            let fs = root.entry.node.fs();
+            assert!(!fs.has_inotify_watches());
+
+            let file = InotifyFileObject::new_file(&current_task, true);
+            let inotify =
+                file.downcast_file::<InotifyFileObject>().expect("failed to downcast to inotify");
+
+            let subdir = root
+                .create_node(
+                    &current_task,
+                    "dir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    starnix_uapi::device_id::DeviceId::NONE,
+                )
+                .expect("create dir");
+            let child = subdir
+                .create_node(
+                    &current_task,
+                    "f".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o666),
+                    starnix_uapi::device_id::DeviceId::NONE,
+                )
+                .expect("create child");
+            let child_file = child.open(&current_task, OpenFlags::RDWR).expect("open child");
+
+            // 1. Add watch on parent dir, write child, verify MODIFY delivered and remove_watch
+            // clears count.
+            assert!(!subdir.entry.node.has_inotify_watchers());
+            let wd = inotify
+                .add_watch(subdir.entry.clone(), InotifyMask::MODIFY, &file)
+                .expect("add_watch");
+            assert!(fs.has_inotify_watches());
+            assert!(subdir.entry.node.has_inotify_watchers());
+            child_file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+            assert!(inotify.available() > 0);
+            {
+                let mut state = inotify.state.lock();
+                let ev = state.events.dequeue().expect("MODIFY event");
+                assert_eq!(ev.mask, InotifyMask::MODIFY);
+            }
+            // Updating an active watch in place (`maybe_update` early return) or failing with
+            // `EEXIST` (`MASK_CREATE`) leaves the filesystem watch count unchanged, so a single
+            // `remove_watch` still drops it back to zero.
+            let updated_wd = inotify
+                .add_watch(subdir.entry.clone(), InotifyMask::MASK_ADD | InotifyMask::ACCESS, &file)
+                .expect("add_watch MASK_ADD");
+            assert_eq!(updated_wd, wd);
+            assert!(fs.has_inotify_watches());
+            assert!(subdir.entry.node.has_inotify_watchers());
+            assert_eq!(subdir.entry.node.ensure_watchers().len(), 1);
+
+            assert_eq!(
+                inotify.add_watch(
+                    subdir.entry.clone(),
+                    InotifyMask::MASK_CREATE | InotifyMask::ACCESS,
+                    &file,
+                ),
+                Err(errno!(EEXIST))
+            );
+            assert!(fs.has_inotify_watches());
+            assert!(subdir.entry.node.has_inotify_watchers());
+            assert_eq!(subdir.entry.node.ensure_watchers().len(), 1);
+
+            inotify.remove_watch(wd, &file).expect("remove_watch");
+            assert!(!fs.has_inotify_watches());
+            assert!(!subdir.entry.node.has_inotify_watchers());
+
+            // 2. ONESHOT watch clears count on delivery.
+            inotify
+                .add_watch(subdir.entry.clone(), InotifyMask::MODIFY | InotifyMask::ONESHOT, &file)
+                .expect("add_watch oneshot");
+            assert!(fs.has_inotify_watches());
+            assert!(subdir.entry.node.has_inotify_watchers());
+            child_file.write(&current_task, &mut VecInputBuffer::new(b"world")).expect("write");
+            assert!(!fs.has_inotify_watches());
+            assert!(!subdir.entry.node.has_inotify_watchers());
+
+            // 3. Unlinking watched directory (DELETE_SELF) clears count.
+            subdir
+                .unlink(
+                    &current_task,
+                    "f".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink child");
+            inotify
+                .add_watch(subdir.entry.clone(), InotifyMask::MODIFY, &file)
+                .expect("add_watch before unlink");
+            assert!(fs.has_inotify_watches());
+            assert!(subdir.entry.node.has_inotify_watchers());
+            root.unlink(
+                &current_task,
+                "dir".into(),
+                UnlinkKind::Directory,
+                DirectoryMode::MustBeDirectory,
+            )
+            .expect("unlink dir");
+            assert!(!fs.has_inotify_watches());
+            assert!(!subdir.entry.node.has_inotify_watchers());
+
+            // 4. Closing the inotify fd clears remaining watches.
+            let fd = current_task
+                .add_file(file.clone(), starnix_core::vfs::FdFlags::empty())
+                .expect("add_file");
+            inotify
+                .add_watch(root.entry.clone(), InotifyMask::MODIFY, &file)
+                .expect("add_watch root");
+            assert!(fs.has_inotify_watches());
+            assert!(root.entry.node.has_inotify_watchers());
+            drop(file);
+            current_task.files().close(fd).expect("close inotify fd");
+            current_task.trigger_delayed_releaser();
+            assert!(!fs.has_inotify_watches());
+            assert!(!root.entry.node.has_inotify_watchers());
         })
         .await;
     }

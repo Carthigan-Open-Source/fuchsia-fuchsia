@@ -31,7 +31,7 @@ use starnix_uapi::mount_flags::{AtomicFileSystemFlags, FileSystemFlags};
 use starnix_uapi::{error, ino_t, statfs};
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Debug, Default)]
@@ -98,6 +98,14 @@ pub struct FileSystem {
     /// Holds security state for this file system, which is created and used by the Linux Security
     /// Modules subsystem hooks.
     pub security_state: security::FileSystemState,
+
+    /// Number of active inotify watcher entries registered on nodes in this filesystem.
+    ///
+    /// Maintained by [`crate::vfs::inotify_hook::InotifyWatchers`] so file operations can skip
+    /// parent traversal and locking when a filesystem has no active watches. Accessed with
+    /// relaxed ordering because this counter only gates slow-path entry; per-node watcher locks
+    /// synchronize watcher map contents.
+    inotify_watch_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for FileSystem {
@@ -221,6 +229,7 @@ impl FileSystem {
                 CacheMode::Uncached => DirEntryCache::Uncached,
             },
             security_state,
+            inotify_watch_count: AtomicUsize::new(0),
         });
 
         // TODO: https://fxbug.dev/366405587 - Workaround to allow SELinux to note that this
@@ -246,6 +255,26 @@ impl FileSystem {
     /// Returns whether this filesystem supports casefolded directory lookups.
     pub fn has_casefold_support(&self) -> bool {
         self.ops.has_casefold_support()
+    }
+
+    /// Returns whether any node in this filesystem currently has an active inotify watch.
+    #[inline]
+    pub fn has_inotify_watches(&self) -> bool {
+        self.inotify_watch_count.load(Ordering::Relaxed) > 0
+    }
+
+    /// Records a newly registered inotify watcher entry on a node in this filesystem.
+    pub(super) fn increment_inotify_watches(&self) {
+        self.inotify_watch_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Removes `count` inotify watcher entries from this filesystem's active count.
+    pub(super) fn decrement_inotify_watches(&self, count: usize) {
+        let prev = self.inotify_watch_count.fetch_sub(count, Ordering::Relaxed);
+        debug_assert!(
+            prev >= count,
+            "FileSystem::inotify_watch_count underflow: prev={prev}, count={count}"
+        );
     }
 
     /// Returns the `FsLockDepType` of this filesystem, delegated from `FileSystemOps`.

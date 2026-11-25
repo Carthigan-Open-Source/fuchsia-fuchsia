@@ -98,6 +98,12 @@ atomic_bitflags! {
         /// once the parent's encryption key is added, and do not cache child entries until
         /// spliced onto a plaintext name.
         const NO_KEY = 1 << 3;
+
+        /// Conservative flag indicating that this entry's parent `DirEntry` may belong to a
+        /// different `FileSystem` than `self.node` (for example, direct children of a `LayeredFs`
+        /// root). May remain set spuriously after the parent is cleared, but is never clear while
+        /// the parent is on another filesystem.
+        const CROSS_FS_PARENT = 1 << 4;
     }
 }
 
@@ -185,11 +191,15 @@ impl DirEntry {
         let fs_lockdep_type = node.fs().fs_lockdep_type();
         let casefold = node.info().casefold;
         let initial_children = DirEntryChildren::new(casefold);
+        let mut flags = DirEntryFlags::empty();
+        if parent.as_ref().is_some_and(|parent| !node.same_fs(&parent.node)) {
+            flags |= DirEntryFlags::CROSS_FS_PARENT;
+        }
         let result = Arc::new(DirEntry {
             node,
             ops,
             parent: RcuArc::new(parent),
-            flags: Default::default(),
+            flags: flags.into(),
             local_name: local_name.into(),
             children: match fs_lockdep_type {
                 FsLockDepType::Normal => {
@@ -317,7 +327,14 @@ impl DirEntry {
             *self.node.canonical_dir_entry.lock() =
                 CanonicalDirEntry { parent: Arc::downgrade(&parent), entry: Arc::downgrade(self) };
         }
+        let cross_fs = !self.node.same_fs(&parent.node);
+        if cross_fs {
+            self.raise_flags(DirEntryFlags::CROSS_FS_PARENT);
+        }
         self.parent.update(Some(parent));
+        if !cross_fs {
+            self.lower_flags(DirEntryFlags::CROSS_FS_PARENT);
+        }
     }
 
     fn clear_canonical_dir_entry(&self) {
@@ -1364,15 +1381,19 @@ impl DirEntry {
     }
 
     fn notify_watchers(&self, event_mask: InotifyMask, is_dead: bool) {
-        let mode = self.node.info().mode;
+        let mode = self.node.cached_file_mode();
         {
             let scope = RcuReadScope::new();
             if let Some(parent) = self.parent() {
-                let local_name = self.local_name.read(&scope);
-                parent.node.notify(event_mask, 0, local_name, mode, is_dead);
+                if parent.node.has_inotify_watchers() {
+                    let local_name = self.local_name.read(&scope);
+                    parent.node.notify(event_mask, 0, local_name, mode, is_dead);
+                }
             }
         }
-        self.node.notify(event_mask, 0, Default::default(), mode, is_dead);
+        if self.node.has_inotify_watchers() {
+            self.node.notify(event_mask, 0, Default::default(), mode, is_dead);
+        }
     }
 
     /// Notifies parents about creation, and notifies current node about link_count change.
@@ -1415,6 +1436,15 @@ impl DirEntry {
     /// Returns true if this entry has mounts.
     pub fn has_mounts(&self) -> bool {
         self.flags().contains(DirEntryFlags::HAS_MOUNTS)
+    }
+
+    /// Returns true if this entry's parent may belong to a different `FileSystem` than `self.node`.
+    ///
+    /// This check is conservative: it may return true spuriously, but never returns false while
+    /// the parent is on another filesystem.
+    #[inline]
+    pub fn has_cross_fs_parent(&self) -> bool {
+        self.flags().contains(DirEntryFlags::CROSS_FS_PARENT)
     }
 
     /// Records whether or not the entry has mounts.
@@ -3032,6 +3062,41 @@ mod tests {
             assert_eq!(rename(&c, "file", &a, "file", flags).unwrap_err(), errno!(EEXIST));
             assert_eq!(rename(&b, "file", &c, "file", flags).unwrap_err(), errno!(EEXIST));
             rename_between(&a, &b);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_parent_updates_cross_fs_parent() {
+        spawn_kernel_and_run(async |current_task| {
+            let root1 = current_task.fs().root();
+            let fs2 = crate::fs::tmpfs::TmpFs::new_fs(current_task.kernel());
+            let child = root1
+                .create_node(&current_task, "child".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create child");
+
+            let entry = DirEntry::new_uncached(
+                child.entry.node.clone(),
+                Some(root1.entry.clone()),
+                "c1".into(),
+            );
+            assert!(!entry.has_cross_fs_parent());
+
+            entry.set_parent(fs2.root().clone(), false);
+            assert!(entry.has_cross_fs_parent());
+
+            entry.set_parent(root1.entry.clone(), false);
+            assert!(!entry.has_cross_fs_parent());
+
+            let cross_entry = DirEntry::new_uncached(
+                child.entry.node.clone(),
+                Some(fs2.root().clone()),
+                "c2".into(),
+            );
+            assert!(cross_entry.has_cross_fs_parent());
+
+            cross_entry.set_parent(root1.entry.clone(), false);
+            assert!(!cross_entry.has_cross_fs_parent());
         })
         .await;
     }

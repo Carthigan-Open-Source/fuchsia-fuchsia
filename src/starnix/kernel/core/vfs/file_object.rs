@@ -1812,7 +1812,11 @@ impl FileObjectState {
 
     // Notifies watchers on the current node and its parent about an event.
     pub fn notify(&self, event_mask: InotifyMask) {
-        self.name.notify(event_mask)
+        if self.name.mount.is_some()
+            && (self.fs.has_inotify_watches() || self.name.entry.has_cross_fs_parent())
+        {
+            self.name.entry.notify(event_mask);
+        }
     }
 }
 

@@ -150,7 +150,6 @@ pub struct FsNode {
     pub security_state: security::FsNodeState,
 }
 
-#[derive(Default)]
 struct FsNodeRareData {
     /// The pipe located at this node, if any.
     ///
@@ -178,6 +177,17 @@ struct FsNodeRareData {
 }
 
 impl FsNodeRareData {
+    fn new(fs: Weak<FileSystem>) -> Self {
+        Self {
+            fifo: Default::default(),
+            bound_socket: Default::default(),
+            flock_info: Default::default(),
+            record_locks: Default::default(),
+            link_behavior: Default::default(),
+            watchers: inotify_hook::InotifyWatchers::new(fs),
+        }
+    }
+
     fn ensure_fifo(&self, current_task: &CurrentTask) -> &PipeHandle {
         self.fifo.get_or_init(|| {
             let default_pipe_capacity = (*PAGE_SIZE * 16) as usize;
@@ -1350,6 +1360,13 @@ impl FsNode {
         self.fs.upgrade()
     }
 
+    /// Returns true if `self` and `other` belong to the same `FileSystem` without upgrading
+    /// either `Weak<FileSystem>`.
+    #[inline]
+    pub fn same_fs(&self, other: &FsNode) -> bool {
+        Weak::ptr_eq(&self.fs, &other.fs)
+    }
+
     pub fn ops(&self) -> &dyn FsNodeOps {
         self.ops.as_ref()
     }
@@ -2221,8 +2238,14 @@ impl FsNode {
         });
     }
 
+    /// Returns the lock-free copy of `info.mode` maintained by `sync_cached_mode`.
+    ///
+    /// Callers outside the `info` lock should rely only on the immutable `FileMode::IFMT`
+    /// file-type bits. Permission and set-ID bits in this cache are unsynchronized and may be
+    /// unrefreshed, so callers inspecting them must go through `info()` or
+    /// `fetch_and_refresh_info()`.
     #[inline]
-    fn cached_file_mode(&self) -> FileMode {
+    pub(super) fn cached_file_mode(&self) -> FileMode {
         FileMode::from_bits(self.cached_mode.load(Ordering::Relaxed))
     }
 
@@ -2734,7 +2757,13 @@ impl FsNode {
     }
 
     fn ensure_rare_data(&self) -> &FsNodeRareData {
-        self.rare_data.get_or_init(|| Box::new(FsNodeRareData::default()))
+        self.rare_data.get_or_init(|| Box::new(FsNodeRareData::new(self.fs.clone())))
+    }
+
+    /// Returns true if this node currently has any active inotify watchers.
+    #[inline]
+    pub fn has_inotify_watchers(&self) -> bool {
+        self.rare_data.get().is_some_and(|rare_data| rare_data.watchers.has_watchers())
     }
 
     /// Returns the set of watchers for this node.
@@ -2755,6 +2784,9 @@ impl FsNode {
         is_dead: bool,
     ) {
         if let Some(rare_data) = self.rare_data.get() {
+            if !rare_data.watchers.has_watchers() {
+                return;
+            }
             let kernel = self.fs().kernel.upgrade().expect("kernel is dead");
             if let Some(hook) = kernel.expando.peek::<Arc<dyn inotify_hook::NotifyHook>>() {
                 hook.notify(&rare_data.watchers, event_mask, cookie, name, mode, is_dead);
