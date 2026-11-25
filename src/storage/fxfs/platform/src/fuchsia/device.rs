@@ -14,7 +14,9 @@ use fuchsia_sync::Mutex;
 use futures::stream::TryStreamExt;
 use futures::try_join;
 use fxfs::errors::FxfsError;
-use fxfs::round::{round_down, round_up};
+use fxfs::filesystem::MAX_FILE_SIZE;
+use fxfs::object_handle::ObjectHandle as _;
+use fxfs::object_store::data_object_handle::OverwriteOptions;
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -102,8 +104,11 @@ impl FifoMessageGroups {
     }
 }
 
-// This is the default slice size used for Volumes in devices
+// This is the default slice size used for Volumes in devices.
 const DEVICE_VOLUME_SLICE_SIZE: u64 = 32 * 1024;
+
+// Maximum single transfer size advertised in BlockInfo and enforced on FIFO/Extend requests.
+const MAX_TRANSFER_SIZE: u32 = 1024 * 1024;
 
 /// Implements server to handle Block requests
 pub struct BlockServer {
@@ -112,6 +117,7 @@ pub struct BlockServer {
     maybe_server_fifo: Mutex<Option<zx::Fifo<BlockFifoResponse, BlockFifoRequest>>>,
     message_groups: Mutex<FifoMessageGroups>,
     vmos: Mutex<BTreeMap<u16, zx::Vmo>>,
+    extend_lock: futures::lock::Mutex<()>,
 }
 
 impl BlockServer {
@@ -123,6 +129,7 @@ impl BlockServer {
             maybe_server_fifo: Mutex::new(None),
             message_groups: Mutex::new(FifoMessageGroups::new()),
             vmos: Mutex::new(BTreeMap::new()),
+            extend_lock: futures::lock::Mutex::new(()),
         }
     }
 
@@ -149,29 +156,41 @@ impl BlockServer {
 
     async fn handle_blockio_write(&self, request: &BlockFifoRequest) -> Result<(), Error> {
         let block_size = self.file.get_block_size();
+        let length = block_size.checked_mul(request.length as u64).ok_or(FxfsError::InvalidArgs)?;
+        if length == 0 || length > u64::from(MAX_TRANSFER_SIZE) {
+            return Err(FxfsError::InvalidArgs.into());
+        }
+        let dev_offset = block_size.checked_mul(request.dev_offset).ok_or(FxfsError::OutOfRange)?;
+        let vmo_offset = block_size.checked_mul(request.vmo_offset).ok_or(FxfsError::OutOfRange)?;
+        if vmo_offset.checked_add(length).is_none()
+            || dev_offset.checked_add(length).is_none_or(|end| end > MAX_FILE_SIZE)
+        {
+            return Err(FxfsError::OutOfRange.into());
+        }
 
         let data = {
             let vmos = self.vmos.lock();
             let vmo = vmos.get(&request.vmoid).ok_or(FxfsError::NotFound)?;
-            let mut buffer = vec![0u8; (request.length as u64 * block_size) as usize];
-            vmo.read(&mut buffer[..], request.vmo_offset * block_size)?;
+            let mut buffer = vec![0u8; length as usize];
+            vmo.read(&mut buffer[..], vmo_offset)?;
             buffer
         };
 
-        self.file.write_at_uncached(request.dev_offset * block_size, &data[..]).await?;
+        self.file.write_at_uncached(dev_offset, &data[..]).await?;
 
         Ok(())
     }
 
     async fn handle_blockio_read(&self, request: &BlockFifoRequest) -> Result<(), Error> {
         let block_size = self.file.get_block_size();
-        let dev_offset =
-            block_size.checked_mul(request.dev_offset).ok_or(FxfsError::InvalidArgs)?;
-        let vmo_offset =
-            block_size.checked_mul(request.vmo_offset).ok_or(FxfsError::InvalidArgs)?;
         let length = block_size.checked_mul(request.length as u64).ok_or(FxfsError::InvalidArgs)?;
-        if length == 0 {
-            return Ok(());
+        if length == 0 || length > u64::from(MAX_TRANSFER_SIZE) {
+            return Err(FxfsError::InvalidArgs.into());
+        }
+        let dev_offset = block_size.checked_mul(request.dev_offset).ok_or(FxfsError::OutOfRange)?;
+        let vmo_offset = block_size.checked_mul(request.vmo_offset).ok_or(FxfsError::OutOfRange)?;
+        if vmo_offset.checked_add(length).is_none() || dev_offset.checked_add(length).is_none() {
+            return Err(FxfsError::OutOfRange.into());
         }
 
         let file_size = self.file.get_size_uncached();
@@ -235,7 +254,7 @@ impl BlockServer {
             Some(block_client::BlockOpcode::Flush) => zx::sys::ZX_OK,
             // TODO(https://fxbug.dev/293970391)
             Some(block_client::BlockOpcode::Trim) => zx::sys::ZX_OK,
-            None => panic!("Unexpected message, request {:?}", request.command.opcode),
+            None => zx::sys::ZX_ERR_INVALID_ARGS,
         }
     }
 
@@ -293,18 +312,124 @@ impl BlockServer {
         maybe_reply
     }
 
+    fn push_coalesced_range(ranges: &mut Vec<std::ops::Range<u64>>, range: std::ops::Range<u64>) {
+        if let Some(last) = ranges.last_mut().filter(|last| last.end == range.start) {
+            last.end = range.end;
+        } else {
+            ranges.push(range);
+        }
+    }
+
+    async fn handle_extend(&self, start_slice: u64, slice_count: u64) -> Result<(), zx::Status> {
+        let start_offset =
+            start_slice.checked_mul(DEVICE_VOLUME_SLICE_SIZE).ok_or(zx::Status::OUT_OF_RANGE)?;
+        let length =
+            slice_count.checked_mul(DEVICE_VOLUME_SLICE_SIZE).ok_or(zx::Status::OUT_OF_RANGE)?;
+        let end_offset = start_offset
+            .checked_add(length)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(zx::Status::OUT_OF_RANGE)?;
+        if length == 0 {
+            return Ok(());
+        }
+        let block_size = self.file.get_block_size();
+        if !block_size.is_aligned(DEVICE_VOLUME_SLICE_SIZE) {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+
+        let _guard = self.extend_lock.lock().await;
+        let handle = self.file.handle().uncached_handle();
+
+        // Collect unallocated sub-ranges within `start_offset..end_offset` so we can reserve the
+        // required space up front and avoid rewriting pre-existing extents.
+        let mut unallocated = Vec::new();
+        let mut needed_bytes = 0u64;
+        let mut cursor = start_offset;
+        while cursor < end_offset {
+            match self.file.is_allocated(cursor).await {
+                Ok((allocated, bytes)) => {
+                    // An empty run or a non-block-aligned unallocated run indicates we reached the
+                    // end of all extents for this object, so the remainder is unallocated.
+                    if bytes == 0 || (!allocated && !block_size.is_aligned(bytes)) {
+                        Self::push_coalesced_range(&mut unallocated, cursor..end_offset);
+                        needed_bytes += end_offset - cursor;
+                        break;
+                    }
+                    let run_end = std::cmp::min(cursor.saturating_add(bytes), end_offset);
+                    if !allocated {
+                        Self::push_coalesced_range(&mut unallocated, cursor..run_end);
+                        needed_bytes += run_end - cursor;
+                    }
+                    cursor = run_end;
+                }
+                Err(zx::Status::OUT_OF_RANGE) => {
+                    Self::push_coalesced_range(&mut unallocated, cursor..end_offset);
+                    needed_bytes += end_offset - cursor;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if needed_bytes == 0 {
+            return Ok(());
+        }
+
+        // Reserve the needed bytes up front so requests exceeding available space fail immediately
+        // with ZX_ERR_NO_SPACE without committing partial allocations.
+        let store = handle.store();
+        let reservation = store
+            .filesystem()
+            .ensure_local()
+            .allocator()
+            .reserve(Some(store.store_object_id()), needed_bytes)
+            .ok_or(zx::Status::NO_SPACE)?;
+
+        // TODO(https://fxbug.dev/293970391): This is a hack! When extend is called, the
+        // extent is expected to be set as allocated. Write zeroes in bounded chunks using the
+        // device's bounded buffer allocator so we don't make unbounded heap allocations.
+        // We intentionally do not roll back via `truncate`/`zero` on mid-operation failure because
+        // other writers (concurrent FIFO writes or other open handles to the same file) may have
+        // modified the file concurrently.
+        for range in unallocated {
+            let mut offset = range.start;
+            while offset < range.end {
+                let to_write = std::cmp::min(range.end - offset, u64::from(MAX_TRANSFER_SIZE));
+                // Release this chunk from our upfront reservation right before `overwrite`
+                // allocates for it, so we don't double-count the space.
+                reservation.give_back(to_write);
+                let mut buf = handle.allocate_buffer(to_write as usize).await;
+                buf.fill(0);
+                handle
+                    .overwrite(
+                        offset,
+                        buf.as_mut(),
+                        OverwriteOptions { allow_allocations: true, ..Default::default() },
+                    )
+                    .await
+                    .map_err(map_to_status)?;
+                offset += to_write;
+            }
+        }
+
+        Ok(())
+    }
+
     async fn handle_request(&self, request: BlockRequest) -> Result<(), Error> {
         match request {
             BlockRequest::GetInfo { responder } => {
                 let block_size = self.file.get_block_size();
-                let block_count =
-                    block_size.align_up_to_blocks(self.file.get_size().await.unwrap());
-                responder.send(Ok(&block::BlockInfo {
-                    block_count,
-                    block_size: block_size.get() as u32,
-                    max_transfer_size: 1024 * 1024,
-                    flags: block::DeviceFlag::empty(),
-                }))?;
+                match self.file.get_size().await {
+                    Ok(size) => {
+                        let block_count = block_size.align_up_to_blocks(size);
+                        responder.send(Ok(&block::BlockInfo {
+                            block_count,
+                            block_size: block_size.get() as u32,
+                            max_transfer_size: MAX_TRANSFER_SIZE,
+                            flags: block::DeviceFlag::empty(),
+                        }))?;
+                    }
+                    Err(status) => responder.send(Err(status.into_raw()))?,
+                }
             }
             BlockRequest::OpenSession { session, control_handle: _ } => {
                 let stream = session.into_stream();
@@ -378,9 +503,17 @@ impl BlockServer {
                 let mut status = zx::sys::ZX_OK;
                 let mut response_count = 0;
                 for (slice, start_slice) in slices.iter_mut().zip(start_slices.into_iter()) {
-                    match self.file.is_allocated(start_slice * DEVICE_VOLUME_SLICE_SIZE).await {
+                    let Some(offset) = start_slice.checked_mul(DEVICE_VOLUME_SLICE_SIZE) else {
+                        status = zx::sys::ZX_ERR_OUT_OF_RANGE;
+                        break;
+                    };
+                    match self.file.is_allocated(offset).await {
+                        Ok((_, 0)) => {
+                            status = zx::sys::ZX_ERR_OUT_OF_RANGE;
+                            break;
+                        }
                         Ok((allocated, bytes)) => {
-                            slice.count = round_up(bytes, DEVICE_VOLUME_SLICE_SIZE).unwrap();
+                            slice.count = bytes.div_ceil(DEVICE_VOLUME_SLICE_SIZE);
                             slice.allocated = allocated;
                             response_count += 1;
                         }
@@ -396,19 +529,21 @@ impl BlockServer {
             BlockRequest::GetVolumeInfo { responder } => {
                 match self.file.get_attributes(fio::NodeAttributesQuery::STORAGE_SIZE).await {
                     Ok(attr) => {
-                        debug_assert!(attr.immutable_attributes.storage_size.is_some());
-                        let allocated_bytes = attr.immutable_attributes.storage_size.unwrap();
-                        let unallocated_bytes = self.file.get_size_uncached() - allocated_bytes;
-                        let allocated_slices =
-                            round_up(allocated_bytes, DEVICE_VOLUME_SLICE_SIZE).unwrap();
+                        let Some(allocated_bytes) = attr.immutable_attributes.storage_size else {
+                            responder.send(zx::sys::ZX_ERR_INTERNAL, None, None)?;
+                            return Ok(());
+                        };
                         let unallocated_bytes =
-                            round_down(unallocated_bytes, DEVICE_VOLUME_SLICE_SIZE);
+                            self.file.get_size_uncached().saturating_sub(allocated_bytes);
+                        let allocated_slices = allocated_bytes.div_ceil(DEVICE_VOLUME_SLICE_SIZE);
+                        let unallocated_slices = unallocated_bytes / DEVICE_VOLUME_SLICE_SIZE;
+                        let total_slices = allocated_slices + unallocated_slices;
                         let manager = block::VolumeManagerInfo {
                             slice_size: DEVICE_VOLUME_SLICE_SIZE,
-                            slice_count: allocated_slices + unallocated_bytes,
+                            slice_count: total_slices,
                             assigned_slice_count: allocated_slices,
-                            maximum_slice_count: allocated_slices + unallocated_bytes,
-                            max_virtual_slice: allocated_slices + unallocated_bytes,
+                            maximum_slice_count: total_slices,
+                            max_virtual_slice: total_slices,
                         };
                         let volume_info = block::VolumeInfo {
                             partition_slice_count: allocated_slices,
@@ -422,19 +557,9 @@ impl BlockServer {
                 }
             }
             BlockRequest::Extend { start_slice, slice_count, responder } => {
-                // TODO(https://fxbug.dev/293970391): This is a hack! When extend is called, the
-                // extent is expected to be set as allocated. The easiest way to do this is to
-                // just write an extent of zeroed data. Another issue the size: the memory
-                // allocated here should be bounded to what's available.
-                let data = vec![0u8; (slice_count * DEVICE_VOLUME_SLICE_SIZE) as usize];
-                match self
-                    .file
-                    .write_at_uncached(start_slice * DEVICE_VOLUME_SLICE_SIZE, data[..].into())
-                    .await
-                {
-                    Ok(_) => responder.send(zx::sys::ZX_OK)?,
-                    Err(status) => responder.send(status.into_raw())?,
-                };
+                let status =
+                    zx::Status::result_into_raw(self.handle_extend(start_slice, slice_count).await);
+                responder.send(status)?;
             }
             // TODO(https://fxbug.dev/293970391)
             BlockRequest::Shrink { start_slice: _, slice_count: _, responder } => {
@@ -507,6 +632,7 @@ impl BlockServer {
 
 #[cfg(test)]
 mod tests {
+    use super::{DEVICE_VOLUME_SLICE_SIZE, MAX_TRANSFER_SIZE};
     use crate::fuchsia::testing::{TestFixture, open_file_checked};
     use block_client::{BlockClient, BlockIoFlag, BlockOpcode, RemoteBlockClient, VmoId};
     use block_protocol::{BlockFifoCommand, BlockFifoRequest, BlockFifoResponse};
@@ -521,6 +647,7 @@ mod tests {
     use fs_management::filesystem::{BlockConnector as _, Filesystem};
     use fuchsia_async as fasync;
     use futures::join;
+    use fxfs::filesystem::MAX_FILE_SIZE;
     use rustc_hash::FxHashSet as HashSet;
 
     const TEST_DEVICE_FILE_SIZE: u64 = 4 * 1024 * 1024;
@@ -883,6 +1010,351 @@ mod tests {
         assert_eq!(response.status, zx::sys::ZX_OK);
         assert_eq!(response.reqid, 2);
         assert_eq!(response.group, 1);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_get_volume_info_unaligned_file() {
+        let fixture = TestFixture::new().await;
+        let file = open_file_checked(
+            fixture.root(),
+            TEST_DEVICE_FILE_NAME,
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+        // Write 1 byte so allocated storage_size (4 KiB) exceeds logical file size (1).
+        file.write(&[0x42]).await.expect("FIDL error").expect("write failed");
+        file.sync().await.expect("FIDL error").expect("sync failed");
+        file.close().await.expect("FIDL error").expect("close failed");
+
+        let provider = TestFileBackedVolume::new(&fixture).await;
+        let (volume, server) = fidl::endpoints::create_proxy::<BlockMarker>();
+        provider.connect_channel_to_block(server).unwrap();
+
+        let (status, manager, volume_info) =
+            volume.get_volume_info().await.expect("get_volume_info FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        let manager = manager.expect("missing volume manager info");
+        let volume_info = volume_info.expect("missing volume info");
+        assert_eq!(manager.slice_size, DEVICE_VOLUME_SLICE_SIZE);
+        assert_eq!(manager.slice_count, 1);
+        assert_eq!(manager.assigned_slice_count, 1);
+        assert_eq!(manager.maximum_slice_count, 1);
+        assert_eq!(manager.max_virtual_slice, 1);
+        assert_eq!(volume_info.partition_slice_count, 1);
+        assert_eq!(volume_info.slice_limit, 0);
+
+        let (status, response, response_count) =
+            volume.query_slices(&[0]).await.expect("query_slices FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        assert_eq!(response_count, 1);
+        assert!(response[0].allocated);
+        assert_eq!(response[0].count, 1);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_extend_bounds() {
+        let fixture = TestFixture::new().await;
+        let provider = serve_test_file_backed_volume(&fixture).await;
+        let (volume, server) = fidl::endpoints::create_proxy::<BlockMarker>();
+        provider.connect_channel_to_block(server).unwrap();
+
+        let total_slices = TEST_DEVICE_FILE_SIZE / DEVICE_VOLUME_SLICE_SIZE;
+
+        let status = volume.extend(0, u64::MAX).await.expect("extend FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::OUT_OF_RANGE);
+
+        let status = volume.extend(u64::MAX, 1).await.expect("extend FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::OUT_OF_RANGE);
+
+        // Neither multiplication overflows, but `start_offset + length > MAX_FILE_SIZE`.
+        let status = volume
+            .extend(MAX_FILE_SIZE / DEVICE_VOLUME_SLICE_SIZE, 1)
+            .await
+            .expect("extend FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::OUT_OF_RANGE);
+
+        // QuerySlices overflow and exact-EOF slice must return OUT_OF_RANGE.
+        let (status, _, response_count) =
+            volume.query_slices(&[u64::MAX]).await.expect("query_slices FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::OUT_OF_RANGE);
+        assert_eq!(response_count, 0);
+
+        let (status, _, response_count) =
+            volume.query_slices(&[total_slices]).await.expect("query_slices FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::OUT_OF_RANGE);
+        assert_eq!(response_count, 0);
+
+        // Large slice_count must fail with NO_SPACE without leaving partial allocations.
+        let status = volume.extend(0, 1 << 20).await.expect("extend FIDL failed");
+        assert_eq!(zx::Status::err_from_raw(status), zx::Status::NO_SPACE);
+
+        let (status, manager, volume_info) =
+            volume.get_volume_info().await.expect("get_volume_info FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        let manager = manager.expect("missing volume manager info");
+        let volume_info = volume_info.expect("missing volume info");
+        assert_eq!(manager.slice_count, total_slices);
+        assert_eq!(manager.assigned_slice_count, 0);
+        assert_eq!(volume_info.partition_slice_count, 0);
+
+        let (status, response, response_count) =
+            volume.query_slices(&[0]).await.expect("query_slices FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        assert_eq!(response_count, 1);
+        assert!(!response[0].allocated);
+        assert_eq!(response[0].count, total_slices);
+
+        // A valid multi-chunk Extend (> MAX_TRANSFER_SIZE) succeeds and allocates the slices.
+        let multi_chunk_slices = u64::from(MAX_TRANSFER_SIZE) / DEVICE_VOLUME_SLICE_SIZE + 1;
+        let status = volume.extend(0, multi_chunk_slices).await.expect("extend FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+
+        let (status, response, response_count) =
+            volume.query_slices(&[0, multi_chunk_slices]).await.expect("query_slices FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        assert_eq!(response_count, 2);
+        assert!(response[0].allocated);
+        assert_eq!(response[0].count, multi_chunk_slices);
+        assert!(!response[1].allocated);
+        assert_eq!(response[1].count, total_slices - multi_chunk_slices);
+
+        let (status, manager, volume_info) =
+            volume.get_volume_info().await.expect("get_volume_info FIDL failed");
+        assert_eq!(status, zx::sys::ZX_OK);
+        let manager = manager.expect("missing volume manager info");
+        let volume_info = volume_info.expect("missing volume info");
+        assert_eq!(manager.slice_count, total_slices);
+        assert_eq!(manager.assigned_slice_count, multi_chunk_slices);
+        assert_eq!(volume_info.partition_slice_count, multi_chunk_slices);
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_invalid_fifo_requests() {
+        let fixture = TestFixture::new().await;
+        let provider = serve_test_file_backed_volume(&fixture).await;
+        let (volume, server) = fidl::endpoints::create_proxy::<BlockMarker>();
+        provider.connect_channel_to_block(server).unwrap();
+
+        let block_info = volume
+            .get_info()
+            .await
+            .expect("get_info FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_info failed");
+        let block_size = block_info.block_size;
+
+        let (session_proxy, server) = fidl::endpoints::create_proxy::<SessionMarker>();
+        volume.open_session(server).unwrap();
+
+        let vmo = zx::Vmo::create(storage_units::page_size().get()).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut fifo = fasync::Fifo::from_fifo(session_proxy.get_fifo().await.unwrap().unwrap());
+        let (mut reader, mut writer) = fifo.async_io();
+
+        let max_blocks = MAX_TRANSFER_SIZE / block_size;
+        let max_offset_blocks = u64::MAX / u64::from(block_size);
+        let write_op = BlockOpcode::Write.into_primitive();
+        let read_op = BlockOpcode::Read.into_primitive();
+
+        let cases = [
+            // Unknown opcode must return INVALID_ARGS rather than panicking.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: 0xff, ..Default::default() },
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            // Zero-length Write and Read must be rejected with INVALID_ARGS.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 0,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 0,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            // Exact MAX_TRANSFER_SIZE + 1 block boundary for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: max_blocks + 1,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: max_blocks + 1,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            // Oversized u32::MAX length for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: u32::MAX,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: u32::MAX,
+                    ..Default::default()
+                },
+                zx::Status::INVALID_ARGS,
+            ),
+            // dev_offset * block_size overflow for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    dev_offset: u64::MAX,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    dev_offset: u64::MAX,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            // vmo_offset * block_size overflow for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    vmo_offset: u64::MAX,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    vmo_offset: u64::MAX,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            // vmo_offset + length overflow for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 2,
+                    vmo_offset: max_offset_blocks,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 2,
+                    vmo_offset: max_offset_blocks,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            // dev_offset + length overflow for Write and Read.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 2,
+                    dev_offset: max_offset_blocks,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: read_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 2,
+                    dev_offset: max_offset_blocks,
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+            // Write exceeding MAX_FILE_SIZE without u64 overflow.
+            (
+                BlockFifoRequest {
+                    command: BlockFifoCommand { opcode: write_op, ..Default::default() },
+                    vmoid: vmo_id.id,
+                    length: 1,
+                    dev_offset: MAX_FILE_SIZE / u64::from(block_size),
+                    ..Default::default()
+                },
+                zx::Status::OUT_OF_RANGE,
+            ),
+        ];
+
+        for (index, (mut request, expected_status)) in cases.into_iter().enumerate() {
+            let reqid = (index + 1) as u32;
+            request.reqid = reqid;
+            writer.write_entries(&request).await.unwrap();
+            let mut response = BlockFifoResponse::default();
+            reader.read_entries(&mut response).await.unwrap();
+            assert_eq!(response.reqid, reqid);
+            assert_eq!(
+                zx::Status::err_from_raw(response.status),
+                expected_status,
+                "unexpected status for reqid {reqid}"
+            );
+        }
+
+        // Server remains healthy after invalid FIFO requests.
+        volume
+            .get_info()
+            .await
+            .expect("get_info FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_info failed");
 
         fixture.close().await;
     }
