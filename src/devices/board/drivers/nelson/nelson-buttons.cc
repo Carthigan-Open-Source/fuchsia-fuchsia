@@ -93,11 +93,15 @@ zx_status_t Nelson::ButtonsInit() {
                    .vid = PDEV_VID_GENERIC,
                    .pid = PDEV_PID_GENERIC,
                    .did = PDEV_DID_BUTTONS,
-                   .metadata = std::vector<fpbus::Metadata>{
-                       {{
-                           .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
-                           .data = std::move(persisted_metadata.value()),
-                       }},
+                   .metadata =
+                       std::vector<fpbus::Metadata>{
+                           {{
+                               .id = fuchsia_buttons::GpioButtonsMetadata::kSerializableName,
+                               .data = std::move(persisted_metadata.value()),
+                           }},
+                       },
+                   .properties = std::vector{
+                       fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "fuchsia,gpio-buttons"),
                    }});
 
   const std::vector<fuchsia_driver_framework::BindRule2> kGpioInitRules = {

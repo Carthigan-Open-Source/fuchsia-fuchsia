@@ -123,6 +123,9 @@ zx::result<> PostInit::InitDisplay() {
   display_dev.mmio() = display_mmios;
   display_dev.irq() = display_irqs;
   display_dev.bti() = display_btis;
+  display_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,display"),
+  };
 
   // Composite binding rules for display driver.
   std::vector<fuchsia_driver_framework::BindRule2> gpio_bind_rules{

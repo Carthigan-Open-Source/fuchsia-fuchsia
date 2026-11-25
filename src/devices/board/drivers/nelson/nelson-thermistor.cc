@@ -100,6 +100,9 @@ zx_status_t Nelson::ThermistorInit() {
   thermistor.pid() = PDEV_PID_NELSON;
   thermistor.did() = PDEV_DID_AMLOGIC_THERMISTOR;
   thermistor.metadata() = therm_metadata;
+  thermistor.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "google,nelson-thermistor"),
+  };
 
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('THER');

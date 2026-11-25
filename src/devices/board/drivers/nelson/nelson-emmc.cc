@@ -137,6 +137,9 @@ zx_status_t Nelson::EmmcInit() {
     dev.bti() = emmc_btis;
     dev.metadata() = emmc_metadata;
     dev.boot_metadata() = emmc_boot_metadata;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-axg-mmc"),
+    };
     return dev;
   }();
 

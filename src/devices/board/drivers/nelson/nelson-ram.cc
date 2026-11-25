@@ -10,6 +10,7 @@
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 
 #include "nelson.h"
@@ -43,6 +44,9 @@ static const fpbus::Node ramctl_dev = []() {
   dev.did() = PDEV_DID_AMLOGIC_RAM_CTL;
   dev.mmio() = sherlock_ram_ctl_mmios;
   dev.irq() = sherlock_ram_ctl_irqs;
+  dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,ram-ctl"),
+  };
   return dev;
 }();
 

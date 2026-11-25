@@ -278,6 +278,10 @@ zx_status_t Nelson::ThermalInit() {
       .irq = thermal_irqs,
       .smc = thermal_smcs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-thermal-pll"),
+          },
   }};
 
   // Configure the GPIO to be Output & set it to alternate

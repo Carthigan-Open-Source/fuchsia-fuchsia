@@ -9,6 +9,7 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/platform-defs.h>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <sdk/lib/driver/component/cpp/composite_node_spec.h>
 #include <sdk/lib/driver/component/cpp/node_add_args.h>
 #include <soc/aml-meson/sm1-clk.h>
@@ -95,6 +96,9 @@ zx_status_t Nelson::ClkInit() {
     dev.did() = PDEV_DID_AMLOGIC_SM1_CLK;
     dev.mmio() = clk_mmios;
     dev.metadata() = clock_metadata;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-clk"),
+    };
     return dev;
   }();
 

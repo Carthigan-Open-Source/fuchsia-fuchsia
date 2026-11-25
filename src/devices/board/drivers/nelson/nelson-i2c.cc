@@ -185,6 +185,10 @@ zx_status_t AddI2cBus(const I2cBus& bus,
       .mmio = mmios,
       .irq = irqs,
       .metadata = std::move(i2c_metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,meson-axg-i2c"),
+          },
   });
 
   fidl::Arena<> fidl_arena;

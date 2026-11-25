@@ -142,6 +142,10 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
       .irq = usb_phy_irqs,
       .bti = usb_btis,
       .metadata = usb_phy_metadata,
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-usb-phy"),
+          },
   }};
 
   const std::vector<fuchsia_driver_framework::BindRule2> kResetRegisterRules = std::vector{
@@ -188,6 +192,9 @@ zx_status_t AddDwc2Composite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
     dev.bti() = dwc2_btis;
     dev.metadata() = std::move(usb_metadata);
     dev.boot_metadata() = usb_boot_metadata;
+    dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "snps,dwc2"),
+    };
     return dev;
   }();
 

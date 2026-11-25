@@ -182,6 +182,9 @@ zx_status_t Nelson::Spi0Init() {
   spi_0_dev.instance_id() = 0;
   spi_0_dev.mmio() = spi_0_mmios;
   spi_0_dev.irq() = spi_0_irqs;
+  spi_0_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-spi"),
+  };
 
   gpio_init_steps_.push_back(SpiPin(GPIO_SOC_SPI_A_MOSI, 5));  // MOSI
                                                                //
@@ -295,6 +298,9 @@ zx_status_t Nelson::Spi1Init() {
   spi_1_dev.mmio() = spi_1_mmios;
   spi_1_dev.irq() = spi_1_irqs;
   spi_1_dev.bti() = spi_1_btis;
+  spi_1_dev.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-spi"),
+  };
 
   // setup pinmux for SPICC1 bus arbiter.
   gpio_init_steps_.push_back(SpiPin(GPIO_SOC_SPI_B_MOSI, 3));  // MOSI

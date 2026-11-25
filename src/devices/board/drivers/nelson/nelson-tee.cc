@@ -107,6 +107,10 @@ zx_status_t Nelson::TeeInit() {
       .bti = nelson_tee_btis,
       .smc = nelson_tee_smcs,
       .metadata = std::move(metadata),
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
+          },
   }};
 
   fidl::Arena<> fidl_arena;

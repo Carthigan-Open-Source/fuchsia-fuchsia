@@ -390,6 +390,9 @@ zx_status_t Nelson::AudioInit() {
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_out_btis;
     tdm_dev.metadata() = tdm_metadata;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
 
     auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "nelson-pcm-dai-out",
@@ -456,6 +459,9 @@ zx_status_t Nelson::AudioInit() {
     tdm_dev.mmio() = audio_mmios;
     tdm_dev.bti() = pcm_in_btis;
     tdm_dev.metadata() = tdm_metadata;
+    tdm_dev.properties() = std::vector{
+        fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,t931-audio-dai"),
+    };
 
     auto tdm_spec = fuchsia_driver_framework::CompositeNodeSpec{{
         .name = "nelson-pcm-dai-in",

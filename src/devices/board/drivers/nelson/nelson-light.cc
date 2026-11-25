@@ -63,6 +63,10 @@ zx_status_t Nelson::LightInit() {
                   .data = std::move(persisted_light_sensor_metadata.value()),
               }},
           },
+      .properties =
+          std::vector{
+              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "ams,tcs3400"),
+          },
   });
 
   const auto kI2cBindRules = std::vector{
@@ -190,6 +194,9 @@ zx_status_t Nelson::LightInit() {
           .id = fuchsia_hardware_light::Metadata::kSerializableName,
           .data = std::move(metadata.value()),
       }},
+  };
+  light_node.properties() = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,aml-light"),
   };
 
   fdf::Arena arena('LIGH');
