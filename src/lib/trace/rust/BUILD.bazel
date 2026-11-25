@@ -5,6 +5,7 @@
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:shared_library.bzl", "shared_library_gn_outputs")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -26,6 +27,7 @@ rustc_library(
     ],
 )
 
+# LINT.IfChange(rust_trace_provider)
 # The C++ trace provider that `:trace-provider` wraps, built into
 # `:rust-trace-provider` below.
 fx_cc_library(
@@ -43,14 +45,15 @@ fx_cc_library(
 # librust-trace-provider.so, which holds the process-global trace provider state
 # and is included in the packages of Rust components that use `:trace-provider`.
 #
-# Not converted to GN: BUILD.gn defines `shared_library("rust-trace-provider")`
-# by hand, because that file is also included in bootfs (see
-# `bootfs_files_for_assembly("bootfs")` in BUILD.gn).
+# Not converted to GN: BUILD.gn defines `bazel_shared_library("rust-trace-provider")`
+# by hand above the sentinel because `bazel2gn` converts `fx_cc_shared_library()`
+# to `shared_library()` rather than `bazel_shared_library()`.
 # @bazel2gn:skip
 fx_cc_shared_library(
     name = "rust-trace-provider",
     deps = [":rust-trace-provider-cpp"],
 )
+# LINT.ThenChange(BUILD.gn:rust_trace_provider)
 
 # rules_rust `link_deps` require `CcInfo`, which `cc_shared_library()` doesn't
 # provide, so `:trace-provider` depends on this wrapper instead.
@@ -58,6 +61,15 @@ fx_cc_shared_library(
 cc_import(
     name = "rust-trace-provider-import",
     shared_library = ":rust-trace-provider",
+)
+
+# Exposes the Bazel-built librust-trace-provider.so outputs for import into GN.
+# See //build/bazel/bazel_shared_library.gni.
+# @bazel2gn:skip
+shared_library_gn_outputs(
+    name = "rust-trace-provider_gn_outputs",
+    shared_library = ":rust-trace-provider",
+    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
 rustc_library(

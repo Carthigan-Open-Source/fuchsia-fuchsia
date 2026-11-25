@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/assembly/bootfs_files_for_assembly.gni")
+import("//build/bazel/bazel_shared_library.gni")
 import("//build/components.gni")
 import("//build/rust/rustc_staticlib.gni")
 import("//build/rust/rustc_test.gni")
@@ -103,13 +104,30 @@ group("tests") {
   deps = [ ":rust-trace-test" ]
 }
 
-# Defined in BUILD.bazel too (with `@bazel2gn:skip`). Kept in GN because
-# librust-trace-provider.so is included in bootfs and in the packages of Rust
-# components that use `:trace-provider`.
-shared_library("rust-trace-provider") {
+# LINT.IfChange(rust_trace_provider)
+# Defined in BUILD.bazel too (with `@bazel2gn:skip`). Kept above the sentinel
+# because `bazel2gn` converts `fx_cc_shared_library()` to `shared_library()`
+# rather than `bazel_shared_library()`. In the toolchain that matches Bazel's
+# build configuration, use the Bazel-built library. See
+# //build/bazel/bazel_shared_library.gni.
+bazel_shared_library("rust-trace-provider") {
   visibility = [ ":*" ]
+  bazel_target = ":rust-trace-provider_gn_outputs"
   deps = [ ":rust-trace-provider-cpp" ]
+
+  # Runtime dependencies of the Bazel-built shared library (matching its
+  # DT_NEEDED entries, since bazel_shared_library_import() ignores `deps`).
+  if (use_bazel_shared_libraries_in_current_toolchain) {
+    data_deps = [
+      "//build/toolchain/runtime:shared-libc++-deps",
+      "//sdk/lib/async-default",
+      "//sdk/lib/fdio",
+      "//zircon/system/ulib/trace-engine",
+    ]
+  }
 }
+
+# LINT.ThenChange(BUILD.bazel:rust_trace_provider)
 
 bootfs_files_for_assembly("bootfs") {
   deps = [ ":rust-trace-provider" ]
