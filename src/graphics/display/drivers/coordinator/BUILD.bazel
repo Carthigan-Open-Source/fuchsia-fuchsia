@@ -6,6 +6,7 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,6 +22,12 @@ package(default_applicable_licenses = ["//:license"])
 # `//src/graphics/display/lib/*`, `//zircon/system/ulib/hwreg`,
 # `//zircon/system/ulib/image-format`, `//zircon/system/ulib/pretty`).
 # LINT.IfChange
+dml_outputs(
+    name = "coordinator-dml",
+    dml = "meta/coordinator.dml",
+    driver_name = "coordinator",
+)
+
 fx_component_manifest(
     name = "coordinator-manifest",
     component_name = "display-coordinator",
@@ -28,6 +35,6 @@ fx_component_manifest(
         "//sdk/lib/inspect:client.shard",
         "//sdk/lib/syslog:client.shard",
     ],
-    manifest = "meta/coordinator.cml",
+    manifest = ":coordinator-dml.cml",
 )
 # LINT.ThenChange(BUILD.gn)

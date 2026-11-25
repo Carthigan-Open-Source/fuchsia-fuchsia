@@ -54,13 +54,8 @@ driver_bind_rules("serial_bind") {
   tests = "tests/tests.json"
 }
 
-fuchsia_component_manifest("serial_manifest") {
-  component_name = "serial"
-  manifest = "meta/serial.cml"
-}
-
 fuchsia_structured_config_cpp_elf_lib("serial_config") {
-  cm_label = ":serial_manifest"
+  cm_label = ":serial-dml_manifest"
   visibility = [
     ":*",
     "//src/devices/serial/bin/serialutil:*",

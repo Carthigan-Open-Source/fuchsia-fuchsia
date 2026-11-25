@@ -8,6 +8,7 @@
             rules: { "gizmo.example.TEST_NODE_ID": "config_driver" },
         },
     },
+    // [START use_config]
     use: [
         {
             config: "fuchsia.power.SuspendEnabled",
@@ -15,4 +16,5 @@
             type: "bool",
         },
     ],
+    // [END use_config]
 }

@@ -196,12 +196,10 @@ bazel_driver_package("aml-g12-composite-bazel-package") {
 }
 
 # The composite driver component is built by Bazel from
-# meta/aml-g12-composite.dml via `dml_outputs`. This GN target checks the
-# checked-in meta/aml-g12-composite.cml and meta/aml_composite.bind goldens
-# and drives the GN bind tests.
+# meta/aml-g12-composite.dml via `dml_outputs`. This GN target drives the GN
+# bind tests and manifest compilation.
 fuchsia_driver_dml("aml-g12-composite-dml") {
   dml = "meta/aml-g12-composite.dml"
-  golden_bind = "meta/aml_composite.bind"
   driver_name = "aml-g12-composite"
 }
 

@@ -9,7 +9,7 @@ See the example [C++][example-driver-cpp] and [Rust][example-driver-rust] driver
 In your driver CML, `use` the `config` capability with the name of your configuration:
 
 ```json5
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/cpp/meta/config_driver.cml" region_tag="use_config" adjust_indentation="auto" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/config/cpp/meta/config_driver.dml" region_tag="use_config" adjust_indentation="auto" %}
 ```
 
 ## Set up the build

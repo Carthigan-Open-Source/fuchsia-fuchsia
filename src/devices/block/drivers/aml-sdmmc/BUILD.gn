@@ -86,11 +86,6 @@ fuchsia_cc_driver("aml-sdmmc-driver") {
   deps = [ ":aml-sdmmc-driver-source" ]
 }
 
-fuchsia_component_manifest("aml-sdmmc-manifest") {
-  component_name = "aml-sdmmc"
-  manifest = "meta/aml-sdmmc.cml"
-}
-
 fuchsia_driver_component("aml-sdmmc") {
   dml_label = ":aml-sdmmc-dml"
   deps = [
@@ -100,7 +95,7 @@ fuchsia_driver_component("aml-sdmmc") {
 }
 
 fuchsia_structured_config_cpp_elf_lib("aml-sdmmc-config") {
-  cm_label = ":aml-sdmmc-manifest"
+  cm_label = ":aml-sdmmc-dml_manifest"
 }
 
 fuchsia_driver_package("package") {
