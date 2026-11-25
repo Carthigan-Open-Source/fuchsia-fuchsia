@@ -1,0 +1,74 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "host_tests",
+    tests = [":test_bind_test"],
+    visibility = ["//src/devices:__pkg__"],
+)
+
+dml_outputs(
+    name = "test-dml",
+    dml = "meta/test.dml",
+    driver_name = "test",
+)
+
+driver_bind_bytecode(
+    name = "test_bind",
+    bind_output = "test.bindbc",
+    dml = ":test-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.test",
+        "//src/devices/bind/fuchsia.test.platform",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "test_bind_test",
+    bytecode = ":test_bind",
+    test_specification = "meta/bind_tests.json",
+)
+
+cc_driver(
+    name = "test-driver",
+    srcs = [
+        "test.cc",
+        "test.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "test",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test",
+    component_name = "test",
+    dml = ":test-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//sdk/lib/driver_test_realm/tests:__pkg__",
+        "//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__",
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/misc:__pkg__",
+        "//src/devices/tests/bind-fail-test:__pkg__",
+    ],
+    deps = [
+        ":test-driver",
+        ":test_bind",
+    ],
+)

@@ -6,7 +6,6 @@ group("tests") {
   testonly = true
   deps = [
     "compat:tests",
-    "test:tests",
     "virtio-pmem:tests",
     "virtio-rng:tests",
     "virtio-socket:tests",
