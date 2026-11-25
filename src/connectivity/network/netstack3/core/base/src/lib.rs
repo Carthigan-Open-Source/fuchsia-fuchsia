@@ -72,7 +72,8 @@ pub use frame::{
     TxMetadata, TxMetadataBindingsTypes,
 };
 pub use gso::{
-    MaybeSegmentableTransportSerializer, SegmentableTransportBuilder, TransportSegmentInfo,
+    DynamicMaybeSegmentableTransportSerializer, MaybeSegmentableTransportSerializer,
+    SegmentablePayload, SegmentableTransportBuilder, TransportSegmentInfo,
 };
 pub use inspect::{Inspectable, InspectableValue, Inspector, InspectorDeviceExt, InspectorExt};
 pub use ip::{

@@ -6,7 +6,7 @@
 //! in this module provide a common interface for platform-specific buffers
 //! used by TCP.
 
-use netstack3_base::{Payload, SackBlocks, SeqNum};
+use netstack3_base::{Payload, SackBlocks, SegmentablePayload, SeqNum};
 
 use arrayvec::ArrayVec;
 use core::fmt::Debug;
@@ -68,13 +68,7 @@ pub trait ReceiveBuffer: Buffer {
 /// A buffer supporting TCP sending operations.
 pub trait SendBuffer: Buffer {
     /// The payload type given to `peek_with`.
-    ///
-    /// `Copy` rather than `Clone`: software segmentation (see
-    /// [`netstack3_base::MaybeSegmentableTransportSerializer`]) hands a copy of
-    /// the payload to every segment it emits, so the payload must be a handle
-    /// to the buffered bytes (e.g. a [`netstack3_base::FragmentedPayload`]) and
-    /// never the bytes themselves.
-    type Payload<'a>: InnerPacketBuilder + Payload + Copy + Debug + 'a;
+    type Payload<'a>: InnerPacketBuilder + Payload + SegmentablePayload + Debug + 'a;
 
     /// Removes `count` bytes from the beginning of the buffer as already read.
     ///
@@ -694,7 +688,7 @@ pub(crate) mod testutil {
         fn accept_queue_changed(&mut self, _: AcceptQueueChange) {}
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Debug)]
     pub struct RepeatingPayload {
         len: usize,
     }
@@ -736,6 +730,16 @@ pub(crate) mod testutil {
 
         fn new_empty() -> Self {
             Self { len: 0 }
+        }
+    }
+
+    impl SegmentablePayload for RepeatingPayload {
+        fn payload_len(&self) -> usize {
+            self.len
+        }
+
+        fn copy_slice(&self, offset: usize, dst: &mut [u8]) {
+            self.partial_copy(offset, dst);
         }
     }
 
@@ -1197,6 +1201,10 @@ mod test {
                 // SAFETY: `partial_copy_uninit` initialized every element of `uninit`.
                 assert_eq!(unsafe { byte.assume_init() }, 0xAA);
             }
+
+            let mut seg_dst = vec![0u8; copy_len];
+            payload.copy_slice(offset, &mut seg_dst);
+            assert_eq!(seg_dst, vec![0xAA; copy_len]);
         });
     }
 

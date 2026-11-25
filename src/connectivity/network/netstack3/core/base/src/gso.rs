@@ -7,12 +7,14 @@
 //! The IP layer splits oversized packets into segments by stamping per-segment
 //! transport and IP headers onto slices of the original payload. This module
 //! holds the transport-layer half of that machinery: the traits a transport
-//! serializer implements to hand out its header template and payload.
+//! serializer implements to hand out its header template and payload,
+//! including from behind a dyn reference.
 
 use net_types::ip::IpAddress;
 use packet::{
-    FragmentedBytesMut, InnerPacketBuilder, InnerSerializer, NestablePacketBuilder, Nested,
-    PacketBuilder, PacketConstraints, SerializationContext, SerializeTarget,
+    FragmentedBuffer, FragmentedBytesMut, InnerPacketBuilder, InnerSerializer,
+    NestablePacketBuilder, Nested, PacketBuilder, PacketConstraints, SerializationContext,
+    SerializeTarget,
 };
 use packet_formats::icmp::{
     IcmpIpExt, IcmpMessage, IcmpPacketBuilder, IcmpSimpleErrorPacketBuilder,
@@ -23,44 +25,61 @@ use packet_formats::tcp::TcpSegmentBuilderWithOptions;
 use packet_formats::udp::UdpPacketBuilder;
 
 use crate::packet::NetworkSerializationContext;
-use crate::tcp::segment::Payload;
+use crate::tcp::base::FragmentedPayload;
+use crate::tcp::segment::{Payload, PayloadLen};
 
 /// A transport-layer [`packet::Serializer`] that may carry a payload splittable
 /// in software.
 pub trait MaybeSegmentableTransportSerializer {
     /// The transport header stamped onto every segment.
-    type Builder<'a>: SegmentableTransportBuilder
-    where
-        Self: 'a;
+    type Builder: SegmentableTransportBuilder + ?Sized;
 
     /// The transport payload split across the segments.
-    type Payload<'a>: Payload + InnerPacketBuilder + Copy
-    where
-        Self: 'a;
+    type Payload: SegmentablePayload + ?Sized;
 
-    /// Attempts to extract the transport header template and the payload to
+    /// Attempts to borrow the transport header template and the payload to
     /// split, returning `None` if this serializer can't be segmented.
-    fn try_as_segmentable(&self) -> Option<(Self::Builder<'_>, Self::Payload<'_>)>;
+    fn try_as_segmentable(&self) -> Option<(&Self::Builder, &Self::Payload)>;
 }
 
 impl<A, P, B, O> MaybeSegmentableTransportSerializer
     for Nested<InnerSerializer<P, B>, TcpSegmentBuilderWithOptions<A, O>>
 where
     A: IpAddress,
-    P: Payload + InnerPacketBuilder + Copy,
+    P: SegmentablePayload,
     O: InnerPacketBuilder + Clone,
 {
-    type Builder<'a>
-        = &'a TcpSegmentBuilderWithOptions<A, O>
-    where
-        Self: 'a;
-    type Payload<'a>
-        = P
-    where
-        Self: 'a;
+    type Builder = TcpSegmentBuilderWithOptions<A, O>;
+    type Payload = P;
 
-    fn try_as_segmentable(&self) -> Option<(&TcpSegmentBuilderWithOptions<A, O>, P)> {
-        Some((self.outer(), *self.inner().inner()))
+    fn try_as_segmentable(&self) -> Option<(&Self::Builder, &Self::Payload)> {
+        Some((self.outer(), self.inner().inner()))
+    }
+}
+
+/// A dyn-compatible equivalent of [`MaybeSegmentableTransportSerializer`].
+pub trait DynamicMaybeSegmentableTransportSerializer {
+    /// Returns dyn references to the transport header template and the payload
+    /// to split, or `None` if this serializer can't be segmented.
+    fn dyn_try_as_segmentable<'s>(
+        &self,
+    ) -> Option<(&(dyn SegmentableTransportBuilder + 's), &(dyn SegmentablePayload + 's))>
+    where
+        Self: 's;
+}
+
+impl<T> DynamicMaybeSegmentableTransportSerializer for T
+where
+    T: MaybeSegmentableTransportSerializer<Builder: Sized, Payload: Sized>,
+{
+    fn dyn_try_as_segmentable<'s>(
+        &self,
+    ) -> Option<(&(dyn SegmentableTransportBuilder + 's), &(dyn SegmentablePayload + 's))>
+    where
+        Self: 's,
+    {
+        let (builder, payload) = self.try_as_segmentable()?;
+        Some((builder, payload))
     }
 }
 
@@ -70,10 +89,10 @@ where
 macro_rules! impl_not_segmentable_transport_serializer {
     ([$($generics:tt)*] $ty:ty) => {
         impl<$($generics)*> $crate::MaybeSegmentableTransportSerializer for $ty {
-            type Builder<'x> = ! where Self: 'x;
-            type Payload<'x> = &'x [u8] where Self: 'x;
+            type Builder = !;
+            type Payload = !;
 
-            fn try_as_segmentable(&self) -> Option<(!, &[u8])> {
+            fn try_as_segmentable(&self) -> Option<(&!, &!)> {
                 None
             }
         }
@@ -219,5 +238,81 @@ impl SegmentableTransportBuilder for ! {
         _body: FragmentedBytesMut<'_, '_>,
     ) {
         match *self {}
+    }
+}
+
+/// A transport payload that can be split across segments.
+///
+/// Dyn-compatible, so a payload can be type-erased behind
+/// `&dyn SegmentablePayload`.
+pub trait SegmentablePayload {
+    /// Returns the total length of the payload in bytes.
+    fn payload_len(&self) -> usize;
+
+    /// Copies `dst.len()` bytes starting at `offset` into `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset .. offset + dst.len()` is out of bounds.
+    fn copy_slice(&self, offset: usize, dst: &mut [u8]);
+}
+
+impl SegmentablePayload for [u8] {
+    fn payload_len(&self) -> usize {
+        self.len()
+    }
+
+    fn copy_slice(&self, offset: usize, dst: &mut [u8]) {
+        let end = offset.checked_add(dst.len()).expect("slice end overflows usize");
+        dst.copy_from_slice(&self[offset..end]);
+    }
+}
+
+impl<B: FragmentedBuffer> SegmentablePayload for B {
+    fn payload_len(&self) -> usize {
+        FragmentedBuffer::len(self)
+    }
+
+    fn copy_slice(&self, offset: usize, dst: &mut [u8]) {
+        let end = offset.checked_add(dst.len()).expect("slice end overflows usize");
+        self.with_bytes(|bytes| bytes.slice(offset..end).copy_into_slice(dst));
+    }
+}
+
+impl<'a, const N: usize> SegmentablePayload for FragmentedPayload<'a, N> {
+    fn payload_len(&self) -> usize {
+        PayloadLen::len(self)
+    }
+
+    fn copy_slice(&self, offset: usize, dst: &mut [u8]) {
+        assert!(offset <= self.payload_len(), "offset {offset} out of bounds");
+        Payload::partial_copy(self, offset, dst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use packet::Buf;
+
+    #[test]
+    fn segmentable_payload() {
+        const PAYLOAD: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+        fn check<P: SegmentablePayload + ?Sized>(payload: &P) {
+            assert_eq!(payload.payload_len(), PAYLOAD.len());
+            let mut middle = [0u8; 5];
+            payload.copy_slice(2, &mut middle);
+            assert_eq!(middle, PAYLOAD[2..7]);
+            let mut empty = [];
+            payload.copy_slice(PAYLOAD.len(), &mut empty);
+        }
+
+        // `[u8]` (unsized slice), `Buf<Vec<u8>>` (`FragmentedBuffer`), and `FragmentedPayload`.
+        let bytes: &[u8] = &PAYLOAD;
+        check(bytes);
+        check(&Buf::new(PAYLOAD.to_vec(), ..));
+        check(&FragmentedPayload::new([&PAYLOAD[..4], &PAYLOAD[4..]]));
     }
 }

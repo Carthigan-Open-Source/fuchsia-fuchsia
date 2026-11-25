@@ -4,14 +4,13 @@
 
 //! Generic Segmentation Offload (GSO) support.
 
-use core::fmt::Debug;
 use core::marker::PhantomData;
 
 use net_types::ip::{IpAddress, Ipv4, Ipv6};
 use netstack3_base::{
     ChecksumRxOffloading, Counter, GsoInfo, Ipv4IdMode, MAX_GSO_PAYLOAD_LEN,
     MaybeSegmentableTransportSerializer, NetworkParsingContext, NetworkSerializationContext,
-    Payload, SegmentableTransportBuilder, TransportSegmentInfo,
+    SegmentablePayload, SegmentableTransportBuilder, TransportSegmentInfo,
 };
 use netstack3_filter::ForwardedPacket;
 use packet::{
@@ -195,9 +194,7 @@ pub trait MaybeSegmentableIpSerializer<I: GsoIpExt> {
         Self: 'a;
 
     /// The transport payload split across the segments.
-    type Payload<'a>: Payload + InnerPacketBuilder + Copy
-    where
-        Self: 'a;
+    type Payload: SegmentablePayload + ?Sized;
 
     /// Returns a segmenter splitting this packet into `gso_info`-sized
     /// segments.
@@ -207,7 +204,7 @@ pub trait MaybeSegmentableIpSerializer<I: GsoIpExt> {
         &self,
         gso_info: GsoInfo,
     ) -> Result<
-        GsoSegmenter<I, Self::IpBuilder<'_>, Self::TransportBuilder<'_>, Self::Payload<'_>>,
+        GsoSegmenter<'_, I, Self::IpBuilder<'_>, Self::TransportBuilder<'_>, Self::Payload>,
         GsoError,
     >;
 }
@@ -227,15 +224,12 @@ where
         = ParsedForwardedTransport<'a, I::Addr>
     where
         Self: 'a;
-    type Payload<'a>
-        = &'a [u8]
-    where
-        Self: 'a;
+    type Payload = [u8];
 
     fn try_segmenter(
         &self,
         gso_info: GsoInfo,
-    ) -> Result<GsoSegmenter<I, Self::IpBuilder<'_>, Self::TransportBuilder<'_>, &[u8]>, GsoError>
+    ) -> Result<GsoSegmenter<'_, I, Self::IpBuilder<'_>, Self::TransportBuilder<'_>, [u8]>, GsoError>
     {
         segmenter_from_packet_bytes(self.buffer().as_ref(), gso_info)
     }
@@ -251,22 +245,19 @@ where
     const SOURCE: GsoSource = GsoSource::Local;
 
     type IpBuilder<'a>
-        = B::Builder<'a>
+        = &'a B::Builder
     where
         Self: 'a;
     type TransportBuilder<'a>
-        = S::Builder<'a>
+        = &'a S::Builder
     where
         Self: 'a;
-    type Payload<'a>
-        = S::Payload<'a>
-    where
-        Self: 'a;
+    type Payload = S::Payload;
 
     fn try_segmenter(
         &self,
         gso_info: GsoInfo,
-    ) -> Result<GsoSegmenter<I, B::Builder<'_>, S::Builder<'_>, S::Payload<'_>>, GsoError> {
+    ) -> Result<GsoSegmenter<'_, I, &'_ B::Builder, &'_ S::Builder, S::Payload>, GsoError> {
         let ip_builder = self.outer().try_as_segmentable()?;
         let (transport_builder, payload) =
             self.inner().try_as_segmentable().ok_or(GsoError::NotSegmentable)?;
@@ -278,56 +269,42 @@ where
 /// segments.
 pub trait AsSegmentableIpPacketBuilder<I: GsoIpExt> {
     /// The segment header template borrowed from this type.
-    type Builder<'a>: SegmentableIpPacketBuilder<I>
-    where
-        Self: 'a;
+    type Builder: SegmentableIpPacketBuilder<I>;
 
     /// Attempts to borrow a segment header template, returning an error if
     /// this builder's headers can't be replicated into every segment.
-    fn try_as_segmentable(&self) -> Result<Self::Builder<'_>, GsoError>;
+    fn try_as_segmentable(&self) -> Result<&Self::Builder, GsoError>;
 }
 
 impl AsSegmentableIpPacketBuilder<Ipv4> for Ipv4PacketBuilder {
-    type Builder<'a>
-        = &'a Ipv4PacketBuilder
-    where
-        Self: 'a;
+    type Builder = Self;
 
-    fn try_as_segmentable(&self) -> Result<&Ipv4PacketBuilder, GsoError> {
+    fn try_as_segmentable(&self) -> Result<&Self, GsoError> {
         Ok(self)
     }
 }
 
 impl AsSegmentableIpPacketBuilder<Ipv6> for Ipv6PacketBuilder {
-    type Builder<'a>
-        = &'a Ipv6PacketBuilder
-    where
-        Self: 'a;
+    type Builder = Self;
 
-    fn try_as_segmentable(&self) -> Result<&Ipv6PacketBuilder, GsoError> {
+    fn try_as_segmentable(&self) -> Result<&Self, GsoError> {
         Ok(self)
     }
 }
 
 impl<O> AsSegmentableIpPacketBuilder<Ipv4> for Ipv4PacketBuilderWithOptions<'_, O> {
-    type Builder<'a>
-        = !
-    where
-        Self: 'a;
+    type Builder = !;
 
-    fn try_as_segmentable(&self) -> Result<!, GsoError> {
+    fn try_as_segmentable(&self) -> Result<&!, GsoError> {
         // GSO doesn't currently support IPv4 options.
         Err(GsoError::UnsupportedHeaders)
     }
 }
 
 impl<O> AsSegmentableIpPacketBuilder<Ipv6> for Ipv6PacketBuilderWithHbhOptions<'_, O> {
-    type Builder<'a>
-        = !
-    where
-        Self: 'a;
+    type Builder = !;
 
-    fn try_as_segmentable(&self) -> Result<!, GsoError> {
+    fn try_as_segmentable(&self) -> Result<&!, GsoError> {
         // GSO doesn't currently support IPv6 extension headers.
         Err(GsoError::UnsupportedHeaders)
     }
@@ -469,6 +446,32 @@ impl<B: SegmentableTransportBuilder + ?Sized> PacketBuilder<NetworkSerialization
     }
 }
 
+/// A contiguous range of a [`SegmentablePayload`], implementing
+/// [`InnerPacketBuilder`] for serializing a single segment's body.
+pub(crate) struct PayloadSlice<'a, P: ?Sized> {
+    payload: &'a P,
+    offset: usize,
+    len: usize,
+}
+
+impl<P: SegmentablePayload + ?Sized> InnerPacketBuilder for PayloadSlice<'_, P> {
+    fn bytes_len(&self) -> usize {
+        self.len
+    }
+
+    fn serialize(&self, buffer: &mut [u8]) {
+        let Self { payload, offset, len } = self;
+        assert_eq!(buffer.len(), *len);
+        payload.copy_slice(*offset, buffer);
+    }
+}
+
+/// The serializer for a single segment produced by a [`GsoSegmenter`].
+type SegmentSerializer<'a, P, B, IB> = Nested<
+    Nested<InnerSerializer<PayloadSlice<'a, P>, EmptyBuf>, TransportSegmentBuilder<'a, B>>,
+    IB,
+>;
+
 /// Splits a single oversized packet into discrete segments.
 ///
 /// Created via [`MaybeSegmentableIpSerializer::try_segmenter`], which fails if
@@ -477,13 +480,13 @@ impl<B: SegmentableTransportBuilder + ?Sized> PacketBuilder<NetworkSerialization
 /// The header templates may be owned or borrowed (see
 /// [`SegmentableIpPacketBuilder`] and [`SegmentableTransportBuilder`]); either
 /// way, they are only copied once per emitted segment.
-pub struct GsoSegmenter<I: GsoIpExt, IB, B, P> {
+pub struct GsoSegmenter<'a, I: GsoIpExt, IB, B, P: ?Sized> {
     /// The template for each segment's IP header.
     ip_builder: IB,
     /// The template for each segment's transport header.
     transport_builder: B,
     /// The transport payload being split.
-    payload: P,
+    payload: &'a P,
     /// The length of `payload`.
     payload_len: u16,
     /// The number of payload bytes already emitted.
@@ -494,28 +497,25 @@ pub struct GsoSegmenter<I: GsoIpExt, IB, B, P> {
     _marker: PhantomData<I>,
 }
 
-/// The serializer for a single segment produced by a [`GsoSegmenter`].
-type SegmentSerializer<'a, P, B, IB> =
-    Nested<Nested<InnerSerializer<P, EmptyBuf>, TransportSegmentBuilder<'a, B>>, IB>;
-
-impl<I, IB, B, P> GsoSegmenter<I, IB, B, P>
+impl<'a, I, IB, B, P> GsoSegmenter<'a, I, IB, B, P>
 where
     I: GsoIpExt,
     IB: SegmentableIpPacketBuilder<I>,
     B: SegmentableTransportBuilder,
-    P: Payload + InnerPacketBuilder + Copy,
+    P: SegmentablePayload + ?Sized,
 {
     fn new(
         ip_builder: IB,
         transport_builder: B,
-        payload: P,
+        payload: &'a P,
         gso_info: GsoInfo,
     ) -> Result<Self, GsoError> {
-        if payload.len() > usize::from(MAX_GSO_PAYLOAD_LEN) {
+        let payload_len = payload.payload_len();
+        if payload_len > usize::from(MAX_GSO_PAYLOAD_LEN) {
             return Err(GsoError::PayloadTooLong);
         }
         let payload_len =
-            u16::try_from(payload.len()).expect("payload length is at most MAX_GSO_PAYLOAD_LEN");
+            u16::try_from(payload_len).expect("payload length is at most MAX_GSO_PAYLOAD_LEN");
         Ok(Self {
             ip_builder,
             transport_builder,
@@ -531,8 +531,8 @@ where
     /// Returns the serializer for the next segment and whether more segments
     /// are pending, or `None` once every segment has been emitted.
     ///
-    /// Segments borrow the transport header template from the segmenter, so
-    /// this isn't an [`Iterator`].
+    /// Segments borrow the transport header template and payload from the
+    /// segmenter, so this isn't an [`Iterator`].
     pub(crate) fn next_segment(
         &mut self,
     ) -> Option<(SegmentSerializer<'_, P, B, IB::SegmentBuilder>, bool)> {
@@ -554,8 +554,13 @@ where
         }
         let take = remaining.min(max_segment_body.get());
         let has_more = take < remaining;
-        let segment_body = payload.slice(u32::from(*consumed)..u32::from(*consumed + take));
-
+        // `GsoSegmenter::new` already verified `*payload_len == payload.payload_len()`,
+        // and `*consumed + take <= *payload_len`.
+        let segment_body = PayloadSlice {
+            payload: *payload,
+            offset: usize::from(*consumed),
+            len: usize::from(take),
+        };
         let transport_builder = TransportSegmentBuilder {
             template: &*transport_builder,
             segment: TransportSegmentInfo { offset: *consumed, has_more },
@@ -581,7 +586,13 @@ fn segmenter_from_packet_bytes<I: GsoIpExt>(
     packet_bytes: &[u8],
     gso_info: GsoInfo,
 ) -> Result<
-    GsoSegmenter<I, I::ForwardedSegmentBuilder<'_>, ParsedForwardedTransport<'_, I::Addr>, &[u8]>,
+    GsoSegmenter<
+        '_,
+        I,
+        I::ForwardedSegmentBuilder<'_>,
+        ParsedForwardedTransport<'_, I::Addr>,
+        [u8],
+    >,
     GsoError,
 > {
     let mut buffer = packet_bytes;
@@ -857,12 +868,14 @@ mod tests {
     }
 
     /// Collects all the segments produced by `segmenter`.
-    fn collect_segments<I, IB, B, P>(mut segmenter: GsoSegmenter<I, IB, B, P>) -> Vec<Buf<Vec<u8>>>
+    fn collect_segments<I, IB, B, P>(
+        mut segmenter: GsoSegmenter<'_, I, IB, B, P>,
+    ) -> Vec<Buf<Vec<u8>>>
     where
         I: GsoIpExt,
         IB: SegmentableIpPacketBuilder<I>,
         B: SegmentableTransportBuilder,
-        P: Payload + InnerPacketBuilder + Copy,
+        P: SegmentablePayload + ?Sized,
     {
         let mut segments = Vec::new();
         let mut expect_more = true;
