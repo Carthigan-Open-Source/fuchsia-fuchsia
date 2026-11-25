@@ -493,10 +493,7 @@ fx_package(
     package_name = "netstack-debug",
     testonly = True,
     components = [":component-debug"],
-    visibility = [
-        "//src/connectivity/network:__subpackages__",
-        "//src/testing/sl4f/proxy:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
 )
 
 fx_component_manifest(

@@ -90,6 +90,7 @@ test_suite(
         "//src/connectivity/network/tests/connect:tests",
         "//src/connectivity/network/tun/examples:tests",
         "//src/connectivity/network/tun/network-tun:tests",
+        "//third_party/libpcap/tests:target_tests",
     ],
 )
 

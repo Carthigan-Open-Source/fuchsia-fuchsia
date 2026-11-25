@@ -1,0 +1,79 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "target_tests",
+    tests = [":libpcap-test"],
+    visibility = ["//src/connectivity/network:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "bin",
+    srcs = ["libpcap_test.cc"],
+    # libpcap_test.cc includes <zircon/compiler.h> unconditionally.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/lib/fxl/test:gtest_main",
+        "//third_party/libpcap",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "libpcap_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "libpcap-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/libpcap-test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "libpcap-test-package",
+    package_name = "libpcap-test",
+    subpackages = [
+        # The tests depend on `fuchsia.posix.socket/Provider` and
+        # `fuchsia.posix.socket.packet/Provider` which the netstack exposes.
+        "//src/connectivity/network/netstack3:package-debug",
+    ],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "libpcap-test",
+    package = ":libpcap-test-package",
+)
