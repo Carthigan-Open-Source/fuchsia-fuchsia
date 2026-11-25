@@ -46,22 +46,10 @@
                         did: "fuchsia.platform.BIND_PLATFORM_DEV_DID.FOCALTOUCH",
                         rules: { "fuchsia.BIND_PLATFORM_DEV_INSTANCE_ID": 0 },
                     },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        compat: "focaltech,ft3x27",
-                    },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        compat: "focaltech,ft6336",
-                    },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        compat: "focaltech,ft5726",
-                    },
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        compat: "focaltech,ft5336",
-                    },
+                    { compat: "focaltech,ft3x27" },
+                    { compat: "focaltech,ft6336" },
+                    { compat: "focaltech,ft5726" },
+                    { compat: "focaltech,ft5336" },
                 ],
             },
         },

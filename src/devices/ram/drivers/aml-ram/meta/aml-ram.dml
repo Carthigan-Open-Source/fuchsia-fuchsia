@@ -21,10 +21,7 @@
             bind: {
                 banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
                 one_of: [
-                    {
-                        vid: "fuchsia.platform.BIND_PLATFORM_DEV_VID.GENERIC",
-                        compat: "amlogic,ram-ctl",
-                    },
+                    { compat: "amlogic,ram-ctl" },
                     {
                         vid: "fuchsia.amlogic.platform.BIND_PLATFORM_DEV_VID.AMLOGIC",
                         pid: [
